@@ -181,6 +181,30 @@ def test_timed_out_async_tool_stops_the_agent_in_its_thread(model):
     assert work.starts == 1
 
 
+def test_timed_out_coroutine_from_a_sync_wrapper_stops_the_agent_in_its_thread(model):
+    work = Work()
+    helper = make(model, "native", "helper", tools=[work.tool])
+
+    async def answer() -> str:
+        return await asyncio.to_thread(helper.chat, "go")
+
+    def ask_helper():
+        """Ask the helper."""
+        return answer()  # as FunctionTool.run does for an async function
+
+    outer = make(model, "native", "outer", tools=[ask_helper], tool_config=ToolConfig(timeout=1))
+
+    async def main():
+        out = await outer.achat("go")
+        work.go.set()
+        await until(lambda: helper.last_stop_reason == "cancelled")
+        await asyncio.sleep(QUIET)
+        return out
+
+    assert asyncio.run(main()) == "done"
+    assert work.starts == 1
+
+
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 def test_timed_out_tool_is_not_retried_in_its_thread(model, mode):
     work = Work()

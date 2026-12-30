@@ -2686,15 +2686,14 @@ Write the complete compiled report:"""
 
                     async def _invoke_sync():
                         abandoned = abandoned_stop()
-                        with _stop_scope(abandoned):
-                            run = copy_context_to_callable(call)
                         try:
-                            result = await _run_sync(run)
+                            with _stop_scope(abandoned):
+                                result = await _run_sync(copy_context_to_callable(call))
+                                # Sync wrappers such as FunctionTool.run can return an awaitable.
+                                result = await result if inspect.isawaitable(result) else result
                         except asyncio.CancelledError:  # cancelled, or out of time (wait_for)
                             abandoned.set()
                             raise
-                        # Sync wrappers such as FunctionTool.run can return an awaitable.
-                        result = await result if inspect.isawaitable(result) else result
                         # An MCP transport timeout arrives as text: make it an error dict.
                         return result if mcp_tool is None else self._normalize_mcp_result(result)
 

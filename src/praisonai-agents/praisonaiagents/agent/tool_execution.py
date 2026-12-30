@@ -2241,8 +2241,9 @@ class ToolExecutionMixin:
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             if _trace_emitter.enabled:
                 _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result is not None else None, _duration_ms)
-            # A time limit ends the call as an error, for progress consumers too.
-            _error = _result.get("error") if isinstance(_result, dict) and _result.get("timeout") else None
+            # A time limit or an open breaker ends the call as an error, for progress consumers too.
+            _error = (_result.get("error") if isinstance(_result, dict)
+                      and (_result.get("timeout") or _result.get("circuit_open")) else None)
             if _stream_emitter is not None and _stream_emitter.has_callbacks:
                 for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
                     _stream_emitter.emit(self._tool_stream_event(
@@ -2466,10 +2467,10 @@ class ToolExecutionMixin:
                                     result = future.result(
                                         timeout=tool_limit(getattr(self, '_tool_timeout', None)))
                                 except concurrent.futures.TimeoutError:
+                                    abandoned.set()  # first: a late approval must see it
                                     if _progress_active is not None:
                                         _progress_active.clear()
                                     future.cancel()
-                                    abandoned.set()
                                     logger.warning(f"Tool {function_name} timed out after {tool_timeout}s")
                                     # Tag as an OUTER wall-clock timeout: unlike an
                                     # inner-loop timeout (already retried to
