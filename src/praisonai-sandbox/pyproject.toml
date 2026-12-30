@@ -20,7 +20,7 @@ docker = [
     "docker>=7.0.0",
 ]
 e2b = [
-    "e2b-code-interpreter>=1.0.0",
+    "e2b-code-interpreter>=2.0.0",
 ]
 sandlock = [
     "sandlock>=0.1.0",

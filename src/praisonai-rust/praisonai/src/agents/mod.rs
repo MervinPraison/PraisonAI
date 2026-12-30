@@ -276,7 +276,7 @@ impl Default for AudioAgent {
             name: "AudioAgent".to_string(),
             model: default_speech_model(&config),
             config,
-            verbose: true,
+            verbose: false,
         }
     }
 }
@@ -633,7 +633,7 @@ impl Default for ImageAgent {
             name: "ImageAgent".to_string(),
             model: "gpt-image-2.5-flare".to_string(),
             config: ImageConfig::default(),
-            verbose: true,
+            verbose: false,
         }
     }
 }
@@ -829,7 +829,7 @@ impl Default for VideoAgent {
             name: "VideoAgent".to_string(),
             model: "openai/sora-2".to_string(),
             config: VideoConfig::default(),
-            verbose: true,
+            verbose: false,
         }
     }
 }
@@ -972,7 +972,7 @@ impl Default for OCRAgent {
             name: "OCRAgent".to_string(),
             model: "mistral/mistral-ocr-latest".to_string(),
             config: OCRConfig::default(),
-            verbose: true,
+            verbose: false,
         }
     }
 }
@@ -1204,7 +1204,7 @@ impl Default for CodeAgent {
             model: "gpt-6-luna".to_string(),
             config: CodeConfig::default(),
             instructions: None,
-            verbose: true,
+            verbose: false,
         }
     }
 }
@@ -1411,7 +1411,7 @@ impl Default for VisionAgent {
             name: "VisionAgent".to_string(),
             model: "gpt-6-luna".to_string(),
             config: VisionConfig::default(),
-            verbose: true,
+            verbose: false,
         }
     }
 }
@@ -1863,10 +1863,12 @@ pub(crate) mod routing {
         ]});
         let claude = "anthropic/claude-sonnet-5-6";
         let mut bodies = Vec::new();
+        let gateway = "http://gateway.test/v1";
         for (model, variable, base_url, path, reply) in [
             ("gpt-6-luna", "OPENAI_BASE_URL", "http://api.openai.com/v1", "/responses", responses),
             (claude, "ANTHROPIC_BASE_URL", "http://api.anthropic.com/v1", "/messages", messages),
-            ("gpt-6-luna", "OPENAI_BASE_URL", "http://gateway.test/v1", "/chat/completions", chat),
+            ("gpt-6-luna", "OPENAI_BASE_URL", gateway, "/chat/completions", chat.clone()),
+            (claude, "OPENAI_BASE_URL", gateway, "/chat/completions", chat),
         ] {
             let server = TestServer::start([reply.clone(), reply].map(Reply::json)).await;
             let proxy = server.base_url.trim_end_matches("/v1");
@@ -1966,6 +1968,21 @@ mod tests {
         for instructions in [code.instructions, research.instructions] {
             assert_eq!(instructions.as_deref(), Some("i"));
         }
+    }
+
+    /// `verbose` has no effect, but it is public, so both ways must agree.
+    #[test]
+    fn default_and_new_agree() {
+        macro_rules! check {
+            ($($agent:ident),*) => {$(
+                let built = $agent::new().build().unwrap();
+                assert_eq!(format!("{:?}", $agent::default()), format!("{built:?}"));
+            )*};
+        }
+        check!(
+            AudioAgent, ImageAgent, VideoAgent, OCRAgent, CodeAgent, VisionAgent,
+            DeepResearchAgent, RealtimeAgent
+        );
     }
 
     #[test]
@@ -2115,6 +2132,31 @@ mod tests {
         assert_eq!(VisionAgent::default().model, "gpt-6-luna");
         let built = VisionAgent::new().build().unwrap();
         assert_eq!(built.model, "gpt-6-luna");
+    }
+
+    /// Claude 4.7 and later refuse one, and nobody chose it.
+    #[tokio::test]
+    async fn vision_sends_claude_no_temperature() {
+        use crate::llm::test_server::{Reply, TestServer};
+        let reply = || {
+            Reply::json(json!({"choices": [
+                {"message": {"content": "a cat"}, "finish_reason": "stop"},
+            ]}))
+        };
+        let server = TestServer::start([reply(), reply()]).await;
+        for model in ["anthropic/claude-opus-5-6", "gpt-4o"] {
+            let config = VisionConfig {
+                api_base: Some(server.base_url.clone()),
+                api_key: Some("k".into()),
+                ..Default::default()
+            };
+            let agent = VisionAgent::new().model(model).config(config).build().unwrap();
+            let image = "https://example.com/cat.png";
+            assert_eq!(agent.analyze_async(image, "What is it?").await.unwrap(), "a cat");
+        }
+        let requests = server.requests();
+        assert!(requests[0].body.get("temperature").is_none(), "{}", requests[0].body);
+        assert!(requests[1].body.get("temperature").is_some(), "{}", requests[1].body);
     }
 
     #[test]

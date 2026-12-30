@@ -42,6 +42,9 @@ export abstract class BaseReranker {
   ): Promise<RerankResult[]>;
 }
 
+/** Whether `config` asks for no results at all, so no reranker need do any work. */
+const noneWanted = (config?: RerankConfig) => config?.topK !== undefined && config.topK <= 0;
+
 /** The results for these scores: best first, those below the threshold left out, `topK` at most. */
 function ranked(
   documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
@@ -49,7 +52,7 @@ function ranked(
   config?: RerankConfig
 ): RerankResult[] {
   const threshold = config?.threshold || 0;
-  const topK = config?.topK || documents.length;
+  const topK = Math.max(0, config?.topK ?? documents.length);
 
   return scores
     .sort((a, b) => b.score - a.score)
@@ -83,6 +86,7 @@ export class CohereReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
+    if (noneWanted(config)) return [];
     if (!this.apiKey) {
       throw new Error('Cohere API key required for reranking');
     }
@@ -97,7 +101,7 @@ export class CohereReranker extends BaseReranker {
         model: config?.model || this.model,
         query,
         documents: documents.map(d => d.content),
-        top_n: config?.topK || documents.length,
+        top_n: config?.topK ?? documents.length,
         return_documents: true
       }),
       signal: config?.signal,
@@ -131,6 +135,7 @@ export class CrossEncoderReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
+    if (noneWanted(config)) return [];
     if (!this.embedFn) {
       // Fallback to simple keyword matching
       return this.keywordRerank(query, documents, config);
@@ -186,6 +191,7 @@ export class LLMReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
+    if (noneWanted(config)) return [];
     const scores: Array<{ index: number; score: number }> = [];
 
     // Score each document

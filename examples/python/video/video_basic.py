@@ -1,9 +1,9 @@
-# Video Generation with OpenAI Sora
-# Requires: export OPENAI_API_KEY=your-key
-# Note: Sora requires organization verification
+# praisonai: skip=true
+# Video generation with Google Veo on Vertex AI
+# Requires: GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT
 
 from praisonaiagents import VideoAgent
 
-agent = VideoAgent(llm="openai/sora-2")
+agent = VideoAgent(llm="vertex_ai/veo-3.1-fast-generate-001")
 video = agent.generate("A cat playing with yarn")
 print(f"Video ID: {video.id}")

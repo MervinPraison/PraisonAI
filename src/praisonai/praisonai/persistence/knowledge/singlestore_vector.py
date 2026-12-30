@@ -323,18 +323,19 @@ class SingleStoreVectorKnowledgeStore(KnowledgeStore):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
-        """Delete documents."""
+        """Delete documents by IDs. Filter-based deletion is not supported."""
         validate_identifier(collection, name="collection name")
+        if filters and not ids:
+            raise NotImplementedError("Filter-based deletion is not supported by the SingleStore backend")
+        if not ids:
+            return 0
         self._init_client()
         
         table_name = f"{self.table_prefix}{collection}"
         
         with self._conn.cursor() as cur:
-            if ids:
-                placeholders = ','.join(['%s'] * len(ids))
-                cur.execute(f"DELETE FROM {table_name} WHERE id IN ({placeholders})", ids)
-            else:
-                cur.execute(f"DELETE FROM {table_name}")
+            placeholders = ','.join(['%s'] * len(ids))
+            cur.execute(f"DELETE FROM {table_name} WHERE id IN ({placeholders})", ids)
             return cur.rowcount
     
     def count(self, collection: str) -> int:

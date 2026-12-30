@@ -2,17 +2,14 @@ from praisonaiagents import Agent
 
 # Detailed LLM configuration
 llm_config = {
-    "model": "gemini/gemini-1.5-flash-latest",  # Model name without provider prefix
+    "model": "gemini/gemini-3.8-flash",  # Provider prefix and model name
     
-    # Core settings
+    # Core settings (temperature and top_p only count with models that take them,
+    # Gemini 3.8 Flash uses its own)
     "temperature": 0.7,                # Controls randomness (like temperature)
     "timeout": 30,                 # Timeout in seconds
     "top_p": 0.9,                    # Nucleus sampling parameter
     "max_tokens": 1000,               # Max tokens in response
-    
-    # Advanced parameters
-    "presence_penalty": 0.1,         # Penalize repetition of topics (-2.0 to 2.0)
-    "frequency_penalty": 0.1,        # Penalize token repetition (-2.0 to 2.0)
     
     # API settings (optional)
     "api_key": None,                 # Your API key (or use environment variable)

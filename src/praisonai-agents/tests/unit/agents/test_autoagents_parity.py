@@ -227,3 +227,48 @@ class TestAutoAgentsAgentCreation:
     def test_zero_rpm_uses_agent_validation(self, build):
         with pytest.raises(ValueError, match="max_rpm"):
             build(max_rpm=0)
+
+    def test_legacy_templates_and_cache_reach_each_member(self, build):
+        team = build(system_template="SYS", prompt_template="P {input}", response_template="R", cache=False)
+        for agent in team.agents:
+            assert (agent.system_template, agent.prompt_template, agent.response_template) == ("SYS", "P {input}", "R")
+            assert agent.use_system_prompt and agent.cache is False
+        assert not any(agent.use_system_prompt for agent in build(use_system_prompt=False).agents)
+
+    def test_legacy_step_callback_is_called_for_each_member(self, build, monkeypatch):
+        from openai.resources.chat.completions import AsyncCompletions, Completions
+        from openai.types.chat import ChatCompletion
+
+        def reply(self, **kwargs):
+            return ChatCompletion.model_validate({
+                "id": "x", "object": "chat.completion", "created": 1, "model": "m", "choices": [
+                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            })
+
+        async def areply(self, **kwargs):
+            return reply(self)
+
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")  # chat completions, never reached
+        monkeypatch.setattr(Completions, "create", reply)
+        monkeypatch.setattr(AsyncCompletions, "create", areply)
+        steps = []
+        for agent in build(step_callback=steps.append).agents:
+            agent.chat("go")
+        assert len(steps) == 2
+
+    def test_consolidated_caching_and_hooks_win(self, build):
+        from praisonaiagents.config import HooksConfig
+
+        for agent in build(cache=False, caching=True, step_callback=print, hooks=HooksConfig()).agents:
+            assert agent.cache is True
+            assert agent.step_callback is None
+
+    def test_default_cache_keeps_the_project_setting(self, build, tmp_path):
+        (tmp_path / "praisonai.toml").write_text("[defaults.caching]\nenabled = true\nprompt_caching = true\n")
+        assert build().agents[0].prompt_caching is True
+        assert build(cache=False).agents[0].cache is False
+
+    def test_allow_delegation_says_what_to_use(self, build):
+        with pytest.warns(UserWarning, match="handoffs"):
+            build(allow_delegation=True)
