@@ -60,6 +60,9 @@ _run_loop_window = contextvars.ContextVar("praisonai_run_loop_window", default=N
 # ``(agent, text)``: what chat_with_context() retrieved for the turn it starts.
 _turn_context = contextvars.ContextVar("praisonai_turn_context", default=None)
 
+# ``(agent, max_tokens)``: the agent asks a helper question for itself here (``_ask_helper_model``).
+_helper_request = contextvars.ContextVar("praisonai_helper_request", default=None)
+
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
 
@@ -5390,6 +5393,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     or None
                 ),
             )
+            dispatch_kwargs.update(self._helper_request_kwargs(dispatcher))
 
             usage_tally = []
             if dispatched_llm is None:
@@ -9223,6 +9227,99 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             _stream_traced_agent.reset(_traced)
             _stream_stored_prompt.reset(_stored)
 
+    def _helper_model(self, model=None):
+        """The model for a helper request: ``model``, the configured ``small_model`` or this agent's own."""
+        if not isinstance(self.llm, str):
+            return None
+        if model is None:
+            try:
+                from ..config.loader import get_small_model
+                model = get_small_model(primary_model=self.llm)
+            except Exception:
+                logger.debug("Small-model lookup failed; using %s", self.llm, exc_info=True)
+        return model or self.llm
+
+    def _fit_helper_input(self, text, frame, max_tokens):
+        """``text`` cut to what the helper model can read beside ``frame`` and its answer, or None."""
+        from ..context.budgeter import resolved_model_limit
+        from ..context.manager import _fit_user_message
+        from ..context.tokens import estimate_message_tokens, estimate_messages_tokens
+        # Unknown model names use a conservative window.
+        limit = resolved_model_limit(self._helper_model() or "") or 8192
+        room = limit - max_tokens - estimate_messages_tokens([{"role": "user", "content": frame}])
+        message = {"role": "user", "content": text}
+        if estimate_message_tokens(message) > room:
+            message = _fit_user_message(message, room)
+        return message and message["content"]
+
+    def _helper_dispatcher(self, model=None):
+        """The dispatcher for a helper request to ``model``, or None to ask this agent's own model.
+
+        Like a fallback model, it is asked at this agent's endpoint with its key, unless
+        its ``provider/`` prefix names another provider.
+        """
+        model = self._helper_model(model)
+        if model is None:
+            return None
+        bare = model.removeprefix("openai/")
+        if bare == self.llm.removeprefix("openai/"):
+            return None
+        if "/" in bare or self._using_custom_llm:
+            from ..llm import create_llm_dispatcher
+            if "/" not in bare and self.llm.startswith("openai/"):
+                bare = f"openai/{bare}"  # one server, so one prefix: _fallback_llm_for keeps the endpoint
+            return create_llm_dispatcher(llm_instance=self._fallback_llm_for(bare))
+        return self._build_fallback_dispatcher(bare)
+
+    def _ask_helper_model(self, prompt, *, model=None, max_tokens=None):
+        """Ask one question for the agent itself, such as a summary, and return the text.
+
+        Uses this agent's route, endpoint, key, rate limit, hooks, cost count and budget. The
+        question stays out of the chat history. ``model``: see :meth:`_helper_model`.
+        Raises when there is no answer.
+        """
+        from ..utils.async_bridge import run_coroutine_from_any_context
+        stop_reason = getattr(self, "_last_stop_reason", None)
+        token = _helper_request.set((self, max_tokens))
+        try:
+            return run_coroutine_from_any_context(
+                self._aask_model(prompt, dispatcher=self._helper_dispatcher(model), sync_rate_limit=True)
+            )
+        finally:
+            _helper_request.reset(token)
+            self._last_stop_reason = stop_reason  # the turn's own
+
+    def _helper_request_kwargs(self, dispatcher):
+        """What a helper request sends differently from a turn: its own limit, and no stored copy at OpenAI."""
+        helper = _helper_request.get()
+        if helper is None or helper[0] is not self:
+            return {}
+        options = {} if helper[1] is None else {"max_tokens": helper[1]}
+        client = getattr(getattr(dispatcher, "adapter", None), "client", None)
+        if client is not None and not getattr(client, "base_url", None):
+            options["store"] = False
+        return options
+
+    async def _aask_model(self, prompt, *, dispatcher=None, sync_rate_limit=False):
+        """One request without tools and events, outside of the chat history."""
+        turn = _active_turn_cancel.get()
+        cancel_token = turn[1] if turn is not None and turn[0] is self else None
+        response = await self._execute_unified_achat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            cancel_token=cancel_token,
+            temperature=0.3,
+            tools=None,
+            stream=False,
+            emit_events=False,
+            _sync_rate_limit=sync_rate_limit,
+            _dispatcher=dispatcher,
+        )
+        _check_chat_cancelled(cancel_token)
+        text = str(self._extract_llm_response_content(response) or "").strip()
+        if not text:
+            raise ValueError("The model returned an empty answer")
+        return text
+
     def _create_llm_summarize_function(self, *, sync_rate_limit=False):
         """
         Create an async LLM summarization function for context compaction.
@@ -9232,29 +9329,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         async def llm_summarize_async(prompt: str) -> str:
             """Call the agent's LLM to summarize text."""
             try:
-                # Use the agent's unified chat completion for summarization
-                summary_messages = [
-                    {"role": "user", "content": prompt}
-                ]
-                turn = _active_turn_cancel.get()
-                cancel_token = turn[1] if turn is not None and turn[0] is self else None
-                response = await self._execute_unified_achat_completion(
-                    messages=summary_messages,
-                    cancel_token=cancel_token,
-                    temperature=0.3,
-                    tools=None,
-                    stream=False,
-                    emit_events=False,
-                    _sync_rate_limit=sync_rate_limit,
-                )
-                _check_chat_cancelled(cancel_token)
-
-                # Extract the content from response using existing method
-                extracted = self._extract_llm_response_content(response)
-                if not extracted or not str(extracted).strip():
-                    raise ValueError("LLM summarization returned empty content")
-                return str(extracted).strip()
-                    
+                return await self._aask_model(prompt, sync_rate_limit=sync_rate_limit)
             except Exception as e:
                 logger.warning(f"LLM summarization call failed: {e}")
                 raise
@@ -9581,7 +9656,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if manager is None:
             return None
         from ..llm._model_middleware import ModelMiddleware
-        return ModelMiddleware(self, manager, **options)
+        middleware = ModelMiddleware(self, manager, **options)
+        helper = _helper_request.get()
+        return middleware.for_helper(middleware.model) if helper and helper[0] is self else middleware
 
     def _bind_model_middleware(self):
         """Apply this agent's model hooks to a helper that picks its own model."""
