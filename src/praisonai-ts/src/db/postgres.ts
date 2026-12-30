@@ -169,29 +169,19 @@ export class MemoryPostgresAdapter implements PostgresAdapter {
       result = rows.filter(row => row[field] === value);
     }
 
-    // ORDER BY and LIMIT, as a real database would apply them. Rows that
-    // compare equal (or carry no value for the column, as messages inserted
-    // without created_at do) keep insertion order, newest last.
-    const orderMatch = sql.match(/order\s+by\s+(\w+)(?:\s+(asc|desc))?/i);
-    if (orderMatch) {
-      const field = orderMatch[1];
-      const direction = orderMatch[2]?.toLowerCase() === 'desc' ? -1 : 1;
-      result = result
-        .map((row, index) => ({ row, index }))
-        .sort((a, b) => {
-          const left = a.row[field];
-          const right = b.row[field];
-          const compared = left === right || left === undefined || right === undefined
-            ? 0
-            : left < right ? -1 : 1;
-          return compared !== 0 ? compared * direction : (a.index - b.index) * direction;
-        })
-        .map(({ row }) => row);
+    // ORDER BY and LIMIT, as a real database would. Equal or missing values
+    // keep insertion order (newest last), so DESC still gives the last rows.
+    const order = sql.match(/order\s+by\s+(\w+)(?:\s+(asc|desc))?/i);
+    if (order) {
+      const dir = order[2]?.toLowerCase() === 'desc' ? -1 : 1;
+      result = result.map((row, i) => ({ row, i })).sort((a, b) => {
+        const [l, r] = [a.row[order[1]], b.row[order[1]]];
+        const c = l === r || l === undefined || r === undefined ? 0 : l < r ? -1 : 1;
+        return (c || a.i - b.i) * dir;
+      }).map(({ row }) => row);
     }
-    const limitMatch = sql.match(/\blimit\s+(\d+)/i);
-    if (limitMatch) {
-      result = result.slice(0, parseInt(limitMatch[1], 10));
-    }
+    const limit = sql.match(/\blimit\s+(\d+)/i);
+    if (limit) result = result.slice(0, Number(limit[1]));
 
     return result;
   }
@@ -385,8 +375,7 @@ export class PostgresSessionStorage {
       return this.db.query(
         `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at ASC`, [sessionId]);
     }
-    // The last N, as the other adapters give them: newest first from the
-    // database, then back into the order they were said.
+    // The last N, back in the order they were said, as the other adapters give.
     const rows = await this.db.query(
       `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at DESC LIMIT ${Math.trunc(limit)}`,
       [sessionId]);
