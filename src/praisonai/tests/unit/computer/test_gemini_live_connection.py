@@ -65,6 +65,21 @@ def test_a_refused_connection_does_not_show_the_key(library, caplog):
     assert KEY not in caplog.text
 
 
+def test_the_status_of_an_older_websockets_is_shown(monkeypatch):
+    class InvalidStatusCode(Exception):
+        status_code = 401
+
+    async def connect(*args, **kwargs):
+        raise InvalidStatusCode(KEY)
+
+    monkeypatch.setattr(GeminiLiveSession, "_websockets", staticmethod(
+        lambda: type("websockets", (), {"__version__": "13.1", "connect": staticmethod(connect)})))
+    session = GeminiLiveSession(config=GeminiLiveConfig(api_key=KEY, endpoint="ws://127.0.0.1:9/live"))
+    with pytest.raises(ConnectionError, match="HTTP 401") as error:
+        asyncio.run(session.connect())
+    assert KEY not in _everything(error.value)
+
+
 def test_a_server_that_is_not_there_is_a_connection_error(library):
     session = GeminiLiveSession(config=GeminiLiveConfig(api_key=KEY, endpoint="ws://127.0.0.1:9/live"))
     with pytest.raises(ConnectionError) as error:

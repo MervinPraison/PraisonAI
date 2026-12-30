@@ -209,16 +209,35 @@ class GeminiLiveSession:
         so a failure is raised as a new one, without the original attached.
         """
         api_key = self.config.api_key or os.environ.get("GEMINI_API_KEY") or ""
-        headers = {"x-goog-api-key": api_key} if api_key else {}
+        url, headers = self.config.endpoint, ({"x-goog-api-key": api_key} if api_key else {})
         problem = ""
         try:
-            self._transport = await self._dial(self.config.endpoint, headers)
+            websockets = self._websockets()
+            if websockets is not None:
+                # websockets 14 renamed the argument.
+                major = int(str(getattr(websockets, "__version__", "14")).split(".")[0])
+                name = "additional_headers" if major >= 14 else "extra_headers"
+                # Its debug log prints the headers of the request.
+                quiet = logging.getLogger(f"{__name__}.websockets")
+                quiet.setLevel(logging.INFO)
+                self._transport = await websockets.connect(url, logger=quiet, **{name: headers})
+            else:
+                import aiohttp
+
+                session = aiohttp.ClientSession()
+                try:
+                    ws = await session.ws_connect(url, headers=headers)
+                except BaseException:
+                    await session.close()
+                    raise
+                self._transport = _AiohttpWSAdapter(session, ws, aiohttp.WSMsgType)
         except (ImportError, asyncio.CancelledError):
             self.state = "disconnected"
             raise
         except Exception as exc:
             self.state = "disconnected"
-            status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(exc, "status", None)
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            status = status or getattr(exc, "status_code", None) or getattr(exc, "status", None)
             problem = f"HTTP {status}" if status else type(exc).__name__
         if problem:
             raise ConnectionError(f"Gemini Live did not accept the connection ({problem}). Check GEMINI_API_KEY.")
@@ -226,35 +245,22 @@ class GeminiLiveSession:
         return self._transport
 
     @staticmethod
-    async def _dial(url: str, headers: Dict[str, str]) -> Any:
+    def _websockets() -> Any:
+        """The ``websockets`` package, or ``None`` when only ``aiohttp`` is installed."""
         try:
             import websockets  # type: ignore
-        except ImportError:
-            websockets = None
-        if websockets is not None:
-            # websockets 14 renamed the argument.
-            major = int(str(getattr(websockets, "__version__", "14")).split(".")[0])
-            name = "additional_headers" if major >= 14 else "extra_headers"
-            # Its debug log prints the headers of the request.
-            quiet = logging.getLogger(f"{__name__}.websockets")
-            quiet.setLevel(logging.INFO)
-            return await websockets.connect(url, logger=quiet, **{name: headers})
 
+            return websockets
+        except ImportError:
+            pass
         try:
-            import aiohttp
+            import aiohttp  # noqa: F401
         except ImportError as exc:
             raise ImportError(
                 "websockets or aiohttp is required for live Gemini connections. "
                 "Install with: pip install websockets"
             ) from exc
-
-        session = aiohttp.ClientSession()
-        try:
-            ws = await session.ws_connect(url, headers=headers)
-        except BaseException:
-            await session.close()
-            raise
-        return _AiohttpWSAdapter(session, ws, aiohttp.WSMsgType)
+        return None
 
     async def _close_transport(self) -> None:
         if self._transport is not None:
