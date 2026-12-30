@@ -666,7 +666,11 @@ class HierarchicalSessionStore(DefaultSessionStore):
             forked_from_message_id=fork_msg_id,
             title=forked_title,
             agent_name=parent.agent_name,
-            metadata=copy.deepcopy(parent.metadata),
+            # The parent keeps what it spent; the fork counts its own turns.
+            metadata={
+                key: copy.deepcopy(value) for key, value in parent.metadata.items()
+                if key not in ("total_tokens", "token_count", "cost", "usage", "tool_stats")
+            },
         )
         
         # Persist the fork first so the parent never lists a child that was

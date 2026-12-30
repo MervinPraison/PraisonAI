@@ -1928,9 +1928,13 @@ class DefaultSessionStore:
         return True
 
     def _append_messages(
-        self, session_id: str, messages: List[Dict[str, Any]], metadata: Dict[str, Any]
+        self, session_id: str, messages: List[Dict[str, Any]], metadata: Dict[str, Any],
+        usage: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Append message dicts and merge run stats in one write; False if nothing was written."""
+        """Append message dicts, merge run stats and add usage in one write; False if nothing was written.
+
+        ``usage`` is set to 0 when only the messages could be saved.
+        """
         now = time.time()
         rows = [
             SessionMessage(
@@ -1964,17 +1968,21 @@ class DefaultSessionStore:
                 session.messages.insert(index, prompt)
                 session.messages.extend(rows[1:])
                 self._merge_metadata(session, metadata)
+                self._add_usage(session, usage or {})
 
             if not self._modify_session_locked(session_id, insert_prompt, error_label="save session turn"):
                 # A durable spill will be replayed on load. Count it for
                 # auto-save so it does not enqueue the same exchange twice.
+                # The spill holds the messages only, so the caller keeps the usage.
+                for key in usage or ():
+                    usage[key] = 0
                 return self._on_write_failure(session_id, rows, "could not save session turn")
             self._mirror_append(session_id, rows)
             return True
         # The caller adds a refused batch again one by one, and each of those is
         # salvaged on its own; a spill of the batch as well would repeat them.
         return self._append_rows(
-            session_id, rows, metadata, error_label="add messages to session", salvage=False)
+            session_id, rows, metadata, usage, error_label="add messages to session", salvage=False)
 
     @staticmethod
     def _append_session_message(session: SessionData, message: SessionMessage) -> None:
@@ -1996,9 +2004,10 @@ class DefaultSessionStore:
 
     def _append_rows(
         self, session_id: str, rows: List["SessionMessage"],
-        metadata: Optional[Dict[str, Any]] = None, *, error_label: str, salvage: bool = True,
+        metadata: Optional[Dict[str, Any]] = None, usage: Optional[Dict[str, Any]] = None,
+        *, error_label: str, salvage: bool = True,
     ) -> bool:
-        """Append ``rows`` and merge ``metadata`` in one locked write, then mirror the rows.
+        """Append ``rows``, merge ``metadata`` and add ``usage`` in one locked write, then mirror the rows.
 
         If the write is refused, ``rows`` are spilled unless ``salvage`` is
         False. An exception is left to the caller, which may retry.
@@ -2007,6 +2016,7 @@ class DefaultSessionStore:
             for row in rows:
                 self._append_session_message(session, row)
             self._merge_metadata(session, metadata or {})
+            self._add_usage(session, usage or {})
 
         if not self._modify_session_locked(session_id, _apply, error_label=error_label):
             if salvage:
@@ -2544,6 +2554,24 @@ class DefaultSessionStore:
             session_id, lambda session: self._merge_metadata(session, fields),
             error_label="update session metadata",
         )
+
+    def add_session_usage(
+        self, session_id: str, *, total_tokens: int = 0, cost: float = 0.0, **fields: Any
+    ) -> bool:
+        """Add tokens and cost to the saved totals; other ``fields`` replace the saved ones."""
+        def _apply(session: SessionData) -> None:
+            self._merge_metadata(session, fields)
+            self._add_usage(session, {"total_tokens": total_tokens, "cost": cost})
+
+        return self._modify_session_locked(session_id, _apply, error_label="add session usage")
+
+    @staticmethod
+    def _add_usage(session: SessionData, usage: Dict[str, Any]) -> None:
+        for key, value in usage.items():
+            saved = session.metadata.get(key)
+            if saved is None and key == "total_tokens":
+                saved = session.metadata.get("token_count")  # the name in older files
+            session.metadata[key] = (saved if isinstance(saved, (int, float)) else 0) + value
 
     @staticmethod
     def _merge_metadata(session: SessionData, fields: Dict[str, Any]) -> None:
