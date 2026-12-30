@@ -65,6 +65,16 @@ def user_ids(cfg: Mapping[str, Any]) -> List[str]:
     return [i for i in ids if not i.startswith("${")]  # an unset variable names nobody
 
 
+def whatsapp_mode(cfg: Mapping[str, Any]) -> str:
+    """How a WhatsApp channel block connects: "cloud" (the default) or "web".
+
+    ``whatsapp_mode`` goes before ``mode``. The modes of other platforms mean the
+    Cloud API, which has only its webhook. Any other word comes back as written.
+    """
+    mode = str(cfg.get("whatsapp_mode") or cfg.get("mode") or "").strip().lower()
+    return "cloud" if mode in ("", "poll", "ws", "webhook", "hybrid") else mode
+
+
 def _names_nobody(value: Any) -> bool:
     """Whether a list is written but empty, as from an unset ``${VAR}``. ``[]`` is not written."""
     return bool(value or value == "") and all(i.startswith("${") for i in split_ids(value))

@@ -18,7 +18,7 @@ def index_source(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("flags", "yaml_scope", "expected"),
     [
-        ([], None, {}),
+        ([], None, {"user_id": "default_user"}),
         (["-u", "user", "-a", "agent", "-r", "run"], None,
          {"user_id": "user", "agent_id": "agent", "run_id": "run"}),
         ([], "user_id: yaml-user\nrun_id: yaml-run\n",

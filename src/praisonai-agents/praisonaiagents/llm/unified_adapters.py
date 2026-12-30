@@ -30,7 +30,7 @@ class LiteLLMAdapter:
     def __init__(self, llm_instance: 'LLM'):
         """Initialize adapter with existing LLM instance."""
         self.llm = llm_instance
-        self.model = llm_instance.model
+        self.model = getattr(llm_instance, "model", None) or type(llm_instance).__name__  # as Agent names it
     
     async def achat_completion(
         self,

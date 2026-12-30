@@ -82,6 +82,20 @@ def graph_api_base(version: Any = "") -> str:
     return f"https://graph.facebook.com/v{chosen.removeprefix('v')}"
 
 
+def _tapped_choice(msg: dict) -> tuple[str, str]:
+    """The id and the visible title of the button or list row that was tapped.
+
+    ``interactive`` answers a message with buttons or a list. ``button`` answers
+    a template with quick-reply buttons. Both are empty for any other kind.
+    """
+    if msg.get("type") == "button":
+        button = msg.get("button") or {}
+        return str(button.get("payload") or ""), str(button.get("text") or "")
+    interactive = msg.get("interactive") or {}
+    choice = interactive.get("button_reply") or interactive.get("list_reply") or {}
+    return str(choice.get("id") or ""), str(choice.get("title") or "")
+
+
 def _jid_bare(jid_str: str) -> str:
     """Extract the bare user part from a JID string (drops server + device)."""
     return jid_str.split("@")[0].split(":")[0] if jid_str else ""
@@ -827,9 +841,25 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         bot_message_type = MessageType.TEXT
         # Inbound media paths threaded to the agent's vision capability (Issue #2350).
         attachments: List[str] = []
+        metadata: Dict[str, Any] = {}
+        tapped_id, tapped_title = _tapped_choice(msg)
 
         if msg_type == "text":
             content = msg.get("text", {}).get("body", "")
+        elif tapped_id or tapped_title:
+            bot_message_type = MessageType.CALLBACK
+            metadata = {"callback_id": tapped_id, "callback_title": tapped_title}
+            # The renderer writes a command button as ``cmd:/name arguments`` and a
+            # quick reply as ``reply:value``, or as ``reply:#digest`` when the value
+            # is too long to be sent.
+            value = tapped_id.removeprefix("reply:")
+            if tapped_id.startswith("cmd:/"):
+                content = tapped_id.removeprefix("cmd:")
+            elif value in ("", tapped_title) or re.fullmatch(r"reply:#[0-9a-f]{16}", tapped_id):
+                content = tapped_title
+            else:
+                # The title may be cut to 20 characters. The value never is.
+                content = f"{tapped_title} ({value})" if tapped_title else value
         elif msg_type == "image":
             content = msg.get("image", {}).get("caption", "")
             bot_message_type = MessageType.IMAGE
@@ -910,6 +940,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             sender=sender,
             channel=channel,
             timestamp=float(timestamp) if timestamp else time.time(),
+            metadata=metadata,
         )
         # A Cloud API reply names the message it answers, never its text.
         context = msg.get("context") or {}
@@ -948,6 +979,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     logger.error(f"Command '{cmd_name}' error: {e}")
                     await self.send_message(sender_id, f"Error: {e}")
                 return
+            # A button for a command that nobody registered: the agent gets its title.
+            content = tapped_title or content
 
         # Route to agent
         if self._agent and (content or attachments):
@@ -1496,10 +1529,18 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         if self._mode == "web":
             return ProbeResult(ok=True, platform="whatsapp", elapsed_ms=0.0, details={"mode": "web"})
         try:
+            from contextlib import nullcontext
+
             import aiohttp
             url = f"{self._graph_api_base}/{self._phone_number_id}"
             headers = {"Authorization": f"Bearer {self._token}"}
-            async with self._http_session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            session = self._http_session
+            timeout = aiohttp.ClientTimeout(total=10)
+            # Preflight creates an adapter without starting its webhook server.
+            # Health checks on a running adapter must keep its session open.
+            client = nullcontext(session) if session is not None else aiohttp.ClientSession()
+            async with client as http:
+                async with http.get(url, headers=headers, timeout=timeout) as resp:
                     elapsed = (time.time() - started) * 1000
                     if resp.status == 200:
                         data = await resp.json()
@@ -1508,9 +1549,17 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             bot_username=data.get("display_phone_number", self._phone_number_id),
                             details={"phone_number_id": self._phone_number_id, "verified_name": data.get("verified_name")},
                         )
-                    else:
-                        text = await resp.text()
-                        return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
+                    text = await resp.text()
+                    if resp.status == 403 and re.search(r'"code"\s*:\s*(10|2\d\d)\b', text):
+                        # Meta's codes for a missing permission. Sending needs only
+                        # whatsapp_business_messaging; reading the number needs more.
+                        return ProbeResult(
+                            ok=True, platform="whatsapp", elapsed_ms=elapsed,
+                            details={"phone_number_id": self._phone_number_id, "warnings": [
+                                "The token may not read the phone number (whatsapp_business_management), "
+                                "so the check could not confirm it"]},
+                        )
+                    return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
         except Exception as e:
             return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=(time.time() - started) * 1000, error=str(e))
 

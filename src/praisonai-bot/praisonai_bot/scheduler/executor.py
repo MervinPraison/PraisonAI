@@ -1865,7 +1865,7 @@ class ScheduledAgentExecutor:
         channel = getattr(delivery, "channel", "")
         account = getattr(delivery, "account", None)
         if (job is not None and not can_send_directly(channel, account=account)
-                and await hand_over(delivery, text, job)):
+                and await hand_over(delivery, text, job, authored_by)):
             return True
         sender = resolve_standalone_sender(channel, account=account)
         if sender is None:
@@ -1884,7 +1884,7 @@ class ScheduledAgentExecutor:
                 raise
             from ._handoff import keep_for_later
 
-            if not await keep_for_later(delivery, text, job, e):
+            if not await keep_for_later(delivery, text, job, e, authored_by):
                 raise
             raise RuntimeError(
                 f"{type(e).__name__}: {e} (the result is kept and will be sent on a later run)"

@@ -229,20 +229,16 @@ class UpstashVectorKnowledgeStore(KnowledgeStore):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
-        """Delete documents."""
+        """Delete documents by IDs. Filter-based deletion is not supported."""
+        if filters and not ids:
+            raise NotImplementedError("Filter-based deletion is not supported by the Upstash backend")
+        if not ids:
+            return 0
         self._init_client()
         
         try:
-            if ids:
-                self._index.delete(ids, namespace=collection)
-                return len(ids)
-            elif filters:
-                # Upstash doesn't support filter-based delete directly
-                logger.warning("Filter-based delete not supported, use IDs")
-                return 0
-            else:
-                self._index.delete_namespace(collection)
-                return -1  # Unknown count
+            self._index.delete(ids, namespace=collection)
+            return len(ids)
         except Exception as e:
             logger.error(f"Delete failed: {e}")
             return 0

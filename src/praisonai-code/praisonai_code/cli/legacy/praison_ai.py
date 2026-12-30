@@ -77,7 +77,7 @@ def _get_call_module():
     import importlib.util
     if not importlib.util.find_spec("praisonai.api.call"):
         raise ImportError(
-            "Call feature is not installed. Install with: pip install \"praisonai[call]\""
+            'Call feature is not installed. Install with: pip install "praisonai[call]"'
         )
     from praisonai_code._wrapper_bridge import import_wrapper_module
     _mod = import_wrapper_module('praisonai.api')
@@ -2251,6 +2251,42 @@ class PraisonAI:
         # Return the actual result for any downstream processing
         return result.output
 
+    def _cli_autonomy_active(self) -> bool:
+        """True when iterative autonomy should run via ``start()``, not one-shot ``run()``."""
+        if not hasattr(self, "args") or self.args is None:
+            return False
+        autonomy_mode = getattr(self.args, "autonomy", None)
+        return bool(autonomy_mode and autonomy_mode not in ("disable", None))
+
+    def _execute_agent_minimal_output(self, agent, prompt: str, *, prefer_run: bool):
+        """Run the agent for quiet/silent/json modes without Rich errors on stdout."""
+        try:
+            from praisonaiagents.main import suppress_agent_display_errors
+        except ImportError:
+            suppress_agent_display_errors = None
+
+        if self._cli_autonomy_active() or not prefer_run:
+            method = "start" if hasattr(agent, "start") else "chat"
+        elif hasattr(agent, "run"):
+            method = "run"
+        elif hasattr(agent, "chat"):
+            method = "chat"
+        else:
+            method = "start"
+
+        if suppress_agent_display_errors is not None:
+            with suppress_agent_display_errors(True):
+                return self._execute_agent_with_budget_handling(agent, method, prompt)
+        return self._execute_agent_with_budget_handling(agent, method, prompt)
+
+    def _wants_minimal_cli_output(self) -> bool:
+        """True when CLI info banners and Rich errors should stay off stdout."""
+        try:
+            mode = self._resolve_display_mode()
+        except Exception:
+            return False
+        return mode in ("quiet", "silent", "json", "jsonl")
+
     def _resolve_display_mode(self):
         """Map CLI flags to a display mode string.
         
@@ -2584,7 +2620,10 @@ class PraisonAI:
                 ui_name="Agents Dashboard"
             )
         except ImportError:
-            print("ERROR: PraisonAI UI (aiui) is not installed. Please install it with 'pip install \"praisonai\\[ui]\"' to use the agents dashboard.")
+            print(
+                'ERROR: PraisonAI UI is not installed. '
+                'Install with: pip install "praisonai\\[ui]"'
+            )
 
     def handle_memory_command(self, *args, **kwargs):
         from praisonai_code._wrapper_bridge import import_wrapper_module

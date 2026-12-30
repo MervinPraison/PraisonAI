@@ -23,7 +23,7 @@ try:
     
     print(f"Query: 'Python programming'")
     print(f"Reranked results:")
-    for r in results:
+    for r in results.results:
         print(f"  Score {r.get('relevance_score', 0):.4f}: {r.get('document', {}).get('text', '')[:50]}")
 except Exception as e:
     print(f"Note: Reranking requires Cohere API key")

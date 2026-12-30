@@ -11,6 +11,7 @@ from typing import Optional
 
 from praisonaiagents.gateway.protocols import (
     AuthMode,
+    FatalConfigError,
     is_loopback,
     resolve_auth_mode,
     is_weak_secret,
@@ -22,9 +23,11 @@ from praisonaiagents.gateway.config import GatewayConfig
 logger = logging.getLogger(__name__)
 
 
-class GatewayStartupError(Exception):
-    """Raised when gateway cannot start due to security configuration."""
-    pass
+class GatewayStartupError(FatalConfigError):
+    """Raised when gateway cannot start due to security configuration.
+
+    A restart does not help, so the process ends with the exit code that says so.
+    """
 
 
 def assert_external_bind_safe(config: GatewayConfig) -> None:

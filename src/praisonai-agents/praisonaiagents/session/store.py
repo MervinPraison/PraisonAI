@@ -574,10 +574,46 @@ class SessionData:
         """
         return self._working_history_with_start(max_messages)[0]
 
+    @staticmethod
+    def _group_tool_results(messages):
+        """Put each first matching result beside its call in the model view."""
+        pending = {}
+        results = {}
+        linked = set()
+        moved = False
+        for index, row in enumerate(messages):
+            if row.role == "assistant" and row.tool_calls:
+                for call in row.tool_calls:
+                    if isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]:
+                        pending[call["id"]] = index
+            elif row.role == "tool" and isinstance(row.tool_call_id, str) and row.tool_call_id in pending:
+                caller = pending.pop(row.tool_call_id)
+                siblings = results.setdefault(caller, [])
+                moved |= index != caller + len(siblings) + 1
+                siblings.append(row)
+                linked.add(index)
+        if not moved:
+            return messages
+
+        grouped = []
+        for index, row in enumerate(messages):
+            if index not in linked:
+                grouped.append(row)
+                grouped.extend(results.get(index, ()))
+        return grouped
+
+    def _recent_working_rows(self, messages, limit):
+        grouped = self._group_tool_results(messages)
+        recent, start = self._recent_conversation(grouped, limit)
+        if grouped is not messages and recent:
+            # Checkpoint validation still uses the first retained raw row.
+            start = next(i for i, row in enumerate(messages) if row is recent[0])
+        return recent, start
+
     def _working_history_with_start(self, max_messages):
         checkpoint = self.last_compaction
         if checkpoint is None:
-            recent, start = self._recent_conversation(self.messages, max_messages)
+            recent, start = self._recent_working_rows(self.messages, max_messages)
             return [m.to_llm_message() for m in recent], start
 
         index = max(0, min(checkpoint.message_index, len(self.messages)))
@@ -585,10 +621,12 @@ class SessionData:
         tail, start = self.messages[index:], index
         if max_messages and 1 + len(systems) + len(tail) > max_messages:
             budget = max(0, max_messages - 1)  # reserve the summary
-            tail, start = self._recent_conversation(tail, budget) if budget else ([], len(tail))
+            tail, start = self._recent_working_rows(tail, budget) if budget else ([], len(tail))
             start += index
             remaining = budget - sum(m.role != "tool" and not m.tool_calls for m in tail)
             systems = systems[-remaining:] if remaining else []
+        else:
+            tail = self._group_tool_results(tail)
         history = [m.to_llm_message() for m in systems]
         history.append(checkpoint.as_message())
         history.extend(m.to_llm_message() for m in tail)
@@ -1531,14 +1569,15 @@ class DefaultSessionStore:
 
     def _on_write_failure(
         self, session_id: str, messages: List["SessionMessage"], error: str
-    ) -> None:
+    ) -> bool:
         """Spill salvage + fire the observability hook on a durable-write failure."""
         if not messages:
-            return
+            return False
         spill_path = self._spill(session_id, messages)
         self._fire_persist_failed_hook(
             session_id, messages[-1], error, spill_path
         )
+        return spill_path is not None
 
     def _spill_files(self, session_id: str) -> List[str]:
         """Paths of spill files that may belong to a session, oldest first."""
@@ -1683,7 +1722,8 @@ class DefaultSessionStore:
         """
         recovered = self._collect_spill(session_id, session)
         for _, messages in recovered:
-            session.messages.extend(messages)
+            for message in messages:
+                self._append_session_message(session, message)
         return recovered
 
     def _settle_spill(
@@ -1861,7 +1901,7 @@ class DefaultSessionStore:
 
             # Add message, after any turn that an earlier failure spilled
             recovered = self._fold_spill(session_id, session)
-            session.messages.append(message)
+            self._append_session_message(session, message)
             session.updated_at = datetime.now(timezone.utc).isoformat()
             
             # Apply retention policy to the active window (Issue #2709)
@@ -1904,10 +1944,55 @@ class DefaultSessionStore:
             for index, message in enumerate(messages)
         ]
 
+        if messages and "_staged_at" in messages[0]:
+            # A shared wake can finish while this prompt is awaiting its reply.
+            prompt = rows[0]
+            prompt.timestamp = messages[0]["_staged_at"] or now
+
+            def insert_prompt(session: SessionData) -> None:
+                index = len(session.messages)
+                while index and session.messages[index - 1].timestamp > prompt.timestamp:
+                    if (session.messages[index - 1].metadata or {}).get("compaction"):
+                        break  # the synthetic retention summary must stay first
+                    index -= 1
+                # A concurrent writer may have completed a tool exchange since staging.
+                while index < len(session.messages) and session.messages[index].role == "tool":
+                    index += 1
+                if session.last_compaction and index < session.last_compaction.message_index:
+                    # The summary never saw this prompt. Resume from the transcript instead.
+                    session.last_compaction = None
+                session.messages.insert(index, prompt)
+                session.messages.extend(rows[1:])
+                self._merge_metadata(session, metadata)
+
+            if not self._modify_session_locked(session_id, insert_prompt, error_label="save session turn"):
+                # A durable spill will be replayed on load. Count it for
+                # auto-save so it does not enqueue the same exchange twice.
+                return self._on_write_failure(session_id, rows, "could not save session turn")
+            self._mirror_append(session_id, rows)
+            return True
         # The caller adds a refused batch again one by one, and each of those is
         # salvaged on its own; a spill of the batch as well would repeat them.
         return self._append_rows(
             session_id, rows, metadata, error_label="add messages to session", salvage=False)
+
+    @staticmethod
+    def _append_session_message(session: SessionData, message: SessionMessage) -> None:
+        """Keep arrival order and invalidate a checkpoint hiding a newly completed call."""
+        checkpoint = session.last_compaction
+        if checkpoint and message.role == "tool" and (call_id := message.tool_call_id):
+            for index in range(len(session.messages) - 1, -1, -1):
+                row = session.messages[index]
+                if row.role == "tool" and row.tool_call_id == call_id:
+                    break  # a deferred update follows an already recorded result
+                if row.role == "assistant" and any(
+                    call.get("id") == call_id for call in row.tool_calls or ()
+                    if isinstance(call, dict)
+                ):
+                    if index < checkpoint.message_index:
+                        session.last_compaction = None
+                    break
+        session.messages.append(message)
 
     def _append_rows(
         self, session_id: str, rows: List["SessionMessage"],
@@ -1919,7 +2004,8 @@ class DefaultSessionStore:
         False. An exception is left to the caller, which may retry.
         """
         def _apply(session: SessionData) -> None:
-            session.messages.extend(rows)
+            for row in rows:
+                self._append_session_message(session, row)
             self._merge_metadata(session, metadata or {})
 
         if not self._modify_session_locked(session_id, _apply, error_label=error_label):
