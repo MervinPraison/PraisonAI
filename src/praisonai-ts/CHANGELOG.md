@@ -51,6 +51,8 @@ What changed in each release of the `praisonai` npm package.
 - The webhook listener of `N8NIntegration` answers `{}` when the handler returns nothing. The body was empty, which is no JSON.
 - `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
   without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
+- `createMCPSecurity({ apiKeys })` with a list that has no key in it, such as `[process.env.MCP_KEY ?? '']` without the
+  variable, refuses every request and says so in a warning. For a server without keys, leave `apiKeys` out.
 - `builtinTools.readFile` does not read a file that can hold keys or passwords by its name, such as `.env`, also
   through a link, and `builtinTools.grepFiles` leaves such files out and names them in `skipped`. Your own code can
   pass `{ allowSecretFiles: true }` as the last value: `readFile('.env', { allowSecretFiles: true })`.

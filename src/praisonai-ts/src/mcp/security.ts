@@ -6,6 +6,7 @@
 
 import { tokenMatches } from '../utils/bind-guard';
 import { setHidden } from '../utils/hidden';
+import { Logger } from '../utils/logger';
 import { randomUUID } from '../utils/uuid';
 
 /**
@@ -99,7 +100,8 @@ export interface MCPSecurityConfig {
     /**
      * Keys that callers may use. Every request needs one, unless a policy of the
      * type `authenticate` or `authentication` says who may call: `api-key` and
-     * `bearer` policies without their own `validate` accept these keys.
+     * `bearer` policies without their own `validate` accept these keys. Empty texts
+     * are no keys: a list with nothing else in it, or an empty one, refuses everyone.
      */
     apiKeys?: string[];
     logging?: boolean;
@@ -138,12 +140,15 @@ export class MCPSecurity {
 
     constructor(config?: MCPSecurityConfig) {
         this.id = randomUUID();
-        setHidden(this, { apiKeys: new Set(config?.apiKeys ?? []) });
-        this.usesKeys = this.apiKeys.size > 0;
+        setHidden(this, { apiKeys: new Set((config?.apiKeys ?? []).filter(key => typeof key === 'string' && key.trim())) });
+        this.usesKeys = Array.isArray(config?.apiKeys);
         this.onViolation = config?.onViolation;
         this.rateLimits = new Map();
         this.logging = config?.logging ?? false;
         for (const policy of config?.policies ?? []) this.addPolicy(policy);
+        if (this.asksForKey && this.apiKeys.size === 0) {
+            Logger.warnAlways('MCP security: `apiKeys` has no key in it, so every request is refused. Is the variable that holds the key set? Leave `apiKeys` out for a server without keys.');
+        }
     }
 
     /**
