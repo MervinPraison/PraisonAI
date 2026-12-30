@@ -1121,7 +1121,7 @@ class ToolExecutionMixin:
         return None
 
     def _tool_stream_event(self, event_type, function_name, arguments,
-                           tool_call_id, result=None, duration_ms=None):
+                           tool_call_id, result=None, duration_ms=None, *, error=None):
         """Build the same tool lifecycle event for sync and async consumers."""
         from ..streaming.events import StreamEvent, StreamEventType
         tool_call = {"name": function_name, "arguments": arguments, "id": tool_call_id}
@@ -1132,6 +1132,7 @@ class ToolExecutionMixin:
             type=event_type,
             tool_call=tool_call,
             agent_id=self.name,
+            error=error,
             metadata={"duration_ms": duration_ms} if duration_ms is not None else None,
         )
 
@@ -2764,7 +2765,7 @@ class ToolExecutionMixin:
             if not _stream_closed and _stream_emitter is not None and _stream_emitter.has_callbacks:
                 _stream_emitter.emit(self._tool_stream_event(
                     StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
-                    duration_ms=_duration_ms,
+                    duration_ms=_duration_ms, error="Tool execution failed",
                 ))
             
             # Wrap the exception if it's not already a ToolExecutionError

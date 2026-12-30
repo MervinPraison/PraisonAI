@@ -2183,7 +2183,7 @@ Write the complete compiled report:"""
                 try:
                     await _stream_emitter.emit_async(self._tool_stream_event(
                         StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
-                        duration_ms=_duration_ms,
+                        duration_ms=_duration_ms, error="Tool execution failed",
                     ))
                 except asyncio.CancelledError:
                     # A second cancellation during notification must not replace the original.

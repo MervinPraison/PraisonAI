@@ -14,6 +14,7 @@ from praisonaiagents.config.feature_configs import ExecutionConfig
 from praisonaiagents.errors import ToolExecutionError
 from praisonaiagents.model_harness import ScriptedModel
 from praisonaiagents.streaming.events import StreamEventType
+from praisonaiagents.streaming.progress import STATE_DONE, STATE_ERROR, merge_progress_line
 
 
 @pytest.fixture(autouse=True)
@@ -50,8 +51,7 @@ def test_halted_tool_call_gets_tool_call_end(clock, use_async):
     agent = Agent(name="coder", instructions="Run the tests.", llm=model, tools=[run_tests],
                   output="silent", execution=ExecutionConfig(max_execution_time=60))
     events = []
-    agent.stream_emitter.add_callback(lambda ev: events.append(ev.type) if ev.type in (
-        StreamEventType.TOOL_CALL_START, StreamEventType.TOOL_CALL_END) else None)
+    agent.stream_emitter.add_callback(events.append)
 
     with pytest.raises(ToolExecutionError, match="Turn time limit exceeded"):
         if use_async:
@@ -59,6 +59,16 @@ def test_halted_tool_call_gets_tool_call_end(clock, use_async):
         else:
             agent.chat("Run both suites")
 
-    assert events.count(StreamEventType.TOOL_CALL_START) == 2
-    assert events.count(StreamEventType.TOOL_CALL_END) == 2
-    assert events[-1] is StreamEventType.TOOL_CALL_END
+    starts = [event for event in events if event.type is StreamEventType.TOOL_CALL_START]
+    ends = [event for event in events if event.type is StreamEventType.TOOL_CALL_END]
+    assert len(starts) == len(ends) == 2
+    assert [event.tool_call["id"] for event in starts] == [event.tool_call["id"] for event in ends]
+    assert ends[0].error is None
+    assert ends[1].error
+    assert ends[1].tool_call["result"] is None
+
+    lines = []
+    for event in events:
+        lines = merge_progress_line(lines, event)
+    states = {line.id: line.state for line in lines}
+    assert [states[event.tool_call["id"]] for event in ends] == [STATE_DONE, STATE_ERROR]
