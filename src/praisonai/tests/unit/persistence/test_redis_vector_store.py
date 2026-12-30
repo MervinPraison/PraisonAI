@@ -38,6 +38,7 @@ class _Redis:
     """Hashes in memory. Doubles as its own pipeline and search object."""
 
     def __init__(self, **kwargs):
+        self.options = kwargs
         self.hashes = {}
 
     def ping(self):
@@ -80,7 +81,7 @@ def _install(monkeypatch, definition_module):
     for name in names[:3]:
         modules[name].__path__ = []
     modules["redis"].Redis = _Redis
-    modules["redis"].from_url = lambda url, **kwargs: _Redis()
+    modules["redis"].from_url = lambda url, **kwargs: _Redis(**kwargs)
     field = modules["redis.commands.search.field"]
     field.VectorField = field.TextField = field.NumericField = lambda *args: args
     modules["redis.commands.search.query"].Query = _Query
@@ -127,6 +128,15 @@ def test_search_returns_the_id_that_was_saved(store):
     (found,) = store.search("docs", [1.0, 0.0], limit=1)
     assert found.id == "file:0"
     assert store.get("docs", [found.id])[0].content == "text 0"
+
+
+@pytest.mark.parametrize("address", [{"url": "redis://localhost"}, {"host": "localhost"}], ids=["url", "host"])
+def test_the_connection_uses_resp2(monkeypatch, address):
+    """redis 8.0 finds no rows in a RESP3 search reply that is not decoded."""
+    _install(monkeypatch, "index_definition")
+    from praisonai.persistence.knowledge.redis_vector import RedisVectorKnowledgeStore
+
+    assert RedisVectorKnowledgeStore(**address)._client.options["protocol"] == 2
 
 
 def test_a_missing_client_says_what_to_install(monkeypatch):

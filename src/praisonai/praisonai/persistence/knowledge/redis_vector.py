@@ -64,12 +64,13 @@ class RedisVectorKnowledgeStore(KnowledgeStore):
         
         self.prefix = prefix
         
+        # redis 8.0 speaks RESP3 by default and then finds no rows in a search
+        # reply that is not decoded; RESP2 is read by every version.
+        options = {"decode_responses": False, "protocol": 2}
         if url:
-            self._client = redis.from_url(url, decode_responses=False)
+            self._client = redis.from_url(url, **options)
         else:
-            self._client = redis.Redis(
-                host=host, port=port, password=password, decode_responses=False
-            )
+            self._client = redis.Redis(host=host, port=port, password=password, **options)
         
         self._client.ping()
         logger.info(f"Connected to Redis at {url or f'{host}:{port}'}")
