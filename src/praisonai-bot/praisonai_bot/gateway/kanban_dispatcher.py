@@ -15,6 +15,7 @@ import signal
 import subprocess
 import threading
 import time
+import weakref
 from typing import Dict, Any, List, Optional
 
 from .._guarded_subprocess import _kill_process_group, run_guarded
@@ -219,11 +220,11 @@ class KanbanDispatcher:
         # parent advances its children to 'ready' on the next tick.
         self._promote_ready(store)
         
-        # Check how many slots we have available
         if _new_work_is_paused():
             logger.info("Kanban tasks are waiting: the operator has paused new work")
             return 0
 
+        # Check how many slots we have available
         available_slots = self.max_concurrent - len(self.running_tasks)
         if available_slots <= 0:
             logger.debug(f"No available slots (running: {len(self.running_tasks)})")
@@ -1222,13 +1223,18 @@ def _wait_quiet(process: subprocess.Popen, timeout: float) -> None:
 
 # Global dispatcher management functions
 
-_emergency_stop: Optional[Any] = None
+# The pause of each gateway in this process, for as long as that gateway holds it.
+_emergency_stops: "weakref.WeakSet[Any]" = weakref.WeakSet()
 
 
-def set_emergency_stop(estop: Optional[Any]) -> None:
-    """Use the gateway's pause (``gateway.control``) for the kanban tasks too."""
-    global _emergency_stop
-    _emergency_stop = estop
+def add_emergency_stop(estop: Any) -> None:
+    """Hold kanban tasks too while this gateway's pause is on."""
+    _emergency_stops.add(estop)
+
+
+def remove_emergency_stop(estop: Any) -> None:
+    """Forget the pause of a gateway that no longer uses it."""
+    _emergency_stops.discard(estop)
 
 
 def _new_work_is_paused() -> bool:
@@ -1237,7 +1243,7 @@ def _new_work_is_paused() -> bool:
     A dispatcher in another process than the gateway reads the same pause file
     from ``PRAISONAI_KANBAN_PAUSE_FILE``.
     """
-    if _emergency_stop is not None and _emergency_stop.is_engaged():
+    if any(estop.is_engaged() for estop in list(_emergency_stops)):
         return True
     path = os.environ.get('PRAISONAI_KANBAN_PAUSE_FILE', '').strip()
     if not path:

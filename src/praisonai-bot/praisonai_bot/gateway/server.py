@@ -12428,16 +12428,19 @@ class WebSocketGateway:
         The admission gate asks it before each WebSocket, HTTP, MCP, hook and
         channel turn; the schedule loop and the kanban dispatcher ask it too.
         """
+        from ..bots._admission import build_admission_gate
+        from .kanban_dispatcher import add_emergency_stop, remove_emergency_stop
+
+        if getattr(self, "_estop", None) is not None:
+            remove_emergency_stop(self._estop)
         control = getattr(self.config, "control", None)
         if not getattr(control, "enabled", False):
             self._estop = None
             return
-        from ..bots._admission import build_admission_gate
-        from .kanban_dispatcher import set_emergency_stop
 
         self._estop = control.to_estop()
         self._admission_gate = build_admission_gate(estop=self._estop)
-        set_emergency_stop(self._estop)
+        add_emergency_stop(self._estop)
 
     def _stamp_admission_gate(self, bot: Any) -> None:
         """Share the gateway-wide admission gate with a channel bot (Issue #2454).
@@ -15743,6 +15746,8 @@ class WebSocketGateway:
 
             control = gw_cfg["control"]
             try:
+                if not isinstance(control, dict):
+                    raise ValueError("expected 'backend' and 'path', such as {backend: file, path: ...}")
                 # A misspelt key would leave the operator without the pause.
                 if unknown := [k for k in control if k not in ("backend", "path")]:
                     raise ValueError(f"unknown key {unknown[0]!r}; expected 'backend' and 'path'")

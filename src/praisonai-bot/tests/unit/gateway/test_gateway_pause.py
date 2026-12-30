@@ -1,6 +1,7 @@
 """``gateway.control`` holds new work on every route; running turns finish."""
 
 import asyncio
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -36,7 +37,7 @@ def paused_file(monkeypatch, tmp_path):
     for name in ("HOME", "USERPROFILE", "PRAISONAI_HOME", "GATEWAY_AUTH_TOKEN"):
         monkeypatch.setenv(name, str(tmp_path))
     monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
-    monkeypatch.setattr(kanban_dispatcher, "_emergency_stop", None)
+    monkeypatch.setattr(kanban_dispatcher, "_emergency_stops", weakref.WeakSet())
     return tmp_path / "gateway.pause"
 
 
@@ -120,9 +121,8 @@ def test_kanban_tasks_stay_ready_while_paused(paused_file, monkeypatch, from_env
     if from_env:  # a dispatcher in another process than the gateway
         monkeypatch.setenv("PRAISONAI_KANBAN_PAUSE_FILE", str(paused_file))
     else:
-        kanban_dispatcher.set_emergency_stop(
-            EmergencyStopConfig(backend="file", path=str(paused_file)).to_estop()
-        )
+        estop = EmergencyStopConfig(backend="file", path=str(paused_file)).to_estop()
+        kanban_dispatcher.add_emergency_stop(estop)
     dispatcher, asked = kanban_dispatcher.KanbanDispatcher(), []
     store = SimpleNamespace(list_tasks=lambda query: asked.append(query) or [])
     monkeypatch.setattr(dispatcher, "_get_kanban_store", lambda: store)
@@ -135,6 +135,21 @@ def test_kanban_tasks_stay_ready_while_paused(paused_file, monkeypatch, from_env
     paused_file.unlink()
     asyncio.run(dispatcher.dispatch_once())
     assert asked == [{"status": "ready"}]
+
+
+def test_each_gateway_holds_kanban_tasks_with_its_own_pause(gateway, paused_file, tmp_path):
+    def gateway_with(control):
+        return WebSocketGateway(config=GatewayConfig(control=control, session_config=SessionConfig(persist=False)))
+
+    other = gateway_with(EmergencyStopConfig(backend="file", path=str(tmp_path / "other.pause")))
+    gateway_with(EmergencyStopConfig())  # one without a pause lifts none
+    paused_file.touch()
+    assert kanban_dispatcher._new_work_is_paused()  # not only the last gateway counts
+    gateway.config.control = EmergencyStopConfig()
+    gateway._configure_emergency_stop()
+    assert not kanban_dispatcher._new_work_is_paused()
+    other._estop.engage()
+    assert kanban_dispatcher._new_work_is_paused()
 
 
 def test_a_running_turn_finishes_and_a_queued_one_is_refused(paused_file):
