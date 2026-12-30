@@ -8,6 +8,7 @@ import contextvars
 import inspect
 import json
 import logging
+import re
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
@@ -119,13 +120,48 @@ def _declared_restart_safe(
     return _normalize_restart_safe(declared)
 
 
+_READING_VERBS = frozenset({
+    "get", "list", "search", "read", "find", "fetch", "show", "view", "lookup", "describe", "count", "grep", "glob",
+})
+# ``find_and_pay`` and ``search_replace`` do more than their first word says.
+_SECOND_STEP_WORDS = frozenset({"and", "or", "then", "replace"})
+# Tools shipped with PraisonAI that only read, though their names do not start with it.
+_BUILTIN_READERS = frozenset({
+    "code_read_file", "code_list_files", "todo_list", "schedule_list", "smtp_read_inbox", "gateway_status",
+    "analyze_code", "lint_code", "disassemble_code", "ast_grep_scan", "duckduckgo", "tavily", "exa", "searxng", "ydc",
+    "crawl_web", "web_crawl", "crawl4ai", "scrape_page", "extract_text", "extract_links",
+    "tavily_extract", "tavily_map", "exa_search_contents", "exa_find_similar", "exa_answer", "ydc_contents", "ydc_news",
+    "jira_get_issue_info", "jira_search_issues", "lsp_definition", "lsp_references", "lsp_hover",
+    "lsp_document_symbols", "lsp_workspace_symbols", "lsp_implementations", "lsp_incoming_calls", "lsp_outgoing_calls",
+})
+
+
+def _name_only_reads(function_name: str, agent: Any = None) -> bool:
+    """Whether the name says that the tool only reads: ``get_order``, ``listFiles``, ``web_search``.
+
+    Any other name counts as one that may act, also a word nobody listed: ``charge_card``, ``pay``.
+    """
+    from .tool_execution import ToolExecutionMixin, _server_names
+
+    # An MCP server's prefix says nothing about what its tool does.
+    name = next(iter(_server_names(agent, function_name)), function_name)
+    if name in _BUILTIN_READERS:
+        return True
+    words = [w.lower() for w in re.split(r"[\W_]+|(?<=[a-z0-9])(?=[A-Z])", name) if w]
+    return (
+        bool(words)
+        and (words[0] in _READING_VERBS or words[-1] == "search")
+        and _SECOND_STEP_WORDS.isdisjoint(words)
+        and ToolExecutionMixin._is_read_only_tool(name)
+    )
+
+
 def _is_restart_safe(function_name: str, executor: Optional[Callable] = None) -> bool:
     """Resolve whether a tool is safe to re-run for an in-flight durable resume.
 
-    An explicit ``restart_safe`` declaration on the tool contract wins. When the
-    tool is undeclared (or cannot be resolved), fall back to the read-only name
-    heuristic and, ultimately, fail closed — an effectful/unknown tool is *not*
-    replayed so a missing declaration never causes a duplicated side effect.
+    An explicit ``restart_safe`` declaration on the tool contract wins. An
+    undeclared (or unresolved) tool is re-run only when its name clearly reads,
+    so a missing declaration never causes a duplicated side effect.
     """
     if not function_name:
         return False
@@ -133,9 +169,7 @@ def _is_restart_safe(function_name: str, executor: Optional[Callable] = None) ->
     if declared is not None:
         return declared
     try:
-        from .tool_execution import ToolExecutionMixin
-
-        return bool(ToolExecutionMixin._is_read_only_tool(function_name))
+        return _name_only_reads(function_name, getattr(executor, "__self__", None))
     except Exception:  # pragma: no cover - heuristic import is best-effort
         return False
 
