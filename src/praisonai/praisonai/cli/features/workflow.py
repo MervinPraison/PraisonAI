@@ -464,7 +464,7 @@ Example:
                 workflow_type = raw_data.get("type")
                 # Security: Block job/hybrid workflows unless explicitly allowed
                 if workflow_type in ("job", "hybrid"):
-                    if os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
+                    if "--dry-run" not in args and os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
                         self.print_status(
                             "Security: Job/hybrid workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true", 
                             "error"

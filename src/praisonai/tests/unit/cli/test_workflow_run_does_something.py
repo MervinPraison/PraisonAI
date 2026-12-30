@@ -263,3 +263,29 @@ def test_continue_on_error_keeps_running_later_successes(workflow, monkeypatch, 
     assert code == 1 and "workflow failed" in out.lower()
     expected = ["second", "third"] if first_failure == "condition" else ["first", "second", "third"]
     assert dispatched == expected
+
+
+@pytest.mark.parametrize("kind", ["job", "hybrid"])
+def test_a_preview_needs_no_permission(workflow, tmp_path, monkeypatch, kind):
+    monkeypatch.delenv("PRAISONAI_ALLOW_JOB_WORKFLOWS")
+    code, out = workflow(f"type: {kind}\nsteps:\n  - run: mkdir made\n", "--dry-run")
+    assert code == 0 and "1 steps planned" in out
+    assert not (tmp_path / "made").exists()
+
+
+@pytest.mark.parametrize("command, status", [("echo ok", "completed"), ("mkdir no/such/parent", "failed")])
+def test_a_saved_job_run_has_its_outcome(workflow, monkeypatch, command, status):
+    import contextlib
+    from types import SimpleNamespace
+
+    seen = []
+
+    @contextlib.contextmanager
+    def record(run_id, **_):
+        run = SimpleNamespace(status="completed")
+        yield run
+        seen.append(run.status)
+
+    monkeypatch.setattr("praisonai.replay.recorder.record", record)
+    workflow(f"type: job\nsteps:\n  - run: {command}\n", "--save")
+    assert seen == [status]

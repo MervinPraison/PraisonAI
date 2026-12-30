@@ -365,14 +365,10 @@ def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict 
         import uuid
         
         raw = _load_raw_yaml(yaml_file)
-        if raw.get("type") in ("job", "hybrid"):
-            # Shell, Python and action steps have their own executor.
-            if not raw.get("steps"):
-                print(_no_steps_error(yaml_file, raw))
-                return 1
-            from ..features.workflow import WorkflowHandler
-            outcome = WorkflowHandler().action_run(action_args)
-            return 0 if outcome and outcome.get("ok") else 1
+        is_job = raw.get("type") in ("job", "hybrid")
+        if is_job and not raw.get("steps"):
+            print(_no_steps_error(yaml_file, raw))
+            return 1
 
         console = Console()
         manager = WorkflowManager()
@@ -419,6 +415,14 @@ def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict 
                 import logging
                 logging.warning(f"Failed to initialize trace writer: {e}")
         
+        if is_job:
+            # Shell, Python and action steps have their own executor.
+            from ..features.workflow import WorkflowHandler
+            outcome = WorkflowHandler().action_run(action_args)
+            ok = bool(outcome and outcome.get("ok"))
+            _finish_replay(failed=not ok)
+            return 0 if ok else 1
+
         print(f"[bold cyan]Running YAML workflow: {yaml_file}[/bold cyan]")
         if parsed_vars:
             print(f"[cyan]Variables: {parsed_vars}[/cyan]")
