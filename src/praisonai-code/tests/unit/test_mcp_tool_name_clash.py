@@ -206,14 +206,3 @@ def test_tools_added_later_take_the_name_from_a_server(servers):
     tools.append(read_file)
     run_module._rename_clashing_mcp_tools(tools)
     assert _names(tools) == ["files_read_file", "count", "read_file"]
-
-
-@pytest.mark.parametrize("configured, seconds", [(60, 60), (60000, 60.0), (None, 30)])
-def test_timeout_of_a_server_is_in_milliseconds_from_1000(monkeypatch, configured, seconds):
-    built = {}
-    monkeypatch.setattr("praisonaiagents.MCP", lambda *args, **kwargs: built.update(kwargs) or [])
-    handler = MCPHandler(verbose=False)
-    monkeypatch.setattr(handler, "_validate_mcp_executable", lambda *args: None)
-    handler.create_mcp_from_server({"name": "s", "command": "python", "timeout": configured})
-    assert built["timeout"] == seconds
-

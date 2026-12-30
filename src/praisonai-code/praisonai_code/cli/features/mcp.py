@@ -252,11 +252,10 @@ class MCPHandler(FlagHandler):
         from praisonaiagents import MCP
 
         entry = dict(server)
-        # ``build_mcp`` reads 1000 or more as milliseconds (the config schema) and
-        # less as seconds (what ``mcp import`` saves).
+        # Per-server timeout in the config schema is in milliseconds; MCP takes seconds.
         server_timeout = server.get("timeout")
         if isinstance(server_timeout, (int, float)) and server_timeout > 0:
-            timeout = server_timeout
+            timeout = max(1, int(server_timeout / 1000))
         entry["timeout"] = timeout
 
         try:
