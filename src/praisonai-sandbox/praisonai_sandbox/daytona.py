@@ -41,6 +41,9 @@ class DaytonaSandbox:
         memory_mb: Optional[int] = None,
     ):
         self.config = config or SandboxConfig(sandbox_type="daytona")
+        from ._enforce import require_remote_enforceable
+
+        require_remote_enforceable("DaytonaSandbox", self.config)
         limits = self.config.resource_limits
 
         if image is not None:

@@ -16,6 +16,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Union
 
 from praisonaiagents.sandbox import (
+    SandboxConfig,
     SandboxResult,
     SandboxStatus,
     ResourceLimits,
@@ -53,6 +54,7 @@ class SSHSandbox:
         password: Optional[str] = None,
         working_dir: str = "/tmp/praisonai",
         timeout: int = 300,
+        config: Optional[SandboxConfig] = None,
     ):
         """Initialize the SSH sandbox.
         
@@ -64,7 +66,12 @@ class SSHSandbox:
             password: SSH password (if not using key)
             working_dir: Working directory on remote host
             timeout: Connection timeout in seconds
+            config: Only its security policy is read: nothing on the remote host
+                applies it, so a policy with limits is refused here
         """
+        from ._enforce import require_remote_enforceable
+
+        require_remote_enforceable("SSHSandbox", config)
         self.host = host
         self.user = user
         self.port = port
