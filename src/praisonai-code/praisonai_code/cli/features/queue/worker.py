@@ -273,7 +273,6 @@ class WorkerPool:
                 # Check for cancellation
                 if self.scheduler.is_cancelled(run.run_id):
                     logger.debug(f"Run {run.run_id} cancelled during execution")
-                    self.scheduler.clear_cancel_token(run.run_id)
                     return
 
                 # Check for pause
@@ -337,11 +336,10 @@ class WorkerPool:
             raise
             
         except Exception as e:
+            if await self.scheduler.fail(run.run_id, str(e)) is None:
+                return  # Cancellation already made the run terminal.
+
             logger.error(f"Run {run.run_id} failed: {e}", exc_info=True)
-            
-            # Mark as failed
-            failed_run = await self.scheduler.fail(run.run_id, str(e))
-            
             if self.on_error:
                 try:
                     await self.on_error(run.run_id, e)
@@ -349,7 +347,7 @@ class WorkerPool:
                     logger.error(f"Error in error callback: {callback_error}")
                     
         finally:
-            # Cleanup buffer
+            self.scheduler.clear_cancel_token(run.run_id)
             self._stream_buffers.pop(run.run_id, None)
     
     async def _stream_agent(self, agent, input_content: str):

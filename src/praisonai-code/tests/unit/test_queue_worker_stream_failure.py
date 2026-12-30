@@ -14,6 +14,7 @@ def queue_worker(monkeypatch):
 
     requests = SimpleNamespace(
         fail=AsyncMock(), complete=AsyncMock(), is_cancelled=Mock(return_value=False),
+        clear_cancel_token=Mock(),
     )
     agent = SimpleNamespace(chat=Mock(return_value='another call'), stream=False)
     monkeypatch.setattr(praisonaiagents, 'Agent', lambda **kwargs: agent)
@@ -65,3 +66,68 @@ async def test_unavailable_stream_uses_async_chat_once(queue_worker):
         run.run_id, output='answer', metrics={'chunks': 1, 'output_length': 6},
     )
     worker.scheduler.fail.assert_not_awaited()
+
+
+async def test_cancellation_suppresses_late_provider_failure(monkeypatch):
+    import asyncio
+
+    import praisonaiagents
+    from praisonai_code.cli.features import _approval_bridge
+    from praisonai_code.cli.features.queue.models import QueuedRun, RunState
+    from praisonai_code.cli.features.queue.scheduler import QueueScheduler
+    from praisonai_code.cli.features.queue.worker import WorkerPool
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def provider(_prompt):
+        started.set()
+        if await release.wait():
+            raise RuntimeError('Synthetic provider failure after cancellation')
+        yield 'answer'
+
+    monkeypatch.setattr(praisonaiagents, 'Agent', lambda **kwargs: SimpleNamespace(astream=provider))
+    monkeypatch.setattr(_approval_bridge, 'attach_file_permissions', lambda *args: None)
+    scheduler = QueueScheduler()
+    run = QueuedRun(input_content='Hello')
+    await scheduler.submit(run)
+    assert await scheduler.next() is run
+    worker = WorkerPool(scheduler, on_error=AsyncMock(), on_complete=AsyncMock(), on_output=AsyncMock())
+
+    task = asyncio.create_task(worker._execute_run(run, worker_id=0))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert await scheduler.cancel(run.run_id)
+        assert scheduler.is_cancelled(run.run_id)
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=2)
+
+    assert run.state is RunState.CANCELLED
+    worker.on_error.assert_not_awaited()
+    worker.on_complete.assert_not_awaited()
+    worker.on_output.assert_not_awaited()
+    assert not scheduler.is_cancelled(run.run_id)
+
+
+async def test_cancellation_before_execution_clears_worker_token(monkeypatch):
+    import praisonaiagents
+    from praisonai_code.cli.features import _approval_bridge
+    from praisonai_code.cli.features.queue.models import QueuedRun, RunState
+    from praisonai_code.cli.features.queue.scheduler import QueueScheduler
+    from praisonai_code.cli.features.queue.worker import WorkerPool
+
+    agent = SimpleNamespace(achat=AsyncMock())
+    monkeypatch.setattr(praisonaiagents, 'Agent', lambda **kwargs: agent)
+    monkeypatch.setattr(_approval_bridge, 'attach_file_permissions', lambda *args: None)
+    scheduler = QueueScheduler()
+    run = QueuedRun(input_content='Hello')
+    await scheduler.submit(run)
+    assert await scheduler.next() is run
+    assert await scheduler.cancel(run.run_id)
+
+    await WorkerPool(scheduler)._execute_run(run, worker_id=0)
+
+    assert run.state is RunState.CANCELLED
+    agent.achat.assert_not_awaited()
+    assert not scheduler.is_cancelled(run.run_id)
