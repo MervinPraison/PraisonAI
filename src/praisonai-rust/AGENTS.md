@@ -1022,7 +1022,7 @@ What works is in the module table in section 3.1. Known gaps:
 | `PRAISONAI_JOBS_API_KEY` | CLI only: key for `jobs` | - |
 | `RUST_LOG` | CLI log filter; logs go to stderr | `warn`, or debug for this project with `-v` |
 
-The model is set in code. The CLI takes it from `--model`, from the agent in the workflow file, or from `[defaults]` in the PraisonAI config file, in this order. A `base_url` there comes before `OPENAI_BASE_URL` and is for every model, those of `--model` included. Only the CLI reads that file for models.
+The model is set in code. The CLI takes it from the agent in the workflow file, from `--model`, or from `[defaults]` in the PraisonAI config file, in this order. A `base_url` there comes before `OPENAI_BASE_URL` and is for every model, those of `--model` included. Only the CLI reads that file for models.
 
 ---
 
