@@ -883,15 +883,23 @@ def _with_additional_context(result: Any, context: str) -> Any:
     return {"value": result, "_additional_context": context}
 
 
-def _with_text(result: Any, text: str) -> Any:
-    """``text`` in place of a result that was too long.
+class _TruncatedToolError(dict):
+    """A bounded error dict whose preview is separate from its retry decision."""
 
-    An error dict stays one: retry, loop-guard and breaker checks key off ``error`` and the flags.
-    """
-    if isinstance(result, dict) and result.get("error"):
-        flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
-        return {**flags, "error": text}
-    return text
+    def __init__(self, flags: Dict[str, Any], preview: str, error_type: str):
+        super().__init__(flags, error=preview)
+        self.error_preview = preview
+        self.original_error_type = error_type
+
+
+def _with_text(result: Any, text: str, classify_error: typing.Callable) -> Any:
+    """Use a bounded preview while keeping tool failures recognizable."""
+    error = _tool_error(result)
+    if error is None:
+        return text
+    flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
+    preview = error if error in text else (text or "Tool failed")
+    return _TruncatedToolError(flags, preview, classify_error(result, None))
 
 
 def _coerce_parts(raw_parts: List[Any]) -> List[Dict[str, Any]]:
@@ -2049,46 +2057,47 @@ class ToolExecutionMixin:
             else:
                 truncated = result_str
             
+            context_capped = False
             if self.context_manager and hasattr(self, '_truncate_tool_output'):
-                # Use context-aware truncation if available, but preserve artifact reference
                 if artifact_ref:
-                    # Extract the artifact reference from the truncated string
+                    # Keep the original artifact reference outside the preview.
                     artifact_inline = artifact_ref.to_inline()
-                    # Remove the artifact reference before context truncation
-                    truncated_without_ref = truncated.replace(artifact_inline, "").rstrip()
-                    # Apply context truncation
-                    truncated_without_ref = self._truncate_tool_output(function_name, truncated_without_ref, tool_call_id)
-                    # Re-append the artifact reference
-                    truncated = f"{truncated_without_ref}\n\n{artifact_inline}"
+                    preview = truncated.replace(artifact_inline, "").rstrip()
+                    capped_preview = self._truncate_tool_output(function_name, preview, tool_call_id)
+                    context_capped = capped_preview != preview
+                    truncated = f"{capped_preview}\n\n{artifact_inline}"
                 else:
-                    truncated = self._truncate_tool_output(function_name, truncated, tool_call_id)
-            
-            # A triggered line cap applies even when its marker makes the
-            # preview no shorter than the original (many short lines).
+                    preview = truncated
+                    truncated = self._truncate_tool_output(function_name, preview, tool_call_id)
+                    context_capped = truncated != preview
+
+            # Line counts and token counts can fall even if marker text makes
+            # the resulting preview as long as the original.
             line_capped = capped_str is not result_str
-            if line_capped or len(truncated) < len(result_str):
+            if line_capped or context_capped or len(truncated) < len(result_str):
                 logger.debug(f"Truncated {function_name} output from {len(result_str)} to {len(truncated)} chars")
-                # For dicts, truncate large string fields (e.g., raw_content from search).
-                # Field truncation keeps both ends, so a line cap or a head/tail
-                # direction uses the string preview instead.
                 if isinstance(result, dict) and direction == "both" and not line_capped:
-                    max_field_chars = getattr(self, 'tool_output_limit', DEFAULT_TOOL_OUTPUT_LIMIT) if not self.context_manager else None
+                    manager = self.context_manager
+                    estimate_tokens = getattr(manager, "estimate_tokens", None)
+                    get_tool_budget = getattr(manager, "get_tool_budget", None)
+                    if context_capped and not (callable(estimate_tokens) and callable(get_tool_budget)):
+                        # A custom manager's preview is authoritative when it
+                        # doesn't expose the budget used to produce it.
+                        return _with_text(result, truncated, self._classify_error_type)
+                    max_field_chars = limit if not manager else None
+                    uncapped_result = result
                     result = self._truncate_dict_fields(result, function_name, max_field_chars, tool_call_id)
-                    # Per-field truncation only shortens individual fields
-                    # that each exceed the field limit; a dict of many
-                    # medium-sized fields (e.g. 50 search snippets each
-                    # just under the limit) stays unbounded and can still
-                    # overflow the context. Enforce a total-size budget:
-                    # if the serialised dict is still over the limit, fall
-                    # back to the already-computed head/tail string (which
-                    # carries the artifact reference for full retrieval).
-                    if len(str(result)) > limit:
-                        result = _with_text(result, truncated)
-                    elif artifact_ref:
-                        # Add artifact reference to dict result if available
+                    if artifact_ref:
                         result["_artifact_ref"] = artifact_ref.to_dict()
+                    fits = len(str(result)) <= limit
+                    if fits and context_capped:
+                        from ..tools.result_encoding import serialize_tool_result
+                        tokens, _ = estimate_tokens(serialize_tool_result(result))
+                        fits = tokens <= get_tool_budget(function_name)
+                    if not fits or _tool_error(result) != _tool_error(uncapped_result):
+                        result = _with_text(uncapped_result, truncated, self._classify_error_type)
                 else:
-                    result = _with_text(result, truncated)
+                    result = _with_text(result, truncated, self._classify_error_type)
         except Exception as e:
             logger.debug(f"Tool truncation skipped: {e}")
         return result
@@ -6092,8 +6101,12 @@ class ToolExecutionMixin:
                 isinstance(error_dict, dict) and error_dict.get("interrupted") is True):
             return "interrupted"
 
-        # Check error dict first
-        if error_dict and isinstance(error_dict, dict):
+        # A truncated preview can include text from non-error fields. Use the
+        # original category unless a hook has explicitly rewritten the error.
+        if isinstance(error_dict, _TruncatedToolError) and error_dict.get("error") == error_dict.error_preview:
+            if error_dict.original_error_type != "unknown":
+                return error_dict.original_error_type
+        elif isinstance(error_dict, dict):
             error_msg = str(error_dict.get("error") or "").lower()
             if "timeout" in error_msg or "timed out" in error_msg:
                 return "timeout"

@@ -41,6 +41,19 @@ def _json_safe(value: Any) -> Any:
         return json.loads(json.dumps(value, default=str))
 
 
+def _restore_cached_tool_result(payload: Dict[str, Any]) -> Any:
+    """Restore runtime failure metadata independently of the model-facing result."""
+    result = payload.get("result")
+    error_type = payload.get("truncated_error_type")
+    if isinstance(error_type, str) and isinstance(result, dict):
+        preview = result.get("error")
+        if isinstance(preview, str) and preview:
+            from .tool_execution import _TruncatedToolError
+
+            return _TruncatedToolError(result, preview, error_type)
+    return result
+
+
 def _accepts_idempotency_key(execute_tool_fn: Callable, *, allow_kwargs: bool = True) -> bool:
     """Return whether an executor accepts an idempotency key as a keyword."""
     try:
@@ -171,8 +184,8 @@ class DurableRunContext:
             if event.kind == KIND_TOOL_RESULT:
                 tool_call_id = event.payload.get("tool_call_id")
                 if tool_call_id:
-                    self._results_by_tool_call_id[str(tool_call_id)] = event.payload.get(
-                        "result"
+                    self._results_by_tool_call_id[str(tool_call_id)] = _restore_cached_tool_result(
+                        event.payload
                     )
             elif event.kind == KIND_ITERATION:
                 self._recorded_iterations.add(
@@ -414,15 +427,14 @@ class DurableRunContext:
         # Journal what the model reads: a resumed run then sends the same content.
         from ..tools.result_encoding import serialize_tool_result
         safe_result = None if result is None else json.loads(serialize_tool_result(result))
+        payload = {"tool_call_id": tool_call_id, "result": safe_result}
+        if isinstance(result, dict):
+            from .tool_execution import _TruncatedToolError
+
+            if isinstance(result, _TruncatedToolError) and result.get("error") == result.error_preview:
+                payload["truncated_error_type"] = result.original_error_type
         with self._lock:
-            self.journal.append(
-                JournalEvent(
-                    self.run_id,
-                    seq,
-                    KIND_TOOL_RESULT,
-                    {"tool_call_id": tool_call_id, "result": safe_result},
-                )
-            )
+            self.journal.append(JournalEvent(self.run_id, seq, KIND_TOOL_RESULT, payload))
             if iteration_index is None:
                 global_iteration = max(self._recorded_iterations, default=-1) + 1
             else:
@@ -433,10 +445,7 @@ class DurableRunContext:
             if serialize_tool_result(result) != serialize_tool_result(safe_result):
                 result = safe_result
             self._results_by_tool_call_id[tool_call_id] = result
-            self._replay[(seq, KIND_TOOL_RESULT)] = {
-                "tool_call_id": tool_call_id,
-                "result": safe_result,
-            }
+            self._replay[(seq, KIND_TOOL_RESULT)] = payload
         return result
 
     def _record_terminal_failure(
