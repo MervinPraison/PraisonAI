@@ -894,12 +894,11 @@ class _TruncatedToolError(dict):
 
 def _with_text(result: Any, text: str, classify_error: typing.Callable) -> Any:
     """Use a bounded preview while keeping tool failures recognizable."""
-    error = _tool_error(result)
-    if error is None:
+    if _tool_error(result) is None:
         return text
     flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
-    preview = error if error in text else (text or "Tool failed")
-    return _TruncatedToolError(flags, preview, classify_error(result, None))
+    # The preview can hold the reference to the full output, so all of it is kept.
+    return _TruncatedToolError(flags, text or "Tool failed", classify_error(result, None))
 
 
 def _coerce_parts(raw_parts: List[Any]) -> List[Dict[str, Any]]:

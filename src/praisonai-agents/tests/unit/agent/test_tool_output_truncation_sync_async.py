@@ -259,3 +259,20 @@ def test_durable_replay_keeps_truncated_tool_error_classification(monkeypatch, t
         legacy_result = legacy.wrap_sync(tool)("inspect", {}, tool_call_id="call")
         assert type(legacy_result) is dict
         assert serialize_tool_result(legacy_result) == serialized
+
+
+def test_a_capped_error_keeps_the_reference_to_its_full_output(monkeypatch, tmp_path):
+    from praisonaiagents.context.manager import ContextManager
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    agent = Agent(name="capped", model="gpt-4o-mini")
+    manager = ContextManager()
+    manager.set_tool_budget("tool", max_tokens=200)
+    agent.context_manager = manager
+    original = {"error": "invalid input", "details": "界" * 800}
+
+    preview = manager.truncate_tool_output("tool", str(original))
+    result = agent._truncate_tool_result("tool", original)
+    assert len(preview) > len("invalid input")
+    assert "showing first/last portions" in result["error"] or "Full output" in result["error"], result
+    assert agent._classify_error_type(result, None) == "unknown"
