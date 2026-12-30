@@ -73,6 +73,7 @@ class Process:
         self.workflow_cancelled = False # ADDED: Workflow cancellation flag for timeout
         self._state_lock_init = threading.Lock()  # Thread lock for synchronous shared-state updates
         self._state_lock = None # Lazy-initialized async lock for shared state protection
+        self._open_loops: set = set()  # ids of loop tasks whose rows are running
         # Ids of every synthetic ``manager_task`` this Process has injected. Each
         # hierarchical() / ahierarchical() run adds a fresh manager via add_task
         # and never removes prior ones, so a re-run of the same team leaves stale
@@ -219,6 +220,8 @@ class Process:
             # The last of ``previous_tasks`` counts as the input of a task.
             task.previous_tasks.remove(previous.name)
             task.previous_tasks.append(previous.name)
+        elif task is next_task and getattr(previous, "_loop_rows", None):
+            task.previous_tasks.append(previous.name)  # reached by a condition
         return task
 
     def _routes(self, choices=True):
@@ -457,14 +460,17 @@ class Process:
         Args:
             loop_task: The loop task to create subtasks for
             decision_mode: If True, create decision-type subtasks with conditions (for start tasks)
+
+        Returns:
+            The new tasks, one for each row. Empty when there are none or the file cannot be read.
         """
+        new_tasks = []
         if not loop_task.input_file:
             logger.warning(f"_create_loop_subtasks called for {loop_task.name} but no input_file specified")
-            return
+            return new_tasks
             
         try:
             file_ext = os.path.splitext(loop_task.input_file)[1].lower()
-            new_tasks = []
 
             if file_ext == ".csv":
                 with open(loop_task.input_file, "r", encoding="utf-8-sig") as f:
@@ -589,18 +595,84 @@ class Process:
                 else:
                     last_task.next_tasks = loop_task.next_tasks
 
+            # The rows run in place of the loop, so they stand before the tasks
+            # that follow it: a team returns the result of the last task.
+            keys = list(self.tasks)
+            position = next((i for i, key in enumerate(keys) if self.tasks[key] is loop_task), len(keys))
+            row_ids = {row.id for row in new_tasks}
+            for key in keys[position + 1:]:
+                if key not in row_ids:
+                    self.tasks[key] = self.tasks.pop(key)
+
         except Exception as e:
             logger.error(f"Failed to create subtasks for loop task {loop_task.name}: {e}")
             import traceback
             traceback.print_exc()
             # Mark task as failed to ensure error is visible
             loop_task.status = "failed"
+            loop_task._last_error = e  # the team reports it in task_errors
             if hasattr(loop_task, 'result') and loop_task.result is None:
                 from ..output.models import TaskOutput
                 loop_task.result = TaskOutput(
+                    description=loop_task.description or "",
                     raw=f"Failed to read input file: {e}",
-                    task_id=loop_task.id
+                    agent=getattr(loop_task.agent, "name", None) or "",
                 )
+            for row in new_tasks:  # rows read before the error must not run alone
+                self.tasks.pop(row.id, None)
+            return []
+        return new_tasks
+
+    def _reached_mid_loop(self, task: Task) -> bool:
+        """True for a loop that is not the start task; that one is expanded before the first cycle."""
+        return task.task_type == "loop" and (
+            getattr(task, "_loop_rows", None) is not None or not getattr(task, "_subtasks_created", False)
+        )
+
+    def _enter_loop(self, loop_task: Task) -> Optional[Task]:
+        """First row of a loop reached in mid-workflow, or None when its rows are done.
+
+        The last row leads back to the loop, so the loop gets its status and
+        result before the tasks after it run.
+        """
+        if loop_task.id in self._open_loops:
+            self._open_loops.discard(loop_task.id)
+            done = [row for row in loop_task._loop_rows if row.status == "completed"]
+            loop_task.status = "completed" if done else "failed"
+            loop_task.result = done[-1].result if done else None
+            return None
+
+        if getattr(loop_task, "_loop_rows", None) is None:
+            loop_task.input_file = loop_task.input_file or "tasks.csv"
+            loop_task.name = loop_task.name or f"loop_{loop_task.id}"  # its last row names it
+            rows = self._create_loop_subtasks(loop_task)
+            if not rows:
+                if loop_task.status != "failed":
+                    logger.warning("Loop task %s: %s has no rows", loop_task.name, loop_task.input_file)
+                    loop_task.status = "completed"
+                return None
+            rows[-1].next_tasks = [loop_task.name]
+            loop_task._loop_rows = rows
+            loop_task._subtasks_created = True
+
+        for row in loop_task._loop_rows:
+            row.status = "not started"
+        loop_task.status = "in progress"
+        self._open_loops.add(loop_task.id)
+        return loop_task._loop_rows[0]
+
+    def _task_after_loop(self, loop_task: Task) -> Optional[Task]:
+        """Task that follows a finished loop: when-routing, condition["done"], then next_tasks."""
+        if self._has_when_routing(loop_task):
+            routed = self._resolve_when_routing(loop_task)
+            if routed or not loop_task.next_tasks:
+                return routed
+        target = (loop_task.condition or {}).get("done", loop_task.next_tasks)
+        name = next(iter(target), None) if isinstance(target, (list, tuple)) else target
+        next_task = self._task_by_name(name) if name else None
+        if next_task:
+            next_task.status = "not started"
+        return next_task
 
     def _build_routing_context(self, current_task: Task) -> Dict[str, Any]:
         """Build a variable context for evaluating a task's `when` condition.
@@ -1033,6 +1105,15 @@ Tasks by type:
             if await self._check_all_tasks_completed():
                 break  # Exit immediately to prevent task reset
 
+            if current_task is not start_task and self._reached_mid_loop(current_task):
+                loop_task, current_task = current_task, self._enter_loop(current_task)
+                if current_task is None:
+                    if getattr(loop_task, "_loop_rows", None) is None and loop_task.status == "failed":
+                        yield loop_task.id  # no row ran, so the team applies on_error here
+                    current_task = self._go_on(loop_task, self._task_after_loop(loop_task), pending)
+                    await self._set_workflow_finished(current_task is None)
+                    continue
+
             task_id = current_task.id
             logger.debug(f"""
 === Task Execution Details ===
@@ -1135,13 +1216,6 @@ Subtask: {st.name}
                                 break
                 else:
                     logger.debug(f"No subtasks created yet for {current_task.name}")
-                    # Mirror the sync workflow(): default a mid-workflow loop
-                    # task (reached via next_tasks/condition, not the start task)
-                    # with no explicit input_file to the tasks.csv convention so
-                    # its subtasks are still expanded instead of being silently
-                    # skipped (issue #5319).
-                    if current_task is not start_task and not current_task.input_file:
-                        current_task.input_file = "tasks.csv"
                     # Create subtasks if needed
                     if current_task.input_file:
                         self._create_loop_subtasks(current_task)
@@ -1713,31 +1787,14 @@ Tasks by type:
             if self._check_all_tasks_completed_sync():
                 break  # Exit immediately to prevent task reset
 
-
-            # Handle loop task file reading at runtime using consolidated helper
-            if (current_task.task_type == "loop" and
-                current_task is not start_task and
-                getattr(current_task, "_subtasks_created", False) is not True):
-
-                if not current_task.input_file:
-                    current_task.input_file = "tasks.csv"
-
-                if getattr(current_task, "input_file", None):
-                    try:
-                        self._create_loop_subtasks(current_task, decision_mode=False)
-                        # Update current task to point to first subtask
-                        subtasks = [
-                            t for t in self.tasks.values()
-                            if t.name.startswith(current_task.name + "_")
-                        ]
-                        if subtasks:
-                            # Find first subtask by is_start flag or first in list
-                            first_subtask = next((t for t in subtasks if t.is_start), subtasks[0])
-                            current_task.next_tasks = [first_subtask.name]
-                            current_task._subtasks_created = True
-                            logger.info(f"Created {len(subtasks)} tasks from: {current_task.input_file} for loop task {current_task.name}")
-                    except Exception as e:
-                        logger.error(f"Failed to read file tasks for loop task {current_task.name}: {e}")
+            if current_task is not start_task and self._reached_mid_loop(current_task):
+                loop_task, current_task = current_task, self._enter_loop(current_task)
+                if current_task is None:
+                    if getattr(loop_task, "_loop_rows", None) is None and loop_task.status == "failed":
+                        yield loop_task.id  # no row ran, so the team applies on_error here
+                    current_task = self._go_on(loop_task, self._task_after_loop(loop_task), pending)
+                    self._set_workflow_finished_sync(current_task is None)
+                    continue
 
             task_id = current_task.id
             logger.debug(f"""
