@@ -164,6 +164,9 @@ class MCPProvider(BaseProvider):
                 for tool in mcp.get_tools():
                     if describe_tool(tool)['name'] == name and callable(tool):
                         result = tool(**(input_data or {}))
+                        # A tool that failed gives a dict with its error, it does not raise
+                        if isinstance(result, dict) and result.get("mcp_error"):
+                            return InvokeResult(ok=False, status="error", error=str(result.get("error")))
                         return InvokeResult(
                             ok=True,
                             status="success",

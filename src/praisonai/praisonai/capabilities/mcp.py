@@ -174,11 +174,13 @@ def mcp_call_tool(
                     else:
                         result = None
                     
+                    # A tool that failed gives a dict with its error, it does not raise
+                    failed = isinstance(result, dict) and result.get("mcp_error")
                     return MCPToolCallResult(
                         result=result,
                         tool_name=tool_name,
                         server_name=command,
-                        metadata=metadata or {},
+                        metadata={**(metadata or {}), **({"error": result.get("error")} if failed else {})},
                     )
         finally:
             mcp.shutdown()

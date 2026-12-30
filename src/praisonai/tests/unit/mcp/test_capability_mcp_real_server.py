@@ -27,6 +27,11 @@ def pid() -> int:
     """Process id of this server"""
     return os.getpid()
 
+@server.tool()
+def fail() -> str:
+    """Always fails"""
+    raise ValueError("no such file")
+
 server.run()
 ''']
 
@@ -92,3 +97,13 @@ def test_provider_lists_and_invokes_and_stops_the_server():
     if os.name == "posix":
         assert _is_gone(done.data)
     assert provider.invoke("nope").status == "not_found"
+
+
+def test_a_tool_that_fails_is_reported_as_failed():
+    called = mcp_call_tool(sys.executable, "fail", args=_SERVER)
+    assert "no such file" in called.metadata["error"]
+    provider = MCPProvider(transport="stdio", command=sys.executable, args=_SERVER)
+    done = provider.invoke("fail")
+    assert (done.ok, done.status) == (False, "error") and "no such file" in done.error
+    (event,) = provider.invoke_stream("fail")
+    assert event["event"] == "error"
