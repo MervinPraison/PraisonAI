@@ -16,7 +16,6 @@ import contextvars
 import threading
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
-from uuid import uuid4
 
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
@@ -1862,7 +1861,7 @@ Write the complete compiled report:"""
             )
             return await result if inspect.isawaitable(result) else result
         from ..hooks.middleware import work_clock
-        from .tool_execution import _ToolArgumentError
+        from .tool_execution import _ToolArgumentError, _retry_key_for
         if hasattr(self, "_clean_tool_arguments"):
             try:  # hooks and traces see the names the tool will get
                 arguments = self._clean_tool_arguments(function_name, arguments, tools_override)
@@ -1871,7 +1870,7 @@ Write the complete compiled report:"""
         holder = {}
         token = _model_facing_holder.set(holder)
         # Middleware can call its downstream handler more than once per dispatch.
-        key_token = _tool_retry_key.set(uuid4().hex)
+        key_token = _tool_retry_key.set(_retry_key_for(function_name, arguments))
         # A call made by a hook or tool of another call must not touch its clock.
         clock_token = work_clock.set(None)
         try:

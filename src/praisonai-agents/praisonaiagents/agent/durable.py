@@ -33,6 +33,53 @@ _active_durable_run: contextvars.ContextVar[Optional["DurableRunContext"]] = (
 _active_idempotency_key: contextvars.ContextVar[Optional[str]] = (
     contextvars.ContextVar("praisonai_idempotency_key", default=None)
 )
+# The keys of the running task and how often its running attempt has used each of them.
+_active_repeat_keys: contextvars.ContextVar[Optional[tuple]] = (
+    contextvars.ContextVar("praisonai_repeat_keys", default=None)
+)
+
+
+class RepeatKeys:
+    """The idempotency keys of one task's tool calls, kept over all attempts of the task.
+
+    The n-th call of a tool with the same arguments gets the same key in every
+    attempt. A further call, or one with other arguments, gets a new key.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._keys: Dict[str, List[str]] = {}
+
+    @contextlib.contextmanager
+    def attempt(self):
+        """Run one attempt of the task. It has its own count, as an earlier one may still run a tool."""
+        token = _active_repeat_keys.set((self, {}))
+        try:
+            yield
+        finally:
+            _active_repeat_keys.reset(token)
+
+    def key(self, used: Dict[str, int], function_name: str, arguments: Any, new_key: Callable[[], str]) -> str:
+        try:
+            call = json.dumps([function_name, arguments], sort_keys=True, default=repr)
+        except (TypeError, ValueError):
+            return new_key()  # arguments that cannot be compared
+        with self._lock:
+            count = used.get(call, 0)
+            used[call] = count + 1
+            keys = self._keys.setdefault(call, [])
+            if count == len(keys):
+                keys.append(new_key())
+            return keys[count]
+
+
+def repeat_key(function_name: str, arguments: Any, new_key: Callable[[], str]) -> str:
+    """The key of this call in an earlier attempt of the running task, else ``new_key()``."""
+    active = _active_repeat_keys.get()
+    if active is None:
+        return new_key()
+    keys, used = active
+    return keys.key(used, function_name, arguments, new_key)
 
 
 def _json_safe(value: Any) -> Any:
@@ -409,7 +456,8 @@ class DurableRunContext:
             seq = self._next_seq
             self._next_seq += 1
             call_id = str(tool_call_id or f"{self.run_id}-tool-{seq}")
-            idempotency_key = f"{self.run_id}:{seq}:{function_name}"
+            idempotency_key = repeat_key(
+                function_name, arguments, lambda: f"{self.run_id}:{seq}:{function_name}")
             safe_arguments = _json_safe(arguments)
             message = {
                 "role": "assistant",
