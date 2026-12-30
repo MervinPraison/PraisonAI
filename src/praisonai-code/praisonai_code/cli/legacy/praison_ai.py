@@ -2205,7 +2205,7 @@ class PraisonAI:
         Uses the unified execution module for consistent profiling across
         CLI direct invocation and profile command.
         """
-        from .execution import ExecutionRequest, Profiler, ProfilerConfig
+        from ..execution import ExecutionRequest, Profiler, ProfilerConfig
         
         # Build execution request
         model = None
@@ -2244,6 +2244,10 @@ class PraisonAI:
         else:
             print(report.to_text())
         
+        if not result.success:
+            import sys
+            sys.stderr.write(f"Error: {result.error}\n")
+            raise SystemExit(1)
         # Return the actual result for any downstream processing
         return result.output
 
