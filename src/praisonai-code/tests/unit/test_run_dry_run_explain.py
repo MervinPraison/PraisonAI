@@ -58,7 +58,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(run_cmd, "resolve_config", lambda *a, **k: state.config)
     monkeypatch.setattr(
         "praisonai_code.cli.configuration.model_resolver.explain_default_model",
-        lambda explicit=None: ("gpt-4o-mini", "provider:OPENAI_API_KEY"),
+        lambda explicit=None, **kwargs: ("gpt-4o-mini", "provider:OPENAI_API_KEY"),
     )
     monkeypatch.setattr(run_cmd, "get_output_controller", lambda: state.output)
 
