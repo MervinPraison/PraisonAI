@@ -106,3 +106,12 @@ def test_a_rag_without_an_agent_keeps_its_default_model():
     from praisonaiagents.llm.model_providers import DEFAULT_MODEL
 
     assert RAG(Store()).llm.model == DEFAULT_MODEL
+
+
+def test_a_backend_without_a_model_name_answers():
+    class Backend:
+        def get_response(self, prompt=None, **options):
+            return "14 days" if "Refunds take 14 days." in str(prompt) else "no context"
+
+    agent = Agent(instructions="Be short.", model=Backend(), knowledge=Store(), output="silent")
+    assert agent.query("Refunds?").answer == "14 days"
