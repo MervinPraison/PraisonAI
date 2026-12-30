@@ -137,6 +137,16 @@ describe('teams and flows', () => {
     }]);
   });
 
+  it('a pause that one session answered is asked of another one', async () => {
+    const flow = new AgentFlow({ name: 'pay', cache: true, steps: [pause({ name: 'check', message: 'Pay?' }), () => 'paid'] });
+    await serve({ flows: [flow] });
+    const run = async (session_id: string) => (await post('/api/flows/pay/run', { message: 'x', session_id })).json() as Promise<any>;
+    expect((await run('a')).paused).toMatchObject({ step: 'check' });
+    await flow.answer('yes', 'x', { variables: { session_id: 'a' } });
+    expect(await run('a')).toMatchObject({ result: 'paid' });
+    expect((await run('b')).paused).toMatchObject({ step: 'check' });
+  });
+
   it('answers 500 when a run fails', async () => {
     model.setScript(() => ({ status: 400, error: { message: 'broken' } }));
     await serve({

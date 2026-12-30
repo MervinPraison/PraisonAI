@@ -366,7 +366,7 @@ function readChannel(name: string, from: Fields, { agents, groups, anyTools }: A
   const [dm, group] = [route('dm'), route('group')];
   const source = {
     ...pick(from, CHANNEL_FIELDS.filter((field) => !['enabled', 'routing', 'bindings'].includes(field))),
-    ...Object.fromEntries(['allowed_users', 'allowlist', 'blocklist', 'allowed_channels'].map((field) => [field, ids(field)])),
+    ...Object.fromEntries(['allowed_users', 'allowlist', 'blocklist', 'allowed_channels', 'approval_users'].map((field) => [field, ids(field)])),
     token, ...secrets, unknown_user_policy: policy, session: scope, auto_approve_tools: askFirst ? false : undefined,
     routes: { default: String(wanted), dm: dm && String(routes.dm), group: group && String(routes.group) },
   };

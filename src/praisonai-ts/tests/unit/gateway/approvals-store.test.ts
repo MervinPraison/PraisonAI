@@ -333,11 +333,19 @@ it('asks about arguments that JSON cannot hold, with a store and without', async
   }
 });
 
+it('shows what a collection holds', async () => {
+  const approvals = open(undefined);
+  const answer = approvals.requestApproval(request({ paths: new Set(['/a']), env: new Map([['HOME', '/b']]) }));
+  await approvals.answer(boss, await approvals.asked(), { approved: true });
+  expect(approvals.frames.find((frame) => frame.type === 'server_request').request.prompt).toContain('{"paths":["/a"],"env":[["HOME","/b"]]}');
+  await answer;
+});
+
 it('asks nobody about arguments that cannot be shown in full', async () => {
   const circular: Record<string, unknown> = { big: 10n };
   circular.self = circular;
   const approvals = open(undefined);
-  for (const args of [circular, { big: 10n, file: new Uint8Array(3) }, { big: 10n, run: () => 1 }]) {
+  for (const args of [circular, { big: 10n, file: new Uint8Array(3) }, { big: 10n, run: () => 1 }, { run: () => 1 }]) {
     expect(await approvals.requestApproval(request(args))).toMatchObject({ approved: false, feedback: expect.stringContaining('cannot be written as JSON') });
   }
   expect(approvals.frames).toEqual([]);

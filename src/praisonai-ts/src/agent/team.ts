@@ -856,6 +856,7 @@ export class AgentTeam extends TeamState {
     // return value is the task's result (Python `Workflows._run_step`).
     // `undefined` when it failed.
     const runHandler = async (handledTask: Task): Promise<string | undefined> => {
+      const resumed = await step?.handlerBegins();
       const outcome = await untilAborted(handledTask.runHandler({
         input: this.runContent,
         previousResult,
@@ -863,7 +864,7 @@ export class AgentTeam extends TeamState {
         variables: { ...this.variables, ...this.runVariables },
         task: handledTask,
         signal: run.signal,
-        ...(step?.resumed && { resumed: true as const }),
+        ...(resumed && { resumed: true as const }),
       }), run.signal);
       throwIfCancelled(run.signal);
       if (outcome?.variables) this.publish(entry, outcome.variables);
@@ -1262,6 +1263,7 @@ export class AgentTeam extends TeamState {
       }
       this.applyTask(entry, saved);
       Object.assign(this.runVariables, ended.variables);
+      for (const name of ended.unset ?? []) this.runVariables[name] = undefined;
       if (ended.stop) this.stopRequested = true;
       if (ended.failedStop) this.failedStop = entry;
       // A task that `shouldRun` skipped has no result, and was not remembered.

@@ -21,6 +21,29 @@ afterEach(() => {
   (globalThis as any).WebSocket = original;
 });
 
+it('connects again once when an error comes before the close event', async () => {
+  const sockets: any[] = [];
+  (globalThis as any).WebSocket = class {
+    readyState = 1;
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    constructor() {
+      sockets.push(this);
+      setTimeout(() => this.onopen?.(), 1);
+    }
+    send() { this.onmessage?.({ data: JSON.stringify({ type: 'hello_ok', session_id: 's', cursor: 0 }) }); }
+    close() {}
+  };
+  const client = new GatewayClient({ url: 'ws://127.0.0.1:1', agentId: 'a' });
+  const again = jest.spyOn(client as any, 'reconnect');
+  await client.connect();
+  sockets[0].readyState = 3;
+  sockets[0].onerror();
+  sockets[0].onclose({ code: 1006 });
+  expect(again).toHaveBeenCalledTimes(1);
+  await client.close();
+}, 3000);
+
 it('a refused connection fails at once, also when no close event follows', async () => {
   (globalThis as any).WebSocket = RefusedWithoutClose;
   const client = new GatewayClient({ url: 'ws://127.0.0.1:1', agentId: 'a' });

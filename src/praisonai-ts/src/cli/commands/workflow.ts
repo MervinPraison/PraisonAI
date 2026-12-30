@@ -21,6 +21,8 @@ export interface WorkflowOptions {
   cache?: boolean | string;
   /** `--answer`, for the pause at which the workflow waits. */
   answer?: string;
+  /** `--pause-id`, the pause that the answer is for. */
+  pauseId?: string;
   verbose?: boolean;
   profile?: string;
   config?: string;
@@ -81,12 +83,12 @@ export async function readFlowFile(content: string, model?: string, input?: stri
   return parser.parseWorkflowData({ ...data, workflow: { default_llm: model, ...data.workflow } });
 }
 
-/** Where `--cache` keeps the finished steps of the workflow `name`. */
-async function openCache(given: string | true, name: string) {
+/** Where `--cache` keeps the finished steps of the workflow `name` in `file`. Another file may have the same name, and must not take its answers. */
+async function openCache(given: string | true, name: string, file: string) {
   const [{ FileStepCache }, { getDataDir }, { cacheFileName }] = await Promise.all([
     import('../../workflows/file-step-cache'), import('../../utils/data-dir'), import('../../cache/file-key'),
   ]);
-  return new FileStepCache(given === true ? path.join(getDataDir(), 'runs', cacheFileName(`flow-${name}`)) : given);
+  return new FileStepCache(given === true ? path.join(getDataDir(), 'runs', cacheFileName(`flow-${name} ${file}`)) : given);
 }
 
 type StepResults = Record<string, { status: string; output?: unknown; error?: string; message?: string; cached?: true }>;
@@ -103,10 +105,10 @@ function readAnswer(given: string): unknown {
 
 /** Run a flow file and add how each step ended to `results`. Returns the pause at which it waits. Throws when a step stops it. */
 async function runFlowFile(
-  content: string, results: StepResults, model: string | undefined, input: string | undefined, show: boolean, cache?: StepCacheProtocol, answer?: string,
+  content: string, results: StepResults, model: string | undefined, input: string | undefined, show: boolean, cache?: StepCacheProtocol, answer?: string, pauseId?: string,
 ): Promise<FlowPause | undefined> {
   const flow = await readFlowFile(content, model, input, cache);
-  for await (const event of flow.streamEvents(input, { ...(answer !== undefined && { answer: { data: readAnswer(answer) } }) })) {
+  for await (const event of flow.streamEvents(input, { ...(answer !== undefined && { answer: { data: readAnswer(answer), pauseId } }) })) {
     if (event.type === 'step_start' && show) await pretty.info(`Running step: ${event.step}`);
     else if (event.type === 'step_finish' || event.type === 'paused') {
       let name = event.step;
@@ -116,7 +118,7 @@ async function runFlowFile(
         return event.result.paused;
       }
       results[name] = {
-        status: event.status, ...(event.error ? { error: event.error } : { output: event.output ?? event.text }), ...(event.cached && { cached: true }),
+        status: event.status, ...(event.error ? { error: event.error } : { output: event.output === undefined ? event.text : event.output }), ...(event.cached && { cached: true }),
       };
       if (show && event.cached) await pretty.info(`${event.step} was taken from the cache`);
       if (show && event.text) console.log(event.text);
@@ -228,14 +230,15 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
       if (input !== undefined && !/\{\s*(input|topic)\s*\}/.test(content) && (!first || 'action' in first || 'description' in first)) {
         await pretty.warn(`No step of this file says {{input}}, so "${input}" may not reach an agent.`);
       }
-      const cache = options.cache ? await openCache(options.cache, workflow.name || 'Unnamed') : undefined;
+      const cache = options.cache ? await openCache(options.cache, workflow.name || 'Unnamed', filePath) : undefined;
       if (cache && outputFormat !== 'json') await pretty.info(`Finished steps are kept in ${cache.path}`);
-      paused = await runFlowFile(content, results, config.model, input, outputFormat !== 'json', cache, options.answer);
+      paused = await runFlowFile(content, results, config.model, input, outputFormat !== 'json', cache, options.answer, options.pauseId);
       steps = Object.keys(results).map((name) => ({ name }));
     }
 
     if (options.cache && !isFlow) throw new Error("--cache does not work with this file: its steps have a 'task'. It keeps the steps of a file whose steps have an 'action'.");
     if (options.answer !== undefined && !isFlow) throw new Error("--answer does not work with this file: it has no 'pause:' step.");
+    if (options.pauseId !== undefined && options.answer === undefined) throw new Error('--pause-id goes with --answer.');
 
     // A scalar `steps: foo` parses to a string, whose `.length` passes the
     // empty check below and then throws `steps.map is not a function`. Reject
@@ -410,7 +413,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
       ));
     } else {
       if (!paused) await pretty.success(`Workflow completed in ${duration}ms`);
-      else await pretty.info(`The workflow waits for an answer. Run the same command again with --answer\n${paused.message}`);
+      else await pretty.info(`The workflow waits for an answer. Run the same command again with --answer <answer> --pause-id ${paused.id}\n${paused.message}`);
       await pretty.newline();
       await pretty.keyValue({
         'Steps executed': Object.values(results).filter(({ status }) => status !== 'skipped' && status !== 'paused').length,

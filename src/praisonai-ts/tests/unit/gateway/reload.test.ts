@@ -523,6 +523,24 @@ describe('who may write changes in a save whose bot cannot take over', () => {
     expect(String(api.to('sendMessage')[2].body.chat_id)).toBe('10');
   });
 
+  it('a person who may no longer approve cannot, also through a group', async () => {
+    const asks = (more: Settings): Settings => ({
+      ...file({ channels: { tg: telegram({ auto_approve_tools: false, ...more }) } }), access_groups: { bosses },
+    });
+    let bosses = ['9'];
+    await run(asks({ approval_users: ['9', '10'] }));
+    const approvals = await (await (gateway as any).channels.get('tg').adapter()).approvals();
+    const may = () => ['9', '10'].map((id) => approvals.settings.mayStill(id));
+    expect(may()).toEqual([true, true]);
+    expect((await reload(asks({ approval_users: ['group:bosses'], token: TOKENS.bad }))).error).toContain('for those whom both let in');
+    expect(may()).toEqual([true, false]);
+
+    // Only the members of the group change.
+    expect((await reload(asks({ approval_users: ['group:bosses'] }))).error).toBeNull();
+    bosses = ['10'];
+    expect((await reload(asks({ approval_users: ['group:bosses'] }))).changed_paths).toEqual(['channels.tg.approval_users']);
+  });
+
   it('ends when a later file lets them in again, also when its bot is refused', async () => {
     await run(file({ channels: { tg: telegram(both) } }));
     await reload(file({ channels: { tg: telegram({ token: TOKENS.bad }) } }));

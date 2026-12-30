@@ -223,14 +223,14 @@ function insertRun(db: SqliteConnection, taskId: string, profile = ''): number {
 }
 
 /** Determine what put the task in its current blocked state, including events written by Python. */
-function wasCircuitBroken(db: SqliteConnection, taskId: string, started?: number): boolean {
-  const history = db.prepare(`SELECT rowid, event_type, data FROM task_events WHERE task_id = ?
+function wasCircuitBroken(db: SqliteConnection, taskId: string): boolean {
+  const history = db.prepare(`SELECT event_type, data FROM task_events WHERE task_id = ?
     AND event_type IN ('circuit_broken', 'created', 'updated', 'moved', 'promoted', 'claimed', 'reclaimed')
     ORDER BY rowid DESC`).all(taskId);
-  let circuitBreak: number | undefined;
-  for (const { rowid, event_type, data } of history) {
+  let broken = false;
+  for (const { event_type, data } of history) {
     if (event_type === 'circuit_broken') {
-      circuitBreak = rowid;
+      broken = true;
       continue; // repeated failures can log another event while already blocked
     }
     if (event_type === 'created' || event_type === 'updated' || event_type === 'moved') {
@@ -238,7 +238,7 @@ function wasCircuitBroken(db: SqliteConnection, taskId: string, started?: number
       if (status === undefined) continue; // an edit that did not change status
       if (status === 'blocked') return false;
     }
-    return circuitBreak !== undefined && (started === undefined || circuitBreak > started);
+    return broken;
   }
   return false;
 }
@@ -264,8 +264,13 @@ function reconcileCompletedRun(db: SqliteConnection, taskId: string, runId: numb
   if (remaining === task.consecutive_failures) return;
 
   change(db, 'UPDATE tasks SET consecutive_failures = ?, updated_at = ? WHERE id = ?', remaining, now, taskId);
-  if (task.status === 'blocked' && task.current_run_id === null && remaining < maxRetries(task)
-    && wasCircuitBroken(db, taskId, started)
+}
+
+/** Take back a circuit break that the failures do not justify any more, once no attempt goes on. */
+function recoverCircuit(db: SqliteConnection, taskId: string): void {
+  const task = taskOf(db, taskId);
+  if (task.status === 'blocked' && task.current_run_id === null && task.consecutive_failures < maxRetries(task)
+    && wasCircuitBroken(db, taskId)
     && !db.prepare(`SELECT 1 FROM tasks WHERE id = ? AND ${WAITS_FOR_PARENT}`).get(taskId)) {
     setStatus(db, taskId, 'ready', 'moved', { reason: 'stale_circuit_break_reconciled' });
   }
@@ -280,8 +285,10 @@ function finishRun(db: SqliteConnection, id: number, outcome: KanbanRunOutcome, 
   const now = timeText();
   change(db, 'UPDATE task_runs SET outcome = ?, summary = ?, metadata = ?, error = ?, ended_at = ? WHERE id = ?',
     outcome, summary ?? run.summary ?? '', metadata ? JSON.stringify(metadata) : run.metadata ?? '{}', error ?? run.error ?? '', now, id);
-  change(db, 'UPDATE tasks SET current_run_id = NULL, updated_at = ? WHERE id = ? AND current_run_id = ?', now, run.task_id, id);
+  const ended = change(db, 'UPDATE tasks SET current_run_id = NULL, updated_at = ? WHERE id = ? AND current_run_id = ?', now, run.task_id, id) > 0;
   if (outcome === 'completed') reconcileCompletedRun(db, run.task_id, id, now);
+  // An older attempt may have ended well while this one still went on.
+  if (ended || outcome === 'completed') recoverCircuit(db, run.task_id);
   log(db, run.task_id, 'run_closed', { run_id: id, outcome });
   return readRun(read());
 }

@@ -196,6 +196,7 @@ describe('praisonai-ts kanban', () => {
     expect(await json('list')).toMatchObject({ count: 1, limited: false, tasks: [{ id, title: 'Write it', priority: 2 }] });
     expect(await json('list', '--board', 'team')).toMatchObject({ tasks: [{ title: 'Other', assignee: 'ann' }] });
     expect((await runCli('kanban', 'list')).out).toBe(`${id}  ready       2  Write it\n`);
+    expect(await json('create', 'Later', '--priority', '-1')).toMatchObject({ priority: -1 });
     expect((await runCli('kanban', 'move', id, 'running')).out).toBe(`✓ Moved task ${id} to running\n`);
     expect(await json('complete', id, '--summary', 'written')).toMatchObject({ id, status: 'done', run: { outcome: 'completed' } });
     expect(await json('show', id)).toMatchObject({ task: { id }, comments: [{ author: 'cli', text: 'Completed: written' }], runs: [{ summary: 'written' }] });

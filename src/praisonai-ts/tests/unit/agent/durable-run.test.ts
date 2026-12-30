@@ -284,3 +284,34 @@ it('loads nothing for an agent without it', async () => {
     await programs.close();
   }
 }, 20_000);
+
+describe('the answer in the journal', () => {
+  const meta = async (agent: Agent) => (await journal.runMeta(agent.lastDurableRunId!))!;
+
+  it.each(['length', 'content_filter', 'error'] as const)('says that the model stopped early: %s', async (finishReason) => {
+    const agent = make([{ text: 'Once upon', finishReason }], { outputContinuation: false });
+    const { stopReason } = await agent.run('Tell', { returnOutcome: true });
+    expect(stopReason).not.toBe('completed');
+    expect(await meta(agent)).toMatchObject({ status: 'succeeded', answer: 'Once upon', metadata: { stop_reason: stopReason } });
+    const whole = make(['The end.']);
+    await whole.start('Tell');
+    expect((await meta(whole)).metadata).not.toHaveProperty('stop_reason');
+  });
+
+  it('keeps a text that looks like a number a text', async () => {
+    const { TypedOutput } = await import('../../../src/agent/loop/typed-output');
+    const typed = new TypedOutput({ type: ['string', 'number'] });
+    await typed.check('123', true);
+    expect([await typed.read('123'), await typed.readJson('123')]).toEqual(['123', '123']);
+    await typed.check('124');
+    expect(await typed.readJson('124')).toBe(124);
+  });
+
+  it('belongs to no run when it comes from the cache', async () => {
+    const agent = make(['one', 'two'], { cache: true });
+    await agent.chat('Go');
+    expect(agent.lastDurableRunId).toEqual(expect.any(String));
+    expect(await agent.chat('Go')).toBe('one');
+    expect(agent.lastDurableRunId).toBeUndefined();
+  });
+});

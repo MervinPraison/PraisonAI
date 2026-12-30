@@ -386,3 +386,43 @@ it('loads nothing without `durable`', async () => {
       .then(() => console.log(JSON.stringify(Object.keys(require.cache).filter((name) => /agent.*durable|runtime.journal/.test(name)))));`);
   expect((await program.ended).out.trim()).toBe('[]');
 });
+
+it('tells a handler that it runs again only when it had begun', async () => {
+  const told: unknown[] = [];
+  const team = () => make([], { tasks: [new Task({ name: 'when', description: 'x', handler: ({ resumed }: any) => { told.push(resumed); return 'done'; } } as any)] });
+  const first = team();
+  const append = RunJournal.prototype.append;
+  // Killed before the handler begins.
+  jest.spyOn(Task.prototype, 'notifyStart').mockImplementationOnce(async () => { throw new Error('killed'); });
+  await expect(first.start()).rejects.toThrow('killed');
+  const resumeRunId = first.lastDurableRunId;
+  // Killed when it had begun, and before its end is written.
+  jest.spyOn(RunJournal.prototype, 'append').mockImplementation(function (this: RunJournal, events: any, ...more: any[]) {
+    return [events].flat().some(({ kind }: any) => kind === 'tool_result') ? Promise.reject(new Error('killed again')) : (append as any).call(this, events, ...more);
+  });
+  await expect(team().start(undefined, { resumeRunId })).rejects.toThrow('killed again');
+  jest.mocked(RunJournal.prototype.append).mockRestore();
+  await team().start(undefined, { resumeRunId });
+  expect(told).toEqual([undefined, true]);
+});
+
+it('a value that was set to undefined does not come back', async () => {
+  const seen: unknown[] = [];
+  const team = (script: Parameters<typeof mockModel>[0]) => {
+    const member = agent('A', script);
+    const made: AgentTeam = make([member], {
+      variables: { x: 'old' },
+      tasks: [
+        new Task({ name: 'clear', description: 'x', handler: () => { made.setState('left', undefined); return { output: 'ok', variables: { x: undefined } }; } } as any),
+        new Task({ name: 'ask', description: 'y', agent: member }),
+        new Task({ name: 'look', description: 'z', handler: ({ variables }: any) => { seen.push(variables.x, made.getState('left')); return 'end'; } } as any),
+      ],
+    });
+    made.setState('left', 'from the start');
+    return made;
+  };
+  const first = team([modelError(503)]);
+  await expect(first.start()).rejects.toThrow('503');
+  await team(['two']).start(undefined, { resumeRunId: first.lastDurableRunId });
+  expect(seen).toEqual([undefined, undefined]);
+});

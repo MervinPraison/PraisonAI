@@ -257,7 +257,11 @@ export class GatewayClient {
         ...(this.memberKey ? { member_key: this.memberKey } : {}),
         ...(this.sessionId ? { session_id: this.sessionId, since: this.cursor } : {}),
       }));
+      let ended = false;
       socket.onclose = (event: { code?: number }) => {
+        // After an error both `onerror` and the close event come here.
+        if (ended) return;
+        ended = true;
         clearTimeout(silent);
         signal.removeEventListener('abort', closed);
         if (this.socket === socket) this.socket = undefined;

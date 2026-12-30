@@ -230,16 +230,12 @@ export class GatewayApprovals implements ApprovalBackend {
     const { tell } = this;
     if (!tell) return refused('The gateway is not running.');
     if (turn?.signal.aborted) return refused('The turn was cancelled.');
-    try {
-      JSON.stringify(request.arguments);
-    } catch {
-      // Such as a BigInt, which is shown as a text. An operator can only be asked about what can be shown in full.
-      let isComplete = true;
-      const { plain } = await import('../approval/store-json');
-      const shown = plain(request.arguments, [], () => { isComplete = false; }) as Record<string, unknown>;
-      if (!isComplete) return refused('Its arguments cannot be shown to an operator.', 'The arguments of this call cannot be written as JSON, so nobody can be asked about them.');
-      request = { ...request, arguments: shown };
-    }
+    // An operator can only be asked about what can be shown in full. JSON would fail on a BigInt, and show a Map as `{}`.
+    let isComplete = true;
+    const { plain } = await import('../approval/store-json');
+    const shown = plain(request.arguments ?? {}, [], () => { isComplete = false; }) as Record<string, unknown>;
+    if (!isComplete) return refused('Its arguments cannot be shown to an operator.', 'The arguments of this call cannot be written as JSON, so nobody can be asked about them.');
+    request = { ...request, arguments: shown };
     const id = `apr-${randomUUID()}`;
     const saved = this.saved && await this.saved;
     if (saved) {

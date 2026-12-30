@@ -148,7 +148,7 @@ export interface AgentOptions {
   /**
    * Write each step of a run to a file before it is acted on, so that `resumeRunId` can go on with it after a crash.
    * The file holds the prompt, the tool arguments, the tool results and the answer as they are, also keys and passwords,
-   * until `new RunJournal().deleteEndedRuns()` removes them. `agent.lastDurableRunId` is the id of the latest run, set before
+   * until `new RunJournal().deleteEndedRuns()` removes them. `agent.lastDurableRunId` is the id of the latest run (none after an answer from the `cache`), set before
    * the model is asked, and `(await journal.runMeta(id)).answer` its answer, also when the program was killed before it
    * could use it. An agent that works for a tool or a handoff of this one writes no run of its own. Give the agent
    * a `name`, by which a new process knows its runs. With `planning` or iterative `autonomy` each step is a run of its own,

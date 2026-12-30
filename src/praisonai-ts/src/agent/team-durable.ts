@@ -44,6 +44,8 @@ export interface TeamDefinition {
 export interface EndedTask extends Omit<SavedTask, 'name'> {
   /** What it published for prompts and conditions. */
   variables?: Record<string, unknown>;
+  /** The names of those that it set to `undefined`, which JSON leaves out. */
+  unset?: string[];
   /** Its handler ended the run. */
   stop?: boolean;
   /** Its failure ended the run. */
@@ -144,7 +146,7 @@ export class DurableTeam extends DurableRun {
       } else if (seq % BLOCK > 0) {
         steps.get(block)?.rows.push({ runId: '', seq, kind, payload });
       } else if (kind === 'tool_call') {
-        const step = new Step(this, seq, payload, true);
+        const step = new Step(this, seq, payload);
         steps.set(block, step);
         this.stepsBefore.set(step.key, [...this.stepsBefore.get(step.key) ?? [], step]);
       } else {
@@ -230,7 +232,7 @@ export class DurableTeam extends DurableRun {
       if (survives(value)) values[key] = value;
       else this.warn(`the state ${JSON.stringify(key)} holds what JSON cannot, so it is not there after a crash`);
     }
-    const deleted = [...this.stateKeys].filter((key) => !(key in state));
+    const deleted = [...this.stateKeys].filter((key) => state[key] === undefined);
     const text = JSON.stringify([values, deleted]);
     if (text === this.stateWritten) return {};
     this.stateWritten = text;
@@ -267,9 +269,10 @@ export class Step {
   /** The latest attempt. */
   now?: Attempt;
   private turnNow?: MemberTurn;
+  private handled = false;
+  private resumed = false;
 
-  /** @param resumed - it had begun when the run was cut off */
-  constructor(private readonly run: DurableTeam, private readonly seq: number, private readonly about: Record<string, unknown>, readonly resumed = false) {
+  constructor(private readonly run: DurableTeam, private readonly seq: number, private readonly about: Record<string, unknown>) {
     this.now = about.turn as Attempt | undefined;
   }
 
@@ -293,6 +296,18 @@ export class Step {
 
   write(consequence: string): Promise<void> {
     return this.run.put(consequence, [this.run.event(this.seq, 'tool_call', { ...this.about, turn: this.now })]);
+  }
+
+  /** The `handler` of the task begins its work. Returns whether it had begun before the run was cut off. */
+  async handlerBegins(): Promise<boolean> {
+    if (this.handled) return this.resumed;
+    this.handled = true;
+    this.resumed = this.about.handled === true;
+    if (!this.resumed) {
+      this.about.handled = true;
+      await this.write(`so the handler of the task "${this.name}" was not run`);
+    }
+    return this.resumed;
   }
 
   /**
@@ -352,9 +367,10 @@ export class Step {
       this.run.warn(`the task "${this.name}" published ${lost.map((key) => JSON.stringify(key)).join(', ')}, which JSON cannot hold, so it runs again after a crash`);
       return;
     }
-    this.end = { ...end };
+    const unset = Object.keys(variables).filter((key) => variables[key] === undefined);
+    this.end = { ...end, ...(unset.length > 0 && { unset }) };
     await this.run.put(`so the run ends here: the end of the task "${this.name}" is not on the disk`,
-      [this.run.event(this.seq, 'tool_result', { ...end, ...this.run.changedState() }), ...this.run.hasEnded(this)]);
+      [this.run.event(this.seq, 'tool_result', { ...this.end, ...this.run.changedState() }), ...this.run.hasEnded(this)]);
   }
 }
 

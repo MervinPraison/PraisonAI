@@ -23,6 +23,8 @@ export interface CommandFlag {
   required?: boolean;
   /** It may also be given without a value: the next word is its value only when it ends with this. */
   optionalValue?: string;
+  /** The number may be below 0, as in `--priority -1`. */
+  signed?: boolean;
 }
 
 export interface Subcommand {
@@ -95,7 +97,8 @@ export const COMMANDS: Record<string, Command> = {
       { name: 'model', short: 'm', type: 'string', description: 'Model of the agents that name none' },
       { name: 'trace', type: 'boolean', default: false, description: 'Print what ran and how long it took to stderr' },
       { name: 'cache', type: 'string', optionalValue: '.json', description: 'Take the steps that were finished before with the same input from this .json file, also those of a run that ended well. Delete the file to begin anew. Default: one in ~/.praisonai/runs' },
-      { name: 'answer', type: 'string', description: 'What to answer the pause at which the workflow waits, as JSON or text. Needs the --cache and the input it was started with' }
+      { name: 'answer', type: 'string', description: 'What to answer the pause at which the workflow waits, as JSON or text. Needs the --cache and the input it was started with' },
+      { name: 'pause-id', type: 'string', description: 'With --answer: the id of the pause it is for, so that an answer sent twice does not count for the next pause' }
     ]
   },
   agents: {
@@ -602,7 +605,7 @@ export const COMMANDS: Record<string, Command> = {
       { name: 'assignee', short: 'a', type: 'string', description: 'With list and create: who does the task' },
       { name: 'limit', short: 'l', type: 'integer', description: 'With list: how many tasks to show (default: 50)' },
       { name: 'body', type: 'string', description: 'With create: the description' },
-      { name: 'priority', type: 'integer', description: 'With create: a higher number comes first' },
+      { name: 'priority', type: 'integer', signed: true, description: 'With create: a higher number comes first' },
       { name: 'summary', type: 'string', description: 'With complete: what was done' },
       { name: 'comment', type: 'string', description: 'With complete: a comment to add' }
     ]

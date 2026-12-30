@@ -607,4 +607,22 @@ steps:
       process.chdir(cwd);
     }
   });
+
+  it('praisonai-ts workflow keeps files with one name apart, and takes an answer for its pause only', async () => {
+    const home = process.env.PRAISONAI_HOME;
+    process.env.PRAISONAI_HOME = folder;
+    try {
+      const [one, two] = ['one.yaml', 'two.yaml'].map((name) => path.join(folder, name));
+      for (const name of [one, two]) fs.writeFileSync(name, 'steps:\n  - pause: { name: check }\n  - pause: { name: sure }\n');
+      const run = async (name: string, ...more: string[]) => (await runCli('workflow', name, 'tea', '--cache', '--json', ...more)).json;
+      const { id } = (await run(one)).data.paused;
+      const next = await run(one, '--answer', 'null', '--pause-id', id);
+      expect(next.data).toMatchObject({ results: { check: { status: 'completed', output: null } }, paused: { step: 'sure' } });
+      expect(JSON.stringify(await run(one, '--answer', 'null', '--pause-id', id))).toContain('was answered already');
+      expect((await run(two)).data.paused).toMatchObject({ step: 'check' });
+    } finally {
+      if (home === undefined) delete process.env.PRAISONAI_HOME;
+      else process.env.PRAISONAI_HOME = home;
+    }
+  });
 });

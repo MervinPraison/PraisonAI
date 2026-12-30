@@ -23,9 +23,9 @@ export async function execute(args: string[], options: Record<string, unknown>):
 
 async function run(store: SQLiteKanbanStore, subcommand: string, args: string[], options: Record<string, unknown>, isJson: boolean): Promise<void> {
   const word = (name: string) => (options[name] === undefined ? undefined : String(options[name]));
-  const whole = (name: string, otherwise: number) => {
+  const whole = (name: string, otherwise: number, least = 0) => {
     const value = Number(options[name] ?? otherwise);
-    if (!Number.isInteger(value) || value < 0) throw new Error(`--${name} needs a whole number`);
+    if (!Number.isInteger(value) || value < least) throw new Error(`--${name} needs a whole number`);
     return value;
   };
   const board = word('board');
@@ -66,7 +66,7 @@ async function run(store: SQLiteKanbanStore, subcommand: string, args: string[],
     case 'create': {
       const task = await store.createTask({
         title: args.join(' '), body: word('body'), assignee: word('assignee'), status: word('status') as KanbanStatus | undefined,
-        priority: whole('priority', 0), board,
+        priority: whole('priority', 0, -Infinity), board,
       });
       print(taskRecord(task), [`✓ Created task ${task.id} (${task.status})`]);
       break;

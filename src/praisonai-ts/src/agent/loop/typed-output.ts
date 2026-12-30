@@ -64,7 +64,7 @@ export class TypedOutput {
   readonly json: Record<string, any>;
   /** Hears, for each request, what is written of the answer so far. None of it is checked. */
   onPartial?: (partial: unknown) => void;
-  private checked?: { text: string; value: unknown };
+  private checked?: { text: string; value: unknown; isString?: boolean };
 
   /** `templates`: of the agent, whose `response` may stand around the answer that a caller gets. */
   constructor(readonly schema: any, private readonly templates?: TemplateConfig) {
@@ -87,7 +87,7 @@ export class TypedOutput {
     const { type, properties, required, additionalProperties } = this.json ?? {};
     const isObject = !type && (properties ?? required ?? additionalProperties) !== undefined;
     const checked = await checkAnswer(this.schema, answer, decoded && !isObject);
-    if ('text' in checked) this.checked = checked;
+    if ('text' in checked) this.checked = { ...checked, isString: decoded && !isObject };
     return checked;
   }
 
@@ -113,7 +113,8 @@ export class TypedOutput {
   /** What {@link read} makes its value of: JSON can hold it, and the schema can read it again. */
   async readJson(answer: string): Promise<unknown> {
     await this.read(answer);
-    const { text } = this.checked!;
+    const { text, isString } = this.checked!;
+    if (isString) return text;
     try {
       // A string without its quotes can look like other JSON.
       if ('text' in await checkAnswer(this.schema, text)) return JSON.parse(text);

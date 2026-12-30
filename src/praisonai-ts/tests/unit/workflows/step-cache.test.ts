@@ -335,6 +335,45 @@ describe('what is not kept', () => {
   });
 });
 
+describe('objects that a step and those before it share', () => {
+  const twice = async (steps: (broken: boolean) => any[]) => {
+    const cache = new InMemoryStepCache();
+    const run = async (broken: boolean) => (await new AgentFlow({ name: 'f', cache, steps: steps(broken) }).run('x')).context.metadata;
+    await run(true);
+    took();
+    return run(false);
+  };
+  const stop = (broken: boolean) => () => { if (broken) throw new Error('no'); };
+
+  it('an output that is a variable stays that variable', async () => {
+    const { list } = await twice((broken) => [
+      step('make', (_i, context) => { const made: string[] = []; context.set('list', made); return made; }),
+      step('add', (input) => { stop(broken)(); input.push('b'); return 'ok'; }),
+    ]);
+    expect([list, took()]).toEqual([['b'], ['add']]);
+  });
+
+  it('an output with a part of a variable is not kept', async () => {
+    const { list } = await twice((broken) => [
+      step('make', (_i, context) => { const made: string[] = []; context.set('list', made); return { made }; }),
+      step('add', (input) => { stop(broken)(); input.made.push('b'); return 'ok'; }),
+    ]);
+    expect([list, took()]).toEqual([['b'], ['make', 'add']]);
+    expect(messages()[0]).toContain('is not kept, because its output and its variable "list" hold the same object');
+  });
+
+  it('a step that changes an earlier result is not kept', async () => {
+    const seen: unknown[] = [];
+    await twice((broken) => [
+      step('draft', () => ({ approved: false })),
+      step('approve', (input) => { input.approved = true; return 'ok'; }),
+      step('send', (_i, context) => { stop(broken)(); seen.push(context.stepResults.get('draft').output); return 'sent'; }),
+    ]);
+    expect([seen, took()]).toEqual([[{ approved: true }], ['approve', 'send']]);
+    expect(messages()[0]).toContain('the result of step "approve" is not kept, because it changed');
+  });
+});
+
 describe('InMemoryStepCache', () => {
   const entry = (output: unknown): StepCacheEntry => ({ output, variables: {} });
 

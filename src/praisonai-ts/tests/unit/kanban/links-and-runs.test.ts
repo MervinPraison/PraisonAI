@@ -203,6 +203,32 @@ describe('failures', () => {
     });
   });
 
+  it.each([
+    ['the older one completes first', ['older', 'newer'], 1],
+    ['the newer one fails first', ['newer', 'older'], 1],
+  ] as const)('ends the block that two attempts made: %s', async (_, order, left) => {
+    const id = await add('a', 'ready', { max_retries: 2 });
+    const runs = { older: await board.startRun(id), newer: 0 };
+    await board.recordFailure(id);
+    runs.newer = await board.startRun(id);
+    expect(await board.recordFailure(id)).toBe(true);
+
+    for (const one of order) await board.closeRun(runs[one], one === 'older' ? 'completed' : 'failed');
+    expect(await board.getTask(id)).toMatchObject({ status: 'ready', consecutive_failures: left });
+    expect(await board.claimTask(id, 'w')).toBe(true);
+  });
+
+  it('ends the block of an older attempt when the newer one is over', async () => {
+    const id = await add('a', 'ready', { max_retries: 1 });
+    const older = await board.startRun(id);
+    await board.recordFailure(id);
+    const newer = await board.startRun(id);
+    await board.closeRun(older, 'completed');
+    expect(await board.getTask(id)).toMatchObject({ status: 'blocked', consecutive_failures: 0 });
+    await board.closeRun(newer, 'completed');
+    expect(await board.getTask(id)).toMatchObject({ status: 'ready' });
+  });
+
   it('counts failures after the latest success when an older attempt completes late', async () => {
     const id = await add('a', 'ready');
     const older = await board.startRun(id);

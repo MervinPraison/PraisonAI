@@ -27,7 +27,7 @@ import { isReadOnlyToolName, ToolNotRestartSafeError } from '../../tools/decorat
 import type { AgentChatOptions } from '../options';
 import { stableStringify } from '../features/autonomy';
 import { typedOutputOf } from '../features/chat-options';
-import { createAsyncStore, withRunMark } from '../run-scope';
+import { createAsyncStore, runMarkOf, withRunMark } from '../run-scope';
 import { isSuspended, RunSuspendedError, type PendingApproval } from '../run-suspended';
 import type { Agent } from '../simple';
 import { withOwnIds } from './run-loop';
@@ -150,10 +150,16 @@ export async function runDurably(
       }
     }
     if (resumeRunId !== undefined) await durable.resume(resumeRunId);
-    const answer = await inside(durable, () => handed.run({}, () => run(withRunMark(options, { durable }))));
+    const { turns = [] } = runMarkOf(options) ?? {};
+    const answer = await inside(durable, () => handed.run({}, () => run(withRunMark(options, { durable, turns }))));
+    const { stopReason = 'completed' } = turns[turns.length - 1] ?? {};
     const typed = typedOutputOf(options);
     // One that does not fit throws where the caller reads it.
-    await durable.close('succeeded', { answer: typed ? await typed.readJson(answer).catch(() => answer) : answer });
+    await durable.close('succeeded', {
+      answer: typed ? await typed.readJson(answer).catch(() => answer) : answer,
+      // As in Python a run that gave an answer has succeeded, also one that the model did not finish.
+      ...(stopReason !== 'completed' && { stop_reason: stopReason }),
+    });
     return answer;
   } catch (error) {
     await durable.close(durable.outcomeOf(error), isSuspended(error) ? { waits: true } : { last_error: String((error as Error)?.message || error) });

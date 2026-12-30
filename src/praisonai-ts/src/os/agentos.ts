@@ -397,7 +397,10 @@ export class AgentOS implements AgentOSProtocol {
         }));
         app.post(`${apiPrefix}/flows/:name/run`, route(async (req, res) => {
             const flow = find('Flow', this.flows, req.params.name);
-            const run = await flow.run(this._readMessage(req.body), separateRun({}));
+            // One caller's answer to a pause must not count for another one, who asks the same.
+            const { session_id } = req.body ?? {};
+            const own = session_id != null && (flow as { mayPause?: boolean }).mayPause ? { variables: { session_id } } : {};
+            const run = await flow.run(this._readMessage(req.body), separateRun(own));
             const failed = !run?.paused && run?.output === undefined && run?.results?.find((step: any) => step.status === 'failed');
             if (failed) throw failed.error ?? new Error(`Step ${failed.stepName} failed`);
             const output = run && typeof run === 'object' && 'output' in run ? run.output : run;

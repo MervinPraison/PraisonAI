@@ -21,6 +21,8 @@ import { roundsOf, routedBy, textOf } from './step-prompt';
 export interface StepCacheEntry {
   /** What the step returned. Missing when that was nothing. */
   output?: unknown;
+  /** The variable that is the very object the step returned, in place of `output`. */
+  outputIn?: string;
   /** The variables it wrote. */
   variables: Record<string, unknown>;
   /** The names of the variables it deleted. */
@@ -157,7 +159,7 @@ export class CachedRun {
     let hit = false;
     let key: string | undefined;
     let made: ReturnType<typeof attemptTo<StepCacheEntry>> | undefined;
-    let start: { variables: Map<string, string>; written: Set<string>; talk?: () => any[]; turns: any[]; said: number } | undefined;
+    let start: { variables: Map<string, string>; earlier: Map<string, string>; written: Set<string>; talk?: () => any[]; turns: any[]; said: number } | undefined;
 
     const ended = await task.run(input, context, async (given, scope) => {
       const attempt = ++attempts;
@@ -169,7 +171,7 @@ export class CachedRun {
           const text = this.numbered(this.describe(step, task, given, scope, variables));
           // A task of a team reads the agent's own conversation, also in a branch, and adds nothing to it.
           const talk = await conversationOf(agent, isTeamTask(step) ? undefined : scope);
-          start = { variables, written: new Set(writtenIn(scope)), talk, turns: talk ? turnsIn(talk()) : [], said: talk?.().length ?? 0 };
+          start = { variables, earlier: earlierIn(given, scope), written: new Set(writtenIn(scope)), talk, turns: talk ? turnsIn(talk()) : [], said: talk?.().length ?? 0 };
           key = await digest(text);
         } catch (error) {
           await this.warnOnce('key', `the step "${task.name}" cannot be cached: ${messageOf(error)}`);
@@ -178,12 +180,12 @@ export class CachedRun {
         throwIfCancelled(scope.signal);
         if (entry && await this.restore(entry, step, scope, start!, onValue)) {
           hit = true;
-          return entry.output;
+          return entry.outputIn === undefined ? entry.output : scope.metadata[entry.outputIn];
         }
       }
       const output = await task.execute(given, scope);
       if (key && start && attempt === attempts) {
-        const { talk, turns, said, variables, written } = start;
+        const { talk, turns, said, variables, earlier, written } = start;
         // Copied now: a later step may change what this one returned.
         made = attemptTo(() => {
           const now = variablesOf(scope);
@@ -192,11 +194,17 @@ export class CachedRun {
           const shared = other.find((name) => sharedVariable(scope, name));
           if (shared) throw new Error(`its variable "${shared}" is one object for several branches or items, and one of them changed it. Let each return what it adds`);
           const changed = [...now.keys()].filter((name) => other.includes(name) || (writtenIn(scope)?.has(name) && !written.has(name)));
+          const later = earlierIn(given, scope);
+          const spoiled = [...earlier].find(([name, text]) => later.get(name) !== text)?.[0];
+          if (spoiled !== undefined) throw new Error(`it changed ${spoiled}, which a later run would not see. Let it return what is new`);
+          const outputIn = typeof output === 'object' && output !== null ? changed.find((name) => scope.metadata[name] === output) : undefined;
+          const parts = outputIn === undefined ? changed.find((name) => shareAnObject(output, scope.metadata[name])) : undefined;
+          if (parts !== undefined) throw new Error(`its output and its variable "${parts}" hold the same object, which would be two in a later run`);
           const deleted = [...variables.keys()].filter((name) => !now.has(name));
           const messages = talk?.().slice(said) ?? [];
           messages.forEach((message) => saidInFlows.add(message));
           return {
-            ...(output !== undefined && { output: plain(output, '') }),
+            ...(outputIn !== undefined ? { outputIn } : output !== undefined && { output: plain(output, '') }),
             variables: Object.fromEntries(changed.map((name) => [name, plain(scope.metadata[name], `its variable "${name}"`)])),
             ...(deleted.length > 0 && { deleted }),
             ...(talk && { conversation: { before: this.nameless(turnsText(turns)), turns: turns.length, said: plain(messages, 'its conversation') as any[] } }),
@@ -243,7 +251,8 @@ export class CachedRun {
   private async restore(
     entry: StepCacheEntry, step: FlowStep, context: WorkflowContext, { talk, turns }: { talk?: () => any[]; turns: any[] }, onValue: (value: unknown) => void,
   ): Promise<boolean> {
-    const { conversation, output } = entry;
+    const { conversation, outputIn } = entry;
+    const output = outputIn === undefined ? entry.output : entry.variables[outputIn];
     let toSay: any[] = [];
     if (talk) {
       if (!conversation) return false;
@@ -428,6 +437,25 @@ function textOfVariable(name: string, value: unknown): string {
   } catch (error) {
     throw new Error(`its variable "${name}" cannot be read: ${messageOf(error)}`);
   }
+}
+
+/** What the steps before had made, and what the flow was started with, as text. A step may change it in place. */
+function earlierIn(given: unknown, { input, stepResults }: WorkflowContext): Map<string, string> {
+  const texts = new Map([['its input', stable(given)], ['the input of the flow', stable(input)]]);
+  for (const [name, { output }] of stepResults) if (typeof output === 'object') texts.set(`the result of "${name}"`, stable(output));
+  return texts;
+}
+
+function objectsIn(value: unknown, found = new Set<unknown>()): Set<unknown> {
+  if (typeof value !== 'object' || value === null || found.has(value)) return found;
+  found.add(value);
+  for (const item of Object.values(value)) objectsIn(item, found);
+  return found;
+}
+
+function shareAnObject(one: unknown, other: unknown): boolean {
+  const objects = objectsIn(one);
+  return objects.size > 0 && [...objectsIn(other)].some((item) => objects.has(item));
 }
 
 /** A value with more objects is not written out: a client or a page of a browser leads to all of a program. */

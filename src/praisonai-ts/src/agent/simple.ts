@@ -2935,6 +2935,8 @@ export class Agent {
       // skipped on this path, so record it here.
       onToken?.(cached);
       this.lastStopReason = stopReason;
+      // Nothing was done, so there is no run in the journal either.
+      if (this.durable) this.lastDurableRunId = undefined;
       runMarkOf(options)?.log?.turns.push({ prompt, answer: cached, stopReason, calls: [], cached: true });
       return (this._lastResult = cached);
     }

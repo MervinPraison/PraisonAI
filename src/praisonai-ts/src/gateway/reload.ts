@@ -89,8 +89,8 @@ interface Swap extends Channel {
 const PLATFORM_MS = 30_000;
 /** For the answers that a bot was writing when another one took its place. */
 const LAST_ANSWERS_MS = 30_000;
-/** Settings that say who may write. After a change of these nobody gets an answer under the old ones. */
-const ACCESS = ['allowed_users', 'allowlist', 'blocklist', 'allowed_channels', 'unknown_user_policy', 'owner_user_id', 'group_policy'];
+/** Settings that say who may write, or approve a tool. After a change of these nobody gets an answer under the old ones. */
+const ACCESS = ['allowed_users', 'allowlist', 'blocklist', 'allowed_channels', 'unknown_user_policy', 'owner_user_id', 'group_policy', 'approval_users', 'approval_channel'];
 const LATE: unique symbol = Symbol('late');
 
 /** What `work` gives, or LATE when it takes too long or the gateway stops. */
