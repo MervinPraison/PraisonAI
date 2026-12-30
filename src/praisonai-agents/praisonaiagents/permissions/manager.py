@@ -877,6 +877,7 @@ class PermissionManager:
     # The kinds whose rest is the path of a file that a tool changes, moves or copies.
     _CHANGE_PREFIXES = (*(p for p in _FILE_PREFIXES if p != "apply_patch:"),
                         "move:", "move_file:", "copy:", "copy_file:")
+    _PATCH_KINDS = ("edit:", "write:", "delete:", "move:")  # of the files that a patch names
 
     # Read-tool prefixes whose ``<prefix>:<path>`` target is gated by the
     # secret-file default. A default coding agent can otherwise ``read`` a
@@ -1790,7 +1791,7 @@ class PermissionManager:
 
         kinds = target_prefixes(tool_name) if by_args else ()
         if by_args and tool_name == "apply_patch":
-            kinds = ("edit:", "write:", "delete:", "move:")
+            kinds = self._PATCH_KINDS
         allow = PermissionAction.ALLOW
         for rules in () if self._rules_unavailable else (self._user_rules, self._rules):
             # Only such a pattern can match both names, and these checks are cheap.
@@ -1847,7 +1848,7 @@ class PermissionManager:
         agent = agent_name or self.agent_name
         kinds, by_args = ("\0",), False
         if self._user_rules or self._rules:
-            kinds = target_prefixes(targets[0]) or kinds
+            kinds = (self._PATCH_KINDS if targets[0] == "apply_patch" else target_prefixes(targets[0])) or kinds
             by_args = read_tool_paths(targets[0]) is not None or any(t.startswith(kinds) for t in targets[1:])
         if cwd:
             # A name inside it, so the target is ``external_dir:<cwd>/*``.
