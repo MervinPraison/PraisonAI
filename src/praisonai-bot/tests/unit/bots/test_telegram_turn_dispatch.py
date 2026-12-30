@@ -244,6 +244,7 @@ async def test_retry_and_recap_use_this_chat(start):
         for text, chat in (("in the group", -77), ("in private", 5)):
             api.say(text, chat=chat)
             await api.until(lambda: agent.calls[-1:] and text in agent.calls[-1])
+        await api.until(lambda: len(api.sent) == 2)  # answered, so the history is saved
         api.say("/recap", chat=-77)
         await api.until(lambda: any("in the group" in text for text in api.sent[2:]))
         api.say("/retry", chat=-77)
