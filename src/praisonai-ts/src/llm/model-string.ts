@@ -14,7 +14,8 @@ const FAMILIES: readonly [RegExp, string][] = [
 ];
 
 /** Whether `providerId` is one of these vendors, whose servers may speak another protocol than OpenAI's. */
-export const isVendor = (providerId: string): boolean => FAMILIES.some(([, id]) => id === providerId);
+export const isVendor = (providerId: string): boolean =>
+  ['oai', 'claude', 'gemini'].includes(providerId) || FAMILIES.some(([, id]) => id === providerId);
 
 /** The provider that a name without one, such as `mistral-large-latest`, means. */
 export function inferProviderFromModel(model: string): string | undefined {

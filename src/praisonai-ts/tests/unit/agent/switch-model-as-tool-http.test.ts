@@ -128,10 +128,13 @@ describe('switchModel', () => {
     }
   });
 
-  it('leaves the server of another vendor with a model of OpenAI', () => {
-    const agent = make({ instructions: 'x', llm: 'anthropic/claude-sonnet-5' });
-    agent.switchModel('gpt-4o-mini');
-    expect([(agent as any)._apiKey, (agent as any)._baseURL]).toEqual([undefined, undefined]);
+  it.each(['anthropic/claude-sonnet-5', 'claude/claude-sonnet-5'])('leaves the server of another vendor, %s', async llm => {
+    const agent = make({ instructions: 'x', llm });
+    for (const model of ['gpt-4o-mini', 'meta-llama/B']) {
+      agent.switchModel(model);
+      await agent.getBackend();
+      expect([(agent as any)._apiKey, (agent as any)._baseURL]).toEqual([undefined, undefined]);
+    }
   });
 
   it('uses the sign-in of `auth` again when it comes back', async () => {

@@ -3226,7 +3226,7 @@ export class Agent {
       const { isNameOnOwnServer } = await import('../llm/backend-resolver');
       // Only here is it known that what is before the slash is no provider: such a model is one more on the caller's server.
       const home = this._home;
-      if (home?.baseURL && !this._baseURL && isNameOnOwnServer(this.llm, home.baseURL)) pointAtModel(this, this.llm, home);
+      if (home?.baseURL && home.providers.includes('openai') && !this._baseURL && isNameOnOwnServer(this.llm, home.baseURL)) pointAtModel(this, this.llm, home);
     }
 
     const loading = (this._backendPromise ??= (async () => {
