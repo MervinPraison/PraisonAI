@@ -344,9 +344,18 @@ def git_commit_files(message: str, rel_paths: list[str], root: Optional[Path] = 
         capture_output=True,
     )
     if result.returncode == 0:
-        print(f"  ⏭️  Nothing to commit for: {message}")
-        return False
-    run(["git", "commit", "-m", message], cwd=root)
+        # An earlier run can have committed and then failed to push.
+        ahead = subprocess.run(
+            ["git", "rev-list", "--count", "origin/main..HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if ahead in ("", "0"):
+            print(f"  ⏭️  Nothing to commit for: {message}")
+            return False
+    else:
+        run(["git", "commit", "-m", message], cwd=root)
     # Workflows commit generated files to main on their own, so it may move at any time.
     for attempt in range(1, 6):
         if run(["git", "pull", "--rebase", "--autostash", "origin", "main"], cwd=root, check=False).returncode:

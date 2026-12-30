@@ -112,9 +112,12 @@ def model():
     "workflows/workflow_parallel.py",
 ])
 def test_example_runs(model, name, tmp_path):
+    # Only what Python needs to start: no key, proxy or model setting of the developer
+    # reaches the example, which runs outside the network guard of conftest.py.
+    keep = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "VIRTUAL_ENV")
     env = {
-        **os.environ,
-        "HOME": str(tmp_path), "PRAISONAI_HOME": str(tmp_path / "home"),
+        **{key: os.environ[key] for key in keep if key in os.environ},
+        "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "PRAISONAI_HOME": str(tmp_path / "home"),
         "OPENAI_API_KEY": "sk-not-a-real-key",
         "OPENAI_BASE_URL": f"http://127.0.0.1:{model.server_port}/v1",
         "OPENAI_API_BASE": f"http://127.0.0.1:{model.server_port}/v1",

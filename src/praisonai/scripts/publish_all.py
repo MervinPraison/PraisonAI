@@ -175,7 +175,8 @@ def _publish(
         if skip[key]:
             continue
         pkg, ver = lib.PYPI_NAMES[key], planned[key]
-        if lib.pypi_has_version(pkg, ver):
+        already = lib.pypi_has_version(pkg, ver)
+        if already:
             print(f"⏭️  {pkg}=={ver} already on PyPI")
         else:
             print(f"\n📦 Publishing {pkg} {ver}")
@@ -185,11 +186,12 @@ def _publish(
                 lib.raise_core_minimum(planned["agents"], (key,))
                 lib.bump_small_package_files(key, ver)
             lib.publish_package(root / "src" / f"praisonai-{key}")
-            _wait(pkg, ver, args.max_wait)
         if not args.no_git:  # also after an earlier run that published but did not commit
             files = (lib.small_package_release_files(key) if key != "agents"
                      else [lib.CORE_PYPROJECT, "src/praisonai-agents/uv.lock"])
             lib.git_commit_files(f"Bump {pkg} to {ver}", files, root)
+        if not already:  # after the commit: a wait that times out must not leave the files behind
+            _wait(pkg, ver, args.max_wait)
 
     # --- 2. praisonai wrapper ---
     if skip["wrapper"]:

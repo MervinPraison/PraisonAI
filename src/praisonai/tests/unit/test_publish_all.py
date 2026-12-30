@@ -125,10 +125,28 @@ def test_a_push_that_fails_stops_the_release_and_the_named_command_finishes_it(r
     command = re.search(r"continue with:\n  python scripts/publish_all.py (.*)", out)[1].split()
 
     hook.unlink()
-    _git(release.root, "push", "-q", "origin", "main")
+    code, out = release(*command)  # pushes the commit that was left behind
+    assert code == 0, out
+    assert _git(release.root, "rev-parse", "HEAD") == _git(release.origin, "rev-parse", "main")
+    assert {version for name, version in release.published if name == "praisonaiagents"} == {"1.9.10"}
+    assert len(release.published) == 8
+
+
+def test_a_wait_that_times_out_leaves_a_clean_tree_and_the_named_command_finishes(release, scripts, monkeypatch):
+    _, publish_all = scripts
+
+    def timeout(package, version, _max_wait):
+        raise RuntimeError(f"Timeout waiting for {package}=={version} on PyPI")
+
+    monkeypatch.setattr(publish_all, "_wait", timeout)
+    code, out = release("--all", "--skip-wrapper")
+    assert code == 1
+    assert _git(release.root, "status", "--porcelain") == ""
+    command = re.search(r"continue with:\n  python scripts/publish_all.py (.*)", out)[1].split()
+
+    monkeypatch.setattr(publish_all, "_wait", lambda *_args: None)
     code, out = release(*command)
     assert code == 0, out
-    assert {version for name, version in release.published if name == "praisonaiagents"} == {"1.9.10"}
     assert len(release.published) == 8
 
 

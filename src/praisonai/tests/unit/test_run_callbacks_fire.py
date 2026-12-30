@@ -50,6 +50,40 @@ def test_agent_and_task_callbacks_run(use_async, monkeypatch, tmp_path):
     assert len(tasks) == 1
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+def test_callbacks_run_on_the_builtin_client(use_async, monkeypatch, tmp_path):
+    """A bare OpenAI name calls the built-in client, not the LLM spec above."""
+    from types import SimpleNamespace
+
+    from praisonai import _entrypoint
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    message = SimpleNamespace(content="hello", role="assistant", tool_calls=None, parsed=None, refusal=None)
+    answer = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
+
+    async def answer_async(*_a, **_k):
+        return answer
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-offline")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(_entrypoint, "_build_config_list", lambda: [{"model": "gpt-4o-mini"}])
+    monkeypatch.setattr(OpenAIClient, "create_completion", lambda *_a, **_k: answer)
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", answer_async)
+
+    steps, tasks = [], []
+    call = dict(framework="praisonai", agent_yaml=YAML,
+                agent_callback=steps.append, task_callback=tasks.append)
+    if use_async:
+        result = asyncio.run(_entrypoint.arun("agents.yaml", **call))
+    else:
+        result = _entrypoint.run("agents.yaml", **call)
+
+    assert "hello" in result
+    assert [step.content for step in steps] == ["hello"]
+    assert len(tasks) == 1
+
+
 WORKFLOW_YAML = """
 framework: praisonai
 process: workflow
