@@ -451,6 +451,9 @@ class BotSessionManager:
         # against that cache; the memory-pressure sweep skips any such key so a
         # live turn is never aborted. Empty in normal steady state.
         self._in_flight: Dict[str, int] = {}
+        # Group messages observed during a turn of their session. The turn writes
+        # its own copy of the transcript, so they are added when it has done that.
+        self._waiting_passive: Dict[str, List[Tuple[str, Dict[str, Any], Dict[str, str]]]] = {}
         # Issue #3804: per-session durable-flush marker (storage_key present iff
         # the in-memory cache is known to match a completed store write). Cleared
         # before each store write and set only after it fully succeeds, so a
@@ -2483,10 +2486,13 @@ class BotSessionManager:
                         from ._room import GatewayRoom
 
                         room_turn = isinstance(agent, GatewayRoom)
-                    load = partial(
-                        self._load_history, user_id,
-                        preserve_room_routing=room_turn, **route,
-                    )
+                    def load() -> List[Dict[str, Any]]:
+                        # The turn before this one may not have added them yet.
+                        self._add_waiting_passive(_inflight_key)
+                        return self._load_history(
+                            user_id, preserve_room_routing=room_turn, **route,
+                        )
+
                     user_history = await loop.run_in_executor(
                         None, _load_ctx.run, load
                     )
@@ -3375,6 +3381,7 @@ class BotSessionManager:
             self._in_flight[storage_key] = remaining
         else:
             self._in_flight.pop(storage_key, None)
+            self._add_waiting_passive(storage_key)
         self._last_work = self._last_active[storage_key] = time.monotonic()
 
     def warm_sessions(self) -> "List[WarmSession]":
@@ -3638,7 +3645,8 @@ class BotSessionManager:
         conversation. No agent run is dispatched. Appends directly under a
         per-key threading lock so it is safe to call from any sync/async
         context (including inline on the inbound handler's own loop thread);
-        errors are swallowed.
+        errors are swallowed. During a turn of the same session the entry waits
+        until the turn has saved its transcript.
 
         Optional ``chat_id``/``thread_id``/``account``/``chat_type`` route kwargs
         are threaded through so that with ``session_scope='per_chat'`` the
@@ -3664,23 +3672,42 @@ class BotSessionManager:
         # context and never blocks the loop.
         try:
             storage_key = self._storage_key(user_id, **route)
-            sync_locks = getattr(self, "_user_sync_locks", None)
-            if sync_locks is None:
-                self._user_sync_locks = sync_locks = {}
-            lock = sync_locks.get(storage_key)
-            if lock is None:
-                import threading
-                lock = sync_locks[storage_key] = threading.Lock()
-            with lock:
-                # This append rewrites the transcript, including any completed room turns.
-                history = self._load_history(user_id, preserve_room_routing=True, **route)
-                history.append(entry)
-                self._save_history(user_id, history, **route)
-                self._last_active[storage_key] = time.monotonic()
+            if self._in_flight.get(storage_key):
+                self._waiting_passive.setdefault(storage_key, []).append((user_id, entry, route))
+            else:
+                self._append_passive(storage_key, user_id, [entry], route)
             return True
         except Exception as e:  # pragma: no cover — defensive, never break inbound
             logger.warning("record_passive failed: %s", e)
             return False
+
+    def _add_waiting_passive(self, storage_key: str) -> None:
+        """Add the messages that were observed during a turn that has ended."""
+        waiting = self._waiting_passive.pop(storage_key, None)
+        if not waiting:
+            return
+        user_id, _, route = waiting[0]
+        try:
+            self._append_passive(storage_key, user_id, [entry for _, entry, _ in waiting], route)
+        except Exception as e:  # pragma: no cover — defensive, never break a turn
+            logger.warning("Could not record the observed messages: %s", e)
+
+    def _append_passive(
+        self, storage_key: str, user_id: str, entries: List[Dict[str, Any]], route: Dict[str, str],
+    ) -> None:
+        sync_locks = getattr(self, "_user_sync_locks", None)
+        if sync_locks is None:
+            self._user_sync_locks = sync_locks = {}
+        lock = sync_locks.get(storage_key)
+        if lock is None:
+            import threading
+            lock = sync_locks[storage_key] = threading.Lock()
+        with lock:
+            # This append rewrites the transcript, including any completed room turns.
+            history = self._load_history(user_id, preserve_room_routing=True, **route)
+            history.extend(entries)
+            self._save_history(user_id, history, **route)
+            self._last_active[storage_key] = time.monotonic()
 
     def reset(self, user_id: str, **route: str) -> bool:
         """Clear a session's history.  Returns True if it existed.
@@ -3694,6 +3721,7 @@ class BotSessionManager:
         
         self._clear_session_data(storage_key, self._persist_key(storage_key))
         self._last_active.pop(storage_key, None)
+        self._waiting_passive.pop(storage_key, None)
         self._last_reset[storage_key] = time.monotonic()
         # Clear any per-user model override (set via /model) so a "start fresh"
         # actually remedies a bad/unavailable model instead of every later turn
