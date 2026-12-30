@@ -2847,7 +2847,12 @@ class ToolExecutionMixin:
                         break
         return final
 
-    def _after_agent_side_effects(self, prompt, response, *, process_auto_memory=True):
+    def _turn_outcome(self):
+        """Use the guardrail's verdict, not the wording of a possible model reply."""
+        turn = _active_turn_cancel.get()
+        return turn[2] if turn and turn[0] is self and len(turn) > 2 else {}
+
+    def _after_agent_side_effects(self, prompt, response, *, process_auto_memory=True, defer_nudge_save=False):
         """Run loop-agnostic after-agent side effects (no ``await`` inside).
 
         Covers auto-memory extraction, auto-learning extraction, and the
@@ -2856,7 +2861,7 @@ class ToolExecutionMixin:
         boundary.
         """
         # Auto-memory extraction (opt-in via MemoryConfig(auto_memory=True))
-        if response and process_auto_memory:
+        if response and process_auto_memory and not self._turn_outcome().get("notice"):
             prompt_str = without_events(self, _memory_prompt_text(prompt))
             if getattr(self, "_auto_memory", False):
                 self._process_auto_memory(prompt_str, str(response))
@@ -2879,7 +2884,14 @@ class ToolExecutionMixin:
         try:
             nudge = self._maybe_emit_nudge(prompt if isinstance(prompt, str) else str(prompt))
             if nudge and hasattr(self, "chat_history") and isinstance(self.chat_history, list):
-                self._append_to_chat_history({"role": "system", "content": nudge.strip()})
+                note = {"role": "system", "content": nudge.strip()}
+                self._append_to_chat_history(note)
+                if self._db is None and self.auto_save and self.auto_save == self._session_id:
+                    # A later streamed turn can advance the shared cursor before
+                    # the next autosave. Persist the note with the completed turn.
+                    if defer_nudge_save:
+                        return note
+                    self._persist_messages([note])
         except Exception as e:
             # Log learning nudge failures for debugging
             logger.warning("Learning nudge generation failed: %s", e, exc_info=True)
@@ -2966,13 +2978,17 @@ class ToolExecutionMixin:
             results = await self._hook_runner.execute(HookEvent.AFTER_AGENT, after_agent_input)
             response = self._apply_after_agent_results(response, after_agent_input, results)
 
-        if response and getattr(self, '_memory_instance', None):
+        if response and getattr(self, '_memory_instance', None) and not self._turn_outcome().get("notice"):
             prompt_str = without_events(self, _memory_prompt_text(prompt))
             if getattr(self, '_auto_memory', False):
                 await asyncio.to_thread(self._process_auto_memory, prompt_str, str(response))
             else:
                 await asyncio.to_thread(self._persist_memory_turn, prompt_str, str(response))
-        self._after_agent_side_effects(prompt, response, process_auto_memory=False)
+        pending_nudge = self._after_agent_side_effects(
+            prompt, response, process_auto_memory=False, defer_nudge_save=True,
+        )
+        if pending_nudge is not None:
+            await asyncio.to_thread(self._persist_messages, [pending_nudge])
 
         # Autonomous skill self-improvement loop (opt-in via self_improve=True).
         # In "background" mode the review runs off the hot path on the core
