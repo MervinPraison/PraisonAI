@@ -343,8 +343,9 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
     def _is_admitted(self, user_id: str, issue: Dict[str, Any]) -> bool:
         """Whether the access settings admit the user. ``allowed_channels`` lists issues or teams."""
-        team = issue.get("team") or {}
-        places = [issue.get("id"), issue.get("identifier"), issue.get("teamId"), team.get("id"), team.get("key")]
+        team, name = issue.get("team") or {}, str(issue.get("identifier") or "")
+        places = [issue.get("id"), name, issue.get("teamId"), team.get("id"),
+                  team.get("key") or name.rpartition("-")[0]]  # "ENG-7" is an issue of the team "ENG"
         return any(is_open_channel_sender_allowed(self, user_id, place) for place in places if place)
 
     async def _handle_comment(self, body: Dict[str, Any]) -> None:

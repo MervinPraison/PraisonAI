@@ -49,6 +49,13 @@ def test_the_creator_of_a_session_is_checked(creator, settings, admitted):
     assert _asked_by(settings, **creator) == (["u1"] if admitted else [])
 
 
+@pytest.mark.parametrize("key, admitted", [("ENG", True), ("OPS", False)])
+def test_the_team_is_read_from_the_issue_name_when_the_event_has_no_team(key, admitted):
+    issue = {name: value for name, value in ISSUE.items() if name != "team"}
+    asked = _asked_by({"allowed_channels": [key]}, creatorId="u1", issue=issue)
+    assert asked == (["u1"] if admitted else [])
+
+
 @pytest.mark.parametrize("settings, admitted", [({}, True), ({"allowed_users": ["u1"]}, False)])
 def test_a_session_without_a_creator_needs_an_open_channel(settings, admitted):
     assert _asked_by(settings) == (["linear-system"] if admitted else [])
