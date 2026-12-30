@@ -139,3 +139,17 @@ def test_late_result_of_a_deferred_tool_is_stored(bodies, tmp_path):
     session = tmp_path.name
     list(_agent(session, tools=[lookup]).iter_stream("one"))
     assert _stored(session) == ["one", "", '"wait"', "re: one", "[deferred:lookup] found"]
+
+
+@pytest.mark.parametrize("llm", ["gpt-4o-mini", "openai/gpt-4o-mini"])
+def test_start_with_stream_saves_the_turn_when_it_ends(bodies, tmp_path, llm):
+    session, copy = tmp_path.name, f"{tmp_path.name}-copy"
+    agent = _agent(session, copy, llm=llm)
+    expected = []
+    for prompt in ("one", "two"):
+        list(agent.start(prompt, stream=True))
+        expected += [prompt, f"re: {prompt}"]
+        assert _stored(copy) == _stored(session) == expected
+    with agent.ephemeral():
+        list(agent.start("three", stream=True))
+    assert _stored(copy) == _stored(session) == expected
