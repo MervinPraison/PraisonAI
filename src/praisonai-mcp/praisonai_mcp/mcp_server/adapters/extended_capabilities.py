@@ -59,10 +59,14 @@ def register_extended_capability_tools() -> None:
     @register_tool("praisonai.videos.generate")
     def videos_generate(
         prompt: str,
-        model: str = "vertex_ai/veo-3.1-fast-generate-001",
-        duration: int = 4,
+        model: Optional[str] = None,
+        duration: Optional[int] = None,
     ) -> str:
-        """Generate video from text prompt."""
+        """Generate video from text prompt.
+
+        :param model: Default: vertex_ai/veo-3.1-fast-generate-001
+        :param duration: Length in seconds. Default: 4 without a model, the provider's own length with one
+        """
         try:
             video_generate = _cap("video_generate")
         except ImportError:
