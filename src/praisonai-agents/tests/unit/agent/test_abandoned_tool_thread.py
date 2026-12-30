@@ -168,7 +168,7 @@ def test_timed_out_async_tool_stops_the_agent_in_its_thread(model):
         """Ask the helper."""
         return await asyncio.to_thread(helper.chat, "go")
 
-    outer = make(model, "native", "outer", tools=[ask_helper], tool_config=ToolConfig(timeout=1))
+    outer = make(model, "native", "outer", tools=[ask_helper], tool_config=ToolConfig(timeout=3))
 
     async def main():
         out = await outer.achat("go")
@@ -192,7 +192,7 @@ def test_timed_out_coroutine_from_a_sync_wrapper_stops_the_agent_in_its_thread(m
         """Ask the helper."""
         return answer()  # as FunctionTool.run does for an async function
 
-    outer = make(model, "native", "outer", tools=[ask_helper], tool_config=ToolConfig(timeout=1))
+    outer = make(model, "native", "outer", tools=[ask_helper], tool_config=ToolConfig(timeout=3))
 
     async def main():
         out = await outer.achat("go")

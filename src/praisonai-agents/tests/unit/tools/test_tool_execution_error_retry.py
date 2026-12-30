@@ -10,7 +10,13 @@ from praisonaiagents.config.feature_configs import ToolConfig
 from praisonaiagents.errors import ToolExecutionError
 from praisonaiagents.tools import tool
 from praisonaiagents.tools.retry import RetryPolicy
-from tests.unit.agent.test_turn_time_limit import _own_home  # noqa: F401  (fixture)
+
+
+@pytest.fixture(autouse=True)
+def _own_home(monkeypatch, tmp_path):
+    """No settings of the developer. Not imported: that module needs litellm."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
 both_paths = pytest.mark.parametrize("mode", ["sync", "async"])
 
