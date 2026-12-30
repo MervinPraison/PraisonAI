@@ -298,7 +298,7 @@ async def test_tool_rounds_do_not_add_session_writes(monkeypatch, tmp_path, as_a
         agent.chat("Read A and B", stream=False)
     assert executed == ["a", "b"]
     assert len(agent._session_store.get_chat_history("tool-history")) == 6
-    assert len(writes) == 2  # the prompt, then the tool turns, reply and run stats together
+    assert len(writes) == 1  # the staged prompt, tool turns, reply and run stats together
 
 
 @pytest.mark.asyncio

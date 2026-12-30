@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+
 import argparse
 import json
 import logging
@@ -34,6 +36,94 @@ def _availability_flag(name: str):
 def _sdk_default_model() -> str:
     from praisonaiagents.llm.model_providers import DEFAULT_MODEL
     return DEFAULT_MODEL
+
+
+_LEGACY_JSON_PROVIDER_BLOCKS = frozenset({
+    "content_filtered",
+    "refused",
+    "length_truncated",
+})
+
+
+def _legacy_json_terminal_status(agent, output_text, run_result) -> str:
+    """Map agent/run outcome to legacy ``--output json`` status (align with ``run -o json``)."""
+    if run_result is not None and getattr(run_result, "success", None) is False:
+        completion = getattr(run_result, "completion_reason", None) or ""
+        if completion in ("max_iterations", "max_iter"):
+            return "truncated"
+        return "failed"
+    try:
+        stop = getattr(agent, "last_stop_reason", None)
+    except Exception:
+        stop = None
+    if stop == "max_steps":
+        return "truncated"
+    if stop in _LEGACY_JSON_PROVIDER_BLOCKS:
+        return stop
+    if not output_text or not str(output_text).strip():
+        return "failed"
+    return "ok"
+
+
+def _legacy_json_error_text(exc: BaseException) -> str:
+    try:
+        from praisonaiagents.secrets import redact_outbound
+        return redact_outbound(str(exc))
+    except Exception:
+        return str(exc)
+
+
+def _write_legacy_json_envelope(envelope: dict, *, stdout=None) -> None:
+    """Emit a one-line JSON object without Rich markup or wrapping on stdout."""
+    stream = sys.stdout if stdout is None else stdout
+    stream.write(json.dumps(envelope, separators=(",", ":")) + "\n")
+    stream.flush()
+
+
+def _finish_vision_output(self, prompt, result):
+    if getattr(self.args, "guardrail", None):
+        from ..features.guardrail import GuardrailHandler
+        handler = GuardrailHandler(verbose=getattr(self.args, "verbose", False))
+        handler.post_process_result(result, self.args.guardrail)
+    if getattr(self.args, "save", False):
+        self._save_output(prompt, result)
+
+
+def _run_legacy_vision_json(self, prompt, llm, stdout):
+    from ..features.image import ImageHandler
+
+    start = time.monotonic()
+    model = llm.get("model") if isinstance(llm, dict) else llm
+    result = None
+    error = None
+    try:
+        handler = ImageHandler(verbose=getattr(self.args, "verbose", False))
+        execute_result = getattr(handler, "execute_result", None)
+        if execute_result is None:
+            raise RuntimeError("Upgrade praisonai-code to use legacy vision with --output json.")
+        outcome = execute_result(prompt=prompt, image_path=self.args.image, llm=llm)
+        model = outcome.model or model
+        if outcome.error is not None:
+            raise RuntimeError(outcome.error)
+        if not outcome.text or not outcome.text.strip():
+            raise RuntimeError("Image description returned no text.")
+        _finish_vision_output(self, prompt, outcome.text)
+        result = outcome.text
+    except Exception as exc:
+        error = _legacy_json_error_text(exc)
+
+    envelope = {
+        "result": result,
+        "status": "failed" if error is not None else "ok",
+        "model": model if isinstance(model, str) else None,
+        "duration_ms": round((time.monotonic() - start) * 1000),
+    }
+    if error is not None:
+        envelope["error"] = error
+    _write_legacy_json_envelope(envelope, stdout=stdout)
+    if error is not None:
+        sys.exit(1)
+    return result
 
 
 def _rewrite_query(self, query: str, rewrite_tools: str = None, verbose: bool = False) -> str:
@@ -334,7 +424,9 @@ def _save_output(self, prompt: str, result: str):
         f.write(f"# Prompt\n\n{prompt}\n\n")
         f.write(f"# Output\n\n{result}\n")
     
-    print(f"[green]✅ Output saved to: {filepath}[/green]")
+    mode = self._resolve_display_mode()
+    if mode != "jsonl":
+        print(f"[green]✅ Output saved to: {filepath}[/green]", file=sys.stderr if mode == "json" else None)
 
 def _run_direct_prompt_via_adapter(self, prompt):
     """Run a one-shot direct prompt through the FrameworkAdapterRegistry.
@@ -422,6 +514,16 @@ def handle_direct_prompt(self, prompt):
     if hasattr(self, 'args') and getattr(self.args, 'workflow', None):
         return self._run_inline_workflow(prompt)
     
+    args = getattr(self, "args", None)
+    if getattr(args, "image", None) and getattr(args, "output_format", None) == "json":
+        # The modern run command owns its output and does not set this legacy flag.
+        stdout = sys.stdout
+        with redirect_stdout(sys.stderr):
+            return _handle_direct_prompt(self, prompt, vision_stdout=stdout)
+    return _handle_direct_prompt(self, prompt)
+
+
+def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
     # Process @mentions in the prompt, not in the text of a file that `run --file`
     # put in front of it: that text goes to the model as it is.
     mention_context = ""
@@ -531,7 +633,10 @@ def handle_direct_prompt(self, prompt):
         # Set SDK output preset based on verbosity flags
         # The display dispatcher handles CLI rendering; this controls SDK-level behavior
         v = getattr(self.args, 'verbose', 0) if hasattr(self, 'args') else 0
-        if v >= 2:
+        if hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output():
+            # The CLI owns stdout in quiet and machine-output modes.
+            agent_config["output"] = "silent"
+        elif v >= 2:
             agent_config["output"] = "verbose"  # SDK debug-level detail
         elif v >= 1:
             agent_config["output"] = "verbose"
@@ -703,13 +808,15 @@ def handle_direct_prompt(self, prompt):
                     memory_kwargs["user_id"] = self.args.user_id
                 if getattr(self.args, 'auto_save', None):
                     memory_kwargs["auto_save"] = self.args.auto_save
-                    print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
+                    if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                        print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
                 if memory_kwargs:
                     from praisonaiagents import MemoryConfig
                     agent_config["memory"] = MemoryConfig(**memory_kwargs)
                 else:
                     agent_config["memory"] = True
-                print("[bold cyan]Memory enabled - agent will remember context across sessions[/bold cyan]")
+                if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                    print("[bold cyan]Memory enabled - agent will remember context across sessions[/bold cyan]")
             elif getattr(self.args, 'cli_project_sessions', False) and (
                 getattr(self.args, 'resume_session', None) or getattr(self.args, 'auto_save', None)
             ):
@@ -719,11 +826,13 @@ def handle_direct_prompt(self, prompt):
                     getattr(self.args, 'auto_save', None),
                 )
                 session_label = agent_config['memory'].auto_save or agent_config['memory'].session_id
-                print(f"[bold cyan]Project session enabled - session '{session_label}'[/bold cyan]")
+                if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                    print(f"[bold cyan]Project session enabled - session '{session_label}'[/bold cyan]")
             elif getattr(self.args, 'auto_save', None):
                 from praisonaiagents import MemoryConfig
                 agent_config["memory"] = MemoryConfig(auto_save=self.args.auto_save)
-                print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
+                if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                    print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
             
             if getattr(self.args, 'history', None):
                 if agent_config.get("memory") is None:
@@ -743,10 +852,14 @@ def handle_direct_prompt(self, prompt):
                 )
                 if _session_cfg:
                     agent_config["memory"] = _session_cfg
-                    print(
-                        f"[bold cyan]Session continuity enabled - "
-                        f"session '{_session_cfg.session_id}'[/bold cyan]"
-                    )
+                    if not (
+                        hasattr(self, "_wants_minimal_cli_output")
+                        and self._wants_minimal_cli_output()
+                    ):
+                        print(
+                            f"[bold cyan]Session continuity enabled - "
+                            f"session '{_session_cfg.session_id}'[/bold cyan]"
+                        )
             
             # Claude Memory Tool (Anthropic only)
             if getattr(self.args, 'claude_memory', False):
@@ -992,27 +1105,20 @@ def handle_direct_prompt(self, prompt):
                     return result
         
         # Image Description (Vision) - analyze existing images
-        if hasattr(self, 'args') and getattr(self.args, 'image', None):
+        if hasattr(self, "args") and getattr(self.args, "image", None):
+            if vision_stdout is not None:
+                return _run_legacy_vision_json(self, prompt, agent_config.get("llm"), vision_stdout)
+
             from ..features.image import ImageHandler
-            image_handler = ImageHandler(verbose=getattr(self.args, 'verbose', False))
+            image_handler = ImageHandler(verbose=getattr(self.args, "verbose", False))
             result = image_handler.execute(
                 prompt=prompt,
                 image_path=self.args.image,
-                llm=agent_config.get('llm')
+                llm=agent_config.get("llm"),
             )
-            
-            # Post-process with guardrail if enabled
-            if getattr(self.args, 'guardrail', None):
-                from ..features.guardrail import GuardrailHandler
-                guardrail = GuardrailHandler(verbose=getattr(self.args, 'verbose', False))
-                guardrail.post_process_result(result, self.args.guardrail)
-            
-            # Save output if --save is enabled
-            if getattr(self.args, 'save', False):
-                self._save_output(prompt, result)
-            
+            _finish_vision_output(self, prompt, result)
             return result
-        
+
         # Image Generation - create new images from text
         if hasattr(self, 'args') and getattr(self.args, 'image_generate', False):
             from ..features.image import ImageGenerateHandler
@@ -1098,17 +1204,11 @@ def handle_direct_prompt(self, prompt):
             
             if display_mode == 'silent':
                 # -qq: No output at all, exit code only
-                if hasattr(agent, 'start'):
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
-                else:
-                    result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
+                result = self._execute_agent_minimal_output(agent, prompt, prefer_run=True)
             
             elif display_mode == 'quiet':
-                # -q: Result only, no spinners or status
-                if hasattr(agent, 'start'):
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
-                else:
-                    result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
+                # -q: Result only; ``run()`` avoids ``start()`` TTY echo unless autonomy needs ``start()``.
+                result = self._execute_agent_minimal_output(agent, prompt, prefer_run=True)
                 if result is not None:
                     output = getattr(result, 'output', None) or (str(result) if result else None)
                     if output:
@@ -1176,32 +1276,66 @@ def handle_direct_prompt(self, prompt):
                 jsonl.on_complete(reason=reason or 'complete', iterations=iters,
                                  duration_ms=(time.time() - start_time) * 1000)
                 
-                # Print result to stdout
+                # Keep the literal answer on stdout and JSONL events on stderr.
                 if hasattr(result, 'output') and result.output:
-                    print(result.output)
+                    sys.stdout.write(f"{result.output}\n")
                 elif isinstance(result, str):
-                    print(result)
+                    sys.stdout.write(result + "\n")
             
             elif display_mode == 'json':
-                # --output json: JSON envelope output
-                import json as json_mod
+                # --output json: JSON envelope output (align with modern ``run -o json``)
                 start_time = time.time()
-                if hasattr(agent, 'start'):
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
+                result = None
+                try:
+                    result = self._execute_agent_minimal_output(
+                        agent, prompt, prefer_run=False
+                    )
+                except Exception as exc:
+                    envelope = {
+                        "result": None,
+                        "status": "failed",
+                        "error": _legacy_json_error_text(exc),
+                        "model": agent_config.get("llm"),
+                        "duration_ms": round((time.time() - start_time) * 1000),
+                    }
+                    _write_legacy_json_envelope(envelope)
+                    sys.exit(1)
+
+                if result is None:
+                    output_text = None
+                elif isinstance(result, str):
+                    output_text = result
+                elif hasattr(result, "output"):
+                    output_text = result.output
                 else:
-                    result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
-                
-                output = result.output if hasattr(result, 'output') else str(result)
+                    output_text = str(result) if result is not None else None
+
+                status = _legacy_json_terminal_status(agent, output_text, result)
+
                 envelope = {
-                    'result': output,
-                    'model': agent_config.get('llm'),
-                    'duration_ms': round((time.time() - start_time) * 1000),
+                    "result": output_text,
+                    "status": status,
+                    "model": agent_config.get("llm"),
+                    "duration_ms": round((time.time() - start_time) * 1000),
                 }
-                if hasattr(result, 'completion_reason'):
-                    envelope['completion_reason'] = result.completion_reason
-                if hasattr(result, 'iterations'):
-                    envelope['iterations'] = result.iterations
-                print(json_mod.dumps(envelope, indent=2))
+                completion_reason = getattr(result, "completion_reason", None)
+                if isinstance(completion_reason, str):
+                    envelope["completion_reason"] = completion_reason
+                iterations = getattr(result, "iterations", None)
+                if isinstance(iterations, int):
+                    envelope["iterations"] = iterations
+                stop = getattr(agent, "last_stop_reason", None)
+                if isinstance(stop, str):
+                    envelope["stop_reason"] = stop
+                _write_legacy_json_envelope(envelope)
+                if status == "failed":
+                    if getattr(self.args, "save", False) and output_text:
+                        self._save_output(prompt, output_text)
+                    sys.exit(1)
+                if status != "ok":
+                    if getattr(self.args, "save", False) and output_text:
+                        self._save_output(prompt, output_text)
+                    sys.exit(2)
             
             elif display_mode == 'flow':
                 # --flow: SDK FlowDisplay - visual agent→tool chart

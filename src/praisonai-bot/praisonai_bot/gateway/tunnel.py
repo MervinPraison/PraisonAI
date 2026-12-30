@@ -58,27 +58,16 @@ def _program_env() -> Dict[str, str]:
     })
 
 
-def _is_loopback_host(host: str) -> bool:
-    if host in ("localhost",):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def tunnel_target_host(bind_host: str) -> str:
-    """The local address the tunnel program should forward to.
-
-    A wildcard bind listens on loopback too, in its own family: ``::``
-    can be an IPv6-only listener, so it forwards to ``::1``, not
-    ``127.0.0.1``. Any other accepted bind is forwarded to as bound, so
-    ``127.0.0.2`` and ``::1`` listeners are reachable instead of a
-    ``127.0.0.1`` address nothing listens on.
-    """
+def _target_host(bind_host: str) -> Optional[str]:
+    """Where the program reaches a gateway bound to ``bind_host``, or ``None``."""
+    if bind_host in ("", "0.0.0.0", "localhost"):
+        return "127.0.0.1"
     if bind_host == "::":
-        return "::1"
-    return "127.0.0.1" if bind_host in ("", "0.0.0.0", "*") else bind_host
+        return "::1"  # an IPv6 wildcard may not accept IPv4
+    try:
+        return bind_host if ipaddress.ip_address(bind_host).is_loopback else None
+    except ValueError:
+        return None
 
 
 def assert_tunnel_safe(provider: str, config: GatewayConfig) -> None:
@@ -97,10 +86,9 @@ def assert_tunnel_safe(provider: str, config: GatewayConfig) -> None:
             "A tunnel cannot be used with ssl_cert/ssl_key: it connects to the gateway "
             "over local HTTP and serves HTTPS itself. Remove the tunnel, or both ssl settings."
         )
-    if not (_is_loopback_host(config.bind_host or "")
-            or config.bind_host in ("", "0.0.0.0", "::", "*")):
+    if _target_host(config.bind_host or "") is None:
         raise GatewayStartupError(
-            f"A tunnel forwards to a loopback address, where a gateway bound to "
+            f"A tunnel connects to a loopback address, where a gateway bound to "
             f"{config.bind_host} does not listen. Bind to 127.0.0.1."
         )
 
@@ -150,10 +138,10 @@ async def _await_settled(task: "asyncio.Task"):
 class GatewayTunnel:
     """Runs ``cloudflared`` or ``ngrok`` for the gateway on a local port."""
 
-    def __init__(self, provider: str, port: int, host: str = "127.0.0.1"):
+    def __init__(self, provider: str, port: int, bind_host: str = "127.0.0.1"):
         self.provider = provider
         self.port = port
-        self.host = host
+        self.host = _target_host(bind_host) or "127.0.0.1"
         self._process: Optional[asyncio.subprocess.Process] = None
         self._reader: Optional[asyncio.Task] = None
         self._start_task: Optional[asyncio.Task] = None
@@ -201,12 +189,8 @@ class GatewayTunnel:
     async def _start(self) -> str:
         program = _find_program(self.provider)
         template, pattern = _PROGRAMS[self.provider]
-        # IPv6 literals need brackets in a URL.
         host = f"[{self.host}]" if ":" in self.host else self.host
         arguments = template.format(url=f"http://{host}:{self.port}")
-        # Shield the spawn: if startup is cancelled while the child is
-        # being created, still take ownership of it so it can be stopped
-        # instead of leaking with no handle.
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             program, *arguments.split(),
             stdin=asyncio.subprocess.DEVNULL,

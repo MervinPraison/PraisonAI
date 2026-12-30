@@ -563,11 +563,10 @@ data generation. Use `TrialReport.save("trials.json")` to create the input file 
 `capture_record=True` (the default) so the report includes the prompts and tool calls needed for export.
 
 ```bash
-# 1) export the passing attempts as a ShareGPT dataset (+ provenance sidecar)
-praisonai-train from-trials trials.json -o data/train.jsonl
-
-# 2) fine-tune with the existing trainer, unchanged
-praisonai-train llm data/train.jsonl
+# 1) export passing attempts and their provenance
+# 2) fine-tune only if the new dataset was written
+praisonai-train from-trials trials.json -o data/train.jsonl &&
+  praisonai-train llm data/train.jsonl
 
 # 3) re-run the trials on the fine-tuned model and compare pass-rate to measure gain
 ```

@@ -401,26 +401,17 @@ class GatewayHandler:
         # is installed on.
         _load_praisonai_env_file()
 
-        # Validate --tunnel before anything is saved (#8519): an invalid
-        # or unavailable provider must not overwrite a running gateway's
-        # restart flags, and it is a fatal config error, not a transient
-        # failure a supervisor should retry.
+        # Refused here, before anything is saved: a tunnel that cannot start must not
+        # replace the saved flags of a running gateway (#8519). After the env file,
+        # which may set the PATH that the program is on.
         if tunnel is not None:
-            import shutil
+            from praisonai_bot.gateway.auth import GatewayStartupError
+            from praisonai_bot.gateway.tunnel import _find_program
 
-            from praisonai_bot.gateway.tunnel import PROVIDERS
-
-            if tunnel not in PROVIDERS:
-                print(
-                    f"Error: Unknown tunnel provider {tunnel!r}; "
-                    f"use one of: {', '.join(PROVIDERS)}"
-                )
-                return GATEWAY_FATAL_CONFIG_EXIT_CODE
-            if shutil.which(tunnel) is None:
-                print(
-                    f"Error: Tunnel program {tunnel!r} is not installed "
-                    f"or not on PATH; install {tunnel} first"
-                )
+            try:
+                _find_program(tunnel)
+            except GatewayStartupError as e:
+                print(f"Fatal config error: {e}")
                 return GATEWAY_FATAL_CONFIG_EXIT_CODE
 
         # --pure / --no-plugins / --safe-mode: the gateway is one long-lived

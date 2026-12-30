@@ -16,8 +16,16 @@ from .core import MemoryCoreMixin
 # Protocol-driven imports (AGENTS.md compliant)
 from .protocols import MemoryProtocol
 from .adapters import get_memory_adapter, get_first_available_memory_adapter
-from .adapters.sqlite_adapter import SqliteMemoryAdapter
-from .adapters.factories import sanitize_chroma_metadata
+from .adapters.sqlite_adapter import (
+    SqliteMemoryAdapter,
+    _metadata_user_id,
+    _register_ltm_search_functions,
+)
+from .adapters.factories import (
+    _CHROMA_MEMORY_TIER,
+    _chroma_public_metadata,
+    sanitize_chroma_metadata,
+)
 from ..llm.model_providers import default_auxiliary_model
 
 # Disable litellm telemetry before any imports, unless the host chose (T-07)
@@ -99,6 +107,13 @@ class Memory(MemoryCoreMixin):
       }
     }
     
+    For Chroma, set `chroma_use_configured_embedder=True` to use the same
+    configured embedder for reads and writes in a separate
+    `configured-embeddings-v1` directory under `rag_db_path`. This starts
+    with an empty collection. It leaves existing vectors in the original
+    store. Only use upgraded writers for the new directory, and choose a
+    different collection when changing its embedding model.
+
     Note: Graph memory requires "mem0ai[graph]" installation and works alongside 
     vector-based memory for enhanced relationship-aware retrieval.
     """
@@ -159,17 +174,24 @@ class Memory(MemoryCoreMixin):
         
         # Try to get preferred adapter, fallback to available ones
         adapter = None
-        provider_explicitly_requested = provider != "rag"  # "rag" is default, others are explicit
+        use_configured_embedder = (
+            adapter_name == "chroma" and self.cfg.get("chroma_use_configured_embedder") is True
+        )
+        provider_explicitly_requested = provider != "rag"
         
         try:
             adapter_config = self._get_adapter_config_for_provider(adapter_name)
             adapter = get_memory_adapter(adapter_name, **adapter_config)
         except RuntimeError as exc:
+            if use_configured_embedder:
+                raise
             self._log_verbose(
                 f"Failed to initialize '{adapter_name}': {exc}",
                 logging.WARNING,
             )
             adapter = None
+        if use_configured_embedder and adapter is None:
+            raise RuntimeError("Configured Chroma memory adapter is unavailable")
         
         if adapter is None:
             # If the provider was explicitly requested, try to give a helpful error message
@@ -251,7 +273,9 @@ class Memory(MemoryCoreMixin):
             self.embedding_model = embedder_model_config.get("model", "text-embedding-3-small")
         else:
             self.embedding_model = "text-embedding-3-small"
-        
+        if use_configured_embedder:
+            self.embedding_model = adapter.configured_embedding_model
+
         # Determine embedding dimensions for legacy compatibility
         self.embedding_dimensions = self._get_embedding_dimensions(self.embedding_model)
         
@@ -283,6 +307,24 @@ class Memory(MemoryCoreMixin):
         else:
             # Initialize use_vector_search to False for non-MongoDB providers
             self.use_vector_search = False
+
+    @staticmethod
+    def _configured_embedding_model(embedder_config: Any) -> str:
+        """The embedder model as LiteLLM routes it: ``<provider>/<model>`` for non-OpenAI providers.
+
+        A bare local model name (e.g. ``nomic-embed-text`` with provider ``ollama``)
+        would otherwise be sent to the OpenAI endpoint. The MongoDB adapter
+        builds the name the same way.
+        """
+        if not isinstance(embedder_config, dict):
+            return "text-embedding-3-small"
+        model = (embedder_config.get("config") or {}).get("model")
+        if not model:
+            return "text-embedding-3-small"  # the default is an OpenAI model whatever the provider
+        provider = embedder_config.get("provider")
+        if provider and provider != "openai" and not model.startswith(f"{provider}/"):
+            model = f"{provider}/{model}"
+        return model
 
     @staticmethod
     def _path_safe_suffix(user_id: Any) -> str:
@@ -366,6 +408,10 @@ class Memory(MemoryCoreMixin):
             return {
                 "verbose": base_config.get("verbose", 0)
             }
+        elif provider_name == "chroma" and self.cfg.get("chroma_use_configured_embedder") is True:
+            base_config["use_configured_embedder"] = True
+            base_config["embedding_model"] = self._configured_embedding_model(self.cfg.get("embedder", {}))
+            return base_config
         elif provider_name in ["mem0", "chroma", "mongodb"]:
             # Factory-based adapters accept full config
             return base_config
@@ -552,6 +598,7 @@ class Memory(MemoryCoreMixin):
                 timeout=30.0,  # 30 second timeout for lock contention
                 busy_timeout_ms=30000,  # 30 seconds
             )
+            _register_ltm_search_functions(self._local.ltm_conn)
             # The direct-SQLite paths read and write long_mem; create it so a
             # first search or fallback write cannot fail on a missing table (R-02).
             self._local.ltm_conn.execute(
@@ -725,6 +772,8 @@ class Memory(MemoryCoreMixin):
                 adapter_success = True
                 ident = result_id  # Use adapter-provided ID
             except Exception as e:
+                if getattr(self.memory_adapter, "configured_embedding_model", None) is not None:
+                    raise
                 logger.warning(f"Failed to store via memory adapter, falling back to direct storage: {e}")
         
         # Only use direct storage if adapter failed or doesn't exist
@@ -1009,7 +1058,7 @@ class Memory(MemoryCoreMixin):
                 results = []
                 if resp["ids"]:
                     for i in range(len(resp["ids"][0])):
-                        metadata = resp["metadatas"][0][i] if "metadatas" in resp else {}
+                        metadata = _chroma_public_metadata(resp["metadatas"][0][i]) if resp.get("metadatas") else {}
                         quality = metadata.get("quality", 0.0)
                         score = 1.0 - (resp["distances"][0][i] if "distances" in resp else 0.0)
                         if quality >= min_quality and score >= relevance_cutoff:
@@ -1093,6 +1142,8 @@ class Memory(MemoryCoreMixin):
         if getattr(self, "memory_adapter", None):
             if hasattr(self.memory_adapter, "reset_short_term"):
                 self.memory_adapter.reset_short_term()
+                if getattr(self, "use_rag", False) and hasattr(self.memory_adapter, "collection"):
+                    self.chroma_col = self.memory_adapter.collection
             else:
                 logger.warning(
                     f"{type(self.memory_adapter).__name__} does not support "
@@ -1157,6 +1208,8 @@ class Memory(MemoryCoreMixin):
                 adapter_success = True
                 ident = result_id  # Use adapter-provided ID (mirrors store_short_term)
             except Exception as e:
+                if getattr(self.memory_adapter, "configured_embedding_model", None) is not None:
+                    raise
                 logger.warning(f"Failed to store via memory adapter, falling back to direct storage: {e}")
 
         # Store in MongoDB if enabled (first priority)
@@ -1229,11 +1282,12 @@ class Memory(MemoryCoreMixin):
                 
                 # Sanitize metadata for ChromaDB
                 sanitized_metadata = self._sanitize_metadata(metadata)
-                
+                sanitized_metadata[_CHROMA_MEMORY_TIER] = "long"
+
                 # Store in ChromaDB with embedding
                 self.chroma_col.add(
                     documents=[text],
-                    metadatas=[sanitized_metadata],
+                    metadatas=[sanitized_metadata] if sanitized_metadata else None,
                     ids=[ident],
                     embeddings=[embedding]
                 )
@@ -1374,7 +1428,7 @@ class Memory(MemoryCoreMixin):
                     results = []
                     if resp["ids"]:
                         for i in range(len(resp["ids"][0])):
-                            metadata = resp["metadatas"][0][i] if "metadatas" in resp else {}
+                            metadata = _chroma_public_metadata(resp["metadatas"][0][i]) if resp.get("metadatas") else {}
                             text = resp["documents"][0][i]
                             # Add memory record citation
                             text = f"{text} (Memory record: {resp['ids'][0][i]})"
@@ -1400,8 +1454,12 @@ class Memory(MemoryCoreMixin):
                 # can still return up to `limit` scoped results.
                 adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 search = self.memory_adapter.search_long_term
-                if user_id is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
-                    kwargs["user_id"] = user_id
+                if getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
+                    if user_id is not None:
+                        kwargs["user_id"] = user_id
+                    category = (metadata_filter or {}).get("category")
+                    if isinstance(category, str):
+                        kwargs["_category"] = category
                 adapter_results = search(query, limit=adapter_limit, **kwargs)
                 adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                 if min_quality > 0:
@@ -1422,29 +1480,30 @@ class Memory(MemoryCoreMixin):
                 # Avoid re-triggering the legacy long_mem schema mismatch.
                 return []
 
-        # Always try SQLite as fallback or additional source
-        conn = self._get_ltm_conn()
-        c = conn.cursor()
-        rows = c.execute(
-            "SELECT id, content, meta, created_at FROM long_mem WHERE content LIKE ? LIMIT ?",
-            (f"%{query}%", fetch_limit)
-        ).fetchall()
+        # Configured Chroma search stays within its model-bound collection.
+        if not self._uses_configured_chroma():
+            conn = self._get_ltm_conn()
+            c = conn.cursor()
+            rows = c.execute(
+                "SELECT id, content, meta, created_at FROM long_mem WHERE content LIKE ? LIMIT ?",
+                (f"%{query}%", fetch_limit)
+            ).fetchall()
 
-        for row in rows:
-            meta = json.loads(row[2] or "{}")
-            text = row[1]
-            # Add memory record citation if not already present
-            if "(Memory record:" not in text:
-                text = f"{text} (Memory record: {row[0]})"
-            # Only add if not already found by ChromaDB/Mem0
-            if not any(f["id"] == row[0] for f in found):
-                found.append({
-                    "id": row[0],
-                    "text": text,
-                    "metadata": meta,
-                    "created_at": row[3]
-                })
-        logger.info(f"Found {len(found)} total results after SQLite")
+            for row in rows:
+                meta = json.loads(row[2] or "{}")
+                text = row[1]
+                # Add memory record citation if not already present
+                if "(Memory record:" not in text:
+                    text = f"{text} (Memory record: {row[0]})"
+                # Only add if not already found by ChromaDB/Mem0
+                if not any(f["id"] == row[0] for f in found):
+                    found.append({
+                        "id": row[0],
+                        "text": text,
+                        "metadata": meta,
+                        "created_at": row[3]
+                    })
+            logger.info(f"Found {len(found)} total results after SQLite")
 
         results = found
 
@@ -1486,6 +1545,8 @@ class Memory(MemoryCoreMixin):
         if getattr(self, "memory_adapter", None):
             if hasattr(self.memory_adapter, "reset_long_term"):
                 self.memory_adapter.reset_long_term()
+                if getattr(self, "use_rag", False) and hasattr(self.memory_adapter, "collection"):
+                    self.chroma_col = self.memory_adapter.collection
             else:
                 logger.warning(
                     f"{type(self.memory_adapter).__name__} does not support "
@@ -1530,6 +1591,80 @@ class Memory(MemoryCoreMixin):
     #                       Selective Deletion Methods
     # -------------------------------------------------------------------------
     
+    @staticmethod
+    def _chroma_memory_filter(user_id, tier=None):
+        owner_filter = {"user_id": user_id} if user_id else None
+        tier_filter = {_CHROMA_MEMORY_TIER: tier} if tier is not None else None
+        if owner_filter and tier_filter:
+            return {"$and": [owner_filter, tier_filter]}
+        return owner_filter or tier_filter
+
+    def _delete_chroma_memory(self, memory_id: str, *, tier=None, allow_unmarked_long=False) -> bool:
+        """Delete a scoped Chroma row and clear the corresponding SQLite tier copies."""
+        user_id = self._default_user_id
+        selection: Dict[str, Any] = {"ids": [memory_id]}
+        owner_filter = self._chroma_memory_filter(user_id)
+        if owner_filter:
+            selection["where"] = owner_filter
+
+        try:
+            matches = self.chroma_col.get(**selection, include=["metadatas"])
+            if matches["ids"]:
+                metadata = matches.get("metadatas") or [None]
+                record_tier = (metadata[0] or {}).get(_CHROMA_MEMORY_TIER)
+                if tier is not None and record_tier != tier:
+                    legacy_exact_long = (
+                        tier == "long" and record_tier is None and allow_unmarked_long
+                        and not self._uses_configured_chroma()
+                    )
+                    if not legacy_exact_long:
+                        return False
+                if tier is not None and record_tier == tier:
+                    selection["where"] = self._chroma_memory_filter(user_id, tier)
+                self.chroma_col.delete(**selection)
+        except Exception as exc:
+            self._log_verbose(f"Error looking up or deleting ChromaDB memory: {exc}", logging.ERROR)
+            return False
+
+        removed = bool(matches["ids"])
+        tiers = ("short", "long") if tier is None else (tier,)
+        for selected_tier in tiers:
+            if self._delete_chroma_sqlite_copy(memory_id, tier=selected_tier, user_id=user_id):
+                removed = True
+        return removed
+
+    def _delete_chroma_sqlite_copy(self, memory_id, *, tier, user_id):
+        # The old fallback could use the pre-adapter or adapter short-term table.
+        if tier == "short":
+            tables = (("short_mem", "meta"), ("short_term_memory", "metadata"))
+        else:
+            tables = (("long_mem", "meta"),)
+        deleted = False
+        try:
+            conn = self._get_stm_conn() if tier == "short" else self._get_ltm_conn()
+            with self._write_lock, conn:
+                available = {
+                    row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                }
+                if user_id:
+                    conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+                for table, metadata_column in tables:
+                    if table not in available:
+                        continue
+                    if user_id:
+                        cursor = conn.execute(
+                            f"DELETE FROM {table} WHERE id = ? AND memory_user_id({metadata_column}) = ?",
+                            (memory_id, str(user_id)),
+                        )
+                    else:
+                        cursor = conn.execute(f"DELETE FROM {table} WHERE id = ?", (memory_id,))
+                    if cursor.rowcount > 0:
+                        deleted = True
+        except Exception as exc:
+            self._log_verbose(f"Error deleting legacy SQLite {tier}-term memory: {exc}", logging.ERROR)
+            return False
+        return deleted
+
     def delete_short_term(self, memory_id: str) -> bool:
         """
         Delete a specific short-term memory by ID.
@@ -1547,6 +1682,9 @@ class Memory(MemoryCoreMixin):
         if (getattr(self, "memory_adapter", None)
                 and hasattr(self.memory_adapter, "delete_memory")):
             return self.memory_adapter.delete_memory(memory_id, tier="short")
+
+        if self.use_rag and hasattr(self, "chroma_col"):
+            return self._delete_chroma_memory(memory_id, tier="short")
 
         deleted = False
         
@@ -1597,6 +1735,9 @@ class Memory(MemoryCoreMixin):
                 and hasattr(self.memory_adapter, "delete_memory")):
             return self.memory_adapter.delete_memory(memory_id, tier="long")
 
+        if self.use_rag and hasattr(self, "chroma_col"):
+            return self._delete_chroma_memory(memory_id, tier="long", allow_unmarked_long=True)
+
         deleted = False
         
         # Delete from SQLite (with write lock for concurrency safety)
@@ -1611,15 +1752,6 @@ class Memory(MemoryCoreMixin):
                 conn.commit()
         except Exception as e:
             self._log_verbose(f"Error deleting from SQLite long-term: {e}", logging.ERROR)
-        
-        # Delete from ChromaDB if enabled
-        if self.use_rag and hasattr(self, "chroma_col"):
-            try:
-                # ChromaDB delete by ID
-                self.chroma_col.delete(ids=[memory_id])
-                deleted = True  # ChromaDB doesn't raise on non-existent ID
-            except Exception as e:
-                self._log_verbose(f"Error deleting from ChromaDB: {e}", logging.ERROR)
         
         # Delete from Mem0 if enabled
         if self.use_mem0 and hasattr(self, "mem0_client"):
@@ -1682,6 +1814,9 @@ class Memory(MemoryCoreMixin):
         elif memory_type == "long_term":
             return self.delete_long_term(memory_id)
         
+        if getattr(self, "use_rag", False) and hasattr(self, "chroma_col"):
+            return self._delete_chroma_memory(memory_id)
+
         # No tier given: delete from BOTH tiers, never short-circuit on the first
         # hit. The SQLite adapter gives each tier its own AUTOINCREMENT sequence
         # (sqlite_adapter.py:83 and :107), so the Nth short-term row and the Nth
@@ -1730,6 +1865,43 @@ class Memory(MemoryCoreMixin):
         Returns:
             Number of memories deleted
         """
+        if getattr(self, "use_rag", False) and hasattr(self, "chroma_col"):
+            if memory_type in ("short_term", "long_term"):
+                tier = "short" if memory_type == "short_term" else "long"
+                adapter = getattr(self, "memory_adapter", None)
+                search = getattr(adapter, "_search_vectors_for_deletion", None)
+                if search is None:
+                    return 0
+                try:
+                    results = search(
+                        query, limit,
+                        where=self._chroma_memory_filter(self._default_user_id, tier),
+                    )
+                except Exception as exc:
+                    self._log_verbose(f"Error searching ChromaDB for deletion: {exc}", logging.ERROR)
+                    return 0
+                if tier == "short":
+                    results = [
+                        row for row in results
+                        if row.get("score", 1.0) >= 0 and row["metadata"].get("quality", 0.0) >= 0
+                    ]
+                return sum(self._delete_chroma_memory(row["id"], tier=tier) for row in results)
+
+            if memory_type is None:
+                deleted = 0
+                seen = set()
+                for search in (self.search_short_term, self.search_long_term):
+                    if deleted >= limit:
+                        break
+                    results = search(query, limit=limit - deleted, user_id=self._default_user_id)
+                    for row in results:
+                        memory_id = row.get("id")
+                        if memory_id and memory_id not in seen:
+                            seen.add(memory_id)
+                            if self._delete_chroma_memory(memory_id):
+                                deleted += 1
+                return deleted
+
         deleted = 0
         
         # Search short-term if applicable
@@ -1831,7 +2003,14 @@ class Memory(MemoryCoreMixin):
         # (possibly overridden) search_long_term with its original signature.
         user_id = user_id or self._default_user_id
         scope = {"user_id": user_id} if user_id else {}
-        all_hits = self.search_long_term(query, limit=20, **scope)  # gather more
+        search = self.search_long_term
+        if getattr(search, "__func__", None) is Memory.search_long_term:
+            # SQLite applies the category before limiting; other adapters
+            # may need to over-fetch so the wrapper can filter their results.
+            hits = search(query, limit=max(limit, 20), metadata_filter={"category": "entity"}, **scope)
+            return hits[:limit]
+        # Preserve the call signature of legacy overrides.
+        all_hits = search(query, limit=max(20, limit * 10), **scope)
         ents = []
         for h in all_hits:
             meta = h.get("metadata") or {}

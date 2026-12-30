@@ -883,15 +883,22 @@ def _with_additional_context(result: Any, context: str) -> Any:
     return {"value": result, "_additional_context": context}
 
 
-def _with_text(result: Any, text: str) -> Any:
-    """``text`` in place of a result that was too long.
+class _TruncatedToolError(dict):
+    """A bounded error dict whose preview is separate from its retry decision."""
 
-    An error dict stays one: retry, loop-guard and breaker checks key off ``error`` and the flags.
-    """
-    if isinstance(result, dict) and result.get("error"):
-        flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
-        return {**flags, "error": text}
-    return text
+    def __init__(self, flags: Dict[str, Any], preview: str, error_type: str):
+        super().__init__(flags, error=preview)
+        self.error_preview = preview
+        self.original_error_type = error_type
+
+
+def _with_text(result: Any, text: str, classify_error: typing.Callable) -> Any:
+    """Use a bounded preview while keeping tool failures recognizable."""
+    if _tool_error(result) is None:
+        return text
+    flags = {k: v for k, v in result.items() if v is None or isinstance(v, (bool, int, float))}
+    # The preview can hold the reference to the full output, so all of it is kept.
+    return _TruncatedToolError(flags, text or "Tool failed", classify_error(result, None))
 
 
 def _coerce_parts(raw_parts: List[Any]) -> List[Dict[str, Any]]:
@@ -1076,10 +1083,8 @@ class ToolExecutionMixin:
         try:
             from ..tools import artifact_tools
             
-            # Set the store reference for the tools
-            artifact_tools.set_artifact_store(self._artifact_store)
-            
-            # Add the retrieval tools
+            # Add the retrieval tools. They read the store of the calling agent
+            # from the injected state (_build_agent_state).
             tools_to_add = [
                 artifact_tools.artifact_head,
                 artifact_tools.artifact_tail,
@@ -1121,17 +1126,18 @@ class ToolExecutionMixin:
         return None
 
     def _tool_stream_event(self, event_type, function_name, arguments,
-                           tool_call_id, result=None, duration_ms=None):
+                           tool_call_id, result=None, duration_ms=None, *, error=None):
         """Build the same tool lifecycle event for sync and async consumers."""
         from ..streaming.events import StreamEvent, StreamEventType
         tool_call = {"name": function_name, "arguments": arguments, "id": tool_call_id}
         if event_type is not StreamEventType.TOOL_CALL_START:
             # Truncate result for stream event (keep it reasonable for UI display)
-            tool_call["result"] = str(result)[:500] if result else None
+            tool_call["result"] = str(result)[:500] if result is not None else None
         return StreamEvent(
             type=event_type,
             tool_call=tool_call,
             agent_id=self.name,
+            error=error,
             metadata={"duration_ms": duration_ms} if duration_ms is not None else None,
         )
 
@@ -1693,6 +1699,7 @@ class ToolExecutionMixin:
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
             metadata={'agent_name': self.name, 'idempotency_key': idempotency_key or retry_key or uuid4().hex},
             cancel_event=self._current_cancel_event(),
+            artifact_store=getattr(self, '_artifact_store', None),
         )
 
     def execute_tool(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None) -> Any:
@@ -2048,46 +2055,47 @@ class ToolExecutionMixin:
             else:
                 truncated = result_str
             
+            context_capped = False
             if self.context_manager and hasattr(self, '_truncate_tool_output'):
-                # Use context-aware truncation if available, but preserve artifact reference
                 if artifact_ref:
-                    # Extract the artifact reference from the truncated string
+                    # Keep the original artifact reference outside the preview.
                     artifact_inline = artifact_ref.to_inline()
-                    # Remove the artifact reference before context truncation
-                    truncated_without_ref = truncated.replace(artifact_inline, "").rstrip()
-                    # Apply context truncation
-                    truncated_without_ref = self._truncate_tool_output(function_name, truncated_without_ref, tool_call_id)
-                    # Re-append the artifact reference
-                    truncated = f"{truncated_without_ref}\n\n{artifact_inline}"
+                    preview = truncated.replace(artifact_inline, "").rstrip()
+                    capped_preview = self._truncate_tool_output(function_name, preview, tool_call_id)
+                    context_capped = capped_preview != preview
+                    truncated = f"{capped_preview}\n\n{artifact_inline}"
                 else:
-                    truncated = self._truncate_tool_output(function_name, truncated, tool_call_id)
-            
-            # A triggered line cap applies even when its marker makes the
-            # preview no shorter than the original (many short lines).
+                    preview = truncated
+                    truncated = self._truncate_tool_output(function_name, preview, tool_call_id)
+                    context_capped = truncated != preview
+
+            # Line counts and token counts can fall even if marker text makes
+            # the resulting preview as long as the original.
             line_capped = capped_str is not result_str
-            if line_capped or len(truncated) < len(result_str):
+            if line_capped or context_capped or len(truncated) < len(result_str):
                 logger.debug(f"Truncated {function_name} output from {len(result_str)} to {len(truncated)} chars")
-                # For dicts, truncate large string fields (e.g., raw_content from search).
-                # Field truncation keeps both ends, so a line cap or a head/tail
-                # direction uses the string preview instead.
                 if isinstance(result, dict) and direction == "both" and not line_capped:
-                    max_field_chars = getattr(self, 'tool_output_limit', DEFAULT_TOOL_OUTPUT_LIMIT) if not self.context_manager else None
+                    manager = self.context_manager
+                    estimate_tokens = getattr(manager, "estimate_tokens", None)
+                    get_tool_budget = getattr(manager, "get_tool_budget", None)
+                    if context_capped and not (callable(estimate_tokens) and callable(get_tool_budget)):
+                        # A custom manager's preview is authoritative when it
+                        # doesn't expose the budget used to produce it.
+                        return _with_text(result, truncated, self._classify_error_type)
+                    max_field_chars = limit if not manager else None
+                    uncapped_result = result
                     result = self._truncate_dict_fields(result, function_name, max_field_chars, tool_call_id)
-                    # Per-field truncation only shortens individual fields
-                    # that each exceed the field limit; a dict of many
-                    # medium-sized fields (e.g. 50 search snippets each
-                    # just under the limit) stays unbounded and can still
-                    # overflow the context. Enforce a total-size budget:
-                    # if the serialised dict is still over the limit, fall
-                    # back to the already-computed head/tail string (which
-                    # carries the artifact reference for full retrieval).
-                    if len(str(result)) > limit:
-                        result = _with_text(result, truncated)
-                    elif artifact_ref:
-                        # Add artifact reference to dict result if available
+                    if artifact_ref:
                         result["_artifact_ref"] = artifact_ref.to_dict()
+                    fits = len(str(result)) <= limit
+                    if fits and context_capped:
+                        from ..tools.result_encoding import serialize_tool_result
+                        tokens, _ = estimate_tokens(serialize_tool_result(result))
+                        fits = tokens <= get_tool_budget(function_name)
+                    if not fits or _tool_error(result) != _tool_error(uncapped_result):
+                        result = _with_text(uncapped_result, truncated, self._classify_error_type)
                 else:
-                    result = _with_text(result, truncated)
+                    result = _with_text(result, truncated, self._classify_error_type)
         except Exception as e:
             logger.debug(f"Tool truncation skipped: {e}")
         return result
@@ -2146,12 +2154,16 @@ class ToolExecutionMixin:
                 _event.agent_id = self.name
                 _stream_emitter.emit(_event)
         
+        _stream_closed = False
+
         def _emit_end(_result):
             """Close the trace span and the stream lifecycle, also for a refused call."""
+            nonlocal _stream_closed
+            _stream_closed = True
             # Stringify only when tracing is on: the default emitter is a NoOp.
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             if _trace_emitter.enabled:
-                _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result else None, _duration_ms)
+                _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result is not None else None, _duration_ms)
             if _stream_emitter is not None and _stream_emitter.has_callbacks:
                 for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
                     _stream_emitter.emit(self._tool_stream_event(
@@ -2757,6 +2769,11 @@ class ToolExecutionMixin:
             # Emit tool call end with error for exceptions that escape the retry loop
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e))
+            if not _stream_closed and _stream_emitter is not None and _stream_emitter.has_callbacks:
+                _stream_emitter.emit(self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
+                    duration_ms=_duration_ms, error="Tool execution failed",
+                ))
             
             # Wrap the exception if it's not already a ToolExecutionError
             if not isinstance(e, ToolExecutionError):
@@ -2830,7 +2847,12 @@ class ToolExecutionMixin:
                         break
         return final
 
-    def _after_agent_side_effects(self, prompt, response, *, process_auto_memory=True):
+    def _turn_outcome(self):
+        """Use the guardrail's verdict, not the wording of a possible model reply."""
+        turn = _active_turn_cancel.get()
+        return turn[2] if turn and turn[0] is self and len(turn) > 2 else {}
+
+    def _after_agent_side_effects(self, prompt, response, *, process_auto_memory=True, defer_nudge_save=False):
         """Run loop-agnostic after-agent side effects (no ``await`` inside).
 
         Covers auto-memory extraction, auto-learning extraction, and the
@@ -2839,7 +2861,7 @@ class ToolExecutionMixin:
         boundary.
         """
         # Auto-memory extraction (opt-in via MemoryConfig(auto_memory=True))
-        if response and process_auto_memory:
+        if response and process_auto_memory and not self._turn_outcome().get("notice"):
             prompt_str = without_events(self, _memory_prompt_text(prompt))
             if getattr(self, "_auto_memory", False):
                 self._process_auto_memory(prompt_str, str(response))
@@ -2862,7 +2884,14 @@ class ToolExecutionMixin:
         try:
             nudge = self._maybe_emit_nudge(prompt if isinstance(prompt, str) else str(prompt))
             if nudge and hasattr(self, "chat_history") and isinstance(self.chat_history, list):
-                self._append_to_chat_history({"role": "system", "content": nudge.strip()})
+                note = {"role": "system", "content": nudge.strip()}
+                self._append_to_chat_history(note)
+                if self._db is None and self.auto_save and self.auto_save == self._session_id:
+                    # A later streamed turn can advance the shared cursor before
+                    # the next autosave. Persist the note with the completed turn.
+                    if defer_nudge_save:
+                        return note
+                    self._persist_messages([note])
         except Exception as e:
             # Log learning nudge failures for debugging
             logger.warning("Learning nudge generation failed: %s", e, exc_info=True)
@@ -2949,13 +2978,17 @@ class ToolExecutionMixin:
             results = await self._hook_runner.execute(HookEvent.AFTER_AGENT, after_agent_input)
             response = self._apply_after_agent_results(response, after_agent_input, results)
 
-        if response and getattr(self, '_memory_instance', None):
+        if response and getattr(self, '_memory_instance', None) and not self._turn_outcome().get("notice"):
             prompt_str = without_events(self, _memory_prompt_text(prompt))
             if getattr(self, '_auto_memory', False):
                 await asyncio.to_thread(self._process_auto_memory, prompt_str, str(response))
             else:
                 await asyncio.to_thread(self._persist_memory_turn, prompt_str, str(response))
-        self._after_agent_side_effects(prompt, response, process_auto_memory=False)
+        pending_nudge = self._after_agent_side_effects(
+            prompt, response, process_auto_memory=False, defer_nudge_save=True,
+        )
+        if pending_nudge is not None:
+            await asyncio.to_thread(self._persist_messages, [pending_nudge])
 
         # Autonomous skill self-improvement loop (opt-in via self_improve=True).
         # In "background" mode the review runs off the hot path on the core
@@ -6082,8 +6115,12 @@ class ToolExecutionMixin:
                 isinstance(error_dict, dict) and error_dict.get("interrupted") is True):
             return "interrupted"
 
-        # Check error dict first
-        if error_dict and isinstance(error_dict, dict):
+        # A truncated preview can include text from non-error fields. Use the
+        # original category unless a hook has explicitly rewritten the error.
+        if isinstance(error_dict, _TruncatedToolError) and error_dict.get("error") == error_dict.error_preview:
+            if error_dict.original_error_type != "unknown":
+                return error_dict.original_error_type
+        elif isinstance(error_dict, dict):
             error_msg = str(error_dict.get("error") or "").lower()
             if "timeout" in error_msg or "timed out" in error_msg:
                 return "timeout"

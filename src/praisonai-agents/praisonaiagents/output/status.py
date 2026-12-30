@@ -480,8 +480,7 @@ def enable_status_output(
         if not _status_output_enabled or _status_output is None:
             return
         
-        # Only emit output for final responses
-        if response:
+        if response and not kwargs.get("_intermediate"):
             _status_output.output(response, agent_name)
     
     def on_error(message: str = None, **kwargs):

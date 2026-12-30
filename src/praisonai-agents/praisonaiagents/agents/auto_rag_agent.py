@@ -19,8 +19,10 @@ Usage:
 
 from praisonaiagents._logging import get_logger
 import time
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import partial
 from typing import Optional, Set, Dict, Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -49,7 +51,7 @@ class AutoRagConfig:
     include_citations: bool = True
     citations_mode: str = "append"  # append, hidden, none
     
-    max_context_tokens: int = 4000
+    max_context_tokens: Optional[int] = 4000  # None: no limit
     
     auto_keywords: Set[str] = field(default_factory=lambda: {
         "what", "how", "why", "when", "where", "who", "which",
@@ -141,7 +143,7 @@ class AutoRagAgent:
         top_k: Optional[int] = None,
         hybrid: Optional[bool] = None,
         rerank: Optional[bool] = None,
-        citations: bool = True,
+        citations: Optional[bool] = None,
     ):
         """
         Initialize AutoRagAgent.
@@ -160,21 +162,17 @@ class AutoRagAgent:
         self._rag = rag
         self._agents_own_rag = rag is None
         
-        # Build config from kwargs or use provided
-        if config is not None:
-            self.config = config
-        else:
-            config_kwargs = {}
-            if retrieval_policy is not None:
-                config_kwargs["retrieval_policy"] = RetrievalPolicy(retrieval_policy)
-            if top_k is not None:
-                config_kwargs["top_k"] = top_k
-            if hybrid is not None:
-                config_kwargs["hybrid"] = hybrid
-            if rerank is not None:
-                config_kwargs["rerank"] = rerank
-            config_kwargs["include_citations"] = citations
-            self.config = AutoRagConfig(**config_kwargs)
+        # An explicit shorthand wins over the same setting of ``config``
+        shorthands = {
+            "retrieval_policy": None if retrieval_policy is None else RetrievalPolicy(retrieval_policy),
+            "top_k": top_k,
+            "hybrid": hybrid,
+            "rerank": rerank,
+            "include_citations": citations,
+        }
+        self.config = replace(
+            config or AutoRagConfig(), **{k: v for k, v in shorthands.items() if v is not None}
+        )
         
         # Lazy RAG initialization flag
         self._rag_initialized = False
@@ -273,19 +271,25 @@ class AutoRagAgent:
         """
         from ..agent.agent import Agent, _knowledge_scope
 
+        rag = self.rag
+        retrieve = rag.retrieve
+        budget = self.config.max_context_tokens
+        budgeted_retrieve = getattr(type(rag), "_retrieve_with_budget", None)
+        if budget is not None and callable(budgeted_retrieve):
+            retrieve = partial(budgeted_retrieve, rag, budget)
         scope = {"user_id": user_id or getattr(self.agent, 'user_id', None)}
         if not self._agents_own_rag or not isinstance(self.agent, Agent):
-            return self.rag.retrieve(**options, **scope)
+            return retrieve(**options, **scope)
         agent_scope = _knowledge_scope(self.agent)
         if user_id:
             agent_scope["user_id"] = user_id
         try:
-            return self.rag.retrieve(**options, **agent_scope)
+            return retrieve(**options, **agent_scope)
         except TypeError as e:
             # A custom store that knows no agents has no entries of other agents.
             if "unexpected keyword argument 'agent_id'" not in str(e):
                 raise
-            return self.rag.retrieve(**options, **scope)
+            return retrieve(**options, **scope)
 
     def _format_response_with_citations(
         self,
@@ -293,6 +297,8 @@ class AutoRagAgent:
         context_pack: Optional["ContextPack"],
     ) -> str:
         """Format response with citations based on config."""
+        if not isinstance(response, str):
+            return response
         if context_pack is None or not context_pack.has_citations:
             return response
         
@@ -308,6 +314,51 @@ class AutoRagAgent:
             for citation in context_pack.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
             return response + sources
+
+    def _fit_context_budget(self, pack: "ContextPack") -> "ContextPack":
+        budget = self.config.max_context_tokens
+        if budget is None:
+            return pack
+        from praisonaiagents.rag.context import _TRUNCATION_MARKER, truncate_context
+
+        trimmed = truncate_context(pack.context, budget)
+        if trimmed == pack.context and (budget > 0 or not pack.citations):
+            return pack
+
+        citations = []
+        kept_spans = []
+        metadata = getattr(pack, "metadata", None)
+        updates: Dict[str, Any] = {"context": trimmed, "citations": citations}
+        if isinstance(metadata, dict):
+            metadata = dict(metadata)
+            spans = metadata.pop("chunk_spans", None)
+            cutoff = len(trimmed.removesuffix(_TRUNCATION_MARKER))
+            if isinstance(spans, (list, tuple)) and len(spans) == len(pack.citations):
+                for span, citation in zip(spans, pack.citations):
+                    if (
+                        not isinstance(span, (list, tuple)) or len(span) != 2
+                        or not all(type(offset) is int for offset in span)
+                        or not 0 <= span[0] < span[1] <= len(pack.context)
+                    ):
+                        citations.clear()
+                        kept_spans.clear()
+                        break
+                    if span[0] < cutoff and pack.context[span[0]:min(span[1], cutoff)].strip():
+                        citations.append(citation)
+                        kept_spans.append((span[0], min(span[1], cutoff)))
+            if kept_spans:
+                metadata["chunk_spans"] = kept_spans
+            if "num_citations" in metadata:
+                metadata["num_citations"] = len(citations)
+            updates["metadata"] = metadata
+
+        try:
+            return replace(pack, **updates)
+        except TypeError:
+            cloned = copy(pack)
+            for key, value in updates.items():
+                setattr(cloned, key, value)
+            return cloned
     
     def chat(
         self,
@@ -362,13 +413,14 @@ class AutoRagAgent:
                 rerank=rerank if rerank is not None else self.config.rerank,
                 user_id=user_id,
             )
+            context_pack = self._fit_context_budget(context_pack)
             
             # Use agent's chat_with_context if available
             if hasattr(self.agent, 'chat_with_context'):
                 response = self.agent.chat_with_context(
                     message=message,
                     context=context_pack,
-                    citations_mode=self.config.citations_mode,
+                    citations_mode=self.config.citations_mode if self.config.include_citations else "none",
                     **kwargs,
                 )
             else:

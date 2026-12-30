@@ -309,6 +309,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
         )
 
     def _read_session_fresh(self, session_id: str) -> SessionData:
+        # SQLite read errors already propagate; there is no stale fallback here.
         stored = self._recover_spill(session_id)
         session = self._load_session_from_disk(session_id, "")
         if not stored:
@@ -316,6 +317,9 @@ class SqliteTranscriptStore(DefaultSessionStore):
             self._enforce_window(session)
         with self._lock:
             self._cache[session_id] = session
+        strict_read = self._strict_read_for(session_id)
+        if strict_read is not None:
+            strict_read.completed = True
         return session
 
     def _load_session(self, session_id: str) -> SessionData:

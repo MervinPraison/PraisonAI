@@ -409,6 +409,16 @@ class DeliveryTargetSchema(BaseModel):
     # the core's continuable behaviour so a reply in the same chat resumes.
     continuable: bool = True
 
+    @field_validator("channel_id", "thread_id", mode="before")
+    @classmethod
+    def coerce_channel_id(cls, value):
+        # YAML reads a numeric chat id (``channel_id: -1001234567890``) or
+        # topic id (``thread_id: 42``) as an int; the schedule loader accepts
+        # both.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
+
 
 class ScheduleConfigSchema(BaseModel):
     """Schema for a declarative recurring agent→channel delivery (Issue #4913).
@@ -446,6 +456,17 @@ class ScheduleConfigSchema(BaseModel):
         description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
     )
     idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("every", mode="before")
+    @classmethod
+    def coerce_every(cls, value):
+        # ``every: 3600`` is read by YAML as an int; the schedule loader takes
+        # it as a raw number of seconds.
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value < 1:
+                raise ValueError("every must be at least 1 second")
+            return str(value)
+        return value
 
     @field_validator("tz")
     @classmethod
@@ -557,7 +578,10 @@ class ChannelConfigSchema(BaseModel):
     # resolver and the resolved value is registered for log redaction.
     token: Union[str, Dict[str, Any]] = ""
     app_token: Optional[Union[str, Dict[str, Any]]] = None  # For Slack Socket Mode
-    mode: str = "poll"  # poll | ws | webhook | hybrid
+    mode: str = Field(
+        default="poll",
+        description='One of poll, ws, webhook or hybrid. For WhatsApp: cloud (the default there) or web.',
+    )
     group_policy: str = "mention_only"  # respond_all, mention_only, command_only, observe (record unmentioned msgs as context)
     system_prompt_hint: Optional[str] = Field(
         default=None,
@@ -658,12 +682,35 @@ class ChannelConfigSchema(BaseModel):
     @classmethod
     def validate_mode(cls, v: str) -> str:
         allowed = {"poll", "ws", "webhook", "hybrid"}
-        if v not in allowed:
+        # "cloud" and "web" are for WhatsApp only: ``_check_platform_mode`` decides.
+        if v not in allowed and v.strip().lower() not in ("cloud", "web"):
             raise ValueError(
-                f"Invalid mode '{v}'. Must be one of: {', '.join(sorted(allowed))}"
+                f"Invalid mode '{v}'. Must be one of: {', '.join(sorted(allowed))}, "
+                "or for WhatsApp: cloud, web"
             )
         return v
-    
+
+    @model_validator(mode="after")
+    def check_mode_of_named_platform(self):
+        if self.platform:  # else ``GatewayConfigSchema`` sets it and then checks
+            self._check_platform_mode()
+        return self
+
+    def _check_platform_mode(self) -> None:
+        """WhatsApp runs in mode "cloud" or "web"; no other platform has these."""
+        from ._channel_access import whatsapp_mode
+
+        if self.platform.lower() == "whatsapp":
+            mode = whatsapp_mode(vars(self))
+            if mode not in ("cloud", "web"):
+                raise ValueError(f"Invalid whatsapp_mode '{self.whatsapp_mode}'. Must be cloud or web")
+            self.mode = self.whatsapp_mode = mode
+        elif self.mode.strip().lower() in ("cloud", "web"):
+            raise ValueError(
+                f"Invalid mode '{self.mode}' for {self.platform}. "
+                "Must be one of: hybrid, poll, webhook, ws"
+            )
+
     @model_validator(mode="before")
     @classmethod
     def deny_when_user_list_names_nobody(cls, data):
@@ -1556,8 +1603,10 @@ class GatewayConfigSchema(BaseModel):
 
         # Set platform if not explicitly set
         for name, channel in self.channels.items():
-            if not channel.platform:
-                channel.platform = name
+            unnamed = not channel.platform
+            channel.platform = channel.platform or name
+            channel._check_platform_mode()
+            if unnamed:
                 channel._report_unanswered()
 
         # Fail fast on route/binding targets that don't name a declared agent
@@ -1593,15 +1642,19 @@ class GatewayConfigSchema(BaseModel):
     def _default_agent_id(self) -> str:
         """Resolve the agent id to route auto-enabled channels to (#4779).
 
-        Prefers an explicit ``routing.default``; then the first declared
-        ``agents:`` key; then the single-bot ``agent`` name; falling back to
-        ``"assistant"`` (the default agent name). This mirrors how a
-        hand-written channel's ``routes.default`` would name its agent.
+        Prefer a declared ``routing.default``, then an agent named ``default`` and
+        the first declared ``agents:`` key. Single-bot configs use their agent
+        name or fall back to ``"assistant"``.
         """
-        if self.routing and self.routing.default:
-            return self.routing.default
+        default = self.routing.default if self.routing else ""
+        declared_room = (
+            default.startswith("room:")
+            and default.removeprefix("room:") in (self.rooms or {})
+        )
+        if default and (not self.agents or default in self.agents or declared_room):
+            return default
         if self.agents:
-            return next(iter(self.agents))
+            return "default" if "default" in self.agents else next(iter(self.agents))
         if self.agent and getattr(self.agent, "name", None):
             return self.agent.name
         return "assistant"

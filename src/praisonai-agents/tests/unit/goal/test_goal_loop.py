@@ -290,42 +290,52 @@ class TestAsyncGoalGate:
         assert state.status == "done"
         assert state.last_verdict == "done"
 
-    def test_async_gate_cancellation_joins_worker(self):
-        """Cancelling the awaiting task must let the in-flight gate finish.
-
-        The gate mutates shared goal state; an orphaned worker running after
-        teardown could corrupt a newer run. We assert that on cancellation the
-        worker's mutation still completes (status flips) before propagation.
-        """
+    def test_async_gate_cancellation_joins_worker(self, tmp_path, monkeypatch):
+        """Even repeated cancellation must wait for the judge to save its verdict."""
         import asyncio
         import threading
 
-        agent = _make_agent()
-        state = GoalState(goal="g", max_turns=5)
-        state.status = "active"
-        agent._goal_state = state
+        from praisonaiagents import Agent
+        from praisonaiagents.model_harness import ScriptedModel
 
-        started = threading.Event()
-        release = threading.Event()
-
-        def slow_judge(*a, **k):
-            started.set()
-            release.wait(2.0)  # simulate a slow blocking judge call
-            return ("done", "eventually met")
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        agent = Agent(
+            instructions="Test agent",
+            llm=ScriptedModel(["Working."]),
+            memory={"session_id": "cancel-goal", "history": True},
+            output="silent",
+        )
 
         async def scenario():
-            with patch("praisonaiagents.goal.judge.judge_goal",
-                       side_effect=slow_judge):
-                task = asyncio.ensure_future(agent._goal_gate_async("resp"))
-                await asyncio.to_thread(started.wait, 2.0)
-                task.cancel()          # request cancellation mid-gate
-                release.set()          # let the worker finish its mutation
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = threading.Event()
+
+            def slow_judge(*args, **kwargs):
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(5)
+                return "done", "eventually met"
+
+            with patch("praisonaiagents.goal.judge.judge_goal", side_effect=slow_judge):
+                task = asyncio.create_task(agent.run_goal_async("task", goal="g"))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    for _ in range(2):
+                        task.cancel()
+                        done, _ = await asyncio.wait([task], timeout=0.05)
+                        assert not done
+                finally:
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+
+            # Check before asyncio.run() shuts down its executor and joins workers.
+            assert agent._goal_state is None
+            saved = agent._session_store.get_session("cancel-goal").metadata["goal_state"]
+            assert saved["status"] == "done"
 
         asyncio.run(scenario())
-        # Worker completed its state mutation despite cancellation.
-        assert state.status == "done"
 
     def test_run_until_with_goal_delegates(self):
         agent = _make_agent()

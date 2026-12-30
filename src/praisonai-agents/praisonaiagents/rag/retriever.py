@@ -11,8 +11,9 @@ No heavy imports at module level.
 """
 
 import logging
+import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, Set, runtime_checkable
 
 from .protocols import RerankerProtocol  # one definition; this import path still works
 
@@ -163,7 +164,10 @@ class SmartRetriever:
                 metadata_filters=metadata_filters,
             )
             result.filtered = True
-        
+
+        for chunk in chunks:
+            chunk.pop('_path_fallbacks', None)
+
         # Apply reranking if strategy requires it
         if strategy in ("reranked", "compressed", "hierarchical") and self._reranker:
             chunks = self._reranker.rerank(query, chunks, top_k=rerank_top_k or top_k)
@@ -239,14 +243,19 @@ class SmartRetriever:
                 text = item.get('text') or item.get('memory', '')
                 metadata = item.get('metadata') or {}
                 metadata = dict(metadata) if isinstance(metadata, dict) else {}
-                for key in ('source', 'filename'):  # typed items have them outside the metadata
-                    if item.get(key):
-                        metadata.setdefault(key, item[key])
-                normalized.append({
+                chunk = {
                     'text': str(text),
                     'metadata': metadata,
                     'score': float(item.get('score', 0.0) or 0.0),
-                })
+                }
+                for key in ('source', 'filename'):
+                    value = item.get(key)
+                    if value:
+                        metadata.setdefault(key, value)
+                        if metadata[key] is None:
+                            # Top-level provenance still works for path matching.
+                            chunk.setdefault('_path_fallbacks', {})[key] = value
+                normalized.append(chunk)
         
         return normalized
     
@@ -266,8 +275,9 @@ class SmartRetriever:
         
         for chunk in chunks:
             metadata = chunk.get('metadata', {})
-            filename = metadata.get('filename', '')
-            filepath = metadata.get('filepath', metadata.get('source', ''))
+            fallbacks = chunk.get('_path_fallbacks', {})
+            filename = metadata.get('filename') or fallbacks.get('filename') or ''
+            filepath = metadata.get('filepath') or metadata.get('source') or fallbacks.get('source') or ''
             
             # Check include patterns
             if include_glob:
@@ -308,6 +318,20 @@ class SmartRetriever:
         return filtered
 
 
+# What stands between two words: spaces, brackets, quotes and sentence marks, but
+# not the marks inside "$1,200.50", "10:30", "node.js" or "co-pay", nor those of
+# "C++" and "C#".
+_WORD_BREAK_RE = re.compile(
+    r"""[\s!?;"“”„«»()\[\]{}<>|*`…—–¿¡。、，！？；：「」『』（）؟،؛।]+"""
+    r"""|[.'’]+(?!\w)|(?<!\w)['‘]|(?<!\d)[,:/]|[,:/](?!\d)"""
+)
+
+
+def _words(text: str) -> Set[str]:
+    """The lowercase words of ``text`` without the punctuation around them."""
+    return {word for word in _WORD_BREAK_RE.split(text.lower()) if word}
+
+
 class SimpleReranker:
     """
     Simple reranker using keyword matching.
@@ -326,15 +350,18 @@ class SimpleReranker:
         top_k: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Rerank results by keyword overlap with query."""
-        query_words = set(query.lower().split())
+        from ..storage.sqlite import _SEARCH_STOP_WORDS
+
+        # "What is the ...?" is in most passages; count the words asked about.
+        query_words = _words(query)
+        query_words = query_words - _SEARCH_STOP_WORDS or query_words
         
         scored = []
         for result in results:
             # Knowledge adapters may return SearchResultItem objects
             if not isinstance(result, dict) and hasattr(result, 'to_dict'):
                 result = result.to_dict()
-            text = (result.get('text') or result.get('memory') or '').lower()
-            text_words = set(text.split())
+            text_words = _words(result.get('text') or result.get('memory') or '')
             
             # Calculate overlap score
             overlap = len(query_words & text_words)
