@@ -53,9 +53,9 @@ def refuse_filters(filters: Optional[Dict[str, Any]], store: str, action: str) -
     """Raise when ``filters`` is given to a store that cannot apply it to ``action``."""
     if filters:
         raise NotImplementedError(
-            f"The {store} store cannot apply filters to a {action}. Leave filters out, keep "
-            f"separate data in separate collections, or use a store that filters, "
-            f"such as Chroma, Qdrant or LanceDB."
+            f"The {store} store cannot apply filters to a {action}. Keep separate "
+            f"data in separate collections, use a store that filters, such as Chroma, "
+            f"Qdrant or LanceDB, or leave filters out."
         )
 
 
@@ -151,7 +151,7 @@ class KnowledgeStore(ABC):
         filters: Optional[Dict[str, Any]] = None,
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
-        """Search for similar documents by embedding."""
+        """Search for similar documents by embedding. A store that cannot apply filters raises NotImplementedError."""
         raise NotImplementedError
     
     @abstractmethod
@@ -170,7 +170,7 @@ class KnowledgeStore(ABC):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
-        """Delete documents by IDs or filters. Returns count deleted."""
+        """Delete documents by IDs or filters. Returns count deleted. A store that cannot apply filters raises NotImplementedError."""
         raise NotImplementedError
     
     @abstractmethod
@@ -256,7 +256,7 @@ class AsyncKnowledgeStore(ABC):
         filters: Optional[Dict[str, Any]] = None,
         score_threshold: Optional[float] = None,
     ) -> List[KnowledgeDocument]:
-        """Search for similar documents by embedding."""
+        """Search for similar documents by embedding. A store that cannot apply filters raises NotImplementedError."""
         raise NotImplementedError
 
     @abstractmethod
@@ -275,7 +275,7 @@ class AsyncKnowledgeStore(ABC):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None,
     ) -> int:
-        """Delete documents by IDs or filters. Returns count deleted."""
+        """Delete documents by IDs or filters. Returns count deleted. A store that cannot apply filters raises NotImplementedError."""
         raise NotImplementedError
 
     @abstractmethod
