@@ -51,7 +51,7 @@ def test_a_refused_connection_does_not_show_the_key(library, caplog):
         server, requests, url = await _serve(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
         session = GeminiLiveSession(config=GeminiLiveConfig(api_key=KEY, endpoint=url))
         async with server:
-            with pytest.raises(ConnectionError, match="HTTP 401") as error:
+            with pytest.raises(ConnectionError, match="HTTP 401.*Check the api_key") as error:
                 await session.connect()
         return session, requests, error.value
 
@@ -85,3 +85,4 @@ def test_a_server_that_is_not_there_is_a_connection_error(library):
     with pytest.raises(ConnectionError) as error:
         asyncio.run(session.connect())
     assert KEY not in _everything(error.value)
+    assert "api_key" not in str(error.value)

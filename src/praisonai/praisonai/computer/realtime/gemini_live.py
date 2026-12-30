@@ -210,7 +210,7 @@ class GeminiLiveSession:
         """
         api_key = self.config.api_key or os.environ.get("GEMINI_API_KEY") or ""
         url, headers = self.config.endpoint, ({"x-goog-api-key": api_key} if api_key else {})
-        problem = ""
+        problem, status = "", None
         try:
             websockets = self._websockets()
             if websockets is not None:
@@ -240,7 +240,9 @@ class GeminiLiveSession:
             status = status or getattr(exc, "status_code", None) or getattr(exc, "status", None)
             problem = f"HTTP {status}" if status else type(exc).__name__
         if problem:
-            raise ConnectionError(f"Gemini Live did not accept the connection ({problem}). Check GEMINI_API_KEY.")
+            # Google answers a wrong key with 400, 401 or 403.
+            hint = " Check the api_key setting or GEMINI_API_KEY." if status in (400, 401, 403) else ""
+            raise ConnectionError(f"Gemini Live did not accept the connection ({problem}).{hint}")
         self._owns_transport = True
         return self._transport
 
