@@ -149,7 +149,7 @@ def test_no_answer_in_time_is_a_no(call, monkeypatch):
 
     async def confirm(info):
         try:
-            await asyncio.sleep(30)
+            await asyncio.get_running_loop().create_future()
         except asyncio.CancelledError:
             stopped.set()
             raise

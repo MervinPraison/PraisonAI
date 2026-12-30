@@ -242,7 +242,8 @@ def _confirmation_hooks(confirm: Callable[[Dict[str, Any]], Any]) -> List[Callab
                         raise RuntimeError("cancelled" if question.done() else f"no answer in {_ANSWER_SECONDS} seconds")
                     answer = question.result()
                 finally:
-                    question.cancel()
+                    if question.cancel():
+                        await asyncio.wait({question}, timeout=1)  # let the callback close its dialog
             if not isinstance(answer, bool):
                 logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation must return "
                                "True or False, not %s", name, type(answer).__name__)
