@@ -32,6 +32,10 @@ impl ImageInput {
     /// The provider fetches a web address itself, so it must be public. Gemini
     /// does not; give it the image with [`load`](Self::load) or
     /// [`bytes`](Self::bytes).
+    ///
+    /// # Errors
+    ///
+    /// When it is neither an `http(s)` address nor an image in base64.
     pub fn url(url: impl Into<String>) -> Result<Self> {
         let url = url.into();
         let image = Self {

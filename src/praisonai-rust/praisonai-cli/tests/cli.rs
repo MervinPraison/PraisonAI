@@ -453,6 +453,12 @@ async fn the_config_file_names_the_model_and_the_server() {
         .collect();
     assert_eq!(keys, [json!("k"), Value::Null]);
 
+    // Nobody says which server a key alone is for.
+    let alone = folder("alone", "config.toml", "[defaults]\napi_key = \"k\"\n");
+    let output = run(&alone, &empty, &["hello"]).await;
+    assert!(output.status.success());
+    assert!(err(&output).contains("no base_url"), "{}", err(&output));
+
     // A project can choose the model, but not where the key goes.
     let project = folder(
         "project",
@@ -477,7 +483,7 @@ async fn the_config_file_names_the_model_and_the_server() {
     let output = run(&broken, &empty, &jobs).await;
     assert!(!err(&output).contains("config.toml"), "{}", err(&output));
 
-    for folder in [empty, home, server, keyless, project, broken] {
+    for folder in [empty, home, server, keyless, alone, project, broken] {
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

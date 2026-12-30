@@ -64,6 +64,10 @@ impl ModelArgs {
         if let Some(base_url) = defaults.base_url.filter(is_set) {
             config.base_url = Some(base_url);
             config.api_key = defaults.api_key;
+        } else if defaults.api_key.is_some_and(|key| !key.trim().is_empty()) {
+            let warning =
+                "warning: api_key in the config file is not used, because it has no base_url";
+            output::note_line(warning).await;
         }
         config.reasoning_effort = self.reasoning_effort;
         config.max_tokens = self.max_tokens.map(NonZeroU32::get);

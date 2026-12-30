@@ -117,16 +117,19 @@ impl Engine {
     }
 
     /// Before each model call. Returns what to send; the stored turn is not
-    /// affected. An error ends the run.
+    /// affected. The last `turn` messages are those of this run. An error ends it.
     async fn before_model<'a>(
         &self,
         messages: &'a [Message],
         tools: &[ToolDefinition],
         schema: Option<&OutputSchema>,
+        turn: usize,
     ) -> Result<Cow<'a, [Message]>> {
         let about = || self.about(HookEvent::BeforeLlm);
         let controls = &self.controls;
-        controls.check_request(about, messages, tools, schema).await
+        controls
+            .check_request(about, messages, tools, schema, turn)
+            .await
     }
 
     /// After each model reply, before it is used. May change its text and its
@@ -378,7 +381,8 @@ impl Engine {
                     messages[0].content = format!("{}\n\n{instruction}", self.instructions);
                 }
             }
-            let request = self.before_model(&messages, &definitions, native);
+            let in_turn = messages.len() - turn;
+            let request = self.before_model(&messages, &definitions, native, in_turn);
             let request = request.await?;
             let mut reply = {
                 let tools = (!definitions.is_empty()).then_some(&definitions[..]);

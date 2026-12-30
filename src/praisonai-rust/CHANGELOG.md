@@ -10,6 +10,7 @@ For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 - `praisonai-rust` follows `model`, `base_url` and `api_key` under `[defaults]` in the PraisonAI config files, as the Python command does. `--model` comes first. A broken config file ends the command with exit code 1.
 - `Agent::execute_with_images` and `Agent::execute_stream_with_images` show images to an agent.
 - **Breaking:** `Message` has the field `images`. Make messages with `Message::user(..)` and its siblings, or add `images: Vec::new()`. New: `ImageInput` and `Message::with_images` send images to Chat Completions, the Responses API, Claude and Gemini.
+- With `context_config`, a run that is asked to answer again keeps its question. Before, a long rejected answer could push it out of the conversation.
 - The MCP client speaks the revision 2026-07-28 over HTTP too, with the headers that this revision asks for.
 - The MCP client speaks the revision 2026-07-28 with servers that it starts itself. It asks with `server/discover` first, and goes on with `initialize` where the server is older. A server that never answers the question is connected one second later than before, and one that ends because of it is started a second time.
 - `MCPServer` also answers clients of the MCP revision 2026-07-28, which has no `initialize`.

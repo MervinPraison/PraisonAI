@@ -30,7 +30,10 @@ pub fn cli(args: &[&str]) -> Command {
         .env("NO_PROXY", "127.0.0.1")
         .env("SSL_CERT_FILE", NO_CERTIFICATES)
         // Not the config files of whoever runs the tests.
-        .env("PRAISONAI_HOME", "no-such-folder")
+        .env(
+            "PRAISONAI_HOME",
+            concat!(env!("CARGO_TARGET_TMPDIR"), "/no-such-folder"),
+        )
         .current_dir(std::env::temp_dir())
         .args(args)
         .stdin(Stdio::null())

@@ -207,11 +207,27 @@ impl ImageInput {
     /// Read an image file, or take a web address or `data:` URI as it is. A file
     /// must be a PNG, JPEG, GIF or WebP, whatever its name says, and have at most
     /// 50 MB. Providers allow less; 5 MB is safe everywhere.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, is empty, too large or of another type, and
+    /// when an address is one that [`url`](Self::url) refuses.
     pub async fn load(source: &str) -> Result<Self> {
         Self::url(load_source(source).await?.url)
     }
 
     /// The image itself: a PNG, JPEG, GIF or WebP.
+    ///
+    /// ```rust
+    /// use praisonai::ImageInput;
+    ///
+    /// assert!(ImageInput::bytes(b"GIF89a").is_ok());
+    /// assert!(ImageInput::bytes(b"plain text").is_err());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the data is of another type.
     pub fn bytes(bytes: &[u8]) -> Result<Self> {
         let mime = mime_type(bytes)
             .filter(|mime| mime.starts_with("image/"))
