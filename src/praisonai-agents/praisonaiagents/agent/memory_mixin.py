@@ -965,6 +965,8 @@ class MemoryMixin:
             return self._add_message_with_tool_fields(role, content, tool_calls=message["tool_calls"])
         elif role == "assistant":
             return store.add_assistant_message(self._session_id, content)
+        elif role == "system":
+            return self._add_message_with_tool_fields(role, content)
 
     def _async_db_message_hook(self, role, tool_calls, tool_call_id):
         if role == "user":

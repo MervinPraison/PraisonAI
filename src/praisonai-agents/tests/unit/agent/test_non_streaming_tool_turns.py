@@ -1012,3 +1012,76 @@ def test_sync_reflection_persists_reply_without_tool_calls(tmp_path, satisfactor
         ("user", "Where is order 42?"),
         ("assistant", "Found order 42."),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_overrides", [False, True], ids=["default", "custom-writes"])
+@pytest.mark.parametrize("scenario", ["staged", "mixed-stream", "async-only", "stream-only"])
+async def test_shared_autosave_keeps_nudge_and_replies(tmp_path, monkeypatch, scenario, store_overrides):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PausedClient(_ScriptedClient):
+        def __init__(self):
+            super().__init__()
+            delta = SimpleNamespace(content="Stream answer", tool_calls=None)
+            chunk = SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason="stop")])
+            self._sync_client = SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: iter([chunk])))
+            )
+
+        async def acreate_completion(self, messages, **kwargs):
+            if messages[-1]["content"] == "Outer":
+                entered.set()
+                await release.wait()
+                return _response("Outer answer")
+            return _response("Inner answer")
+
+    class CustomStore(DefaultSessionStore):
+        def add_message(self, *args, **kwargs):
+            return super().add_message(*args, **kwargs)
+
+    store_class = CustomStore if store_overrides else DefaultSessionStore
+    store = store_class(session_dir=str(tmp_path))
+    agent = _agent(PausedClient(), "overlap-nudge", store)
+    agent.auto_save = "overlap-nudge"
+    nudge_prompt = "Stream" if scenario == "stream-only" else "Inner"
+    monkeypatch.setattr(
+        agent, "_maybe_emit_nudge",
+        lambda prompt: "Fixture nudge" if prompt == nudge_prompt else None,
+    )
+
+    def stream():
+        return "".join(agent.iter_stream("Stream"))
+
+    if scenario == "stream-only":
+        assert await asyncio.to_thread(stream) == "Stream answer"
+        expected = ["Stream", "Stream answer", "Fixture nudge"]
+    elif scenario == "async-only":
+        assert await agent.achat("Inner", stream=False) == "Inner answer"
+        expected = ["Inner", "Inner answer", "Fixture nudge"]
+    else:
+        pending = asyncio.create_task(agent.achat("Outer", stream=False))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            if scenario == "staged":
+                assert await asyncio.to_thread(agent.run, "Inner", stream=False) == "Inner answer"
+            else:
+                assert await asyncio.to_thread(agent.chat, "Inner", stream=False) == "Inner answer"
+                assert await asyncio.to_thread(stream) == "Stream answer"
+        finally:
+            release.set()
+            assert await pending == "Outer answer"
+        agent._auto_save_session()
+        expected = ["Outer", "Inner", "Inner answer", "Fixture nudge"]
+        if scenario == "mixed-stream":
+            expected.extend(["Stream", "Stream answer"])
+        expected.append("Outer answer")
+
+    assert [message["content"] for message in agent.chat_history] == expected
+    reopened = DefaultSessionStore(session_dir=str(tmp_path))
+    actual = [message["content"] for message in reopened.get_chat_history("overlap-nudge")]
+    assert actual.count("Fixture nudge") == 1, actual
+    # Per-message stores append the completed outer turn when it is committed.
+    if store_overrides and scenario in ("staged", "mixed-stream"):
+        expected = [*expected[1:-1], expected[0], expected[-1]]
+    assert actual == expected

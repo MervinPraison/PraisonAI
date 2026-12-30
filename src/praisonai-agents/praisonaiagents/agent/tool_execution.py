@@ -2824,7 +2824,7 @@ class ToolExecutionMixin:
         turn = _active_turn_cancel.get()
         return turn[2] if turn and turn[0] is self and len(turn) > 2 else {}
 
-    def _after_agent_side_effects(self, prompt, response, *, process_auto_memory=True):
+    def _after_agent_side_effects(self, prompt, response, *, process_auto_memory=True, defer_nudge_save=False):
         """Run loop-agnostic after-agent side effects (no ``await`` inside).
 
         Covers auto-memory extraction, auto-learning extraction, and the
@@ -2856,7 +2856,14 @@ class ToolExecutionMixin:
         try:
             nudge = self._maybe_emit_nudge(prompt if isinstance(prompt, str) else str(prompt))
             if nudge and hasattr(self, "chat_history") and isinstance(self.chat_history, list):
-                self._append_to_chat_history({"role": "system", "content": nudge.strip()})
+                note = {"role": "system", "content": nudge.strip()}
+                self._append_to_chat_history(note)
+                if self._db is None and self.auto_save and self.auto_save == self._session_id:
+                    # A later streamed turn can advance the shared cursor before
+                    # the next autosave. Persist the note with the completed turn.
+                    if defer_nudge_save:
+                        return note
+                    self._persist_messages([note])
         except Exception as e:
             # Log learning nudge failures for debugging
             logger.warning("Learning nudge generation failed: %s", e, exc_info=True)
@@ -2949,7 +2956,11 @@ class ToolExecutionMixin:
                 await asyncio.to_thread(self._process_auto_memory, prompt_str, str(response))
             else:
                 await asyncio.to_thread(self._persist_memory_turn, prompt_str, str(response))
-        self._after_agent_side_effects(prompt, response, process_auto_memory=False)
+        pending_nudge = self._after_agent_side_effects(
+            prompt, response, process_auto_memory=False, defer_nudge_save=True,
+        )
+        if pending_nudge is not None:
+            await asyncio.to_thread(self._persist_messages, [pending_nudge])
 
         # Autonomous skill self-improvement loop (opt-in via self_improve=True).
         # In "background" mode the review runs off the hot path on the core
