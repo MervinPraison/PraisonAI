@@ -70,8 +70,8 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
     
     # Use first agent for scheduling (can be extended for multi-agent later)
     from ..framework_adapters.base import _SAFETY_FIELDS
-    # Keys of one agent written flat, not agents of these names
-    flat = (_SAFETY_FIELDS | _SCHEDULED_AGENT_FIELDS) & agents.keys() if isinstance(agents, dict) else ()
+    # Fields of one flat agent that may hold a mapping, so not agents of these names
+    flat = (_SAFETY_FIELDS | _MAPPING_FIELDS) & agents.keys() if isinstance(agents, dict) else ()
     if isinstance(agents, list):
         agent_config = agents[0]
     elif not flat and all(isinstance(agent, dict) for agent in agents.values()):
@@ -151,6 +151,7 @@ _SCHEDULED_AGENT_FIELDS = frozenset({
     'name', 'role', 'goal', 'instructions', 'backstory', 'verbose', 'tools',
     'tasks', 'llm', 'task', 'framework', 'permissions', 'file_permissions',
 })
+_MAPPING_FIELDS = frozenset({'tasks', 'llm', 'permissions', 'file_permissions'})
 
 
 def create_agent_from_config(agent_config: Dict[str, Any]) -> Any:

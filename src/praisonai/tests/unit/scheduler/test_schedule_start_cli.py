@@ -282,12 +282,13 @@ def test_an_agents_file_runs_in_the_foreground(commands, agents_file, monkeypatc
     assert (started[0]["interval"], started[0]["max_retries"]) == ("*/2h", 1)
 
 
-def test_the_agents_of_a_file_can_be_a_mapping(agents_file):
+@pytest.mark.parametrize("name", ["news", "role", "goal"])
+def test_the_agents_of_a_file_can_be_a_mapping(agents_file, name):
     from praisonai.scheduler.yaml_loader import load_agent_yaml_with_schedule
 
-    agents_file.write_text("agents:\n  news: {role: Reporter, instructions: Report}\ntask: x\n")
+    agents_file.write_text(f"agents:\n  {name}: {{role: Reporter, instructions: Report}}\ntask: x\n")
     agent = load_agent_yaml_with_schedule(str(agents_file))[0]
-    assert (agent["name"], agent["role"], agent["instructions"]) == ("news", "Reporter", "Report")
+    assert (agent["name"], agent["role"], agent["instructions"]) == (name, "Reporter", "Report")
 
 
 def test_a_flat_agent_with_only_tasks_is_not_an_agent_named_tasks(agents_file):
