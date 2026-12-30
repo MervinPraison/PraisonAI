@@ -6,6 +6,8 @@ Contains common email logic used by both EmailBot (IMAP/SMTP) and AgentMailBot (
 
 from __future__ import annotations
 
+from email.errors import HeaderParseError
+from email.header import decode_header, make_header
 from typing import Dict, Set
 
 # Headers that indicate auto-generated/auto-reply emails
@@ -73,6 +75,20 @@ def is_blocked_sender(sender: str) -> bool:
     
     sender_lower = sender.lower()
     return any(blocked in sender_lower for blocked in BLOCKED_SENDERS)
+
+
+def decode_header_value(value: str) -> str:
+    """The text of a header value on one line, with its RFC 2047 encoded words decoded.
+
+    A non-ASCII subject or sender name arrives as ``=?utf-8?b?...?=``. A line
+    break in it would make the reply that repeats the subject fail.
+    A value that cannot be decoded keeps its encoded words.
+    """
+    try:
+        text = str(make_header(decode_header(value)))
+    except (HeaderParseError, LookupError, ValueError):
+        text = str(value)
+    return " ".join(text.split())
 
 
 def extract_email_address(full_address: str) -> str:

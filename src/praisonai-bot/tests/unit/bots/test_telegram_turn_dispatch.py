@@ -92,6 +92,7 @@ class SlowAgent:
                 self.cancelled = True
                 break
             time.sleep(0.005)
+        self.chat_history.append({"role": "user", "content": prompt})
         return f"answer to {prompt}"
 
 
@@ -168,6 +169,83 @@ async def test_stop_finds_the_turn_of_a_route_with_a_profile(start):
         api.say("/stop")
         await api.until(lambda: agent.cancelled)
         await api.until(lambda: any("task cancelled" in text for text in api.sent))
+    finally:
+        await stop()
+
+
+@pytest.mark.asyncio
+async def test_a_shared_group_names_each_speaker_and_keeps_topics_apart(start):
+    api, agent, stop = await start("per_chat", group_policy="respond_all")
+    agent.release.set()
+    histories = api.bot._session._histories
+    ann, bob = ({"from": {"id": n, "is_bot": False, "first_name": name}, "is_topic_message": True}
+                for n, name in ((5, "Ann"), (6, "Bob")))
+    try:
+        for text, who, thread in (("one", ann, 3), ("two", bob, 3), ("three", bob, 4)):
+            count = len(agent.calls)
+            api.say(text, chat=-77, message_thread_id=thread, **who)
+            await api.until(lambda: len(api.sent) > count)
+        assert agent.calls == ["[Ann] one", "[Bob] two", "[Bob] three"]
+        assert sorted(key.rsplit(":", 1)[1] for key in histories) == ["3", "4"]
+        # /new clears the topic it is written in, for everyone.
+        api.say("/new", chat=-77, message_thread_id=3, **bob)
+        await api.until(lambda: any("Session reset" in text for text in api.sent))
+        assert [key.rsplit(":", 1)[1] for key in histories] == ["4"]
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["gateway"], indirect=True)
+@pytest.mark.asyncio
+async def test_an_observed_reply_is_in_the_transcript_of_the_next_turn(start):
+    api, agent, stop = await start("per_chat", group_policy="observe")
+    agent.release.set()
+    try:
+        # Outside a forum, a reply has a thread id but is not in a topic.
+        api.say("lunch at one", chat=-77, message_thread_id=40)
+        api.say("@b_bot when?", chat=-77)
+        await api.until(lambda: api.sent)
+        (history,) = api.bot._session._histories.values()
+        assert [m["content"] for m in history][:2] == ["[A] lunch at one", "[A] @b_bot when?"]
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["gateway"], indirect=True)
+@pytest.mark.asyncio
+async def test_a_turn_per_user_gets_no_topic_and_no_name(start):
+    api, agent, stop = await start(group_policy="respond_all")
+    agent.release.set()
+    turn, given = api.bot._session.chat, []
+
+    async def chat(*args, **kwargs):
+        given.append({"thread_id", "user_name"} & set(kwargs))
+        return await turn(*args, **kwargs)
+
+    api.bot._session.chat = chat
+    try:
+        api.say("one", chat=-77, message_thread_id=3, is_topic_message=True)
+        await api.until(lambda: api.sent)
+        assert given == [set()]
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.asyncio
+async def test_retry_and_recap_use_this_chat(start):
+    api, agent, stop = await start("per_chat", group_policy="respond_all")
+    agent.release.set()
+    try:
+        for text, chat in (("in the group", -77), ("in private", 5)):
+            api.say(text, chat=chat)
+            await api.until(lambda: agent.calls[-1:] and text in agent.calls[-1])
+        api.say("/recap", chat=-77)
+        await api.until(lambda: any("in the group" in text for text in api.sent[2:]))
+        api.say("/retry", chat=-77)
+        await api.until(lambda: len(agent.calls) == 3)
+        assert agent.calls == ["[A] in the group", "in private", "[A] in the group"]
+        assert not any("in private" in text for text in api.sent[2:])
     finally:
         await stop()
 

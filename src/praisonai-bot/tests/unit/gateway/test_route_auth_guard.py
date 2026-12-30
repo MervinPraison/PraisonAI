@@ -54,6 +54,13 @@ ROUTE_POLICY = {
     ("/api/channels/{name}/resume", "POST"): "admin",
     ("/api/channels/{name}/reconnect", "POST"): "admin",
     ("/_wake", "POST"): "admin",
+    # The token in the link is the credential (test_portals.py).
+    ("/portal/{portal_id}/{token}", "GET"): "public",
+    ("/portal/{portal_id}/{token}/{path:path}", "GET"): "public",
+    ("/portal/{portal_id}/{token}/{path:path}", "POST"): "public",
+    ("/api/portals", "GET"): "admin",
+    ("/api/portals", "POST"): "admin",
+    ("/api/portals/{id}", "DELETE"): "admin",
     ("/v1/chat/completions", "POST"): "write",
     ("/v1/responses", "POST"): "write",
     ("/v1/responses/{id}", "GET"): "read",
@@ -63,7 +70,10 @@ ROUTE_POLICY = {
     ("/ws", "WS"): "auth",
 }
 
-_FILL = {"{channel}": "telegram", "{path:path}": "ping", "{name}": "telegram", "{id}": "r1"}
+_FILL = {
+    "{channel}": "telegram", "{path:path}": "ping", "{name}": "telegram", "{id}": "r1",
+    "{portal_id}": "p1", "{token}": "t1",
+}
 
 
 def _concrete(path):

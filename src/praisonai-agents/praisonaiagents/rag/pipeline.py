@@ -6,6 +6,7 @@ Provides citations, streaming, and async support.
 """
 
 from praisonaiagents._logging import get_logger
+from praisonaiagents.errors import BudgetExceededError
 import re
 import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
@@ -381,6 +382,8 @@ class RAG:
             if coerce_answer and not isinstance(response, str):
                 return str(response)
             return response
+        except (BudgetExceededError, InterruptedError):
+            raise  # A stopped agent is not an answer
         except Exception as e:
             if _metadata is not None:
                 _metadata["generation_failed"] = True
@@ -729,6 +732,8 @@ class RAG:
                 # Simulate streaming while preserving newlines and indentation
                 for token in re.findall(r'\S+\s*|\s+', str(answer)):
                     yield token
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.error(f"Streaming failed: {e}")
             yield f"Error: {e}"
@@ -793,6 +798,8 @@ class RAG:
                     if chunk is sentinel:
                         break
                     yield chunk
+        except (BudgetExceededError, InterruptedError):
+            raise
         except Exception as e:
             logger.error(f"Async streaming failed: {e}")
             yield f"Error: {e}"

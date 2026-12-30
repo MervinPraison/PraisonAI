@@ -1348,17 +1348,22 @@ version: 1.0.0
         """Write file content atomically using temp file + rename."""
         import tempfile
         import os
-        
-        # Create temp file in same directory
+        from ..utils.atomic_io import set_replacement_mode
+
+        # mkstemp keeps the staged file 0600 while it is being written; the
+        # short prefix keeps the temp name valid for long target names.
         temp_fd, temp_path = tempfile.mkstemp(
-            dir=file_path.parent, 
-            prefix=f".{file_path.name}.",
-            suffix=".tmp"
+            dir=file_path.parent, prefix=".skw-", suffix=".tmp"
         )
-        
+
         try:
             with os.fdopen(temp_fd, 'w', encoding='utf-8') as f:
                 f.write(content)
+                # Pending proposals and backups stay 0600, even where a copy was loosened.
+                private = file_path.name in (".pending_skills.json", ".skill.bak")
+                mode = None if private else set_replacement_mode(f, str(file_path))
+            if mode is not None:
+                os.chmod(temp_path, mode)
             os.replace(temp_path, file_path)
         except Exception:
             try:

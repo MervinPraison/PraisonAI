@@ -32,7 +32,10 @@ def _run_turns(agent, *prompts, between=None):
         for i, prompt in enumerate(prompts):
             if i and between:
                 between()
-            agent.chat(prompt)
+            if agent.auto_save:
+                agent.run(prompt)
+            else:
+                agent.chat(prompt)
     return received
 
 
@@ -94,7 +97,8 @@ def test_default_store_single_read_failure_still_resumes(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('outage', ['init', 'whole_turn'])
-def test_default_store_outage_retries_without_losing_or_duplicating(tmp_path, monkeypatch, outage):
+@pytest.mark.parametrize('auto_save', [None, 's'])
+def test_default_store_outage_retries_without_losing_or_duplicating(tmp_path, monkeypatch, outage, auto_save):
     store = _seeded_store(tmp_path)
     path = tmp_path / 's.json'
     load = store._load_session_from_disk
@@ -108,6 +112,7 @@ def test_default_store_outage_retries_without_losing_or_duplicating(tmp_path, mo
     monkeypatch.setattr(store, '_load_session_from_disk', transient)
     agent = Agent(name='test', memory=MemoryConfig(session_id='s'))
     agent._session_store = store
+    agent.auto_save = auto_save
     original = agent._init_session_store
 
     def init_then_maybe_recover():
@@ -207,3 +212,26 @@ def test_custom_store_without_set_agent_info_still_restores_history():
     agent._init_session_store()
     assert [m["content"] for m in agent.chat_history][:2] == ["earlier", "reply"]
 
+
+def test_sqlite_recovers_whole_staged_exchange_after_restart(tmp_path, monkeypatch):
+    store = SqliteTranscriptStore(session_dir=str(tmp_path))
+    store.add_user_message("s", "Previous")
+    agent = Agent(name="test", memory=MemoryConfig(session_id="s"))
+    agent._session_store = store
+    agent.auto_save = "s"
+    agent._init_session_store()
+    monkeypatch.setattr(store, "_write_row", lambda *args, **kwargs: False)
+    _run_turns(agent, "New question")
+    store._conn.close()
+
+    resumed = SqliteTranscriptStore(session_dir=str(tmp_path))
+    restored = Agent(name="test", memory=MemoryConfig(session_id="s"))
+    restored._session_store = resumed
+    restored._init_session_store()
+    assert [m["content"] for m in restored.chat_history] == ["Previous", "New question", "answer"]
+    resumed._conn.close()
+
+    reopened = SqliteTranscriptStore(session_dir=str(tmp_path))
+    assert reopened.get_chat_history("s") == restored.chat_history
+    assert not (tmp_path / "s.json").exists()
+    reopened._conn.close()

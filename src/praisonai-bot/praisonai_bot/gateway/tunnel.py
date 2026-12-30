@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
 import re
@@ -56,6 +57,18 @@ def _program_env() -> Dict[str, str]:
     })
 
 
+def _target_host(bind_host: str) -> Optional[str]:
+    """Where the program reaches a gateway bound to ``bind_host``, or ``None``."""
+    if bind_host in ("", "0.0.0.0", "localhost"):
+        return "127.0.0.1"
+    if bind_host == "::":
+        return "::1"  # an IPv6 wildcard may not accept IPv4
+    try:
+        return bind_host if ipaddress.ip_address(bind_host).is_loopback else None
+    except ValueError:
+        return None
+
+
 def assert_tunnel_safe(provider: str, config: GatewayConfig) -> None:
     """Raise ``GatewayStartupError`` if ``config`` cannot be served through a tunnel.
 
@@ -72,10 +85,10 @@ def assert_tunnel_safe(provider: str, config: GatewayConfig) -> None:
             "A tunnel cannot be used with ssl_cert/ssl_key: it connects to the gateway "
             "over local HTTP and serves HTTPS itself. Remove the tunnel, or both ssl settings."
         )
-    if config.bind_host not in ("", "0.0.0.0", "127.0.0.1", "localhost"):
+    if _target_host(config.bind_host or "") is None:
         raise GatewayStartupError(
-            f"A tunnel connects to 127.0.0.1, where a gateway bound to {config.bind_host} "
-            "does not listen. Bind to 127.0.0.1."
+            f"A tunnel connects to a loopback address, where a gateway bound to "
+            f"{config.bind_host} does not listen. Bind to 127.0.0.1."
         )
 
 
@@ -103,9 +116,10 @@ def stop_on_hangup(server: Any) -> Iterator[None]:
 class GatewayTunnel:
     """Runs ``cloudflared`` or ``ngrok`` for the gateway on a local port."""
 
-    def __init__(self, provider: str, port: int):
+    def __init__(self, provider: str, port: int, bind_host: str = "127.0.0.1"):
         self.provider = provider
         self.port = port
+        self.host = _target_host(bind_host) or "127.0.0.1"
         self._process: Optional[asyncio.subprocess.Process] = None
         self._reader: Optional[asyncio.Task] = None
 
@@ -113,7 +127,8 @@ class GatewayTunnel:
         """Start the program and return its public address."""
         program = _find_program(self.provider)
         template, pattern = _PROGRAMS[self.provider]
-        arguments = template.format(url=f"http://127.0.0.1:{self.port}")
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        arguments = template.format(url=f"http://{host}:{self.port}")
         self._process = await asyncio.create_subprocess_exec(
             program, *arguments.split(),
             stdin=asyncio.subprocess.DEVNULL,

@@ -257,7 +257,8 @@ SUGGESTIONS: None"""
                 output="test output",
             )
         
-            assert result.score == 5.0
+            assert result.score == 0.0
+            assert result.error == "API Error"
             assert "Grading error" in result.reasoning
     
     @pytest.mark.asyncio
@@ -321,3 +322,90 @@ class TestProtocolCompliance:
         
         # Check it's runtime checkable
         assert isinstance(result, GradeResultProtocol)
+
+
+class TestFailedCallIsNotAScore:
+    """A judge that cannot be reached must not look like an average answer."""
+
+    @staticmethod
+    def _down(**kwargs):
+        raise ConnectionError("no route to host")
+
+    def _grader(self, monkeypatch):
+        async def down_async(**kwargs):
+            self._down()
+
+        grader = BaseLLMGrader()
+        client = MagicMock(completion=self._down, acompletion=down_async)
+        monkeypatch.setattr(grader, "_get_litellm", lambda: client)
+        return grader
+
+    def _check(self, result):
+        assert result.score == 0.0
+        assert result.error == "no route to host"
+        assert result.reasoning == "Grading error: no route to host"
+        assert (result.input_text, result.output, result.expected_output) == ("q", "a", "e")
+
+    def test_sync(self, monkeypatch):
+        self._check(self._grader(monkeypatch).grade("q", "a", "e"))
+
+    def test_async(self, monkeypatch):
+        import asyncio
+        self._check(asyncio.run(self._grader(monkeypatch).grade_async("q", "a", "e")))
+
+    def test_error_without_text_is_named(self, monkeypatch):
+        grader = BaseLLMGrader()
+        client = MagicMock()
+        client.completion.side_effect = TimeoutError()
+        monkeypatch.setattr(grader, "_get_litellm", lambda: client)
+        assert grader.grade("q", "a").error == "TimeoutError"
+
+    def test_error_is_saved_and_read_back(self):
+        result = GradeResult(score=0.0, reasoning="r", error="no route to host")
+        assert GradeResult.from_dict(result.to_dict()).error == "no route to host"
+
+    def test_old_saved_result_has_no_error(self):
+        result = GradeResult.from_dict({"reasoning": "r"})
+        assert (result.score, result.error) == (5.0, None)
+
+
+class TestMediaFailedCall:
+    """MediaEvaluator must not pass an output that nobody looked at."""
+
+    @staticmethod
+    def _evaluate(monkeypatch, tmp_path, kind, completion):
+        import sys
+        from praisonaiagents.eval.media import MediaEvaluator
+
+        client = MagicMock(completion=completion, transcription=completion)
+        monkeypatch.setitem(sys.modules, "litellm", client)
+        if kind == "text":
+            return MediaEvaluator(media_type="text", criteria="c").evaluate("answer")
+        name = "a.png" if kind == "image" else "a.mp3"
+        path = tmp_path / name
+        path.write_bytes(b"x" * 500)
+        settings = {"criteria": "c"} if kind == "image" else {"expected_text": "hello"}
+        return MediaEvaluator(media_type=kind, **settings).evaluate(str(path))
+
+    @pytest.mark.parametrize("kind", ["text", "image", "audio"])
+    def test_failed_call_does_not_pass(self, monkeypatch, tmp_path, kind):
+        down = MagicMock(side_effect=ConnectionError("no route to host"))
+        result = self._evaluate(monkeypatch, tmp_path, kind, down)
+        down.assert_called_once()
+        assert (result.passed, result.score) == (False, 0.0)
+        assert result.error == "no route to host"
+        assert result.reasoning == "Evaluation failed: no route to host"
+
+    def test_local_image_is_sent_as_data(self, monkeypatch, tmp_path):
+        answer = MagicMock()
+        answer.choices[0].message.content = "SCORE: 9\nREASONING: fine"
+        judge = MagicMock(return_value=answer)
+        result = self._evaluate(monkeypatch, tmp_path, "image", judge)
+        content = judge.call_args.kwargs["messages"][0]["content"]
+        assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert (result.passed, result.score, result.error) == (True, 9.0, None)
+
+    def test_without_criteria_no_model_is_needed(self):
+        from praisonaiagents.eval.media import MediaEvaluator
+        result = MediaEvaluator(media_type="text").evaluate("answer")
+        assert (result.passed, result.score, result.error) == (True, 8.0, None)

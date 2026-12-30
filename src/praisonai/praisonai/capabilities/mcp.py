@@ -4,6 +4,7 @@ MCP (Model Context Protocol) Capabilities Module
 Provides MCP server interaction functionality.
 """
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
@@ -54,6 +55,17 @@ def _build_mcp(
     return build_mcp(entry, name=str(command or entry.get("url") or "server"), cls=MCP)
 
 
+def describe_tool(tool: Any) -> Dict[str, str]:
+    """Name and description of an entry of ``MCP.get_tools()``.
+
+    A stdio server gives plain functions, a remote server objects with ``name``.
+    """
+    return {
+        'name': getattr(tool, 'name', None) or getattr(tool, '__name__', str(tool)),
+        'description': getattr(tool, 'description', None) or getattr(tool, '__doc__', None) or '',
+    }
+
+
 def mcp_list_tools(
     command: str,
     args: Optional[List[str]] = None,
@@ -82,14 +94,10 @@ def mcp_list_tools(
     """
     try:
         mcp = _build_mcp(command=command, args=args, env=env, timeout=timeout, **kwargs)
-        tools = mcp.get_tools()
-        
-        tool_list = []
-        for tool in tools:
-            tool_list.append({
-                'name': getattr(tool, 'name', str(tool)),
-                'description': getattr(tool, 'description', ''),
-            })
+        try:
+            tool_list = [describe_tool(tool) for tool in mcp.get_tools()]
+        finally:
+            mcp.shutdown()
         
         return MCPResult(
             tools=tool_list,
@@ -117,7 +125,9 @@ async def amcp_list_tools(
     
     See mcp_list_tools() for full documentation.
     """
-    return mcp_list_tools(
+    # Starting the server and waiting for it would block the event loop
+    return await asyncio.to_thread(
+        mcp_list_tools,
         command=command,
         args=args,
         env=env,
@@ -156,20 +166,24 @@ def mcp_call_tool(
         mcp = _build_mcp(command=command, args=args, env=env, timeout=timeout, **kwargs)
         
         # Get the tool and call it
-        tools = mcp.get_tools()
-        for tool in tools:
-            if getattr(tool, 'name', str(tool)) == tool_name:
-                if callable(tool):
-                    result = tool(**(tool_args or {}))
-                else:
-                    result = None
-                
-                return MCPToolCallResult(
-                    result=result,
-                    tool_name=tool_name,
-                    server_name=command,
-                    metadata=metadata or {},
-                )
+        try:
+            for tool in mcp.get_tools():
+                if describe_tool(tool)['name'] == tool_name:
+                    if callable(tool):
+                        result = tool(**(tool_args or {}))
+                    else:
+                        result = None
+                    
+                    # A tool that failed gives a dict with its error, it does not raise
+                    failed = isinstance(result, dict) and result.get("mcp_error")
+                    return MCPToolCallResult(
+                        result=result,
+                        tool_name=tool_name,
+                        server_name=command,
+                        metadata={**(metadata or {}), **({"error": result.get("error")} if failed else {})},
+                    )
+        finally:
+            mcp.shutdown()
         
         return MCPToolCallResult(
             result=None,
@@ -201,7 +215,8 @@ async def amcp_call_tool(
     
     See mcp_call_tool() for full documentation.
     """
-    return mcp_call_tool(
+    return await asyncio.to_thread(
+        mcp_call_tool,
         command=command,
         tool_name=tool_name,
         tool_args=tool_args,

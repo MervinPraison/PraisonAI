@@ -1,9 +1,8 @@
 # praisonai: skip=true
-# Image Generation with DALL-E
+# Image generation with OpenAI
 # Requires: export OPENAI_API_KEY=your-key
 
 from praisonaiagents import ImageAgent
 
-agent = ImageAgent(llm="openai/dall-e-3")
-result = agent.generate("A sunset over mountains")
-print(result.data[0].url)
+agent = ImageAgent(llm="openai/gpt-image-2.5-flare")
+agent.generate("A sunset over mountains").save("sunset.png")

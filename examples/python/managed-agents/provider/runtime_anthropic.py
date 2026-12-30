@@ -27,7 +27,7 @@ except ImportError as e:
 managed = ManagedAgent(
     provider="anthropic",
     config=ManagedConfig(
-        model="claude-3-5-sonnet-latest",
+        model="claude-sonnet-5-5",
         system="You are a concise coding assistant. One-sentence answers.",
         name="AnthropicRuntimeAgent",
     ),
