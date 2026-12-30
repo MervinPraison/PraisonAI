@@ -428,7 +428,7 @@ class ScheduledAgentExecutor:
 
         # Resolve the agent
         try:
-            agent = self._resolve(agent_id, **self._resolver_options(job))
+            agent = self._resolve(agent_id, **self._resolver_options(agent_id, job))
         except Exception as e:
             logger.warning("Agent resolution failed for job '%s': %s", job.id, e)
             err = f"Agent resolution failed: {e}"
@@ -474,13 +474,16 @@ class ScheduledAgentExecutor:
             if _restore_pin is not None:
                 _restore_pin()
 
-    def _resolver_options(self, job: "ScheduleJob") -> Dict[str, Any]:
-        """``job`` for a resolver that takes it by name, else nothing."""
+    def _resolver_options(self, agent_id: Optional[str], job: "ScheduleJob") -> Dict[str, Any]:
+        """``job`` for a resolver that takes it by name next to the agent id, else nothing."""
         try:
-            parameters = inspect.signature(self._resolve).parameters
-        except (TypeError, ValueError):  # pragma: no cover - builtins
+            signature = inspect.signature(self._resolve)
+            if "job" not in signature.parameters:
+                return {}
+            signature.bind(agent_id, job=job)
+        except (TypeError, ValueError):  # its "job" is the agent id, or is positional only
             return {}
-        return {"job": job} if "job" in parameters else {}
+        return {"job": job}
 
     @staticmethod
     async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:

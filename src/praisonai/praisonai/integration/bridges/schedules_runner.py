@@ -15,8 +15,9 @@ _executor = None
 def _agent_for(agent_id, job=None):
     """A new agent for one scheduled message. There are no named agents in this process.
 
-    A new one for each run keeps the conversation of one job out of the next. It
-    has no tools, because nobody is there to approve what they do.
+    A new one for each run, without memory, keeps the conversation of one job out
+    of the next. It has no tools, because nobody is there to approve what they do.
+    Defaults of the host's configuration and tool plugins do not change either.
     """
     if agent_id:
         raise LookupError(
@@ -30,14 +31,19 @@ def _agent_for(agent_id, job=None):
     # A slash alone says little: OpenRouter names its models "anthropic/...".
     if model and provider and not model.startswith(f"{provider}/"):
         model = f"{provider}/{model}"
-    return Agent(
+    agent = Agent(
         name="assistant",
         instructions=(
             "You carry out a scheduled task. Nobody is there to answer questions, "
             "so do what the message asks and reply with the finished result."
         ),
+        memory=False,
+        autonomy=False,
+        web=False,
         **({"llm": model} if model else {}),
     )
+    agent.tools = []  # tool plugins join during construction
+    return agent
 
 
 def _build_executor(store):
