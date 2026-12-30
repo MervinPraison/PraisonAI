@@ -197,7 +197,9 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
                 logger.warning(f"Failed to resolve default tools: {e}")
                 resolved_tools = []
             if not resolved_tools:
-                resolved_tools = _get_fallback_tools_with_workspace(workspace)
+                resolved_tools = [
+                    tool for tool in _get_fallback_tools_with_workspace(workspace)
+                    if getattr(tool, "__name__", None) in default_safe_tools]
             if resolved_tools:
                 agent.tools = resolved_tools
                 logger.debug(

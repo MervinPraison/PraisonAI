@@ -385,3 +385,32 @@ def test_new_settings_replace_the_routed_agent(tmp_path):
         channel = {"workspace_dir": str(tmp_path / name)}
         gateway._register_channel_shell_cfg("telegram", with_settings(BotConfig(), channel), channel)
         assert gateway._apply_channel_shell("telegram", agent)._workspace.root == tmp_path / name
+
+
+def test_the_fallback_keeps_to_the_default_tools_of_the_channel(monkeypatch):
+    from praisonai_bot import _code_bridge
+    from praisonai_bot.bots._defaults import apply_bot_smart_defaults
+
+    def missing(name):
+        raise ImportError(name)
+
+    monkeypatch.setattr(_code_bridge, "import_code_module", missing)
+    for names in (["search_web"], ["read_file", "schedule_add"]):
+        agent = apply_bot_smart_defaults(
+            Agent(name="a", instructions="hi"), with_settings(BotConfig(), {"default_tools": names}))
+        assert sorted(t.__name__ for t in agent.tools) == names
+
+
+@pytest.mark.parametrize("platform", ["local", "telegram", "signal"])
+def test_bot_start_with_an_empty_list_gives_no_tools(tmp_path, monkeypatch, platform):
+    from praisonai_bot.cli.features import bots_cli
+
+    started = []
+    monkeypatch.setattr(bots_cli, "_run_bot", started.append)
+    (tmp_path / "bot.yaml").write_text(
+        f"channels: {{{platform}: {{token: '1:a', account: '+15550001', default_tools: []}}}}\n"
+        "agent: {name: a, instructions: hi}\n")
+    bots_cli.BotHandler().start_from_config(str(tmp_path / "bot.yaml"))
+    bot = started[0]
+    adapter = bot._build_adapter() if hasattr(bot, "_build_adapter") else bot
+    assert not adapter._agent.tools
