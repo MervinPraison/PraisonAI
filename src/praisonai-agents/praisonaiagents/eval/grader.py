@@ -418,6 +418,9 @@ def _parse_score_value(value: str) -> Optional[float]:
     return max(1.0, min(10.0, score))
 
 
+parse_score_value = _parse_score_value  # public name for other PraisonAI packages (G-22); the private name stays
+
+
 def _extract_score_reasoning(response_text: str) -> tuple:
     """
     Line-based tolerant extraction of SCORE / REASONING / SUGGESTIONS.
