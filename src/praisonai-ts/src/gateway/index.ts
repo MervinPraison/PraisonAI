@@ -349,6 +349,7 @@ export class SessionProjection {
   private entries: ProjectionEntry[] = [];
   private byMessageId: Map<string, number> = new Map();
   private readonly echoesByRequest = new Map<string, Map<string | undefined, number>>();
+  private readonly persistedIds = new Set<string>();
   private runs: Map<string, RunView> = new Map();
   private expectedSequence: number | null = null;
   private hasGap = false;
@@ -373,6 +374,7 @@ export class SessionProjection {
     this.entries = [];
     this.byMessageId = new Map();
     this.echoesByRequest.clear();
+    this.persistedIds.clear();
     this.runs = new Map();
     this.hasGap = false;
     this.expectedSequence = null;
@@ -383,7 +385,7 @@ export class SessionProjection {
       if (normalized) {
         // Snapshot rows are already durable. A prompt and its reply share
         // a request ID, but each has its own message ID.
-        this.upsertMessage(normalized);
+        this.upsertMessage(normalized, 'snapshot');
       }
     }
     const seq = snapshot.sequence ?? snapshot.cursor;
@@ -430,33 +432,36 @@ export class SessionProjection {
     const requestId =
       data.requestId ?? data.request_id ?? entry.requestId;
     entry.requestId = requestId;
-    const replyTo = raw.reply_to ?? raw.replyTo;
-    this.upsertMessage(entry, replyTo ? undefined : requestId);
+    this.upsertMessage(entry, event.type === 'message_persisted' ? 'persisted' : 'live');
   }
 
-  private upsertMessage(entry: ProjectionEntry, requestId?: string): void {
+  private upsertMessage(entry: ProjectionEntry, source: 'snapshot' | 'persisted' | 'live'): void {
     const existing = this.byMessageId.get(entry.messageId);
-    if (existing !== undefined) {
-      // Replays can omit the sender. Refresh the row without moving its echo index.
-      this.entries[existing] = entry;
-      return;
+    const senderId = entry.senderId ?? (existing === undefined ? undefined : this.entries[existing].senderId);
+    const { reply_to, replyTo } = entry as ProjectionEntry & { reply_to?: string; replyTo?: string };
+    const requestId = (reply_to ?? replyTo) ? undefined : entry.requestId;
+    let senders = requestId === undefined ? undefined : this.echoesByRequest.get(requestId);
+    if (requestId !== undefined && !senders) {
+      senders = new Map();
+      this.echoesByRequest.set(requestId, senders);
     }
-    let index = this.entries.length;
-    if (requestId !== undefined) {
-      // A prompt and its answer can arrive in either order under the same request.
-      let senders = this.echoesByRequest.get(requestId);
-      if (!senders) {
-        senders = new Map();
-        this.echoesByRequest.set(requestId, senders);
-      }
-      const echoed = senders.get(entry.senderId);
-      if (echoed !== undefined) {
-        index = echoed;
-        this.byMessageId.delete(this.entries[index].messageId);
+
+    const echoed = senders?.get(senderId);
+    let index = existing ?? this.entries.length;
+    if (existing === undefined && echoed !== undefined && source !== 'snapshot') {
+      const echoedId = this.entries[echoed].messageId;
+      if (this.persistedIds.has(echoedId)) {
+        // A late optimistic echo cannot replace a durable row.
+        if (source === 'live') return;
       } else {
-        senders.set(entry.senderId, index);
+        // Keep the original position when replacing an optimistic row.
+        index = echoed;
+        this.byMessageId.delete(echoedId);
       }
     }
+    // A replay of a known row can supply its request identity for the first time.
+    if (echoed === undefined) senders?.set(senderId, index);
+    if (source !== 'live') this.persistedIds.add(entry.messageId);
     this.entries[index] = entry;
     this.byMessageId.set(entry.messageId, index);
   }

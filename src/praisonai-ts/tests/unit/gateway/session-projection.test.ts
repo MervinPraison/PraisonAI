@@ -65,4 +65,30 @@ describe('SessionProjection request IDs', () => {
     });
     expect(state.entries.map(row => row.messageId)).toEqual(['answer', 'prompt']);
   });
+
+  it('keeps a restored prompt when a distinct optimistic echo overlaps the replay', () => {
+    const projection = new SessionProjection();
+    projection.applySnapshot({ messages: [prompt, answer] });
+    projection.apply({ type: 'message', timestamp: new Date(), data: { ...prompt, messageId: 'local' } });
+    projection.apply({ type: 'message_persisted', timestamp: new Date(), data: prompt });
+    expect(projection.state.entries.map(row => row.messageId)).toEqual(['prompt', 'answer']);
+  });
+
+  it('reconciles an optimistic row that learns its request ID on a replay', () => {
+    const projection = new SessionProjection();
+    const echo = { ...prompt, messageId: 'local' };
+    projection.apply({ type: 'message', timestamp: new Date(), data: { ...echo, metadata: {} } });
+    projection.apply({ type: 'message', timestamp: new Date(), data: echo });
+    projection.apply({ type: 'message_persisted', timestamp: new Date(), data: prompt });
+    expect(projection.state.entries.map(row => row.messageId)).toEqual(['prompt']);
+  });
+
+  it('preserves a persisted prompt when an old optimistic row is replayed', () => {
+    const projection = new SessionProjection();
+    const echo = { ...prompt, messageId: 'local' };
+    projection.apply({ type: 'message', timestamp: new Date(), data: echo });
+    projection.apply({ type: 'message_persisted', timestamp: new Date(), data: prompt });
+    projection.apply({ type: 'message', timestamp: new Date(), data: echo });
+    expect(projection.state.entries.map(row => row.messageId)).toEqual(['prompt']);
+  });
 });
