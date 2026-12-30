@@ -235,7 +235,7 @@ export async function applyPatchOnPlace(place: FolderOnPlace, patch: string, for
     resolve: (name) => given.get(name)!,
     read: (target) => {
       const there = before.get(target)!;
-      if (!there.bytes) throw new Error(there.exists ? `${there.name} is a folder, not a file` : `File not found: ${there.name}.`);
+      if (!there.bytes) throw there.problem ?? new Error(there.exists ? `${there.name} is a folder, not a file` : `File not found: ${there.name}.`);
       const file = decode(there.bytes);
       if (!file) throw new Error(`${there.name} is not a UTF-8 text file`);
       if (!force) place.assertUnchanged(there, file.text);
@@ -244,23 +244,30 @@ export async function applyPatchOnPlace(place: FolderOnPlace, patch: string, for
     exists: (target) => before.get(target)!.exists,
     mayDelete: (target, name) => {
       const there = before.get(target)!;
-      if (!there.bytes) throw new Error(`File not found: ${name}`);
-      if (!force) place.assertUnchanged(there, decode(there.bytes)?.text ?? '');
+      if (there.is !== 'file') throw new Error(`File not found: ${name}`);
+      if (!force) place.assertUnchanged(there, there.bytes);
     },
   });
   const undo: Array<() => Promise<unknown>> = [];
+  const deleted: Array<ReturnType<FolderOnPlace['aside']>> = [];
   try {
     for (const [target, file] of files) {
-      const { bytes } = before.get(target)!;
-      if (!file && !bytes) continue;
-      undo.push(() => (bytes ? place.regardless().write(target, bytes) : place.regardless().remove(target, { force: true })));
-      if (file) await place.write(target, file);
-      else await place.remove(target, { force: true });
+      const { bytes, exists } = before.get(target)!;
+      if (file) {
+        undo.push(() => (bytes ? place.regardless().write(target, bytes) : place.regardless().remove(target, { force: true })));
+        await place.write(target, file);
+      } else if (exists) {
+        const aside = place.aside(target);
+        undo.push(aside.back);
+        await aside.take();
+        deleted.push(aside);
+      }
     }
   } catch (error) {
     for (const restore of undo.reverse()) await restore().catch(() => undefined); // the other files can still be put back
     throw new Error(`No file was changed: ${(error as Error).message}`);
   }
   for (const [target, file] of files) if (file) place.remember(before.get(target)!, file.text);
+  for (const { drop } of deleted) await drop();
   return report;
 }

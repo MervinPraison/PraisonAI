@@ -8,7 +8,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { tool } from '../decorator';
-import { alsoOnPlace } from './on-place';
+import { CUT, alsoOnPlace } from './on-place';
 import { globMatcher, walk } from './walk';
 import { Workspace, encode, fields, type LocalToolOptions } from './workspace';
 
@@ -157,11 +157,11 @@ export function fileTools(options: LocalToolOptions | Workspace = {}) {
         return listed(files, found.length > MAX_LISTED);
       },
     }), async (place, { directory, pattern }: { directory: string; pattern?: string }) => {
-      const matches = pattern && globMatcher(pattern);
-      const files = matches
-        ? (await place.walk(directory, { folder: true })).files.filter((file) => matches(file.relative)).map((file) => place.describe(file))
-        : await place.list(directory);
-      return listed(files.slice(0, MAX_LISTED), files.length > MAX_LISTED);
+      const matches = pattern ? globMatcher(pattern) : undefined;
+      const found = matches ? await place.walk(directory, { folder: true }) : undefined;
+      const files = found ? found.files.filter((file) => matches!(file.relative)).map(place.describe) : await place.list(directory);
+      const answer = listed(files.slice(0, MAX_LISTED), files.length > MAX_LISTED);
+      return found?.cut && files.length <= MAX_LISTED ? [...answer, { note: CUT }] : answer;
     }),
 
     get_file_info: alsoOnPlace(workspace, tool({

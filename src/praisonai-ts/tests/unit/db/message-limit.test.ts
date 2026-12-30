@@ -40,6 +40,12 @@ describe.each([
     expect(await store.getMessages('s', null as any)).toHaveLength(3);
   });
 
+  it('keeps the order of messages of the same moment', async () => {
+    for (const id of ['6', '5', '4']) await store.saveMessage({ ...message(id), createdAt: 9 });
+    expect((await store.getMessages('s', 3)).map((m) => m.content)).toEqual(['6', '5', '4']);
+    expect((await store.getMessages('s')).map((m) => m.content)).toEqual(['1', '2', '3', '6', '5', '4']);
+  });
+
   it.each([0, -1])('listRuns and listSessions with a limit of %s give nothing', async (limit) => {
     expect(await store.listRuns('s', limit)).toEqual([]);
     expect(await store.listSessions(limit)).toEqual([]);
@@ -84,6 +90,9 @@ describe('legacy stores with the same method', () => {
     expect(await store.getMessages('s', limit)).toEqual([]);
     expect((await store.getMessages('s', 2)).map((m) => m.content)).toEqual(['2', '3']);
     expect(await store.getMessages('s')).toHaveLength(3);
+    for (const id of ['6', '5', '4']) await store.addMessage({ ...message(id), createdAt: 9 });
+    expect((await store.getMessages('s', 3)).map((m) => m.content)).toEqual(['6', '5', '4']);
+    expect((await store.getMessages('s')).slice(-3).map((m) => m.content)).toEqual(['6', '5', '4']);
     await store.close();
   });
 

@@ -1,13 +1,19 @@
 import { codeMode } from '../../../src/tools/builtins/code-mode';
 
-const take = (condition: string) =>
-  `const all = []; for (let i = 0; ${condition}; i++) all.push(new Array(131072).fill(i)); return all.length;`;
+/**
+ * Keeps 400 MB in use and goes on working for a while: V8 looks at the limit when it collects garbage, so code that
+ * ends right after it took the memory can still finish.
+ */
+const code = `const all = [];
+for (let i = 0; i < 400; i++) all.push(new Array(131072).fill(i));
+let garbage;
+for (let i = 0; i < 2000; i++) garbage = new Array(131072).fill(all[i % 400][0]);
+return all.length + garbage.length - 131072;`;
 
 it('maxMemoryMb stops code that takes more memory', async () => {
-  expect(await codeMode({ maxMemoryMb: 1024 }).execute({ code: take('i < 400') })).toMatchObject({ success: true, output: '400' });
-  // V8 looks at the limit when it collects garbage, so code that ends just then can still finish.
-  expect(await codeMode({ maxMemoryMb: 32 }).execute({ code: take('true') })).toMatchObject({
+  expect(await codeMode({ maxMemoryMb: 1024 }).execute({ code })).toMatchObject({ success: true, output: '400' });
+  expect(await codeMode({ maxMemoryMb: 32 }).execute({ code })).toMatchObject({
     success: false,
     error: expect.not.stringMatching(/timeout/i),
   });
-}, 30000);
+}, 60000);

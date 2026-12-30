@@ -198,8 +198,8 @@ export class SQLiteAdapter {
     
     if (this.db.prepare) {
       const query = limit
-        ? 'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at DESC LIMIT ?'
-        : 'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC';
+        ? 'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?'
+        : 'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC';
       const stmt = this.db.prepare(query);
       const rows = limit ? stmt.all(sessionId, limit) : stmt.all(sessionId);
       

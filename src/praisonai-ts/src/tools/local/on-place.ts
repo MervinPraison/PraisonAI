@@ -19,6 +19,7 @@ const SENT = 96_000;
 /** Providers keep up to 10 MB of what a command prints. */
 const FETCHED_BYTES = 6 * 1024 * 1024;
 const MAX_FOUND = 50_000;
+export const CUT = '[There are too many files here, and not all were looked at. Use a narrower path.]';
 const MAX_SEARCHED = 64 * 1024 * 1024;
 const SECONDS = 120;
 
@@ -193,7 +194,7 @@ size=$(($(wc -c < "$real"))); say $size; echo .
       throw Object.assign(new Error(`File not found: ${name}.${near.length ? ` Did you mean ${near.join(', ')}?` : ''}`), { code: 'ENOENT' });
     }
     const size = Number(length);
-    if (size > MAX_FILE_BYTES) throw new Error(`${name} is too large to read (${size} bytes)`);
+    if (size > MAX_FILE_BYTES) throw Object.assign(new Error(`${name} is too large to read (${size} bytes)`), { code: 'TOO_LARGE' });
     const pieces = [Buffer.from(rest.slice(2), 'base64')];
     for (let at = 0; size > FETCHED_BYTES && at < size; at += FETCHED_BYTES) {
       pieces.push(Buffer.from(await this.run(`tail -c +${at + 1} ${shellQuote(target)} | head -c ${FETCHED_BYTES} | base64\n`), 'base64'));
@@ -230,12 +231,17 @@ if [ -f "$real" ]; then say file; elif [ -e "$real" ]; then say other; else say 
     this.workspace.remember(this.key(path), text);
   }
 
-  assertUnchanged({ path, name }: There, text: string): void {
+  /** Without `content` the file is too large to read, so it is not as the agent knows it. */
+  assertUnchanged({ path, name }: There, content?: Buffer | string): void {
+    const text = Buffer.isBuffer(content) ? decode(content)?.text ?? '' : content ?? '\0';
     this.workspace.assertUnchanged(this.key(path), text, name);
   }
 
+  /** Two containers can have the same name and the same paths, but each has its own `execute`. */
   private key(path = ''): string {
-    return `${this.placeName}:${path}`;
+    let id = placeIds.get(this.execute);
+    if (!id) placeIds.set(this.execute, id = randomUUID());
+    return `${id}:${path}`;
   }
 
   /** Without a file that the agent knows, there is nothing to compare. */
@@ -246,17 +252,18 @@ if [ -f "$real" ]; then say file; elif [ -e "$real" ]; then say other; else say 
   /** `assertUnchanged` for a file that is about to be replaced or removed. `path` is without links. */
   private async assertUnchangedThere(path: string): Promise<void> {
     if (!this.workspace.knows(this.key(path))) return;
-    const there = await this.fetch(path).catch((error) => {
-      if (error.code === 'ENOENT') return undefined;
-      throw error;
-    });
-    if (there) this.assertUnchanged(there, decode(there.bytes)?.text ?? '');
+    const there = await this.look(path);
+    if (there.exists) this.assertUnchanged(there, there.bytes);
   }
 
-  /** Send `bytes` to the file `$tmp`, which `name` sets and `make` creates, and then run `end`. After an error, `clean` removes it. */
+  /**
+   * Send `bytes` to the file `$tmp`, which `name` sets and `make` creates, and then run `end`. After an error, `clean`
+   * removes it. `$late` is set when a command may not have begun yet, because nobody waited for it.
+   */
   private async send(
     bytes: Buffer, { name, make, end, clean }: Record<'name' | 'make' | 'end' | 'clean', string>, about: string[], options: { seconds?: number; change?: boolean },
   ): Promise<string> {
+    this.context?.signal?.throwIfAborted();
     const text = bytes.toString('base64');
     let sent = `${name}\n${make}`;
     try {
@@ -270,7 +277,8 @@ ${last ? end : 'say "$tmp"'}
         sent = `tmp=${shellQuote(said(output, 1)[0])}`;
       }
     } catch (error) {
-      await this.regardless().run(`${name}\n${clean}\n`, [], { seconds: 20 }).catch(() => undefined); // the first error says more
+      const late = this.context?.signal?.aborted ? 'yes' : '';
+      await this.regardless().run(`${name}\nlate=${late}\n${clean}\n`, [], { seconds: 20 }).catch(() => undefined); // the first error says more
       throw error;
     }
   }
@@ -354,12 +362,12 @@ echo .
     let batch: T[] = [], size = 0, length = 0, all = 0;
     const get = async () => {
       const output = await this.run(`for file in ${batch.map(({ path }) => shellQuote(path)).join(' ')}; do
-${having ? `if grep -qF -e ${shellQuote(having)} "$file" 2>/dev/null; then base64 < "$file"; fi` : 'base64 < "$file" 2>/dev/null || :'}
+${having ? `grep -qF -e ${shellQuote(having)} "$file" 2>/dev/null && ` : ''}base64 < "$file" 2>/dev/null || echo '!'
 echo .
 done
 `);
       const pieces = output.split('.\n');
-      const got = batch.map((file, i): [T, Buffer] => [file, Buffer.from(pieces[i], 'base64')]).filter(([, bytes]) => bytes.length > 0);
+      const got = batch.flatMap((file, i): Array<[T, Buffer]> => (pieces[i].includes('!') ? [] : [[file, Buffer.from(pieces[i], 'base64')]]));
       batch = [];
       size = length = 0;
       return got;
@@ -413,10 +421,28 @@ rm -f -- "$real"; say "$real"
     this.workspace.forget(this.key(said(output, 1)[0]));
   }
 
-  /** Whether something is at `path`, and what: for a patch, which looks at all files before it changes one. */
-  async look(path: string): Promise<There & { bytes?: Buffer; exists: boolean }> {
-    const { is, ...there } = await this.locate(path);
-    return { ...there, exists: is !== '', ...(is === 'file' && { bytes: (await this.fetch(there.path)).bytes }) };
+  /** What is at `path`, for a comparison or a patch. A file without `bytes` is too large to read, as `problem` says. */
+  async look(path: string): Promise<There & { is: '' | 'file' | 'other'; exists: boolean; bytes?: Buffer; problem?: Error }> {
+    const there = await this.locate(path);
+    const read = there.is !== 'file' ? {} : await this.fetch(there.path).then(({ bytes }) => ({ bytes }), (problem) => {
+      if (problem.code !== 'TOO_LARGE') throw problem;
+      return { problem: problem as Error };
+    });
+    return { ...there, exists: there.is !== '', ...read };
+  }
+
+  /** For a file that a patch deletes: `take()` it away, and then bring it `back()` or `drop()` it for good. */
+  aside(path: string) {
+    const find = `${given(path)}entry "$given"\naside=\${real%/*}/.praisonai-${randomUUID()}\n`;
+    const { workspace } = this;
+    return {
+      take: () => this.run(`${find}mv -f -- "$real" "$aside"\n`, [path], { change: true }),
+      back: () => this.regardless().run(`${find}[ ! -e "$aside" ] || mv -f -- "$aside" "$real"\n`, [path]),
+      drop: async () => {
+        workspace.forget(this.key(path));
+        await this.regardless().run(`${find}rm -f -- "$aside"\n`, [path]);
+      },
+    };
   }
 
   /** Run a Python program with `input`, in an empty folder. Undefined when it ran out of time. */
@@ -424,15 +450,18 @@ rm -f -- "$real"; say "$real"
     try {
       return await this.send(Buffer.from(input), {
         name: `tmp=\${TMPDIR:-/tmp}/praisonai-${randomUUID()}/input`,
-        make: `command -v python3 >/dev/null || fail "needs python3"\n(umask 077; mkdir -- "\${tmp%/*}")\n: > "$tmp"`,
+        // The folder is there already when `clean` came first: then nobody waits for the answer.
+        make: `command -v python3 >/dev/null || fail "needs python3"\n(umask 077; mkdir -- "\${tmp%/*}") || { rmdir -- "\${tmp%/*}"; exit 1; }\n: > "$tmp"`,
         end: `cd -- "\${tmp%/*}"
 printf %s '${Buffer.from(program).toString('base64')}' | base64 -d > program.py
-python3 -I program.py < input & echo $! > pid
+sh -c 'echo $$ > pid && exec python3 -I program.py < input' &
 status=0; wait $! || status=$?
 cd / && rm -rf -- "\${tmp%/*}"
 exit $status`,
-        // Also ends a program that nobody waits for any more.
-        clean: `[ ! -s "\${tmp%/*}/pid" ] || kill -9 "$(cat "\${tmp%/*}/pid")" 2>/dev/null || :\nrm -rf -- "\${tmp%/*}"`,
+        // Also ends a program that nobody waits for any more, or keeps it from starting.
+        clean: `cd -- "\${tmp%/*}" 2>/dev/null || { [ -z "$late" ] || mkdir -- "\${tmp%/*}"; exit 0; }
+[ ! -s pid ] || kill -9 "$(cat pid)" 2>/dev/null || :
+cd / && rm -rf -- "\${tmp%/*}"`,
       }, [], { seconds: Math.ceil(seconds) });
     } catch (error) {
       if ((error as { code?: string }).code === 'TIMEOUT') return undefined;
@@ -440,6 +469,8 @@ exit $status`,
     }
   }
 }
+
+const placeIds = new WeakMap<object, string>();
 
 /** The last change in each place. Two changes at once, each of several commands, could undo one another. */
 const changes = new WeakMap<object, Promise<unknown>>();

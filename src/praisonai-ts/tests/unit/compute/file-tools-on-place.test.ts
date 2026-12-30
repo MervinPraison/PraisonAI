@@ -201,6 +201,43 @@ describe('writing and reading', () => {
     expect(text('a.txt')).toBe('its own change is known');
   });
 
+  it('keeps what it knows of a file that a failed patch deleted and brought back', async () => {
+    put(there, 'a.txt', 'one');
+    fs.chmodSync(at('a.txt'), 0o640);
+    put(there, 'block', 'a file');
+    await call('read_file', { filepath: 'a.txt' });
+    await expect(call('apply_patch', { patch: '*** Delete File: a.txt\n*** Add File: block/new.txt\nx' })).rejects.toThrow('No file was changed');
+    expect([text('a.txt'), fs.statSync(at('a.txt')).mode & 0o777, fs.readdirSync(there).sort()]).toEqual(['one', 0o640, ['a.txt', 'block']]);
+    put(there, 'a.txt', 'changed by somebody');
+    await expect(call('write_file', { filepath: 'a.txt', content: 'two' })).rejects.toThrow('a.txt changed since it was read');
+  });
+
+  it('deletes a large file with a patch, but not one that has changed', async () => {
+    const patch = '*** Delete File: big.bin\n*** Add File: b.txt\nx';
+    put(there, 'big.bin', 'small');
+    await call('read_file', { filepath: 'big.bin' });
+    put(there, 'big.bin', Buffer.alloc(21 * 1024 * 1024));
+    await expect(call('apply_patch', { patch })).rejects.toThrow('big.bin changed since it was read');
+    await expect(call('delete_file', { filepath: 'big.bin' })).rejects.toThrow('big.bin changed since it was read');
+    await call('apply_patch', { patch, force: true });
+    expect(fs.readdirSync(there)).toEqual(['b.txt']);
+    put(there, 'other.bin', Buffer.alloc(21 * 1024 * 1024));
+    await call('apply_patch', { patch: '*** Delete File: other.bin' });
+    expect(fs.readdirSync(there)).toEqual(['b.txt']);
+  });
+
+  it('keeps the files of two places with the same name apart', async () => {
+    put(there, 'a.txt', 'one');
+    const second = new ComputeToolPlace(shell(() => there));
+    const readThere = (tool: string, args: object) => second.runTool(tool, args as any, async () => undefined, tools[tool], { agentName: 'b' } as any);
+    await call('read_file', { filepath: 'a.txt' });
+    put(there, 'a.txt', 'two');
+    await readThere('read_file', { filepath: 'a.txt' });
+    await expect(call('write_file', { filepath: 'a.txt', content: 'x' })).rejects.toThrow('changed since it was read');
+    await readThere('write_file', { filepath: 'a.txt', content: 'x' });
+    expect(text('a.txt')).toBe('x');
+  });
+
   it('does all changes that are asked for together, in one instance', async () => {
     let started = 0;
     const provider = shell(() => there);
@@ -298,6 +335,23 @@ describe('the same answers as on the host', () => {
     expect(names(await call('list_files', { directory: '.' }))).toEqual(expected);
   });
 
+  it('finds an empty file, and says so when it did not look at all files', async () => {
+    put(there, 'some/empty.txt', '');
+    put(host, 'some/empty.txt', '');
+    const args = { pattern: '^$', path: 'some' };
+    expect(await call('grep', args)).toBe(await tools.grep.execute(args));
+    expect(await call('grep', args)).toContain('some/empty.txt');
+    const provider = shell(() => there);
+    place = new ComputeToolPlace({ ...provider, execute: async (id, command, config) => {
+      const result = await provider.execute(id, command, config);
+      const more = Array.from({ length: 50_000 }, (_, i) => `81a4 1 1 x ${at(`some/${i}.md`)}//\n`).join('');
+      return command.includes('find ') ? { ...result, stdout: result.stdout + more } : result;
+    } });
+    const some = await call('list_files', { directory: 'some', pattern: '*.txt' });
+    expect(some).toEqual([expect.objectContaining({ name: 'empty.txt' }), { note: expect.stringContaining('not all were looked at') }]);
+    expect(await call('list_files', { directory: 'some', pattern: '*.py' })).toEqual([{ note: expect.stringContaining('not all were looked at') }]);
+  });
+
   it('searches many files with few commands', async () => {
     for (let i = 0; i < 1500; i++) put(there, `many/${'n'.repeat(60)}-${i}.txt`, i % 500 ? 'x' : 'needle');
     commands = [];
@@ -365,6 +419,24 @@ describe('a cancelled run', () => {
     expect(commands.at(-1)).toContain('kill -9');
     expect(temporary()).toEqual(before);
   }, 20_000);
+
+  it('does not start Python after the run has ended', async () => {
+    const run = new AbortController();
+    const provider = shell(() => there);
+    let late: Promise<any> | undefined;
+    place = new ComputeToolPlace({ ...provider, execute: (id, command, config) => {
+      if (late) return provider.execute(id, command, config);
+      // The provider is slow: the command starts when everything else is over.
+      late = new Promise((resolve) => setTimeout(resolve, 1500)).then(() => provider.execute(id, command, config));
+      setTimeout(() => run.abort(new Error('cancelled by the test')), 50);
+      return late;
+    } });
+    const before = fs.readdirSync(os.tmpdir()).filter((name) => /^praisonai-[0-9a-f]{8}-/.test(name));
+    await expect(place.runTool('execute_code', { code: `open(${JSON.stringify(at('ran'))}, 'w')` }, async () => undefined, tools.execute_code, { agentName: 'a', signal: run.signal } as any)).rejects.toThrow();
+    expect((await late).exitCode).not.toBe(0);
+    expect(fs.existsSync(at('ran'))).toBe(false);
+    expect(fs.readdirSync(os.tmpdir()).filter((name) => /^praisonai-[0-9a-f]{8}-/.test(name))).toEqual(before);
+  });
 
   it('leaves no part of a file that was on its way', async () => {
     put(there, 'a.txt', 'old');

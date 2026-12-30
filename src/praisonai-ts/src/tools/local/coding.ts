@@ -10,7 +10,7 @@ import { readJson, updateJson } from '../../cli/runtime/json-file';
 import { getDataDir } from '../../utils/data-dir';
 import { applyPatch, applyPatchOnPlace, replaceText, shortDiff } from './edit';
 import { matchLines, toRegExp } from './regex';
-import { alsoOnPlace } from './on-place';
+import { CUT, alsoOnPlace } from './on-place';
 import { isSecretFile } from './secret-files';
 import { globMatcher, walk, type FoundFile } from './walk';
 import { Workspace, decode, encode, fields, type LocalToolOptions, type TextFile } from './workspace';
@@ -97,7 +97,6 @@ function newest(found: Array<{ name: string; time: number }>, max_results?: numb
   return names.join('\n');
 }
 
-const CUT = '[There are too many files here, and not all were looked at. Use a narrower path.]';
 
 export function codingTools(options: LocalToolOptions | Workspace = {}) {
   const workspace = options instanceof Workspace ? options : new Workspace(options);
