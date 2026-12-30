@@ -544,3 +544,34 @@ def test_all_shipped_adapters_use_the_mixin():
     for bot_cls in (SlackBot, DiscordBot, WhatsAppBot, EmailBot, LinearBot, AgentMailBot):
         assert issubclass(bot_cls, OutboundResilienceMixin), bot_cls.__name__
         assert getattr(bot_cls, "_outbound_platform", "")
+
+
+@pytest.mark.asyncio
+async def test_discord_splits_a_long_message_of_send_message(monkeypatch, tmp_path):
+    """Discord refuses more than 2,000 characters, also for a reply no user message started."""
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots.discord import DiscordBot
+    from praisonai_bot.gateway import pairing
+
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
+
+    sent = []
+
+    async def send(text, **kwargs):
+        sent.append((text, kwargs))
+        return SimpleNamespace(id=len(sent))
+
+    async def resolve(_channel_id):
+        return SimpleNamespace(send=send)
+
+    bot = DiscordBot(token="x")
+    bot._client, bot._resolve_channel = object(), resolve
+    text = "word " * 900
+
+    message = await bot.send_message("1", text, reference="user message")
+
+    assert len(sent) == 3 and max(len(part) for part, _ in sent) <= 2000
+    assert "".join(part for part, _ in sent).split() == text.split()
+    assert [kwargs for _, kwargs in sent] == [{"reference": "user message"}, {}, {}]
+    assert message.content == text
