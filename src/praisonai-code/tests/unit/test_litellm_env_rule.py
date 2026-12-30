@@ -51,14 +51,10 @@ def test_the_check_looks_at_the_order_in_one_function(body, early):
     assert _check(f"def f():\n    {body}\n")[0] == early
 
 
-#: Both call ``check_dependencies()`` first, which imports the two in the right order.
-_EXEMPT = {("cli/features/image.py", "describe_image"), ("cli/features/image.py", "describe_multiple_images")}
-
-
 def test_every_litellm_import_comes_after_the_rule():
     root = Path(praisonai_code.__file__).parent
     assert {(path.relative_to(root).as_posix(), place) for path in root.rglob("*.py")
-            for place in _check(path.read_text(encoding="utf-8"))[0]} == _EXEMPT
+            for place in _check(path.read_text(encoding="utf-8"))[0]} == set()
 
 
 def test_the_model_catalogue_follows_the_project_env_rule(tmp_path):

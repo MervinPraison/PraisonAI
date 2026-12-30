@@ -9,7 +9,7 @@ Requirements:
     pip install praisonai-tools[video-motion] praisonaiagents[llm]
     playwright install chromium
     export ANTHROPIC_API_KEY=...
-    export MOTION_LLM=anthropic/claude-sonnet-4-20250514
+    export MOTION_LLM=anthropic/claude-sonnet-5-5
 """
 
 import os
@@ -23,7 +23,7 @@ def main() -> None:
     workspace = Path("/tmp/motion_graphics_team_demo")
     workspace.mkdir(exist_ok=True)
 
-    llm = os.getenv("MOTION_LLM", "anthropic/claude-sonnet-4-20250514")
+    llm = os.getenv("MOTION_LLM", "anthropic/claude-sonnet-5-5")
 
     print(f"[setup] workspace={workspace}  llm={llm}")
 

@@ -489,12 +489,8 @@ def test_verbose_turn_sends_nothing_after_the_budget_is_spent(stub, mode, monkey
     monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.0)
     monkeypatch.setattr(agent, "_calculate_llm_cost",
                         lambda tokens_in, tokens_out, **_: 0.01 if tokens_in + tokens_out else 0.0)
-    if mode == "chat":
-        with pytest.raises(BudgetExceededError):
-            _turn(agent, mode, stream=False)
-    else:
-        with pytest.warns(FutureWarning, match="BudgetExceededError"):
-            assert _turn(agent, mode, stream=False) is None
+    with pytest.raises(BudgetExceededError):
+        _turn(agent, mode, stream=False)
     assert len(REQUESTS) == 1
 
 

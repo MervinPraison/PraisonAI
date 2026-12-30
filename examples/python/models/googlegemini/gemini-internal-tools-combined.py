@@ -9,7 +9,7 @@ together through PraisonAI:
 
 Prerequisites:
 - Set GEMINI_API_KEY environment variable
-- Use a Gemini model that supports internal tools (gemini-2.0-flash, etc.)
+- Use a Gemini model that supports internal tools (gemini-3.8-flash, etc.)
 
 Features:
 - Multi-tool agent combining search, content analysis, and computation
@@ -33,7 +33,7 @@ def main():
         Use these tools strategically to provide comprehensive, well-researched, and 
         analytically sound responses. Always show your work and cite sources.""",
         
-        model="gemini/gemini-2.0-flash",
+        model="gemini/gemini-3.8-flash",
         
         # Enable all three Gemini internal tools
         tools=[
@@ -89,7 +89,7 @@ def demonstrate_tool_synergy():
         instructions="""You are a market research analyst. Use all available tools 
         to gather information, analyze content, and perform calculations as needed.""",
         
-        model="gemini/gemini-2.0-flash",
+        model="gemini/gemini-3.8-flash",
         tools=[
             {"googleSearch": {}},
             {"urlContext": {}}, 

@@ -356,6 +356,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                         user_id,
                         account=getattr(self.config, "account", "default"),
                         chat_id=str(message.channel.id),
+                        chat_type=bot_message.channel.channel_type,
                     )
                     await message.reply("Session reset. Starting fresh conversation.")
                     return
@@ -424,7 +425,12 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                 elif command == "retry":
                     user_id = str(message.author.id)
                     await self.route_turn(bot_message)
-                    last_user_msg = get_last_user_message(self._session, user_id)
+                    route = {
+                        "account": getattr(self.config, "account", "default"),
+                        "chat_id": str(message.channel.id),
+                        "chat_type": bot_message.channel.channel_type,
+                    }
+                    last_user_msg = get_last_user_message(self._session, user_id, **route)
                     if not last_user_msg:
                         await message.reply(
                             "ℹ️ Nothing to retry — no previous message found."
@@ -434,10 +440,10 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                     try:
                         response = await self._session.chat(
                             self._agent, user_id, last_user_msg,
-                            chat_id=str(message.channel.id),
                             user_name=str(getattr(message.author, "name", "")),
                             message_id=str(message.id),
-                            account=getattr(self.config, "account", "default"),
+                            replay=True,
+                            **route,
                         )
                         await message.reply(response)
                     except Exception as e:  # noqa: BLE001 - surface a friendly message
@@ -579,6 +585,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                                     user_name=str(getattr(message.author, "name", "")),
                                     message_id=str(message.id),
                                     account=getattr(self.config, "account", "default"),
+                                    chat_type=bot_message.channel.channel_type,
                                     stream_callback=streamer.on_event,
                                 )
                                 send_result = self.fire_message_sending(
@@ -609,6 +616,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                         response = await self._session.chat(
                             self._agent, user_id, text_to_send,
                             chat_id=channel_id,
+                            chat_type=bot_message.channel.channel_type,
                             user_name=str(getattr(message.author, "name", "")),
                             message_id=str(message.id),
                             account=getattr(self.config, "account", "default"),
@@ -767,6 +775,9 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         
         logger.info("Discord bot stopped")
     
+    def _outbound_account(self) -> str:
+        return self._token.partition(".")[0]  # the id of the bot, without the secret
+
     def _reply_senders(self, message: Any) -> Dict[str, Callable[..., Any]]:
         """Streamer senders: the answer points at *message*, its later chunks do not."""
         # The answer is still sent if the question was deleted meanwhile.
@@ -887,21 +898,21 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         max_len = min(self.config.max_message_length, 2000)
         
         if len(text) <= max_len:
-            if reference:
-                await channel.send(text, reference=reference)
-            else:
-                await channel.send(text)
+            chunks = [text]
         else:
             chunks = chunk_message(text, max_length=max_len, preserve_fences=True)
             # Guarantee no chunk exceeds the 2000-char cap; an over-cap code
             # fence would otherwise raise a 400 and drop the entire reply
             # (Issue #4319).
             chunks = enforce_hard_cap(chunks, max_len)
+        channel_id = str(channel.id)
+        async with self.stored_parts(chunks, channel_id=channel_id):
             for i, chunk in enumerate(chunks):
-                if i == 0 and reference:
-                    await channel.send(chunk, reference=reference)
-                else:
-                    await channel.send(chunk)
+                kwargs = {"reference": reference} if i == 0 and reference else {}
+                await self.deliver_outbound(
+                    lambda chunk=chunk, kwargs=kwargs: channel.send(chunk, **kwargs),
+                    channel_id=channel_id, reply_text=chunk,
+                )
     
     async def edit_message(
         self,

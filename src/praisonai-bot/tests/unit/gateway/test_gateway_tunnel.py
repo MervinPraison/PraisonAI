@@ -274,14 +274,13 @@ async def test_output_is_read_after_the_address_and_an_early_end_is_logged(progr
     ({"auth_token": "  "}, "weak"),
     ({"ssl_cert": "cert.pem", "ssl_key": "key.pem"}, "ssl_cert"),
     ({"host": "192.168.1.5"}, "192.168.1.5"),
-    ({"host": "::1"}, "127.0.0.1"),  # the program connects over IPv4
 ])
 def test_unsafe_configuration_is_refused(programs, config, reason):
     with pytest.raises(GatewayStartupError, match=reason):
         assert_tunnel_safe("cloudflared", GatewayConfig(**{"auth_token": TOKEN, **config}))
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "0.0.0.0"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "::1", "localhost", "0.0.0.0", "::"])
 def test_loopback_and_wildcard_hosts_are_accepted(programs, host):
     assert_tunnel_safe("ngrok", GatewayConfig(host=host, auth_token=TOKEN))
 
@@ -592,3 +591,140 @@ def test_yaml_rejects_another_program():
             "agents": {"a": {"instructions": "hi"}}, "gateway": {"tunnel": "tailscale"},
             "channels": {"telegram": {"token": "t", "allowed_users": ["1"]}},
         })
+
+
+@pytest.mark.parametrize("host, expected", [
+    ("127.0.0.1", "http://127.0.0.1:8765"),
+    ("localhost", "http://127.0.0.1:8765"),
+    ("0.0.0.0", "http://127.0.0.1:8765"),
+    ("127.0.0.2", "http://127.0.0.2:8765"),
+    ("::1", "http://[::1]:8765"),
+    ("::", "http://[::1]:8765"),  # an IPv6 wildcard listener may not accept IPv4
+])
+async def test_tunnel_forwards_to_the_bound_loopback(programs, host, expected):
+    tunnel = GatewayTunnel("cloudflared", 8765, host)
+    assert await tunnel.start() == CLOUDFLARED
+    (command, _), = programs.calls
+    assert expected in command
+    await tunnel.close()
+
+
+@pytest.mark.parametrize("preconfigured, kept", [
+    (["https://ui.example"], ["https://ui.example"]),
+    # Already configured before startup: not tunnel-added, keep it.
+    ([CLOUDFLARED], [CLOUDFLARED]),
+])
+async def test_tunnel_origin_is_removed_on_close(programs, preconfigured, kept):
+    async with _running("cloudflared", allowed_origins=list(preconfigured)) as gateway:
+        assert CLOUDFLARED in gateway.config.allowed_origins
+        await gateway._close_tunnel()
+        assert gateway.config.allowed_origins == kept
+
+
+def test_tunnel_clients_get_their_own_preauth_buckets(programs, monkeypatch):
+    """Per-client buckets, incl. a verified address in a second XFF field."""
+    seen = []
+
+    class Budget:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def acquire(self, ip):
+            seen.append(ip)
+            return False  # exhausted: rejected before auth
+
+        def release(self, ip):
+            pass
+
+    monkeypatch.setattr(
+        "praisonai_bot.gateway.rate_limiter.PreauthConnectionBudget", Budget
+    )
+
+    async def build():
+        async with _running("cloudflared") as gateway:
+            return gateway._server.config.app
+
+    app = asyncio.run(build())
+
+    async def connect(headers):
+        scope = {
+            "type": "websocket", "path": "/ws", "raw_path": b"/ws",
+            "query_string": b"", "scheme": "ws",
+            "server": ("gateway", 80), "client": ("127.0.0.1", 5555),
+            "headers": [(b"host", b"gateway"), *headers],
+            "subprotocols": [], "asgi": {"version": "3.0"},
+        }
+        inbox = [{"type": "websocket.connect"}]
+
+        async def receive():
+            if inbox:
+                return inbox.pop(0)
+            await asyncio.sleep(0.01)
+            return {"type": "websocket.disconnect", "code": 1000}
+
+        async def send(message):
+            pass
+
+        await asyncio.wait_for(app(scope, receive, send), 5)
+
+    async def scenario():
+        # Spoofed prefix in one field, verified client appended by the
+        # tunnel program as a separate field: bucket on the verified one.
+        await connect([
+            (b"x-forwarded-for", b"192.0.2.1"),
+            (b"x-forwarded-for", b"203.0.113.9"),
+        ])
+        await connect([(b"x-forwarded-for", b"198.51.100.7")])
+        # No forwarding headers: with a tunnel up there is no loopback
+        # exemption, so this is bucketed on the peer too.
+        await connect([])
+
+    asyncio.run(scenario())
+    assert seen == ["203.0.113.9", "198.51.100.7", "127.0.0.1"]
+
+
+def test_cli_rejects_an_invalid_tunnel_before_saving_flags(monkeypatch):
+    import shutil
+
+    from praisonaiagents.gateway import GATEWAY_FATAL_CONFIG_EXIT_CODE
+
+    from praisonai_bot.cli.features import gateway as gateway_feature
+
+    saved = []
+    monkeypatch.setattr(
+        gateway_feature, "_persist_start_flags", lambda *args, **kwargs: saved.append(args)
+    )
+    # The env file may supply the PATH the tunnel program is on, so it
+    # loads before the executable lookup.
+    order = []
+    monkeypatch.setattr(
+        gateway_feature, "_load_praisonai_env_file",
+        lambda: order.append("env"),
+    )
+    handler = gateway_feature.GatewayHandler()
+    for bad in ("", "tailscale"):
+        assert handler.start(tunnel=bad) == GATEWAY_FATAL_CONFIG_EXIT_CODE
+    monkeypatch.setattr(
+        shutil, "which", lambda name: order.append("which") or None
+    )
+    assert handler.start(tunnel="ngrok") == GATEWAY_FATAL_CONFIG_EXIT_CODE
+    assert saved == []
+    assert order[-2:] == ["env", "which"]
+
+
+@pytest.mark.parametrize("with_config", [True, False])
+def test_a_refused_tunnel_is_not_worth_a_restart(programs, monkeypatch, tmp_path, with_config):
+    """A supervisor would start it again and again with the same weak token."""
+    from praisonaiagents.gateway import GATEWAY_FATAL_CONFIG_EXIT_CODE
+
+    from praisonai_bot.cli.features import gateway as gateway_feature
+
+    monkeypatch.setenv("GATEWAY_AUTH_TOKEN", "change-me")
+    monkeypatch.setattr(gateway_feature, "_persist_start_flags", lambda *a, **k: None)
+    config = tmp_path / "gateway.yaml"
+    config.write_text("agents:\n  a:\n    instructions: hi\nchannels: {}\n")
+    code = gateway_feature.GatewayHandler().start(
+        host="127.0.0.1", port=0, tunnel="ngrok",
+        **({"config_file": str(config)} if with_config else {}),
+    )
+    assert code == GATEWAY_FATAL_CONFIG_EXIT_CODE
