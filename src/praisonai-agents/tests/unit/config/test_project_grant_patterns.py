@@ -109,7 +109,7 @@ def test_grant_counts_from_user_config_only(dirs, key, caplog):
     ("redis://localhost:6379/0", True), ("postgresql://u:p@localhost/x?sslmode=disable", True),
     ("sqlite:///data.db", True), ("sqlite+aiosqlite:////srv/data.db", True), ("file:///srv/data", True),
     ("./state/learn.db", True), ("../learn.db", True), ("/srv/learn.db", True), ("~/learn.db", True),
-    ("learn.db", True), ("C:\\data\\learn.db", True),
+    ("learn.db", False), ("C:\\data\\learn.db", True),
     ("//store.example/learn.db", False), ("\\\\store.example\\x", False), ("store.example/learn.db", False),
     ("c://store.example/x", False), ("/x?host=store.example", False),
     ("store.example", False), ("postgresql://store.example/x", False),
@@ -132,6 +132,7 @@ def test_a_project_may_name_a_store_of_this_machine(dirs, address, stays):
     ("hosts", ["localhost", {"host": "store.example"}], False), ("hosts", ["localhost", "${STORE}"], False),
     ("hostname", "data.db", False), ("cloud_id", "localhost", False), ("bucket_name", "./data", False),
     ("service_name", "data.db", False), ("service_name", "", True),
+    ("contact_points", ["127.0.0.1"], True), ("contact_points", ["store.example"], False),
 ])
 def test_a_name_of_a_server_or_service_is_no_file(dirs, key, value, stays):
     (dirs[1] / "praisonai.yaml").write_text(yaml.safe_dump({"defaults": {"memory": {key: value, "backend": "x"}}}))

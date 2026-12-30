@@ -31,7 +31,7 @@ TRUST_KEYS: Dict[str, str] = {
 _CODE, _OPTIONS = "Agent(execution=ExecutionConfig(...))", "PluginManager.set_plugin_options()"
 #: Settings that say on which server a memory or knowledge store runs.
 _STORE_ADDRESS = ("url", "uri", "dsn", "connection_string", "host", "hosts", "hostname", "endpoint", "address",
-                  "cloud_id", "service_name", "bucket_name")
+                  "contact_points", "cloud_id", "service_name", "bucket_name")
 #: Grants by dotted pattern (``*`` spans any depth, so a plugin name or a nested model block).
 GRANT_PATTERNS: Dict[str, str] = {
     "plugins.*.allow_conversation": _OPTIONS, "plugins.*.allow_surfaces": _OPTIONS,
@@ -62,26 +62,21 @@ def _shell_off(value: Any) -> bool:
     return not (isinstance(value, (int, float)) and value)
 
 
-def _stays_here(address: Any, file: bool = True) -> bool:
-    """True when a store at ``address`` is on this machine: a file, or a server with a loopback name.
-
-    ``file=False`` is for a key that names a server, where ``data.db`` is no file.
-    """
+def _stays_here(address: Any) -> bool:
+    """True when a store at ``address`` is on this machine: a file, or a server with a loopback name."""
     if not address:
         return True
     if isinstance(address, list):
-        return all(isinstance(item, str) and _stays_here(item, file) for item in address)
+        return all(isinstance(item, str) and _stays_here(item) for item in address)
     if not isinstance(address, str) or _is_placeholder(address):
         return False
     address = address.strip()
     if re.match(r"(sqlite|duckdb|file)(\+\w+)?:/", address, re.I):
         return not re.match(r"[\w+]+:(//[^/]|//+[^/]+@)", address)  # nothing where a server's name stands
-    if re.search(r"[?&;\s]\s*(host|hostaddr|service|servicefile)\s*=", unquote(unquote(address)), re.I):
+    if re.search(r"(?:[?&;]\s*|\s)(host|hostaddr|service|servicefile)\s*=", unquote(unquote(address)), re.I):
         return False  # a setting behind the address that names another server
     if re.match(r"(\.{0,2}|~|[a-z]:)[/\\](?![/\\])", address, re.I):
-        return True  # the path of a file; "a.example/x.db" could be a server, so write "./a.example/x.db"
-    if file and re.fullmatch(r"[\w-]+\.(db|sqlite3?)", address, re.I):
-        return True
+        return True  # the path of a file; "x.db" could be a server, so write "./x.db"
     try:
         _check_address(address, "", [("", "", None)])  # no server of the user's list counts here
     except ValueError:
@@ -92,7 +87,6 @@ def _stays_here(address: Any, file: bool = True) -> bool:
 #: Per switch, whether its reader takes a value as off: a project file may restrict, so those are kept.
 _READS_AS_OFF: Dict[str, Callable[[Any], bool]] = {
     **dict.fromkeys(_STORE_ADDRESS, _stays_here),
-    **dict.fromkeys(("host", "hosts", "hostname", "endpoint", "address"), lambda value: _stays_here(value, file=False)),
     **dict.fromkeys(("cloud_id", "service_name", "bucket_name"), lambda value: not value),  # names of cloud services
     "allow_shell": _shell_off,  # custom_definitions._coerce_bool: only true words and numbers turn it on
     "allow_conversation": lambda value: value is not True,  # PluginManager: only a literal true grants
