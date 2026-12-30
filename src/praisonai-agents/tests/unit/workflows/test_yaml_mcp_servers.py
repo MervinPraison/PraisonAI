@@ -243,7 +243,7 @@ steps:
         assert "s3cret-value" not in repr(calls)
         assert [tool.__name__ for tool in wf.steps[0].tools] == ["rem_fake_tool", "loc_fake_tool"]
 
-    def test_bad_url_and_sse_auth_header_skipped_without_spawning(self, monkeypatch):
+    def test_bad_url_is_skipped_and_sse_server_gets_its_auth_header(self, monkeypatch):
         from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 
         calls = []
@@ -267,8 +267,10 @@ steps:
     action: Go
 """
         wf = YAMLWorkflowParser().parse_string(yaml_text)
-        assert calls == []
-        assert not wf.steps[0].tools
+        [(target, _args, options)] = calls
+        assert target == "https://mcp.example/sse"
+        assert options["headers"] == {"Authorization": "Bearer tok"}
+        assert len(wf.steps[0].tools) == 1
 
     def test_tool_registry_takes_precedence_and_existing_tools_preserved(self, monkeypatch):
         from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
