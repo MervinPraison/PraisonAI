@@ -22,7 +22,7 @@ import { Bot, listBotPlatforms } from '../bots';
 import { approversOf } from '../bots/approvals';
 import type { BotAgent } from '../bots/chat-bot';
 import type { UnknownUserPolicy } from '../bots/config';
-import { suggest_similar } from '../config';
+import { misspelt } from '../utils/misspelt';
 import { setHidden } from '../utils/hidden';
 import { Logger } from '../utils/logger';
 import type { GatewayHook } from './hooks';
@@ -172,7 +172,7 @@ class Reader {
   unknown(from: Fields, place: string, known: string[]): void {
     for (const [key, value] of Object.entries(from)) {
       if (known.includes(key) || isUnset(value)) continue;
-      const near = suggest_similar(key, known, key.length < 7 ? 1 : 2).find((one) => one[0] === key[0] && Math.abs(one.length - key.length) <= 2);
+      const near = misspelt(key, known);
       this.note(`${place ? `${place}.` : ''}${key} has no effect in JavaScript.${near ? ` Did you mean ${near}?` : ''}`);
     }
   }
