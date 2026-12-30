@@ -73,3 +73,36 @@ def test_the_notes_say_who_is_answered():
     assert not access_note(listed, "linear")
     pair = BotConfig(token="t", unknown_user_policy="pair")
     assert "cannot send pairing codes" in pairing_note(pair, "linear")
+
+
+@pytest.mark.parametrize("settings, user, admitted", [
+    ({"allowed_channels": ["ENG"], "allowed_users": ["u1"]}, "u1", True),
+    ({"allowed_channels": ["ENG"], "allowed_users": ["u2"]}, "u1", False),
+    ({"allowed_channels": ["OPS"], "allowed_users": ["u1"]}, "u1", False),
+    ({"allowed_channels": ["ENG"], "blocklist": ["u1"]}, "u1", False),
+    ({"allowed_channels": ["ENG"], "unknown_user_policy": "deny"}, "u1", False),
+    ({"allowed_channels": ["ENG-7"]}, "u1", True),
+    ({"allowed_channels": ["team-1"]}, "u1", True),
+])
+def test_a_team_and_a_user_are_both_checked(settings, user, admitted):
+    assert _asked_by(settings, creatorId=user) == ([user] if admitted else [])
+
+
+@pytest.mark.parametrize("settings, admitted", [
+    ({}, True), ({"allowed_users": ["u1"]}, True), ({"allowed_users": ["u2"]}, False),
+    ({"blocklist": ["u1"]}, False), ({"unknown_user_policy": "deny"}, False), ({"allowed_channels": ["OPS"]}, False),
+])
+def test_bot_start_applies_the_access_settings(settings, admitted, tmp_path, monkeypatch):
+    import yaml
+
+    from praisonai_bot.cli.features import bots_cli
+
+    started = []
+    monkeypatch.setattr(bots_cli, "_run_bot", started.append)
+    path = tmp_path / "bot.yaml"
+    path.write_text(yaml.safe_dump({"agent": {"name": "a", "instructions": "hi"},
+                                    "channels": {"linear": {"token": "t", "signing_secret": "s", **settings}}}))
+    bots_cli.BotHandler().start_from_config(str(path))
+    bot = started[0]
+    bot = bot._build_adapter() if hasattr(bot, "_build_adapter") else bot
+    assert bot._is_admitted("u1", ISSUE) is admitted
