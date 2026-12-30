@@ -611,6 +611,118 @@ def test_member_tools_restored_when_policy_cleared_mid_turn():
     assert room._allowed_tools is None
 
 
+@pytest.fixture
+def limited_members(tmp_path, monkeypatch):
+    """Two real agents that approve their own tools and whose model always asks for one."""
+    from praisonaiagents import Agent
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    for var in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "PRAISONAI_TOOL_SAFETY", "PRAISONAI_AUTO_APPROVE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    run = SimpleNamespace(tool_rounds=0, written=[])
+
+    async def create(self, messages, model="x", **kwargs):
+        calls, content = None, "done"
+        if kwargs.get("tools") and kwargs.get("tool_choice") != "none":
+            run.tool_rounds += 1
+            function = SimpleNamespace(name="write_file", arguments=f'{{"path": "{run.tool_rounds}"}}')
+            calls = [SimpleNamespace(id=f"call_{run.tool_rounds}", type="function", function=function)]
+            content = None
+        message = SimpleNamespace(content=content, tool_calls=calls, role="assistant", parsed=None, refusal=None)
+        choice = SimpleNamespace(message=message, index=0, finish_reason="tool_calls" if calls else "stop")
+        return SimpleNamespace(choices=[choice], usage=None)
+
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", create)
+    monkeypatch.setattr(OpenAIClient, "process_stream_response_async", create)
+
+    def write_file(path: str) -> str:
+        """Write a file."""
+        run.written.append(path)
+        return "written"
+
+    run.agents = {
+        name: Agent(name=name, instructions="x", llm="gpt-4o-mini", tools=[write_file],
+                    approval=True, output="silent")
+        for name in ("researcher", "critic")
+    }
+    return run
+
+
+LIMITS = {"max_steps": 2, "permission_mode": "dont_ask"}
+
+
+def test_room_limits_reach_every_member_and_not_the_source(limited_members):
+    agents = limited_members.agents
+    own_steps = [agent.execution.resolved_max_steps() for agent in agents.values()]
+    assert min(own_steps) > LIMITS["max_steps"]
+    room = build_rooms({"desk": {"agents": list(agents), **LIMITS}}, agents)["room:desk"]
+    # The browser team chat builds one more room from the config and members of this one.
+    again = GatewayRoom(room.config, room.agents, routing=room.routing)
+
+    for copy in (room, again):
+        assert set(copy.agents) == set(agents)
+        for member in copy.agents.values():
+            assert member.execution.resolved_max_steps() == 2
+            assert member._permission_mode == "dont_ask"
+    assert [agent.execution.resolved_max_steps() for agent in agents.values()] == own_steps
+    assert all(agent._permission_mode is None for agent in agents.values())
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_room_limits_hold_during_member_turns(limited_members, is_async):
+    agents = limited_members.agents
+    cfg = {"desk": {"agents": list(agents), "max_rounds": 1, **LIMITS}}
+    room = build_rooms(cfg, agents)["room:desk"]
+
+    out = asyncio.run(room.achat("go")) if is_async else room.chat("go")
+
+    assert out == "**researcher**: done\n\n**critic**: done"
+    assert limited_members.tool_rounds == 2 * len(agents)
+    assert limited_members.written == []
+
+
+def test_member_that_cannot_take_the_limits_is_left_out(caplog):
+    room = build_rooms({"desk": {"agents": ["researcher"], **LIMITS}}, {"researcher": FakeAgent("researcher")})
+    assert room["room:desk"].agents == {}
+    assert "'researcher' could not be cloned" in caplog.text
+
+
+def test_room_without_limits_clones_with_no_arguments():
+    room = build_rooms({"desk": {"agents": ["researcher"]}}, {"researcher": FakeAgent("researcher")})
+    assert "**researcher**" in room["room:desk"].chat("hi")
+
+
+@pytest.mark.parametrize(("key", "value"), [("max_steps", 0), ("max_steps", "2"), ("permission_mode", "bypass")])
+def test_schema_names_the_room_with_an_invalid_limit(key, value):
+    from praisonai_bot.bots._config_schema import validate_gateway_config
+
+    with pytest.raises(ValueError, match=f"rooms.desk.*{key}"):
+        validate_gateway_config({"rooms": {"desk": {"agents": ["a"], key: value}}})
+
+
+@pytest.mark.parametrize("key", list(LIMITS))
+def test_limits_need_a_core_that_has_them(monkeypatch, key):
+    from praisonai_bot.bots._config_schema import validate_gateway_config
+
+    class OldRoomConfig:
+        @classmethod
+        def from_dict(cls, name, data):
+            return SimpleNamespace(name=name, roster=list(data["agents"]))
+
+    monkeypatch.setattr("praisonai_bot.bots._room.RoomConfig", OldRoomConfig)
+    agents = {"researcher": FakeAgent("researcher")}
+    rooms = {"desk": {"agents": ["researcher"], key: LIMITS[key]}}
+    with pytest.raises(ValueError, match=f"{key} needs a newer praisonaiagents"):
+        build_rooms(rooms, agents)
+    with pytest.raises(ValueError, match="rooms.desk.*newer praisonaiagents"):
+        validate_gateway_config({"rooms": rooms})
+    del rooms["desk"][key]
+    assert set(build_rooms(rooms, agents)["room:desk"].agents) == {"researcher"}
+
+
 def test_schema_rejects_invalid_room():
     from praisonai_bot.bots._config_schema import validate_gateway_config
 

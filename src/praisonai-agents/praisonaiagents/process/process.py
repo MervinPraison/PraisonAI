@@ -17,6 +17,24 @@ import os
 
 logger = get_logger(__name__)
 
+
+def task_choices(task) -> List[str]:
+    """The names that the result of ``task`` can choose. A list starts only its first name."""
+    routes = task.condition.values() if task.task_type == "decision" and isinstance(task.condition, dict) else ()
+    names = [route[0] if isinstance(route, list) and route else route for route in routes]
+    return [name for name in [*names, task.then_task, task.else_task] if isinstance(name, str)]
+
+
+def find_branches(tasks) -> Dict[str, List[Task]]:
+    """The branches: names that an earlier task can choose, each with the tasks that can choose it."""
+    names, branches = [task.name for task in tasks], {}
+    for i, task in enumerate(tasks):
+        for name in dict.fromkeys(task_choices(task)):
+            if name != task.name and (name in branches or name in names[i + 1:]):
+                branches.setdefault(name, []).append(task)
+    return branches
+
+
 class LoopItems(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     items: List[Any]
@@ -124,6 +142,8 @@ class Process:
         task it lists tasks that all run, one branch after the other. A later name
         that only leads back to this task is not a branch: it would never end.
         """
+        if self._chooses(current_task) and current_task.when is None:
+            return None  # only its condition starts a task
         name, *siblings = current_task.next_tasks
         if siblings and not self._picks_one(current_task):
             routes = self._routes(choices=False)
@@ -173,6 +193,33 @@ class Process:
     @staticmethod
     def _picks_one(task):
         return task.task_type in ("decision", "loop") or bool(task.condition)
+
+    @staticmethod
+    def _chooses(task):
+        """Whether the result of ``task`` picks the next task."""
+        return task is not None and (
+            task.when is not None or (task.task_type == "decision" and bool(task.condition)))
+
+    def _go_on(self, previous, next_task, pending):
+        """The task to run after ``previous``, or None. ``next_task`` is its route, if it has one."""
+        if not next_task and self._chooses(previous) and previous.when is None and previous.status == "failed":
+            # A failed decision starts no branch, and repeats nothing: go on with the next plain task.
+            tasks = list(self.tasks.values())
+            branches = find_branches(tasks)
+            next_task = next((t for t in tasks[tasks.index(previous) + 1:]
+                              if t.name not in branches and t.status == "not started"), None)
+        if not next_task:
+            waiting = self._unfinished_loop(previous) or self._next_pending(pending)
+            if not waiting and self._chooses(previous):
+                logger.info("The workflow ends here: %r chose no task. Not started: %s", previous.name,
+                            [t.name for t in self.tasks.values() if t.status == "not started"])
+            return waiting
+        task = self._wait_for_branches(next_task, pending)
+        if previous.name in task.previous_tasks:
+            # The last of ``previous_tasks`` counts as the input of a task.
+            task.previous_tasks.remove(previous.name)
+            task.previous_tasks.append(previous.name)
+        return task
 
     def _routes(self, choices=True):
         """The names each task can go on to. Without ``choices``, only where it always goes to all of them."""
@@ -326,7 +373,7 @@ class Process:
             elif current_task.context:
                 # If no previous_tasks, check context for the validated task
                 for ctx_task in reversed(current_task.context):
-                    if ctx_task.result and ctx_task.name != current_task.name:
+                    if getattr(ctx_task, "result", None) and ctx_task.name != current_task.name:
                         validated_task = ctx_task
                         break
             
@@ -582,7 +629,11 @@ class Process:
         routing on the current task. Returns None if no such routing applies."""
         if current_task.when is None and current_task.then_task is None and current_task.else_task is None:
             return None
-        next_name = current_task.get_next_task(self._build_routing_context(current_task))
+        if self._chooses(current_task) and current_task.status == "failed":
+            # A failed ``when`` counts as false, and a failed decision chose nothing.
+            next_name = current_task.else_task if current_task.when is not None else None
+        else:
+            next_name = current_task.get_next_task(self._build_routing_context(current_task))
         if not next_name:
             return None
         next_task = next((t for t in self.tasks.values() if t.name == next_name), None)
@@ -681,11 +732,12 @@ class Process:
             if hasattr(task, '_execution_context'):
                 task._execution_context = None
         
+        branches = find_branches(list(self.tasks.values()))
         while fallback_attempts < self.max_retries and not temp_current_task:
             fallback_attempts += 1
             logger.debug(f"Fallback attempt {fallback_attempts}: Trying to find next 'not started' task.")
             for task_candidate in self.tasks.values():
-                if task_candidate.status == "not started":
+                if task_candidate.status == "not started" and task_candidate.name not in branches:
                     # Check if there's a condition path to this task
                     current_conditions = task_candidate.condition or {}
                     leads_to_task = any(
@@ -1152,7 +1204,7 @@ Subtask: {st.name}
 
             # Determine next task based on result
             next_task = None
-            if current_task and current_task.result:
+            if current_task and current_task.result and current_task.status != "failed":
                 if current_task.task_type in ["decision", "loop"]:
                     # Get decision from pydantic or raw response
                     decision_str = current_task.result.raw.lower().strip()
@@ -1203,7 +1255,7 @@ Subtask: {st.name}
 
             # Unified condition routing (when/then_task/else_task) takes priority
             # over next_tasks when configured on the current task.
-            when_routing_exhausted = False
+            when_routing_exhausted = self._chooses(current_task)  # a choice of no task ends the route
             if not next_task and current_task:
                 if self._has_when_routing(current_task):
                     when_task = self._resolve_when_routing(current_task)
@@ -1231,8 +1283,7 @@ Subtask: {st.name}
                         await self._set_workflow_finished(False)
                     logger.debug(f"Following next_tasks to {next_task.name}")
 
-            current_task = (self._wait_for_branches(next_task, pending) if next_task else
-                            self._unfinished_loop(current_task) or self._next_pending(pending))
+            current_task = self._go_on(current_task, next_task, pending)
             if not current_task and not when_routing_exhausted:
                 current_task = self._find_next_not_started_task() # General fallback if no next task in workflow
 
@@ -1852,7 +1903,7 @@ Subtask: {st.name}
 
             # Determine next task based on result
             next_task = None
-            if current_task and current_task.result:
+            if current_task and current_task.result and current_task.status != "failed":
                 if current_task.task_type in ["decision", "loop"]:
                     # Get decision from pydantic or raw response
                     decision_str = current_task.result.raw.lower().strip()
@@ -1903,7 +1954,7 @@ Subtask: {st.name}
 
             # Unified condition routing (when/then_task/else_task) takes priority
             # over next_tasks when configured on the current task.
-            when_routing_exhausted = False
+            when_routing_exhausted = self._chooses(current_task)  # a choice of no task ends the route
             if not next_task and current_task:
                 if self._has_when_routing(current_task):
                     when_task = self._resolve_when_routing(current_task)
@@ -1931,8 +1982,7 @@ Subtask: {st.name}
                         self._set_workflow_finished_sync(False)
                     logger.debug(f"Following next_tasks to {next_task.name}")
 
-            current_task = (self._wait_for_branches(next_task, pending) if next_task else
-                            self._unfinished_loop(current_task) or self._next_pending(pending))
+            current_task = self._go_on(current_task, next_task, pending)
             if not current_task and not when_routing_exhausted:
                 current_task = self._find_next_not_started_task() # General fallback if no next task in workflow
 

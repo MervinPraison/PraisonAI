@@ -392,7 +392,8 @@ class ComparisonEval(BaseEvaluator):
         if self.output_a:
             return self.output_a, "Agent_A"
         elif self.agent_a:
-            output = self.agent_a.start(self.input_text)
+            from ..agent.chat_mixin import _chat_or_raise
+            output = _chat_or_raise(self.agent_a, self.input_text, _method="start")
             return str(output), self.agent_a.name
         else:
             raise ValueError("No output_a or agent_a provided")
@@ -402,7 +403,8 @@ class ComparisonEval(BaseEvaluator):
         if self.output_b:
             return self.output_b, "Agent_B"
         elif self.agent_b:
-            output = self.agent_b.start(self.input_text)
+            from ..agent.chat_mixin import _chat_or_raise
+            output = _chat_or_raise(self.agent_b, self.input_text, _method="start")
             return str(output), self.agent_b.name
         else:
             raise ValueError("No output_b or agent_b provided")

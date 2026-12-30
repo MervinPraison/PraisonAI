@@ -267,12 +267,21 @@ it('stop() waits for the answer under way, and not for its connection to time ou
   const held = new Promise<void>((resolve) => { release = resolve; });
   model.setScript([{ chunks: (async function* () { await held; yield 'done'; })() }]);
   await serve({ agents: [newAgent()] });
-  const answer = post('/api/chat/stream', { message: 'go' }); // fetch keeps its connection for the next request
-  while (model.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+  // A connection may stay idle for longer than this test may take, so that stop() ends is the proof.
+  (os as any)._server.keepAliveTimeout = 600_000;
+  // This client keeps its connection for a next request until the server closes it. fetch may close it first.
+  const agent = new http.Agent({ keepAlive: true });
+  const answer = new Promise<string>((resolve, reject) => {
+    const request = http.request(`${base}/api/chat/stream`, { method: 'POST', agent, headers: { 'Content-Type': 'application/json' } }, (response) => {
+      let text = '';
+      response.setEncoding('utf8').on('data', (part) => { text += part; }).on('end', () => resolve(text)).on('error', reject);
+    });
+    request.on('error', reject).end(JSON.stringify({ message: 'go' }));
+  });
+  await model.waitForRequests(1);
   const stopped = os!.stop();
   release();
-  expect(frames(await (await answer).text())[0]).toEqual({ delta: 'done' });
-  const before = Date.now();
+  expect(frames(await answer)[0]).toEqual({ delta: 'done' });
   await stopped;
-  expect(Date.now() - before).toBeLessThan(2500);
+  agent.destroy();
 });

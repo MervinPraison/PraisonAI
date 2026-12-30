@@ -89,9 +89,92 @@ impl Platform {
     }
 }
 
+/// The programs that can show a terminal in `folder`, in the order to try, each
+/// with its arguments. Those without arguments use their working directory.
+///
+/// `folder` stays inside one argument: there is no shell to quote it for.
+pub fn terminal_candidates(platform: Platform, folder: &str) -> Vec<(String, Vec<String>)> {
+    let candidate = |program: &str, args: &[&str]| {
+        (program.to_string(), args.iter().map(ToString::to_string).collect())
+    };
+    match platform {
+        Platform::Mac => vec![candidate("/usr/bin/open", &["-a", "Terminal", folder])],
+        Platform::Windows => vec![
+            // `wt` splits its own arguments at ';' and would run what follows
+            // in a second tab. `\;` is its escape for a plain semicolon.
+            candidate("wt.exe", &["-d", &folder.replace(';', "\\;")]),
+            candidate("cmd.exe", &[]),
+        ],
+        Platform::Linux => vec![
+            candidate("x-terminal-emulator", &[]),
+            candidate("gnome-terminal", &[&format!("--working-directory={folder}")]),
+            candidate("konsole", &["--workdir", folder]),
+            candidate("xterm", &[]),
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The candidates as plain slices, to compare them with literals.
+    fn assert_terminals(platform: Platform, folder: &str, expected: &[(&str, &[&str])]) {
+        let expected: Vec<(String, Vec<String>)> = expected
+            .iter()
+            .map(|(program, args)| {
+                (program.to_string(), args.iter().map(ToString::to_string).collect())
+            })
+            .collect();
+        assert_eq!(terminal_candidates(platform, folder), expected);
+    }
+
+    #[test]
+    fn mac_opens_the_folder_in_terminal() {
+        let folder = r#"/work/my "big" & 'odd' project"#;
+        assert_terminals(
+            Platform::Mac,
+            folder,
+            &[("/usr/bin/open", &["-a", "Terminal", folder])],
+        );
+    }
+
+    #[test]
+    fn windows_tries_windows_terminal_then_cmd() {
+        let folder = r#"C:\work\my "big" & 'odd' project"#;
+        assert_terminals(
+            Platform::Windows,
+            folder,
+            &[("wt.exe", &["-d", folder]), ("cmd.exe", &[])],
+        );
+    }
+
+    #[test]
+    fn a_semicolon_in_the_folder_does_not_start_a_second_windows_terminal_command() {
+        assert_terminals(
+            Platform::Windows,
+            r"C:\work\a;calc.exe",
+            &[("wt.exe", &["-d", r"C:\work\a\;calc.exe"]), ("cmd.exe", &[])],
+        );
+    }
+
+    #[test]
+    fn linux_tries_the_default_terminal_first_and_xterm_last() {
+        let folder = r#"/work/my "big" & 'odd' project"#;
+        assert_terminals(
+            Platform::Linux,
+            folder,
+            &[
+                ("x-terminal-emulator", &[]),
+                (
+                    "gnome-terminal",
+                    &[r#"--working-directory=/work/my "big" & 'odd' project"#],
+                ),
+                ("konsole", &["--workdir", folder]),
+                ("xterm", &[]),
+            ],
+        );
+    }
 
     #[test]
     fn windows_looks_up_userprofile_not_home() {

@@ -181,7 +181,7 @@ async def check_bridge_server(host: str = "localhost", port: int = 8765) -> Diag
                     data = await resp.json()
                     connections = data.get("connections", 0)
                     sessions = data.get("sessions", 0)
-                    from .launcher import count_extensions
+                    from .launcher import count_extensions, extension_state
                     extensions = count_extensions(data)
                     
                     return DiagnosticResult(
@@ -192,6 +192,7 @@ async def check_bridge_server(host: str = "localhost", port: int = 8765) -> Diag
                             "health_url": health_url,
                             "connections": connections,
                             "extension_connections": extensions,
+                            "extension_state": extension_state(data),
                             "sessions": sessions,
                         },
                     )

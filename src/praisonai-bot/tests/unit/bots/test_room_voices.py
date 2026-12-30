@@ -61,6 +61,22 @@ BOTH = {"lead": "tg_lead", "writer": "tg_writer"}
 COMBINED = "**lead**: lead here @writer\n\n**writer**: writer here"
 
 
+def test_channel_clone_keeps_voices_and_isolates_mutable_room_state():
+    sent = []
+    room = _room(BOTH, _sender(sent))
+    clone = room.clone_for_channel()
+
+    assert clone.config == room.config
+    assert clone.config.roster is not room.config.roster
+    assert clone.voices == room.voices and clone.voices is not room.voices
+    assert clone.agents["lead"] is not room.agents["lead"]
+    assert clone.routing == room.routing
+    assert asyncio.run(_run(clone)) == (COMBINED, True)
+    assert [channel for channel, *_ in sent] == ["tg_lead", "tg_writer"]
+    assert room.agents["lead"].calls == 0
+    assert room.chat_history == []
+
+
 def test_each_member_posts_through_its_own_bot_in_order():
     sent = []
     room = _room(BOTH, _sender(sent))
@@ -533,6 +549,24 @@ def test_timed_out_voice_send_keeps_prior_chunks_out_of_fallback(monkeypatch):
     assert post.shown and post.rest
     assert router.calls[0][1] not in post.rest
     assert "second" in post.rest
+
+
+def test_failed_voice_send_is_not_stored_because_the_primary_reply_carries_it(tmp_path):
+    from praisonai_bot.bots._dlq import OutboundDLQ
+    from praisonai_bot.bots._resilience import deliver_with_retry
+
+    store = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+
+    class StoringBot(_Bot):
+        async def send_message(self, chat_id, content, **kw):
+            async def send():
+                raise ValueError("chat not found")
+
+            await deliver_with_retry(
+                send, parked_store=store, reply_data={"channel_id": chat_id, "reply_text": content})
+
+    assert asyncio.run(_gateway(StoringBot())._post_room_voice("tg", "-100", "", "hi")) == VoicePost(rest="hi")
+    assert store.size() == 0
 
 
 def test_a_task_cancel_after_a_post_keeps_the_posted_turn_and_cancels():

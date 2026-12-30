@@ -1,5 +1,9 @@
 """Unit tests for CLI Backend Protocol."""
 
+import asyncio
+import copy
+import threading
+
 import pytest
 from unittest.mock import AsyncMock, Mock
 
@@ -151,3 +155,92 @@ async def test_protocol_streaming_interface():
     assert len(chunks) == 2
     assert chunks[0].content == "Hello"
     assert chunks[1].content == " World"
+
+
+@pytest.fixture
+def isolated(tmp_path, monkeypatch):
+    """An ``Agent`` reads settings from the home folder and the current one."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
+class _SlowBackend:
+    def __init__(self):
+        self.resumed = []
+        self.running = 0
+
+    async def execute(self, prompt, *, session=None, **kwargs):
+        assert self.running == 0, "two turns of one session at the same time"
+        self.running += 1
+        await asyncio.sleep(0.1)
+        self.running -= 1
+        self.resumed.append(session.is_resume)
+        return CliBackendResult(content="ok")
+
+    async def stream(self, prompt, **kwargs):
+        yield CliBackendDelta(type="text", content="ok")
+
+
+def _agent_with(backend):
+    from praisonaiagents import Agent
+    agent = Agent(name="coder", instructions="x")
+    agent._cli_backend = backend
+    return agent
+
+
+def test_turns_of_one_session_on_different_event_loops_take_turns(isolated):
+    """Each thread has its own loop, as parallel workflow branches have."""
+    backend = _SlowBackend()
+    agent = _agent_with(backend)
+    asyncio.run(agent._chat_via_cli_backend("first"))
+
+    results = []
+    threads = [
+        threading.Thread(
+            target=lambda: results.append(asyncio.run(agent._chat_via_cli_backend("next"))),
+            daemon=True,
+        )
+        for _ in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+
+    assert results == ["ok"] * 4
+    assert backend.resumed == [False, True, True, True, True]
+
+
+def test_a_turn_dropped_with_its_loop_does_not_block_the_next(isolated):
+    backend = _SlowBackend()
+    agent = _agent_with(backend)
+
+    turn = agent._chat_via_cli_backend("dropped")
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.call_later(0.02, loop.stop)
+        task = loop.create_task(turn)
+        loop.run_forever()
+        turn.close()
+        task._log_destroy_pending = False
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
+    backend.running = 0
+
+    async def after():
+        return await asyncio.wait_for(agent._chat_via_cli_backend("next"), 10)
+
+    assert asyncio.run(after()) == "ok"
+
+
+def test_an_agent_can_be_copied_after_a_turn(isolated):
+    agent = _agent_with(_SlowBackend())
+    asyncio.run(agent._chat_via_cli_backend("first"))
+
+    clone = copy.deepcopy(agent)
+
+    assert asyncio.run(clone._chat_via_cli_backend("next")) == "ok"
+    assert clone._cli_backend.resumed == [False, True]
+    assert agent._cli_backend.resumed == [False]

@@ -232,6 +232,14 @@ def _answered_all_uses(backend, decision, tool_name, agent_name) -> bool:
         return False
 
 
+def _scope_of(scope, ids) -> bool:
+    """Whether *scope* belongs to an agent in *ids*.
+
+    An answer given in a handoff belongs to two: ``(target, agent that was asked)``.
+    """
+    return any(one in ids for one in scope) if type(scope) is tuple else scope in ids
+
+
 class ApprovalRegistry:
     """Per-agent approval configuration.
 
@@ -527,7 +535,7 @@ class ApprovalRegistry:
         if key in current and not dead:
             return
         if isinstance(current, dict):
-            fresh = {k: v for k, v in current.items() if v[0] not in dead} if dead else dict(current)
+            fresh = {k: v for k, v in current.items() if not _scope_of(v[0], dead)} if dead else dict(current)
         else:  # tolerate a plain set written by older code or tests
             # Keys are "{scope}:{tool}:{hash}" and scope ids themselves contain
             # a colon ("{name}:{uuid}"), so strip the last two fields.
@@ -554,13 +562,27 @@ class ApprovalRegistry:
         """
         if self._dead_scope_ids:
             with self._scope_lock:
-                while self._dead_scope_ids:
-                    self._dead_scopes[self._dead_scope_ids.popleft()] = None
-                overflow = len(self._dead_scopes) - self._dead_scope_ids.maxlen
-                if overflow > 0:
-                    for old in list(self._dead_scopes)[:overflow]:
-                        del self._dead_scopes[old]
+                self._drain_dead_scopes_locked()
         return self._dead_scopes
+
+    def _drain_dead_scopes_locked(self) -> Dict[str, None]:
+        """:meth:`_drain_dead_scopes` for a caller that holds ``_scope_lock``, which is not reentrant."""
+        while self._dead_scope_ids:
+            self._dead_scopes[self._dead_scope_ids.popleft()] = None
+        overflow = len(self._dead_scopes) - self._dead_scope_ids.maxlen
+        if overflow > 0:
+            for old in list(self._dead_scopes)[:overflow]:
+                del self._dead_scopes[old]
+        return self._dead_scopes
+
+    def _handoff_released(self, scope, *, locked: bool = False) -> bool:
+        """Whether *scope* is that of a handoff and one of its two agents was closed.
+
+        Its answers count for the call that asked, not for later ones.
+        """
+        if type(scope) is not tuple:
+            return False
+        return _scope_of(scope, self._drain_dead_scopes_locked() if locked else self._drain_dead_scopes())
 
     @contextlib.contextmanager
     def active_scope(self, scope_id: Optional[str]):
@@ -570,6 +592,12 @@ class ApprovalRegistry:
             yield
         finally:
             self._active_scope.reset(token)
+
+    def _leave_handoff(self) -> None:
+        """In this context, only what the running agent itself was allowed counts from now on."""
+        scope = self._active_scope.get(None)
+        if type(scope) is tuple:
+            self._active_scope.set(scope[0])
 
     def is_already_approved(
         self,
@@ -660,14 +688,19 @@ class ApprovalRegistry:
         approval stored without an agent boundary matches *any* later agent
         making the same target call, so a nameless grant is not persisted where
         it could cross agent boundaries (it still gets the in-memory fast-path).
+        Nor is an answer given in a handoff: the store has no place for the agent
+        whose approver gave it, and it does not count for another one.
 
         Any failure is swallowed — the in-memory fast-path still applies, so a
         persistence hiccup never blocks execution.
         """
+        if self._handoff_released(scope_id):
+            return  # answered after the agent was closed
         if decision.approved is True and _answered_all_uses(backend, decision, tool_name, agent_name):
             with self._scope_lock:
-                self._session_scoped_targets.add(
-                    (scope_id if scope_id is not None else agent_name, f"{tool_name}:*"))
+                if not self._handoff_released(scope_id, locked=True):  # closed since the check above
+                    self._session_scoped_targets.add(
+                        (scope_id if scope_id is not None else agent_name, f"{tool_name}:*"))
 
         scope = getattr(decision, "scope", "once")
         if scope not in ("session", "always"):
@@ -689,13 +722,14 @@ class ApprovalRegistry:
         try:
             target = _session_target(tool_name, arguments)
             with self._scope_lock:
-                self._session_scoped_targets.add((session_key, target))
+                if not self._handoff_released(scope_id, locked=True):
+                    self._session_scoped_targets.add((session_key, target))
         except Exception as e:  # noqa: BLE001 — best-effort, in-memory only
             logger.debug(
                 "Could not record %s approval for tool '%s': %s", scope, tool_name, e,
                 exc_info=True,
             )
-        if scope == "session":
+        if scope == "session" or type(scope_id) is tuple:
             return
 
         # scope == "always" — persist to the durable store.
@@ -773,7 +807,7 @@ class ApprovalRegistry:
                 scopes.add(self._pending_scope_releases.pop())
             for key in [k for k in self._agent_tool_auto_approve if k[0] in scopes]:
                 self._agent_tool_auto_approve.pop(key, None)
-            for entry in [t for t in self._session_scoped_targets if t[0] in scopes]:
+            for entry in [t for t in self._session_scoped_targets if _scope_of(t[0], scopes)]:
                 self._session_scoped_targets.discard(entry)
         finally:
             self._scope_lock.release()
@@ -789,7 +823,7 @@ class ApprovalRegistry:
         try:
             approved = self._approved_context.get(None)
             if isinstance(approved, dict) and approved:
-                remaining = {k: v for k, v in approved.items() if v[0] != scope_id}
+                remaining = {k: v for k, v in approved.items() if not _scope_of(v[0], (scope_id,))}
                 if len(remaining) != len(approved):
                     self._approved_context.set(remaining)
             elif approved:  # a plain set written by older code or tests

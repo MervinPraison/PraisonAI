@@ -116,3 +116,18 @@ def test_docker_installed_but_not_answering(monkeypatch, times_out):
 
     assert result.status == CheckStatus.WARN
     assert result.message == "Docker found but not responding"
+
+
+def test_docker_check_gives_up_before_the_engine_does(monkeypatch):
+    waits = []
+
+    def run(args, **kwargs):
+        waits.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    _stub_docker(monkeypatch, run)
+
+    for timeout in (10.0, 5.0, 3.0):
+        env_checks.check_docker_available(DoctorConfig(timeout=timeout))
+
+    assert waits == [5, 4.0, pytest.approx(2.4)]

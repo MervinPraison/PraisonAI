@@ -164,7 +164,8 @@ class ToolAvailabilityProtocol(Protocol):
         """
         Check if this tool is currently available to run.
         
-        Called at schema-build time. Must be fast (no I/O).
+        Called at schema-build time, and again before an agent runs one of its
+        own tools. Must be fast (no I/O).
         
         Returns:
             tuple of (is_available, reason_if_not)

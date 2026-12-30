@@ -643,6 +643,7 @@ export abstract class BasePlatformAdapter {
     const { replyTo = null, metadata = null } = options;
     let last: SendResult = new SendResult({ ok: false, chatId, error: 'unsent' });
     const attempts = Math.max(1, Math.trunc(Number(this.maxRetries)));
+    const stop = this.stopSignal;
     for (let attempt = 0; attempt < attempts; attempt++) {
       let result: SendResult;
       try {
@@ -659,12 +660,18 @@ export abstract class BasePlatformAdapter {
         if (delay === null || delay === undefined) {
           delay = this.retryBaseDelay * 2 ** attempt;
         }
-        if (delay && delay > 0) {
+        if (delay && delay > 0 && !stop?.aborted) {
           await this.sleep(delay);
         }
+        if (stop?.aborted) return result;
       }
     }
     return last;
+  }
+
+  /** Once this has fired, a message that failed is not sent again. */
+  protected get stopSignal(): AbortSignal | undefined {
+    return undefined;
   }
 
   /** Wait `seconds` (Python `asyncio.sleep`). Overridable for tests. */

@@ -32,6 +32,8 @@ def test_terminal_agent_paths_use_the_canonical_renderer():
     for filename, minimum in expected_calls.items():
         source = (bots_dir / filename).read_text(encoding="utf-8")
         assert source.count("failure_reply_text(e)") >= minimum
+    gateway = (bots_dir.parent / "gateway" / "server.py").read_text(encoding="utf-8")
+    assert "reply_text(failure_reply_text(e))" in gateway
 
 
 def test_retry_paths_do_not_interpolate_raw_exception():

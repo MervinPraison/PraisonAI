@@ -125,7 +125,9 @@ async def probe_channels(channels: dict, timeout: float = 15.0) -> dict:
         try:
             bot = Bot(platform, token=token, **extras)
             result = await asyncio.wait_for(bot.probe(), timeout=timeout)
-            if str(platform).lower() == "slack" and not resolve_env_token(ch_cfg.get("app_token", "")):
+            # As at run time, SLACK_APP_TOKEN applies when the channel sets no app_token.
+            app_token = ch_cfg.get("app_token", os.environ.get("SLACK_APP_TOKEN", ""))
+            if str(platform).lower() == "slack" and not resolve_env_token(app_token):
                 warnings = list((result.details or {}).get("warnings") or [])
                 warnings.append("SLACK_APP_TOKEN missing — Socket Mode will not start")
                 result.details = {**(result.details or {}), "warnings": warnings}

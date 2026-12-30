@@ -60,3 +60,39 @@ security issue too; the message below calls that out explicitly.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Name of the claim holding the gateway's state (existing or chart-managed). */}}
+{{- define "praisonai-gateway.stateClaimName" -}}
+{{- if .Values.persistence.existingClaim -}}
+{{- .Values.persistence.existingClaim -}}
+{{- else -}}
+{{- printf "%s-state" (include "praisonai-gateway.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+One state folder belongs to one gateway process, so persistence excludes several
+replicas. `default dict`: `helm upgrade --reuse-values` from an older chart has no
+persistence values.
+*/}}
+{{- define "praisonai-gateway.validatePersistence" -}}
+{{- if (.Values.persistence | default dict).enabled -}}
+{{- if or .Values.autoscaling.enabled (gt (int .Values.replicaCount) 1) -}}
+{{- fail "persistence.enabled needs a single gateway pod: one state folder belongs to one gateway process. Set replicaCount to 1 and autoscaling.enabled=false, or disable persistence." -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Seconds a stopping pod gets: the given value, or enough for the drain of running
+chats (config.gateway.drain_timeout) plus 15, and never less than 30.
+*/}}
+{{- define "praisonai-gateway.terminationGracePeriodSeconds" -}}
+{{- if or (kindIs "invalid" .Values.terminationGracePeriodSeconds) (eq (toString .Values.terminationGracePeriodSeconds) "") -}}
+{{- $gateway := (.Values.config | default dict).gateway | default dict -}}
+{{- $drain := $gateway.drain_timeout | default 0 | float64 | ceil | int64 -}}
+{{- max 30 (add $drain 15) -}}
+{{- else -}}
+{{- .Values.terminationGracePeriodSeconds -}}
+{{- end -}}
+{{- end -}}

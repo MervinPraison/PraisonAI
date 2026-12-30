@@ -31,7 +31,7 @@ it('calls onPartialObject and answers without the stream being read', async () =
   const read: any[] = [];
   for await (const partial of result.partialObjectStream) read.push(partial);
   expect(read).toEqual(seen);
-}, 5000);
+});
 
 const messages = [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'hi' }] as any[];
 const counts = { promptTokens: 1, completionTokens: 1, totalTokens: 2 };

@@ -23,7 +23,9 @@ Design notes:
   network) are retried; a permanent failure (bad token, 4xx) raises immediately
   so the executor records ``delivery_error`` without wasting the tick. Retries
   reuse the same battle-tested ``bots._resilience`` primitives interactive
-  replies use, so behaviour stays consistent across paths.
+  replies use, so behaviour stays consistent across paths. A job's result that
+  still fails for a transient reason is kept for a later run (see
+  :func:`._handoff.keep_for_later`).
 """
 
 from __future__ import annotations
@@ -176,6 +178,7 @@ async def _run_sync(fn: Callable[[], None]) -> None:
     try:
         from ..bots._resilience import (
             BackoffPolicy,
+            _outbox_managed_send,
             compute_backoff,
             is_recoverable_error,
             server_retry_after,
@@ -197,6 +200,8 @@ async def _run_sync(fn: Callable[[], None]) -> None:
             wait = server_retry_after(e)
             if wait is None:
                 wait = compute_backoff(policy, attempt)
+            elif wait * 1000 > policy.max_ms and _outbox_managed_send.get():
+                raise  # the outbox keeps the message and the wait
             logger.warning(
                 "Standalone delivery attempt %d/%d failed (%s); retrying in %.1fs",
                 attempt, _MAX_ATTEMPTS, e, wait,

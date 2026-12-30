@@ -8,6 +8,7 @@ import { AnthropicProvider, GoogleProvider, OpenAIProvider } from '../../../src/
 import { AISDKBackend } from '../../../src/llm/providers/ai-sdk';
 import type { LLMProvider } from '../../../src/llm/providers/types';
 import { quickBackOff } from '../../helpers/quick-back-off';
+import { alarm } from '../../helpers/wait';
 
 const soon = { 'retry-after-ms': '1' };
 const messages = [{ role: 'user' as const, content: 'hi' }];
@@ -54,9 +55,16 @@ describe.each(everyCall)('%s %s', (client, call) => {
 
 it.each(everyCall)('%s %s sends a request once when its answer does not come in time', async (client, call) => {
   server.setScript(() => ({ hang: true }));
-  const error = await failure(calls[call](clients[client]({ timeout: 60 })));
-  expect(error.message).toMatch(/timed out/i);
-  expect(server.requests).toHaveLength(1);
+  const time = alarm(60);
+  try {
+    const failed = failure(calls[call](clients[client]({ timeout: 60 })));
+    await server.waitForRequests(1);
+    await time.ring();
+    expect((await failed).message).toMatch(/timed out/i);
+    expect(server.requests).toHaveLength(1);
+  } finally {
+    time.restore();
+  }
 });
 
 it.each(everyCall.filter(([client]) => client === 'openai' || client === 'ai-sdk'))('%s %s waits minutes for an answer unless told otherwise', async (client, call) => {
@@ -90,10 +98,14 @@ it.each(Object.keys(clients))('%s recovers from a reset connection', async (clie
 
 it.each(['openai', 'anthropic', 'google', 'ai-sdk'])('%s waits as long as the server asks', async (client) => {
   server.setScript([{ status: 429, headers: { 'retry-after': '0.1' } }, { text: 'ok' }]);
+  const timers = jest.spyOn(globalThis, 'setTimeout');
   await calls.generateText(clients[client]());
-  const waited = server.requests[1].at - server.requests[0].at;
-  expect(waited).toBeGreaterThanOrEqual(95);
-  expect(waited).toBeLessThan(350);
+  const asked = timers.mock.calls.map(([, ms]) => ms ?? 0);
+  timers.mockRestore();
+  expect(server.requests[1].at - server.requests[0].at).toBeGreaterThanOrEqual(95);
+  // Our own first back-off is between 375 and 1000 ms.
+  expect(asked).toContain(100);
+  expect(asked.filter((ms) => ms >= 375 && ms <= 1000)).toEqual([]);
 });
 
 describe('an agent with `retry`', () => {

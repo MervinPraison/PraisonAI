@@ -100,14 +100,14 @@ describe('MCP over streamable HTTP', () => {
       function: expect.objectContaining({ name: 'add', description: 'Add two numbers' }),
     })]);
     expect(await [...mcp][0].run({ a: 2, b: 3 })).toBe('5');
-  }, 5000);
+  });
 
   it('MCPHttpStreaming lists and calls a tool', async () => {
     const { base } = await start();
     const mcp = track(new MCPHttpStreaming(`${base}/mcp`));
     await mcp.initialize();
     expect(await [...mcp][0].run({ a: 20, b: 3 })).toBe('23');
-  }, 5000);
+  });
 
   it('ends the server session on close and can connect again', async () => {
     const { base, openSessions } = await start();
@@ -119,7 +119,7 @@ describe('MCP over streamable HTTP', () => {
     expect(mcp.isConnected).toBe(false);
     await mcp.initialize();
     expect(await [...mcp][0].run({ a: 1, b: 1 })).toBe('2');
-  }, 5000);
+  });
 
   it.each([
     ['MCP over HTTP', '/mcp', (url: string, options: any) => new MCP(url, 'auto', false, options)],
@@ -150,13 +150,13 @@ describe('MCP over streamable HTTP', () => {
       expect(requests.every(req => req.headers.authorization === 'Bearer dummy')).toBe(true);
       if ('headers' in options) expect(requests.every(req => req.headers['x-team'] === 'a')).toBe(true);
     }
-  }, 5000);
+  });
 
   it('reports a server that is not there', async () => {
     const mcp = track(new MCP('http://127.0.0.1:1/mcp'));
     await expect(mcp.initialize()).rejects.toThrow('Failed to initialize MCP client');
     expect(mcp.isConnected).toBe(false);
-  }, 5000);
+  });
 
   it('still uses SSE for /sse addresses', async () => {
     const { base, requests } = await start();
@@ -165,7 +165,7 @@ describe('MCP over streamable HTTP', () => {
     expect(mcp.transportType).toBe('sse');
     expect(await [...mcp][0].run({ a: 4, b: 5 })).toBe('9');
     expect(requests[0].url).toBe('/sse');
-  }, 5000);
+  });
 
   it('HTTPStreamingTransport keeps its (url, headers) form and send/receive', async () => {
     const { base, requests } = await start({ json: true });
@@ -180,5 +180,5 @@ describe('MCP over streamable HTTP', () => {
     await transport.close();
     await expect(transport.send({ jsonrpc: '2.0', method: 'ping' })).rejects.toThrow('Transport is closed');
     await expect(transport.receive()).rejects.toThrow('Transport is closed');
-  }, 5000);
+  });
 });

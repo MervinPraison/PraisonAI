@@ -24,6 +24,7 @@
  * ```
  */
 
+import { agentsAsTools, sameAgent } from '../agent/loop/tool-objects';
 import { linkAbortSignal } from '../utils/abort-link';
 import { expectAbort } from '../utils/log-once';
 import type { ToolContext } from './decorator';
@@ -80,6 +81,7 @@ export class SubagentTool {
         this.id = randomUUID();
         this.agent = agent;
         this.name = config.name ?? agent.name ?? 'subagent';
+        if (typeof agent === 'object') agentsAsTools.set(this, agent);
         this.description = config.description ??
             `Invoke the ${agent.name ?? 'subagent'} for specialized tasks`;
 
@@ -179,7 +181,7 @@ export class SubagentTool {
      * Convert to AI SDK tool format
      */
     toAISDKTool(): any {
-        return {
+        return sameAgent(this, {
             type: 'function',
             function: {
                 name: this.name,
@@ -187,7 +189,7 @@ export class SubagentTool {
                 parameters: this.getSchema(),
             },
             execute: this.execute.bind(this),
-        };
+        });
     }
 
     /**
@@ -203,7 +205,7 @@ export class SubagentTool {
         Object.defineProperty(fn, 'description', { value: this.description });
         Object.defineProperty(fn, 'parameters', { value: this.getSchema() });
 
-        return fn;
+        return sameAgent(this, fn);
     }
 }
 

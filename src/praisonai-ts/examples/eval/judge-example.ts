@@ -4,7 +4,7 @@
  * Demonstrates how to use the Judge class for evaluating agent outputs.
  */
 
-import { Judge, AccuracyJudge, CriteriaJudge, RecipeJudge, addJudge, listJudges } from '../../src/eval/judge';
+import { Judge, AccuracyJudge, CriteriaJudge, RecipeJudge, addJudge, listJudges } from 'praisonai/eval/judge';
 
 async function main() {
   console.log('=== LLM-as-Judge Examples ===\n');

@@ -50,7 +50,7 @@ describe('Chunking', () => {
       ], { timeout: 10000, encoding: 'utf-8' });
       expect(result.error).toBeUndefined();
       expect(result.status).toBe(0);
-    }, 15000);
+    });
 
     it('should chunk text by size', async () => {
       const { Chunking } = await import('../../../src/knowledge/chunking');
@@ -162,6 +162,20 @@ describe('Chunking', () => {
       expect(() => chunker.chunk(animals)).toThrow(/chunkAsync/);
       expect(await chunker.chunkAsync('')).toEqual([]);
     });
+  });
+
+  it('finds the paragraphs of a file with Windows line endings', () => {
+    const text = 'One.\r\nStill one.\r\n\r\nTwo.\r\n\r\n\r\nThree.';
+    const chunks = new Chunking({ strategy: 'paragraph' }).chunkByParagraph(text);
+    expect(chunks.map(({ content }) => content)).toEqual(['One.\r\nStill one.', 'Two.', 'Three.']);
+    expect(chunks.map(({ startOffset, endOffset }) => text.slice(startOffset, endOffset))).toEqual(chunks.map(({ content }) => content));
+  });
+
+  it.each([['\n'], ['\r\n']])('gives the place of a paragraph without the spaces around it: %j', (end) => {
+    const text = ['  One. ', '', '', '\tTwo.', ' ', '', 'One.  '].join(end);
+    const chunks = new Chunking({ strategy: 'paragraph' }).chunkByParagraph(text);
+    expect(chunks.map(({ content }) => content)).toEqual(['One.', 'Two.', 'One.']);
+    for (const { content, startOffset, endOffset } of chunks) expect(text.slice(startOffset, endOffset)).toBe(content);
   });
 
   it.each([[100, 10], [7, 3], [5, 4], [2, 1], [1, 0]])('never cuts an emoji in half: size %i, overlap %i', (chunkSize, overlap) => {

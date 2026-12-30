@@ -482,7 +482,24 @@ def test_pair_admits_the_owner_and_paired_users(start, platform, tmp_path, monke
 
 
 @pytest.mark.parametrize("channel, line", [
-    ({}, "responding to ALL messages"),
+    ({}, "self-only (message yourself to interact). To answer others, list them in allowed_users, "
+         "or set respond_to_all: true, in the bot file."),
+    ({"owner_user_id": "15550001"}, "self + the owner and paired users"),
+    ({"respond_to_all": True}, "responding to ALL messages"),
+    ({"blocklist": ["1"], "unknown_user_policy": "allow", "owner_user_id": "15550001"},
+     "self + everyone in direct messages (except users on the blocklist)"),
+    ({"allowed_users": ["15550004"], "unknown_user_policy": "allow"}, "self + everyone in direct messages"),
+    ({"allowed_users": ["15550004"], "owner_user_id": "15550001"}, "self + numbers: 15550004 + the owner"),
+    ({"allowed_users": ["15550004"], "owner_user_id": "15550001", "blocklist": ["15550001"]},
+     "self + numbers: 15550004"),
+    ({"allowed_channels": ["g1@g.us"], "owner_user_id": "15550001"},
+     "self + everyone in chats: g1@g.us + the owner"),
+    ({"allowed_channels": ["g1@g.us"], "blocklist": ["1"], "unknown_user_policy": "allow"},
+     "self + everyone in chats: g1@g.us"),
+    ({"allowed_channels": ["g1@g.us"], "blocklist": ["1"], "owner_user_id": "15550001"},
+     "self + everyone in chats: g1@g.us + the owner"),
+    ({"respond_to_groups": ["g1@g.us"], "unknown_user_policy": "allow"},
+     "self + everyone in direct messages + groups: g1@g.us"),
     ({"unknown_user_policy": "allow"}, "responding to ALL messages"),
     ({"unknown_user_policy": "pair"}, "self + the owner and paired users"),
     ({"unknown_user_policy": "deny"}, "self + the owner and paired users"),

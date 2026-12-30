@@ -34,7 +34,7 @@ from ..tools.call_executor import (
     DeferredToolResult, ToolCall, ToolCapacityError, ToolTimeoutError,
     _durable_iteration_kwargs, _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
-from ..tools.schema import build_tool_definition
+from ..tools.schema import _offered_name, build_tool_definition
 from ._helpers import (
     _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
     responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
@@ -313,6 +313,16 @@ _EVENT_TRACKING_LOCK = threading.Lock()
 # Serializes the one-time LiteLLM setup in ``LLM._ensure_configured`` so two
 # first instances cannot reset the global callback lists in turn.
 _CONFIGURE_LOCK = threading.Lock()
+
+
+def _message_reasoning(message):
+    """Reasoning text of a completion message.
+
+    LiteLLM keeps ``reasoning_content`` on the message itself; older versions
+    put it in ``provider_specific_fields``.
+    """
+    return _field(message, "reasoning_content") or _field(
+        _field(message, "provider_specific_fields"), "reasoning_content")
 
 
 def _stage_tool_turns(turns, messages, start, skipped_ids):
@@ -3182,7 +3192,7 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # Try to parse arguments
             try:
-                arguments = json.loads(arguments_str) if isinstance(arguments_str, str) else arguments_str
+                arguments = parse_tool_arguments(arguments_str) if isinstance(arguments_str, str) else (arguments_str or {})
             except json.JSONDecodeError as e:
                 return f"Invalid arguments JSON: {str(e)}"
             
@@ -3286,7 +3296,8 @@ Respond with ONLY a valid JSON tool call in this format:
             
         # Find the target function
         target_function = None
-        for tool in available_tools:
+        # The tool offered as function_name first: a renamed one keeps the ``__name__`` of its function.
+        for tool in sorted(available_tools, key=lambda t: _offered_name(t) != function_name):
             if isinstance(tool, dict):  # definitions that a hook rewrote
                 definition = tool.get("function") or {}
                 accepted = (definition.get("parameters") or {}).get("properties")
@@ -3294,9 +3305,9 @@ Respond with ONLY a valid JSON tool call in this format:
                 if definition.get("name") == function_name and accepted and extras is False:
                     return {name: value for name, value in arguments.items() if name in accepted}
                 continue
-            tool_name = getattr(tool, '__name__', str(tool))
-            if tool_name == function_name:
-                target_function = tool
+            if function_name in (getattr(tool, 'name', None), getattr(tool, '__name__', None)):
+                target = getattr(tool, '_signature_target', None)
+                target_function = target() if target else tool
                 break
                 
         if not target_function:
@@ -3307,6 +3318,8 @@ Respond with ONLY a valid JSON tool call in this format:
             # Get function signature
             sig = inspect.signature(target_function)
             valid_params = set(sig.parameters.keys())
+            takes_any = any(p.kind is p.VAR_KEYWORD for p in sig.parameters.values())
+            bound = getattr(target_function, "_bound_arguments", ())  # kept, so that the tool refuses them
             
             # Filter arguments to only include valid parameters
             filtered_args = {}
@@ -3330,6 +3343,8 @@ Respond with ONLY a valid JSON tool call in this format:
                             filtered_args[param_name] = param_value
                     else:
                         filtered_args[param_name] = param_value
+                elif takes_any or param_name in bound:
+                    filtered_args[param_name] = param_value
                 else:
                     invalid_params.append(param_name)
                     
@@ -4527,7 +4542,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                                 if verbose:
                                     display_message = f"Agent {agent_name} called function '{tool_call_obj.function_name}' with arguments: {tool_call_obj.arguments}\n"
-                                    display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
+                                    display_message += f"Function returned: {tool_result}" if tool_result is not None else "Function returned no output"
                                     _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
 
                                 notify_tool_call(
@@ -4581,11 +4596,11 @@ Respond with ONLY a valid JSON tool call in this format:
                                 **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                             )
                         )
-                        reasoning_content = resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
-                        response_text = resp["choices"][0]["message"]["content"]
+                        message = self._first_choice_message(resp)
+                        reasoning_content = _message_reasoning(message)
+                        response_text = _field(message, "content") or ""
                         final_response = resp
                         _final_llm_response = resp  # Store for token usage extraction
-                        self._record_finish_reason(resp)
                         
                         # Emit StreamEvent for reasoning content if callback provided
                         if _emit and reasoning_content:
@@ -4611,9 +4626,9 @@ Respond with ONLY a valid JSON tool call in this format:
                         tokens_in = 0
                         tokens_out = 0
                         if isinstance(final_response, dict):
-                            usage = final_response.get("usage", {})
-                            tokens_in = usage.get("prompt_tokens", 0)
-                            tokens_out = usage.get("completion_tokens", 0)
+                            usage = final_response.get("usage") or {}
+                            tokens_in = usage.get("prompt_tokens", 0) or 0
+                            tokens_out = usage.get("completion_tokens", 0) or 0
                         else:
                             # ModelResponse object
                             usage = getattr(final_response, 'usage', None)
@@ -4641,13 +4656,14 @@ Respond with ONLY a valid JSON tool call in this format:
                         
                         # Execute callbacks and display based on verbose setting
                         generation_time_val = time.time() - current_time
-                        response_content = f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}" if reasoning_content else response_text
                         
                         # Optionally display reasoning if present
                         if verbose and reasoning_content and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
-                                f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                                f"Answer:\n{response_text}",
+                                _display_prefix=f"Reasoning:\n{reasoning_content}",
+                                _callback_response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 console=self.console,
@@ -4681,7 +4697,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             _get_display_functions()['execute_sync_callback'](
                                 'interaction',
                                 message=original_prompt,
-                                response=response_content,
+                                response=response_text,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 agent_name=agent_name,
@@ -4695,11 +4711,10 @@ Respond with ONLY a valid JSON tool call in this format:
                     
                     # Otherwise do the existing streaming approach
                     else:
-                        # Determine if we should use streaming based on tool support
-                        use_streaming = stream
-                        if formatted_tools and not self._supports_streaming_tools():
-                            # Provider doesn't support streaming with tools, use non-streaming
-                            use_streaming = False
+                        # Some adapters say that their provider cannot stream a reply that may
+                        # call a tool. Then no display mode may stream: the call would be lost.
+                        can_stream = not formatted_tools or self._supports_streaming_tools()
+                        use_streaming = stream and can_stream
 
                         # Track whether fallback was successful to avoid duplicate API calls
                         fallback_completed = False
@@ -4836,9 +4851,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                                 )
                                             )
                                             _final_llm_response = final_response  # Store for token usage extraction
-                                            self._record_finish_reason(final_response)
                                             # Handle None content from Gemini
-                                            response_content = final_response["choices"][0]["message"].get("content")
+                                            response_content = _field(self._first_choice_message(final_response), "content")
                                             response_text = response_content if response_content is not None else ""
                                             
                                         
@@ -4939,8 +4953,8 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Only execute non-streaming if we haven't used streaming AND fallback hasn't completed
                         if not use_streaming and not fallback_completed:
                             # Non-streaming approach (when tools require it, streaming is disabled, or streaming fallback)
-                            if verbose:
-                                # When verbose=True, always use streaming for better UX
+                            if verbose and can_stream:
+                                # When verbose=True, use streaming for better UX
                                 with _get_live()(_get_display_functions()['display_generating']("", current_time), console=self.console, refresh_per_second=4, transient=True) as live:
                                     response_text = ""
                                     tool_calls = []
@@ -4977,7 +4991,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     }]
                                 }
                             else:
-                                # For non-streaming + non-verbose path
+                                # Not verbose, or the provider cannot stream with tools
                                 # When editor output is enabled, use silent streaming
                                 # to capture intermediate text (OpenAI returns content:null
                                 # on tool-call turns in non-streaming mode, but streaming
@@ -4985,7 +4999,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 _use_silent_stream = False
                                 try:
                                     from ..output.editor import is_editor_output_enabled
-                                    _use_silent_stream = is_editor_output_enabled()
+                                    _use_silent_stream = can_stream and is_editor_output_enabled()
                                 except Exception:
                                     logger.debug("Could not check editor output mode; streaming normally", exc_info=True)
 
@@ -5032,9 +5046,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                         )
                                     )
                                     _final_llm_response = final_response  # Store for token usage extraction
-                                    self._record_finish_reason(final_response)
                                 # Handle None content from Gemini
-                                response_content = final_response["choices"][0]["message"].get("content")
+                                response_content = _field(self._first_choice_message(final_response), "content")
                                 response_text = response_content if response_content is not None else ""
                                 
                             
@@ -5073,7 +5086,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 )
                                 callback_executed = True
                     
-                    tool_calls = final_response["choices"][0]["message"].get("tool_calls")
+                    tool_calls = _field(self._first_choice_message(final_response), "tool_calls")
                     
                     
                     # Recover a tool call the provider emitted as response text
@@ -5289,7 +5302,7 @@ Respond with ONLY a valid JSON tool call in this format:
 
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                                if tool_result:
+                                if tool_result is not None:
                                     display_message += f"Function returned: {tool_result}"
                                     logger.debug(f"[TOOL_EXEC_DEBUG] Display message with result: {display_message}")
                                 else:
@@ -5594,14 +5607,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
                     )
                     # Grab reflection text and optional reasoning
-                    reasoning_content = reflection_resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                    reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                     reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                     # Optionally display reasoning if present
                     if verbose and reasoning_content:
                         _get_display_functions()['display_interaction'](
                             "Reflection reasoning:",
-                            f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                            f"Reflection result:\n{reflection_text}",
+                            _display_prefix=reasoning_content,
+                            _intermediate=True,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -5616,6 +5631,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _get_display_functions()['display_interaction'](
                             "Self-reflection (non-streaming):",
                             reflection_text,
+                            _intermediate=True,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7025,7 +7041,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                             if verbose:
                                 display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                                display_message += f"Function returned: {tool_result}" if tool_result else "Function returned no output"
+                                display_message += f"Function returned: {tool_result}" if tool_result is not None else "Function returned no output"
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
 
@@ -7067,15 +7083,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                         )
                     )
-                    self._record_finish_reason(resp)
                     _final_llm_response = resp
-                    reasoning_content = resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
-                    response_text = resp["choices"][0]["message"]["content"]
+                    message = self._first_choice_message(resp)
+                    reasoning_content = _message_reasoning(message)
+                    response_text = _field(message, "content") or ""
                     
                     if verbose and reasoning_content and not interaction_displayed:
                         _get_display_functions()['display_interaction'](
                             "Initial reasoning:",
-                            f"Reasoning:\n{reasoning_content}\n\nAnswer:\n{response_text}",
+                            f"Answer:\n{response_text}",
+                            _display_prefix=f"Reasoning:\n{reasoning_content}",
+                            _callback_response=response_text,
                             markdown=markdown,
                             generation_time=time.time() - start_time,
                             console=self.console,
@@ -7181,12 +7199,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 **{k:v for k,v in kwargs.items() if k != 'reasoning_steps'}
                             )
                         )
-                        self._record_finish_reason(tool_response)
                         _final_llm_response = tool_response
                         # Handle None content from Gemini
-                        response_content = tool_response.choices[0].message.get("content")
+                        _tool_msg = self._first_choice_message(tool_response)
+                        response_content = _field(_tool_msg, "content")
                         response_text = response_content if response_content is not None else ""
-                        tool_calls = tool_response.choices[0].message.get("tool_calls", [])
+                        tool_calls = _field(_tool_msg, "tool_calls") or []
 
                         # Recover a tool call the provider emitted as response
                         # text instead of in the tool_calls field. The sync path
@@ -7379,7 +7397,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         if verbose:
                             display_message = f"Agent {agent_name} called function '{function_name}' with arguments: {arguments}\n"
-                            if tool_result:
+                            if tool_result is not None:
                                 display_message += f"Function returned: {tool_result}"
                             else:
                                 display_message += "Function returned no output"
@@ -7548,14 +7566,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                 )
                 # Grab reflection text and optional reasoning
-                reasoning_content = reflection_resp["choices"][0]["message"].get("provider_specific_fields", {}).get("reasoning_content")
+                reasoning_content = _message_reasoning(reflection_resp["choices"][0]["message"])
                 reflection_text = reflection_resp["choices"][0]["message"]["content"]
 
                 # Optionally display reasoning if present
                 if verbose and reasoning_content:
                     _get_display_functions()['display_interaction'](
                         "Reflection reasoning:",
-                        f"{reasoning_content}\n\nReflection result:\n{reflection_text}",
+                        f"Reflection result:\n{reflection_text}",
+                        _display_prefix=reasoning_content,
+                        _intermediate=True,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,
@@ -7570,6 +7590,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _get_display_functions()['display_interaction'](
                         "Self-reflection (non-streaming):",
                         reflection_text,
+                        _intermediate=True,
                         markdown=markdown,
                         generation_time=time.time() - start_time,
                         console=self.console,
@@ -7849,7 +7870,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 logger.warning(f"Failed to track token usage: {e}")
             return None
     
-    def _record_finish_reason(self, response: Union[Dict[str, Any], Any]) -> None:
+    def _first_choice_message(self, response: Any) -> Any:
+        """Read a completion, preserving recognized provider terminal outcomes."""
+        stop_reason = self._record_finish_reason(response)
+        choices = _field(response, "choices")
+        if not choices and stop_reason is None:
+            raise LLMResponseError("The model server returned no choices.")
+        message = _field(choices[0], "message") if choices else None
+        if message is None and stop_reason is None:
+            raise LLMResponseError("The model server returned a choice without a message.")
+        return message
+
+    def _record_finish_reason(self, response: Union[Dict[str, Any], Any]) -> Optional[str]:
         """Classify the provider ``finish_reason``/refusal and record it.
 
         Sets ``self._last_stop_reason`` to a distinct provider block/refusal/
@@ -7876,7 +7908,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 finish_reason = OpenAIClient._responses_incomplete_finish_reason(response)
                 refusal = OpenAIClient._extract_responses_refusal(response)
             if finish_reason is None and not refusal:
-                return
+                return None
             from ..agent.run_outcome import classify_finish_reason
             responses_incomplete = not choices and finish_reason is not None
             reason = classify_finish_reason(finish_reason, None if responses_incomplete else refusal)
@@ -7885,9 +7917,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 or (responses_incomplete and self._last_stop_reason == "refused")
             ):
                 self._last_stop_reason = reason
+            return reason
         except Exception:
             # Never let outcome classification break the response path.
-            return
+            return None
 
     def _record_stream_finish(self, chunk: Any) -> None:
         """Record a streamed chunk's ``finish_reason`` (e.g. ``length``) if present."""
@@ -9095,7 +9128,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     content_list = item.get("content", [])
                 else:
                     content_list = getattr(item, "content", [])
-                for content_block in content_list:
+                for content_block in content_list or []:  # null from some servers
                     if isinstance(content_block, dict):
                         block_type = content_block.get("type", "")
                         block_text = content_block.get("text", "") or ""

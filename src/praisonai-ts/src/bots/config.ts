@@ -75,6 +75,7 @@ export interface BotConfigOptions {
   /** respond_all, mention_only, command_only, observe */
   groupPolicy?: string;
   defaultTools?: string[];
+  /** False: the bot takes only an agent that asks before it runs a tool (`approval`, or autonomy 'suggest') or has none. Default: true. */
   autoApproveTools?: boolean;
   debounceMs?: number;
   ackEmoji?: string;

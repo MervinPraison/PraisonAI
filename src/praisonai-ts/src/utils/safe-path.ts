@@ -5,6 +5,7 @@
  * A name may itself contain a separator (`team/alice` is a nested folder), but
  * it may not be empty, climb with `.`/`..` or contain a NUL.
  */
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -27,6 +28,43 @@ export function resolveInside(base: string, ...names: string[]): string {
     throw new Error(`Invalid name ${JSON.stringify(names)}: it must stay inside its folder`);
   }
   return target;
+}
+
+/** What every file system takes as it is, and keeps apart. Windows reserves some names. */
+const PLAIN_NAME = /^(?!(?:con|prn|aux|nul|com\d|lpt\d)$)[a-z0-9_-]{1,64}$/;
+
+/** A readable file name for an id that may be any text. It ends in `~` and a digest, which keeps each id apart. */
+export function digestName(id: string): string {
+  // UTF-16 keeps what UTF-8 has no letters for apart.
+  const hash = createHash('sha256').update(id, 'utf16le').digest('hex').slice(0, 32);
+  return `${id.slice(0, 40).toLowerCase().replace(/[^a-z0-9_-]+/g, '_')}~${hash}`;
+}
+
+/** The file name of an id: a short lower-case id as it is, any other as {@link digestName}. */
+export function nameOfId(id: string): string {
+  return PLAIN_NAME.test(id) ? id : digestName(id);
+}
+
+/**
+ * The folder of `id` in `base`. `team/alice` is a nested folder, and a folder that is there under exactly
+ * this id is used on. Any other id that is not a plain name gets {@link digestName}. Throws for `..`.
+ */
+export function folderOfId(base: string, id: string): string {
+  const literal = id.trim() ? resolveInside(base, id) : base;
+  const named = path.join(base, digestName(id));
+  const parts = id.split('/');
+  const plain = id.length <= 200 && parts.every((part) => PLAIN_NAME.test(part));
+  if (!plain && parts.some((part) => /~[0-9a-f]{32}$/.test(part))) return named; // the folder of another id
+  if (fs.existsSync(named)) return named; // in use, also when another program has made the other one since
+  let folder = base;
+  for (const part of parts) {
+    const next = path.join(folder, part);
+    if (!fs.existsSync(next + path.sep)) return plain ? literal : named;
+    // `ann` also finds the folder `Ann` on macOS and Windows. Behind a link, only the list has the real name.
+    if (path.basename(fs.realpathSync.native(next)) !== part && !fs.readdirSync(folder).includes(part)) return named;
+    folder = next;
+  }
+  return literal;
 }
 
 /**

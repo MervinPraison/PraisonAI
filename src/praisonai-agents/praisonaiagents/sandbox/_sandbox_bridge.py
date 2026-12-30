@@ -114,7 +114,8 @@ def sandbox_setup_hint(name: str) -> str:
     if env_var and not os.environ.get(env_var, "").strip():
         return f"set {env_var}"
     if key == "sandlock":
-        return "needs Linux with Landlock support"
+        # It also refuses a working folder that holds a blocked path like ~/.ssh.
+        return "needs Linux with Landlock support, run from a project folder (not / or home)"
     # Installed and configured, but it does not load: install it again.
     return sandbox_install_hint(key)
 

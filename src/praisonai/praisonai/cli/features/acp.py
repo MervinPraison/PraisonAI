@@ -95,7 +95,13 @@ class ACPHandler:
             type=str,
             help="Use named profile from config"
         )
-    
+        parser.add_argument(
+            "--max-tool-calls",
+            type=int,
+            default=None,
+            help="Maximum tool calls per prompt (default: 10)"
+        )
+
     @staticmethod
     def handle(args: argparse.Namespace) -> int:
         """
@@ -155,6 +161,7 @@ class ACPHandler:
                 allow_shell=args.allow_shell,
                 allow_network=args.allow_network,
                 approval_mode=args.approve,
+                max_tool_calls=args.max_tool_calls,
             )
             return 0
         except KeyboardInterrupt:

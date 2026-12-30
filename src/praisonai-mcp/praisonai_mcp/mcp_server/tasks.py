@@ -93,7 +93,20 @@ class Task:
     @property
     def updated_at(self) -> str:
         return self.last_updated_at
-    
+
+    @property
+    def ended(self) -> bool:
+        """Whether the task has reached a final status."""
+        return self.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+
+    @property
+    def expired(self) -> bool:
+        """Whether the task has ended and its ``ttl``, counted from creation, has passed."""
+        if self.ttl is None or not self.ended:
+            return False
+        created = datetime.fromisoformat(self.created_at.replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - created).total_seconds() * 1000 > self.ttl
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to MCP task response format per 2025-11-25 spec."""
         result = {
@@ -101,14 +114,12 @@ class Task:
             "status": self.status.value,
             "createdAt": self.created_at,
             "lastUpdatedAt": self.last_updated_at,
+            "ttl": self.ttl,  # Required by the spec; null means no limit
         }
-        
+
         if self.status_message:
             result["statusMessage"] = self.status_message
-        
-        if self.ttl is not None:
-            result["ttl"] = self.ttl
-        
+
         if self.poll_interval:
             result["pollInterval"] = self.poll_interval
         
@@ -156,11 +167,16 @@ class TaskStore:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Task:
         """Create a new task."""
+        self._drop_expired()
         # Cleanup old tasks if at capacity
         if len(self._tasks) >= self._max_tasks:
             self._cleanup_old_tasks()
-        
-        task_id = f"task-{uuid.uuid4().hex[:16]}"
+            # Still full: make room by dropping the oldest ended tasks.
+            excess = max(0, len(self._tasks) - self._max_tasks + 1)
+            for old in [t for t in self._tasks.values() if t.ended][:excess]:
+                del self._tasks[old.id]
+
+        task_id = f"task-{uuid.uuid4().hex}"
         task = Task(
             id=task_id,
             method=method,
@@ -174,8 +190,9 @@ class TaskStore:
     
     def get(self, task_id: str) -> Optional[Task]:
         """Get a task by ID."""
+        self._drop_expired()
         return self._tasks.get(task_id)
-    
+
     def update(
         self,
         task_id: str,
@@ -242,6 +259,7 @@ class TaskStore:
         limit: int = 100,
     ) -> List[Task]:
         """List tasks with optional filtering."""
+        self._drop_expired()
         tasks = list(self._tasks.values())
         filter_status = status or state
         
@@ -256,6 +274,11 @@ class TaskStore:
         
         return tasks[:limit]
     
+    def _drop_expired(self) -> None:
+        """Remove ended tasks whose own ``ttl`` has passed."""
+        for task in [t for t in self._tasks.values() if t.expired]:
+            del self._tasks[task.id]
+
     def _cleanup_old_tasks(self) -> None:
         """Remove old completed/failed tasks."""
         now = time.time()
@@ -331,9 +354,34 @@ class TaskManager:
                 self._execute_task(task.id)
             )
             self._running_tasks[task.id] = asyncio_task
-        
+            # A callback, not a ``finally``: that would be skipped for a task
+            # cancelled before its first step.
+            asyncio_task.add_done_callback(
+                lambda _: self._running_tasks.pop(task.id, None)
+            )
+
         return task
-    
+
+    @property
+    def running_count(self) -> int:
+        """How many tasks are executing now."""
+        return len(self._running_tasks)
+
+    async def wait_for_task(self, task_id: str) -> None:
+        """Wait until a task stops executing.
+
+        ``asyncio.wait`` leaves the task running when the waiter is cancelled.
+        """
+        runner = self._running_tasks.get(task_id)
+        if runner is not None:
+            await asyncio.wait([runner])
+
+    def _finish(self, task_id: str, **changes: Any) -> None:
+        """Record how a task ended, unless it was cancelled meanwhile."""
+        task = self._store.get(task_id)
+        if task is not None and task.status != TaskStatus.CANCELLED:
+            self._store.update(task_id, **changes)
+
     async def _execute_task(self, task_id: str) -> None:
         """Execute a task asynchronously."""
         task = self._store.get(task_id)
@@ -351,10 +399,16 @@ class TaskManager:
             # Execute
             if self._executor:
                 result = await self._executor(task.method, task.params)
-                self._store.update(
+                # A tool reports its own failure inside the result.
+                failed = isinstance(result, dict) and result.get("isError") is True
+                self._finish(
                     task_id,
-                    status=TaskStatus.COMPLETED,
-                    status_message="The operation completed successfully.",
+                    status=TaskStatus.FAILED if failed else TaskStatus.COMPLETED,
+                    status_message=(
+                        "The tool reported an error."
+                        if failed
+                        else "The operation completed successfully."
+                    ),
                     result=result,
                 )
             else:
@@ -365,25 +419,21 @@ class TaskManager:
                 )
         
         except asyncio.CancelledError:
-            self._store.update(
+            self._finish(
                 task_id,
                 status=TaskStatus.CANCELLED,
                 status_message="The task was cancelled.",
             )
-        
+
         except Exception as e:
             logger.exception(f"Task execution failed: {task_id}")
-            self._store.update(
+            self._finish(
                 task_id,
                 status=TaskStatus.FAILED,
                 status_message=f"Task failed: {str(e)}",
                 error={"code": -32603, "message": str(e)},
             )
-        
-        finally:
-            if task_id in self._running_tasks:
-                del self._running_tasks[task_id]
-    
+
     def get_task(self, task_id: str) -> Optional[Task]:
         """Get a task by ID."""
         return self._store.get(task_id)
@@ -400,16 +450,16 @@ class TaskManager:
         return self._store.update(task_id, progress=progress)
     
     async def cancel_task(self, task_id: str) -> Optional[Task]:
-        """Cancel a task."""
-        # Cancel running asyncio task if exists
-        if task_id in self._running_tasks:
-            self._running_tasks[task_id].cancel()
-            try:
-                await self._running_tasks[task_id]
-            except asyncio.CancelledError:
-                pass
-        
-        return self._store.cancel(task_id)
+        """Cancel a task.
+
+        The status changes at once, also when the running code is slow to stop
+        or ignores the cancellation.
+        """
+        task = self._store.cancel(task_id)
+        runner = self._running_tasks.get(task_id)
+        if runner is not None:
+            runner.cancel()
+        return task
     
     def list_tasks(
         self,

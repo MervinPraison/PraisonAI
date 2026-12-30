@@ -36,7 +36,7 @@ import contextvars
 import inspect
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from praisonaiagents.rooms import Room, RoomConfig, RoomEvent, RoundRobinRoomPlanner, extract_mentions
@@ -44,6 +44,9 @@ from praisonaiagents.rooms import Room, RoomConfig, RoomEvent, RoundRobinRoomPla
 logger = logging.getLogger(__name__)
 
 ROOM_ROUTE_PREFIX = "room:"
+
+# Room settings that limit every member turn (``Agent.clone_for_channel``).
+_MEMBER_LIMITS = ("max_steps", "permission_mode")
 
 @dataclass(frozen=True)
 class VoicePost:
@@ -176,6 +179,7 @@ class GatewayRoom:
             ``clone_for_channel`` so a member shared with another room or
             route never has its history/tools swapped concurrently; members
             that cannot be cloned are left out (they pass) rather than shared.
+            The clones carry the room's ``max_steps`` and ``permission_mode``.
 
     Example::
 
@@ -201,8 +205,9 @@ class GatewayRoom:
         self.voices: Dict[str, str] = {str(k): str(v) for k, v in (voices or {}).items()}
         self.voice_sender = voice_sender
         self.agents = {}
+        limits = {k: getattr(config, k) for k in _MEMBER_LIMITS if getattr(config, k, None) is not None}
         for aid, agent in agents.items():
-            member = _private(aid, agent)
+            member = _private(aid, agent, limits)
             if member is not None:
                 self.agents[aid] = member
         self.name = f"{ROOM_ROUTE_PREFIX}{config.name}"
@@ -214,6 +219,16 @@ class GatewayRoom:
         # Route tool policy narrowing (see ``tools``); ``None`` = unrestricted.
         # Else each allowed tool by its id; an MCP server may keep some of its tools.
         self._allowed_tools: Optional[Dict[int, Any]] = None
+
+    def clone_for_channel(self) -> GatewayRoom:
+        """Create a private room and member roster for a channel adapter."""
+        return GatewayRoom(
+            replace(self.config, roster=list(self.config.roster)),
+            self.agents,
+            routing=self.routing,
+            voices=self.voices,
+            voice_sender=self.voice_sender,
+        )
 
     # ── route tool policy (BotSessionManager._apply_tool_policy) ────────
     @property
@@ -540,16 +555,18 @@ def _outsider(base: str, roster: List[str]) -> str:
     return base
 
 
-def _private(agent_id: str, agent: Any) -> Optional[Any]:
+def _private(agent_id: str, agent: Any, limits: Mapping[str, Any]) -> Optional[Any]:
     """Return the room's own member copy, or ``None`` if it cannot be isolated.
 
     Each turn swaps the member's ``chat_history``/``tools``; doing that on an
     instance shared with other routes or rooms would leak state into them.
+    ``limits`` has only the limits the room sets, because a duck-typed agent
+    may take no arguments. A member that cannot apply them is left out.
     """
     clone = getattr(agent, "clone_for_channel", None)
     if callable(clone):
         try:
-            return clone()
+            return clone(**limits)
         except Exception as e:
             logger.error("Room member %r could not be cloned; it will pass: %s", agent_id, e)
             return None
@@ -588,6 +605,14 @@ def _validate_voices(name: str, voices: Any, roster: Sequence[str]) -> Dict[str,
     return {str(k): str(v) for k, v in voices.items()}
 
 
+def _room_config(name: Any, data: Optional[Mapping[str, Any]]) -> RoomConfig:
+    """Parse one ``rooms.<name>`` entry; an older core would ignore the limits."""
+    unknown = [k for k in _MEMBER_LIMITS if k in (data or {}) and not hasattr(RoomConfig, k)]
+    if unknown:
+        raise ValueError(f"room {name!r}: {', '.join(unknown)} needs a newer praisonaiagents; please upgrade it")
+    return RoomConfig.from_dict(str(name), data or {})
+
+
 def build_rooms(
     rooms_cfg: Optional[Mapping[str, Any]],
     agents: Mapping[str, Any],
@@ -600,7 +625,7 @@ def build_rooms(
     """
     rooms: Dict[str, GatewayRoom] = {}
     for name, data in (rooms_cfg or {}).items():
-        config = RoomConfig.from_dict(str(name), data or {})
+        config = _room_config(name, data)
         missing = [a for a in config.roster if a not in agents]
         if missing:
             logger.warning(

@@ -119,6 +119,8 @@ class MCPToolDefinition:
             annotations["title"] = self.title
         
         schema["annotations"] = annotations
+        # Any tool may be called with a ``task`` field (MCPServer runs it).
+        schema["execution"] = {"taskSupport": "optional"}
         return schema
 
 

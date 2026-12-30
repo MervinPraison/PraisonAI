@@ -59,14 +59,20 @@ it('starts an agent, once for each delivery', async () => {
 it('takes a delivery again after it failed, but not while it is handled', async () => {
   await model.close();
   let broken = true;
-  model = await startModelServer(() => (broken ? { status: 400, error: { message: 'internal detail' } } : { text: 'ok', delayMs: 100 }));
+  let answer!: () => void;
+  const waitFor = new Promise<void>((done) => { answer = done; });
+  model = await startModelServer(() => (broken ? { status: 400, error: { message: 'internal detail' } } : { text: 'ok', waitFor }));
   await start([{ path: 'mail' }]);
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
   const failed = await send('mail', { from: 'ann' });
   expect(failed).toMatchObject({ status: 500, body: { ok: false } });
   expect(JSON.stringify(failed)).not.toContain('internal detail');
   broken = false;
-  const both = await Promise.all([send('mail', { from: 'ann', n: 1 }), send('mail', { n: 1, from: 'ann' })]);
+  // The second is answered while the agent is still at work on the first.
+  const deliveries = [send('mail', { from: 'ann', n: 1 }), send('mail', { n: 1, from: 'ann' })];
+  await Promise.race(deliveries);
+  answer();
+  const both = await Promise.all(deliveries);
   expect(both.map(({ body }) => body.deduplicated ?? false).sort()).toEqual([false, true]);
   expect((await send('mail', { from: 'ann' })).body.agent).toBe('helper');
   // A hook without a message gives the agent the payload.

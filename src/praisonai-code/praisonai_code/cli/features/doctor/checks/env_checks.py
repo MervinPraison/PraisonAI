@@ -415,7 +415,8 @@ def check_docker_available(config: DoctorConfig) -> CheckResult:
                 ["docker", "version"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                # Give up before the engine reports a timeout as an error.
+                timeout=min(5, config.timeout * 0.8),
             )
             if result.returncode == 0:
                 version = next(

@@ -1,0 +1,29 @@
+{
+  "$source": "https://core.telegram.org/bots/api#update",
+  "update_id": 10008,
+  "channel_post": {
+    "message_id": 51,
+    "author_signature": "Ann Example",
+    "sender_chat": {
+      "id": -1003333333333,
+      "title": "Example news",
+      "username": "example_news",
+      "type": "channel"
+    },
+    "chat": {
+      "id": -1003333333333,
+      "title": "Example news",
+      "username": "example_news",
+      "type": "channel"
+    },
+    "date": 1766700051,
+    "text": "News for @helper_bot readers",
+    "entities": [
+      {
+        "offset": 9,
+        "length": 11,
+        "type": "mention"
+      }
+    ]
+  }
+}

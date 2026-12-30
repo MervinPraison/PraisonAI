@@ -15,6 +15,7 @@
  * hb.start(false);         // background: returns after scheduling the first tick
  */
 
+import { callAndForget, ignoreResult } from '../utils/callback';
 import { getLogger } from '../utils/logger';
 import { timerDelay } from '../utils/timers';
 import { startWithoutHistory } from './run-scope';
@@ -264,7 +265,9 @@ export class Heartbeat {
         void logger.error(`[heartbeat] ${name}: error on tick #${this._retries}: ${String(error)}`);
         const onError = this.config.onError;
         if (typeof onError === 'function') {
-            onError(error);
+            callAndForget(() => onError(error), (failure) => {
+                void logger.error(`[heartbeat] ${name}: onError failed: ${String(failure)}`);
+            });
         } else if (onError === 'skip') {
             void logger.warn(`[heartbeat] Skipping error: ${String(error)}`);
         } else if (this._retries >= this.config.maxRetries) { // "retry"
@@ -286,7 +289,7 @@ export class Heartbeat {
     /** Deliver the result via callback or log. */
     private _deliver(result: string): void {
         if (this.config.onResult) {
-            this.config.onResult(result);
+            ignoreResult(this.config.onResult(result), (error) => this._handleError(error));
         } else {
             void logger.info(`[heartbeat] ${this.agent.name ?? 'agent'}: ${result.slice(0, 200)}`);
         }

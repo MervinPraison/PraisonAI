@@ -12,7 +12,7 @@ import logging
 import time
 import uuid
 from collections import deque
-from typing import Any, Deque, Dict, Iterable, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from praisonaiagents.bots.presentation import MessagePresentation
@@ -23,6 +23,24 @@ logger = logging.getLogger(__name__)
 # Bound replay/audit retention so long-running bots don't grow unboundedly.
 # The newest N resolved ids/audit entries are retained; older ones are evicted.
 _DEFAULT_HISTORY_LIMIT = 1000
+
+# How often a waiting approval checks that its turn was not stopped.
+_LIVENESS_POLL_SECONDS = 1.0
+
+
+def _duration(seconds: float) -> str:
+    """``300`` as ``5 min``, ``90`` as ``90 s``."""
+    minutes, rest = divmod(seconds, 60)
+    return f"{seconds:g} s" if rest or not minutes else f"{minutes:g} min"
+
+
+def _turn_is_live(liveness: Optional[Callable[[], bool]]) -> bool:
+    """``False`` once the turn that asked was stopped or replaced."""
+    try:
+        return liveness is None or bool(liveness())
+    except Exception:  # noqa: BLE001 - as in core, a broken probe ends nothing
+        logger.debug("Approval liveness probe failed", exc_info=True)
+        return True
 
 
 class PresentationApprovalHandler:
@@ -64,6 +82,13 @@ class PresentationApprovalHandler:
         self._resolved_ids: Set[str] = set()
         # Insertion-ordered queue mirroring _resolved_ids for FIFO eviction.
         self._resolved_order: Deque[str] = deque()
+        # Strong references: the event loop itself only keeps weak ones.
+        self._background: Set[asyncio.Task] = set()
+
+    def _run_in_background(self, coro: Any) -> None:
+        task = asyncio.get_running_loop().create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     def _mark_resolved(self, approval_id: str) -> None:
         """Record an approval id as resolved with bounded FIFO retention.
@@ -91,14 +116,22 @@ class PresentationApprovalHandler:
         approval_id: Optional[str] = None,
         agent_name: Optional[str] = None,
         session_id: Optional[str] = None,
+        channel_edit_func: Optional[Any] = None,
+        liveness: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Request approval for a tool execution using buttons.
-        
+
+        A request that ends without an answer (timeout, stopped turn, cancelled
+        caller) shows that on its card, without buttons. For a tap, the channel
+        that received it updates the card.
+
         Args:
             tool_name: Name of the tool requiring approval
             arguments: Tool arguments to approve
             risk_level: Risk level (low/medium/high)
-            channel_send_func: Function to send the presentation
+            channel_send_func: Function to send the presentation. May return a
+                handle of the sent message for ``channel_edit_func``. Also gets
+                the outcome, as a text without buttons, if that cannot be used.
             target: Target chat/channel ID
             timeout: Timeout in seconds
             allowed_actors: Optional set of actor (user) IDs permitted to
@@ -114,6 +147,11 @@ class PresentationApprovalHandler:
                         restart-safe audit).
             session_id: Optional session identifier (persisted for restart-safe
                         audit).
+            channel_edit_func: Optional async ``(target, handle, text)`` that
+                replaces a sent message, buttons included. Without it, or if it
+                fails, the outcome is sent as a new message.
+            liveness: Optional predicate that turns ``False`` when the turn was
+                stopped or replaced, which ends the wait as a refusal.
 
         Returns:
             Dict with 'approved' (bool), 'reason' (str), and 'modified_args' (dict)
@@ -137,74 +175,157 @@ class PresentationApprovalHandler:
             "risk_level": risk_level,
             "allowed_actors": normalized_actors,
             "target": target,
+            "liveness": liveness,
         }
-        
+
         # Create approval future
         future = asyncio.get_running_loop().create_future()
         self._approval_futures[approval_id] = future
 
-        # Persist pending approval durably (survives restart) if a store exists
-        await self._persist_pending(
-            approval_id, tool_name, arguments, risk_level, target, timeout,
-            agent_name=agent_name, session_id=session_id,
-        )
+        sending: Optional[asyncio.Future] = None
 
-        # Create approval presentation
-        presentation = self._create_approval_presentation(
-            approval_id, tool_name, arguments, risk_level
-        )
-        
-        # Send presentation if channel function provided. If delivery fails the
-        # caller can never resolve, so fail fast instead of waiting out the
-        # timeout on an approval no user ever saw — and clear the durable row.
-        if channel_send_func and target:
-            try:
-                await channel_send_func(target, presentation)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Failed to send approval presentation")
-                self._pending_approvals.pop(approval_id, None)
-                self._approval_futures.pop(approval_id, None)
-                result = {
-                    "approved": False,
-                    "reason": "Failed to deliver approval request",
-                    "modified_args": {},
-                }
-                await self._record_decision(
-                    approval_id, result, approver="system", terminal="expired"
-                )
-                return result
-        
-        # Wait for approval decision with timeout
+        def show(outcome: str) -> None:
+            if sending is not None:
+                # In the background, so a slow chat does not hold up the agent.
+                self._run_in_background(self._settle_card(
+                    target, sending, f"{outcome}\nNot run: {tool_name}",
+                    channel_send_func, channel_edit_func,
+                ))
+
         try:
-            result = await asyncio.wait_for(future, timeout=timeout)
-            return result
-        except asyncio.TimeoutError:
-            # Clean up and record the timeout as a resolution so any late
-            # callback for this id is treated as a no-op (replay protection).
-            self._pending_approvals.pop(approval_id, None)
-            self._approval_futures.pop(approval_id, None)
-            self._mark_resolved(approval_id)
-            self._audit_log.append({
-                "approval_id": approval_id,
-                "tool_name": tool_name,
-                "actor": None,
-                "decision": "timeout",
-                "approved": False,
-                "timestamp": time.time(),
-            })
-
-            result = {
-                "approved": False,
-                "reason": f"Approval timed out after {timeout} seconds",
-                "modified_args": {},
-            }
-            # Record as an explicit 'expired' terminal state (not 'denied').
-            await self._record_decision(
-                approval_id, result, approver="system", terminal="expired"
+            # Persist pending approval durably (survives restart) if a store exists
+            await self._persist_pending(
+                approval_id, tool_name, arguments, risk_level, target, timeout,
+                agent_name=agent_name, session_id=session_id,
             )
-            return result
+
+            # Create approval presentation
+            presentation = self._create_approval_presentation(
+                approval_id, tool_name, arguments, risk_level, timeout
+            )
+
+            # Send presentation if channel function provided. If delivery fails the
+            # caller can never resolve, so fail fast instead of waiting out the
+            # timeout on an approval no user ever saw — and clear the durable row.
+            if channel_send_func and target:
+                try:
+                    # Shielded, as a card that is on its way when the caller is
+                    # cancelled can only be edited once its handle is known.
+                    sending = asyncio.ensure_future(channel_send_func(target, presentation))
+                    await asyncio.shield(sending)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Failed to send approval presentation")
+                    self._pending_approvals.pop(approval_id, None)
+                    self._approval_futures.pop(approval_id, None)
+                    result = {
+                        "approved": False,
+                        "reason": "Failed to deliver approval request",
+                        "modified_args": {},
+                    }
+                    await self._record_decision(
+                        approval_id, result, approver="system", terminal="expired"
+                    )
+                    return result
+
+            ended = await self._wait_for_answer(future, timeout, liveness)
+        except asyncio.CancelledError:
+            # A time limit of the caller, or a shutdown. The stored row stays
+            # open, so a tap after a restart is still recorded.
+            if self._end_unanswered(approval_id, tool_name, "cancelled", "Approval cancelled"):
+                show("🛑 Closed without an answer")
+            raise
+
+        if ended is None:
+            return future.result()
+        result = self._end_unanswered(
+            approval_id, tool_name, ended,
+            f"Approval timed out after {timeout} seconds" if ended == "timeout"
+            else "Approval cancelled: the turn was stopped or replaced",
+        )
+        if result is None:
+            return await future  # A tap was first; its answer is on the way.
+        show(f"⏲️ Timed out after {_duration(timeout)}" if ended == "timeout"
+             else "🛑 Cancelled: the turn was stopped or replaced")
+        # Record as an explicit 'expired' terminal state (not 'denied').
+        await self._record_decision(
+            approval_id, result, approver="system", terminal="expired"
+        )
+        return result
+
+    @staticmethod
+    async def _wait_for_answer(
+        future: asyncio.Future,
+        timeout: Optional[float],
+        liveness: Optional[Callable[[], bool]],
+    ) -> Optional[str]:
+        """Wait for the tap. Without one, return ``"timeout"`` or ``"cancelled"``."""
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        while not future.done():
+            if not _turn_is_live(liveness):
+                return "cancelled"
+            left = None if deadline is None else deadline - loop.time()
+            if left is not None and left <= 0:
+                return "timeout"
+            if liveness is not None:
+                left = _LIVENESS_POLL_SECONDS if left is None else min(left, _LIVENESS_POLL_SECONDS)
+            await asyncio.wait({future}, timeout=left)
+        return None
+
+    def _end_unanswered(
+        self, approval_id: str, tool_name: str, decision: str, reason: str
+    ) -> Optional[Dict[str, Any]]:
+        """Close a request nobody answered, so a late tap is a no-op.
+
+        Returns the refusal, or ``None`` if a tap or :meth:`cleanup` was first.
+        """
+        if self._pending_approvals.pop(approval_id, None) is None:
+            return None
+        self._approval_futures.pop(approval_id, None)
+        self._mark_resolved(approval_id)
+        self._audit_log.append({
+            "approval_id": approval_id,
+            "tool_name": tool_name,
+            "actor": None,
+            "decision": decision,
+            "approved": False,
+            "timestamp": time.time(),
+        })
+        return {"approved": False, "reason": reason, "modified_args": {}}
+
+    async def _settle_card(
+        self, target: str, sending: asyncio.Future, text: str, send: Any, edit: Optional[Any]
+    ) -> None:
+        """Replace a card and its buttons by *text*, or send *text* as a note."""
+        try:
+            handle = await sending
+            if handle is not None and edit is not None:
+                await edit(target, handle, text)
+                return
+        except Exception:  # noqa: BLE001 - the note below still tells the user
+            logger.warning("Could not edit an approval card", exc_info=True)
+        from praisonaiagents.bots.presentation import MessagePresentation, PresentationBlock
+
+        try:
+            await send(target, MessagePresentation(blocks=[PresentationBlock.make_text(text)]))
+        except Exception:  # noqa: BLE001 - the decision stands without it
+            logger.warning("Could not send the outcome of an approval", exc_info=True)
+
+    def card_state(self, approval_id: str, actor: Optional[str] = None) -> str:
+        """What a tap that was not handled means for the card.
+
+        ``"open"``: the actor may not answer, someone else still can.
+        ``"settled"``: the request has ended, and whoever ended it updates the card.
+        ``"stale"``: anything else, such as a request from before a restart.
+        """
+        context = self._pending_approvals.get(approval_id, {})
+        if approval_id in self._resolved_ids or not _turn_is_live(context.get("liveness")):
+            return "settled"
+        if context and not self.is_authorized(approval_id, actor):
+            return "open"
+        return "stale"
 
     async def _persist_pending(
         self,
@@ -344,15 +465,17 @@ class PresentationApprovalHandler:
         tool_name: str,
         arguments: Dict[str, Any],
         risk_level: str,
+        timeout: Optional[float] = None,
     ) -> "MessagePresentation":
         """Create an approval presentation with buttons.
-        
+
         Args:
             approval_id: Unique approval ID
             tool_name: Name of the tool
             arguments: Tool arguments
             risk_level: Risk level
-            
+            timeout: Seconds the user has to answer, shown on the card
+
         Returns:
             MessagePresentation with approval buttons
         """
@@ -373,7 +496,8 @@ class PresentationApprovalHandler:
 
         # Create prompt text
         risk_emoji = {"low": "🟢", "medium": "🟡", "high": "🔴"}.get(risk_level, "⚠️")
-        prompt = f"{risk_emoji} **Tool Approval Required**\n\nTool: `{tool_name}`\nRisk: {risk_level}\n\nArguments:\n```\n{args_str}\n```"
+        expiry = "" if timeout is None else f"\nExpires in {_duration(timeout)}"
+        prompt = f"{risk_emoji} **Tool Approval Required**\n\nTool: `{tool_name}`\nRisk: {risk_level}{expiry}\n\nArguments:\n```\n{args_str}\n```"
         
         # Create approval buttons
         buttons = [
@@ -499,6 +623,9 @@ class PresentationApprovalHandler:
         # approval may already be expired/resolved in the durable store, in
         # which case this is a stale tap and must not look handled.
         context = self._pending_approvals[approval_id]
+        if not _turn_is_live(context.get("liveness")):
+            logger.info("Approval %s ignored: its turn was stopped or replaced", approval_id)
+            return False  # The waiter is about to close it.
         is_rehydrated = self._approval_futures.get(approval_id) is None or context.get(
             "rehydrated", False
         )
@@ -541,8 +668,11 @@ class PresentationApprovalHandler:
             )
             return False
 
-        # Commit the resolution (single-use from here on).
-        self._pending_approvals.pop(approval_id, None)
+        # Commit the resolution (single-use from here on), unless the turn or the
+        # request ended, or another tap won, while the decision was being stored.
+        if (not _turn_is_live(context.get("liveness"))
+                or self._pending_approvals.pop(approval_id, None) is None):
+            return False
         future = self._approval_futures.pop(approval_id, None)
         self._mark_resolved(approval_id)
 

@@ -1,9 +1,10 @@
 import { startModelServer, type ModelScript, type ModelServer } from '../../helpers/http-model-server';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Agent, db, GoalCriteria } from '../../../src/index';
 import { parseGoalVerdict } from '../../../src/goal/judge';
+import { removeFolder } from '../../helpers/remove-folder';
 
 let server: ModelServer;
 let judged: string[];
@@ -27,7 +28,7 @@ const agent = (config: Record<string, unknown> = {}) =>
 
 afterEach(async () => {
   await server?.close();
-  dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true }));
+  dirs.splice(0).forEach(removeFolder);
   jest.restoreAllMocks();
 });
 

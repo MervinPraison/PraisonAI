@@ -19,6 +19,9 @@ for _pkg in ("praisonai-agents", "praisonai-code", "praisonai-bot"):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+# LiteLLM reads its bundled price list instead of fetching one, as in praisonai-agents.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 
 @pytest.fixture(autouse=True)
 def _keep_registered_secrets_per_test():
@@ -132,3 +135,46 @@ def is_gone():
             return False
 
     return check
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    """A model provider that rejects every request, first because of the key.
+
+    ``answers`` are the messages it sends before that.
+    """
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Provider(BaseHTTPRequestHandler):
+        status, code, text = 401, "invalid_api_key", "token expired"
+        answers: list = []
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            reply, status = {"error": {"message": self.text, "code": self.code}}, self.status
+            if self.answers:
+                message = {"role": "assistant", "content": None, **self.answers.pop(0)}
+                reply, status = {"id": "1", "object": "chat.completion", "created": 1, "model": "m", "choices": [
+                    {"index": 0, "message": message, "finish_reason": "stop"}]}, 200
+            data = json.dumps(reply).encode()
+            self.send_response(status)
+            self.send_header("retry-after", "7200")
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Provider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1")
+    yield Provider
+    server.shutdown()
+    server.server_close()

@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
-from .turn_lock import serial_turn
+from .turn_lock import _bind_turn_id, serial_turn
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -97,15 +97,16 @@ def chat_with_transcript_filter(
         # tracking scope. Collect both scopes on the staging fork.
         token = fork._begin_turn_tracking()
         try:
-            reply = _chat_or_raise_if_cut(fork, message, **kwargs)
-            if reply is None:
-                if fork._last_error is not None:
-                    raise fork._last_error
-                return None
-            if not should_commit(reply):
-                return reply
-            for effect in after_agent:
-                effect()
+            with _bind_turn_id(fork):  # the effects below still belong to the fork's turn
+                reply = _chat_or_raise_if_cut(fork, message, **kwargs)
+                if reply is None:
+                    if fork._last_error is not None:
+                        raise fork._last_error
+                    return None
+                if not should_commit(reply):
+                    return reply
+                for effect in after_agent:
+                    effect()
         finally:
             fork._end_turn_tracking(token)
 

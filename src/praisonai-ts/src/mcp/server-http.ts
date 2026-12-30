@@ -5,12 +5,13 @@
  * streamable HTTP, and the older SSE at `/sse`. A plain JSON-RPC POST without a
  * session is answered with one JSON document.
  */
+import { webcrypto } from 'crypto';
 import * as http from 'http';
 import type { IncomingMessage, ServerResponse } from 'http';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import type { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import type { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { isLocalName, requireBindToken, tokenMatches } from '../utils/bind-guard';
+import { isLoopbackRequest, requireBindToken, tokenMatches } from '../utils/bind-guard';
 import { timerDelay } from '../utils/timers';
 import { randomUUID } from '../utils/uuid';
 import { requestUrl } from '../utils/web-server';
@@ -52,14 +53,6 @@ function sendJson(res: ServerResponse, status: number, body: object, headers: Re
   res.end(JSON.stringify(body));
 }
 
-function hostnameOf(url: string): string {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return '';
-  }
-}
-
 export async function startHttpHost(options: HttpHostOptions): Promise<HttpHost> {
   const { host, authToken, security, allowedOrigins, maxBodyBytes } = options;
   requireBindToken(host, authToken ?? (security?.requiresAuthentication ? 'security' : undefined), {
@@ -87,14 +80,12 @@ export async function startHttpHost(options: HttpHostOptions): Promise<HttpHost>
     return true;
   };
 
-  /** Python `origin_guard.py`; a server that wants a token is protected by it. */
+  /** A server that wants a token is protected by it. */
   const isRefused = (req: IncomingMessage): boolean => {
     const { origin } = req.headers;
     if (allowedOrigins && origin !== undefined && allowedOrigins.includes(origin)) return false;
     if (authToken || security?.requiresAuthentication) return Boolean(allowedOrigins && origin !== undefined);
-    const hostname = hostnameOf(`http://${req.headers.host ?? ''}`);
-    if (!isLocalName(hostname) && !allowedOrigins?.some(allowed => hostnameOf(allowed) === hostname)) return true;
-    return origin !== undefined && !isLocalName(hostnameOf(origin));
+    return !isLoopbackRequest(req, allowedOrigins);
   };
 
   const hasToken = (req: IncomingMessage): boolean => {
@@ -127,6 +118,8 @@ export async function startHttpHost(options: HttpHostOptions): Promise<HttpHost>
 
   async function startSession(req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> {
     if (full(res)) return;
+    // The SDK's transport uses the global `crypto`, which Node 18 does not have.
+    globalThis.crypto ??= webcrypto as Crypto;
     const { StreamableHTTPServerTransport: Transport } = await import('@modelcontextprotocol/sdk/server/streamableHttp.js');
     const transport = new Transport({
       sessionIdGenerator: () => randomUUID(),

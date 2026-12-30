@@ -795,9 +795,9 @@ def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str
         session_manager: BotSessionManager instance or SessionRunControl
         user_id: User ID to cancel run for
         chat_id: Chat the command came from; a run there is cancelled first
-        
+
     Returns:
-        Response message indicating success or failure
+        Response message: success, failure, or that other replicas were asked to stop
     """
     # Handle SessionRunControl (newer approach)
     if hasattr(session_manager, 'stop'):
@@ -827,9 +827,15 @@ def handle_stop_command(session_manager, user_id: str, chat_id: str = "") -> str
         )
         if was_cancelled:
             return "✅ Current task cancelled. Send a new message to start fresh."
-        else:
-            return "ℹ️ No active task to cancel."
-    
+        # With a shared turn lock the run may be on another gateway replica.
+        request_remote_stop = getattr(session_manager, "request_remote_stop", None)
+        if request_remote_stop is not None and request_remote_stop(user_id, chat_id):
+            return (
+                "⏳ No task runs on this gateway replica. "
+                "A stop request was sent to the others."
+            )
+        return "ℹ️ No active task to cancel."
+
     else:
         return "❌ Stop command not available (run control not enabled)"
 
@@ -1166,10 +1172,11 @@ def handle_model_command(
 ) -> str:
     """Handle /model command for runtime model switching.
 
-    Accepts ``/model <name> [--provider <p>] [--base-url <url>]``. The switch
-    is stored as a typed override and applied by ``chat()`` to every following
-    turn; when the provider or endpoint changes the session's client is rebuilt
-    from the agent's own credentials (Issue #7486).
+    Accepts ``/model <name> [--provider <p>] [--base-url <url>] [--once]``. The
+    switch is stored as a typed override and applied by ``chat()`` to every
+    following turn, or only to the next one with ``--once``. When the provider
+    or endpoint changes the session's client is rebuilt from the agent's own
+    credentials (Issue #7486).
 
     Args:
         session_manager: BotSessionManager instance
@@ -1183,8 +1190,8 @@ def handle_model_command(
     from ._model_override import (
         ModelOverride,
         ModelSwitchError,
+        _parse_model_args,
         coerce_override,
-        parse_model_override_args,
     )
 
     # Pre-flight code-skew guard: if the gateway's code changed on disk since
@@ -1202,7 +1209,7 @@ def handle_model_command(
     # Adapters forward the raw remainder of the command, so parse the flags
     # here rather than in each channel.
     try:
-        model, provider, base_url = parse_model_override_args(model_name)
+        model, provider, base_url, once = _parse_model_args(model_name)
     except ModelSwitchError as exc:
         return f"⚠️ {exc}"
 
@@ -1217,26 +1224,41 @@ def handle_model_command(
         else:
             current = getattr(session_manager, '_model_overrides', {}).get(storage_key)
         current = coerce_override(current) if current is not None else None
+        source = "this conversation (/model)"
+        shown_provider = current.provider if current is not None else None
         if current is None and agent is not None:
-            configured = getattr(agent, 'llm', None)
+            # Another user's running turn may have swapped ``agent.llm``, so
+            # read the configured settings when the manager keeps them.
+            view = getattr(session_manager, '_configured_agent_view', None)
+            configured = getattr(view(agent) if callable(view) else agent, 'llm', None)
             if isinstance(configured, str) and configured:
                 current = ModelOverride(model=configured)
+                source = "agent configuration"
+                shown_provider = current.provider_id
+        next_only = getattr(session_manager, '_model_override_once', {}).get(storage_key)
+        next_line = [f"Next message only: {next_only.model}"] if next_only else []
         if current is None:
-            return (
+            return "\n".join([
                 "No model configured. Use /model <name> to set one "
                 "(e.g., /model gpt-6-luna or /model llama3 --base-url "
-                "http://127.0.0.1:11434/v1)."
-            )
+                "http://127.0.0.1:11434/v1).",
+                *next_line,
+            ])
         lines = [f"Current model: {current.model}"]
-        if current.provider:
-            lines.append(f"Provider: {current.provider}")
+        if shown_provider:
+            lines.append(f"Provider: {shown_provider}")
         if current.base_url:
             lines.append(f"Endpoint: {current.display_base_url}")
+        lines.append(f"Source: {source}")
+        lines.extend(next_line)
         lines.append(
-            "Use /model <name> [--provider <p>] [--base-url <url>] to switch "
-            "(e.g., /model gpt-6-luna)"
+            "Use /model <name> [--provider <p>] [--base-url <url>] [--once] to "
+            "switch (e.g., /model gpt-6-luna; --once: next message only)"
         )
         return "\n".join(lines)
+
+    if once and not callable(setter):
+        return "⚠️ --once is not available here."
 
     try:
         # Endpoint changes are allowed for local/managed endpoints; only a
@@ -1256,7 +1278,9 @@ def handle_model_command(
     # never mutated for other concurrent users.
     if callable(setter):
         try:
-            _override, persisted = setter(user_id, override, agent=agent)
+            # Pass ``once`` only when asked, so older setters keep working.
+            extra = {"once": True} if once else {}
+            _override, persisted = setter(user_id, override, agent=agent, **extra)
         except ModelSwitchError as exc:
             return f"⚠️ {exc}"
     else:
@@ -1267,11 +1291,19 @@ def handle_model_command(
         session_manager._model_overrides[storage_key] = override
         persisted = False
 
-    lines = [f"✅ Model switched to {model} for this conversation."]
+    if once:
+        lines = [
+            f"✅ Your next message uses {model}. After that, the previous model "
+            "is used again."
+        ]
+    else:
+        lines = [f"✅ Model switched to {model} for this conversation."]
     if override.provider:
         lines.append(f"Provider: {override.provider}")
     if override.base_url:
         lines.append(f"Endpoint: {override.display_base_url}")
+    if once:
+        return "\n".join(lines)
     if persisted:
         lines.append("This switch is saved and will survive a gateway restart.")
     else:

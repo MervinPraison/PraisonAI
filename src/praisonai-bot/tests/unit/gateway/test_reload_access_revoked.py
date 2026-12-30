@@ -214,6 +214,18 @@ def test_whatsapp_web_keeps_runs_in_the_accounts_own_chat_only():
     assert gw._stop_revoked_runs(_cfg(**same), _cfg(**same, blocklist=["15557777"])) == 2
 
 
+def test_whatsapp_web_stops_the_accounts_own_message_with_its_chat():
+    own, friend = "15557777@s.whatsapp.net", "15558888@s.whatsapp.net"
+    gw, runs = _gateway_with_runs("to a friend")
+    bot, run = gw._channel_bots["tg"], runs["to a friend"]
+    bot._session._run_origins[id(run)] = (run, own, friend)
+    bot._own_messages = {(own, friend): friend}
+    owner = {"platform": "whatsapp", "mode": "web", "owner_user_id": "15557777", "respond_to_all": True}
+    both, one = [friend, "g1@g.us"], ["g1@g.us"]
+    assert gw._stop_revoked_runs(_cfg(**owner, allowed_channels=both), _cfg(**owner, allowed_channels=both)) == 0
+    assert gw._stop_revoked_runs(_cfg(**owner, allowed_channels=both), _cfg(**owner, allowed_channels=one)) == 1
+
+
 def test_whatsapp_web_pairings_are_looked_up_by_number():
     sender = "15550001@s.whatsapp.net"
     gw, _ = _gateway_with_runs(sender, paired=[("15550001", "whatsapp")])

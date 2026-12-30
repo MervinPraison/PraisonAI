@@ -7,11 +7,13 @@ import { createHmac } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { Agent, Bot, BotOS } from '../../../src/index';
+import { Agent, ApprovalManager, Bot, BotOS } from '../../../src/index';
 import { PairingStore } from '../../../src/bots/pairing';
+import { until } from '../../helpers/wait';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { startMinimalWsServer, type MinimalWsServer } from '../../helpers/minimal-ws-server';
 import { reply, startPlatformApi, type PlatformApi } from '../../helpers/platform-api';
+import { reportUnhandledRejections } from '../../helpers/unhandled-rejections';
 
 let model: ModelServer;
 let api: PlatformApi;
@@ -19,12 +21,6 @@ let ws: MinimalWsServer | undefined;
 let dir: string;
 const running: Array<{ stop(): Promise<void> }> = [];
 
-const until = async (done: () => unknown, what = 'condition') => {
-  for (const end = Date.now() + 3000; !done();) {
-    if (Date.now() > end) throw new Error(`timed out: ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-};
 const pairingStore = () => new PairingStore({ storeDir: dir });
 /** Repeats every user message of the conversation, which shows what the agent remembers. */
 const makeAgent = () => new Agent({ instructions: 'You repeat.', llm: 'openai/gpt-6-luna', baseURL: model.url, apiKey: 'dummy', verbose: false } as any);
@@ -157,6 +153,37 @@ describe('Telegram', () => {
     await model.waitForAborts(1);
     await api.waitFor('/sendMessage', 5);
     expect(answers()[4][1]).toBe('Current task cancelled.');
+  });
+
+  it('with autoApproveTools: false, an agent that got a tool later does not answer', async () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const plain = makeAgent();
+    await bot({ agent: plain, autoApproveTools: false }).start();
+    push({ ...from(1), text: 'hi' });
+    await api.waitFor('/sendMessage', 1);
+    plain.registerToolFunction('clock', () => 'noon');
+    push({ ...from(1), text: 'time' });
+    await api.waitFor('/sendMessage', 2);
+    expect(answers().map((a) => a[1])).toEqual(['heard: hi', 'Sorry, something went wrong. Please try again.']);
+    expect(errors.mock.calls.flat().join(' ')).toContain('autoApproveTools: false needs an agent that asks');
+    expect(model.requests).toHaveLength(1);
+    errors.mockRestore();
+  });
+
+  it('with autoApproveTools: false, the approval of the agent decides about each call', async () => {
+    const ran: string[] = [];
+    const clock = { name: 'clock', description: 'The time', parameters: { type: 'object', properties: {} }, execute: async () => (ran.push('clock'), 'noon') };
+    let answer = false;
+    const approval = new ApprovalManager();
+    approval.onApprovalRequest(async () => answer);
+    await bot({ agent: new Agent({ llm: 'openai/gpt-6-luna', baseURL: model.url, apiKey: 'dummy', verbose: false, tools: [clock], approval }), autoApproveTools: false }).start();
+    for (const [i, expected] of [[], ['clock']].entries()) {
+      answer = i === 1;
+      model.setScript([{ tools: [{ name: 'clock', args: {} }] }, { text: 'done' }]);
+      push({ ...from(1), text: 'time' });
+      await api.waitFor('/sendMessage', 1 + i);
+      expect(ran).toEqual(expected);
+    }
   });
 
   it('sends markdown as HTML, and splits a long answer', async () => {
@@ -397,4 +424,21 @@ it('BotOS starts the bots that can start and names the one that cannot', async (
   await expect(os.start()).rejects.toThrow(/1 of 2 bots did not start\. discord: Discord sends/);
   expect([os.isRunning, good.isRunning, good.hasAgent, os.listBots()]).toEqual([true, true, true, ['whatsapp', 'discord']]);
   expect(() => new Bot('myspace')).toThrow('Available: discord, slack, telegram, whatsapp');
+});
+
+describe('An address that no connection can be opened to', () => {
+
+  it.each([
+    ['slack', { token: 'xoxb-1', appToken: 'xapp-1' }],
+    ['discord', { token: 'DC-TOKEN' }],
+  ])('makes start() of the %s bot fail, instead of waiting for ever', async (platform, options) => {
+    api = await startPlatformApi(({ path: p }) => (p === '/users/@me' ? { id: '777', username: 'helper' } : { ok: true, user_id: 'UBOT', url: 'no address' }));
+    const bot = keep(new Bot(platform, { ...options, apiUrl: api.url, agent: makeAgent(), pairingStore: pairingStore() } as any));
+    let waiting: ReturnType<typeof setTimeout> | undefined;
+    const forEver = new Promise((_, reject) => { waiting = setTimeout(() => reject(new Error('still waiting')), 2000); });
+    await expect(Promise.race([bot.start(), forEver])).rejects.toThrow(/URL/i);
+    clearTimeout(waiting);
+    await reportUnhandledRejections();
+    expect(bot.isRunning).toBe(false);
+  });
 });

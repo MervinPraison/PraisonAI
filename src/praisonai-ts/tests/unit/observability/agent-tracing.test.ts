@@ -3,6 +3,7 @@
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { startModelServer, type ModelServer, type RecordedRequest, type ScriptedReply } from '../../helpers/http-model-server';
+import { sleep, until } from '../../helpers/wait';
 import { ROOT_CONTEXT, trace as otel } from '@opentelemetry/api';
 
 import { Agent, AgentTeam } from '../../../src/agent';
@@ -154,9 +155,10 @@ describe('tracing an agent run', () => {
     obs.clear();
     server.setScript([{ hang: true }]);
     const stop = new AbortController();
+    const asked = server.waitForRequests(server.requests.length + 1);
     const run = agent().chat('x', undefined, stop.signal);
-    await server.waitForRequests(server.requests.length);
-    setTimeout(() => stop.abort(), 20);
+    await asked;
+    stop.abort();
     await expect(run).rejects.toThrow();
     expect(obs.getAllTraces()[0]).toMatchObject({ status: 'cancelled', spans: [{ status: 'cancelled' }, { status: 'cancelled' }] });
   });
@@ -186,13 +188,15 @@ describe('tracing an agent run', () => {
     const statuses = () => obs.getAllTraces()[0].spans.map((s) => [s.kind, s.status]);
     server.setScript(() => ({ text: 'a b c d e f g h', gapMs: 10 }));
     for await (const _ of plain('Support', { stream: true }).stream('x')) break;
-    await new Promise((r) => setTimeout(r, 10));
+    await until(() => statuses().every(([, status]) => status !== 'running'));
+    await sleep(10);
     expect(statuses()).toEqual([['agent', 'cancelled'], ['llm', 'cancelled']]);
 
     obs.clear();
     const stop = new AbortController();
-    setTimeout(() => stop.abort(new Error('the user left')), 30);
-    await expect((async () => { for await (const _ of plain('Support', { stream: true }).stream('x', { signal: stop.signal })); })()).rejects.toThrow();
+    await expect((async () => {
+      for await (const _ of plain('Support', { stream: true }).stream('x', { signal: stop.signal })) stop.abort(new Error('the user left'));
+    })()).rejects.toThrow();
     expect(statuses()).toEqual([['agent', 'cancelled'], ['llm', 'cancelled']]);
 
     obs.clear();

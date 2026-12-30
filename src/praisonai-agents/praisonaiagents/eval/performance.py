@@ -79,10 +79,11 @@ class PerformanceEvaluator(BaseEvaluator):
         if self.func:
             self.func()
         elif self.agent:
+            from ..agent.chat_mixin import _chat_or_raise  # a failed model call is no sample
             if hasattr(self.agent, 'chat'):
-                self.agent.chat(self.input_text)
+                _chat_or_raise(self.agent, self.input_text)
             elif hasattr(self.agent, 'start'):
-                self.agent.start(self.input_text)
+                _chat_or_raise(self.agent, self.input_text, _method='start')
             else:
                 raise ValueError("Agent must have 'chat' or 'start' method")
     
@@ -97,7 +98,9 @@ class PerformanceEvaluator(BaseEvaluator):
             PerformanceResult with all performance metrics
         """
         self.before_run()
-        
+        if self.agent and not self.func:
+            from ..agent import chat_mixin  # noqa: F401  (loaded here, not in the first timed sample)
+
         result = PerformanceResult(
             warmup_runs=self.warmup_runs,
             eval_id=self.eval_id,

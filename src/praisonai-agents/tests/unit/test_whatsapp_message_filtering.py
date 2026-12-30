@@ -784,13 +784,17 @@ class TestYAMLConfigWiring:
 
     @patch("praisonai.cli.features.bots_cli.BotHandler._load_agent")
     @patch("praisonai.cli.features.bots_cli.BotHandler._load_dotenv")
-    def test_yaml_no_restrictions_responds_to_all(self, mock_dotenv, mock_load_agent, tmp_path):
-        """No allowed_users/allowlist/blocklist means respond to everyone."""
+    def test_yaml_web_mode_answers_everyone_only_when_written(
+            self, mock_dotenv, mock_load_agent, tmp_path):
+        """Without a list, Web mode answers the account itself."""
         mock_load_agent.return_value = MagicMock()
 
-        kwargs = self._run(tmp_path, "")
-
+        web = "    whatsapp_mode: web\n"
+        kwargs = self._run(tmp_path, web + "    unknown_user_policy: allow\n")
         assert kwargs.get("respond_to_all") is True
+
+        kwargs = self._run(tmp_path, web)
+        assert kwargs.get("respond_to_all") is False
         assert kwargs.get("allowed_numbers") is None
 
 

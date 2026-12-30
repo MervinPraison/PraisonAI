@@ -57,7 +57,7 @@ from ._streaming import (
     DraftStreamer,
     build_streaming_config,
 )
-from ._debounce import InboundDebouncer, should_debounce_inbound
+from ._debounce import InboundDebouncer, join_burst, should_debounce_inbound
 from ._ack import AckReactor
 from ._unknown_user import BotContext, UnknownUserHandler, is_sender_allowed
 from ._pairing_ui import PairingUIBuilder, PairingCallbackHandler
@@ -534,8 +534,12 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                             # out of the text debounce window.
                             has_media=bool(getattr(message, "attachments", None)),
                         ):
-                            batch = await self._debouncer.debounce(
-                                (user_id, channel_id), text_to_send
+                            batch = await join_burst(
+                                self._debouncer, self._session,
+                                (user_id, channel_id), text_to_send,
+                                user_id=user_id, chat_id=channel_id,
+                                message_id=str(message.id),
+                                account=getattr(self.config, "account", "default"),
                             )
                             if batch is None:
                                 # Superseded by a later message in the same

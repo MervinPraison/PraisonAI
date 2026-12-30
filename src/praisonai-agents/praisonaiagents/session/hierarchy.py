@@ -24,6 +24,7 @@ from .store import (
     DefaultSessionStore,
     FileLock,
     _LRUSessionCache,
+    _session_file_exists,
 )
 
 logger = get_logger(__name__)
@@ -299,7 +300,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
           ``IOError`` (an alias of ``OSError``) and returned an empty session,
           silently bypassing the base-class read-error safeguard.
         """
-        if not os.path.exists(filepath):
+        if not _session_file_exists(filepath):
             return ExtendedSessionData(session_id=session_id)
         try:
             with open(filepath, "rb") as f:
@@ -359,13 +360,18 @@ class HierarchicalSessionStore(DefaultSessionStore):
         touch: bool = True,
     ) -> bool:
         """Locked read-modify-write preserving extended session fields."""
-        filepath = self._get_session_path(session_id)
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError:
+            logger.error("Failed to %s %s: could not migrate existing session", error_label, session_id)
+            return False
         with FileLock(filepath, self.lock_timeout):
             try:
                 session = self._load_session_from_disk(session_id, filepath)
             except OSError:
                 logger.error("Failed to %s %s: could not read existing session", error_label, session_id)
                 return False
+            recovered = self._fold_spill(session_id, session)
             before = session.messages[:]
             if mutator(session) is False:
                 return False
@@ -377,6 +383,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):
                 logger.error("Failed to %s %s", error_label, session_id)
                 return False
+            self._settle_spill(session, recovered, filepath)
             self._cache_written_session(session, filepath)
             return True
 
@@ -422,6 +429,8 @@ class HierarchicalSessionStore(DefaultSessionStore):
             with FileLock(filepath, self.lock_timeout):
                 with open(filepath, "rb") as f:
                     fingerprint = hashlib.sha256(f.read()).digest()
+                if self._spill_files(session_id):
+                    return False  # a refused turn waits outside this file
                 with self._lock:
                     cached = self._cache_fingerprints.get(session_id)
                     return (
@@ -496,7 +505,11 @@ class HierarchicalSessionStore(DefaultSessionStore):
         self, session: ExtendedSessionData, *, apply_retention: bool = True
     ) -> bool:
         """Save extended session to disk."""
-        filepath = self._get_session_path(session.session_id)
+        try:
+            filepath = self._get_session_path(session.session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save session {session.session_id}: {exc}")
+            return False
         session.updated_at = datetime.now(timezone.utc).isoformat()
         
         # Match the inherited retention policy, including non-destructive
@@ -794,6 +807,7 @@ class HierarchicalSessionStore(DefaultSessionStore):
             captured = DefaultSessionStore._load_session_from_disk(
                 self, session_id, self._get_session_path(session_id)
             )
+            self._fold_spill(session_id, captured)  # as ``session`` already has them
             snapshot.message_index = (
                 len(captured.messages) - 1 if captured.messages else -1
             )

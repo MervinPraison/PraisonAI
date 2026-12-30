@@ -9,11 +9,11 @@ import OpenAI from 'openai';
 import { OpenAIFetchClient, type OpenAIFetchOptions } from '../../../src/llm/openai-fetch';
 import { createChat } from '../../../src/llm/chat-request';
 import { BaseLLM } from '../../../src/llm';
+import { alarm, sleep, until } from '../../helpers/wait';
 
 jest.unmock('openai');
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => unknown;
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 const json = (body: unknown, status = 200, headers = {}): Handler => (_req, res) => {
   res.writeHead(status, { 'content-type': 'application/json', 'x-request-id': 'req_1', ...headers });
@@ -39,12 +39,10 @@ const inBytes = (text: string) => [...Buffer.from(text)].flatMap((byte) => [Buff
 
 let handler: Handler;
 let last: any;
-let closed: Promise<unknown> | undefined;
 const server = http.createServer(async (req, res) => {
   const seen: any = { method: req.method, url: req.url, headers: req.headers, body: '' };
   last = seen;
   res.on('close', () => { seen.dropped = !res.writableEnded; });
-  closed = new Promise((done) => res.on('close', done));
   for await (const part of req) seen.body += part;
   handler(req, res);
 });
@@ -66,33 +64,39 @@ interface Case {
   client?: OpenAIFetchOptions;
   request?: object;
   stream?: boolean;
-  /** Abort after this many ms; 0 aborts before the request. */
-  abort?: number;
+  /** When to abort: before the request, when the server has it, or while the answer is being read. */
+  abort?: 'before' | 'asked' | 'reading';
   /** Stop reading after this many chunks. */
   leave?: number;
 }
 
-async function outcome(Client: any, test: Case): Promise<any> {
-  last = closed = undefined;
-  handler = test.answer ?? (() => {});
+async function outcome(Client: any, test: Case, whenAsked?: () => unknown): Promise<any> {
+  last = undefined;
   const controller = new AbortController();
+  handler = (req, res) => {
+    whenAsked?.();
+    if (test.abort === 'asked') controller.abort();
+    return test.answer?.(req, res);
+  };
   const result: any = {};
   try {
     const client = new Client({ apiKey: 'k', baseURL, maxRetries: 0, ...test.client });
-    if (test.abort === 0) controller.abort();
-    else if (test.abort) setTimeout(() => controller.abort(), test.abort);
+    if (test.abort === 'before') controller.abort();
     const params = { model: 'm', messages: [{ role: 'user', content: 'é' }], left_out: undefined, ...(test.stream && { stream: true }) };
     const answer = await client.chat.completions.create(params, { ...test.request, ...(test.abort !== undefined && { signal: controller.signal }) });
     if (test.stream) {
       result.chunks = [];
-      for await (const each of answer) if (result.chunks.push(each) === test.leave) break;
+      for await (const each of answer) {
+        if (result.chunks.push(each) === test.leave) break;
+        if (test.abort === 'reading') controller.abort();
+      }
       // How far it came before the abort is a matter of time.
       if (test.abort) result.chunks = 'some';
     } else Object.assign(result, { answer, requestID: answer?._request_id });
   } catch (error) {
     result.error = describeError(error);
   }
-  if (last?.dropped === undefined) await Promise.race([sleep(40), ...(closed ? [closed] : [])]);
+  if (last) await until(() => last.dropped !== undefined, 'the end of the request');
   if (last) {
     const headers = Object.entries(last.headers).filter(([name]) => name !== 'user-agent' && !name.startsWith('x-stainless'));
     result.request = { ...last, headers: Object.fromEntries(headers.sort()) };
@@ -119,8 +123,8 @@ const cases: Record<string, Case> = {
   'a connection that breaks before the answer': { answer: (req) => req.socket.destroy() },
   'a connection that breaks inside the answer': { answer: async (_req, res) => { json('')(_req, Object.assign(res, { end: () => res.write('{"a"') }) as any); await sleep(10); res.destroy(); } },
   'a server that is not there': { client: { baseURL: 'http://127.0.0.1:1/v1' } },
-  'a cancel before the request': { abort: 0 },
-  'a cancel before the answer': { abort: 30 },
+  'a cancel before the request': { abort: 'before' },
+  'a cancel before the answer': { abort: 'asked' },
   'a fetch that throws a string': { client: { fetch: async () => { throw 'native error'; } } },
   'a stream': { stream: true, answer: events(`${chunk('a')}\n\n${chunk('b', 'stop')}\n\n`, DONE) },
   'a stream byte by byte': { stream: true, answer: events(...inBytes(`${chunk('€ 😀')}\n\n${DONE}`)) },
@@ -136,7 +140,7 @@ const cases: Record<string, Case> = {
   'an empty stream': { stream: true, answer: events() },
   'a refused stream': { stream: true, answer: fail(429, { message: 'slow down' }, { 'retry-after': '1' }) },
   'a stream left early': { stream: true, answer: events(...slowly), leave: 2 },
-  'a cancelled stream': { stream: true, answer: events(...slowly), abort: 60 },
+  'a cancelled stream': { stream: true, answer: events(...slowly), abort: 'reading' },
 };
 
 it.each(Object.entries(cases))('%s: the same as with the package', async (_name, test) => {
@@ -173,7 +177,8 @@ it.each([['server_error', 'InternalServerError', 500], [429, 'RateLimitError', 4
 
 // Not compared: the package tells a timeout by `instanceof Error`, which jest's sandbox breaks.
 it.each([{ client: { timeout: 40 } }, { request: { timeout: 40 } }])('gives up after a timeout (%j)', async (test) => {
-  const { error, request } = await outcome(OpenAIFetchClient, test);
+  const time = alarm(40);
+  const { error, request } = await outcome(OpenAIFetchClient, test, () => time.ring()).finally(time.restore);
   expect(error).toMatchObject({ kind: 'APIConnectionTimeoutError', isAPIError: true, message: expect.stringMatching(/^Request timed out\..*raise the timeout/) });
   expect(request.dropped).toBe(true);
 });
@@ -208,7 +213,7 @@ it('uses one connection for answers and finished streams, and leaves nothing on 
     handler = stream ? events(`${chunk('a', 'stop')}\n\n`, DONE) : json({ choices: [] });
     const answer: any = await createChat(client, { model: 'm', messages: [], stream } as any, { signal });
     if (stream) for await (const _ of answer);
-    await sleep(5);
+    await sleep(50); // the connection is free once the client has seen the end of the answer
   }
   await new Promise((done) => { fresh.close(done); fresh.closeAllConnections(); });
   expect(ports.size).toBe(1);

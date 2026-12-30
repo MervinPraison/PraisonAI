@@ -2463,16 +2463,16 @@ class AgentFlow:
             _cache_key = None
             if _step_cache is not None:
                 from .step_cache import _read_step_cache, _step_cache_keys
-                if step.handler:
-                    cache_keys = _step_cache_keys(
-                        step, context.previous_result, context.input, context.variables, linear=True
-                    )
-                else:
-                    # Agent prompts and attachments consume workflow inputs,
-                    # not the handler context prepared by lifecycle hooks.
-                    cache_keys = _step_cache_keys(step, previous_output, input, all_variables, linear=True)
-                _cache_key = cache_keys[0]
                 try:
+                    if step.handler:
+                        cache_keys = _step_cache_keys(
+                            step, context.previous_result, context.input, context.variables, linear=True
+                        )
+                    else:
+                        # Agent prompts and attachments consume workflow inputs,
+                        # not the handler context prepared by lifecycle hooks.
+                        cache_keys = _step_cache_keys(step, previous_output, input, all_variables, linear=True)
+                    _cache_key = cache_keys[0]
                     _cached = _read_step_cache(_step_cache, cache_keys, step, linear=True)
                 except Exception:
                     _cached = None
@@ -2530,6 +2530,7 @@ class AgentFlow:
             cached_variable_updates = {} if _cache_key is not None else None
             # Variables this step set (StepResult.variables), for replay's step_end.
             step_variable_updates: Dict[str, Any] = {}
+            action_agent = None  # one for all attempts, so a retry knows what the last one did
             
             while retry_count <= max_retries:
                 step_error = None
@@ -2606,7 +2607,8 @@ class AgentFlow:
                             
                     elif step.action:
                         # Action with agent_config - create temporary agent
-                        temp_agent = self._action_agent(step, model)
+                        if action_agent is None:
+                            action_agent = self._action_agent(step, model)
                         # Substitute variables in action
                         action = self._render_template(step.action, all_variables, previous_output, input)
                         
@@ -2617,7 +2619,7 @@ class AgentFlow:
                         if validation_feedback:
                             action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
                         
-                        output = _step_chat(temp_agent, action, stream=stream, **self._step_output_kwargs(step))
+                        output = _step_chat(action_agent, action, stream=stream, **self._step_output_kwargs(step))
                         
                         # Parse JSON output if output_json was requested
                         step_output_json, _ = _step_output_schema(step)
@@ -3806,7 +3808,8 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         
         normalized = self._normalize_single_step(step, index, position)
 
-        state = {"stop": False}
+        # One agent for all attempts, so a retry knows what the last one did.
+        state = {"stop": False, "action_agent": None}
 
         def _run_body(validation_feedback: Optional[str]) -> Any:
             """Execute the step body once; used by the shared policy wrapper."""
@@ -3860,14 +3863,15 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                     out = _parse_json_output(out, normalized.name)
                 return out
             elif normalized.action:
-                temp_agent = self._action_agent(normalized, model)
+                if state["action_agent"] is None:
+                    state["action_agent"] = self._action_agent(normalized, model)
                 action = self._render_template(normalized.action, all_variables, previous_output, input)
                 if self.reasoning:
                     action = f"Think step by step and reason through this task:\n\n{action}"
                 if validation_feedback:
                     action = f"{action}\n\nPrevious attempt feedback: {validation_feedback}"
 
-                out = _step_chat(temp_agent, action, stream=stream, **self._step_output_kwargs(normalized))
+                out = _step_chat(state["action_agent"], action, stream=stream, **self._step_output_kwargs(normalized))
                 step_output_json, _ = _step_output_schema(normalized)
                 if step_output_json and out and isinstance(out, str):
                     out = _parse_json_output(out, normalized.name)
@@ -5757,8 +5761,9 @@ def _with_step_cache(cache, step, key_args, run_uncached, *, verbose=False, on_h
     if cache is None:
         return run_uncached()
     from .step_cache import _read_step_cache, _step_cache_keys
-    keys = _step_cache_keys(step, *key_args)
+    keys = None
     try:
+        keys = _step_cache_keys(step, *key_args)
         hit = _read_step_cache(cache, keys, step)
     except Exception:
         hit = None
@@ -5771,7 +5776,7 @@ def _with_step_cache(cache, step, key_args, run_uncached, *, verbose=False, on_h
         # Copy: a caller mutating a returned result must not edit the cache.
         return dict(hit)
     result = run_uncached()
-    if isinstance(result, dict) and not result.get("error"):
+    if keys is not None and isinstance(result, dict) and not result.get("error"):
         try:
             cache.set(keys[0], copy.deepcopy(result))
         except Exception:
@@ -6166,6 +6171,7 @@ class WorkflowManager:
                 file_path,
             )
             return None
+        from ..config.trust import check_file_model_addresses
         try:
             content = file_path.read_text(encoding="utf-8")
             frontmatter, body = self._parse_frontmatter(content)
@@ -6186,6 +6192,11 @@ class WorkflowManager:
             default_agent_config = frontmatter.get("default_agent_config")
             
             steps = self._parse_steps(body)
+            try:
+                check_file_model_addresses({**frontmatter, "steps": [step.agent_config for step in steps]})
+            except ValueError as e:
+                logger.error("Not loading workflow file '%s': %s", file_path, e)
+                return None
             
             # Build consolidated planning config if needed
             planning_config = None

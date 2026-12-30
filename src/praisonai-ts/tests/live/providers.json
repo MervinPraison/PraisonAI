@@ -1,0 +1,28 @@
+{
+  "about": "The cheapest current model of each provider that the live tests ask, and its price in US dollars for a million tokens. Look the prices up again when a model changes.",
+  "checked": "2026-12-26",
+  "openai": {
+    "label": "OpenAI",
+    "model": "gpt-6-luna",
+    "keys": ["OPENAI_API_KEY"],
+    "host": "api.openai.com",
+    "price": { "input": 0.1, "output": 0.5, "cacheWrite": 0.25 },
+    "source": "https://developers.openai.com/api/docs/pricing"
+  },
+  "anthropic": {
+    "label": "Claude",
+    "model": "claude-haiku-5-5",
+    "keys": ["ANTHROPIC_API_KEY"],
+    "host": "api.anthropic.com",
+    "price": { "input": 0.1, "output": 0.5, "cacheWrite": 0.2 },
+    "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+  },
+  "google": {
+    "label": "Gemini",
+    "model": "gemini-3.5-flash-lite",
+    "keys": ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
+    "host": "generativelanguage.googleapis.com",
+    "price": { "input": 0.3, "output": 2.5, "cacheWrite": 0.3 },
+    "source": "https://ai.google.dev/gemini-api/docs/pricing"
+  }
+}

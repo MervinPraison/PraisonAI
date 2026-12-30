@@ -9,6 +9,8 @@ Python 3.13. See issue #3110.
 import asyncio
 import io
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 
 class _FakeStdin:
@@ -60,6 +62,37 @@ def test_stdio_transport_processes_message(monkeypatch):
     response = json.loads(line)
     assert response["id"] == 1
     assert response["result"] == {"ok": True}
+
+
+def test_stdio_transport_reads_while_the_default_pool_is_full(monkeypatch):
+    """Tools running as tasks in worker threads do not stop message reading."""
+    from praisonai_mcp.mcp_server.transports.stdio import StdioTransport
+
+    gate = threading.Event()
+    released = []
+
+    class _BusyServer(_FakeServer):
+        async def handle_message(self, message):
+            loop = asyncio.get_running_loop()
+            if message["id"] == 1:
+                loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+                self.work = loop.run_in_executor(None, gate.wait, 3)
+            else:
+                gate.set()
+                released.append(await self.work)
+            return await super().handle_message(message)
+
+    lines = b'{"jsonrpc": "2.0", "id": 1}\n{"jsonrpc": "2.0", "id": 2}\n'
+    monkeypatch.setattr("sys.stdin", _FakeStdin(lines))
+
+    class _FakeStdout:
+        buffer = io.BytesIO()
+
+    monkeypatch.setattr("sys.stdout", _FakeStdout())
+
+    asyncio.run(asyncio.wait_for(StdioTransport(_BusyServer()).run(), timeout=10))
+
+    assert released == [True]
 
 
 def test_stdio_transport_reports_parse_error(monkeypatch):

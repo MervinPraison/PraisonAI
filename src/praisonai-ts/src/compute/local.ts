@@ -16,6 +16,7 @@ import {
   ExecResult,
   prepareInstance,
 } from './types';
+import { killTree } from '../utils/kill-tree';
 import { nodeBuiltin } from '../utils/node-builtin';
 import { timerDelay } from '../utils/timers';
 
@@ -96,15 +97,15 @@ export class LocalCompute implements ComputeProvider {
       // `spawn` with a shell and `detached`, NOT `exec`: exec's own `timeout`
       // (and exec + detached) kill only the shell, leaving any children it
       // spawned alive -- a sandbox that reports "stopped" while work continues
-      // is worse than none. A detached shell leads its own process group, so we
-      // can signal the whole group and terminate descendants too. On win32 there
-      // is no group; we fall back to killing the shell.
-      const shell = isPosix ? '/bin/sh' : (process.env.ComSpec || 'cmd.exe');
-      const shellArgs = isPosix ? ['-c', command] : ['/d', '/s', '/c', command];
-      const child = spawn(shell, shellArgs, {
+      // is worse than none. A detached shell leads its own process group, which
+      // killTree() ends as a whole. `shell: true` is /bin/sh, or cmd.exe on
+      // Windows, and there it also keeps the quotes of the command as they are.
+      const child = spawn(command, {
+        shell: true,
         cwd: config.workdir ?? instance.metadata?.workdir,
         env: config.env ? { ...process.env, ...config.env } : process.env,
         detached: isPosix,
+        windowsHide: true,
       });
 
       const capture = (chunk: Buffer, sink: 'out' | 'err') => {
@@ -118,26 +119,12 @@ export class LocalCompute implements ComputeProvider {
       child.stdout?.on('data', (c: Buffer) => capture(c, 'out'));
       child.stderr?.on('data', (c: Buffer) => capture(c, 'err'));
 
-      // Kill the process GROUP, not just the shell, so descendants do not
-      // outlive the timeout. `-pid` addresses the group led by the detached
-      // shell; on win32 (no group) fall back to the shell's own pid.
-      const killTree = (signal: NodeJS.Signals) => {
-        try {
-          if (isPosix && typeof child.pid === 'number') {
-            process.kill(-child.pid, signal);
-          } else {
-            child.kill?.(signal);
-          }
-        } catch {
-          // Already gone, or no permission -- nothing left to terminate here.
-        }
-      };
-
       const timer = setTimeout(() => {
         timedOut = true;
-        killTree('SIGTERM');
+        killTree(child, spawn, 'SIGTERM');
         // A shell that ignores SIGTERM still has to go: escalate shortly after.
-        setTimeout(() => killTree('SIGKILL'), 2000).unref?.();
+        // On Windows the first call has ended it, and its id may be another program's by then.
+        if (isPosix) setTimeout(() => killTree(child, spawn), 2000).unref?.();
       }, timerDelay(timeoutMs));
       timer.unref?.();
 

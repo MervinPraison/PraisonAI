@@ -16,18 +16,9 @@ import {
   reservedClosedPort,
   MinimalWsServer,
 } from '../../helpers/minimal-ws-server';
+import { until } from '../../helpers/wait';
 
-const QUIET = { verbose: false, connectTimeoutMs: 2000 } as const;
-
-/** Wait until `predicate` holds, or fail loudly after `timeoutMs`. */
-async function waitFor(predicate: () => boolean, timeoutMs = 3000, label = 'condition'): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-  throw new Error(`Timed out waiting for ${label}`);
-}
+const QUIET = { verbose: false, connectTimeoutMs: 20_000 } as const;
 
 describe('RealtimeAgent - real WebSocket connection', () => {
   let server: MinimalWsServer | null = null;
@@ -101,7 +92,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
       // CONTROL: when the server does send it, the handler fires.
       const connection = await server.nextConnection();
       connection.send({ type: 'session.created', session: { id: 'sess_123' } });
-      await waitFor(() => seen.length === 1, 3000, 'server-sent session.created');
+      await until(() => seen.length === 1, 'server-sent session.created');
       expect(seen).toEqual(['session.created']);
 
       await agent.disconnect();
@@ -146,7 +137,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
 
       await agent.connect();
       const connection = await server.nextConnection();
-      await waitFor(() => connection.received.length >= 1, 3000, 'session.update');
+      await until(() => connection.received.length >= 1, 'session.update');
 
       expect(connection.received[0]).toMatchObject({
         type: 'session.update',
@@ -183,7 +174,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
 
       await agent.connect();
       const connection = await server.nextConnection();
-      await waitFor(() => connection.received.length >= 1, 3000, 'beta session.update');
+      await until(() => connection.received.length >= 1, 'beta session.update');
 
       expect(connection.headers['authorization']).toBe('Bearer sk-beta');
       expect(connection.headers['openai-beta']).toBe('realtime=v1');
@@ -217,7 +208,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
       connection.send({ type: 'response.text.delta', delta: 'lo' });
       connection.send({ type: 'rate_limits.updated', rate_limits: [{ name: 'requests' }] });
 
-      await waitFor(() => all.length === 3, 3000, 'three server events');
+      await until(() => all.length === 3, 'three server events');
       expect(all.map((e) => e.type)).toEqual([
         'response.text.delta',
         'response.text.delta',
@@ -243,7 +234,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
         delta: Buffer.from([0x01, 0x02, 0xfe]).toString('base64'),
       });
 
-      await waitFor(() => chunks.length === 1, 3000, 'audio delta');
+      await until(() => chunks.length === 1, 'audio delta');
       expect(Array.from(chunks[0])).toEqual([0x01, 0x02, 0xfe]);
 
       // GA event names also invoke onAudio and onMessage callbacks.
@@ -254,7 +245,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
         delta: Buffer.from([0x03, 0x04]).toString('base64'),
       });
       connection.send({ type: 'response.output_text.delta', delta: 'GA text' });
-      await waitFor(() => chunks.length === 2 && texts.length === 1, 3000, 'GA deltas');
+      await until(() => chunks.length === 2 && texts.length === 1, 'GA deltas');
       expect(Array.from(chunks[1])).toEqual([0x03, 0x04]);
       expect(texts).toEqual(['GA text']);
 
@@ -277,7 +268,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
       const connection = await server.nextConnection();
       connection.send({ type: 'response.text.delta', delta: 'ok' });
 
-      await waitFor(() => all.length === 1, 3000, 'wildcard emit after a throwing handler');
+      await until(() => all.length === 1, 'wildcard emit after a throwing handler');
       expect(reached).toEqual(['ok']); // later handler still ran
       expect(all[0].data).toEqual({ type: 'response.text.delta', delta: 'ok' });
 
@@ -297,7 +288,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
       expect(errors).toHaveLength(0); // control
       connection.send({ type: 'error', error: { message: 'invalid_request_error' } });
 
-      await waitFor(() => errors.length === 1, 3000, 'error event');
+      await until(() => errors.length === 1, 'error event');
       expect(errors[0].message).toContain('invalid_request_error');
 
       await agent.disconnect();
@@ -331,7 +322,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
       agent.clearAudio();
       await agent.sendText('hello there');
 
-      await waitFor(() => connection.received.length >= 6, 3000, 'six client frames');
+      await until(() => connection.received.length >= 6, 'six client frames');
       const types = connection.received.map((event: any) => event.type);
       expect(types).toEqual([
         'session.update',
@@ -377,7 +368,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
 
       await agent.disconnect();
       expect(agent.isConnected()).toBe(false);
-      await waitFor(() => connection.closed, 3000, 'server-side close');
+      await until(() => connection.closed, 'server-side close');
     });
 
     it('a server-initiated close flips isConnected() to false', async () => {
@@ -389,7 +380,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
       const connection = await server.nextConnection();
       connection.close(1001);
 
-      await waitFor(() => !agent.isConnected(), 3000, 'client to notice the close');
+      await until(() => !agent.isConnected(), 'client to notice the close');
     });
 
     it.each([[1011, 1], [1001, 0]])('a close with code %i reaches onError() %i times', async (code, times) => {
@@ -400,7 +391,7 @@ describe('RealtimeAgent - real WebSocket connection', () => {
 
       await agent.connect();
       (await server.nextConnection()).close(code);
-      await waitFor(() => !agent.isConnected(), 3000, 'client to notice the close');
+      await until(() => !agent.isConnected(), 'client to notice the close');
 
       expect(errors).toHaveLength(times);
       if (times) expect(errors[0]).toContain(`close code ${code}`);

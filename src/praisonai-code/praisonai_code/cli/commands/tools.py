@@ -333,11 +333,12 @@ def tools_search(
 def _print_catalogue(entries, title: str) -> None:
     """Render official catalogue entries with their install requirement."""
     table = Table(title=title, show_header=True, header_style="bold cyan")
-    table.add_column("Name", style="green")
-    table.add_column("Install", style="blue")
+    table.add_column("Name", style="green", no_wrap=True)
+    table.add_column("Install", style="blue", no_wrap=True)
+    table.add_column("Trust", no_wrap=True)
     table.add_column("Summary", style="dim")
     for e in entries:
-        table.add_row(escape(e.name), escape(e.requirement), escape(e.summary))
+        table.add_row(escape(e.name), escape(e.requirement), e.trust, escape(e.summary))
     console.print(table)
 
 
@@ -360,6 +361,7 @@ def tools_install(
         console.print("[dim]Run 'praisonai tools search <query>', or 'praisonai tools add <package>'.[/dim]")
         raise typer.Exit(1)
     console.print(f"{entry.name} -> {entry.requirement}", markup=False)
+    console.print(f"Trust: {entry.trust}")
     if dry_run:
         return
     _run_installer(entry.requirement, upgrade=upgrade, global_env=global_env)

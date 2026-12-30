@@ -18,7 +18,7 @@ contractCase('Text arrives while the model is still writing', async ({ serve, ag
         firstRead.open();
       }
     })();
-    const result = await outcome(reading, 2000);
+    const result = await outcome(reading);
     firstRead.open();
     expect({ path, status: result.status, seen }).toEqual({ path, status: 'resolved', seen: ['one ', 'two'] });
   }

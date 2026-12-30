@@ -702,16 +702,28 @@ class GatewayApiEndpoints:
             }
         }
 
-    def _cut_turn(self, exc: InterruptedError, idem_key, body, response_id: str):
-        """Answer a turn that a limit or a cancel cut.
+    def _failed_turn(self, exc: Exception, agent_id: str, idem_key, body, response_id: str):
+        """Answer a turn that a limit or a cancel cut, or whose model call failed.
 
-        Its tools may have run, so the key keeps this answer and OpenAI clients
-        are told not to send the request again by themselves.
+        The key keeps this answer if tools may have run. OpenAI clients send the
+        request again by themselves only if that can help.
         """
         from starlette.responses import JSONResponse
 
-        obj, headers = self._turn_error(exc), {"x-should-retry": "false"}
-        self._idem_record(idem_key, body, response_id, obj, 500, headers)
+        from ..bots._turn_outcome import may_repeat
+        from .server import _turn_error_payload
+
+        logger.exception("Turn of agent %s failed", agent_id)
+        obj = self._turn_error(exc)
+        failure = _turn_error_payload(exc)
+        wait, headers = failure["retry_after_seconds"], {}
+        if wait:
+            headers["Retry-After"] = str(wait)
+        if not failure["retryable"] or (wait or 0) > 60:  # many ignore a longer Retry-After and ask at once
+            headers["x-should-retry"] = "false"
+        self._idem_record(idem_key, body, response_id, obj, 500, headers)  # also for a request that waits
+        if may_repeat(exc):
+            self._idem_release(idem_key)
         return JSONResponse(obj, status_code=500, headers=headers)
 
     def _no_agent_error(self, requested: Optional[str]):
@@ -785,8 +797,8 @@ class GatewayApiEndpoints:
 
         try:
             reply, usage = await self._dispatch(session, agent, content)
-        except InterruptedError as exc:
-            return self._cut_turn(exc, idem_key, body, completion_id)
+        except Exception as exc:
+            return self._failed_turn(exc, agent_id, idem_key, body, completion_id)
         except BaseException:
             self._idem_release(idem_key)
             raise
@@ -967,8 +979,8 @@ class GatewayApiEndpoints:
 
         try:
             reply, usage = await self._dispatch(session, agent, content)
-        except InterruptedError as exc:
-            return self._cut_turn(exc, idem_key, body, "resp-" + uuid.uuid4().hex)
+        except Exception as exc:
+            return self._failed_turn(exc, agent_id, idem_key, body, "resp-" + uuid.uuid4().hex)
         except BaseException:
             self._idem_release(idem_key)
             raise
@@ -1149,7 +1161,8 @@ class GatewayApiEndpoints:
                     entry["status"] = "cancelled"
                     return
                 entry["status"] = "failed"
-                entry["error"] = str(exc)
+                logger.exception("Background turn of agent %s failed", agent_id)
+                entry["error"] = self._turn_error(exc)["error"]["message"]
             finally:
                 _refresh_idem()
 
@@ -1338,11 +1351,16 @@ class GatewayApiEndpoints:
                 return err(-32602, f"Unknown agent/tool: {name}")
             content = str(arguments.get("message", ""))
             session = self._session_for(agent_id, self._caller_key(request))
-            reply, _usage = await self._dispatch(session, agent, content)
+            failed = False
+            try:
+                reply, _usage = await self._dispatch(session, agent, content)
+            except Exception as exc:
+                logger.exception("Turn of agent %s failed", agent_id)
+                failed, reply = True, self._turn_error(exc)["error"]["message"]
             return ok(
                 {
                     "content": [{"type": "text", "text": reply}],
-                    "isError": False,
+                    "isError": failed,
                 }
             )
 

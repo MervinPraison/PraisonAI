@@ -191,14 +191,43 @@ def _parse_media(message: str) -> tuple[str, Optional[List[str]]]:
         return message, None
 
     media: List[str] = []
-    remaining = message
-    for m in _MEDIA_RE.finditer(message):
-        path = m.group(1).strip()
-        if path:
-            media.append(path)
-        remaining = remaining.replace(m.group(0), "", 1)
+    lines: List[str] = []
+    after_removed = False  # the previous line was a directive-only line
+    for line in message.split("\n"):
+        if "MEDIA:" not in line:
+            # A blank line right after a removed directive line that already
+            # sits below a blank line would leave a double gap: skip it.
+            if after_removed and not line.strip() and (not lines or not lines[-1].strip()):
+                continue
+            after_removed = False
+            lines.append(line)
+            continue
+        for m in _MEDIA_RE.finditer(line):
+            path = m.group(1).strip()
+            if path:
+                media.append(path)
+        # Only tidy the whitespace the removed directive leaves behind; other
+        # lines keep their line breaks and indentation.
+        cleaned = " ".join(_MEDIA_RE.sub("", line).split())
+        if cleaned:
+            lines.append(cleaned + ("\r" if line.endswith("\r") else ""))
+            after_removed = False
+        else:
+            after_removed = True
 
-    text = " ".join(remaining.split()).strip()
+    # Drop blank lines at the ends; text lines are left as they are.
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+    start = 0
+    while start < end and not lines[start].strip():
+        start += 1
+    lines = lines[start:end]
+    # With CRLF input the split leaves the "\r" of the dropped line ending on
+    # the last kept line; remove it so the text doesn't end in a bare "\r".
+    if lines and lines[-1].endswith("\r"):
+        lines[-1] = lines[-1][:-1]
+    text = "\n".join(lines)
     return text, (media or None)
 
 

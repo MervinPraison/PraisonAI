@@ -110,14 +110,19 @@ class AckReactor:
         """Derive addressing context from a ``BotMessage`` and gate the ack.
 
         Direct-vs-group is read from ``message.channel.channel_type``; a
-        mention/reply is either passed explicitly by the adapter or inferred
+        mention/reply is either passed explicitly by the adapter, noted on the
+        message as ``_addresses_bot`` by a shared inbound pipeline, or inferred
         from ``message.reply_to``. Ambient == a group message that neither
         mentions nor replies the bot.
         """
         channel = getattr(message, "channel", None)
         channel_type = getattr(channel, "channel_type", "") if channel else ""
         is_direct = str(channel_type).lower() in ("dm", "private", "direct", "")
-        mentioned = bool(is_mention) or bool(getattr(message, "reply_to", None))
+        mentioned = bool(
+            is_mention
+            or getattr(message, "_addresses_bot", False)
+            or getattr(message, "reply_to", None)
+        )
         is_ambient = not is_direct and not mentioned
         return self.should_ack(
             is_direct=is_direct, is_mention=mentioned, is_ambient=is_ambient

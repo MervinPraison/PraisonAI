@@ -1,6 +1,7 @@
 """Direct CDP startup must select the right target before the first decision."""
 import asyncio
 import json
+from itertools import count
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -413,6 +414,36 @@ def test_extension_launch_preserves_timeout_and_error_codes(launch, monkeypatch,
     else:
         assert ("Timeout after" if timeout == 0 else "bridge failed") in result.output
         fallback.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("engine", "code", "reason"), [
+    ("extension", 2, "Update the extension or use --engine cdp"),
+    ("auto", 0, "Using CDP mode (extension incompatible"),
+])
+def test_launch_does_not_use_an_incompatible_extension(launch, monkeypatch, engine, code, reason):
+    args, process = launch
+    args[args.index("cdp")] = engine
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    # Each look at the clock is 10 seconds later, so the 30 second wait ends at once.
+    monkeypatch.setattr("asyncio.get_event_loop", lambda clock=count(0, 10): MagicMock(time=lambda: next(clock)))
+    client = MagicMock()
+    session = client.return_value.__aenter__.return_value = MagicMock()
+    response = session.get.return_value.__aenter__.return_value
+    response.status = 200
+    response.json = AsyncMock(return_value={
+        "connections": 1, "extension_connections": 1, "extensions": [{"compatibility": "incompatible"}],
+    })
+    monkeypatch.setattr("aiohttp.ClientSession", client)
+    extension_run = AsyncMock()
+    monkeypatch.setattr("praisonai_browser.server.run_browser_agent_with_progress", extension_run)
+    fallback = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(cdp_agent, "run_cdp_only", fallback)
+    result = CliRunner().invoke(app, [*args, "inspect"])
+    process.terminate.assert_called_once()
+    assert result.exit_code == code, result.output
+    assert reason in " ".join(result.output.split())
+    extension_run.assert_not_awaited()
+    assert fallback.await_count == (1 if engine == "auto" else 0)
 
 
 def test_interactive_launch_uses_chosen_tab(chrome, launch, monkeypatch):

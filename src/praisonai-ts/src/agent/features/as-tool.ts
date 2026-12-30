@@ -1,6 +1,7 @@
 /** `agent.asTool()`: one agent as a tool of another (Python parity: `Agent.as_tool`). */
 import { Handoff, defaultHandoffToolName } from '../handoff';
 import type { ToolContext } from '../../tools/decorator';
+import { agentsAsTools } from '../loop/tool-objects';
 
 /** What `agent.asTool()` returns: put it in the `tools` of another agent. */
 export interface AgentAsTool {
@@ -18,7 +19,7 @@ export function agentAsTool(agent: { name: string }, description?: string, toolN
     description: description || `Invoke ${agent.name} to complete a subtask and return the result`,
     contextPolicy: 'none',
   });
-  return {
+  const tool: AgentAsTool = {
     name: call.name,
     description: call.description,
     parameters: {
@@ -34,4 +35,6 @@ export function agentAsTool(agent: { name: string }, description?: string, toolN
       madeByModel: true,
     })).response,
   };
+  agentsAsTools.set(tool, agent);
+  return tool;
 }

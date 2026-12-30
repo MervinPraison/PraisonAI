@@ -10,6 +10,7 @@ import { WebSocketGateway } from '../../../src/gateway/server';
 import { PairingStore } from '../../../src/bots/pairing';
 import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { startPlatformApi } from '../../helpers/platform-api';
+import { until } from '../../helpers/wait';
 
 let model: ModelServer;
 let gateway: WebSocketGateway;
@@ -20,12 +21,6 @@ const connect = async (options: any = {}) => {
   clients.push(client);
   await client.connect();
   return client;
-};
-const until = async (done: () => unknown) => {
-  for (const end = Date.now() + 3000; !done();) {
-    if (Date.now() > end) throw new Error('timed out');
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
 };
 /** What a client that is not ours sees. */
 const raw = (url: string, options: any, ...frames: unknown[]) => new Promise<{ frames: any[]; code: number }>((resolve) => {
@@ -392,4 +387,16 @@ describe('what must not wait for ever', () => {
     const { frames } = await raw(gateway.url, {}, { type: 'message', content: 'hi', request_id: 'r1' }, { type: 'ping' });
     expect(frames[0]).toEqual({ type: 'error', message: 'Not joined to any session', request_id: 'r1' });
   });
+});
+
+it('runs without a bot that refuses the first agent', async () => {
+  const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  const helper = makeAgent({ tools: [{ name: 'clock', description: 'The time', execute: async () => 'noon' }] });
+  const bot = new Bot('telegram', { token: 'T', apiUrl: 'http://127.0.0.1:1', autoApproveTools: false });
+  gateway = new WebSocketGateway({ port: 0, agents: { helper }, channels: [bot] });
+  await gateway.start();
+  expect(errors.mock.calls.flat().join(' ')).toMatch(/the telegram bot did not start.*autoApproveTools: false needs/s);
+  expect(gateway.health()).toMatchObject({ channels: { telegram: { running: false } } });
+  expect(await (await connect()).send('hi')).toBe('heard hi');
+  errors.mockRestore();
 });

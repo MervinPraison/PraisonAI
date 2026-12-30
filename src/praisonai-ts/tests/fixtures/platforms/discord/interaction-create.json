@@ -1,0 +1,121 @@
+{
+  "$source": "https://docs.discord.com/developers/interactions/receiving-and-responding#interaction-object",
+  "op": 0,
+  "s": 3,
+  "t": "INTERACTION_CREATE",
+  "d": {
+    "id": "1200000000000000800",
+    "application_id": "1100000000000000777",
+    "type": 3,
+    "token": "made-up-interaction-token",
+    "version": 1,
+    "data": {
+      "id": 2,
+      "component_type": 2,
+      "custom_id": "confirm"
+    },
+    "guild": {
+      "id": "1100000000000000900",
+      "locale": "en-US",
+      "features": []
+    },
+    "guild_id": "1100000000000000900",
+    "guild_locale": "en-US",
+    "channel": {
+      "id": "1100000000000000901",
+      "type": 0,
+      "name": "general",
+      "guild_id": "1100000000000000900",
+      "parent_id": null,
+      "position": 0,
+      "permissions": "2248473465835073",
+      "topic": null,
+      "nsfw": false,
+      "last_message_id": "1200000000000000005",
+      "rate_limit_per_user": 0,
+      "flags": 0
+    },
+    "channel_id": "1100000000000000901",
+    "member": {
+      "user": {
+        "id": "1100000000000000005",
+        "username": "ann.example",
+        "global_name": "Ann",
+        "discriminator": "0",
+        "avatar": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "public_flags": 0,
+        "avatar_decoration_data": null,
+        "collectibles": null,
+        "primary_guild": null
+      },
+      "permissions": "2248473465835073",
+      "nick": "Annie",
+      "avatar": null,
+      "banner": null,
+      "roles": [
+        "1100000000000000910"
+      ],
+      "joined_at": "2025-03-13T19:19:14.040000+00:00",
+      "premium_since": null,
+      "deaf": false,
+      "mute": false,
+      "flags": 0,
+      "pending": false,
+      "communication_disabled_until": null,
+      "avatar_decoration_data": null,
+      "collectibles": null
+    },
+    "message": {
+      "id": "1200000000000000005",
+      "channel_id": "1100000000000000901",
+      "author": {
+        "id": "1100000000000000777",
+        "username": "helper",
+        "global_name": null,
+        "discriminator": "4821",
+        "avatar": null,
+        "public_flags": 0,
+        "avatar_decoration_data": null,
+        "collectibles": null,
+        "primary_guild": null,
+        "bot": true
+      },
+      "content": "We open at nine.",
+      "timestamp": "2026-11-02T09:15:27.299000+00:00",
+      "edited_timestamp": null,
+      "tts": false,
+      "mention_everyone": false,
+      "mentions": [],
+      "mention_roles": [],
+      "attachments": [],
+      "embeds": [],
+      "components": [
+        {
+          "type": 1,
+          "id": 1,
+          "components": [
+            {
+              "type": 2,
+              "id": 2,
+              "style": 1,
+              "label": "Confirm",
+              "custom_id": "confirm"
+            }
+          ]
+        }
+      ],
+      "pinned": false,
+      "type": 0,
+      "flags": 0
+    },
+    "app_permissions": "2248473465835073",
+    "locale": "en-GB",
+    "entitlements": [],
+    "entitlement_sku_ids": [],
+    "authorizing_integration_owners": {
+      "0": "1100000000000000900"
+    },
+    "context": 0,
+    "attachment_size_limit": 10485760
+  }
+}

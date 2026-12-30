@@ -1,0 +1,80 @@
+# Does `praisonai/mobile` work on a phone?
+#
+# tests/unit/packaging/native-entry.test.ts runs the file for React Native in
+# Node. That cannot show what Hermes refuses to parse, what Metro does with the
+# package, or how React Native's own fetch, timers and AbortController behave.
+# So this packs the package, puts it into a new React Native app, makes the
+# release build and runs its checks on an Android emulator. The models are a
+# stand-in on the runner: no key, no cost. To run it by hand, or on a phone:
+# src/praisonai-ts/tests/runtimes/native-app/run.sh.
+#
+# Once a week it takes the newest React Native; else the version in run.sh, so
+# that a pull request does not fail over somebody else's release.
+name: praisonai-ts native
+
+on:
+  workflow_dispatch:
+    inputs:
+      react-native:
+        description: 'React Native version, or latest (empty: the one in run.sh)'
+        default: ''
+      api-level:
+        description: 'Android API level of the emulator'
+        default: '36'
+  schedule:
+    - cron: '17 4 * * 1'
+  pull_request:
+    paths:
+      - 'src/praisonai-ts/src/mobile.ts'
+      - 'src/praisonai-ts/scripts/native-entry.js'
+      - 'src/praisonai-ts/tests/runtimes/native-app/**'
+      - '.github/workflows/praisonai-ts-native.yml'
+
+concurrency:
+  group: praisonai-ts-native-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: android emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REACT_NATIVE: ${{ github.event_name == 'schedule' && 'latest' || inputs.react-native }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18'
+          cache: npm
+          cache-dependency-path: src/praisonai-ts/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install
+        working-directory: src/praisonai-ts
+        run: npm ci --no-audit --no-fund --legacy-peer-deps --ignore-scripts
+      # Before the emulator starts, which needs the same processors and memory.
+      - name: Build the app
+        run: bash src/praisonai-ts/tests/runtimes/native-app/run.sh build
+        env:
+          WORK: ${{ runner.temp }}/native-app
+      - name: Allow KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run the checks on the emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d  # v2.38.0
+        env:
+          WORK: ${{ runner.temp }}/native-app
+        with:
+          api-level: ${{ inputs.api-level || 36 }}
+          target: google_apis
+          arch: x86_64
+          ram-size: 4096M
+          script: bash src/praisonai-ts/tests/runtimes/native-app/run.sh test

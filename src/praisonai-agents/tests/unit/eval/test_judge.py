@@ -143,6 +143,31 @@ class TestJudgeClass:
         assert result.score == 8.0
         assert result.passed is True
 
+    @patch('praisonaiagents.eval.judge.Judge._get_litellm')
+    def test_expected_and_criteria_both_reach_the_model(self, mock_litellm):
+        """Criteria given next to an expected output must be judged too."""
+        from praisonaiagents.eval import Judge
+
+        completion = mock_litellm.return_value.completion
+        completion.return_value.choices[0].message.content = "SCORE: 2\nREASONING: Too long"
+
+        for judge, criteria in (
+            (Judge(), "Exactly one word"),
+            (Judge(criteria="Exactly one word"), None),
+        ):
+            judge.run(output="It is Paris.", expected="Paris", criteria=criteria)
+            prompt = completion.call_args.kwargs["messages"][0]["content"]
+            assert "EXPECTED OUTPUT:\nParis\n" in prompt
+            assert "Exactly one word" in prompt
+
+    def test_expected_alone_adds_no_criteria_section(self):
+        """The plain accuracy prompt keeps its wording."""
+        from praisonaiagents.eval import Judge
+
+        prompt = Judge()._build_judge_prompt("4", expected="4")
+        assert "EXPECTED OUTPUT:\n4\n\nACTUAL OUTPUT:\n4\n" in prompt
+        assert "CRITERIA" not in prompt
+
 
 class TestJudgeRegistry:
     """Test judge registry functions."""

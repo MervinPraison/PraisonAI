@@ -1,8 +1,8 @@
 """Regression tests for CLI backend robustness fixes.
 
 Covers:
-- timeout is returned as a ``CliBackendResult`` error, not raised (all four)
-- ``CalledProcessError`` stderr text reaches the error message (codex/gemini/grok)
+- timeout is returned as a ``CliBackendResult`` error, not raised (all backends)
+- ``CalledProcessError`` stderr text reaches the error message (atomcode/codex/gemini/grok)
 - codex resume subcommand order: ``codex exec resume <id> ...``
 - codex system prompt is TOML-escaped
 - ``is_resume`` is set on the second delegated turn for one session
@@ -18,6 +18,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from praisonaiagents.cli_backend.protocols import CliSessionBinding
+from praisonai_code.cli_backends.atomcode import AtomCodeBackend
 from praisonai_code.cli_backends.claude import ClaudeCodeBackend
 from praisonai_code.cli_backends.codex import CodexBackend
 from praisonai_code.cli_backends.gemini import GeminiBackend
@@ -29,7 +30,7 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-@pytest.mark.parametrize("backend_cls", [ClaudeCodeBackend, CodexBackend, GeminiBackend, GrokBackend])
+@pytest.mark.parametrize("backend_cls", [AtomCodeBackend, ClaudeCodeBackend, CodexBackend, GeminiBackend, GrokBackend])
 def test_timeout_returns_error_result(backend_cls, monkeypatch):
     backend = backend_cls()
 
@@ -43,7 +44,7 @@ def test_timeout_returns_error_result(backend_cls, monkeypatch):
     assert result.content == ""
 
 
-@pytest.mark.parametrize("backend_cls", [CodexBackend, GeminiBackend, GrokBackend])
+@pytest.mark.parametrize("backend_cls", [AtomCodeBackend, CodexBackend, GeminiBackend, GrokBackend])
 def test_stderr_reaches_error_message(backend_cls, monkeypatch):
     backend = backend_cls()
 
@@ -133,14 +134,14 @@ def test_yaml_backend_resolution_failure_fails_closed(monkeypatch):
     assert "could not be" in source and "raise ValueError" in source
 
 
-def test_workflow_yaml_cli_backend_rejected():
-    """A workflow YAML that declares cli_backend must fail fast: the workflow
-    engine builds agents natively and would silently drop the field."""
+def test_workflow_yaml_cli_backend_is_wired_not_dropped(monkeypatch, tmp_path):
+    """A workflow YAML that declares cli_backend must not silently drop the
+    field: the shipped id resolves and reaches the agent the step runs."""
     from praisonai.agents_generator import AgentsGenerator
 
-    gen = AgentsGenerator.__new__(AgentsGenerator)
-    gen.framework = "praisonai"
-    gen.config_list = []
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
     config = {
         "framework": "praisonai",
         "process": "workflow",
@@ -150,8 +151,10 @@ def test_workflow_yaml_cli_backend_rejected():
         },
         "steps": [{"agent": "coder", "action": "do the thing"}],
     }
-    with pytest.raises(ValueError, match="cli_backend"):
-        gen._build_yaml_workflow(config)
+    gen = AgentsGenerator(agent_file=None, framework="praisonai", config_list=[])
+    workflow, _ = gen._build_yaml_workflow(config)
+    (agent,) = workflow._collect_agents()
+    assert isinstance(agent._cli_backend, ClaudeCodeBackend)
 
 
 class _SucceedingBackend:

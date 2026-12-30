@@ -10,6 +10,7 @@
 import { existsSync } from 'fs';
 import { createRequire } from 'module';
 import { join } from 'path';
+import { pathToFileURL } from 'url';
 
 type NodeRequire = ReturnType<typeof createRequire>;
 let cached: NodeRequire | undefined;
@@ -22,4 +23,14 @@ export function nodeRequire(): NodeRequire {
   const here: string | undefined = __filename;
   const exists = here && existsSync(here.startsWith('file:') ? new URL(here) : here);
   return (cached = createRequire(exists ? here : join(process.cwd(), 'index.js')));
+}
+
+/**
+ * What `import()` of this build needs to load a file: ES modules take an
+ * address, in which `C:` is a protocol and `#` starts a fragment. The CommonJS
+ * build has `require()` there, which takes the path.
+ */
+export function importable(file: string): string {
+  const here: string | undefined = __filename;
+  return !here || here.startsWith('file:') ? pathToFileURL(file).href : file;
 }

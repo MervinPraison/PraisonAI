@@ -1,0 +1,8 @@
+{
+  "$source": "https://docs.slack.dev/reference/events/app_rate_limited",
+  "token": "made-up-verification-token",
+  "type": "app_rate_limited",
+  "team_id": "T123ABC456",
+  "minute_rate_limited": 1766700020,
+  "api_app_id": "A123ABC456"
+}

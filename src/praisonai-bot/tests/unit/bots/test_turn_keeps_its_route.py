@@ -254,6 +254,20 @@ async def test_a_route_ends_with_its_message(monkeypatch, adapter):
     assert set(chat.bot._session._histories) == {f"profile:guests:{ALICE}"}
 
 
+@ADAPTERS
+@pytest.mark.parametrize("again", [("one", 1), ("two", 2)], ids=["first", "last"])
+async def test_a_message_answered_before_a_restart_does_not_take_a_new_one_down(
+    monkeypatch, adapter, again
+):
+    """It neither runs again nor makes the journal reject the burst it joins."""
+    for burst in ([("one", 1), ("two", 2)], [("three", 3), again]):
+        chat = adapter(monkeypatch, debounce_ms=30)
+        await chat.start()
+        _route(chat.bot, _bindings())
+        await asyncio.gather(*(chat.send(BOB, text, ts) for text, ts in burst))
+    assert chat.sent == {BOB: ["main answers three with search and execute_command"]}
+
+
 async def test_whatsapp_turn_uses_the_route():
     from praisonai_bot.bots.whatsapp import WhatsAppBot
 

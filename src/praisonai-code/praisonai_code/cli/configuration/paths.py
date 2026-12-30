@@ -145,6 +145,19 @@ def get_user_config_write_path() -> Path:
     return _canonical_home_root() / "config.toml"
 
 
+def get_personal_config_path(cwd: Optional[Path] = None) -> Path:
+    """Get the config file of this user for the repository at ``cwd``.
+
+    It lives in the user's home, never in the repository; clones and worktrees
+    of one repository share it. Starts git processes to identify the repository;
+    one without a remote gets its id pinned in ``.git``, as for sessions.
+    """
+    from ..utils.project import get_project_id
+
+    project_id = get_project_id(str(cwd) if cwd else None)
+    return get_user_config_write_path().parent / "projects" / project_id / "config.yaml"
+
+
 def get_project_config_dir(project_root: Optional[Path] = None) -> Path:
     """Get project configuration directory (.praison/).
 

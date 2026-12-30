@@ -1,0 +1,21 @@
+{{- $persistence := .Values.persistence | default dict -}}
+{{- if and $persistence.enabled (not $persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "praisonai-gateway.stateClaimName" . }}
+  labels:
+    {{- include "praisonai-gateway.labels" . | nindent 4 }}
+  annotations:
+    # `helm uninstall` must not delete the conversations.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- toYaml $persistence.accessModes | nindent 4 }}
+  {{- with $persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $persistence.size | quote }}
+{{- end }}

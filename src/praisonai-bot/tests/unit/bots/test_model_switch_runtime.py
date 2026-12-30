@@ -526,6 +526,187 @@ async def test_shared_group_session_skips_unapproved_endpoint(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_once_switch_applies_to_one_turn():
+    agent = CachingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    reply = handle_model_command(mgr, "u1", "gpt-4o-mini --once", agent)
+    assert reply == (
+        "✅ Your next message uses gpt-4o-mini. After that, the previous model "
+        "is used again."
+    )
+    await mgr.chat(agent, "u1", "first")
+    await mgr.chat(agent, "u1", "second")
+
+    assert agent.models_used == ["gpt-4o-mini", "gpt-4o"]
+
+
+@pytest.mark.asyncio
+async def test_once_endpoint_returns_to_the_saved_endpoint():
+    agent = _EndpointAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+    saved, once = "http://127.0.0.1:11434/v1", "http://127.0.0.1:8000/v1"
+    handle_model_command(mgr, "u1", f"llama3 --base-url {saved}", agent)
+    handle_model_command(mgr, "u1", f"qwen3 --base-url {once} --once", agent)
+
+    await mgr.chat(agent, "u1", "first")
+    await mgr.chat(agent, "u1", "second")
+
+    # Both switches share one client slot, so the saved client is rebuilt.
+    assert [(turn["llm"], turn["openai_client"].base_url) for turn in agent.seen] == [
+        ("qwen3", once),
+        ("llama3", saved),
+    ]
+    assert getattr(agent, "_Agent__openai_client", None) is None
+
+
+@pytest.mark.asyncio
+async def test_once_switch_is_spent_by_a_failing_turn():
+    class FailingAgent(CachingAgent):
+        def chat(self, prompt):
+            super().chat(prompt)
+            if prompt == "fail":
+                raise ValueError("boom")
+            return "ok"
+
+    agent = FailingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+
+    handle_model_command(mgr, "u1", "--once gpt-4o-mini", agent)
+    with pytest.raises(ValueError, match="boom"):
+        await mgr.chat(agent, "u1", "fail")
+    await mgr.chat(agent, "u1", "second")
+
+    assert agent.models_used == ["gpt-4o-mini", "gpt-4o"]
+
+
+@pytest.mark.asyncio
+async def test_once_switch_returns_to_the_saved_switch(tmp_path):
+    store = DefaultSessionStore(session_dir=str(tmp_path))
+    agent = CachingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram", store=store)
+    handle_model_command(mgr, "u1", "gpt-4o-mini", agent)
+    handle_model_command(mgr, "u1", "gpt-4.1 --once", agent)
+
+    # A restart while the one-time switch still waits only sees the saved one.
+    restarted = BotSessionManager(
+        platform="telegram", store=DefaultSessionStore(session_dir=str(tmp_path))
+    )
+    await restarted.chat(agent, "u1", "restarted")
+    assert agent.models_used == ["gpt-4o-mini"]
+
+    await mgr.chat(agent, "u1", "first")
+    await mgr.chat(agent, "u1", "second")
+    assert agent.models_used == ["gpt-4o-mini", "gpt-4.1", "gpt-4o-mini"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drop", "expected"),
+    [
+        (lambda mgr, agent: mgr.reset("u1"), "gpt-4o"),
+        (lambda mgr, agent: mgr.reset_all(), "gpt-4o"),
+        (
+            lambda mgr, agent: handle_model_command(mgr, "u1", "gpt-4.1", agent),
+            "gpt-4.1",
+        ),
+    ],
+    ids=["new", "reset_all", "plain_model"],
+)
+async def test_waiting_once_switch_is_dropped(drop, expected):
+    agent = CachingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+    reply = handle_model_command(mgr, "u1", "gpt-4o-mini --once", agent)
+    assert reply.startswith("✅")
+
+    drop(mgr, agent)
+    await mgr.chat(agent, "u1", "next")
+
+    assert agent.models_used == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [None, "gpt-4o-mini"])
+async def test_shared_group_session_refuses_unapproved_once_endpoint(saved):
+    agent = _EndpointAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram", session_scope="per_chat")
+    if saved:
+        handle_model_command(mgr, "alice", saved, agent)
+    reply = handle_model_command(
+        mgr, "alice", "llama3 --base-url https://attacker.example/v1 --once", agent
+    )
+    assert reply.startswith("✅")
+
+    # The refused one-time switch falls back to the saved one, and is spent.
+    for prompt in ("hello", "again"):
+        await mgr.chat(agent, "alice", prompt, chat_id="-100123", thread_id="")
+        assert agent.seen[-1]["llm"] == (saved or "gpt-4o")
+        assert agent.seen[-1]["openai_client"] is None
+    assert not mgr._model_override_once
+
+
+@pytest.mark.asyncio
+async def test_once_switch_does_not_affect_another_user():
+    agent = CachingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+    handle_model_command(mgr, "alice", "gpt-4o-mini --once", agent)
+
+    await mgr.chat(agent, "bob", "hi")
+    await mgr.chat(agent, "alice", "hi")
+
+    assert agent.models_used == ["gpt-4o", "gpt-4o-mini"]
+
+
+@pytest.mark.asyncio
+async def test_model_report_names_the_source():
+    agent = CachingAgent("gpt-4o")
+    mgr = BotSessionManager(platform="telegram")
+    await mgr.chat(agent, "u1", "first")
+
+    # Another user's running turn has swapped the shared agent's model.
+    agent.llm = "someone-elses-model"
+    report = handle_model_command(mgr, "u1", None, agent).splitlines()
+    agent.llm = "gpt-4o"
+    assert report[:3] == [
+        "Current model: gpt-4o",
+        "Provider: openai",
+        "Source: agent configuration",
+    ]
+    assert "--once" in report[-1]
+
+    handle_model_command(mgr, "u1", "gpt-4o-mini", agent)
+    handle_model_command(mgr, "u1", "gpt-4.1 --once", agent)
+    report = handle_model_command(mgr, "u1", None, agent).splitlines()
+    assert report[:3] == [
+        "Current model: gpt-4o-mini",
+        "Source: this conversation (/model)",
+        "Next message only: gpt-4.1",
+    ]
+
+    # Asking does not use up the one-time switch.
+    await mgr.chat(agent, "u1", "second")
+    assert agent.models_used[-1] == "gpt-4.1"
+    assert "Next message only" not in handle_model_command(mgr, "u1", None, agent)
+
+
+def test_once_needs_a_model_name_and_a_capable_manager():
+    mgr = BotSessionManager(platform="telegram")
+    assert "A model name is required" in handle_model_command(mgr, "u1", "--once")
+
+    minimal = type("Minimal", (), {})()
+    reply = handle_model_command(minimal, "u1", "gpt-4o-mini --once")
+    assert "--once is not available" in reply
+    assert not hasattr(minimal, "_model_overrides")
+
+
+def test_public_parser_keeps_three_values():
+    from praisonai_bot.bots._model_override import parse_model_override_args
+
+    assert parse_model_override_args(None) == (None, None, None)
+    assert parse_model_override_args("m --provider p --once") == ("m", "p", None)
+
+
+@pytest.mark.asyncio
 async def test_reset_all_clears_cold_durable_override_for_its_namespace(tmp_path):
     store = DefaultSessionStore(session_dir=str(tmp_path))
     telegram = BotSessionManager(platform="telegram", store=store)

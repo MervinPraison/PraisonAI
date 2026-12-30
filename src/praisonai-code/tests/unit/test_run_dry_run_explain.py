@@ -130,7 +130,7 @@ def test_cli_flag_human_output(env):
     ["--restore", "last"], ["--revert", "last"], ["--durable"], ["--resume", "last"],
     ["--worktree"], ["--pick"], ["--agent", "researcher"], ["--command", "test"],
     ["agents.yaml"], ["--session", "missing", "hello"], ["--continue", "hello"],
-    ["--session", "abc", "--fork", "hello"],
+    ["--session", "abc", "--fork", "hello"], ["--file", "notes.txt", "hello"],
 ])
 def test_preview_rejects_unsupported_modes_before_dispatch(env, monkeypatch, tmp_path, options):
     (tmp_path / "agents.yaml").write_text("agents: []")

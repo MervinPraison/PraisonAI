@@ -4,11 +4,11 @@
  * Demonstrates how to use the built-in AI SDK tools with PraisonAI agents.
  */
 
-import { Agent } from '../../src/agent';
-import { tools, registerBuiltinTools } from '../../src/tools/tools';
-import { getToolsRegistry } from '../../src/tools/registry/registry';
-import { createLoggingMiddleware, createTimeoutMiddleware, createRedactionMiddleware } from '../../src/tools/registry/middleware';
-import type { ToolExecutionContext } from '../../src/tools/registry/types';
+import { Agent } from 'praisonai/agent';
+import { tools, registerBuiltinTools } from 'praisonai/tools/tools';
+import { getToolsRegistry } from 'praisonai/tools/registry/registry';
+import { createLoggingMiddleware, createTimeoutMiddleware, createRedactionMiddleware } from 'praisonai/tools/registry/middleware';
+import type { ToolExecutionContext } from 'praisonai/tools/registry/types';
 
 // Register all built-in tools
 registerBuiltinTools();

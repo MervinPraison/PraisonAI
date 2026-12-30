@@ -57,6 +57,8 @@ _GAUGE_HELP: Dict[str, str] = {
     "approval_pending": "Current number of approvals awaiting a decision.",
     "active_sessions": "Current number of active gateway sessions.",
     "channel_recoveries": "Total supervision recoveries per channel.",
+    "gateway_event_loop_delay_seconds": "Longest measured event-loop delay in the last minute.",
+    "gateway_cpu_ratio": "CPU seconds per second over the last minute (1.0 = one full core).",
 }
 
 _HISTOGRAM_HELP: Dict[str, str] = {

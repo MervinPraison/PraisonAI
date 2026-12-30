@@ -4,6 +4,7 @@
 
 import { describe, it, expect, jest } from '@jest/globals';
 import { Workflow, Task, parallel, route, loop, repeat } from '../../../src/workflows';
+import { together } from '../../helpers/wait';
 
 describe('Workflow', () => {
   describe('Basic Workflow', () => {
@@ -199,15 +200,10 @@ describe('Parallel Helper', () => {
     expect(results).toEqual([1, 2, 3]);
   });
 
-  it('should complete faster than sequential', async () => {
-    const start = Date.now();
-    await parallel([
-      async () => new Promise(resolve => setTimeout(resolve, 50)),
-      async () => new Promise(resolve => setTimeout(resolve, 50)),
-      async () => new Promise(resolve => setTimeout(resolve, 50)),
-    ]);
-    const duration = Date.now() - start;
-    expect(duration).toBeLessThan(150); // Should be ~50ms, not 150ms
+  it('should run all tasks at the same time', async () => {
+    // Each waits for the others: one after the other they would never end.
+    const all = together(3);
+    await expect(parallel([all, all, all])).resolves.toHaveLength(3);
   });
 });
 
