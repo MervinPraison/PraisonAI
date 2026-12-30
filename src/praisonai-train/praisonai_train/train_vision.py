@@ -166,7 +166,7 @@ class TrainVisionModel:
     def load_config(self, path):
         with open(path, "r", encoding="utf-8") as file:
             self.config = yaml.safe_load(file)
-        print("DEBUG: Loaded config:", self.config)
+        print("DEBUG: Loaded config with the keys:", ", ".join(map(str, self.config or {})))
         # Unsupported method / key combinations stop here, before any model load.
         vision_rl.check(self.config)
 
