@@ -3683,8 +3683,16 @@ Your Role: {self.role}
             from ..approval.utils import approved_arguments, read_tool_paths
             from ..permissions import PermissionAction
             from ..tools.path_safety import read_filter
+            from .tool_execution import _checking_tools
 
             def policy_hook(name, arguments):
+                # Judge the tool that code reaches, also when the turn has another one of that name.
+                tool = scoped_registry.get(name)
+                runs = None if tool is None else [tool]
+                with _checking_tools(self, runs):
+                    return judge(name, arguments, runs)
+
+            def judge(name, arguments, runs):
                 if self._turn_is_over():  # code left behind by a cut turn may still be running
                     return self._tool_not_started(name)["error"], arguments
                 deny = self._check_permission_manager_deny(name, arguments)
@@ -3706,7 +3714,7 @@ Your Role: {self.role}
                         deny = self._check_permission_manager_deny(name, arguments)
                         if isinstance(deny, dict):
                             return deny.get("error"), arguments
-                verdict = self._check_tool_policy_and_guardrails(name, arguments)
+                verdict = self._check_tool_policy_and_guardrails(name, arguments, runs)
                 if isinstance(verdict, dict):
                     return verdict.get("error", "denied by policy"), arguments
                 if self._turn_is_over():  # the checks can take long
