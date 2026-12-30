@@ -116,4 +116,4 @@ class TestAutoAgentsConsolidatedParams:
         # Should pass consolidated params to Agent
         assert 'output=self._output' in source
         assert 'reflection=self._reflection' in source
-        assert 'caching=self._caching' in source
+        assert 'caching=self._member_caching()' in source
