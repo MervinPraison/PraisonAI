@@ -173,7 +173,8 @@ class ScheduledAgentExecutor:
         runner: An SDK ``ScheduleRunner`` instance.
         agent_resolver: A callable ``(agent_id: str | None) -> Agent``
             that returns an agent for the given ID.  May return ``None``
-            if no agent is available.
+            if no agent is available.  A resolver with a ``job`` parameter
+            also gets the job, so it can build an agent with the job's model.
         delivery_handler: Optional async callable
             ``(delivery: DeliveryTarget, text: str) -> None``.
             Called after successful execution when the job has a
@@ -427,7 +428,7 @@ class ScheduledAgentExecutor:
 
         # Resolve the agent
         try:
-            agent = self._resolve(agent_id)
+            agent = self._resolve(agent_id, **self._resolver_options(job))
         except Exception as e:
             logger.warning("Agent resolution failed for job '%s': %s", job.id, e)
             err = f"Agent resolution failed: {e}"
@@ -472,6 +473,14 @@ class ScheduledAgentExecutor:
         finally:
             if _restore_pin is not None:
                 _restore_pin()
+
+    def _resolver_options(self, job: "ScheduleJob") -> Dict[str, Any]:
+        """``job`` for a resolver that takes it by name, else nothing."""
+        try:
+            parameters = inspect.signature(self._resolve).parameters
+        except (TypeError, ValueError):  # pragma: no cover - builtins
+            return {}
+        return {"job": job} if "job" in parameters else {}
 
     @staticmethod
     async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:
