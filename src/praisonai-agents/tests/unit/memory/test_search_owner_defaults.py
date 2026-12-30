@@ -8,6 +8,7 @@ import pytest
 from praisonaiagents import Agent, MemoryConfig
 from praisonaiagents.agents.auto_rag_agent import AutoRagAgent
 from praisonaiagents.knowledge import Knowledge
+from praisonaiagents.memory.scope import _NoNamedUser
 from praisonaiagents.model_harness import ScriptedModel
 
 QUESTION = "What is the project codename?"
@@ -139,3 +140,19 @@ def test_auto_rag_agent_with_a_custom_store(takes_agent_id):
     agent = _plain(store)
     assert "CUSTOM" in _auto_rag(agent).chat(QUESTION)
     assert seen == [("praison", agent.agent_id if takes_agent_id else None)]
+
+
+@pytest.mark.parametrize("tier", ["short_term", "long_term"])
+def test_owners_of_any_form_are_told_apart(tier):
+    from praisonaiagents.memory.memory import Memory
+    store = Memory({"provider": "sqlite", "short_db": "short.db", "long_db": "long.db"})
+    add, search = getattr(store, f"store_{tier}"), getattr(store, f"search_{tier}")
+    for owner in ("bob", "peer-\ud800", 0, False):
+        add(f"codename {owner!a}", metadata={"user_id": owner})
+
+    def owned_by(owner):
+        return sorted(_texts(search("codename", metadata_filter={"user_id": owner})))
+
+    assert owned_by("bob") == ["codename 'bob'"]
+    assert owned_by("peer-\ud800") == [r"codename 'peer-\ud800'"]
+    assert owned_by(_NoNamedUser()) == ["codename 0", "codename False"]

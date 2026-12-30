@@ -44,7 +44,7 @@ def _execute_search(conn, table, query, limit, user_id=None, category=None):
     category_filter = " AND memory_category(metadata) = ?" if category is not None else ""
     params = list(patterns)
     if user_id is not None and not nobody:
-        params.append(str(user_id))
+        params.append(_owner_key(user_id))
     if category is not None:
         params.append(json.dumps(category, ensure_ascii=True))
     params.extend(patterns)
@@ -57,13 +57,23 @@ def _execute_search(conn, table, query, limit, user_id=None, category=None):
     )
 
 
-def _metadata_user_id(raw):
+def _metadata_owner(raw):
     """Match the existing Python JSON reader, including non-finite values."""
     try:
         metadata = json.loads(raw) if raw else {}
-        return str(metadata["user_id"]) if isinstance(metadata, dict) and metadata.get("user_id") is not None else None
     except (TypeError, ValueError):
         return None
+    return metadata.get("user_id") if isinstance(metadata, dict) else None
+
+
+def _owner_key(user_id):
+    """The text of an owner as ASCII: SQLite takes no lone surrogates."""
+    return json.dumps(str(user_id), ensure_ascii=True)
+
+
+def _metadata_user_id(raw):
+    owner = _metadata_owner(raw)
+    return None if owner is None else _owner_key(owner)
 
 
 def _metadata_category(raw):
@@ -79,7 +89,7 @@ def _metadata_category(raw):
 def _register_owner_functions(conn):
     conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
     conn.create_function(
-        "memory_has_no_user", 1, lambda raw: _NoNamedUser() == _metadata_user_id(raw), deterministic=True)
+        "memory_has_no_user", 1, lambda raw: _NoNamedUser() == _metadata_owner(raw), deterministic=True)
 
 
 def _register_ltm_search_functions(conn):

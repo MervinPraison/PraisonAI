@@ -19,6 +19,7 @@ from .adapters import get_memory_adapter, get_first_available_memory_adapter
 from .adapters.sqlite_adapter import (
     SqliteMemoryAdapter,
     _metadata_user_id,
+    _owner_key,
     _register_ltm_search_functions,
     _register_owner_functions,
 )
@@ -1661,7 +1662,7 @@ class Memory(MemoryCoreMixin):
                     if user_id:
                         cursor = conn.execute(
                             f"DELETE FROM {table} WHERE id = ? AND memory_user_id({metadata_column}) = ?",
-                            (memory_id, str(user_id)),
+                            (memory_id, _owner_key(user_id)),
                         )
                     else:
                         cursor = conn.execute(f"DELETE FROM {table} WHERE id = ?", (memory_id,))
