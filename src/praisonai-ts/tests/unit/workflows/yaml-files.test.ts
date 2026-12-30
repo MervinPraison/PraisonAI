@@ -152,6 +152,15 @@ steps: [{ agent: a, action: Go, guardrail: Be kind }]
   for (const text of ["process 'hierarchical'", "no tool named 'nope'", "'max_rpm' has no effect", "'guardrail' has no effect"]) expect(warnings()).toContain(text);
 });
 
+it.each([
+  ['at the top', 'durable: true\n', "Workflow 'W'"],
+  ['in the settings', 'workflow: { durable: true }\n', "Workflow 'W'"],
+  ['in a step', '', "Step 's'"],
+])('says that `durable` %s has no effect, so that nobody counts on it after a crash', (_, line, place) => {
+  new YAMLWorkflowParser({ up: (text: string) => text }).parseString(`name: W\n${line}steps: [{ name: s, tool: up, durable: ${!line} }]`);
+  expect(warnings()).toContain(`${place}: 'durable' has no effect in a YAML workflow of the JavaScript SDK`);
+});
+
 it('reads conditions, a repeat over steps and `until` with a variable', async () => {
   const parser = new YAMLWorkflowParser({ add: (text: string) => `${text}a` });
   const { output, results } = await parser.parseString(`

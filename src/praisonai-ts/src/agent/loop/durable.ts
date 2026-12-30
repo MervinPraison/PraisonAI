@@ -17,7 +17,7 @@
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { createHash, randomUUID } from 'crypto';
-import { RunJournal, type JournalEvent, type JournalKind } from '../../runtime/journal';
+import { RunJournal, type JournalEvent, type JournalKind, type RunMeta } from '../../runtime/journal';
 import { toJson } from '../../runtime/journal-file';
 import { Logger } from '../../utils/logger';
 import type { DbAdapter } from '../../db/types';
@@ -74,7 +74,7 @@ const during: NonNullable<typeof durableCalls.during> = (call, work) => {
   void around.run({ run, call }, async () => { done = (async () => work())(); });
   return done;
 };
-const inside: typeof durableCalls.inside = (agent, prompt, turn, name, args) => {
+const keyInside: typeof durableCalls.inside = (agent, prompt, turn, name, args) => {
   const outer = around.getStore();
   if (!outer) return undefined;
   const { runId } = outer.run;
@@ -90,6 +90,16 @@ const inside: typeof durableCalls.inside = (agent, prompt, turn, name, args) => 
   return { runId, idempotencyKey: `${runId}:${createHash('sha256').update(`${before}:${call}`).digest('hex').slice(0, 32)}:${name}` };
 };
 
+/** Do `work` as a part of `run`: a `durable` agent or team that it calls writes no run of its own. */
+export function inside<T>(run: DurableRun, work: () => Promise<T>): Promise<T> {
+  // Not when this file is loaded: a bundler may drop a file that only does that.
+  Object.assign(durableCalls, { during, inside: keyInside });
+  return around.run({ run }, work);
+}
+
+/** Whether this is called by the work of a run that is not over. */
+export const isInside = (): boolean => around.getStore()?.run.over === false;
+
 /**
  * `run`, written down in the journal of `agent`. An agent that a tool or a handoff of a durable
  * run calls does not write a run of its own, as in Python: it is part of that tool call, and
@@ -102,15 +112,12 @@ export async function runDurably(
   agent: Agent, task: string, options: AgentChatOptions | undefined, run: (options?: AgentChatOptions) => Promise<string>,
   signal?: AbortSignal,
 ): Promise<string> {
-  // Not when this file is loaded: a bundler may drop a file that only does that.
-  Object.assign(durableCalls, { during, inside });
-  const outer = around.getStore()?.run;
   const { resumeRunId, attachments } = options ?? {};
-  if (outer && !outer.over && resumeRunId === undefined) return run(options);
+  if (isInside() && resumeRunId === undefined) return run(options);
   const durable = new DurableRun(agent, task, attachments?.length, signal);
   try {
     if (resumeRunId !== undefined) await durable.resume(resumeRunId);
-    const answer = await around.run({ run: durable }, () => run(withRunMark(options, { durable })));
+    const answer = await inside(durable, () => run(withRunMark(options, { durable })));
     const typed = typedOutputOf(options);
     // One that does not fit throws where the caller reads it.
     await durable.close('succeeded', { answer: typed ? await typed.readJson(answer).catch(() => answer) : answer });
@@ -125,13 +132,18 @@ export class DurableRun {
   runId: string = randomUUID();
   /** Nothing is written any more: what a tool still does after a cancelled run is not part of it. */
   over = false;
-  private readonly journal: RunJournal;
+  journal: RunJournal;
+  protected metadata: Record<string, unknown>;
+  /** Who speaks in the messages. */
+  protected who: string;
   private beginning?: Promise<void>;
   private release?: (over: boolean) => void;
   /** The calls of this round that have no result yet, by their id in the conversation. `id` is the one in the journal. */
   private readonly open = new Map<string, { seq: number; id: string }>();
   /** The results are written one after the other. */
   private writing: Promise<unknown> = Promise.resolve();
+  /** The number of its first call: a turn of a team's member has a part of the numbers of the team's run. */
+  protected first = 0;
   private seq = 0;
   private round = 0;
   /** Set when the run goes on: what it did before. The last round may have calls without a result. */
@@ -148,7 +160,12 @@ export class DurableRun {
   readonly restored: RunToolCall[] = [];
 
   /** @param attachments - how many pictures the prompt has. They are not written down: a file grows large with them. */
-  constructor(private readonly agent: Agent, private readonly task: string, private readonly attachments = 0, private signal?: AbortSignal) {
+  constructor(
+    private readonly agent: Pick<Agent, 'name' | 'journalPath' | 'lastDurableRunId'>, private readonly task: string,
+    private readonly attachments = 0, private signal?: AbortSignal,
+  ) {
+    this.who = `Agent ${agent.name}`;
+    this.metadata = { version: 1, explicit_resume: false, attempts: 1, attachments: attachments || undefined };
     this.journal = new RunJournal(agent.journalPath);
   }
 
@@ -159,10 +176,7 @@ export class DurableRun {
     if (this.earlier) return this;
     await (this.beginning = this.write('so the run did not begin', async () => {
       this.release = await this.journal.claim(this.runId);
-      await this.journal.openRun(this.runId, {
-        agent: this.agent.name, task: this.task,
-        metadata: { version: 1, explicit_resume: false, attempts: 1, attachments: this.attachments || undefined },
-      });
+      await this.journal.openRun(this.runId, { agent: this.agent.name, task: this.task, metadata: this.metadata });
     }));
     return this;
   }
@@ -174,6 +188,7 @@ export class DurableRun {
     const check = async () => {
       const meta = await read(() => journal.runMeta(runId));
       if (!meta) throw new Error(`Cannot resume unknown durable run '${runId}'`);
+      this.fits(meta);
       if (meta.status !== 'running') {
         const answered = meta.answer === undefined ? '' : `; its answer is (await journal.runMeta('${runId}')).answer`;
         throw new Error(`Cannot resume terminal durable run '${runId}' (status='${meta.status}')${answered}`);
@@ -199,13 +214,22 @@ export class DurableRun {
     }
     // It may have ended before this program had it.
     const { attempts } = await check();
-    const events = await read(() => journal.events(runId));
-    this.round = ((await read(() => journal.lastIteration(runId))) ?? -1) + 1;
-    this.seq = events.reduce((last, { seq }) => Math.max(last, seq), -1) + 1;
-    this.earlier = roundsOf(events);
+    this.goOn(await read(() => journal.events(runId)));
     this.agent.lastDurableRunId = this.runId = runId;
     await read(() => journal.openRun(runId));
     await read(() => journal.note(runId, { attempts: attempts + 1, last_error: undefined }));
+  }
+
+  /** Throws when `run` is not one that this can go on with. */
+  protected fits({ runId, metadata }: RunMeta): void {
+    if (metadata.team) throw new Error(`Cannot resume durable run '${runId}' with an agent: it is the run of a team. Resume it with team.start()`);
+  }
+
+  /** Go on after `events`. */
+  protected goOn(events: readonly JournalEvent[]): void {
+    this.round = events.reduce((last, { kind, payload }) => (kind === 'iteration' ? Math.max(last, Number(payload.index ?? -1)) : last), -1) + 1;
+    this.seq = events.reduce((last, { seq }) => Math.max(last, seq), this.first - 1) + 1;
+    this.earlier = roundsOf(events);
   }
 
   /** The run goes on. */
@@ -333,7 +357,7 @@ export class DurableRun {
     const { seq, id: written } = this.open.get(id)!;
     const events = [this.event(seq, 'tool_result', { tool_call_id: written, result, ok })];
     const last = this.open.size === 1;
-    if (last) events.push(this.event(this.round, 'iteration', { index: this.round }));
+    if (last) events.push(this.event(this.first + this.round, 'iteration', { index: this.round }));
     await this.write('so the run ends here: a tool has ended whose result is not on the disk', () => this.journal.append(events, true));
     this.open.delete(id);
     if (last) this.round++;
@@ -362,26 +386,26 @@ export class DurableRun {
         await (outcome ? this.journal.closeRun(this.runId, outcome, noted) : this.journal.note(this.runId, noted));
       }
     } catch (error) {
-      if (outcome) await Logger.warnAlways(`Agent ${this.agent.name}: the end of the run ${this.runId} could not be written to ${this.journal.path}, so it stays open there:`, error);
+      if (outcome) await Logger.warnAlways(`${this.who}: the end of the run ${this.runId} could not be written to ${this.journal.path}, so it stays open there:`, error);
       outcome = undefined;
     }
     this.release?.(outcome !== undefined);
     await this.journal.close().catch(() => undefined);
   }
 
-  private event(seq: number, kind: JournalKind, payload: Record<string, unknown>): JournalEvent {
+  event(seq: number, kind: JournalKind, payload: Record<string, unknown>): JournalEvent {
     return { runId: this.runId, seq, kind, payload };
   }
 
   /** `work`, or an error that ends the run, because the next step must not be taken. */
-  private async write<T>(consequence: string, work: () => Promise<T>): Promise<T> {
+  protected async write<T>(consequence: string, work: () => Promise<T>): Promise<T> {
     try {
       return await work();
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
       // Python does not know the lock of a run.
       const why = /UNIQUE constraint/i.test(message) ? 'another program is writing this run' : message;
-      throw Object.assign(new Error(`Agent ${this.agent.name}: the journal ${this.journal.path} could not be written, ${consequence}. ${why}`), {
+      throw Object.assign(new Error(`${this.who}: the journal ${this.journal.path} could not be written, ${consequence}. ${why}`), {
         code: 'JOURNAL_NOT_WRITTEN', cause: error,
       });
     }

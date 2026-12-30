@@ -83,6 +83,14 @@ What changed in each release of the `praisonai` npm package.
   nothing and its name begins with `get`, `read`, `list` or `search`; else the model is told that it may have
   done its work. An agent or a handoff is not asked twice, whatever its name. Of two programs that resume one
   run, one gets it. A turn with a `sessionId` or a `db` is not saved twice.
+- A whole team goes on after a crash: `new AgentTeam({ name, agents, tasks, durable: true })`, then
+  `team.start(input, { resumeRunId })`, also with `chat()` and `streamEvents()`. Tasks that had ended do not run
+  again, and the one that was at work goes on inside its agent, where finished tools do not run again. It works with
+  every `process`, with routes and loops, `planning`, `guardrails`, typed answers, `context` and `setState()`; what the
+  manager and the planner had decided is not asked again. A `handler` that was at work runs again, and sees
+  `context.resumed`. In the journal it is one run, `team.lastDurableRunId`, not one for each member.
+  Its answer is in the journal when it has ended, as that of an agent. The `maxBudget` of a team counts from zero when a run is
+  resumed. Not in a YAML workflow, which now says that `durable` there has no effect.
 - The journal keeps the answer: `(await journal.runMeta(id)).answer` has it from the moment that the run has succeeded, as
   the JSON of a call that gave a schema as `output`. `journal.endedRuns()` lists the runs that have ended. `attempts` and
   `lastError` there say how often a run was tried and what ended it, so that a program can give up on one.

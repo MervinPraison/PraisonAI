@@ -5,6 +5,7 @@
 
 import type { Agent, AgentChatOptions, AgentEvent } from './simple';
 import type { Task } from './types';
+import type { DurableTeam } from './team-durable';
 import type { TeamTaskStatus } from './team-options';
 import type { AgentCostSummary } from './features/budget';
 import { answerOf } from './engine/task-output';
@@ -101,6 +102,10 @@ export interface TeamRun<Entry> {
   problem?: string;
   /** What it has used, when the team has a limit. */
   usage?: AgentCostSummary;
+  /** A task has its last answer, and it was rejected: to go on with the run would not change that. */
+  rejected?: boolean;
+  /** Writes the run down, with `durable`. */
+  durable?: DurableTeam;
 }
 
 export const messageOf = (error: unknown): string => (error as Error | undefined)?.message || String(error);
