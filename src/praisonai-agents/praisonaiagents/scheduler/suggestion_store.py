@@ -104,6 +104,10 @@ class Suggestion:
 # ── Suggestion store ─────────────────────────────────────────────────────────
 
 
+class _NotSuggestions(ValueError):
+    """The file is valid JSON but holds no suggestions."""
+
+
 class SuggestionStore:
     """Atomic JSON-backed store for pending automation suggestions.
 
@@ -139,7 +143,7 @@ class SuggestionStore:
     def _parse(data: Any) -> Dict[str, Suggestion]:
         """The valid suggestions in ``data``; fields of a newer version are ignored."""
         if not isinstance(data, dict):
-            raise ValueError("it does not hold a JSON object")
+            raise _NotSuggestions("it does not hold a JSON object")
         known = {f.name for f in fields(Suggestion)}
         found = {}
         for sid, entry in data.items():
@@ -151,9 +155,9 @@ class SuggestionStore:
         """Apply ``change`` to the newest saved suggestions, save, return its result.
 
         Entries and fields that this version does not know are kept. A file
-        that is not valid JSON is moved aside to ``<path>.*.corrupt``.
+        that does not hold a JSON object is moved aside to ``<path>.*.corrupt``.
         """
-        from ..utils.atomic_io import update_json
+        from ..utils.atomic_io import quarantine_corrupt_file, update_json
 
         def mutate(data: Any) -> Any:
             loaded = self._parse(data)
@@ -167,7 +171,12 @@ class SuggestionStore:
 
         os.makedirs(os.path.dirname(os.path.abspath(self._path)), exist_ok=True)
         with self._lock:
-            return update_json(self._path, mutate, indent=2, ensure_ascii=False)
+            try:
+                return update_json(self._path, mutate, indent=2, ensure_ascii=False)
+            except _NotSuggestions as e:
+                logger.warning("The suggestions in %s start again: %s", self._path, e)
+                quarantine_corrupt_file(self._path)
+                return update_json(self._path, mutate, indent=2, ensure_ascii=False)
 
     # -- public API ------------------------------------------------------------
 

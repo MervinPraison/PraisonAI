@@ -331,11 +331,12 @@ class TestSavedStateIsKept:
         assert one.prune_expired() == 1
         assert list(self._saved(tmp_path)) == ["new"]
 
-    @pytest.mark.parametrize("cut", [3, None], ids=["cut", "empty"])
-    def test_a_damaged_file_is_moved_aside(self, tmp_path, cut):
+    @pytest.mark.parametrize("damage", [lambda text: text[:-3], lambda text: "", lambda text: "[]", lambda text: "null"],
+                             ids=["cut", "empty", "list", "null"])
+    def test_a_damaged_file_is_moved_aside(self, tmp_path, damage):
         self._store(tmp_path).add(Suggestion(id="a", blueprint_name="a"))
         path = tmp_path / "s.json"
-        damaged = path.read_text(encoding="utf-8")[:-cut] if cut else ""
+        damaged = damage(path.read_text(encoding="utf-8"))
         path.write_text(damaged, encoding="utf-8")
 
         store = self._store(tmp_path)
