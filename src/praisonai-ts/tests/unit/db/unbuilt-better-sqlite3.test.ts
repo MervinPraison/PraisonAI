@@ -59,11 +59,12 @@ describe('the learn store with a better-sqlite3 that cannot open a file', () => 
     }
   });
 
-  onNodeWithSqlite('has both what was in SQLite before the driver broke, and what went to a file since', () => {
+  onNodeWithSqlite('has both what was in SQLite before the driver broke, and what went to a file since', async () => {
     failure = unbuilt;
     const storeDir = path.join(dir, 'notes');
     const backend = new SQLiteLearnBackend(path.join(dir, 'learn.db'));
     new PersonaStore({ backend }).add('Prefers metric units');
+    await new Promise((resolve) => setTimeout(resolve, 5)); // an entry's id has the time in it
     new PersonaStore({ agentName: 'Learner', storeDir }).add('Lives in Oslo');
     const open = () => new PersonaStore({ agentName: 'Learner', storeDir, backend });
     const known = () => open().listAll().map(({ content }) => content).sort();
