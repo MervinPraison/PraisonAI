@@ -212,11 +212,22 @@ describe('writing and reading', () => {
     await expect(call('write_file', { filepath: 'a.txt', content: 'two' })).rejects.toThrow('a.txt changed since it was read');
   });
 
+  it('brings back a file that a failed patch had replaced with a folder', async () => {
+    put(there, 'a', 'one');
+    put(there, 'block', 'a file');
+    const patch = '*** Delete File: a\n*** Add File: a/deep/child.txt\nx\n*** Add File: block/x\nx';
+    await expect(call('apply_patch', { patch })).rejects.toThrow('No file was changed');
+    expect([text('a'), fs.readdirSync(there).sort()]).toEqual(['one', ['a', 'block']]);
+  });
+
   it('deletes a large file with a patch, but not one that has changed', async () => {
     const patch = '*** Delete File: big.bin\n*** Add File: b.txt\nx';
     put(there, 'big.bin', 'small');
     await call('read_file', { filepath: 'big.bin' });
-    put(there, 'big.bin', Buffer.alloc(21 * 1024 * 1024));
+    await call('write_file', { filepath: 'nul.bin', content: '\0' });
+    for (const name of ['big.bin', 'nul.bin']) put(there, name, Buffer.alloc(21 * 1024 * 1024));
+    await expect(call('delete_file', { filepath: 'nul.bin' })).rejects.toThrow('nul.bin changed since it was read');
+    fs.unlinkSync(at('nul.bin'));
     await expect(call('apply_patch', { patch })).rejects.toThrow('big.bin changed since it was read');
     await expect(call('delete_file', { filepath: 'big.bin' })).rejects.toThrow('big.bin changed since it was read');
     await call('apply_patch', { patch, force: true });
@@ -365,6 +376,12 @@ describe('the same answers as on the host', () => {
     const some = await call('list_files', { directory: 'some', pattern: '*.txt' });
     expect(some).toEqual([expect.objectContaining({ name: 'empty.txt' }), { note: expect.stringContaining('not all were looked at') }]);
     expect(await call('list_files', { directory: 'some', pattern: '*.py' })).toEqual([{ note: expect.stringContaining('not all were looked at') }]);
+  });
+
+  it('says so when the list of files itself is too long', async () => {
+    const deep = `deep/${`${'d'.repeat(200)}/`.repeat(12)}`;
+    for (let i = 0; i < 3600; i++) put(there, `${deep}${i}.md`, '');
+    expect(await call('glob', { pattern: '*.txt', path: 'deep' })).toContain('not all were looked at');
   });
 
   it('searches many files with few commands', async () => {

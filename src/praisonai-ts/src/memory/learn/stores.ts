@@ -438,7 +438,9 @@ class JSONStore {
       // Only versions that write no file give an owner a key of its own.
       if (this._old && this._backend.exists(this._key)) return this._backend.load(this._key) ?? {};
       const key = this._old?.key ?? this._key;
-      const since = this._files && this._files.savedAt() > (this._backend as SQLiteLearnBackend).savedAt(key);
+      // A file of the owner alone is newer than all of its own rows: there is none.
+      const own = this._old && !this._files?.readsOld();
+      const since = this._files && (own || this._files.savedAt() > (this._backend as SQLiteLearnBackend).savedAt(key));
       return { ...this._backend.load(key), ...(since && this._files!.load()) };
     }
     const file = this._file();

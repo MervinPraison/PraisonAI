@@ -80,6 +80,18 @@ describe('the learn store with a better-sqlite3 that cannot open a file', () => 
     expect(known()).toEqual(['Is called Ann', 'Lives in Oslo', 'Prefers metric units']);
   });
 
+  onNodeWithSqlite("takes over an agent's own file, also when something newer was saved for all agents", () => {
+    failure = unbuilt;
+    const storeDir = path.join(dir, 'notes');
+    const own = new PersonaStore({ agentName: 'Learner', storeDir });
+    own.add('Prefers metric units');
+    fs.utimesSync(own.storePath, 1, 1);
+    const backend = new SQLiteLearnBackend(path.join(dir, 'learn.db'));
+    new PersonaStore({ storeDir, backend, scope: 'shared' }).add('Lives in Oslo');
+    const open = () => new PersonaStore({ agentName: 'Learner', storeDir, backend });
+    expect(open().listAll().map(({ content }) => content)).toContain('Prefers metric units');
+  });
+
   onNodeWithSqlite('does not bring back for a new agent what was cleared for all after the move', () => {
     failure = unbuilt;
     const storeDir = path.join(dir, 'notes');

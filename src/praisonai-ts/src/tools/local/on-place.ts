@@ -19,6 +19,8 @@ const SENT = 96_000;
 /** Providers keep up to 10 MB of what a command prints. */
 const FETCHED_BYTES = 6 * 1024 * 1024;
 const MAX_FOUND = 50_000;
+/** Of what `stat` said. Docker leaves out the middle of an output over 10 MB. */
+const MAX_LISTED = 8 * 1024 * 1024;
 export const CUT = '[There are too many files here, and not all were looked at. Use a narrower path.]';
 const MAX_SEARCHED = 64 * 1024 * 1024;
 const SECONDS = 120;
@@ -239,7 +241,7 @@ if [ -f "$real" ]; then say file; elif [ -e "$real" ]; then say other; else say 
 
   /** Without `content` the file is too large to read, so it is not as the agent knows it. */
   assertUnchanged({ path, name }: There, content?: Buffer | string): void {
-    const text = Buffer.isBuffer(content) ? decode(content)?.text ?? '' : content ?? '\0';
+    const text = Buffer.isBuffer(content) ? decode(content)?.text ?? '' : content;
     this.workspace.assertUnchanged(this.key(path), text, name);
   }
 
@@ -334,7 +336,7 @@ ${last ? end : 'say "$tmp"'}
     const [root, rest] = said(await this.run(`${given(path)}real "$given"
 [ -d "$real" ] || fail nofolder
 stats; say "$root"
-find "$real/." ! -name . -prune \\( -type f -o -type d \\) -exec stat $how "$form" {} + | head -n ${MAX_FOUND}
+find "$real/." ! -name . -prune \\( -type f -o -type d \\) -exec stat $how "$form" {} + | head -n ${MAX_FOUND} | head -c ${MAX_LISTED}
 `, [path]), 1);
     return this.stats(rest, root).sort((a, b) => (a.relative < b.relative ? -1 : 1)).map(this.describe);
   }
@@ -348,11 +350,12 @@ stats; say "$root"; say "$real"
 if [ -f "$real" ]; then echo one; echo .; stat $how "$form" "$real"; exit 0; fi
 [ ! -f "$real/.gitignore" ] || base64 < "$real/.gitignore"
 echo .
-{ find "$real/." -type d \\( ${skipped} \\) -prune -o -type f -exec stat $how "$form" {} + 2>/dev/null || :; } | head -n ${MAX_FOUND}
+{ find "$real/." -type d \\( ${skipped} \\) -prune -o -type f -exec stat $how "$form" {} + 2>/dev/null || :; } | head -n ${MAX_FOUND} | head -c ${MAX_LISTED}
 `, [path]);
     const [root, start, rest] = said(output, 2);
     const mark = /(?:^|\n)\.\n/.exec(rest)!;
-    const found = this.stats(rest.slice(mark.index + mark[0].length), root);
+    const listed = rest.slice(mark.index + mark[0].length);
+    const found = this.stats(listed, root);
     if (rest.startsWith('one\n')) return { files: found, one: true, cut: false };
     const skip = ignoredBy(Buffer.from(rest.slice(0, mark.index), 'base64').toString());
     const folders = new Map<string, boolean>([['.', false]]);
@@ -364,7 +367,7 @@ echo .
     const files = found.map((file) => ({ ...file, relative: posix.relative(start, file.path) }))
       .filter(({ relative }) => !hidden(posix.dirname(relative)) && !skip(relative))
       .sort((a, b) => inWalkOrder(a.relative, b.relative));
-    return { files, one: false, cut: found.length >= MAX_FOUND };
+    return { files, one: false, cut: found.length >= MAX_FOUND || Buffer.byteLength(listed) >= MAX_LISTED };
   }
 
   /** The content of `files`, many with one command. With `having`, only of those that have this text. Ends early after 64 MB. */
@@ -449,7 +452,9 @@ rm -f -- "$real"; say "$real"
       take: () => this.run(`${find}mv -f -- "$real" "$aside"\n`, [path], { change: true }),
       // It has its name only when it is whole, so that `back()` never brings back a part.
       copy: () => this.run(`${find}cp -p -- "$real" "$aside.part"\nmv -f -- "$aside.part" "$aside"\n`, [path], { change: true }),
-      back: () => this.regardless().run(`${find}rm -f -- "$aside.part"\n[ ! -e "$aside" ] || mv -f -- "$aside" "$real"\n`, [path]),
+      // The patch may have made a folder in its place, which is empty again.
+      back: () => this.regardless().run(`${find}rm -f -- "$aside.part"\n[ -e "$aside" ] || exit 0
+[ ! -d "$real" ] || find "$real" -depth -type d -exec rmdir -- {} +\nmv -f -- "$aside" "$real"\n`, [path]),
       drop: async () => {
         workspace.forget(this.key(path));
         await this.regardless().run(`${find}rm -f -- "$aside"\n`, [path]);

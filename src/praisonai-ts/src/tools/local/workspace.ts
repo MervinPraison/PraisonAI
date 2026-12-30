@@ -100,9 +100,9 @@ export class Workspace {
   }
 
   /** Throws when the file was read earlier and is different now. */
-  assertUnchanged(target: string, text: string, name?: string): void {
+  assertUnchanged(target: string, text: string | undefined, name?: string): void {
     const known = this.seen.get(target);
-    if (known !== undefined && known !== hash(text)) {
+    if (known !== undefined && (text === undefined || known !== hash(text))) {
       throw new Error(`${name ?? this.show(target)} changed since it was read. Read it again first, or pass force: true.`);
     }
   }
