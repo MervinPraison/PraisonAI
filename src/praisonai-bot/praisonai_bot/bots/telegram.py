@@ -745,15 +745,8 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             return
         
         try:
-            from telegram import Update, InlineKeyboardMarkup
-            from telegram.ext import (
-                Application,
-                CommandHandler,
-                MessageHandler,
-                CallbackQueryHandler,
-                filters,
-                ContextTypes,
-            )
+            from telegram import Update
+            from telegram.ext import Application, ContextTypes
         except ImportError:
             raise ImportError(
                 "TelegramBot requires python-telegram-bot. "
@@ -1183,15 +1176,43 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     # remove them so media-heavy bots don't fill the temp volume.
                     self._remove_inbound_media(attachments)
         
-        async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            """Handle voice messages."""
-            await handle_message(update, context)
-        
+        self._add_handlers(handle_message, in_turn_order)
+        await self._serve()
+
+    def _add_handlers(
+        self, handle_message: Callable, in_turn_order: Callable, *,
+        accept: Optional[Callable] = None, agent_for: Optional[Callable] = None,
+        run_prompt: Optional[Callable] = None, handle_new: Optional[Callable] = None,
+    ) -> None:
+        """Register every handler of this bot on ``self._application``.
+
+        The gateway calls this too, so both offer the same commands and media.
+
+        Args:
+            handle_message: Runs a turn for a text, voice or media message.
+            in_turn_order: Wraps a handler that must not run during a turn.
+            accept: Checks an update and returns its message, or None to drop it.
+            agent_for: Chooses the agent for ``(update, message)``.
+            run_prompt: Runs a turn with a given prompt, for ``(update, message,
+                prompt)``. Called inside ``in_turn_order``.
+            handle_new: Answers ``/new`` in place of the handler below.
+        """
+        from telegram.ext import (
+            CallbackQueryHandler, CommandHandler, MessageHandler, filters,
+        )
+
+        if accept is None:
+            async def accept(update):
+                return await process_inbound_telegram_message(update, self)
+        if agent_for is None:
+            def agent_for(update, message):
+                return self._agent
+
         async def handle_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message or not update.message.text:
                 return
 
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
 
@@ -1227,7 +1248,9 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 arguments = parts[1] if len(parts) > 1 else ""
                 rendered = self.render_custom_command(command, arguments)
                 prompt = rendered if rendered is not None else text
-                if prompt is not None:
+                if run_prompt is not None:
+                    await run_prompt(update, message, prompt)
+                elif prompt is not None:
                     user_name = (
                         update.message.from_user.username
                         or update.message.from_user.first_name
@@ -1286,7 +1309,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1296,10 +1319,10 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 return
             await update.message.reply_text(self._format_status())
         
-        async def handle_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        async def handle_new_here(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1320,7 +1343,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1332,7 +1355,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1348,7 +1371,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_whoami(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1360,7 +1383,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message or not update.message.text:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1372,7 +1395,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             parts = update.message.text.split(maxsplit=1)
             model_name = parts[1] if len(parts) > 1 else None
             response = handle_model_command(
-                self._session, user_id, model_name, self._agent,
+                self._session, user_id, model_name, agent_for(update, message),
                 trusted_operator=self._command_policy.is_admin(user_id),
             )
             await update.message.reply_text(response)
@@ -1380,7 +1403,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_usage(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1388,13 +1411,13 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             if not self._command_policy.can_run(user_id, "usage"):
                 await update.message.reply_text("⛔ You are not permitted to run /usage")
                 return
-            response = handle_usage_command(self._session, user_id, self._agent)
+            response = handle_usage_command(self._session, user_id, agent_for(update, message))
             await update.message.reply_text(response)
         
         async def handle_compress(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1402,13 +1425,13 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             if not self._command_policy.can_run(user_id, "compress"):
                 await update.message.reply_text("⛔ You are not permitted to run /compress")
                 return
-            response = handle_compress_command(self._session, user_id, self._agent)
+            response = handle_compress_command(self._session, user_id, agent_for(update, message))
             await update.message.reply_text(response)
 
         async def handle_recap(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1416,7 +1439,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 await update.message.reply_text("⛔ You are not permitted to run /recap")
                 return
             response = handle_recap_command(
-                self._session, user_id, self._agent,
+                self._session, user_id, agent_for(update, message),
                 account=getattr(self.config, "account", "default"),
                 chat_id=str(update.message.chat_id or ""),
                 thread_id=getattr(message, "thread_id", None) or "",
@@ -1426,7 +1449,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message or not update.message.text:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1443,7 +1466,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_learn(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message or not update.message.text:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1452,26 +1475,26 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 return
             parts = update.message.text.split(maxsplit=1)
             request = parts[1] if len(parts) > 1 else None
-            response = handle_learn_command(self._agent, request)
+            response = handle_learn_command(agent_for(update, message), request)
             await update.message.reply_text(response)
 
         async def handle_undo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
             if not self._command_policy.can_run(user_id, "undo"):
                 await update.message.reply_text("⛔ You are not permitted to run /undo")
                 return
-            response = handle_undo_command(self._agent)
+            response = handle_undo_command(agent_for(update, message))
             await update.message.reply_text(response)
 
         async def handle_sessions(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1484,7 +1507,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_resume(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message or not update.message.text:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1499,7 +1522,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_retry(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1521,6 +1544,9 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 update.message.from_user.username or update.message.from_user.first_name or ""
             ) if update.message.from_user else ""
             await update.message.reply_text("🔁 Retrying your last message…")
+            if run_prompt is not None:
+                await run_prompt(update, message, last_user_msg, replay=True)
+                return
             try:
                 response = await self._session.chat(
                     self._agent, user_id, last_user_msg,
@@ -1537,20 +1563,20 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_reasoning(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
             if not self._command_policy.can_run(user_id, "reasoning"):
                 await update.message.reply_text("⛔ You are not permitted to run /reasoning")
                 return
-            response = handle_reasoning_command(self._session, user_id, self._agent)
+            response = handle_reasoning_command(self._session, user_id, agent_for(update, message))
             await update.message.reply_text(response)
 
         async def handle_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1565,7 +1591,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_automations(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1589,7 +1615,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         async def handle_blueprint(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message or not update.message.text:
                 return
-            message = await process_inbound_telegram_message(update, self)
+            message = await accept(update)
             if not message:
                 return
             user_id = message.sender.user_id if message.sender else "unknown"
@@ -1604,7 +1630,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             await update.message.reply_text(response)
 
         self._application.add_handler(CommandHandler("status", handle_status, block=False))
-        self._application.add_handler(CommandHandler("new", in_turn_order(handle_new), block=False))
+        self._application.add_handler(CommandHandler("new", handle_new or in_turn_order(handle_new_here), block=False))
         self._application.add_handler(CommandHandler("help", handle_help, block=False))
         self._application.add_handler(CommandHandler("stop", handle_stop, block=False))
         self._application.add_handler(CommandHandler("whoami", handle_whoami, block=False))
@@ -1653,7 +1679,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         
         # Add voice/audio handlers
         self._application.add_handler(
-            MessageHandler(filters.VOICE | filters.AUDIO, handle_voice, block=False)
+            MessageHandler(filters.VOICE | filters.AUDIO, handle_message, block=False)
         )
 
         # Add photo/document handlers (Issue #2350): route inbound media to the
@@ -1671,7 +1697,9 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 block=False,
             )
         )
-        
+
+    async def _serve(self) -> None:
+        """Receive updates until :meth:`stop` is called."""
         self._is_running = True
         logger.info(f"Telegram bot started: @{self._bot_user.username}")
 
