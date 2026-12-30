@@ -50,7 +50,8 @@ class BlueprintAgent(_BlueprintCost):
         from praisonai._async_bridge import run_sync
         from praisonai.scheduler._dispatch import adispatch_agent
         agent = self._watch(Agent(instructions=self.prompt_text))
-        return run_sync(adispatch_agent(agent, self.prompt_text))
+        # The scheduler watches the time around this call.
+        return run_sync(adispatch_agent(agent, self.prompt_text), timeout=None)
 
 
 class AgentScheduler(_BaseAgentScheduler):
@@ -120,7 +121,7 @@ class AgentScheduler(_BaseAgentScheduler):
         self.is_running = False
         self._stop_event = threading.Event()
         self._thread = None
-        self._executor = PraisonAgentExecutor(agent)
+        self._executor = PraisonAgentExecutor(agent, timeout)
         self._execution_count = 0
         self._success_count = 0
         self._failure_count = 0

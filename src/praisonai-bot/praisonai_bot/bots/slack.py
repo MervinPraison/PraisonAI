@@ -95,6 +95,12 @@ logger = logging.getLogger(__name__)
 _MAX_LIST_CHANNELS_PAGES = 50
 _LIST_CHANNELS_TIMEOUT = 30.0
 
+# Built-in commands that a user can type in a message or a mention.
+_TEXT_COMMANDS = frozenset({
+    "status", "new", "help", "stop", "model", "usage", "compress", "queue",
+    "learn", "undo", "sessions", "resume", "retry", "reasoning", "tasks",
+})
+
 # OAuth scope -> what stops working without it, reported by ``probe()``.
 _SCOPE_EFFECTS = {
     "chat:write": "sending replies",
@@ -653,137 +659,9 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             # content (e.g. PII redaction) actually reaches command parsing and
             # agent dispatch.
             text = (decision.get("content") or bot_message.content or "").strip()
-            # Per-command authorization: privileged commands (e.g. /learn) can be
-            # restricted to admins independent of the channel/pairing allow gate,
-            # consistent with Telegram and Discord.
-            if text.startswith("/"):
-                command_name = text[1:].split(maxsplit=1)[0].lower() if len(text) > 1 else ""
-                cmd_user_id = event.get("user", "unknown")
-                if command_name and not self._command_policy.can_run(cmd_user_id, command_name):
-                    await say(
-                        text=f"⛔ You are not permitted to run /{command_name}",
-                        thread_ts=event.get("ts"),
-                    )
-                    return
-            if text == "/status":
-                await say(text=self._format_status(), thread_ts=event.get("ts"))
-                return
-            elif text == "/new":
-                user_id = event.get("user", "unknown")
-                # Pass the chat route so a /new in a channel/group clears the
-                # shared per_chat session (Issue #2376); a no-op for per_user.
-                self._session.reset(
-                    user_id,
-                    account=getattr(self.config, "account", "default"),
-                    chat_id=str(event.get("channel", "")),
-                    thread_id=event.get("thread_ts", "") or "",
-                )
-                await say(text="Session reset. Starting fresh conversation.", thread_ts=event.get("ts"))
-                return
-            elif text == "/help":
-                await say(text=self._format_help(), thread_ts=event.get("ts"))
-                return
-            elif text == "/stop":
-                user_id = event.get("user", "unknown")
-                response = handle_stop_command(
-                    self._session, user_id, str(event.get("channel", "")), self._debouncer
-                )
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text.split(maxsplit=1)[:1] == ["/model"]:
-                user_id = event.get("user", "unknown")
-                parts = text.split(maxsplit=1)
-                model_name = parts[1] if len(parts) > 1 else None
-                response = handle_model_command(
-                    self._session, user_id, model_name, self._agent,
-                    trusted_operator=self._command_policy.is_admin(user_id),
-                )
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text == "/usage":
-                user_id = event.get("user", "unknown")
-                response = handle_usage_command(self._session, user_id, self._agent)
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text == "/compress":
-                user_id = event.get("user", "unknown")
-                response = handle_compress_command(self._session, user_id, self._agent)
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text.split(maxsplit=1)[:1] == ["/queue"]:
-                user_id = event.get("user", "unknown")
-                parts = text.split(maxsplit=1)
-                message_text = parts[1] if len(parts) > 1 else None
-                response = handle_queue_command(self._session, user_id, message_text)
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text.split(maxsplit=1)[:1] == ["/learn"]:
-                parts = text.split(maxsplit=1)
-                request = parts[1] if len(parts) > 1 else None
-                response = handle_learn_command(self._agent, request)
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text == "/undo":
-                response = handle_undo_command(self._agent)
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text == "/sessions":
-                user_id = event.get("user", "unknown")
-                response = handle_sessions_command(self._session, user_id)
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text.split(maxsplit=1)[:1] == ["/resume"]:
-                user_id = event.get("user", "unknown")
-                parts = text.split(maxsplit=1)
-                session_id = parts[1] if len(parts) > 1 else None
-                response = handle_resume_command(self._session, user_id, session_id)
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text == "/retry":
-                user_id = event.get("user", "unknown")
-                await self.route_turn(bot_message)
-                route = {
-                    "account": getattr(self.config, "account", "default"),
-                    "chat_id": str(event.get("channel", "")),
-                    "thread_id": event.get("thread_ts", "") or "",
-                }
-                last_user_msg = get_last_user_message(self._session, user_id, **route)
-                if not last_user_msg:
-                    await say(
-                        text="ℹ️ Nothing to retry — no previous message found.",
-                        thread_ts=event.get("ts"),
-                    )
-                    return
-                await say(text="🔁 Retrying your last message…", thread_ts=event.get("ts"))
-                try:
-                    response = await self._session.chat(
-                        self._agent, user_id, last_user_msg,
-                        message_id=event.get("ts", ""),
-                        replay=True,
-                        **route,
-                    )
-                    send_result = await self.afire_message_sending(route["chat_id"], str(response))
-                    if send_result["cancel"]:
-                        return
-                    await self._send_response_with_media(
-                        route["chat_id"], say, send_result["content"], thread_ts=event.get("ts")
-                    )
-                    await self.afire_message_sent(route["chat_id"], send_result["content"])
-                except Exception as e:  # noqa: BLE001 - surface a friendly message
-                    logger.warning("retry failed: %s", e)
-                    await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
-                return
-            elif text == "/reasoning":
-                user_id = event.get("user", "unknown")
-                response = handle_reasoning_command(self._session, user_id, self._agent)
-                await say(text=response, thread_ts=event.get("ts"))
-                return
-            elif text.split(maxsplit=1)[:1] == ["/tasks"]:
-                user_id = event.get("user", "unknown")
-                parts = text.split(maxsplit=1)
-                args = parts[1] if len(parts) > 1 else None
-                response = handle_tasks_command(user_id, args)
-                await say(text=response, thread_ts=event.get("ts"))
+            if self._bot_user:
+                text = text.replace(f"<@{self._bot_user.user_id}>", "").strip()
+            if await self._run_text_command(text, event, say, bot_message):
                 return
             
             for handler in self._message_handlers:
@@ -983,6 +861,16 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             if event.get("user") and not bot_author:
                 self._slack_note_human_once(event)
 
+            # fire_message_received always returns the (possibly hook-rewritten)
+            # inbound content, seeded from the converted message. Use it
+            # verbatim so a hook that intentionally redacts to empty is honoured
+            # instead of silently restoring the raw Slack event text.
+            text = (decision.get("content") or "").strip()
+            if self._bot_user:
+                text = text.replace(f"<@{self._bot_user.user_id}>", "").strip()
+            if await self._run_text_command(text, event, say, bot_message):
+                return
+
             # Gateway routing (shell opt-in, per-route agents) runs via on_message
             # handlers — mirror the regular message path so @mentions are not stuck
             # on a stale default agent missing execute_command.
@@ -994,14 +882,6 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                         handler(bot_message)
                 except Exception as e:
                     logger.error(f"Message handler error: {e}")
-
-            # fire_message_received always returns the (possibly hook-rewritten)
-            # inbound content, seeded from the converted message. Use it
-            # verbatim so a hook that intentionally redacts to empty is honoured
-            # instead of silently restoring the raw Slack event text.
-            text = (decision.get("content") or "").strip()
-            if self._bot_user:
-                text = text.replace(f"<@{self._bot_user.user_id}>", "").strip()
 
             # Issue #5962: an @mention still honours group_policy (e.g.
             # ``command_only`` must not run the agent for a plain mention).
@@ -1061,49 +941,15 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     await self._send_response_with_media(
                         event.get("channel"), say, response, thread_ts=thread_ts
                     )
+                    self.fire_message_sent(event.get("channel", ""), response)
                 except Exception as e:
                     logger.error(f"Agent error: {e}")
                     if not bot_author:
                         await say(text=failure_reply_text(e), thread_ts=event.get("ts"))
         
         for command, handler in self._command_handlers.items():
-            @self._app.command(f"/{command}")
-            async def handle_command(ack, command_data, respond, cmd=command, hdlr=handler):
-                await ack()
-                if not is_sender_allowed(
-                    self, command_data.get("user_id"), command_data.get("channel_id")
-                ):
-                    await respond("⛔ You are not permitted to use this bot")
-                    return
-                # Per-command authorization for registered slash commands, mirroring
-                # the message-event gate so privileged commands can't bypass policy.
-                if not self._command_policy.can_run(
-                    command_data.get("user_id", ""), cmd
-                ):
-                    await respond(f"⛔ You are not permitted to run /{cmd}")
-                    return
-                bot_message = BotMessage(
-                    message_id=command_data.get("trigger_id", ""),
-                    content=command_data.get("text", ""),
-                    message_type=MessageType.COMMAND,
-                    sender=BotUser(
-                        user_id=command_data.get("user_id", ""),
-                        username=command_data.get("user_name", ""),
-                    ),
-                    channel=BotChannel(
-                        channel_id=command_data.get("channel_id", ""),
-                        name=command_data.get("channel_name", ""),
-                    ),
-                )
-                try:
-                    if asyncio.iscoroutinefunction(hdlr):
-                        await hdlr(bot_message)
-                    else:
-                        hdlr(bot_message)
-                except Exception as e:
-                    logger.error(f"Command handler error: {e}")
-                    await respond(f"Error: {str(e)}")
-        
+            self._register_slash_command(command, handler)
+
         # Add generic block action handler for all interactive buttons
         @self._app.action(re.compile(".*"))
         async def handle_block_actions(ack, body, action):
@@ -1652,6 +1498,157 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         if len(seen) > 1024:
             del seen[next(iter(seen))]
         return True
+
+    def _is_repeated_command(self, event: Dict[str, Any]) -> bool:
+        """Whether a command in this Slack message was already answered.
+
+        Slack sends a mention in a channel as a ``message`` and as an
+        ``app_mention`` event. The second one must not run the command again.
+        """
+        key = _slack_message_key(event)
+        if not key[1]:
+            return False
+        seen = self.__dict__.setdefault("_slack_commands_seen", {})
+        if key in seen:
+            return True
+        seen[key] = None
+        if len(seen) > 1024:
+            del seen[next(iter(seen))]
+        return False
+
+    async def _run_text_command(self, text: str, event: Dict[str, Any], say, bot_message) -> bool:
+        """Answer a built-in command typed in a message or a mention.
+
+        Returns ``False`` when ``text`` is not one, so that the caller hands it
+        to the agent. The caller has already admitted the sender.
+        """
+        if not text.startswith("/") or not text[1:].strip():
+            return False
+        command, *rest = text.split(maxsplit=1)
+        name, argument = command[1:].lower(), rest[0] if rest else None
+        user_id = event.get("user", "unknown")
+        # Per-command authorization: privileged commands (e.g. /learn) can be
+        # restricted to admins independent of the channel/pairing allow gate,
+        # consistent with Telegram and Discord.
+        allowed = self._command_policy.can_run(user_id, name)
+        if allowed and name not in _TEXT_COMMANDS:
+            return False
+        if self._is_repeated_command(event):
+            return True
+
+        route = {
+            "account": getattr(self.config, "account", "default"),
+            "chat_id": str(event.get("channel", "")),
+            "thread_id": event.get("thread_ts", "") or "",
+        }
+        thread_ts = event.get("ts")
+        if not allowed:
+            reply = f"⛔ You are not permitted to run /{name}"
+        elif name == "status":
+            reply = self._format_status()
+        elif name == "new":
+            # Pass the chat route so a /new in a channel/group clears the
+            # shared per_chat session (Issue #2376); a no-op for per_user.
+            self._session.reset(user_id, **route)
+            reply = "Session reset. Starting fresh conversation."
+        elif name == "help":
+            reply = self._format_help()
+        elif name == "stop":
+            reply = handle_stop_command(
+                self._session, user_id, str(event.get("channel", "")), self._debouncer
+            )
+        elif name == "model":
+            reply = handle_model_command(
+                self._session, user_id, argument, self._agent,
+                trusted_operator=self._command_policy.is_admin(user_id),
+            )
+        elif name == "usage":
+            reply = handle_usage_command(self._session, user_id, self._agent)
+        elif name == "compress":
+            reply = handle_compress_command(self._session, user_id, self._agent)
+        elif name == "queue":
+            reply = handle_queue_command(self._session, user_id, argument)
+        elif name == "learn":
+            reply = handle_learn_command(self._agent, argument)
+        elif name == "undo":
+            reply = handle_undo_command(self._agent)
+        elif name == "sessions":
+            reply = handle_sessions_command(self._session, user_id)
+        elif name == "resume":
+            reply = handle_resume_command(self._session, user_id, argument)
+        elif name == "reasoning":
+            reply = handle_reasoning_command(self._session, user_id, self._agent)
+        elif name == "tasks":
+            reply = handle_tasks_command(user_id, argument)
+        else:  # retry
+            await self.route_turn(bot_message)
+            last_user_msg = get_last_user_message(self._session, user_id, **route)
+            if last_user_msg:
+                await say(text="🔁 Retrying your last message…", thread_ts=thread_ts)
+                try:
+                    response = await self._session.chat(
+                        self._agent, user_id, last_user_msg,
+                        message_id=event.get("ts", ""), replay=True, **route,
+                    )
+                    send_result = await self.afire_message_sending(route["chat_id"], str(response))
+                    if send_result["cancel"]:
+                        return True
+                    await self._send_response_with_media(
+                        route["chat_id"], say, send_result["content"], thread_ts=thread_ts
+                    )
+                    await self.afire_message_sent(route["chat_id"], send_result["content"])
+                except Exception as e:  # noqa: BLE001 - surface a friendly message
+                    logger.warning("retry failed: %s", e)
+                    await say(text=failure_reply_text(e), thread_ts=thread_ts)
+                return True
+            else:
+                reply = "ℹ️ Nothing to retry — no previous message found."
+        await say(text=reply, thread_ts=thread_ts)
+        return True
+
+    def _register_slash_command(self, name: str, handler: Callable) -> None:
+        """Tell Slack Bolt about a command registered with ``on_command``.
+
+        Slack Bolt fills a listener's arguments by their names and passes
+        ``None`` for a name it does not know, so ``name`` and ``handler`` must
+        not be arguments of the listener itself.
+        """
+        @self._app.command(f"/{name}")
+        async def handle_command(ack, command, respond):
+            await ack()
+            if not is_sender_allowed(
+                self, command.get("user_id"), command.get("channel_id")
+            ):
+                await respond("⛔ You are not permitted to use this bot")
+                return
+            # Per-command authorization for registered slash commands, mirroring
+            # the message-event gate so privileged commands can't bypass policy.
+            if not self._command_policy.can_run(
+                command.get("user_id", ""), name
+            ):
+                await respond(f"⛔ You are not permitted to run /{name}")
+                return
+            bot_message = BotMessage(
+                message_id=command.get("trigger_id", ""),
+                content=command.get("text", ""),
+                message_type=MessageType.COMMAND,
+                sender=BotUser(
+                    user_id=command.get("user_id", ""),
+                    username=command.get("user_name", ""),
+                ),
+                channel=BotChannel(
+                    channel_id=command.get("channel_id", ""),
+                    name=command.get("channel_name", ""),
+                ),
+            )
+            try:
+                if asyncio.iscoroutinefunction(handler):
+                    await handler(bot_message)
+                else:
+                    handler(bot_message)
+            except Exception as e:
+                logger.error(f"Command handler error: {e}")
+                await respond(f"Error: {str(e)}")
 
     def _slack_bot_turn_allowed(self, event: Dict[str, Any]) -> bool:
         """Admit a bot-authored event, counting each Slack message once.
