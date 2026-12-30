@@ -266,6 +266,10 @@ _CALLER_ERROR_TYPES = (
 )
 
 
+# The body runs so far of the call that the outer retry loop is making, as ``[count]``.
+_body_runs: "contextvars.ContextVar" = contextvars.ContextVar("praison_tool_body_runs", default=None)
+
+
 def abandoned_stop():
     """A stop for the thread of one tool call, to be set when nobody waits for that call any more.
 
@@ -2237,10 +2241,13 @@ class ToolExecutionMixin:
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             if _trace_emitter.enabled:
                 _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result is not None else None, _duration_ms)
+            # A time limit ends the call as an error, for progress consumers too.
+            _error = _result.get("error") if isinstance(_result, dict) and _result.get("timeout") else None
             if _stream_emitter is not None and _stream_emitter.has_callbacks:
                 for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
                     _stream_emitter.emit(self._tool_stream_event(
                         _event_type, function_name, arguments, tool_call_id, _result, _duration_ms,
+                        error=_error,
                     ))
 
         blocked_result = None
@@ -2392,6 +2399,7 @@ class ToolExecutionMixin:
 
                 result = None
                 last_exception = None
+                runs = [0]  # body runs of this call, counted by both loops
 
                 # max_attempts is the total number of tool-body runs.
                 for attempt in range(1, max_attempts + 1):
@@ -2428,7 +2436,7 @@ class ToolExecutionMixin:
                                 def execute_with_context():
                                     started.set()
                                     with with_injection_context(state):
-                                        return self._execute_tool_with_circuit_breaker(function_name, arguments)
+                                        return self._execute_within_budget(function_name, arguments, runs)
 
                                 # Use reusable executor to prevent resource leaks
                                 future, executor, orphaned = self._submit_to_tool_pool(ctx.run, execute_with_context)
@@ -2476,7 +2484,7 @@ class ToolExecutionMixin:
                                     get_approval_registry().adopt_approvals(ctx)
                         else:
                             with tool_progress_channel(_progress_sink), with_injection_context(state):
-                                result = self._execute_tool_with_circuit_breaker(function_name, arguments)
+                                result = self._execute_within_budget(function_name, arguments, runs)
                         
                         # Check if the result indicates a retryable error
                         if isinstance(result, dict) and result.get("error"):
@@ -2547,7 +2555,7 @@ class ToolExecutionMixin:
                             # and attempts remain; otherwise it falls through to
                             # ``break`` and reaches the model once. That includes a
                             # time limit that an idempotent tool misses every time.
-                            if is_retryable and attempt < max_attempts:
+                            if is_retryable and max(attempt, runs[0]) < max_attempts:
                                 raise self._turn_error(
                                     result.get("error", f"Tool '{function_name}' failed"), function_name)
                             # A plain tool-authored {"error": ...} with none of the
@@ -2567,7 +2575,7 @@ class ToolExecutionMixin:
                         last_exception = e
                         # Only retry if the error is marked as retryable and the
                         # policy still has attempts left.
-                        if not e.is_retryable or attempt >= max_attempts:
+                        if not e.is_retryable or max(attempt, runs[0]) >= max_attempts:
                             raise e
 
                         # Calculate delay for exponential backoff (policy owns it)
@@ -2586,7 +2594,7 @@ class ToolExecutionMixin:
                             f"Tool '{function_name}' failed: {e}", function_name, is_retryable)
                         last_exception = tool_error
 
-                        if not is_retryable or attempt >= max_attempts:
+                        if not is_retryable or max(attempt, runs[0]) >= max_attempts:
                             raise tool_error from e
 
                         # Calculate delay for exponential backoff (policy owns it)
@@ -4580,6 +4588,14 @@ class ToolExecutionMixin:
         self._record_approved_call(function_name, arguments, decision, edited)
         return None, arguments
 
+    def _execute_within_budget(self, function_name, arguments, runs):
+        """``_execute_tool_with_circuit_breaker``, with the body runs already made in this call."""
+        token = _body_runs.set(runs)
+        try:
+            return self._execute_tool_with_circuit_breaker(function_name, arguments)
+        finally:
+            _body_runs.reset(token)
+
     def _execute_tool_with_circuit_breaker(self, function_name, arguments):
         """Execute tool with retry policy and circuit breaker protection.
         
@@ -4596,9 +4612,11 @@ class ToolExecutionMixin:
         last_exception = None
         
         # Retry loop with exponential backoff
-        for attempt in range(retry_policy.max_attempts):
+        runs = _body_runs.get() or [0]
+        for attempt in range(min(runs[0], retry_policy.max_attempts - 1), retry_policy.max_attempts):
             if self._turn_is_over():
                 return self._tool_not_started(function_name)
+            runs[0] += 1
             try:
                 result = self._execute_tool_with_circuit_breaker_impl(function_name, arguments)
                 

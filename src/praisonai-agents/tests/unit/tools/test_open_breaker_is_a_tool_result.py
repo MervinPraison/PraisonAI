@@ -6,6 +6,7 @@ import pytest
 from praisonaiagents import Agent
 from praisonaiagents.config.feature_configs import ToolConfig
 from praisonaiagents.tools.retry import RetryPolicy
+from tests.unit.agent.test_turn_time_limit import _own_home  # noqa: F401  (fixture)
 
 FAST = ToolConfig(retry_policy=RetryPolicy(max_attempts=3, initial_delay_ms=1, max_delay_ms=1, jitter=False))
 

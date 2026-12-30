@@ -5,6 +5,7 @@ import time
 from praisonaiagents import Agent
 from praisonaiagents.approval import ApprovalDecision, require_approval
 from praisonaiagents.config.feature_configs import ToolConfig
+from tests.unit.agent.test_turn_time_limit import _own_home  # noqa: F401  (fixture)
 
 
 class Approver:

@@ -10,6 +10,7 @@ from praisonaiagents.config.feature_configs import ToolConfig
 from praisonaiagents.errors import ToolExecutionError
 from praisonaiagents.tools import tool
 from praisonaiagents.tools.retry import RetryPolicy
+from tests.unit.agent.test_turn_time_limit import _own_home  # noqa: F401  (fixture)
 
 both_paths = pytest.mark.parametrize("mode", ["sync", "async"])
 
@@ -51,6 +52,21 @@ def runs(error, mode, config=None, wrap=None):
 ])
 def test_how_often_the_tool_runs(mode, given, text, expected):
     assert runs(ToolExecutionError(text, **given), mode) == expected
+
+
+@both_paths
+def test_two_kinds_of_error_share_one_budget(mode):
+    errors = [ToolExecutionError("busy", is_retryable=True)]
+    count = []
+
+    def fetch() -> str:
+        """Fetch something."""
+        count.append(1)
+        raise errors.pop() if errors else ToolExecutionError("connection refused", is_retryable=True)
+
+    agent = Agent(instructions="x", tools=[fetch], tool_config=policy())
+    assert "connection refused" in call(agent, mode)["error"]
+    assert len(count) == 3
 
 
 @both_paths

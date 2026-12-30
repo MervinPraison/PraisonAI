@@ -2659,11 +2659,19 @@ Write the complete compiled report:"""
                     _scope_cm = get_approval_registry().active_scope(_approval_scope)
                     if method_name is None and inspect.iscoroutinefunction(call_target):
                         logger.debug(f"Executing async function: {function_name}")
-                        if _inject_state is not None:
-                            with _scope_cm, with_injection_context(_inject_state), tool_progress_channel(_progress_sink):
-                                return await call_target(**call_arguments)
-                        with _scope_cm, tool_progress_channel(_progress_sink):
-                            return await call_target(**call_arguments)
+                        from .chat_mixin import _stop_scope
+                        from .tool_execution import abandoned_stop
+                        abandoned = abandoned_stop()  # for the threads this tool starts
+                        try:
+                            with _stop_scope(abandoned):
+                                if _inject_state is not None:
+                                    with _scope_cm, with_injection_context(_inject_state), tool_progress_channel(_progress_sink):
+                                        return await call_target(**call_arguments)
+                                with _scope_cm, tool_progress_channel(_progress_sink):
+                                    return await call_target(**call_arguments)
+                        except asyncio.CancelledError:  # cancelled, or out of time (wait_for)
+                            abandoned.set()
+                            raise
                     logger.debug(f"Executing sync function in executor: {function_name}")
                     from ..trace.context_events import copy_context_to_callable
                     from .chat_mixin import _stop_scope

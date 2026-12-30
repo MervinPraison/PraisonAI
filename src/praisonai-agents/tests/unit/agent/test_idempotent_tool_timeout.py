@@ -6,6 +6,7 @@ import pytest
 from praisonaiagents import Agent
 from praisonaiagents.config.feature_configs import ToolConfig
 from praisonaiagents.tools.retry import RetryPolicy
+from tests.unit.agent.test_turn_time_limit import _own_home  # noqa: F401  (fixture)
 
 
 @pytest.fixture
@@ -42,3 +43,14 @@ def test_a_second_attempt_in_time_still_wins(slow):
     agent._wait_in_turn = lambda seconds: (release.set(), wait(seconds))
     assert agent.execute_tool("lookup_price", {"item": "pen"}) == "9.99"
     assert runs == ["pen", "pen"]
+
+
+def test_the_events_of_the_call_end_as_an_error(slow):
+    tool, _, _ = slow
+    agent = make(tool)
+    events = []
+    agent.stream_emitter.add_callback(events.append)
+    agent.execute_tool("lookup_price", {"item": "pen"})
+    ends = [event for event in events if event.type.name == "TOOL_CALL_END"]
+    assert len(ends) == 1 and "timed out" in ends[0].error
+
