@@ -1409,7 +1409,8 @@ class GatewayConfig:
         max_sessions_per_agent: Maximum sessions per agent (0 = unlimited)
         session_config: Default session configuration
         heartbeat_interval: Seconds between pings; a client silent for ``liveness.missed_beats_before_reap``
-            intervals is disconnected. ``liveness.interval_ms`` wins when it is set.
+            intervals is disconnected. ``liveness.interval_ms`` wins when it is set;
+            0 here keeps the default interval.
         reconnect_timeout: Time to wait for reconnection before closing session
         ssl_cert: Path to SSL certificate (for HTTPS/WSS)
         ssl_key: Path to SSL key

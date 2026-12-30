@@ -744,8 +744,9 @@ class ChannelConfigSchema(BaseModel):
     def read_streaming_switch(cls, v: Any) -> Any:
         """``streaming: true`` is short for ``mode: draft``, ``false`` for ``mode: off``."""
         if isinstance(v, (str, int)):  # a string comes from ``${STREAMING}``
-            word = str(v).strip().lower()
-            v = True if word in ("1", "true", "yes", "on") else False if word in ("0", "false", "no", "off", "") else v
+            word = str(v).strip().lower()  # the words Pydantic reads as a bool
+            v = (True if word in ("1", "true", "t", "yes", "y", "on")
+                 else False if word in ("0", "false", "f", "no", "n", "off", "") else v)
         return {"mode": "draft" if v else "off"} if isinstance(v, bool) else v
 
     @field_validator("allowlist", "blocklist", "allowed_users", mode="before")

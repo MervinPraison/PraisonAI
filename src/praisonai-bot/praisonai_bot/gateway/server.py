@@ -15916,7 +15916,8 @@ class WebSocketGateway:
             logger.warning("gateway: ssl_cert and ssl_key are set but empty (is an "
                            "environment variable unset?), so HTTPS is off")
         self._tunnel_provider = gw_cfg.get("tunnel")
-        # The same step as on a reload.
+        # The same step as on a reload, so a token in the file wins over one from
+        # the environment or code. No client is connected yet.
         await self._apply_auth_secret_rotation(cfg)
         # Issue #5312: resolve the operator-declared trusted-proxy set. CLI
         # ``--trusted-proxy`` (``_trusted_proxies_override``) wins over the YAML

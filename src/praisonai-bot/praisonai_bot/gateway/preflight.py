@@ -370,6 +370,8 @@ def _preflight_settings(config_path: str) -> Dict[str, Any]:
     except OSError:
         return {}
     block = (cfg.get("gateway") or {}).get("preflight") or {}
+    if not isinstance(block, dict):  # the start that follows refuses the file and says why
+        return {"verify_turn": False}
     if block:  # ``${VAR}`` may be set in ~/.praisonai/.env only
         from praisonai_bot.cli.features.gateway import _load_praisonai_env_file
 

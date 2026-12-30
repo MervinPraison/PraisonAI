@@ -241,6 +241,8 @@ async def test_reload_names_a_changed_heartbeat_interval(monkeypatch, tmp_path, 
 @pytest.mark.parametrize("switches", [
     "stt: 0, voice: 1, streaming: 1",
     "stt: 'f', voice: 't', streaming: 'on'",
+    "stt: 'n', voice: 'y', streaming: 'y'",
+    "stt: 'f', voice: 't', streaming: 't'",
 ])
 def test_switches_reach_the_channel_as_booleans(tmp_path, switches):
     path = tmp_path / "gateway.yaml"
@@ -261,3 +263,56 @@ def test_preflight_reads_the_env_file_and_sends_nothing_for_a_bad_block(monkeypa
     assert preflight.resolve_strict_preflight(str(path)) is True
     path.write_text("gateway:\n  preflight:\n    verify_turn: false\n    verify_turn_timout: 5\n")
     assert preflight.resolve_verify_turn(str(path))[0] is False
+
+
+@pytest.mark.parametrize("in_file, kept", [("file-token-0123456789", "file-token-0123456789"),
+                                           ("${UNSET_TOKEN_NAME}", "code-token-0123456789")])
+async def test_token_in_the_file_wins_over_the_one_from_code(monkeypatch, in_file, kept):
+    config = GatewayConfig(host="127.0.0.1", port=8765, auth_token="code-token-0123456789")
+    gateway = await _start(monkeypatch, {"auth_token": in_file}, config=config)
+    assert gateway.config.auth_token == kept
+
+
+async def test_placeholder_token_from_the_file_is_still_refused_externally(monkeypatch):
+    from praisonai_bot.gateway.auth import GatewayStartupError, assert_external_bind_safe
+
+    config = GatewayConfig(host="0.0.0.0", port=8765)
+    gateway = await _start(monkeypatch, {"auth_token": "change-me"}, config=config)
+    gateway.config.bind_host = gateway.config.host  # as start() does
+    with pytest.raises(GatewayStartupError):
+        assert_external_bind_safe(gateway.config)
+
+
+def test_preflight_block_that_is_no_mapping_sends_no_request(tmp_path):
+    from praisonai_bot.gateway import preflight
+
+    path = tmp_path / "gateway.yaml"
+    path.write_text("gateway: {preflight: true}\n")
+    assert preflight.resolve_verify_turn(str(path))[0] is False
+
+
+@pytest.mark.parametrize("statm, expected", [("100 2048 0", True), (None, False)])
+def test_memory_in_use_is_read_from_statm_without_psutil(monkeypatch, statm, expected):
+    import builtins
+    import io
+    import resource
+
+    from praisonai_bot.bots._admission import _RssSampler
+
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+        if path != "/proc/self/statm":
+            return real_open(path, *args, **kwargs)
+        if statm is None:
+            raise FileNotFoundError(path)
+        return io.StringIO(statm)
+
+    sampler = _RssSampler()
+    sampler._psutil_proc = None
+    monkeypatch.setattr(builtins, "open", fake_open)
+    read = sampler._read_rss_mb()
+    if expected:
+        assert read == 2048 * resource.getpagesize() / (1024.0 * 1024.0)
+    else:
+        assert read and read > 0  # the peak, when statm is missing
