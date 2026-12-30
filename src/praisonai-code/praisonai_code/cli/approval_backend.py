@@ -52,7 +52,7 @@ _NO_ANSWER = tuple([False, False, "command", None])
 
 
 def _visible_name(name: Any) -> str:
-    """An argument's name on one line, so that it cannot pass for another line of the prompt."""
+    """A name or a pattern on one line, so that it cannot pass for another line of the prompt."""
     return _visible(name).replace("\n", "\\n")
 
 
@@ -183,7 +183,7 @@ class InteractiveCLIApprovalBackend:
         else:
             args_display = ""
         
-        return f"{tool_name}({args_display})"
+        return f"{_visible_name(tool_name)}({args_display})"
     
     def _prompt_user(self, request: ApprovalRequest) -> tuple[bool, bool, str, Optional[str]]:
         """
@@ -227,8 +227,9 @@ class InteractiveCLIApprovalBackend:
 
         print("\nOptions:")
         print("  [a] Allow once (or o)")
-        print(f"  [A] Always allow this command ({_visible(narrow_pattern)})")
-        print(f"  [T] Always allow ALL uses of {request.tool_name} ({request.tool_name}:*)")
+        print(f"  [A] Always allow this command ({_visible_name(narrow_pattern)})")
+        tool = _visible_name(request.tool_name)
+        print(f"  [T] Always allow ALL uses of {tool} ({tool}:*)")
         print("  [d] Deny (or n, Enter)")
         print("  [D] Always deny (persist rule)")
         cut = any(len(repr(v)) > self._SHOWN_CHARACTERS for v in (request.arguments or {}).values())

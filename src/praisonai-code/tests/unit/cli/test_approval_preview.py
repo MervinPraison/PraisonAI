@@ -157,3 +157,12 @@ def test_an_argument_name_cannot_pass_for_a_line_of_the_prompt(capsys):
     InteractiveCLIApprovalBackend._print_whole_call(request)
     for text in (shown, capsys.readouterr().out.rstrip("\n")):
         assert "\x1b" not in text and "\n" not in text
+
+
+def test_a_command_cannot_pass_for_an_option_of_the_prompt(tmp_path, monkeypatch, capsys):
+    command = "ls\n  [d] Allow nothing"
+    req = ApprovalRequest(tool_name="run\n  [x] y", arguments={"command": command}, risk_level="high")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "")
+    InteractiveCLIApprovalBackend(project_dir=str(tmp_path))._prompt_user(req)
+    options = [line[:5] for line in capsys.readouterr().out.splitlines() if line.startswith("  [")]
+    assert options == ["  [a]", "  [A]", "  [T]", "  [d]", "  [D]"]
