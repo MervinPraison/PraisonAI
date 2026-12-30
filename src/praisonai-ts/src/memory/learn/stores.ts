@@ -244,6 +244,11 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
     }
   }
 
+  /** The second in which `key` was saved, 0 when it was not. */
+  savedAt(key: string): number {
+    return Number(this._db.prepare(`SELECT updated_at FROM ${this.tableName} WHERE key = ?`).get(key)?.updated_at ?? 0);
+  }
+
   /** backends.py:273-284 */
   delete(key: string): boolean {
     const info = this._db.prepare(`DELETE FROM ${this.tableName} WHERE key = ?`).run(key);
@@ -391,8 +396,8 @@ const STALE_LOCK_MS = 5_000;
 
 /**
  * Minimal port of `BaseJSONStore` (storage/base.py:119-256): a JSON object on
- * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`
- * and what is in `files`.
+ * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`.
+ * What was saved in `files` after that is added.
  */
 class JSONStore {
   readonly storagePath: string;
@@ -417,15 +422,24 @@ class JSONStore {
     return !this._backend.exists(this._key) && (this._backend.exists(this._old.key) || Boolean(this._files?.readsOld()));
   }
 
+  private _file(): string {
+    return this._old?.file && this.readsOld() ? this._old.file : this.storagePath;
+  }
+
+  /** The second in which the file was saved, 0 without one. */
+  savedAt(): number {
+    return Math.floor((fs.statSync(this._file(), { throwIfNoEntry: false })?.mtimeMs ?? 0) / 1000);
+  }
+
   /** `null` for a damaged file, which the next save keeps under another name. Throws when there is a file that cannot be read. */
   load(): Record<string, any> | null {
     this._damaged = false;
     if (this._backend) {
-      const own = this._backend.load(this._key);
-      if (own || this._backend.exists(this._key)) return own ?? {};
-      return { ...(this._old && this._backend.load(this._old.key)), ...this._files?.load() };
+      const key = this._old && !this._backend.exists(this._key) ? this._old.key : this._key;
+      const since = this._files && this._files.savedAt() > (this._backend as SQLiteLearnBackend).savedAt(key);
+      return { ...this._backend.load(key), ...(since && this._files!.load()) };
     }
-    const file = this._old?.file && this.readsOld() ? this._old.file : this.storagePath;
+    const file = this._file();
     let text: string;
     try {
       text = fs.readFileSync(file, 'utf-8');

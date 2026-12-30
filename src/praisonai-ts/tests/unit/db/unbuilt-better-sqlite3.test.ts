@@ -59,18 +59,36 @@ describe('the learn store with a better-sqlite3 that cannot open a file', () => 
     }
   });
 
-  onNodeWithSqlite('has both what was in SQLite before the driver broke, and what went to a file since', async () => {
+  onNodeWithSqlite.each([
+    ['for an agent', { agentName: 'Learner' }],
+    ['for all agents', { scope: 'shared' }],
+  ])('has both what was in SQLite before the driver broke, and what went to a file since, %s', async (_whose, owner) => {
     failure = unbuilt;
     const storeDir = path.join(dir, 'notes');
     const backend = new SQLiteLearnBackend(path.join(dir, 'learn.db'));
     new PersonaStore({ backend }).add('Prefers metric units');
     await new Promise((resolve) => setTimeout(resolve, 5)); // an entry's id has the time in it
-    new PersonaStore({ agentName: 'Learner', storeDir }).add('Lives in Oslo');
-    const open = () => new PersonaStore({ agentName: 'Learner', storeDir, backend });
+    const inFile = new PersonaStore({ ...owner, storeDir });
+    inFile.add('Lives in Oslo');
+    const later = Date.now() / 1000 + 60;
+    fs.utimesSync(inFile.storePath, later, later);
+    const open = () => new PersonaStore({ ...owner, storeDir, backend });
     const known = () => open().listAll().map(({ content }) => content).sort();
     expect(known()).toEqual(['Lives in Oslo', 'Prefers metric units']);
+    fs.utimesSync(inFile.storePath, 1, 1);
     open().add('Is called Ann');
     expect(known()).toEqual(['Is called Ann', 'Lives in Oslo', 'Prefers metric units']);
+  });
+
+  onNodeWithSqlite('does not bring back for a new agent what was cleared for all after the move', () => {
+    failure = unbuilt;
+    const storeDir = path.join(dir, 'notes');
+    new PersonaStore({ storeDir }).add('Prefers metric units');
+    const backend = new SQLiteLearnBackend(path.join(dir, 'learn.db'));
+    const all = new PersonaStore({ storeDir, backend, scope: 'shared' });
+    expect(all.listAll()).toHaveLength(1);
+    all.clear();
+    expect(new PersonaStore({ agentName: 'New', storeDir, backend }).listAll()).toEqual([]);
   });
 
   it('reports what is wrong with the file, and does not try another driver', () => {
