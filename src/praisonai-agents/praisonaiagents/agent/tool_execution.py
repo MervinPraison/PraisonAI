@@ -4282,6 +4282,7 @@ class ToolExecutionMixin:
         agent_name = getattr(self, "name", None)
         targets = [function_name]
         run = {}
+        elsewhere = None
         files = []
         if arguments:
             try:
@@ -4342,7 +4343,12 @@ class ToolExecutionMixin:
                     if callable(folder):  # it starts there, not in the current directory
                         cwd = folder(cwd, env)
                     if cwd and isinstance(cwd, str):
-                        cwd = shell_tools._resolve_cwd(cwd, shell_tools._build_subprocess_env(env))
+                        process_env = shell_tools._build_subprocess_env(env)
+                        given = shell_tools._expandvars(os.path.expanduser(cwd), process_env)
+                        if os.path.isabs(given) and not os.path.isdir(given):
+                            # Not here, but the command may run where it is, such as in a compute.
+                            elsewhere = os.path.normpath(given)
+                        cwd = shell_tools._resolve_cwd(cwd, process_env)
                         # Follow symlinks before ``..``, as the OS does.
                         run["cwd"] = os.path.realpath(cwd)
             except Exception as e:  # noqa: BLE001
@@ -4364,9 +4370,11 @@ class ToolExecutionMixin:
         try:
             # A manager of another type may only have ``is_denied``.
             judge = getattr(manager, "is_call_denied", None)
-            refused = judge(targets, agent_name, **run) if judge else any(
+            refused = bool(judge and elsewhere) and judge(
+                targets, agent_name, **{**run, "cwd": elsewhere, "consume": False})
+            refused = refused or (judge(targets, agent_name, **run) if judge else any(
                 manager.is_denied(t, agent_name) for t in targets
-            )
+            ))
             judge = getattr(manager, "is_file_denied", None)
             refused = refused or bool(judge) and any(judge(t, root, agent_name) for t, root in files)
         except Exception as e:  # noqa: BLE001
