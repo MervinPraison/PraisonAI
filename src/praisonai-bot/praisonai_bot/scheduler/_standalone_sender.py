@@ -108,6 +108,15 @@ def _with_home(
     return replace(target, channel_id=chat, thread_id=target.thread_id or thread)
 
 
+def home_targets(target: "DeliveryTarget") -> list:
+    """What ``deliver: all`` means without a gateway: each platform with a home chat."""
+    homes = (
+        _with_home(replace(target, channel=name), name, f"{name.upper()}_HOME_CHANNEL")
+        for name in _STANDALONE_SENDERS
+    )
+    return [home for home in homes if home.channel_id]
+
+
 class _HttpSendError(RuntimeError):
     """HTTP send failure that carries the status code.
 

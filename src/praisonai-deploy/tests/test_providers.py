@@ -458,3 +458,44 @@ def test_get_provider_gcp():
     
     provider = get_provider(config)
     assert isinstance(provider, GCPProvider)
+
+
+def _fly(env_vars=None):
+    from praisonai_deploy.models import CloudConfig
+    from praisonai_deploy.providers.fly import FlyProvider
+
+    return FlyProvider(CloudConfig(
+        provider="fly", region="", service_name="demo", env_vars=env_vars or {}))
+
+
+@pytest.mark.parametrize("name, page", [
+    ("fly", "https://fly.io/docs/flyctl/install/"),
+    ("railway", "https://docs.railway.com/cli"),
+    ("render", "https://render.com/docs/cli"),
+])
+@patch('subprocess.run', side_effect=FileNotFoundError)
+def test_missing_cli_names_its_own_install_page(mock_run, name, page):
+    from praisonai_deploy.models import CloudConfig
+    from praisonai_deploy.providers.fly import FlyProvider
+    from praisonai_deploy.providers.railway import RailwayProvider
+    from praisonai_deploy.providers.render import RenderProvider
+
+    provider = {"fly": FlyProvider, "railway": RailwayProvider, "render": RenderProvider}[name]
+    config = CloudConfig(provider=name, region="", service_name="demo")
+    check = provider(config).doctor().checks[0]
+    assert check.passed is False
+    assert page in check.fix_suggestion
+
+
+@patch('subprocess.run', return_value=Mock(returncode=0, stdout="", stderr=""))
+def test_cli_that_prints_no_version_passes(mock_run):
+    check = _fly().doctor().checks[0]
+    assert (check.passed, check.message) == (True, "flyctl")
+
+
+@pytest.mark.parametrize("force", [False, True])
+@patch('subprocess.run', return_value=Mock(returncode=0, stdout="", stderr=""))
+def test_fly_destroy_does_not_wait_for_an_answer(mock_run, force):
+    result = _fly().destroy(force=force)
+    assert result.success is True
+    assert mock_run.call_args.args[0] == ["flyctl", "apps", "destroy", "demo", "--yes"]

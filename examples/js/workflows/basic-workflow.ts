@@ -3,7 +3,7 @@
  * Demonstrates sequential workflow execution
  */
 
-import { Workflow, parallel, route, loop } from 'praisonai';
+import { Workflow } from 'praisonai';
 
 async function main() {
   // Create a simple workflow
@@ -23,7 +23,7 @@ async function main() {
 
   const result = await workflow.run('  hello world  ');
   console.log('\nFinal output:', result.output);
-  console.log('Steps executed:', result.steps.length);
+  console.log('Steps executed:', result.results.length);
 }
 
 main().catch(console.error);

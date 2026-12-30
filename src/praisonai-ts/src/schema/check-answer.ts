@@ -1,9 +1,10 @@
 /**
  * Checks a structured answer against the schema that was asked for. The text is
  * given back as the model wrote it, so nothing is read loosely here; only what
- * JSON cannot hold, such as a date, counts in its JSON form.
+ * JSON cannot hold, such as a date, counts in its JSON form. The one exception is
+ * null for a field that may be left out: it is left out, in the text as well.
  */
-import { check, describeIssues, readJsonForm, type Limits } from './check-arguments';
+import { check, describeIssues, placeOf, readAnswer, readJsonForm, type Limits } from './check-arguments';
 import { allJsonIn } from './json-in-text';
 
 /** `value` is what the schema made of the answer: defaults filled in, transforms applied. */
@@ -33,9 +34,29 @@ export async function checkAnswer(schema: any, answer: string, decoded = false):
   return 'text' in checked ? checked : misfit ?? { problem: 'it is not valid JSON' };
 }
 
-async function checkValue(schema: any, value: unknown, text: string): Promise<CheckedAnswer> {
-  const outcome = await check(schema, value, readJsonForm, limits);
-  return 'issues' in outcome ? { problem: describeIssues(outcome.issues) } : { text, value: outcome.value };
+/** Whether `value`, as JSON holds it, fits `schema`. `ofModel` is false for what a person or a program gave: null stays null there. */
+export async function checkValue(schema: any, value: unknown, text: string, ofModel = true): Promise<CheckedAnswer> {
+  const outcome = await check(schema, value, ofModel ? readAnswer : readJsonForm, limits);
+  if ('issues' in outcome) {
+    // A field that has to be there and is null was taken out on trial. Say what the model wrote, not that it is missing.
+    const before = new Map(outcome.first?.map((issue) => [placeOf(issue), issue]));
+    return { problem: describeIssues(outcome.issues.map((issue) => before.get(placeOf(issue)) ?? issue)) };
+  }
+  const kept = withoutRemoved(value, outcome.input);
+  return { text: kept === value ? text : JSON.stringify(kept), value: outcome.value };
+}
+
+/** `value` without the fields that `repaired` does not have any more, or `value` itself. A date stays the text it was. */
+function withoutRemoved(value: any, repaired: any): any {
+  if (value === repaired || !value || !repaired || typeof value !== 'object' || typeof repaired !== 'object') return value;
+  if (Array.isArray(value)) {
+    if (!Array.isArray(repaired)) return value; // a set or a map
+    const items = value.map((item, i) => withoutRemoved(item, repaired[i]));
+    return items.some((item, i) => item !== value[i]) ? items : value;
+  }
+  const fields = Object.entries(value).filter(([key]) => key in repaired).map(([key, field]) => [key, withoutRemoved(field, repaired[key])] as const);
+  const changed = fields.length < Object.keys(value).length || fields.some(([key, field]) => field !== value[key]);
+  return changed ? Object.fromEntries(fields) : value;
 }
 
 /** An answer is held to the limits of a plain JSON Schema too. Others, such as `format`, are left alone. */

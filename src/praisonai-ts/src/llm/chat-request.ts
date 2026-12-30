@@ -55,8 +55,11 @@ export function createChat(client: ChatClient, params: any, options?: ChatReques
   return tracer.chat(provider, params, options?.signal, () => request(client, params, options));
 }
 
-async function request(client: ChatClient, params: any, options?: ChatRequestOptions): Promise<any> {
-  if (!(params.tools?.length > 0) || params.reasoning_effort !== undefined) return send(client, params, options);
+function request(client: ChatClient, params: any, options?: ChatRequestOptions): Promise<any> {
+  return !(params.tools?.length > 0) || params.reasoning_effort !== undefined ? send(client, params, options) : requestWithTools(client, params, options);
+}
+
+async function requestWithTools(client: ChatClient, params: any, options?: ChatRequestOptions): Promise<any> {
   const key = `${client.baseURL} ${params.model}`;
   const sendWithoutReasoning = () => send(client, { ...params, reasoning_effort: 'none' }, options);
   if (toolsNeedNoReasoning.has(key)) return sendWithoutReasoning();

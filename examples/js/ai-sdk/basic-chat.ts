@@ -10,11 +10,11 @@
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from 'praisonai';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 async function main() {
   // Create backend with model string
-  const backend = createAISDKBackend('openai/gpt-4o-mini');
+  const backend = createAISDKBackend('openai/gpt-6-luna');
 
   console.log('Sending message to OpenAI...\n');
 
@@ -25,7 +25,6 @@ async function main() {
       { role: 'user', content: 'What are the three primary colors?' }
     ],
     maxTokens: 200,
-    temperature: 0.7,
   });
 
   console.log('Response:', result.text);

@@ -8,26 +8,30 @@ import type { LLMProvider } from '../../llm/providers/types';
 import { Logger } from '../../utils/logger';
 import { pointAtModel, providerOf, type Connection } from '../features/fallback-models';
 import { resolveModelInput } from '../features/model-input';
+import { withTurnSeed } from '../run-scope';
 import type { Agent } from '../simple';
 import { untilAnswered } from './try-again';
 import type { ModelReply, ModelRequest } from './types';
 
-export interface SideRequest extends Omit<ModelRequest, 'onToken' | 'wrapUp' | 'mayBeEmpty'> {
+export interface SideRequest extends Omit<ModelRequest, 'onToken' | 'watchObject' | 'wrapUp' | 'mayBeEmpty'> {
   /** Another model than the agent's own (Python's `reflect_llm` and the `llm` of a feature), by name or as an object. */
   model?: string | LLMProvider;
   /** Where to ask `model`, when the agent's own rules are not to decide that. */
   connection?: Connection;
+  /** The seed of the call that this question belongs to. */
+  seed?: number;
 }
 
 /** Ask one question, not streamed. Nothing of it is printed. */
-export async function askAside(agent: Agent, { model, connection, ...request }: SideRequest): Promise<ModelReply> {
+export async function askAside(agent: Agent, { model, connection, seed, ...request }: SideRequest): Promise<ModelReply> {
   // A question can come before the first turn.
   await agent['ensureAuthCredentials']();
   if (connection || (model !== undefined && model !== agent['llm'])) agent = standInFor(agent, model, connection);
-  return Logger.quietly(() => untilAnswered(agent, async (current) => {
+  const ask = () => Logger.quietly(() => untilAnswered(agent, async (current) => {
     await current['ensureAuthCredentials']();
     return current['portToOwnModel']().ask({ ...request, temperature: request.temperature ?? current['defaultTemperature'], mayBeEmpty: true });
   }, () => !request.signal?.aborted, request.signal));
+  return seed === undefined ? ask() : withTurnSeed(agent, seed, ask);
 }
 
 /** `agent` for one question to another model: what it spends and sends is still counted and marked as the agent's own. */

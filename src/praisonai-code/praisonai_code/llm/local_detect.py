@@ -151,7 +151,7 @@ def _get_json(url: str) -> Optional[dict]:
 
 
 def _probe_ollama_tags(host: str) -> Optional[str]:
-    """Return the first model name from a reachable local endpoint, or ``None``.
+    """Return a chat model name from a reachable local endpoint, or ``None``.
 
     Probes Ollama's native ``/api/tags`` at the server *root* (so a base URL
     ending in ``/v1`` is not mangled into ``/v1/api/tags``). Falls back to the
@@ -168,10 +168,18 @@ def _probe_ollama_tags(host: str) -> Optional[str]:
         data = _get_json(root + "/api/tags")
         if data is not None:
             models = data.get("models")
-            if isinstance(models, list) and models:
-                name = models[0].get("name") if isinstance(models[0], dict) else None
-                if isinstance(name, str) and name:
-                    return f"ollama/{name}"
+            names = [
+                entry["name"] for entry in (models if isinstance(models, list) else ())
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]
+            ]
+            if names:
+                # The default model of the SDK if it is installed, else the first
+                # one that can chat: embedding models refuse a prompt.
+                default = _DEFAULT_LOCAL_MODEL.partition("/")[2]
+                return "ollama/" + next(
+                    (n for n in names if n.partition(":")[0] == default),
+                    next((n for n in names if "embed" not in n.lower()), names[0]),
+                )
 
     data = _get_json(_normalise_base(host) + "/models")
     if data is not None:

@@ -133,6 +133,7 @@ export class AgentLoop {
   private steps: AgentStep[] = [];
   private currentStep = 0;
   private complete = false;
+  private running = false;
   private totalUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
   constructor(config: AgentLoopConfig) {
@@ -278,10 +279,25 @@ export class AgentLoop {
   }
 
   /**
-   * Run the full agent loop until completion.
+   * Run the full agent loop until completion. A second prompt goes on with the
+   * conversation: its steps and usage are its own, and `maxSteps` counts anew.
    */
   async run(prompt: string): Promise<AgentLoopResult> {
-    // Add user message
+    if (this.running) throw new Error('This loop is running. Wait for it, or make a second loop.');
+    this.running = true;
+    try {
+      return await this.runPrompt(prompt);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async runPrompt(prompt: string): Promise<AgentLoopResult> {
+    this.complete = false;
+    this.currentStep = 0;
+    this.steps = [];
+    this.totalUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    this.dropOpenCalls();
     this.addMessage({ role: 'user', content: prompt });
 
     // Run steps until complete
@@ -300,6 +316,16 @@ export class AgentLoop {
     }
 
     return this.getResult();
+  }
+
+  /** Providers refuse a conversation in which a tool call has no result: the last run may have ended with one. */
+  private dropOpenCalls(): void {
+    const at = this.messages.map(({ role }) => role).lastIndexOf('assistant');
+    const calls = this.messages[at]?.toolCalls;
+    const after = this.messages.slice(at + 1);
+    if (!calls?.length || after.some(({ role }) => role !== 'tool')) return;
+    const answered = new Set(after.map(({ toolCallId }) => toolCallId));
+    if (calls.some(({ toolCallId }) => !answered.has(toolCallId))) this.messages.length = at;
   }
 
   /**

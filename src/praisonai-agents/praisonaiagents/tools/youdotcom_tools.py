@@ -92,6 +92,11 @@ class YouTools:
     
     def _get_client(self):
         """Get or create You.com client."""
+        from .web_search import _provider_refusal
+
+        refusal = _provider_refusal("youdotcom")
+        if refusal:
+            return None, refusal
         if self._client is None:
             is_available, error = _check_youdotcom_available(self._get_api_key())
             if not is_available:

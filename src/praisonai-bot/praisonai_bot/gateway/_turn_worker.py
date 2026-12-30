@@ -67,6 +67,8 @@ def _build_gateway(request: Dict[str, Any]) -> Any:
 
 
 async def _run(request: Dict[str, Any], result_fd: int) -> None:
+    from ..bots._turn_outcome import in_session
+
     gateway = agent = None
     spent = request.get("spent", 0.0)
     try:
@@ -75,9 +77,10 @@ async def _run(request: Dict[str, Any], result_fd: int) -> None:
         agent = gateway.get_agent(request["agent_id"])
         agent.chat_history = request["history"]
         agent._total_cost = spent  # ``max_budget`` covers all turns, not one
-        result = await gateway._dispatch_agent_turn(
-            agent, request["content"], attachments=request.get("attachments"),
-        )
+        with in_session(request.get("session_id")):
+            result = await gateway._dispatch_agent_turn(
+                agent, request["content"], attachments=request.get("attachments"),
+            )
         reply = {"ok": True, "result": result}
     except Exception as exc:
         from .server import _turn_error_payload

@@ -8,6 +8,7 @@ for maintainability.
 
 import os
 import inspect
+import itertools
 from praisonaiagents._logging import get_logger
 import threading
 import contextvars
@@ -135,6 +136,17 @@ from collections import OrderedDict
 
 if TYPE_CHECKING:
     pass
+
+
+def _uses_built_in(store, *names) -> bool:
+    """True if the store has the SDK's own version of these methods, not an override.
+
+    ``functools.wraps`` copies ``__module__`` to an override, but not ``__globals__``.
+    """
+    return all(
+        getattr(getattr(store, name), "__globals__", {}).get("__name__", "").startswith("praisonaiagents.session.")
+        for name in names
+    )
 
 
 class MemoryMixin:
@@ -739,14 +751,24 @@ class MemoryMixin:
                     history = _complete_exchanges(history)
                     # The store returns LLM-shaped dicts (to_llm_message), so
                     # keep tool_calls / tool_call_id intact (#6217).
-                    self.chat_history[:0] = [dict(msg) for msg in history]
-                    # Restored turns already live in the auto-save session:
+                    # Restored turns that already live in the auto-save session:
                     # move the cursor past them so they are not re-appended.
-                    auto_save = getattr(self, "auto_save", None)
-                    if auto_save and auto_save == self._session_id:
-                        self._auto_save_last_index = (
-                            getattr(self, "_auto_save_last_index", 0) + len(history)
-                        )
+                    auto_save, saved = getattr(self, "auto_save", None), 0
+                    if auto_save == self._session_id:
+                        saved = len(history)
+                    elif auto_save:  # a copy, which may lack turns made while it was off
+                        turns = list(map(key, history))
+                        copy = list(map(key, self._session_store.get_chat_history(auto_save) or []))
+
+                        def matching(end):
+                            """How many turns up to ``end`` are the last ones of the copy."""
+                            pairs = zip(reversed(turns[:end]), reversed(copy))
+                            return sum(1 for _ in itertools.takewhile(lambda pair: pair[0] == pair[1], pairs))
+                        saved = max(range(len(turns), -1, -1), key=matching)
+                        if matching(saved) < max(1, min(2, len(copy), saved)):
+                            saved = 0
+                    self.chat_history[:0] = [dict(msg) for msg in history]
+                    self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + saved
                     logger.info(f"Restored session {self._session_id} with {len(history)} messages from JSON store")
             self._session_resume_pending = False
         except OSError as e:
@@ -927,15 +949,14 @@ class MemoryMixin:
         if store is None or session_id is None:
             return False
         # A custom store, or a subclass with its own add_message, sees every message.
-        # functools.wraps copies __module__ to such an override, but not __globals__.
-        bulk = hasattr(type(store), "_append_messages") and all(
-            getattr(getattr(store, name), "__globals__", {}).get("__name__", "").startswith("praisonaiagents.session.")
-            for name in ("add_message", "add_user_message", "add_assistant_message", "update_session_metadata")
-        )
+        bulk = hasattr(type(store), "_append_messages") and _uses_built_in(
+            store, "add_message", "add_user_message", "add_assistant_message", "update_session_metadata")
         saved = failed = 0  # saved: up to and including the last message written
         try:
             if bulk:
-                if store._append_messages(session_id, messages, self._session_stats()):
+                if self._save_with_usage(
+                    lambda usage: store._append_messages(session_id, messages, self._session_stats(), usage)
+                ):
                     saved = len(messages)
                 elif messages and "_staged_at" in messages[0]:
                     return False  # Already handled as a single failed exchange.
@@ -1152,17 +1173,53 @@ class MemoryMixin:
         if not hasattr(store, "update_session_metadata"):
             return
         try:
-            store.update_session_metadata(session_id, **self._session_stats())
+            if hasattr(store, "add_session_usage") and _uses_built_in(
+                store, "add_session_usage", "update_session_metadata"
+            ):
+                self._save_with_usage(
+                    lambda usage: store.add_session_usage(session_id, **usage, **self._session_stats())
+                )
+                return
+            # A custom store gets the totals of this agent, as before.
+            summary = getattr(self, "cost_summary", {}) or {}
+            store.update_session_metadata(
+                session_id, **self._session_stats(), cost=summary.get("cost", 0),
+                total_tokens=summary.get("tokens_in", 0) + summary.get("tokens_out", 0),
+            )
         except Exception as e:
             logger.debug(f"Session stats persist skipped: {e}")
 
+    def _save_with_usage(self, write) -> bool:
+        """Call ``write(usage)`` with the tokens and cost that no session has yet.
+
+        They are claimed first, so two threads cannot both add them, and given
+        back when ``write`` does not return True. ``write`` lowers ``usage`` to
+        what it saved.
+        """
+        totals = self._usage_totals
+        with self._cost_lock:
+            tokens, cost = totals["in"] + totals["out"], totals["cost"]
+            saved_tokens, saved_cost = totals.get("saved", (0, 0.0))
+            totals["saved"] = (tokens, cost)
+        claimed = {"total_tokens": tokens - saved_tokens, "cost": cost - saved_cost}
+        usage, written = dict(claimed), False
+        try:
+            written = bool(write(usage))
+        finally:
+            kept = usage if written else dict.fromkeys(claimed, 0)
+            if kept != claimed:
+                with self._cost_lock:
+                    tokens, cost = totals["saved"]
+                    totals["saved"] = (
+                        tokens - claimed["total_tokens"] + kept["total_tokens"],
+                        cost - claimed["cost"] + kept["cost"],
+                    )
+        return written
+
     def _session_stats(self) -> dict:
-        summary = getattr(self, "cost_summary", {}) or {}
         llm = getattr(self, "llm", None)
         return {
             "model": str(llm) if llm is not None else None,
-            "total_tokens": summary.get("tokens_in", 0) + summary.get("tokens_out", 0),
-            "cost": summary.get("cost", 0),
             "source": getattr(self, "_session_source", "chat"),
             "agent_id": getattr(self, "agent_id", None) or getattr(self, "_agent_id", None),
         }
@@ -1203,6 +1260,10 @@ class MemoryMixin:
         """
         if not self._auto_memory or not self._memory_instance or self._memory_writes_disabled():
             return
+
+        from ..session.provenance import JOB_TURN_NOTE
+        if JOB_TURN_NOTE in str(user_message):
+            return  # a sub-agent's text states no facts about the user
 
         try:
             from ..memory.auto_memory import AutoMemory

@@ -96,10 +96,15 @@ def test_scheduled_rules_that_are_no_mapping_are_an_error(tmp_path, bad):
             scheduled(tmp_path, **where)
 
 
-def test_scheduled_agents_written_as_a_mapping_of_names_cannot_have_rules(tmp_path):
+def test_the_rules_of_scheduled_agents_written_as_a_mapping_of_names(tmp_path):
     from praisonai.scheduler.yaml_loader import load_agent_yaml_with_schedule
 
     path = write(tmp_path / "s.yaml", {"agents": {"a": {"role": "r", "permissions": DENY}}, "task": "go"})
+    config = load_agent_yaml_with_schedule(path)[0]
+    assert (config["name"], config["permissions"]) == ("a", DENY)
+    # Mixed with fields of one agent, the rules would not be used.
+    path = write(tmp_path / "s.yaml", {
+        "agents": {"role": "r", "a": {"permissions": DENY}}, "task": "go"})
     with pytest.raises(ValueError, match="Write 'agents' as a list"):
         load_agent_yaml_with_schedule(path)
     path = write(tmp_path / "s.yaml", {"agents": {"role": "r", "approval": {"permissions": DENY}}, "task": "go"})
@@ -114,6 +119,17 @@ def template(tmp_path, workflow, agents=None):
     write(tmp_path / "t" / "workflow.yaml", workflow)
     write(tmp_path / "t" / "agents.yaml", agents or {})
     return str(tmp_path / "t")
+
+
+@pytest.mark.parametrize("gate", ["permissions", "approval", "guardrails"])
+def test_a_gate_of_an_agent_written_flat_is_not_taken_for_an_agent(tmp_path, gate):
+    from praisonai.scheduler.yaml_loader import load_agent_yaml_with_schedule
+
+    path = tmp_path / "agents.yaml"
+    path.write_text(yaml.safe_dump({"agents": {gate: {"bash:*": "deny"}}, "task": "t"}))
+    agent, _ = load_agent_yaml_with_schedule(str(path))
+    assert agent[gate] == {"bash:*": "deny"} and "name" not in agent
+
 
 
 def test_a_template_with_steps_runs_under_its_rules(tmp_path, ran, capsys):

@@ -12,7 +12,7 @@ from ..models import DeployResult, DeployStatus, DestroyResult, ServiceState
 from .base import BaseProvider
 
 
-def _check_cli(name: str, version_args: list[str]) -> DoctorCheckResult:
+def _check_cli(name: str, version_args: list[str], install_url: str) -> DoctorCheckResult:
     try:
         result = subprocess.run(
             [name, *version_args],
@@ -21,7 +21,7 @@ def _check_cli(name: str, version_args: list[str]) -> DoctorCheckResult:
             timeout=10,
         )
         if result.returncode == 0:
-            version = (result.stdout or result.stderr or "").strip().splitlines()[0]
+            version = ((result.stdout or result.stderr or "").strip() or name).splitlines()[0]
             return DoctorCheckResult(name=f"{name} CLI", passed=True, message=version)
         return DoctorCheckResult(
             name=f"{name} CLI",
@@ -34,7 +34,7 @@ def _check_cli(name: str, version_args: list[str]) -> DoctorCheckResult:
             name=f"{name} CLI",
             passed=False,
             message=f"{name} not found",
-            fix_suggestion=f"Install {name} (https://fly.io/docs/flyctl/install/)",
+            fix_suggestion=f"Install {name} ({install_url})",
         )
     except Exception as e:
         return DoctorCheckResult(name=f"{name} CLI", passed=False, message=str(e))
@@ -49,7 +49,7 @@ class FlyProvider(BaseProvider):
     def doctor(self) -> DoctorReport:
         import os
 
-        checks = [_check_cli("flyctl", ["version"])]
+        checks = [_check_cli("flyctl", ["version"], "https://fly.io/docs/flyctl/install/")]
         token = os.environ.get("FLY_API_TOKEN") or os.environ.get("FLY_ACCESS_TOKEN")
         authed = bool(token)
         # A `fly auth login` session stores the token in the flyctl config
@@ -227,9 +227,8 @@ class FlyProvider(BaseProvider):
     def destroy(self, force: bool = False) -> DestroyResult:
         app = self.config.service_name
         try:
-            cmd = ["flyctl", "apps", "destroy", app]
-            if force:
-                cmd.append("--yes")
+            # The caller has decided. Without a terminal flyctl refuses to ask again.
+            cmd = ["flyctl", "apps", "destroy", app, "--yes"]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
             if result.returncode != 0:
                 return DestroyResult(

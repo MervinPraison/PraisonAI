@@ -98,7 +98,6 @@ def test_channels_that_refuse_unknown_users_keep_their_text(
 
 @pytest.mark.parametrize("settings", [{}, {"allowed_users": ["1"], "unknown_user_policy": "deny"}])
 @pytest.mark.parametrize("platform, text", [
-    ("linear", "Every request with a valid signature reaches the agent."),
     ("webhook", "Every request with a valid signature reaches the agent."),
     ("local", "Whoever types in this terminal is answered."),
 ])

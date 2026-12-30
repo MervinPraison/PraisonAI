@@ -65,6 +65,35 @@ describe('runAutonomous', () => {
       .toMatchObject({ success: true, completionReason: 'promise', iterations: 3, output: 'Now. <promise>X</promise>' });
   });
 
+  describe('the promise beside an answer to a schema', () => {
+    const outputSchema = { type: 'object', properties: { n: { type: 'number' } }, required: ['n'] };
+    const TAG = '<promise>X</promise>';
+    const run = async (written: string[], config: Record<string, unknown>) => {
+      let i = 0;
+      await serve(({ messages }) => (/Reflect on your/.test(messages.at(-1).content)
+        ? { text: `{"reflection":"meh","satisfactory":"${i % 2 ? 'no' : 'yes'}"}` } : { text: written[i++] ?? '{"n":0}' }));
+      return agent({ outputSchema, ...config }).runAutonomous(TASK, { completionPromise: 'X', maxIterations: 2 });
+    };
+    const reflection = { minIterations: 1, maxIterations: 3 };
+
+    it.each([
+      ['is heard', [`{"n":1} ${TAG}`], {}, 1],
+      ['is gone when reflection keeps the JSON and drops it', [`{"n":1} ${TAG}`, '{"n":1}', '{"n":2}', '{"n":2}'], { reflection }, 0],
+      ['is heard when reflection adds it to the same JSON', ['{"n":1}', `{"n":1} ${TAG}`], { reflection }, 1],
+    ])('%s', async (_what, written, config, done) => {
+      expect(await run(written, config)).toMatchObject(done ? { completionReason: 'promise', iterations: 1, output: '{"n":1}' } : { completionReason: 'max_iterations' });
+    });
+  });
+
+  it.each<[string, Record<string, unknown>, object]>([
+    ['takes it away', { guardrails: [(text: any) => ({ status: 'warning', modifiedContent: String(text.raw ?? text).replace(/ <promise>.*/, '') })] }, { success: false }],
+    ['adds it', { hooks: { agent_complete: (context: any) => ({ ...context, response: `${context.response} <promise>Y</promise>` }) } }, { success: true, completionReason: 'promise' }],
+  ])('a guardrail or hook that %s has the last word on the promise', async (_what, config, result) => {
+    await serve(() => ({ text: 'Ready. <promise>X</promise>' }));
+    const completionPromise = 'success' in result && (result as any).success ? 'Y' : 'X';
+    expect(await agent(config).runAutonomous(TASK, { completionPromise, maxIterations: 2 })).toMatchObject(result);
+  });
+
   it('with a promise, "done" is not enough', async () => {
     await serve((_, i) => ({ text: `All done, task completed ${i}` }));
     const result = await agent().runAutonomous(TASK, { completionPromise: 'X', maxIterations: 3 });

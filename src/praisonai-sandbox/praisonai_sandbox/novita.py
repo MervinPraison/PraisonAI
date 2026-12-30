@@ -52,6 +52,9 @@ class NovitaSandbox:
             config: Optional sandbox configuration
         """
         self.config = config or SandboxConfig(sandbox_type="novita")
+        from ._enforce import require_remote_enforceable
+
+        require_remote_enforceable("NovitaSandbox", self.config)
         self._sandbox = None
         self._is_running = False
 

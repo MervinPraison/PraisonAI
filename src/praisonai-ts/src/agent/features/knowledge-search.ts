@@ -1,7 +1,9 @@
 /** What `knowledge` does in a turn of an Agent: load the sources once, and look up the prompt. Loaded by the first turn that has some. */
 import { KnowledgeBase } from '../../knowledge/rag';
 import { Logger } from '../../utils/logger';
+import { untilAborted } from '../cancelled';
 import type { AgentKnowledgeStore, ResolvedKnowledge } from './knowledge-input';
+import { ConfiguredKnowledge } from './knowledge-store';
 
 /** Load the sources on first use. */
 export function loadKnowledge(input: ResolvedKnowledge): Promise<void> | undefined {
@@ -18,13 +20,14 @@ export function loadKnowledge(input: ResolvedKnowledge): Promise<void> | undefin
 }
 
 /** What the knowledge says about `prompt`; '' when it says nothing or cannot be reached. */
-export async function retrieveKnowledge(input: ResolvedKnowledge, prompt: string): Promise<string> {
+export async function retrieveKnowledge(input: ResolvedKnowledge, prompt: string, signal?: AbortSignal): Promise<string> {
   await loadKnowledge(input);
   try {
-    const found = await searchKnowledge(input.store, prompt);
+    const found = await untilAborted(searchKnowledge(input.store, prompt, signal), signal);
     if (!input.retry) input.failure = undefined;
     return found;
   } catch (error) {
+    if (signal?.aborted) throw error;
     await warnOfStore(input, 'Knowledge retrieval failed, so replies are given without it', error);
     return '';
   }
@@ -45,8 +48,9 @@ function hitText(hit: any): string {
 }
 
 /** Search `store` and number the matching texts for the system prompt; '' when nothing matched. */
-export async function searchKnowledge(store: AgentKnowledgeStore, query: string): Promise<string> {
-  const found = await store.search(query);
+export async function searchKnowledge(store: AgentKnowledgeStore, query: string, signal?: AbortSignal): Promise<string> {
+  // A store of the caller may read a second argument in its own way.
+  const found = await (signal && store instanceof ConfiguredKnowledge ? store.search(query, { signal }) : store.search(query));
   if (store instanceof KnowledgeBase) return store.buildContext(found as Parameters<KnowledgeBase['buildContext']>[0]);
   const hits: unknown = Array.isArray(found) ? found : (found as { results?: unknown } | null | undefined)?.results;
   if (!Array.isArray(hits)) return '';

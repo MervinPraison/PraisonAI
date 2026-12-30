@@ -19,14 +19,22 @@ export interface RouteHandlerConfig {
    * what was said, pass a function that makes one: `agent: () => new MyAgent()`.
    */
   agent?: RouteAgentSource;
-  /** Handler function, when not using `agent` */
-  handler?: (input: any) => Promise<any>;
+  /**
+   * Handler function, when not using `agent`. `signal` aborts when the visitor leaves: give it to
+   * the model call, as in `handler: (input, { signal } = {}) => agent.chat(input.message, { signal })`.
+   */
+  handler?: (input: any, context?: { signal: AbortSignal }) => Promise<any>;
   /**
    * Enable streaming (default: true for a handler that returns a stream, false for an agent).
    * `'ui-message'` streams in the format that `useChat` of the AI SDK (ai 5 and later) reads,
    * with the agent's tool calls.
    */
   streaming?: boolean | 'ui-message';
+  /**
+   * With `streaming: 'ui-message'`: tell the page which agent and task of a team, or step of a
+   * flow, is at work. Every visitor can then read their names. Default: false.
+   */
+  showTasks?: boolean;
   /**
    * Ends an answer that takes longer than this many seconds: with status 504, or
    * with an error at the end of a stream that has begun. An `Agent` stops
@@ -43,7 +51,7 @@ export interface RouteHandlerConfig {
 }
 
 /**
- * Create a Next.js App Router route handler.
+ * Create a Next.js App Router route handler. An agent stops working when the visitor leaves.
  * 
  * @example app/api/chat/route.ts
  * ```typescript
@@ -142,7 +150,7 @@ export function createRouteHandler(config: RouteHandlerConfig) {
 }
 
 /**
- * Create a Next.js Pages Router API handler.
+ * Create a Next.js Pages Router API handler. An agent stops working when the visitor leaves.
  * 
  * @example pages/api/chat.ts
  * ```typescript
@@ -253,7 +261,7 @@ function timeLimit(seconds?: number): TimeLimit {
 /** The function that answers a request body: the handler, or the agent. */
 function resolveRun(config: RouteHandlerConfig): (body: any, signal: AbortSignal, deadline?: AbortSignal) => Promise<any> {
   const { agent, handler } = config;
-  if (typeof handler === 'function') return body => handler(body);
+  if (typeof handler === 'function') return (body, signal) => handler(body, { signal });
   if (typeof agent === 'function' || typeof agent?.chat === 'function') {
     return async (body, signal, deadline) => {
       const { runAgentRequest } = await import('./request-agent');
@@ -271,14 +279,14 @@ async function uiMessageResponse(
   if (typeof config.handler !== 'function') {
     const { streamAgentRequest } = await import('./request-agent');
     const events = await limit.race(streamAgentRequest(config.agent!, body, visitor, limit.signal));
-    return toUIMessageStreamResponse(limit.stream(events), { headers });
+    return toUIMessageStreamResponse(limit.stream(events), { headers, showTasks: config.showTasks });
   }
-  const result = await limit.race(config.handler(body));
+  const result = await limit.race(config.handler(body, { signal: visitor.signal }));
   if (result instanceof Response) return result;
   // An AI SDK result sends itself.
   if (result?.toUIMessageStreamResponse ?? result?.toDataStreamResponse) return toUIMessageStreamResponse(result, { headers });
   const pieces = result?.[Symbol.asyncIterator] ? result : result?.textStream;
-  if (pieces) return toUIMessageStreamResponse(limit.stream(pieces), { headers });
+  if (pieces) return toUIMessageStreamResponse(limit.stream(pieces), { headers, showTasks: config.showTasks });
   const text = typeof result === 'string' ? result : String(await result?.text ?? '');
   return toUIMessageStreamResponse((async function* () { yield text; })(), { headers });
 }

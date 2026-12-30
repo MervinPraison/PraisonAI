@@ -6,7 +6,7 @@
  * its own copy, which starts with the conversation the request itself brings.
  * Tools, knowledge, the model client and a memory file stay shared.
  */
-import { forkAgent, isSdkAgent, prepareAgent, sharesMemory } from '../agent/fork';
+import { forkAgent, isSdkAgent, isSdkTeam, prepareAgent, sharesMemory } from '../agent/fork';
 import type { Agent } from '../agent/simple';
 import { linkAbortSignal } from '../utils/abort-link';
 
@@ -142,7 +142,7 @@ async function* streamUntilGone(
   }
 }
 
-/** Answer one request body: the whole text, or a stream of it that `signal` stops. `deadline` stops both. */
+/** Answer one request body: the whole text, or a stream of it. The agent stops at the `deadline`, and when the visitor leaves (`signal`). */
 export async function runAgentRequest(
   agent: RouteAgentSource,
   body: unknown,
@@ -154,11 +154,12 @@ export async function runAgentRequest(
   if (streaming && typeof own.stream === 'function') {
     return { textStream: streamUntilGone(own, 'stream', prompt, signal, deadline) };
   }
-  return { text: await replyText(own, prompt, deadline) };
+  return { text: await replyText(own, prompt, deadline, signal) };
 }
 
-async function replyText(own: RouteAgent, prompt: string, deadline?: AbortSignal): Promise<string> {
-  const link = deadline && isSdkAgent(own) ? linkAbortSignal(own['signal'], deadline) : undefined;
+async function replyText(own: RouteAgent, prompt: string, deadline?: AbortSignal, visitor?: AbortSignal): Promise<string> {
+  const agent = isSdkAgent(own);
+  const link = (deadline ?? visitor) && (agent || isSdkTeam(own)) ? linkAbortSignal(agent ? own['signal'] : undefined, deadline, visitor) : undefined;
   try {
     const reply: any = await (link ? (own as Agent).chat(prompt, { signal: link.signal }) : own.chat(prompt));
     return typeof reply === 'string' ? reply : reply?.text ?? JSON.stringify(reply);
@@ -178,7 +179,7 @@ export async function streamAgentRequest(
   const kind = (['streamEvents', 'stream'] as const).find(name => typeof own[name] === 'function');
   const pieces = kind
     ? streamUntilGone(own, kind, prompt, visitor.signal, deadline)
-    : (async function* () { yield await replyText(own, prompt, deadline); })();
+    : (async function* () { yield await replyText(own, prompt, deadline, visitor.signal); })();
   const next = () => pieces.next();
   // Nobody reads on: stop the model at once, not at its next piece.
   const leave = () => {

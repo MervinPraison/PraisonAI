@@ -5,9 +5,7 @@ Examples demonstrating how to use different LLM providers with PraisonAI TypeScr
 ## Setup
 
 ```bash
-# Install dependencies
-cd /path/to/praisonai-ts
-pnpm install
+npm install praisonai
 
 # Set API keys
 export OPENAI_API_KEY=sk-...
@@ -22,15 +20,14 @@ export GOOGLE_API_KEY=AIza...
 | `multi-provider.ts` | Use multiple providers in one workflow |
 | `openai-compatible.ts` | Use OpenAI-compatible APIs (LM Studio, etc.) |
 | `local-ollama.ts` | Use local Ollama models |
-| `provider-selection.ts` | Dynamic provider selection based on task |
 
 ## Running Examples
 
 ```bash
 # Run with ts-node or tsx
-npx tsx examples/js/providers/multi-provider.ts
-npx tsx examples/js/providers/openai-compatible.ts
-npx tsx examples/js/providers/local-ollama.ts
+npx tsx multi-provider.ts
+npx tsx openai-compatible.ts
+npx tsx local-ollama.ts
 ```
 
 ## Environment Variables

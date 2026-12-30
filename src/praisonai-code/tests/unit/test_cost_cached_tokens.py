@@ -207,6 +207,24 @@ def test_saved_session_preserves_free_cache_rate(collector, project, monkeypatch
     assert accumulate_session_usage("s1", "acme-1")["cost"] == 0.4
 
 
+def test_a_chat_between_two_discounted_runs_keeps_its_cost(collector, project):
+    from praisonai_code.cli.state.project_sessions import accumulate_session_usage, get_project_session_store
+
+    store = get_project_session_store()
+    store.add_message("s1", "user", "hi")
+
+    def run():
+        _track(collector, "gpt-4o", 1_000_000, 900_000, 10_000)
+        store.add_session_usage("s1", total_tokens=1_010_000, cost=1.475)  # the agent saved the discounted price
+        return accumulate_session_usage("s1", "gpt-4o")
+
+    assert run()["cost"] == pytest.approx(1.475)
+    store.add_session_usage("s1", total_tokens=1000, cost=0.5)
+    usage = run()
+    assert usage["total_tokens"] == 2_021_000
+    assert usage["cost"] == pytest.approx(3.45)
+
+
 # OpenAI counts cached tokens inside the input. Anthropic counts them beside it,
 # and litellm adds them to ``prompt_tokens`` before the collector sees them.
 ANSWERS = {
