@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 import praisonaiagents.knowledge as knowledge_module
 import praisonaiagents.rag as rag_module
 from praisonai.cli.commands import rag
-from praisonai_code.cli.commands import retrieval
+from praisonai_code.cli.commands import retrieval, serve
 from praisonaiagents.rag import Citation, RAGResult
 
 RealKnowledge = knowledge_module.Knowledge
@@ -93,19 +93,22 @@ def test_the_scope_can_come_from_the_config_file(folder, ask):
     assert "14 days" in ASK[ask]("-f", "c.yaml").output
 
 
+@pytest.mark.parametrize("command", [(rag, "serve", "--openai-compat"), (serve, "rag")])
 @pytest.mark.parametrize("config, args", [("knowledge:\n", ()), ("user_id: alice\n", ("-u", "alice"))])
-def test_the_server_searches_in_the_scope(folder, config, args):
+def test_the_server_searches_in_the_scope(folder, config, args, command):
     pytest.importorskip("fastapi")
     pytest.importorskip("uvicorn")
     from fastapi.testclient import TestClient
 
     (folder / "c.yaml").write_text(config)
     run(rag, "index", "terms.md", *args)
-    with patch("uvicorn.run") as serve:
-        result = run(rag, "serve", "--openai-compat", "-f", "c.yaml")
-    assert serve.called, result.output
-    client = TestClient(serve.call_args.args[0], base_url="http://127.0.0.1")
-    for path, body in (("/rag/query", {"question": "refunds"}), ("/rag/chat", {"question": "refunds"}),
-                       ("/v1/chat/completions", {"messages": [{"role": "user", "content": "refunds"}]})):
+    with patch("uvicorn.run") as start:
+        result = run(*command, "-f", "c.yaml")
+    assert start.called, result.output
+    client = TestClient(start.call_args.args[0], base_url="http://127.0.0.1")
+    requests = [("/rag/query", {"question": "refunds"}), ("/rag/chat", {"question": "refunds"})]
+    if "--openai-compat" in command:
+        requests.append(("/v1/chat/completions", {"messages": [{"role": "user", "content": "refunds"}]}))
+    for path, body in requests:
         answer = client.post(path, json=body)
         assert answer.status_code == 200 and "14 days" in answer.text, path
