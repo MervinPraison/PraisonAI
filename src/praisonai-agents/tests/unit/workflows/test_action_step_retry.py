@@ -7,12 +7,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from praisonaiagents import AgentFlow, Task, tool
+from praisonaiagents.tools import registry
 from praisonaiagents.workflows import parallel
 
 
 @pytest.fixture
 def paying_model(monkeypatch, tmp_path):
     """A local model that pays the invoice unless its messages show that it has."""
+
+    monkeypatch.setattr(registry, "_global_registry", registry.ToolRegistry(discovery_enabled=False))
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -46,6 +49,8 @@ def paying_model(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{httpd.server_address[1]}/v1")
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     yield
@@ -70,7 +75,10 @@ def test_a_rejected_answer_does_not_repeat_the_tools_of_an_action_step(paying_mo
 
     step = Task(name="pay", action="Pay invoice A-17.", tools=[charge], guardrails=reject_once)
     flow = AgentFlow(steps=[parallel([step])] if nested else [step], output="silent")
-    result = flow.start("go") if mode == "start" else asyncio.run(flow.astart("go"))
+    if mode == "start":
+        result = flow.start("go", llm="gpt-4o-mini")
+    else:
+        result = asyncio.run(flow.astart("go", llm="gpt-4o-mini"))
 
     assert result["output"] == "Paid."
     assert len(checked) == 2
