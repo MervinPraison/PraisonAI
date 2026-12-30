@@ -21,16 +21,20 @@ class RerankResult:
 def _to_result(
     response: Any, return_documents: bool, model: str, metadata: Optional[Dict[str, Any]]
 ) -> RerankResult:
+    def value(item, name, default=None):
+        # LiteLLM gives each result as a dict
+        return item.get(name, default) if isinstance(item, dict) else getattr(item, name, default)
+    
     results = []
-    if hasattr(response, 'results'):
-        for item in response.results:
-            result_dict = {
-                'index': getattr(item, 'index', 0),
-                'relevance_score': getattr(item, 'relevance_score', 0.0),
-            }
-            if return_documents and hasattr(item, 'document'):
-                result_dict['document'] = item.document
-            results.append(result_dict)
+    for item in getattr(response, 'results', None) or []:
+        result_dict = {
+            'index': value(item, 'index', 0),
+            'relevance_score': value(item, 'relevance_score', 0.0),
+        }
+        document = value(item, 'document')
+        if return_documents and document is not None:
+            result_dict['document'] = document
+        results.append(result_dict)
     
     return RerankResult(
         results=results,
