@@ -1213,3 +1213,25 @@ def test_a_denial_by_tool_name_and_argument_holds(built, files, monkeypatch, arg
     monkeypatch.setattr("sys.stdin", io.StringIO())
     assert _allows(built[0], tool, **runs)
     assert built[0]._check_permission_manager_deny(tool, refused) or not _allows(built[0], tool, **refused)
+
+
+@pytest.mark.parametrize("rules", ['"*": ask', '"edit:*": ask', "default: ask"])
+@pytest.mark.parametrize("command", [["run"], ["run", "--approval", "none"], ["chat"], ["code", "-p"]], ids=" ".join)
+def test_an_ask_rule_counts_for_an_edit_in_every_command(built, files, monkeypatch, command, rules):
+    config = files / "home" / ".praisonai" / "config.yaml"
+    config.write_text(f"permissions:\n  {rules}\n")
+    note = files / "work" / "a.txt"
+    note.write_text("hello")
+    result = _invoke(monkeypatch, [*command, "go"])
+    assert built, result.output
+    for agent in built:
+        agent.execute_tool("edit_file", {"filepath": "a.txt", "old_string": "hello", "new_string": "bye"})
+    assert note.read_text() == "hello"
+
+
+def test_an_edit_in_run_still_needs_no_answer_without_a_rule(built, files, monkeypatch):
+    note = files / "work" / "a.txt"
+    note.write_text("hello")
+    _invoke(monkeypatch, ["run", "go"])
+    built[0].execute_tool("edit_file", {"filepath": "a.txt", "old_string": "hello", "new_string": "bye"})
+    assert note.read_text() == "bye"
