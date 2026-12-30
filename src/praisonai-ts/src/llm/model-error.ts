@@ -195,6 +195,9 @@ export function checkHeaders(headers: Record<string, unknown> | undefined): void
   }
 }
 
+/** What the AI SDK keeps of a request and its answer: the whole conversation is in there. Read by name, not printed. */
+const NOT_PRINTED = ['requestBodyValues', 'requestBody', 'responseBody', 'responseHeaders'];
+
 type Clean = (text: string) => string;
 
 /** `value` with each text in it cleaned, or `value` itself when that changes nothing. Undefined: it cannot be written as JSON. */
@@ -219,7 +222,7 @@ function cleanOriginal(error: any, clean: Clean, seen = new Set<unknown>()): voi
   for (const name of new Set(['message', 'stack', 'cause', ...Object.keys(error)])) {
     const value = error[name];
     if (typeof value !== 'string' && (typeof value !== 'object' || value === null)) continue;
-    if (typeof value === 'object' && (name === 'cause' || name === 'errors')) {
+    if (typeof value === 'object' && (name === 'cause' || name === 'errors' || name === 'lastError')) {
       for (const inner of [value].flat()) if (inner && typeof inner === 'object') cleanOriginal(inner, clean, seen);
       continue;
     }
@@ -228,6 +231,7 @@ function cleanOriginal(error: any, clean: Clean, seen = new Set<unknown>()): voi
     if (cleaned === undefined) Reflect.defineProperty(error, name, { value, enumerable: false, configurable: true, writable: true });
     else if (cleaned !== value) Reflect.set(error, name, cleaned);
   }
+  for (const name of NOT_PRINTED) if (name in error) Reflect.defineProperty(error, name, { enumerable: false });
 }
 
 /** Name the provider and the model on an `LLMError` that was made where they are not known. */
@@ -248,18 +252,19 @@ export function nameModel<T>(error: T, { provider, model }: AskedModel): T {
 }
 
 /** What came in place of an answer: often a page, from a wrong address or a proxy. */
-export function noAnswer(text = '', url?: string): string {
-  const seen = text.trim() ? `"${text.trim().slice(0, 200)}"` : 'nothing';
+export function noAnswer(text = '', url?: string, headers?: Record<string, unknown>): string {
+  // Cleaned before it is cut: half a key does not look like one.
+  const seen = text.trim() ? `"${withoutSecrets(text.trim(), headers).slice(0, 200)}"` : 'nothing';
   return `The server did not send an answer of a model but ${seen}. ${check(place(url) || 'the base URL')}`;
 }
 
 /** The body of an answer that has to be JSON. */
-export async function readJson(response: Response, url?: string): Promise<any> {
+export async function readJson(response: Response, url?: string, headers?: Record<string, unknown>): Promise<any> {
   const text = await response.text();
   try {
     return JSON.parse(text);
   } catch (error: any) {
-    throw Object.assign(new SyntaxError(`${error.message}. ${noAnswer(text, response.url || url)}`), { cause: error });
+    throw Object.assign(new SyntaxError(`${error.message}. ${noAnswer(text, response.url || url, headers)}`), { cause: error });
   }
 }
 

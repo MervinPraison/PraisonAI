@@ -109,9 +109,9 @@ export abstract class BaseProvider implements LLMProvider {
   /** The body of an answer. The connection can still break while it comes. */
   protected async read(response: Response): Promise<any> {
     try {
-      const answer = await readJson(response);
+      const answer = await readJson(response, undefined, this.asked.headers);
       if (answer?.error) throw this.refusal(answer.error, statusIn(answer.error), response);
-      if (!answer || typeof answer !== 'object') throw new Error(noAnswer(JSON.stringify(answer), response.url));
+      if (!answer || typeof answer !== 'object') throw new Error(noAnswer(JSON.stringify(answer), response.url, this.asked.headers));
       return answer;
     } catch (error) {
       throw toModelError(error, this.asked);
@@ -122,7 +122,7 @@ export abstract class BaseProvider implements LLMProvider {
   protected async *events(response: Response): AsyncGenerator<any, void, undefined> {
     const noEvents = (text: string): Error => {
       const error = jsonOrText(text)?.error;
-      return error ? this.refusal(error, statusIn(error), response) : new Error(noAnswer(text, response.url));
+      return error ? this.refusal(error, statusIn(error), response) : new Error(noAnswer(text, response.url, this.asked.headers));
     };
     try {
       for await (const data of readEventData(response, noEvents)) {

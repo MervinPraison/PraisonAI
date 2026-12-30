@@ -4,6 +4,8 @@
  */
 import type { ApprovalManager } from '../../ai/tool-approval';
 import { MODEL_FAILURE, modelErrorIn } from '../../errors-base';
+import { ModelAnswerError } from '../../llm/answer-outcome';
+import { visitorText } from '../../llm/model-error';
 import { wait } from '../../llm/retry';
 import { parseToolArguments } from '../../tools/agent-tools';
 import type { ToolContext } from '../../tools/decorator';
@@ -142,11 +144,15 @@ export async function runToolCalls(
     if (signal?.aborted) throw signal.reason ?? error;
     if (error?.code === 'JOURNAL_NOT_WRITTEN' && error.runId === durable?.runId) throw error;
     if (call.ahead) return;
-    await Logger.error(`Error executing tool ${call.name}: ${error?.message ?? error}`, error);
+    const { redactError, redactText } = await import('../../observability/redact');
+    await Logger.error(redactText(`Error executing tool ${call.name}: ${error?.message ?? error}`), redactError(error));
     // Every result has its call before it, also when the arguments could not be read.
     if (!call.announced) announce(call);
     // A tool can throw anything, also a text or nothing at all.
-    await answer(call, false, `Error: ${String(error?.message || (typeof error !== 'object' && error) || 'Unknown error')}${
+    // An agent inside the tool: what its provider said, with the address and advice, is for the log and not for the model.
+    // That an answer was cut off or did not fit is in words of our own, and the model can use them.
+    const said = String(error?.message || (typeof error !== 'object' && error) || 'Unknown error');
+    await answer(call, false, `Error: ${redactText(modelErrorIn(error) instanceof ModelAnswerError ? said : visitorText(error, said))}${
       durable?.askedBefore(call.id)?.run ? ' It may have done its work: do not call it again before you know that it did not.' : ''}`, modelErrorIn(error));
   };
   const wait = (call: Call, open: readonly PendingApproval[]): undefined => {

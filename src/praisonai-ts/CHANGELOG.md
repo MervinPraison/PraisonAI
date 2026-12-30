@@ -53,6 +53,11 @@ What changed in each release of the `praisonai` npm package.
 - The webhook listener of `N8NIntegration` answers `{}` when the handler returns nothing. The body was empty, which is no JSON.
 - `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
   without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
+- When an agent that another one uses, as a tool or by a handoff, cannot reach its model, the outer model reads one plain
+  sentence, such as `Error: The model call failed: rate limit (status 429).` What the provider said is in the log.
+  Passwords and keys in the message of a failed tool are shown as `[REDACTED]`, to the model and in the log.
+- A failed request of the AI SDK is logged without the conversation: `requestBodyValues`, `responseBody` and
+  `responseHeaders` of such an error can be read by name, and are not printed.
 - `switchModel()` on an agent with a `baseURL` of its own keeps the server when the new name has no provider in it,
   also before the first turn, and with names such as `mistralai/Mistral-Small`. A name that begins with a provider,
   such as `anthropic/claude-opus-5`, goes to that provider as before.
