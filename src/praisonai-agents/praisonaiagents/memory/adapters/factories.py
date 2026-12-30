@@ -322,11 +322,9 @@ class ChromaMemoryAdapter:
         # Initialize collection
         collection_name = kwargs.get("collection_name", "memory_store")
         self.collection_name = collection_name
-        self._collection_metadata = {"hnsw:space": "cosine"}
         if self.configured_embedding_model is not None:
-            self._collection_metadata["praisonai:embedding_model"] = self.configured_embedding_model
             self.collection = self.client.get_or_create_collection(
-                name=collection_name, metadata=self._collection_metadata,
+                name=collection_name, metadata=self._metadata_for_collection(),
             )
             recorded_model = (self.collection.metadata or {}).get("praisonai:embedding_model")
             if recorded_model != self.configured_embedding_model:
@@ -340,9 +338,16 @@ class ChromaMemoryAdapter:
         except Exception:
             self.collection = self.client.create_collection(
                 name=collection_name,
-                metadata=self._collection_metadata
+                metadata=self._metadata_for_collection()
             )
     
+    def _metadata_for_collection(self) -> Dict[str, str]:
+        metadata = {"hnsw:space": "cosine"}
+        model = getattr(self, "configured_embedding_model", None)
+        if model is not None:
+            metadata["praisonai:embedding_model"] = model
+        return metadata
+
     def _embedding_model_for_call(self, options: Dict[str, Any]) -> Any:
         if self.configured_embedding_model is None:
             return options.get("embedding_model", "text-embedding-3-small")
@@ -454,7 +459,7 @@ class ChromaMemoryAdapter:
             logger.debug("Could not delete Chroma collection %r before reset", self.collection_name, exc_info=True)
         self.collection = self.client.create_collection(
             name=self.collection_name,
-            metadata=self._collection_metadata
+            metadata=self._metadata_for_collection()
         )
 
     def reset_short_term(self) -> None:
