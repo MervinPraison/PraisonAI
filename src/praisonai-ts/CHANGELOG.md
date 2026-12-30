@@ -48,6 +48,9 @@ What changed in each release of the `praisonai` npm package.
 - The webhook listener of `N8NIntegration` answers `{}` when the handler returns nothing. The body was empty, which is no JSON.
 - `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
   without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
+- `builtinTools.readFile` does not read a file that can hold keys or passwords by its name, such as `.env`, also
+  through a link, and `builtinTools.grepFiles` leaves such files out and names them in `skipped`. Your own code can
+  pass `{ allowSecretFiles: true }` as the last value: `readFile('.env', { allowSecretFiles: true })`.
 - Agents answer in React Native again. In 1.14.0 every call through `praisonai/mobile` failed
   there with "undefined is not a function".
 - A plain function as a tool in React Native gives a warning that names `tool({ ... })`. The
