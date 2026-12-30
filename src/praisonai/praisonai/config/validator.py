@@ -25,8 +25,10 @@ _KNOWN_TOP_LEVEL = frozenset(YAMLConfig.model_fields.keys())
 _KNOWN_AGENT_FIELDS = frozenset(AgentConfig.model_fields.keys()) | {"name"}
 # Task fields, likewise schema-derived. The extras are task keys the runtime
 # reads beyond TaskConfig, so they must not warn: ``name`` names a task in the
-# top-level ``tasks:`` list form, and the CrewAI adapter reads the rest from
-# the task mapping (framework_adapters/crewai_adapter.py).
+# top-level ``tasks:`` list form, the CrewAI adapter reads the first group from
+# the task mapping (framework_adapters/crewai_adapter.py), and the workflow
+# parser reads the second one from tasks under a role
+# (workflows/yaml_parser.py, _extract_steps_from_roles).
 _KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
     "name",
     "config",
@@ -35,6 +37,12 @@ _KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
     "callback",
     "human_input",
     "create_directory",
+    "action",
+    "guardrail",
+    "max_retries",
+    "on_error",
+    "retry_delay",
+    "skip_on_failure",
 }
 
 

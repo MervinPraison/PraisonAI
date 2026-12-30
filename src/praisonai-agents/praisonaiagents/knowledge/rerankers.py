@@ -105,74 +105,24 @@ _WORD_BREAK_RE = re.compile(
 
 
 def _words(text: str) -> Set[str]:
-    """The lowercase words of ``text`` without the punctuation around them.
+    """The lowercase words of ``text`` without the punctuation around them."""
+    return {word for word in _WORD_BREAK_RE.split(text.lower().replace("’", "'")) if word}
 
-    Shared with the RAG SimpleReranker so both count the same words.
+
+def _document_words(text: str) -> Set[str]:
+    """The words of a passage, plus the name before a version: "Python/3.11" is about Python.
+
+    Only a passage gets the name, so a search for "HTTP/2" does not match "HTTP/3".
     """
-    # "WHO's guidelines" is a possessive, not "who is": mark an acronym's
-    # possessive with a modifier apostrophe so it is not read as a
-    # contraction of the common word it happens to spell. Only an acronym
-    # that spells a common word needs the mark; any other possessive
-    # ("NASA's", "NASA'S", "nasa's") is the same word however it is
-    # capitalised, so it stays on the normal lowercase path.
+    words = _words(text)
+    return words | {word.split("/", 1)[0] for word in words if "/" in word} - {""}
+
+
+def _without_common_words(words: Set[str]) -> Set[str]:
+    """``words`` without "what", "is" or "the", and without "what's"."""
     from ..storage.sqlite import _SEARCH_STOP_WORDS
 
-    def _possessive(match: "re.Match[str]") -> str:
-        base = match.group(1)
-        if base.lower() in _SEARCH_STOP_WORDS:
-            return base + "ʼs"
-        return base + "'s"
-
-    text = re.sub(r"\b([A-Z]{2,})['’][sS]\b", _possessive, text)
-    # A curly apostrophe is the same word as a straight one.
-    text = text.replace("’", "'")
-    return {word for word in _WORD_BREAK_RE.split(text.lower()) if word}
-
-
-def _document_terms(text: str) -> Set[str]:
-    """The words of a document, plus the name before a version.
-
-    "Runs on Python/3.11" is about Python, so a search for "Python"
-    must find it; but the prefix is added on the document side only,
-    so a search for "HTTP/2" still does not match "HTTP/3".
-    """
-    terms = _words(text)
-    return terms | {
-        prefix
-        for term in terms
-        if re.search(r"/\d", term)
-        and (prefix := term.split("/", 1)[0])
-    }
-
-
-# "what's" asks no more than "what": a contraction of a common word is common.
-_CONTRACTIONS = ("'s", "'re", "'m", "'ve", "'ll", "'d")
-
-
-def _without_common_words(terms: Set[str]) -> Set[str]:
-    """``terms`` without the common words among them."""
-    from ..storage.sqlite import _SEARCH_STOP_WORDS
-
-    def common(term: str) -> bool:
-        term = term.replace("’", "'")
-        if term in _SEARCH_STOP_WORDS:
-            return True
-        return any(
-            term.endswith(suffix) and term[: -len(suffix)] in _SEARCH_STOP_WORDS
-            for suffix in _CONTRACTIONS
-        )
-
-    return {term for term in terms if not common(term)}
-
-
-def _query_terms(query: str) -> Set[str]:
-    """The words a query asks about, without the common words around them.
-
-    Falls back to every word when the query is only common words, so such a
-    question still matches them. Shared with the RAG SimpleReranker.
-    """
-    terms = _words(query)
-    return _without_common_words(terms) or terms
+    return {word for word in words if word.partition("'")[0] not in _SEARCH_STOP_WORDS}
 
 
 class SimpleReranker:
@@ -195,20 +145,18 @@ class SimpleReranker:
         **kwargs
     ) -> List[RerankResult]:
         """Rerank using simple term overlap."""
-        # "What is the ...?" is in most passages; count the words asked about,
-        # whatever punctuation stands next to them ("deductible?" must match
-        # "Deductible:"). Common words are left out of the document too, or
-        # they only enlarge the union and dilute every score. A query of only
-        # common words still matches them, so then nothing is left out.
-        asked_about = _without_common_words(_words(query))
-        query_terms = asked_about or _words(query)
+        # "What is the ...?" is in most passages; compare the other words, unless
+        # the query has no others.
+        query_terms = _words(query)
+        asked_about = _without_common_words(query_terms)
+        query_terms = asked_about or query_terms
 
         results = []
         for i, doc in enumerate(documents):
-            doc_terms = _document_terms(doc)
+            doc_terms = _document_words(doc)
             if asked_about:
                 doc_terms = _without_common_words(doc_terms)
-            
+
             # Calculate Jaccard similarity
             if not query_terms or not doc_terms:
                 score = 0.0
