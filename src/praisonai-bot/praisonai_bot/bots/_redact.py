@@ -17,18 +17,20 @@ def redact_outbound_text(text: Any, adapter: Any = None) -> Any:
     """
     if not text or not isinstance(text, str) or not getattr(adapter, "_redact_secrets_outbound", True):
         return text
+    detail = ""
     try:
         redactor = getattr(adapter, "_outbound_redactor", None)
         if redactor is not None:
             masked = redactor.redact(text)
             if not isinstance(masked, str):  # an async filter gives a coroutine, which nothing awaits here
                 getattr(masked, "close", lambda: None)()
-                raise TypeError(f"redact() must return text, not {type(masked).__name__}")
+                detail = f": redact() must return text, not {type(masked).__name__}"
+                raise TypeError
             return masked
         from praisonaiagents.secrets import redact_outbound
 
         return redact_outbound(text)
     except Exception as exc:
-        detail = f": {exc}" if type(exc) is TypeError and str(exc).startswith("redact() must") else ""
+        # Never the error's own message: a filter may quote the text in it.
         logger.error("The secret filter failed (%s%s), so a reply was held back.", type(exc).__name__, detail)
         return HELD_BACK

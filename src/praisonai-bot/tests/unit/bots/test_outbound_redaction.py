@@ -368,3 +368,16 @@ def test_a_filter_that_returns_no_text_holds_the_text_back(caplog):
         bot._outbound_redactor = own
         assert bot.fire_message_sending("chan", "private words")["content"] == HELD_BACK
     assert "must return text, not coroutine" in caplog.text and "not NoneType" in caplog.text
+
+
+def test_the_error_of_a_filter_is_not_logged(caplog):
+    from types import SimpleNamespace
+
+    from praisonai_bot.bots._redact import HELD_BACK, redact_outbound_text
+
+    def redact(text):
+        raise TypeError("redact() must not see " + text)
+
+    adapter = SimpleNamespace(_outbound_redactor=SimpleNamespace(redact=redact))
+    assert redact_outbound_text("private words", adapter) == HELD_BACK
+    assert "TypeError" in caplog.text and "private words" not in caplog.text
