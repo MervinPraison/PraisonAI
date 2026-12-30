@@ -1442,3 +1442,30 @@ def test_a_regex_exception_before_a_wider_deny_counts(tmp_path):
         {"^bash:(ls|cat) ": {"action": "allow", "is_regex": True}, "bash:*": "deny"}))
     assert manager.check("bash:ls docs").action == PermissionAction.ALLOW
     assert manager.check("bash:rm docs").action == PermissionAction.DENY
+
+
+@pytest.mark.parametrize("source", ["user", "agent"])
+@pytest.mark.parametrize("rules, call, expected", [
+    ({"bash:*": "allow", "bash:rm *": "deny"}, "bash:rm x", "deny"),
+    ({"bash:rm *": "deny", "bash:*": "allow"}, "bash:rm x", "deny"),
+    ({"bash:*": "allow", "bash:rm *": "deny"}, "bash:ls", "allow"),
+    ({"bash:*": "allow", "bash:git push*": "ask"}, "bash:git push", "ask"),
+    ({"bash:*": "allow", "bash:git push*": "ask", "bash:*--force": "deny"}, "bash:git push --force", "deny"),
+    # A narrower rule stays an exception to a broader one after it, and only there.
+    ({"bash:git *": "allow", "bash:*": "deny"}, "bash:git log", "allow"),
+    ({"bash:*": "deny", "bash:git *": "allow"}, "bash:git log", "deny"),
+    ({"bash:*": "ask", "bash:git log": "allow", "bash:git *": "deny"}, "bash:git log", "ask"),
+    ({"bash:*": "allow", "^bash:rm": {"action": "deny", "is_regex": True}}, "bash:rm x", "deny"),
+    ({"bash:rm x": "allow", "^bash:rm": {"action": "deny", "is_regex": True}}, "bash:rm x", "allow"),
+    ({"^bash:(ls|cat) ": {"action": "allow", "is_regex": True}, "bash:*": "deny"}, "bash:ls a", "allow"),
+    # A priority that is given decides before the action.
+    ({"bash:*": {"action": "allow", "priority": 90}, "bash:rm *": "deny"}, "bash:rm x", "allow"),
+    ({"bash:*": "allow", "bash:rm *": {"action": "deny", "priority": 10}}, "bash:rm x", "allow"),
+])
+def test_the_stricter_rule_of_one_source_decides(tmp_path, source, rules, call, expected):
+    if source == "user":
+        set_user_permissions(rules)
+        manager = _manager(tmp_path, {})
+    else:
+        manager = _manager(tmp_path, rules)
+    assert manager.check(call).action.value == expected

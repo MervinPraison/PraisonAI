@@ -313,6 +313,10 @@ class JobExecutor:
         This is the core execution logic that runs the PraisonAI agent.
         Supports both direct agent execution and recipe-based execution.
         """
+        # The tools of the job see its session, or the job's own id.
+        from praisonaiagents.session.context import set_session_context
+        set_session_context(session_id=job.session_id or job.id)  # each job has its own task
+        
         # Check if this is a recipe job
         if job.recipe_name:
             return await self._run_recipe(job)

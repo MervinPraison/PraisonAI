@@ -167,6 +167,31 @@ class DockerSandbox:
             )
         return ["--network", "none"]
 
+    def _privilege_args(self) -> List[str]:
+        """No extra rights for the container's root user, and none gained later.
+
+        Three stay, because the mounted sandbox directory belongs to the host
+        user: root in the container must read and write its files (DAC_OVERRIDE),
+        ``chmod`` them (FOWNER) and unpack archives there (CHOWN). An image that
+        needs more (``apt-get install``, switching users) can ask for Docker's
+        usual rights with ``SandboxConfig(metadata={"docker_privileges": "default"})``.
+        """
+        if self.config.metadata.get("docker_privileges") == "default":
+            return []
+        return ["--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", "--cap-add=CHOWN",
+                "--security-opt", "no-new-privileges"]
+
+    def _mount_args(self) -> List[str]:
+        """The shared sandbox directory; read-only, as all else, without file writes.
+
+        ``/dev/shm`` stays writable: Python's multiprocessing needs it, it is
+        memory, and it goes away with the container.
+        """
+        mount = f"{self._temp_dir}:{SANDBOX_ROOT}"
+        if self.config.security_policy.allow_file_write:
+            return ["-v", mount]
+        return ["-v", f"{mount}:ro", "--read-only"]
+
     def _truncate_output(self, data: bytes) -> bytes:
         """Bound host-side buffered output to the policy's max_output_size.
 
@@ -439,7 +464,8 @@ class DockerSandbox:
         # a fresh --rm container with no shared storage.
         docker_cmd = [
             "docker", "run", "--rm", "--name", container_name,
-            "-v", f"{self._temp_dir}:{SANDBOX_ROOT}",
+            *self._mount_args(),
+            *self._privilege_args(),
             "-w", SANDBOX_ROOT,
             "--memory", f"{limits.memory_mb}m",
             "--cpus", str(limits.cpu_percent / 100),
@@ -644,7 +670,8 @@ class DockerSandbox:
             "docker", "run", "--rm",
             "--name", container_name,
             "--label", "praisonai=sandbox-exec",
-            "-v", f"{self._temp_dir}:{SANDBOX_ROOT}",
+            *self._mount_args(),
+            *self._privilege_args(),
             "--memory", f"{limits.memory_mb}m",
             "--cpus", str(limits.cpu_percent / 100),
         ]

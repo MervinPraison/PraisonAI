@@ -13,8 +13,9 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use super::jsonrpc::{
-    self, Incoming, BATCH_VERSION, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
-    PROTOCOL_VERSIONS,
+    self, Incoming, BATCH_VERSION, INVALID_PARAMS, INVALID_REQUEST, META_CAPABILITIES, META_SERVER,
+    META_VERSION, METHOD_NOT_FOUND, PARSE_ERROR, PROTOCOL_VERSIONS, STATELESS_VERSION,
+    UNSUPPORTED_PROTOCOL_VERSION,
 };
 use super::types::{MCPResource, MCPTool};
 use crate::error::{Error, Result};
@@ -32,6 +33,9 @@ const DRAIN: Duration = Duration::from_secs(2);
 /// ```
 ///
 /// Standard output carries the protocol, so tools must not print to it.
+///
+/// Serves clients that open with `initialize` as well as clients of the
+/// stateless revision 2026-07-28, even over the same pipe.
 pub struct MCPServer {
     /// Server name
     pub name: String,
@@ -281,8 +285,32 @@ impl Service {
         json!({
             "protocolVersion": version,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": self.name, "version": env!("CARGO_PKG_VERSION")},
+            "serverInfo": self.info(),
         })
+    }
+
+    fn info(&self) -> Value {
+        json!({"name": self.name, "version": env!("CARGO_PKG_VERSION")})
+    }
+
+    /// The answer to `server/discover`
+    fn discover(&self) -> Value {
+        json!({"supportedVersions": supported_versions(), "capabilities": {"tools": {}}})
+    }
+
+    /// Add what the stateless revision wants in every result.
+    fn complete(&self, result: &mut Value) {
+        result["resultType"] = json!("complete");
+        result["_meta"] = json!({ META_SERVER: self.info() });
+    }
+
+    /// Like `complete`, for the results that must say how long they hold. Asking
+    /// again costs nothing over a pipe, so they are never kept.
+    fn complete_list(&self, mut result: Value) -> Value {
+        self.complete(&mut result);
+        result["ttlMs"] = json!(0);
+        result["cacheScope"] = json!("private");
+        result
     }
 
     async fn call(&self, id: Value, mut params: Value) -> Value {
@@ -378,33 +406,110 @@ impl Client {
                 return;
             }
             Some(Incoming::Request { id, method, params }) => match method.as_str() {
-                "ping" => jsonrpc::success(id, json!({})),
                 "initialize" => {
                     let version = negotiate(&params);
                     self.version = Some(version);
                     jsonrpc::success(id, self.service.describe(version))
                 }
+                _ if is_stateless(&method, &params) => {
+                    if let Err(failure) = check_meta(&id, &params) {
+                        failure
+                    } else {
+                        match method.as_str() {
+                            "server/discover" => {
+                                let result = self.service.discover();
+                                jsonrpc::success(id, self.service.complete_list(result))
+                            }
+                            "tools/list" => {
+                                let result = self.service.tools.clone();
+                                jsonrpc::success(id, self.service.complete_list(result))
+                            }
+                            "tools/call" => return self.spawn_call(id, params, true, answers),
+                            _ => not_found(id, &method),
+                        }
+                    }
+                }
+                "ping" => jsonrpc::success(id, json!({})),
                 "tools/list" | "tools/call" if self.version.is_none() => {
                     jsonrpc::failure(id, INVALID_REQUEST, "initialize first")
                 }
                 "tools/list" => jsonrpc::success(id, self.service.tools.clone()),
-                "tools/call" => {
-                    // In its own task, so that a slow tool does not block
-                    // `ping`, cancellation or other calls.
-                    let (service, answers) = (self.service.clone(), answers.clone());
-                    let key = id.to_string();
-                    let call = self.calls.spawn(async move {
-                        let _ = answers.send(service.call(id, params).await).await;
-                    });
-                    self.running.insert(key, call);
-                    return;
-                }
-                _ => jsonrpc::failure(id, METHOD_NOT_FOUND, format!("Method not found: {method}")),
+                "tools/call" => return self.spawn_call(id, params, false, answers),
+                _ => not_found(id, &method),
             },
         };
         // Fails only when writing has failed, which ends the server.
         let _ = answers.send(answer).await;
     }
+
+    /// Run a tool in its own task, so that a slow one does not block `ping`,
+    /// cancellation or other calls.
+    fn spawn_call(
+        &mut self,
+        id: Value,
+        params: Value,
+        stateless: bool,
+        answers: &mpsc::Sender<Value>,
+    ) {
+        let (service, answers) = (self.service.clone(), answers.clone());
+        let key = id.to_string();
+        let call = self.calls.spawn(async move {
+            let mut answer = service.call(id, params).await;
+            if let (true, Some(result)) = (stateless, answer.get_mut("result")) {
+                service.complete(result);
+            }
+            let _ = answers.send(answer).await;
+        });
+        self.running.insert(key, call);
+    }
+}
+
+fn not_found(id: Value, method: &str) -> Value {
+    jsonrpc::failure(id, METHOD_NOT_FOUND, format!("Method not found: {method}"))
+}
+
+/// Whether a request follows the revision without `initialize`. Such a request
+/// names its version itself. One that names an older version, which has no such
+/// field, is treated like any other request of that version.
+fn is_stateless(method: &str, params: &Value) -> bool {
+    match params["_meta"].get(META_VERSION) {
+        Some(Value::String(version)) => !PROTOCOL_VERSIONS.contains(&version.as_str()),
+        Some(_) => true,
+        None => method == "server/discover",
+    }
+}
+
+/// Check what every stateless request must say about its client. The error is
+/// the answer to send.
+fn check_meta(id: &Value, params: &Value) -> std::result::Result<(), Value> {
+    let meta = &params["_meta"];
+    let invalid = |key: &str| {
+        let message = format!("_meta needs {key:?}");
+        Err(jsonrpc::failure(id.clone(), INVALID_PARAMS, message))
+    };
+    let Some(version) = meta[META_VERSION].as_str() else {
+        return invalid(META_VERSION);
+    };
+    if version != STATELESS_VERSION {
+        let mut failure = jsonrpc::failure(
+            id.clone(),
+            UNSUPPORTED_PROTOCOL_VERSION,
+            "Unsupported protocol version",
+        );
+        failure["error"]["data"] = json!({"supported": supported_versions(), "requested": version});
+        return Err(failure);
+    }
+    if !meta[META_CAPABILITIES].is_object() {
+        return invalid(META_CAPABILITIES);
+    }
+    Ok(())
+}
+
+/// Every version that the server speaks, the newest first
+fn supported_versions() -> Vec<&'static str> {
+    let mut versions = vec![STATELESS_VERSION];
+    versions.extend(PROTOCOL_VERSIONS);
+    versions
 }
 
 /// The client's version if we speak it, else our newest.

@@ -19,7 +19,7 @@ export interface KnowledgeModels {
   /** The settings of an embedding request: `own`, then those of the agent. */
   embeddings(own: EmbeddingOptions): Promise<EmbeddingOptions>;
   /** Ask a chat model, by default that of the agent. */
-  ask(prompt: string, model?: string): Promise<string>;
+  ask(prompt: string, model?: string, signal?: AbortSignal): Promise<string>;
 }
 
 /** An embedding provider that is loaded, and signs in, with the first text. */
@@ -89,8 +89,8 @@ export class ConfiguredKnowledge {
     return config;
   }
 
-  async search(query: string): Promise<SearchResultItem[]> {
-    return (await (await this.open()).search(query, { limit: this.limit })).results;
+  async search(query: string, { signal }: { signal?: AbortSignal } = {}): Promise<SearchResultItem[]> {
+    return (await (await this.open()).search(query, { limit: this.limit, ...(signal && { signal }) })).results;
   }
 
   /**

@@ -3,7 +3,10 @@
  */
 
 import { describe, it, expect, jest } from '@jest/globals';
-import { Workflow, Task, parallel, route, loop, repeat } from '../../../src/workflows';
+import { AgentFlow, Workflow, Task, parallel, route, loop, repeat } from '../../../src/workflows';
+import { Loop } from '../../../src/workflows/loop';
+import { Repeat } from '../../../src/workflows/repeat';
+import { Task as TeamTask } from '../../../src/agent/types';
 import { together } from '../../helpers/wait';
 
 describe('Workflow', () => {
@@ -187,6 +190,30 @@ describe('Workflow', () => {
       // Date rounding can report a duration a millisecond or two short.
       expect(results[0].duration).toBeGreaterThanOrEqual(45);
     });
+  });
+});
+
+describe('Ids of flows, steps and tasks', () => {
+  it('are made at the first use, as Cloudflare Workers have no random values while a module loads', () => {
+    const random = jest.spyOn(globalThis.crypto, 'randomUUID');
+    try {
+      const flow = new AgentFlow('at-module-level').step('one', async (x: string) => x).step('two', async (x: string) => x);
+      const made = [flow, new Task({ name: 'step', execute: async () => 1 }), new Loop('step'), new Repeat('step'),
+        new TeamTask({ description: 'Say hi' })];
+      expect(random).not.toHaveBeenCalled();
+      const ids = made.map((one) => one.id);
+      expect(new Set(ids).size).toBe(made.length);
+      expect(made.map((one) => one.id)).toEqual(ids);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
+  it('can still be chosen for the task of a team', () => {
+    const task = new TeamTask({ id: 7, description: 'Say hi' });
+    expect(task.id).toBe(7);
+    task.id = 'other';
+    expect(task.id).toBe('other');
   });
 });
 

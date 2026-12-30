@@ -10,7 +10,7 @@
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { generateText, tool } from 'ai';
+import { generateText, stepCountIs, tool } from 'ai';
 import { openai } from '@ai-sdk/openai';
 import { z } from 'zod';
 
@@ -51,22 +51,22 @@ async function main() {
   console.log('Asking about weather with tool calling...\n');
 
   const result = await generateText({
-    model: openai('gpt-4o-mini'),
+    model: openai('gpt-6-luna'),
     messages: [
       { role: 'user', content: 'What is the weather in Paris and what time is it in New York?' }
     ],
     tools,
-    maxSteps: 5, // Allow multiple tool calls
+    stopWhen: stepCountIs(5), // Allow multiple tool calls
   });
 
   console.log('Tool Calls:');
-  for (const toolCall of result.toolCalls) {
-    console.log(`  - ${toolCall.toolName}:`, toolCall.args);
+  for (const toolCall of result.steps.flatMap((step) => step.toolCalls)) {
+    console.log(`  - ${toolCall.toolName}:`, toolCall.input);
   }
 
   console.log('\nTool Results:');
-  for (const toolResult of result.toolResults) {
-    console.log(`  - ${toolResult.toolName}:`, toolResult.result);
+  for (const toolResult of result.steps.flatMap((step) => step.toolResults)) {
+    console.log(`  - ${toolResult.toolName}:`, toolResult.output);
   }
 
   console.log('\nFinal Response:', result.text);

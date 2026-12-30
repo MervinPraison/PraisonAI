@@ -9,7 +9,7 @@ import threading
 import time as _time
 from contextlib import contextmanager
 from praisonaiagents._logging import get_logger
-from praisonaiagents.session.provenance import wrap_inter_agent
+from praisonaiagents.session.provenance import JOB_TURN_NOTE, wrap_inter_agent
 from typing import Any, Callable, Dict, List, Optional
 
 logger = get_logger(__name__)
@@ -140,6 +140,20 @@ def _emit_subagent_stop(
         logger.debug("SUBAGENT_STOP hook failed", exc_info=True)
 
 
+def _job_outcome(info: Any) -> tuple[bool, str]:
+    """Whether a finished job succeeded, and its result as text for the chat."""
+    result = info.result
+    ok = not info.error
+    if info.error:
+        text = f"Background task failed: {info.error}"
+    elif isinstance(result, dict):
+        ok = bool(result.get("success"))
+        text = result.get("output") if ok else f"Background task failed: {result.get('error')}"
+    else:
+        text = result
+    return ok, str(text) if text else "Background task finished with no output."
+
+
 def _messenger_delivery(messenger: Any) -> Callable[[Any], None]:
     """Build an ``on_complete`` callback that sends a finished job's result
     back to the turn's own chat (``"origin"``) through its outbound messenger.
@@ -151,22 +165,91 @@ def _messenger_delivery(messenger: Any) -> Callable[[Any], None]:
     def _deliver(info: Any) -> None:
         from .messaging_tools import _run_async
 
-        result = info.result
-        if info.error:
-            text = f"Background task failed: {info.error}"
-        elif isinstance(result, dict):
-            text = result.get("output") if result.get("success") else (
-                f"Background task failed: {result.get('error')}"
-            )
-        else:
-            text = result
-        if not text:
-            text = "Background task finished with no output."
-        outcome = _run_async(messenger.send("origin", str(text)))
+        outcome = _run_async(messenger.send("origin", _job_outcome(info)[1]))
         if not getattr(outcome, "ok", False):
             raise RuntimeError(getattr(outcome, "summary", "") or "delivery failed")
 
     return _deliver
+
+
+# The longest prompt that a finished job may start a turn with, in characters.
+_CONTINUE_PROMPT_LIMIT = 4000
+
+
+def _continue_refusal(background: bool) -> Optional[str]:
+    """Why this turn cannot use ``continue_on_complete``, ``None`` when it can."""
+    if not background:
+        return "continue_on_complete needs background=True"
+    from ..session.context import get_outbound_messenger
+    from .messaging_tools import _check_send_policy
+
+    messenger = get_outbound_messenger()
+    if not (
+        callable(getattr(messenger, "continue_turn", None))
+        and getattr(messenger, "can_continue_turn", True)
+    ):
+        return (
+            "continue_on_complete needs a running bot or gateway that can start "
+            "a new turn. Use subagent_result to collect the result instead."
+        )
+    return _check_send_policy("origin")
+
+
+def _continue_prompt(
+    job_id: str, task: str, source: str, trusted: bool, ok: bool, text: str
+) -> str:
+    from ..secrets import redact_outbound  # redact_secrets, and keys known by their shape
+
+    # An error and an output that is not a string have no envelope yet.
+    text = wrap_inter_agent(text, source=source, trusted=ok and trusted)
+    head = (
+        f"[Background task {job_id} {'completed' if ok else 'failed'}]\n"
+        f"Task: {redact_outbound(task)[:500]}\n"
+        f"{JOB_TURN_NOTE} Continue the work it was for and tell the user the outcome.\n"
+    )
+    text = redact_outbound(text)
+    if len(head) + len(text) > _CONTINUE_PROMPT_LIMIT:
+        head += f'The result is cut. subagent_result("{job_id}") returns more of it.\n'
+        text = text[:_CONTINUE_PROMPT_LIMIT - len(head)]
+    return head + text
+
+
+def _messenger_continuation(
+    messenger: Any, task: str, source: str, trusted: bool,
+    delivery: Optional[Callable[[Any], None]], in_chat: bool,
+) -> Callable[[Any], None]:
+    """Build an ``on_complete`` callback that starts a new turn of the agent that
+    launched the job. When none starts, the result is sent as text.
+
+    *delivery* is the job's own ``deliver`` callback and runs first. *in_chat*:
+    it is known to send to this same chat (a host's ``on_job_complete`` is not),
+    so the text is not sent there a second time.
+    """
+
+    def _continue(info: Any) -> None:
+        from .messaging_tools import _run_async
+
+        sent = False
+        try:
+            if delivery is not None:
+                delivery(info)
+                sent = in_chat
+        finally:
+            ok, text = _job_outcome(info)
+            try:
+                # Returns once the turn is scheduled: the turn itself may wait
+                # for this very job through ``subagent_result(wait=True)``.
+                started = _run_async(messenger.continue_turn(
+                    _continue_prompt(info.job_id, task, source, trusted, ok, text),
+                    job_id=info.job_id, fallback="" if sent else text,
+                ))
+            except Exception:
+                logger.warning("No turn started for background job %s", info.job_id, exc_info=True)
+                started = False
+            if not started and not sent:
+                _messenger_delivery(messenger)(info)
+
+    return _continue
 
 
 def create_subagent_tool(
@@ -397,6 +480,7 @@ def create_subagent_tool(
         chat_id: str = "",
         thread_id: str = "",
         session_id: str = "",
+        continue_on_complete: bool = False,
     ) -> Dict[str, Any]:
         """
         Spawn a subagent to handle a specific task.
@@ -424,7 +508,13 @@ def create_subagent_tool(
             chat_id: Origin chat/channel id captured for ``deliver="origin"``.
             thread_id: Optional origin thread id.
             session_id: Optional origin session id to preserve context.
-            
+            continue_on_complete: When True, the finished job starts one new
+                turn of the agent in this same chat, with the result, and the
+                reply is sent there. Needs ``background=True``, a running bot
+                or gateway and a send policy that allows this chat. The result
+                is sent as text when no turn can start, such as after too
+                many such turns for one message. Defaults to False.
+
         Returns:
             Result from the subagent execution. When ``background=True`` a
             ``{"success": True, "job_id": ..., "status": "running"}`` handle
@@ -447,6 +537,11 @@ def create_subagent_tool(
                 "error": f"Agent '{agent_name}' not in allowed list",
                 "output": None,
             }
+
+        if continue_on_complete:
+            refusal = _continue_refusal(background)
+            if refusal:
+                return {"success": False, "error": refusal, "output": None}
 
         # Resolve LLM (parameter > default > None)
         effective_llm = llm or default_llm
@@ -509,11 +604,12 @@ def create_subagent_tool(
 
             # Capture origin/delivery context so a gateway can route the
             # result back to the originating conversation when the job
-            # finishes. Only populated when a ``deliver`` target is set;
-            # otherwise the job stays pull-only (unchanged behaviour).
+            # finishes. Only populated when a ``deliver`` target or
+            # ``continue_on_complete`` is set; otherwise the job stays
+            # pull-only (unchanged behaviour).
             origin: Dict[str, Any] = {}
             job_on_complete = None
-            if deliver:
+            if deliver or continue_on_complete:
                 # Fill the origin from the current turn (still in scope here)
                 # rather than from the model; explicit arguments still win.
                 from praisonaiagents.session.context import get_outbound_messenger
@@ -535,15 +631,16 @@ def create_subagent_tool(
                     "user_id": ctx.user_id,
                     "task": task,
                 }
-                if on_job_complete is not None:
+                messenger = get_outbound_messenger()
+                in_chat = False
+                if deliver and on_job_complete is not None:
                     job_on_complete = on_job_complete
-                else:
+                elif deliver:
                     # Auto-send only back to the turn's own chat and only if
                     # the send policy allows it (as ``send_message`` does);
                     # any other target needs an explicit ``on_job_complete``.
                     from .messaging_tools import _check_send_policy
 
-                    messenger = get_outbound_messenger()
                     same_chat = (
                         (not chat_id or chat_id == ctx.chat_id)
                         and (not platform or platform == ctx.platform)
@@ -556,6 +653,12 @@ def create_subagent_tool(
                         and _check_send_policy(deliver) is None
                     ):
                         job_on_complete = _messenger_delivery(messenger)
+                        in_chat = True
+                if continue_on_complete:
+                    source = agent_name or "subagent"
+                    job_on_complete = _messenger_continuation(
+                        messenger, task, source, source in _trusted, job_on_complete, in_chat
+                    )
 
             job_manager.start_job(
                 _job,
@@ -574,6 +677,8 @@ def create_subagent_tool(
             }
             if deliver:
                 handle["deliver"] = deliver
+            if continue_on_complete:
+                handle["continue_on_complete"] = True
             return handle
 
         # A foreground subagent is work the parent turn must not be superseded
@@ -713,6 +818,11 @@ def create_subagent_tool(
                 "deliver": {
                     "type": "string",
                     "description": "Optional delivery target for a background job's result when it finishes (e.g. 'origin', 'all', 'telegram:12345'). When set, the completed result is proactively delivered back to that chat with no active turn required. Empty means pull-only via subagent_result.",
+                },
+                "continue_on_complete": {
+                    "type": "boolean",
+                    "description": "When true, you get one new turn in this chat with the result when the background job finishes, so you can go on with the work without polling. Requires background=true and a running bot or gateway.",
+                    "default": False,
                 },
             },
             "required": ["task"],

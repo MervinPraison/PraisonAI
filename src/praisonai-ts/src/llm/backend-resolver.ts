@@ -148,15 +148,18 @@ function createLocalProvider(
   return Object.assign(new OpenAIProvider(modelId, { ...config, baseUrl: baseURL, apiKey }), { providerId: localId });
 }
 
+const isOwnServer = (baseURL?: string): boolean => Boolean(baseURL?.trim()) && !isOpenAIHost(baseURL!.trim());
+
 /**
  * Whether we have a client of our own for this model. A provider that the
  * caller gave to the AI SDK under that name wins, and a bare name such as
- * `mistral-large` belongs to the provider that the AI SDK reads in it.
+ * `mistral-large` belongs to the provider that the AI SDK reads in it, unless
+ * it is meant for the server at `OPENAI_BASE_URL`.
  */
 function hasOwnClient(modelString: string, providerId: string): boolean {
   return hasProvider(providerId)
     && ![providerId, resolveProviderAlias(providerId)].some(getCustomProvider)
-    && (modelString.includes('/') || parseAISDKModelString(modelString).providerId === providerId);
+    && (modelString.includes('/') || providerId === 'openai' && isOwnServer(getEnv('OPENAI_BASE_URL')) || parseAISDKModelString(modelString).providerId === providerId);
 }
 
 /**
@@ -305,6 +308,28 @@ export function resolveBackendSync(
     providerId,
     modelId,
   };
+}
+
+/** Whose key and which server the model calls of an agent use. */
+export interface ConnectionOptions {
+  /** API key of the model's provider. Default: its environment variable, such as `OPENAI_API_KEY`. */
+  apiKey?: string;
+  /** Address of the provider, for a server that speaks its protocol. */
+  baseURL?: string;
+}
+
+/** The client for `model`, on a key and an address of its own when there are any. */
+export async function providerFor(model: string, connection: ConnectionOptions): Promise<LLMProvider> {
+  return (await backendFor(model, connection)).provider;
+}
+
+/** {@link providerFor}, and whether it is the AI SDK (`source`), which checks answers against a schema object itself. */
+export async function backendFor(model: string, { apiKey, baseURL }: ConnectionOptions) {
+  // A server of your own is taken to speak OpenAI's protocol, as in Agent.
+  const name = baseURL && !model.includes('/') ? `openai/${model}` : model;
+  return resolveBackend(name, {
+    config: { ...(apiKey ? { apiKey } : {}), ...(baseURL ? { baseUrl: baseURL } : {}) },
+  });
 }
 
 /**

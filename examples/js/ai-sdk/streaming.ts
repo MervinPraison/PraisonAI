@@ -10,10 +10,10 @@
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from 'praisonai';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 async function main() {
-  const backend = createAISDKBackend('openai/gpt-4o-mini');
+  const backend = createAISDKBackend('openai/gpt-6-luna');
 
   console.log('Streaming response from OpenAI...\n');
 

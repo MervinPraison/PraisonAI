@@ -12,7 +12,7 @@ import {
   withApproval,
   getApprovalManager,
   createDangerousPatternChecker,
-} from '../../../src/praisonai-ts/src';
+} from 'praisonai';
 
 async function main() {
   console.log('=== Tool Approval Example ===\n');

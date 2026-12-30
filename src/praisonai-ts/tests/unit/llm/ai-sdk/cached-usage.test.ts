@@ -7,6 +7,8 @@ import { startModelServer } from '../../../helpers/http-model-server';
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { Agent } from '../../../../src/agent/simple';
 import { toPraisonUsage } from '../../../../src/llm/providers/ai-sdk/adapter';
+import { createAISDKBackend } from '../../../../src/llm/providers/ai-sdk/backend';
+import { registerCustomProvider, unregisterCustomProvider } from '../../../../src/llm/providers/ai-sdk/provider-map';
 
 const raw = { input_tokens: 1000, cache_read_input_tokens: 100000, cache_creation_input_tokens: 500, output_tokens: 10 };
 const anthropic = { usage: raw, cacheCreationInputTokens: 500, stopSequence: null };
@@ -77,4 +79,44 @@ it('counts the same with the package of AI SDK 6 over HTTP', async () => {
   } finally {
     await server.close();
   }
+});
+
+/** Bedrock reads its mark on messages only. */
+describe('promptCaching on Bedrock', () => {
+  const mark = { bedrock: { cachePoint: { type: 'default' } } };
+  let asked: any[];
+  const bedrock = (modelId: string): any => ({
+    ...claude5, provider: 'amazon-bedrock', modelId,
+    doGenerate: async (call: any) => { asked.push(call); return claude5.doGenerate(); },
+  });
+  const marksOf = () => asked[0].prompt.map(({ role, providerOptions }: any) => [role, providerOptions]);
+  beforeEach(() => { asked = []; });
+  afterEach(() => { unregisterCustomProvider('test-bedrock'); jest.restoreAllMocks(); });
+
+  it('marks the instructions and the last message for Claude, and says nothing', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const model = bedrock('us.anthropic.claude-sonnet-4-5-v1:0');
+    const agent = new Agent({ instructions: 'x', verbose: false, rules: false, stream: false, llm: { model, promptCaching: true } });
+    await agent.chat('one');
+    expect(marksOf()).toEqual([['system', expect.objectContaining(mark)], ['user', expect.objectContaining(mark)]]);
+    asked = [];
+    await agent.chat('two');
+    expect(marksOf().map(([role, marks]: any) => [role, Boolean(marks)])).toEqual([['system', true], ['user', false], ['assistant', false], ['user', true]]);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('marks nothing for another model there, nor without the setting', async () => {
+    for (const llm of [{ model: bedrock('amazon.nova-pro-v1:0'), promptCaching: true }, { model: bedrock('us.anthropic.claude-sonnet-4-5-v1:0') }]) {
+      asked = [];
+      await new Agent({ instructions: 'x', verbose: false, rules: false, stream: false, llm }).chat('q');
+      expect(JSON.stringify(asked[0].prompt)).not.toContain('cachePoint');
+    }
+  });
+
+  it('also when the model is asked through `ai`', async () => {
+    registerCustomProvider('test-bedrock', () => bedrock);
+    const backend = createAISDKBackend('test-bedrock/anthropic.claude-sonnet-4-5-v1:0');
+    await backend.generateText({ messages: [{ role: 'system', content: 'x' }, { role: 'user', content: 'q' }], promptCaching: true });
+    expect(marksOf()).toEqual([['system', expect.objectContaining(mark)], ['user', expect.objectContaining(mark)]]);
+  });
 });

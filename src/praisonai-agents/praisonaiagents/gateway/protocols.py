@@ -3689,6 +3689,13 @@ class OutboundMessengerProtocol(Protocol):
             ...  # agent runs; send_message tool resolves the messenger
         finally:
             clear_outbound_messenger(token)
+
+    An implementation may also have ``async continue_turn(prompt, *, job_id,
+    fallback) -> bool``, which schedules a new turn of the agent in the origin
+    chat and returns at once; ``False`` means that no turn starts. *fallback* is
+    the text to send if that turn fails, empty for none. A ``can_continue_turn``
+    that is false says beforehand that it cannot. Neither is a member here,
+    because ``isinstance`` would then reject messengers without them.
     """
 
     async def send(

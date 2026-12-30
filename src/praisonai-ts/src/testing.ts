@@ -12,10 +12,15 @@
  * model.assertComplete();                     // the whole script was used
  * ```
  *
+ * `mockAgents()` does this for a whole team, and `untilCrash()` tests what a `durable` agent does after a crash.
+ *
  * A separate entry point: `praisonai` itself does not load it.
  */
 import { ScriptedModel, type ScriptEntry } from './model-harness/scripted';
 import type { LLMConfig } from './llm';
+import type { Agent } from './agent/simple';
+import type { AgentTeam } from './agent/team';
+import { loadNodeOnly } from './agent/features/node-only';
 
 export { ScriptedModel, ScriptExhausted } from './model-harness/scripted';
 export type {
@@ -42,6 +47,82 @@ export const toolCall = ScriptedModel.toolCall;
  */
 export function modelError(status: number, message = `Scripted model error ${status}`): Error & { status: number } {
   return Object.assign(new Error(message), { status });
+}
+
+/**
+ * Give the agents of a team that your program made a script each, in place of their models.
+ *
+ * ```ts
+ * const models = mockAgents(team, { researcher: ['Three facts.'], writer: [toolCall('save', {}), 'Saved.'] });
+ * await team.start();
+ * expectToolCalled(models.writer, 'save');
+ * ```
+ *
+ * An agent without a script fails when it asks its model. Agents with one name share a script. A
+ * `hierarchical` team has one more: `Manager`, which answers with
+ * `JSON.stringify({ task_id: 0, agent_name: 'writer', action: 'execute' })`. When you make the
+ * agents in the test, `new Agent({ llm: mockModel([...]) })` is all you need.
+ *
+ * @param agents A team, an agent, or a list of agents, for example those of an `AgentFlow`.
+ * @param scripts For each `name` of an agent what `mockModel()` takes.
+ */
+export function mockAgents<Name extends string>(
+  agents: AgentTeam | Agent | readonly Agent[],
+  scripts: Record<Name, ScriptEntry | ScriptEntry[]>
+): Record<Name, ScriptedModel> {
+  const team = 'agents' in agents ? agents as AgentTeam : undefined;
+  const all = team?.['agents'] ?? [agents].flat() as Agent[];
+  const names = [...all.map(({ name }) => name), ...(team?.['process'] === 'hierarchical' ? ['Manager'] : [])];
+  const unknown = Object.keys(scripts).find((name) => !names.includes(name));
+  if (unknown !== undefined) throw new Error(`mockAgents: there is no agent "${unknown}". Agents: ${names.join(', ')}.`);
+  const models = Object.fromEntries(names.map((name) => [name, mockModel(scripts[name as Name] ?? [])]));
+  for (const agent of all) {
+    agent['_modelObject'] = models[agent.name];
+    agent['configureModel'](models[agent.name].modelId);
+  }
+  if (team && models.Manager) (team as { managerLlm?: unknown }).managerLlm = models.Manager;
+  return models as Record<Name, ScriptedModel>;
+}
+
+let crashes: typeof import('./model-harness/crash') | undefined;
+
+/**
+ * The program dies here, as if it were killed. Use it as an entry of a script, or call it in the
+ * code of your test that a tool or a hook uses, for example your fake of a bank. Only inside
+ * {@link untilCrash}.
+ */
+export function crash(): Promise<never> {
+  const end = crashes?.crash();
+  if (!end) throw new Error('crash() works only in a program that untilCrash() runs.');
+  return end;
+}
+
+/**
+ * Run a program until its {@link crash}, and leave the journal of its `durable` runs as a killed process
+ * leaves it, so that you can test what your agent does afterwards. The test runner lives on. Needs Node.js.
+ *
+ * ```ts
+ * const start = (script: ScriptEntry[], options = {}) => new Agent({
+ *   instructions: 'You pay bills.', llm: mockModel(script), tools: [pay], durable: true, journalPath,
+ * }).start('Pay the bill', options);
+ *
+ * // It dies when the bank has the money, and before the agent knows it.
+ * bank.charge.mockImplementationOnce(async () => { charged++; await crash(); });
+ * const [resumeRunId] = await untilCrash(() => start([toolCall('pay', { amount: 5 })]));
+ *
+ * await start(['Please check whether the bill was paid.'], { resumeRunId });
+ * expect(charged).toBe(1);
+ * ```
+ *
+ * To die when a tool has ended and its result is written, put `crash` in the script: `[toolCall('pay', {}), crash]`.
+ * Nothing that waits for the dead program goes on: no `catch`, no hook, no saving. A tool that is at work beside the
+ * one that crashed is not stopped, but the journal does not hear of it.
+ *
+ * @returns The ids of the durable runs that were cut off, in the order they began. Throws when the program ends without a crash.
+ */
+export async function untilCrash(program: () => unknown): Promise<string[]> {
+  crashes ??= await loadNodeOnly<typeof import('./model-harness/crash')>('model-harness/crash');
+  return crashes.untilCrash(program);
 }
 
 /** A tool call the model asked for, and what the agent sent back. */

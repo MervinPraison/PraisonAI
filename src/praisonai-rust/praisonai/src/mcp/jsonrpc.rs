@@ -5,10 +5,17 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::error::{Error, Result};
 
-/// Protocol revisions this module speaks, newest first. All of them open with
-/// `initialize`. Revision 2026-07-28 dropped that handshake and is not spoken.
+/// The revisions that open with `initialize`, newest first.
 pub(super) const PROTOCOL_VERSIONS: [&str; 4] =
     ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The revision without `initialize`: every request names its version and the
+/// client's capabilities in `_meta`, under the keys below.
+pub(super) const STATELESS_VERSION: &str = "2026-07-28";
+pub(super) const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+pub(super) const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+pub(super) const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
+pub(super) const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 
 /// The only revision in which several messages may come as one array.
 pub(super) const BATCH_VERSION: &str = "2025-03-26";
@@ -21,14 +28,14 @@ pub(super) const PARSE_ERROR: i64 = -32700;
 pub(super) const INVALID_REQUEST: i64 = -32600;
 pub(super) const METHOD_NOT_FOUND: i64 = -32601;
 pub(super) const INVALID_PARAMS: i64 = -32602;
-const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+pub(super) const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 /// An error object from the other side.
 #[derive(Debug, Clone)]
 pub(super) struct RpcError {
     pub code: i64,
     pub message: String,
-    data: Value,
+    pub data: Value,
 }
 
 impl RpcError {

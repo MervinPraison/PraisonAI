@@ -25,13 +25,15 @@ const PATHS: Array<[string, () => Record<string, any>]> = [
   ['a Gemini model object', () => ({ llm: createGoogleGenerativeAI({ apiKey: 'test', baseURL: server.geminiUrl })('gemini-x') })],
 ];
 
-describe.each(PATHS)('with %s', (_name, model) => {
+describe.each(PATHS)('with %s', (name, model) => {
   it.each([false, true])('counts every call of a turn (stream: %s)', async (stream) => {
     const agent = new Agent({ ...quiet, ...model(), tools: [weather], stream });
     expect(agent.costSummary).toEqual({ tokensIn: 0, tokensOut: 0, cost: 0, llmCalls: 0 });
     expect(await agent.chat('Weather in Paris?')).toBe('It is sunny.');
     expect(agent.costSummary).toMatchObject(TWO_CALLS);
-    expect(agent.totalCost).toBeGreaterThan(0);
+    // What runs on the own computer is free.
+    if (name === 'a local model by name') expect(agent.totalCost).toBe(0);
+    else expect(agent.totalCost).toBeGreaterThan(0);
     expect(agent.costSummary.cost).toBe(agent.totalCost);
   });
 });

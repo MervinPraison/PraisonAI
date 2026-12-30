@@ -387,6 +387,16 @@ def _check_provider_egress(provider_name: str, searxng_url: Optional[str] = None
         if "duckduckgo" not in ENGINES.get("text", {}):
             raise EgressBlockedError("This ddgs version cannot be limited to DuckDuckGo, as the egress policy requires.")
 
+def _provider_refusal(provider_name: str) -> Optional[str]:
+    """Why the active egress policy refuses the provider, or None."""
+    from .url_safety import EgressBlockedError
+
+    try:
+        _check_provider_egress(provider_name)
+    except EgressBlockedError as error:
+        return str(error)
+    return None
+
 def search_web(
     query: str,
     max_results: int = 5,

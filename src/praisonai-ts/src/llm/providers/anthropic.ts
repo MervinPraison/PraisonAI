@@ -220,9 +220,10 @@ export class AnthropicProvider extends BaseProvider {
 
       const data = await this.read(response);
       const text = (data.content || []).map((block: any) => (block.type === 'text' ? block.text : '')).join('');
+      const usage = claudeUsage(data.usage);
       return {
-        object: await this.objectIn<T>(text, this.mapStopReason(data.stop_reason), options.schema),
-        usage: claudeUsage(data.usage),
+        object: await this.objectIn<T>(text, this.mapStopReason(data.stop_reason), options.schema, usage),
+        usage,
         raw: data,
       };
     }), options.maxRetries, options.signal);

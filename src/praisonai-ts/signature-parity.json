@@ -10,8 +10,8 @@
         "mismatches": 7,
         "missing": 0,
         "params": 42,
-        "ts_only": 19,
-        "ts_total": 65,
+        "ts_only": 20,
+        "ts_total": 69,
         "waived": 7
       },
       "params": [
@@ -691,9 +691,39 @@
               "required": false,
               "type_class": "object",
               "type_text": "BudgetExceededAction"
+            },
+            {
+              "canonical": "outputContinuation",
+              "default": true,
+              "default_kind": "literal",
+              "kind": "property",
+              "name": "outputContinuation",
+              "required": false,
+              "type_class": "union",
+              "type_text": "boolean | number"
+            },
+            {
+              "canonical": "durable",
+              "default": false,
+              "default_kind": "literal",
+              "kind": "property",
+              "name": "durable",
+              "required": false,
+              "type_class": "boolean",
+              "type_text": "boolean"
+            },
+            {
+              "canonical": "journalPath",
+              "default": null,
+              "default_kind": null,
+              "kind": "property",
+              "name": "journalPath",
+              "required": false,
+              "type_class": "string",
+              "type_text": "string"
             }
           ],
-          "ts_name": "maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded",
+          "ts_name": "maxIterations, maxToolCallsPerTurn, maxBudget, onBudgetExceeded, outputContinuation, durable, journalPath",
           "type_class": "union",
           "type_text": "Optional[Union[bool, str, Dict[str, Any], 'ExecutionConfig']]",
           "waived": null,
@@ -1343,6 +1373,16 @@
           "type_text": "string"
         },
         {
+          "canonical": "onApproval",
+          "default": "wait",
+          "default_kind": "literal",
+          "kind": "property",
+          "name": "onApproval",
+          "required": false,
+          "type_class": "string",
+          "type_text": "'wait' | 'suspend'"
+        },
+        {
           "canonical": "maxGuardrailRetries",
           "default": null,
           "default_kind": null,
@@ -1385,7 +1425,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:682",
+        "ctor_location": "src/praisonai-ts/src/agent/simple.ts:708",
         "location": "src/praisonai-ts/src/agent/options.ts:39",
         "options_parameters": [
           "config"
@@ -1401,8 +1441,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 17,
-        "ts_only": 4,
-        "ts_total": 21,
+        "ts_only": 5,
+        "ts_total": 22,
         "waived": 0
       },
       "params": [
@@ -1852,7 +1892,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5747",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5750",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1887,6 +1927,16 @@
           "type_text": "boolean | OutputName | (string & {})"
         },
         {
+          "canonical": "resumeRunId",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "resumeRunId",
+          "required": false,
+          "type_class": "string",
+          "type_text": "string"
+        },
+        {
           "canonical": "returnOutcome",
           "default": null,
           "default_kind": null,
@@ -1899,7 +1949,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2684",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2837",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -1918,8 +1968,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 1,
-        "ts_only": 22,
-        "ts_total": 23,
+        "ts_only": 23,
+        "ts_total": 24,
         "waived": 0
       },
       "params": [
@@ -2156,6 +2206,16 @@
           "type_text": "string"
         },
         {
+          "canonical": "resumeRunId",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "resumeRunId",
+          "required": false,
+          "type_class": "string",
+          "type_text": "string"
+        },
+        {
           "canonical": "config",
           "default": null,
           "default_kind": null,
@@ -2178,7 +2238,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:1779",
+        "location": "src/praisonai-ts/src/agent/simple.ts:1849",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2197,8 +2257,8 @@
         "mismatches": 1,
         "missing": 0,
         "params": 24,
-        "ts_only": 3,
-        "ts_total": 27,
+        "ts_only": 5,
+        "ts_total": 29,
         "waived": 1
       },
       "params": [
@@ -2870,12 +2930,32 @@
           "required": false,
           "type_class": "boolean",
           "type_text": "boolean"
+        },
+        {
+          "canonical": "durable",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "durable",
+          "required": false,
+          "type_class": "boolean",
+          "type_text": "boolean"
+        },
+        {
+          "canonical": "journalPath",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "journalPath",
+          "required": false,
+          "type_class": "string",
+          "type_text": "string"
         }
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/team.ts:477",
-        "location": "src/praisonai-ts/src/agent/team.ts:121",
+        "ctor_location": "src/praisonai-ts/src/agent/team.ts:534",
+        "location": "src/praisonai-ts/src/agent/team.ts:125",
         "options_parameters": [
           "configOrAgents"
         ]
@@ -2890,8 +2970,8 @@
         "mismatches": 0,
         "missing": 0,
         "params": 3,
-        "ts_only": 4,
-        "ts_total": 7,
+        "ts_only": 5,
+        "ts_total": 8,
         "waived": 0
       },
       "params": [
@@ -3018,11 +3098,21 @@
           "required": false,
           "type_class": "boolean",
           "type_text": "boolean"
+        },
+        {
+          "canonical": "resumeRunId",
+          "default": null,
+          "default_kind": null,
+          "kind": "property",
+          "name": "resumeRunId",
+          "required": false,
+          "type_class": "string",
+          "type_text": "string"
         }
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/team.ts:1542",
+        "location": "src/praisonai-ts/src/agent/team.ts:1660",
         "options_interfaces": [
           "options: AgentTeamStartOptions"
         ],
@@ -4076,7 +4166,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:764",
+        "ctor_location": "src/praisonai-ts/src/agent/handoff.ts:770",
         "location": "src/praisonai-ts/src/agent/handoff.ts:525",
         "options_parameters": [
           "config"
@@ -4157,7 +4247,7 @@
       "ts_only": [],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/knowledge/knowledge.ts:210",
+        "location": "src/praisonai-ts/src/knowledge/knowledge.ts:212",
         "resolved_class": "Knowledge"
       }
     },
@@ -5370,12 +5460,12 @@
         "camelCase": 31,
         "exact": 31,
         "flattened": 0,
-        "mismatches": 8,
+        "mismatches": 7,
         "missing": 0,
         "params": 62,
         "ts_only": 2,
         "ts_total": 65,
-        "waived": 8
+        "waived": 7
       },
       "params": [
         {
@@ -5841,18 +5931,15 @@
           "canonical": "id",
           "default": null,
           "default_kind": "literal",
-          "gap": {
-            "detail": "default differs: python=null typescript=`randomUUID()` (TS `id`)",
-            "kind": "default"
-          },
+          "gap": null,
           "kind": "positional",
           "match": "exact",
           "name": "id",
           "required": false,
           "ts": {
             "canonical": "id",
-            "default": "randomUUID()",
-            "default_kind": "expr",
+            "default": null,
+            "default_kind": null,
             "kind": "property",
             "name": "id",
             "required": false,
@@ -5863,7 +5950,7 @@
           "ts_name": "id",
           "type_class": "number",
           "type_text": "Optional[int]",
-          "waived": "Task.__init__.id",
+          "waived": null,
           "warnings": [
             "type differs: python number (Optional[int]) vs typescript union (number | string)"
           ]
@@ -7059,7 +7146,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/agent/types.ts:434",
+        "ctor_location": "src/praisonai-ts/src/agent/types.ts:437",
         "location": "src/praisonai-ts/src/agent/types.ts:131",
         "options_parameters": [
           "config"
@@ -7631,8 +7718,8 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:257",
-        "location": "src/praisonai-ts/src/tools/decorator.ts:63",
+        "ctor_location": "src/praisonai-ts/src/tools/decorator.ts:272",
+        "location": "src/praisonai-ts/src/tools/decorator.ts:64",
         "options_parameters": [
           "config"
         ]
@@ -7644,13 +7731,13 @@
     "camelCase": 93,
     "exact": 124,
     "flattened": 2,
-    "mismatches": 29,
+    "mismatches": 28,
     "missing": 1,
     "params": 228,
     "surfaces": 17,
-    "ts_only": 103,
-    "ts_total": 336,
-    "waived": 30
+    "ts_only": 109,
+    "ts_total": 345,
+    "waived": 29
   },
   "waivers": [
     {
@@ -7820,13 +7907,6 @@
       "key": "Task.__init__.guardrails",
       "owner": "praisonai-ts",
       "reason": "Identical precedence: the plural wins over the singular on both sides (Python `guardrails if guardrails is not None else guardrail`). TS omits Python's DeprecationWarning for the singular spelling and additionally exposes a `guardrails` read-back property Python lacks."
-    },
-    {
-      "expires": null,
-      "issue": null,
-      "key": "Task.__init__.id",
-      "owner": "praisonai-ts",
-      "reason": "Both sides mint a UUID at construction; Python's `str(uuid.uuid4()) if id is None else str(id)` is NOT lazy. NOTE (verified): an EXPLICIT id is coerced to str by Python but kept as a number by TS, so `Task(id=5).id` is \"5\" in Python and 5 in TypeScript."
     },
     {
       "expires": null,

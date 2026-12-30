@@ -100,9 +100,9 @@ export function getAvailableProviders(): string[] {
  * 
  * @example
  * ```typescript
- * import { createAISDKBackend } from 'praisonai';
+ * import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
  * 
- * const backend = createAISDKBackend('anthropic/claude-3-5-sonnet');
+ * const backend = createAISDKBackend('anthropic/claude-sonnet-5-5');
  * const result = await backend.generateText({ messages: [...] });
  * ```
  */

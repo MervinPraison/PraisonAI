@@ -464,8 +464,8 @@ def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict 
             _finish_replay(failed=True)
             print(_no_steps_error(yaml_file, raw))
             return 1
-        from praisonai._approval_spec import apply_workflow_approvals
-        apply_workflow_approvals(workflow)
+        from praisonai._approval_spec import apply_workflow_approvals, cli_approval
+        apply_workflow_approvals(workflow, cli_approval(vars(args) if args else {}))
 
         validate_workflow_framework = _fw_workflow_module().validate_workflow_framework
         validate_workflow_framework(

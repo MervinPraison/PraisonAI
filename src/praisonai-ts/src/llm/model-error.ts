@@ -9,6 +9,7 @@
 import { COUNTS_AS, LLMError, modelErrorIn, PraisonAIError, type AgentErrorKind } from '../errors-base';
 import { withoutKeys } from '../utils/hidden';
 import { isDroppedConnection, ModelAnswerError, type ModelAnswerErrorCode } from './answer-outcome';
+import { isOpenAIHost } from './openaiClientOptions';
 import { isOutOfCredit, isTransientError } from './retry';
 
 /** Python parity: `LLM.classify_error_kind`. */
@@ -149,6 +150,14 @@ const KEY_NAMES: Record<string, string> = {
   google: 'GOOGLE_API_KEY',
 };
 
+/** What to write instead of a name that OpenAI does not have because it is a model of an open family, which several providers offer. */
+function otherVendor({ provider, model, url }: AskedModel): string | undefined {
+  if (provider !== 'openai' || (url && !isOpenAIHost(url))) return undefined;
+  const say = `OpenAI has no "${model}". Name the provider too, such as`;
+  if (/^kimi/i.test(model)) return `${say} "openrouter/moonshotai/${model}", or set baseURL to the address of Moonshot.`;
+  return /^(llama|qwen|phi|gemma|gpt-oss)/i.test(model) ? `${say} "ollama/${model}" or "groq/${model}".` : undefined;
+}
+
 /** What to do about it. A request that the provider calls wrong gets none: the provider says what is. */
 function advice(kind: LLMErrorKind, category: AgentErrorKind, status: number | undefined, { provider, model, url }: AskedModel): string {
   if (category === 'idle_timeout') return 'Try again, raise the timeout, or use a faster model.';
@@ -159,7 +168,7 @@ function advice(kind: LLMErrorKind, category: AgentErrorKind, status: number | u
       return `Check your ${provider} API key${KEY_NAMES[provider] ? `: the apiKey option, or ${KEY_NAMES[provider]}` : ''}.`;
     case 'billing': return `Add credit to your ${provider} account, or raise its limit.`;
     case 'rate_limit': return 'Wait and try again, send fewer requests at a time, or set fallbackModels.';
-    case 'model_not_found': return check(`the model name "${model}"`, place(url));
+    case 'model_not_found': return otherVendor({ provider, model, url }) ?? check(`the model name "${model}"`, place(url));
     case 'context_overflow': return `Send less text, or use a model with a larger context window than ${model}.`;
     case 'overloaded': return 'Try again later, or set fallbackModels.';
     case 'connection_error': return check('the network', place(url));
