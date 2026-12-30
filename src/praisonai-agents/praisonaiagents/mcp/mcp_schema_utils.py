@@ -325,24 +325,20 @@ def _iter_exception_causes(exc: BaseException):
 
 
 def _is_mcp_session_terminated(exc: BaseException) -> bool:
-    """True when ``exc`` is an MCP 404 / 'Session terminated' rejection."""
+    """True when the server answered 404: it does not know the session (any more)."""
     try:
         from mcp.shared.exceptions import McpError
         if isinstance(exc, McpError):
-            msg = getattr(getattr(exc, "error", None), "message", None) or str(exc)
-            if isinstance(msg, str) and "session terminated" in msg.lower():
-                return True
+            error = getattr(exc, "error", None)
+            # What the SDK's client makes of a 404; not an error a tool reports in its own words.
+            return getattr(error, "code", None) == 32600 and getattr(error, "message", None) == "Session terminated"
     except ImportError:
         pass
     try:
         import httpx
-        if isinstance(exc, httpx.HTTPStatusError):
-            response = getattr(exc, "response", None)
-            if getattr(response, "status_code", None) == 404:
-                return True
+        return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404
     except ImportError:
-        pass
-    return False
+        return False
 
 
 def is_session_lost(exc: BaseException) -> bool:
@@ -371,7 +367,7 @@ def is_session_lost(exc: BaseException) -> bool:
     for candidate in _iter_exception_causes(exc):
         if anyio_types and isinstance(candidate, anyio_types):
             return True
-        if isinstance(candidate, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError, ConnectionError)):
+        if isinstance(candidate, (ConnectionError, EOFError)):
             return True
         if _is_mcp_session_terminated(candidate):
             return True
@@ -401,6 +397,15 @@ def rebind_remote_tools(tools: Any, new_session: Any, new_loop: Any, tools_data:
                 tool.__signature__ = build_tool_signature(schema)
             if hasattr(fresh, "annotations"):
                 tool.annotations = getattr(fresh, "annotations", None)
+                if hasattr(tool, "_mcp_approval_mode"):  # the risk was read from the old hints
+                    from .mcp import resolve_mcp_approval_risk
+                    tool._approval_risk_level = resolve_mcp_approval_risk(tool.annotations, tool._mcp_approval_mode)
+
+
+def _may_repeat(annotations: Any) -> bool:
+    """Whether the server says that a second run of the tool changes nothing more."""
+    return (getattr(annotations, "readOnlyHint", None) is True
+            or getattr(annotations, "idempotentHint", None) is True)
 
 
 class RemoteMCPTool:
@@ -507,11 +512,13 @@ class RemoteMCPTool:
         except Exception as e:
             if not isinstance(e, RuntimeError) or "MCP session loop" not in str(e):
                 self._logger.error(f"Error calling tool {self.name}: {e!r}")
-            if client is not None and hasattr(client, "reconnect") and is_session_lost(e):
-                # Refresh the session for the next request. A transport error by
-                # itself does not prove the server skipped this tool call.
-                client.reconnect(generation)
-            return remote_tool_error(self.name, e, self.timeout)
+            error = remote_tool_error(self.name, e, self.timeout)
+            if client is not None and is_session_lost(e):
+                client.reconnect(generation)  # for the next call
+                if not _may_repeat(getattr(self, "annotations", None)):
+                    # The server may have run this call: the agent must not retry it on the new session.
+                    error["interrupted"] = True
+            return error
 
     async def _async_call(self, **kwargs):
         """Call the tool with the provided arguments."""

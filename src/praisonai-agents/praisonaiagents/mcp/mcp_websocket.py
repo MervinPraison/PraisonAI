@@ -28,7 +28,8 @@ logger = get_logger("mcp-websocket")
 
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
-from .mcp_schema_utils import RemoteMCPTool, ThreadLocalEventLoop, rebind_remote_tools
+from .mcp_schema_utils import RemoteMCPTool, ThreadLocalEventLoop
+from ._remote_client import ReconnectingClient
 from .mcp_utils import list_all_tools, wait_for_mcp_startup
 
 def is_websocket_url(url: str) -> bool:
@@ -295,7 +296,7 @@ class WebSocketMCPTool(RemoteMCPTool):
     def _fallback_loop(self):
         return get_event_loop()
 
-class WebSocketMCPClient:
+class WebSocketMCPClient(ReconnectingClient):
     """
     High-level client for connecting to MCP servers over WebSocket.
     
@@ -315,7 +316,7 @@ class WebSocketMCPClient:
         ```
     """
     
-    _MAX_RECONNECT_ATTEMPTS = 3
+    _LABEL = "WebSocket"
 
     def __init__(
         self,
@@ -345,10 +346,7 @@ class WebSocketMCPClient:
         self.transport = None
         self._pumps: List[asyncio.Task] = []
         self.tools: List[WebSocketMCPTool] = []
-        self._closed = False
-        self.generation = 0
-        self._reconnect_lock = threading.Lock()
-        self._consecutive_reconnect_failures = 0
+        self._init_reconnect(server_url)
         # The loop that owns ``self.session``. ``get_event_loop()`` is
         # thread-local, so close() must not look it up again: a finalizer or a
         # caller on another thread would get a different, idle loop and the
@@ -385,6 +383,16 @@ class WebSocketMCPClient:
         """Asynchronously initialize connection and discover tools."""
         logger.debug(f"Connecting to MCP server at {redact_string(self.server_url)}")
         
+        tools_data = await self._open_session()
+        logger.debug(f"Found {len(tools_data)} tools: {[t.name for t in tools_data]}")
+        
+        return [
+            WebSocketMCPTool.from_listed(tool, self.session, self.timeout, server_url=self.server_url, client=self)
+            for tool in tools_data
+        ]
+
+    async def _open_session(self):
+        """Open a transport and a session on it, and return the server's tool list."""
         # Lazy import mcp package
         try:
             from mcp import ClientSession
@@ -410,80 +418,40 @@ class WebSocketMCPClient:
             logger.debug("Listing tools...")
             tools_data = await list_all_tools(self.session)
             startup.pop_all()
-        logger.debug(f"Found {len(tools_data)} tools: {[t.name for t in tools_data]}")
-        
-        return [
-            WebSocketMCPTool.from_listed(tool, self.session, self.timeout, server_url=self.server_url, client=self)
-            for tool in tools_data
-        ]
-
-    async def _async_reconnect(self):
-        """Close the previous session/transport and open a fresh one on the owning loop."""
-        old_session_ctx = getattr(self, "_session_context", None)
-        old_transport = self.transport
-        self._session_context = None
-        self.session = None
-        self.transport = None
-        if old_session_ctx is not None:
-            try:
-                await old_session_ctx.__aexit__(None, None, None)
-            except Exception:
-                logger.debug("WebSocket MCP: old session exit failed during reconnect", exc_info=True)
-        if old_transport is not None:
-            try:
-                await old_transport.close()
-            except Exception:
-                logger.debug("WebSocket MCP: old transport close failed during reconnect", exc_info=True)
-
-        from mcp import ClientSession
-
-        self.transport = WebSocketTransport(
-            self.server_url,
-            auth_token=self.auth_token,
-            timeout=self.timeout,
-        )
-        async with AsyncExitStack() as startup:
-            startup.push_async_callback(self.transport.close)
-            await self.transport.connect()
-            read_stream = self._create_read_stream()
-            write_stream = self._create_write_stream()
-            self._session_context = ClientSession(read_stream, write_stream)
-            self.session = await startup.enter_async_context(self._session_context)
-            await self.session.initialize()
-            tools_data = await list_all_tools(self.session)
-            startup.pop_all()
         return tools_data
 
-    def reconnect(self, generation: int) -> bool:
-        """Replace a dead WebSocket session and update existing tool wrappers in place."""
-        with self._reconnect_lock:
+    def _reopen(self):
+        loop = self._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            raise ConnectionError("the client's event loop is not running")
+
+        async def reopen():
+            await self._close_session()
             if self._closed:
-                return False
-            if self.generation != generation:
-                return True
-            if self._consecutive_reconnect_failures >= self._MAX_RECONNECT_ATTEMPTS:
-                return False
-            loop = getattr(self, "_loop", None)
-            if loop is None or loop.is_closed() or not loop.is_running():
-                return False
-            logger.warning(
-                "WebSocket MCP session lost (%s); reconnecting (attempt %d/%d)",
-                redact_string(self.server_url),
-                self._consecutive_reconnect_failures + 1,
-                self._MAX_RECONNECT_ATTEMPTS,
-            )
+                raise ConnectionError("the client was closed")
+            return await self._open_session()
+
+        return wait_for_mcp_startup(asyncio.run_coroutine_threadsafe(reopen(), loop), self.timeout)
+
+    def _discard(self):
+        asyncio.run_coroutine_threadsafe(self._close_session(), self._loop)
+
+    async def _close_session(self):
+        """Close the session, its pumps and the transport; a failing step does not stop the next."""
+        context, transport = getattr(self, "_session_context", None), self.transport
+        self._session_context = self.session = self.transport = None
+        if context is not None:
             try:
-                future = asyncio.run_coroutine_threadsafe(self._async_reconnect(), loop)
-                tools_data = wait_for_mcp_startup(future, self.timeout)
-            except Exception as exc:
-                self._consecutive_reconnect_failures += 1
-                logger.error("WebSocket MCP reconnect failed: %s", exc)
-                return False
-            rebind_remote_tools(self.tools, self.session, loop, tools_data)
-            self.generation += 1
-            self._consecutive_reconnect_failures = 0
-            return True
-    
+                await context.__aexit__(None, None, None)
+            except Exception:
+                logger.debug("WebSocket MCP: session context exit failed", exc_info=True)
+        self._cancel_pumps()
+        if transport is not None:
+            try:
+                await transport.close()
+            except Exception:
+                logger.debug("WebSocket MCP: transport close failed", exc_info=True)
+
     def _create_streams(self):
         """Bridge the transport to the memory streams ``ClientSession`` expects."""
         import anyio
@@ -545,21 +513,8 @@ class WebSocketMCPClient:
             return
         
         self._closed = True
-        
-        try:
-            if hasattr(self, '_session_context') and self._session_context:
-                await self._session_context.__aexit__(None, None, None)
-        except Exception:
-            logger.debug("WebSocket MCP: session context exit failed", exc_info=True)
+        await self._close_session()
 
-        self._cancel_pumps()
-        
-        try:
-            if self.transport:
-                await self.transport.close()
-        except Exception:
-            logger.debug("WebSocket MCP: transport close failed", exc_info=True)
-    
     def close(self, wait: bool = True):
         """Synchronous cleanup. ``wait=False`` only schedules it (finalizers)."""
         if self._closed:

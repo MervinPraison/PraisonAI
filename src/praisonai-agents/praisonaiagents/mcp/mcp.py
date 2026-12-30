@@ -1743,13 +1743,17 @@ class MCP:
     def _close_transport_clients(self, wait: bool = True) -> None:
         """Close SSE / HTTP-stream / WebSocket clients (best effort).
 
-        ``wait=False`` (finalizer path) signals HTTP-stream and WebSocket
-        cleanup without waiting for their event loops."""
+        ``wait=False`` (finalizer path) signals the cleanup without waiting for
+        the clients' event loops."""
         # Shutdown SSE client if present
         if hasattr(self, 'sse_client') and self.sse_client is not None:
             try:
-                if hasattr(self.sse_client, 'shutdown'):
+                if not wait and hasattr(self.sse_client, '_force_cleanup'):
+                    self.sse_client._force_cleanup()
+                elif hasattr(self.sse_client, 'shutdown'):
                     self.sse_client.shutdown()
+                elif hasattr(self.sse_client, 'close'):
+                    self.sse_client.close()
             except Exception:
                 pass
         

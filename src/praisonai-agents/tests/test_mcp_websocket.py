@@ -387,9 +387,10 @@ class TestWebSocketLiveConnection:
             tool = list(mcp)[0]
             start = time.monotonic()
             pending = str(tool(text="bye"))
-            later = str(tool(text="hi"))
+            later = tool(text="hi")
             assert time.monotonic() - start < 10
-            assert "rror" in pending and "rror" in later
+            assert "rror" in pending
+            assert later == "echo: hi"  # the same tool, on a new connection
         finally:
             mcp.shutdown()
 

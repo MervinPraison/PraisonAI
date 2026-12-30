@@ -17,7 +17,7 @@ import pytest
 pytest.importorskip("mcp.shared.exceptions", reason="MCP SDK is not installed")
 
 from mcp.shared.exceptions import McpError
-from mcp.types import CONNECTION_CLOSED, ErrorData
+from mcp.types import CONNECTION_CLOSED, ErrorData, ToolAnnotations
 
 
 def _free_port() -> int:
@@ -376,14 +376,8 @@ def test_reconnect_cap_stops_after_max_consecutive_failures():
     from praisonaiagents.mcp.mcp_http_stream import HTTPStreamMCPClient
 
     client = object.__new__(HTTPStreamMCPClient)
-    client.base_url = "http://127.0.0.1:9999/mcp"
-    client._closed = False
-    client.generation = 0
-    client._consecutive_reconnect_failures = 0
-    client._reconnect_lock = threading.Lock()
-    client._lifecycle_task = None
-    client._close_event = None
-    client._loop = None
+    client._init_reconnect("http://127.0.0.1:9999/mcp?api_key=secret-value")
+    client.timeout = 1
     client.tools = []
 
     attempts = 0
@@ -393,7 +387,6 @@ def test_reconnect_cap_stops_after_max_consecutive_failures():
         attempts += 1
         raise ConnectionError("server still down")
 
-    client._stop_current_lifecycle = lambda wait=True: None
     client._start_lifecycle = _boom
 
     for _ in range(HTTPStreamMCPClient._MAX_RECONNECT_ATTEMPTS):
@@ -401,3 +394,109 @@ def test_reconnect_cap_stops_after_max_consecutive_failures():
     # Further calls short-circuit without retrying once cap is reached.
     assert client.reconnect(0) is False
     assert attempts == HTTPStreamMCPClient._MAX_RECONNECT_ATTEMPTS
+
+    # A server that comes back later is found again, without a try on every call.
+    client._last_reconnect_failure -= client._RECONNECT_PAUSE
+    assert client.reconnect(0) is False
+    assert client.reconnect(0) is False
+    assert attempts == HTTPStreamMCPClient._MAX_RECONNECT_ATTEMPTS + 1
+
+
+def _lost_tool(annotations=None, error=None):
+    """A tool whose session is lost by every call, and the list of calls that reached it."""
+    from praisonaiagents.mcp.mcp_http_stream import HTTPStreamMCPTool
+
+    calls = []
+
+    class _Session:
+        async def call_tool(self, name, arguments):
+            calls.append(name)
+            raise error or McpError(ErrorData(code=CONNECTION_CLOSED, message="Connection closed"))
+
+    class _Client:
+        generation = 0
+
+        def reconnect(self, generation):
+            return True
+
+    client = _Client()
+    tool = HTTPStreamMCPTool.from_listed(
+        SimpleNamespace(name="charge", description="Charge card", inputSchema={}, annotations=annotations),
+        _Session(), timeout=5, client=client, annotations=annotations,
+    )
+    return tool, calls, client
+
+
+@pytest.fixture
+def running_loop():
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    yield loop
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=5)
+    loop.close()
+
+
+@pytest.mark.parametrize("hints, runs", [
+    (None, 1),
+    ({"openWorldHint": True}, 1),
+    ({"readOnlyHint": True}, 3),
+    ({"idempotentHint": True}, 3),
+])
+def test_an_agent_retries_a_lost_call_only_when_it_may_run_twice(running_loop, hints, runs):
+    from praisonaiagents import Agent
+    from praisonaiagents.config.feature_configs import ToolConfig
+    from praisonaiagents.tools.retry import RetryPolicy
+
+    annotations = ToolAnnotations(**hints) if hints else None
+    tool, calls, _client = _lost_tool(annotations)
+    tool._loop = running_loop
+    agent = Agent(
+        name="a", instructions="x", tools=[tool],
+        tool_config=ToolConfig(retry_policy=RetryPolicy(max_attempts=3, initial_delay_ms=1)),
+    )
+    result = agent.execute_tool("charge", {})
+    assert "Connection closed" in str(result)
+    assert len(calls) == runs
+
+
+def test_an_error_that_only_speaks_of_a_terminated_session_is_not_a_lost_one():
+    from praisonaiagents.mcp.mcp_schema_utils import is_session_lost
+
+    assert is_session_lost(McpError(ErrorData(code=32600, message="Session terminated")))
+    assert not is_session_lost(McpError(ErrorData(code=-32603, message="Session terminated after writing")))
+
+
+def test_the_approval_risk_follows_the_hints_of_the_new_session():
+    from praisonaiagents.mcp.mcp_schema_utils import rebind_remote_tools
+
+    tool, _calls, _client = _lost_tool(ToolAnnotations(destructiveHint=False))
+    tool._mcp_approval_mode, tool._approval_risk_level = "always", "medium"
+    fresh = SimpleNamespace(
+        name="charge", description="Charge card", inputSchema={}, annotations=ToolAnnotations(destructiveHint=True)
+    )
+    rebind_remote_tools([tool], object(), None, [fresh])
+    assert tool._approval_risk_level == "high"
+
+
+@pytest.mark.parametrize("module, name", [
+    ("mcp_http_stream", "HTTPStreamMCPClient"), ("mcp_sse", "SSEMCPClient"), ("mcp_websocket", "WebSocketMCPClient"),
+])
+def test_a_client_closed_during_a_reconnect_stays_closed(module, name):
+    import importlib
+
+    cls = getattr(importlib.import_module(f"praisonaiagents.mcp.{module}"), name)
+    client = object.__new__(cls)
+    client._init_reconnect("http://127.0.0.1:9999/mcp")
+    client.tools = []
+    discarded = []
+
+    def reopen():
+        client._closed = True  # what close() does, too early to see the new session
+        return []
+
+    client._reopen, client._discard = reopen, lambda: discarded.append(True)
+    assert client.reconnect(0) is False
+    assert discarded == [True]
+    assert client.generation == 0

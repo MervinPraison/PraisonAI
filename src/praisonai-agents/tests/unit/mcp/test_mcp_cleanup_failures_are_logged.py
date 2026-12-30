@@ -18,7 +18,7 @@ from tests.source_scan import silent_handlers
 FINALIZER_PATHS = {
     ("mcp.py", "__del__"), ("mcp.py", "_shutdown"), ("mcp.py", "_close_transport_clients"),
     ("mcp.py", "stop"),
-    ("mcp_http_stream.py", "__del__"), ("mcp_http_stream.py", "_force_cleanup"),
+    ("mcp_http_stream.py", "__del__"),
     ("mcp_http_stream.py", "_cleanup_callback"), ("mcp_http_stream.py", "_cleanup_all_clients"),
     ("mcp_sse.py", "__del__"),
     ("mcp_websocket.py", "__del__"),
