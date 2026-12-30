@@ -617,14 +617,53 @@ def parse_since_window(since: str) -> float:
     return 600.0
 
 
-def _gateway_auth_headers(host: str, scheme: str = "http") -> Dict[str, str]:
+def gateway_token_from_env() -> str:
+    """``GATEWAY_AUTH_TOKEN`` from the environment, else from ``~/.praisonai/.env``.
+
+    ``praisonai onboard`` and the daemon save the token there, not in every shell.
+    """
+    token = os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
+    if token:
+        return token
+    env_path = os.environ.get("PRAISONAI_ENV_FILE") or os.path.expanduser(
+        "~/.praisonai/.env"
+    )
+    try:
+        with open(env_path, encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                s = raw.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                key, _, val = s.partition("=")
+                if key.strip() == "GATEWAY_AUTH_TOKEN":
+                    return val.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def resolve_gateway_auth_token(config_path: str) -> str:
+    """The token that the gateway of ``config_path`` expects: its own setting first."""
+    try:
+        gateway_cfg = (load_composed_yaml(config_path) or {}).get("gateway") or {}
+        token = resolve_env_token(gateway_cfg.get("auth_token"))
+    except Exception:
+        token = None
+    if isinstance(token, str) and token.strip() not in ("", "***"):
+        return token.strip()
+    return gateway_token_from_env()
+
+
+def _gateway_auth_headers(
+    host: str, scheme: str = "http", token: Optional[str] = None
+) -> Dict[str, str]:
     """Build auth headers for gateway endpoints that require a token.
 
     The bearer token is only attached when it cannot be exposed to a network
     observer: over loopback, or over HTTPS. Sending it over plaintext HTTP to a
     remote host would leak the credential, so it is deliberately withheld there.
     """
-    token = os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
+    token = token or gateway_token_from_env()
     if not token:
         return {}
     is_loopback = host in ("127.0.0.1", "localhost", "::1")
@@ -639,6 +678,7 @@ def _http_get_json(
     path: str,
     timeout: float = 5.0,
     auth: bool = False,
+    token: Optional[str] = None,
 ) -> RuntimeProbeResult:
     """Fetch a JSON endpoint from the gateway."""
     import json
@@ -647,7 +687,7 @@ def _http_get_json(
 
     scheme, tls = local_endpoint(host, port)
     url = f"{scheme}://{host}:{port}{path}"
-    headers = _gateway_auth_headers(host, scheme=scheme) if auth else {}
+    headers = _gateway_auth_headers(host, scheme=scheme, token=token) if auth else {}
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout, **tls) as resp:
@@ -683,9 +723,11 @@ def check_runtime(
 ) -> RuntimeCheckResult:
     """Probe gateway runtime endpoints: ``/info``, ``/health``, ``/ready``, ``/live``."""
     host, port = resolve_gateway_endpoint(config_path)
-    info = _http_get_json(host, port, "/info", timeout=timeout, auth=True)
-    health = _http_get_json(host, port, "/health", timeout=timeout)
-    ready = _http_get_json(host, port, "/ready", timeout=timeout)
+    # Without the token, /health and /ready keep the channels to themselves.
+    token = resolve_gateway_auth_token(config_path)
+    info = _http_get_json(host, port, "/info", timeout=timeout, auth=True, token=token)
+    health = _http_get_json(host, port, "/health", timeout=timeout, auth=True, token=token)
+    ready = _http_get_json(host, port, "/ready", timeout=timeout, auth=True, token=token)
     live = _http_get_json(host, port, "/live", timeout=timeout)
     ok = info.ok and health.ok and ready.ok and live.ok
     return RuntimeCheckResult(
