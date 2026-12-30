@@ -45,6 +45,7 @@ logger = get_logger(__name__)
 # Sentinel returned by the bounded recovery helper when its policy does not
 # apply, so callers can keep their existing error path unchanged.
 _RECOVERY_NOT_APPLIED = object()
+_STOPPED_TURN = object()  # in place of a reply: the turn ended without one
 
 
 _turns_lock = threading.Lock()
@@ -102,6 +103,14 @@ def _last_turn(turns, agent=None):
     """The last of ``agent``'s own ``turns`` (see ``_turn_error``), or None. No agent means any."""
     own = [t for t in turns if agent in (None, t["agent"]) and not any(t["outer"] is o for o in turns)]
     return own[-1] if own else None
+
+
+def _take_tool_turns(error):
+    """The tool rounds that ``error`` carries, taken once so no outer agent adds them again."""
+    turns = getattr(error, "_praisonai_tool_turns", None)
+    if turns is not None:
+        error._praisonai_tool_turns = None
+    return turns
 
 
 def _emptied(turn, reply):
@@ -1869,6 +1878,7 @@ class ChatMixin:
         Called only after guardrail validation so a rejected answer never
         reaches history, the session store or the next turn's context.
         ``deferred`` holds the deferred tool results that came before their calls.
+        The reply ``_STOPPED_TURN`` records ``tool_turns`` only.
         """
         text = self._assistant_reply_text(reply)
         if session_prompt is not None:
@@ -1882,8 +1892,9 @@ class ChatMixin:
         self._append_to_chat_history(*turns)
         if deferred is not None:
             deferred.release()
-        turns.append({"role": "assistant", "content": text})
-        self._append_to_chat_history(turns[-1])
+        if reply is not _STOPPED_TURN:
+            turns.append({"role": "assistant", "content": text})
+            self._append_to_chat_history(turns[-1])
         if session_prompt is not None:
             # Write the approved exchange together, including a no-tool reflection reply.
             staged = {**prompt, "_staged_at": staged_at}
@@ -1906,6 +1917,8 @@ class ChatMixin:
                 tool_calls=normalized.get("tool_calls"),
                 tool_call_id=normalized.get("tool_call_id"),
             )
+        if reply is _STOPPED_TURN:
+            return
         text = self._assistant_reply_text(reply)
         self._append_to_chat_history({"role": "assistant", "content": text})
         if persist:
@@ -6201,7 +6214,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     if _is_fatal_model_error(e):
                         raise
                     return self._none_after_failed_turn(e)
-            except (ToolExecutionError, BudgetExceededError):
+            except (ToolExecutionError, BudgetExceededError) as e:
+                stopped_turns = _take_tool_turns(e)
+                if stopped_turns:
+                    commit_reply(_STOPPED_TURN, tool_turns=stopped_turns)
                 self._rollback_unanswered_prompt(stream_stored=prompt_stored)
                 raise
             except Exception as e:
@@ -6489,7 +6505,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except InterruptedError:
                 self._rollback_chat_history_to(chat_history_length)
                 raise
-            except (ToolExecutionError, BudgetExceededError):
+            except (ToolExecutionError, BudgetExceededError) as e:
+                stopped_turns = _take_tool_turns(e)
+                if stopped_turns:
+                    commit_reply(_STOPPED_TURN, tool_turns=stopped_turns, deferred=_deferred)
                 # Parity with the custom-LLM and async paths: a budget stop must
                 # reach the caller, not turn into a ``None`` reply.
                 self._rollback_unanswered_prompt(stream_stored=prompt_stored)
@@ -7517,6 +7536,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._rollback_chat_history_to(chat_history_length)
             raise
         except (asyncio.CancelledError, ToolExecutionError) as exc:
+            stopped_turns = _take_tool_turns(exc)
+            if stopped_turns:
+                await commit_reply(_STOPPED_TURN, tool_turns=stopped_turns)
             if chat_history_length is not None:
                 self._rollback_unanswered_prompt(cancelled=isinstance(exc, asyncio.CancelledError))
             raise
@@ -8206,7 +8228,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # was produced so --continue can recover it (Issue #5407).
                     self._persist_assistant_delta(response_content, force=True)
                     raise
-                except (ToolExecutionError, InterruptedError):
+                except ToolExecutionError as e:
+                    stopped_turns = _take_tool_turns(e)
+                    if stopped_turns:
+                        self._discard_partial_assistant_turn()
+                        self._commit_assistant_reply(_STOPPED_TURN, tool_turns=stopped_turns)
+                    else:
+                        self._remove_unanswered_prompt(_own_prompt)
+                    raise
+                except InterruptedError:
                     # A cancel is not a streaming failure: no error log.
                     self._remove_unanswered_prompt(_own_prompt)
                     raise
@@ -8526,6 +8556,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # agent, and a call without its reply is not a valid history.
                             _round_messages = []
                             _add_to_round = _round_messages.append
+
+                            def _store_round(held):
+                                _round_messages.extend(held)
+                                _own_messages.extend(_round_messages)
+                                self._append_to_chat_history(*_round_messages)
                             # Drop any partial record for this turn before writing
                             # the authoritative tool-call assistant turn below so the
                             # store never keeps a stale partial (Issue #5407).
@@ -8715,11 +8750,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Flush deferred media follow-ups after all tool replies.
                             for _m in _deferred_media_followups:
                                 _add_to_round(_m)
-
-                            def _store_round(held):
-                                _round_messages.extend(held)
-                                _own_messages.extend(_round_messages)
-                                self._append_to_chat_history(*_round_messages)
 
                             _deferred.release(_store_round)
                             _round_open = False
@@ -8980,7 +9010,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         active_stream["text"], force=True
                     )
                     raise
-                except (ToolExecutionError, InterruptedError, BudgetExceededError):
+                except ToolExecutionError as e:
+                    if _round_open:
+                        from ..llm._helpers import _answer_open_calls
+                        _results = len(_round_messages)
+                        _answer_open_calls(e, _round_messages)
+                        for _m in _round_messages[_results:]:
+                            self._persist_message("tool", _m["content"], tool_call_id=_m["tool_call_id"])
+                        _deferred.release(_store_round)
+                    elif not _tools_ran:
+                        self._remove_from_chat_history(_own_messages)
+                    raise
+                except (InterruptedError, BudgetExceededError):
                     # A cancel or a budget stop is not a streaming failure: no fallback request.
                     self._remove_from_chat_history(_own_messages)
                     raise
