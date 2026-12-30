@@ -636,8 +636,19 @@ def _nested_result(name: str, result: dict, all_variables: dict) -> dict:
         "no_output_stop": result.get("no_output_stop", False),
         "failed": result.get("failed", False),
         "failure": _nested_failure(result),
+        "steps": result.get("steps") or [],
         "variables": result.get("variables", all_variables),
     }
+
+
+def _pattern_summary(step: Any) -> str:
+    """One line about a pattern for the manager's review prompt."""
+    if isinstance(step, Include):
+        return f"Run the included workflow '{step.recipe or getattr(step.workflow, 'name', None) or 'workflow'}'"
+    names = ", ".join(dict.fromkeys(
+        str(getattr(agent, "name", None) or "agent") for agent in _step_agents(step, include_composed=True)
+    ))
+    return f"Run a {type(step).__name__.lower()} of steps" + (f" with these agents: {names}" if names else "")
 
 
 # Sent in place of a prompt that held only placeholders for output that is missing.
@@ -2970,9 +2981,14 @@ class AgentFlow:
 
         raw_steps = tuple(self.steps)
         normalized_steps = self._normalize_steps()
+        has_output = False  # until then previous_output is the workflow input
         
         for i, step in enumerate(normalized_steps):
-            step_name = getattr(step, 'name', f'step_{i}')
+            is_pattern = isinstance(step, _PATTERN_STEPS)
+            if is_pattern:
+                step_name = f"{type(step).__name__.lower()}_{i}"
+            else:
+                step_name = getattr(step, 'name', f'step_{i}')
 
             context = WorkflowContext(
                 input=input,
@@ -2980,7 +2996,8 @@ class AgentFlow:
                 current_step=step_name,
                 variables=all_variables.copy(),
             )
-            replay = _replay_step_begin(self, raw_steps[i], step_name, index=i)
+            # A pattern's executor emits its own replay events.
+            replay = None if is_pattern else _replay_step_begin(self, raw_steps[i], step_name, index=i)
             notify_hook("on_step_start", (step_name, context), (self, step, i))
 
             if hasattr(step, 'status'):
@@ -2992,10 +3009,18 @@ class AgentFlow:
             output = None
             try:
                 # Use _execute_single_step_internal which returns a dict
-                step_result_internal = self._execute_single_step_internal(
-                    step, previous_output, input, all_variables, model, verbose, i, stream,
-                    _deferred_replay=replay,
-                )
+                if is_pattern:
+                    # As in the sequential loop: no earlier output is None, not
+                    # the input, and a top-level pattern runs at depth 0.
+                    step_result_internal = self._execute_single_step_internal(
+                        step, previous_output if has_output else None, input, all_variables,
+                        model, verbose, i, stream, depth=-1,
+                    )
+                else:
+                    step_result_internal = self._execute_single_step_internal(
+                        step, previous_output, input, all_variables, model, verbose, i, stream,
+                        _deferred_replay=replay,
+                    )
                 if step_result_internal.get("skipped"):
                     results.append({"step": step_name, "output": None, "status": "skipped"})
                     terminal_status = "skipped"
@@ -3019,9 +3044,14 @@ class AgentFlow:
                     "status": "failed" if execution_failed else "completed",
                 }
                 results.append(step_result)
+                if is_pattern:
+                    step_result["steps"] = step_result_internal["steps"]
+                    # What the steps inside produced goes on, also when one of
+                    # them failed and the pattern allows that (partial_ok).
+                    previous_output, has_output = output, True
 
                 if execution_failed:
-                    failure_reason = step_result_internal.get("error")
+                    failure_reason = step_result_internal.get("error") or step_result_internal.get("failure")
                     # A step that raised keeps its own error, even with no output.
                     if failure_reason in (None, _NO_OUTPUT_ERROR):
                         failure_reason = (
@@ -3041,13 +3071,21 @@ class AgentFlow:
                 
                 if stop:
                     terminal_status = "completed"
+                    previous_output = output  # the answer of a flow that ends here
                     if verbose:
                         print(f"🛑 Workflow stopped at: {step_name}")
                     break
+
+                if is_pattern and not step_result["steps"]:
+                    # No branch matched or the list was empty: nothing to review.
+                    terminal_status = "completed"
+                    continue
                 
                 _raise_if_stopped()  # before the manager's own model call
                 # Check if step has tools assigned
                 step_has_tools = bool(getattr(step, 'tools', None) or (hasattr(step, 'agent') and getattr(step.agent, 'tools', None)))
+                if is_pattern:
+                    step_has_tools = any(getattr(a, 'tools', None) for a in _step_agents(step, include_composed=True))
                 
                 # Build tool evidence guidance for manager
                 tool_evidence_guidance = ""
@@ -3064,7 +3102,7 @@ class AgentFlow:
                 validation_prompt = f"""You are reviewing the output of a workflow step.
 
 Step Name: {step_name}
-Step Action: {getattr(step, 'action', 'Execute task')}
+Step Action: {_pattern_summary(step) if is_pattern else getattr(step, 'action', 'Execute task')}
 Expected Output: {getattr(step, 'expected_output', 'Task completed successfully')}
 
 Agent Output:
@@ -3154,12 +3192,13 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                     failure = e
                     break
 
-                previous_output = output
+                previous_output, has_output = output, True
                 
                 # Store output in variables for next step's variable substitution
-                # This is critical for {{agent_name}}_output references to work
-                var_name = f"{step_name}_output"
-                all_variables[var_name] = output
+                # This is critical for {{agent_name}}_output references to work.
+                # A pattern has set its own variables, as in the sequential loop.
+                if not is_pattern:
+                    all_variables[f"{step_name}_output"] = output
                 terminal_status = "completed"
                 
             except Exception as e:
@@ -3182,7 +3221,8 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
                 break
             finally:
                 if terminal_status == "completed":
-                    step.status = "completed"
+                    if hasattr(step, 'status'):
+                        step.status = "completed"
                     self.step_statuses[step_name] = "completed"
                     result = StepResult(
                         output=output or "", stop_workflow=bool(stop), variables=step_vars or {},
@@ -3230,9 +3270,13 @@ Respond with JSON: {{"approved": true/false, "reason": "Brief explanation"}}
         """Convert mixed steps (Agent, function, Task) to Task list.
         
         This method uses _normalize_single_step to ensure consistent normalization
-        and avoid duplicated code paths (DRY principle).
+        and avoid duplicated code paths (DRY principle). Patterns (Parallel, Loop,
+        Route, ...) stay as they are.
         """
-        return [self._normalize_single_step(step, i) for i, step in enumerate(self.steps)]
+        return [
+            step if isinstance(step, _PATTERN_STEPS) else self._normalize_single_step(step, i)
+            for i, step in enumerate(self.steps)
+        ]
     
     def _create_plan(self, input: str, model: str, verbose: bool) -> Optional[str]:
         """Create an execution plan for the workflow using LLM.
@@ -3507,6 +3551,10 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
                 step = copy.copy(step)
                 step.action = step.description = "{{previous_output}}"
             return step
+
+        if isinstance(step, _PATTERN_STEPS):
+            # Its text would be sent to a model as a prompt.
+            raise TypeError(f"{type(step).__name__} runs other steps and cannot become a Task")
         
         # Check for standard Agent (has chat method) or specialized agents
         agent_class_name = step.__class__.__name__
@@ -3603,7 +3651,7 @@ Create a brief execution plan (2-3 sentences) describing how to best accomplish 
         # Patterns are control flow, not deterministic leaf results. Re-enter
         # them on every run so their conditions and nested Task gates execute;
         # their individual leaves can still reuse cached results.
-        if isinstance(step, (Loop, Parallel, Route, Repeat, Discussion, If, Include)):
+        if isinstance(step, _PATTERN_STEPS):
             # Pattern executors emit their own replay step events.
             return self._execute_single_step_uncached(
                 step, previous_output, input, all_variables, model, verbose, index,
@@ -5738,6 +5786,10 @@ CONCISE SUMMARY:"""
     def start(self, input: str = "", **kwargs) -> Dict[str, Any]:
         """Alias for run() for consistency with Agents."""
         return self.run(input, **kwargs)
+
+# Steps that run other steps. They are control flow: they are executed as they
+# are and never turned into a Task. Defined here because it names every class.
+_PATTERN_STEPS = (Loop, Parallel, Route, Repeat, Discussion, If, Include)
 
 # Backward compatibility aliases (silent - no deprecation warnings)
 # AgentFlow is the primary name (v1.0+)
