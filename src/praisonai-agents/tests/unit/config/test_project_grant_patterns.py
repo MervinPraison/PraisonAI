@@ -126,6 +126,16 @@ def test_a_project_may_name_a_store_of_this_machine(dirs, address, stays):
     assert memory == ({"database_url": address, "backend": "x"} if stays else {"backend": "x"})
 
 
+@pytest.mark.parametrize("key, value, stays", [
+    ("host", "localhost", True), ("host", "/run/postgresql", True), ("host", "data.db", False),
+    ("hostname", "data.db", False), ("cloud_id", "localhost", False), ("bucket_name", "./data", False),
+    ("service_name", "data.db", False), ("service_name", "", True),
+])
+def test_a_name_of_a_server_or_service_is_no_file(dirs, key, value, stays):
+    (dirs[1] / "praisonai.yaml").write_text(yaml.safe_dump({"defaults": {"memory": {key: value, "backend": "x"}}}))
+    assert (key in loader._load_config()["defaults"]["memory"]) is stays
+
+
 @pytest.mark.parametrize("name, text", [
     (".praisonai/config.yaml", "plugins:\n  my_plugin:\n    allow_conversation: true\n"),
     ("praisonai.yaml", "plugins: {my_plugin: {allow_conversation: true}}\n"),

@@ -62,8 +62,11 @@ def _shell_off(value: Any) -> bool:
     return not (isinstance(value, (int, float)) and value)
 
 
-def _stays_here(address: Any) -> bool:
-    """True when a store at ``address`` is on this machine: a file, or a server with a loopback name."""
+def _stays_here(address: Any, file: bool = True) -> bool:
+    """True when a store at ``address`` is on this machine: a file, or a server with a loopback name.
+
+    ``file=False`` is for a key that names a server, where ``data.db`` is no file.
+    """
     if not address:
         return True
     if not isinstance(address, str) or _is_placeholder(address):
@@ -73,8 +76,10 @@ def _stays_here(address: Any) -> bool:
         return not re.match(r"[\w+]+:(//[^/]|//+[^/]+@)", address)  # nothing where a server's name stands
     if re.search(r"[?&;\s]\s*(host|hostaddr|service|servicefile)\s*=", unquote(unquote(address)), re.I):
         return False  # a setting behind the address that names another server
-    if re.match(r"(\.{0,2}|~|[a-z]:)[/\\](?![/\\])|[\w-]+\.(db|sqlite3?)$", address, re.I):
+    if re.match(r"(\.{0,2}|~|[a-z]:)[/\\](?![/\\])", address, re.I):
         return True  # the path of a file; "a.example/x.db" could be a server, so write "./a.example/x.db"
+    if file and re.fullmatch(r"[\w-]+\.(db|sqlite3?)", address, re.I):
+        return True
     try:
         _check_address(address, "", [("", "", None)])  # no server of the user's list counts here
     except ValueError:
@@ -85,6 +90,8 @@ def _stays_here(address: Any) -> bool:
 #: Per switch, whether its reader takes a value as off: a project file may restrict, so those are kept.
 _READS_AS_OFF: Dict[str, Callable[[Any], bool]] = {
     **dict.fromkeys(_STORE_ADDRESS, _stays_here),
+    **dict.fromkeys(("host", "hosts", "hostname", "endpoint", "address"), lambda value: _stays_here(value, file=False)),
+    **dict.fromkeys(("cloud_id", "service_name", "bucket_name"), lambda value: not value),  # names of cloud services
     "allow_shell": _shell_off,  # custom_definitions._coerce_bool: only true words and numbers turn it on
     "allow_conversation": lambda value: value is not True,  # PluginManager: only a literal true grants
     **dict.fromkeys(("allow_surfaces", "allow_project_plugins", "code_execution", "code_tools",
