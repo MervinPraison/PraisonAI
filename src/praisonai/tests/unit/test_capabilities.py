@@ -706,6 +706,55 @@ class TestVideoDefaultModelParity:
                 assert CapabilitiesHandler.handle_videos(None, ["a cat", "-o", str(protected)]) == 1
         generate.assert_not_called()
 
+    @pytest.mark.parametrize("error, code", [
+        (TimeoutError("not ready"), 1),
+        (KeyboardInterrupt(), 130),
+    ])
+    def test_videos_command_can_fetch_a_slow_video_later(self, error, code, tmp_path, capsys):
+        """The video was billed when the wait ended, and no command could fetch it."""
+        import shlex
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from praisonaiagents import VideoAgent
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        output = tmp_path / "my cat.mp4"
+        job = SimpleNamespace(id="video_1", status="queued")
+        done = SimpleNamespace(id="video_1", status="completed")
+        with patch("litellm.videos.video_generation", return_value=job) as generate, \
+             patch.object(VideoAgent, "wait_for_completion", side_effect=error):
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", "-m", "azure/sora-2", "-o", str(output)]) == code
+        generate.assert_called_once()
+        command = capsys.readouterr().out.strip().splitlines()[-1]
+        assert shlex.split(command) == [
+            "praisonai", "videos", "--id", "video_1", "--model", "azure/sora-2", f"--output={output}"]
+
+        with patch("litellm.videos.video_generation") as generate, \
+             patch("litellm.videos.video_status", return_value=done) as status, \
+             patch("litellm.videos.video_content", return_value=b"mp4"):
+            assert CapabilitiesHandler.handle_videos(None, shlex.split(command)[2:]) == 0
+        generate.assert_not_called()
+        assert status.call_args.kwargs["video_id"] == "video_1"
+        assert output.read_bytes() == b"mp4"
+
+    @pytest.mark.parametrize("argv", [[], ["a cat", "--id", "video_1", "-o", "x.mp4"], ["a cat", "--id", "", "-o", "x.mp4"], ["--id", "video_1"]])
+    def test_videos_command_refuses_unclear_options(self, argv):
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        with patch("litellm.videos.video_generation") as generate, \
+             patch("litellm.videos.video_status") as status:
+            assert CapabilitiesHandler.handle_videos(None, argv) == 1
+        generate.assert_not_called()
+        status.assert_not_called()
+
+    def test_videos_command_without_output_says_how_to_save_that_video(self, capsys):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from praisonai_code.cli.features.capabilities import CapabilitiesHandler
+        job = SimpleNamespace(id="video_1", status="queued", url=None)
+        with patch("litellm.video_generation", return_value=job):
+            assert CapabilitiesHandler.handle_videos(None, ["a cat", "-m", "azure/sora-2"]) == 0
+        assert "praisonai videos --id video_1 --model azure/sora-2 --output=video.mp4" in capsys.readouterr().out
+
     def test_videos_command_reports_a_failed_video(self, tmp_path, capsys):
         from types import SimpleNamespace
         from unittest.mock import patch
