@@ -458,6 +458,11 @@ class FileTracker:
             return []
         return list(tracked.get(key, []))
     
+    def other_memory_ids(self, filepath: str) -> Set[str]:
+        """The memory IDs that the records of all other files hold."""
+        own = self._key(filepath)
+        return {i for key, record in self._tracked.items() if key != own for i in record.get("memory_ids") or ()}
+
     def has_changed(self, filepath: str) -> bool:
         """
         Check if file has changed since last indexing.
@@ -557,14 +562,25 @@ def _find_stored_files(paths: List[str], entries: list) -> Set[str]:
     return found
 
 
+# A setting whose name ends like this holds a secret; "keyspace" or "tokenizer" do not
+_SECRET_SETTING = re.compile(
+    "(password|passwd|secrets?|credentials?|token|(api|access|account|private|secret)[_-]?key(_id)?|^key)$", re.I)
+
+
 def _store_identity(knowledge: Any) -> Any:
     """The settings of the knowledge store without its secrets."""
     def clean(value: Any) -> Any:
         if isinstance(value, dict):
             return {str(k): clean(v) for k, v in value.items()
-                    if not re.search("password|secret|token|key|credential", str(k), re.I)}
+                    if not _SECRET_SETTING.search(str(k))}
         # An address can hold a user and password, also as parameters
-        return re.sub(r"(?<=://)[^/@]*@|[?].*", "", str(value)) if "://" in str(value) else value
+        if "://" not in str(value):
+            return value
+        address = re.sub(r"(?<=://)[^/@]*@", "", str(value))
+        # Only the parameters that log in; others, as a schema, can select another store
+        address = re.sub(r"(?<=[?&])[^=&]*(auth|password|passwd|secret|token|key|credential|signature)[^=&]*=[^&]*&?",
+                         "", address, flags=re.I)
+        return address.rstrip("?&")
     return clean((getattr(knowledge, "config", None) or {}).get("vector_store"))
 
 
@@ -601,11 +617,7 @@ def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> 
     if os.path.exists(tracker._state_file):
         tracker.load()
         if any(record.get("memory_ids") for record in tracker._tracked.values()):
-            entries = _list_entries(knowledge, scope, limit=1)
-            if entries is not _CANNOT_LIST and entries == []:
-                logger.warning("The knowledge store no longer holds anything of %s; indexing it again", root)
-                for record in tracker._tracked.values():
-                    record["hash"] = None
+            _forget_lost(knowledge, tracker, scope)
         return tracker
     others = sorted(glob(f"{escape(of_scope)}-*.json"), key=os.path.getmtime, reverse=True)
     entries = None
@@ -625,6 +637,26 @@ def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> 
         if tracker._tracked:
             break
     return tracker
+
+
+def _forget_lost(knowledge: Any, tracker: FileTracker, scope: Dict[str, Any]) -> None:
+    """Index again the files whose chunks are no longer all in the store.
+
+    A store that merges entries drops some by design, so there only an empty
+    store counts.
+    """
+    merges = getattr(getattr(knowledge, "memory", None), "merges_entries", False)
+    entries = _list_entries(knowledge, scope, **({"limit": 1} if merges else {}))
+    if entries is None or entries is _CANNOT_LIST:
+        return
+    stored = {entry.id for entry in entries}
+    lost = [record for record in tracker._tracked.values()
+            if not (stored if merges else stored.issuperset(i for i in record.get("memory_ids") or [] if i))]
+    if lost:
+        logger.warning("The knowledge store lost chunks of %d file(s) in %s; indexing them again",
+                       len(lost), tracker._root)
+        for record in lost:
+            record["hash"] = None
 
 
 def _take_over(tracker: FileTracker, older: FileTracker, entries: list, scope: Dict[str, Any]) -> None:

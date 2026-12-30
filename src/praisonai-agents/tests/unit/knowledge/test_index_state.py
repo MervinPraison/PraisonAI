@@ -290,3 +290,48 @@ def test_a_removed_file_is_kept_on_record_when_the_store_cannot_be_asked(knowled
     assert any("b.md" in error and "could not be deleted" in error for error in result.errors)
     assert knowledge.index("docs", user_id="alice").success
     assert texts(knowledge) == ["Refunds take 14 days."]
+
+
+def test_every_folder_is_filled_again_after_the_store_lost_them(knowledge, docs, tmp_path):
+    faq = tmp_path / "faq"
+    faq.mkdir()
+    (faq / "c.md").write_text("Orders ship from Leeds.")
+    for folder in ("docs", "faq"):
+        knowledge.index(folder, user_id="alice")
+    knowledge.delete_all(user_id="alice")
+    for folder in ("docs", "faq"):
+        assert knowledge.index(folder, user_id="alice").files_skipped == 0
+    assert texts(knowledge) == sorted(BOTH + ["Orders ship from Leeds."])
+
+
+@pytest.mark.parametrize("setting", ["keyspace", "key_prefix", "tokenizer"])
+def test_a_setting_that_only_sounds_secret_tells_stores_apart(setting):
+    def identity(value):
+        config = {"vector_store": {"config": {setting: value, "url": "db://h/x?schema=" + value}}}
+        return _store_identity(type("K", (), {"config": config})())
+
+    assert identity("one") != identity("two")
+
+
+def test_a_new_credential_keeps_the_identity():
+    def identity(secret):
+        config = {"vector_store": {"config": {"api_key": secret, "secret_access_key": secret,
+                                              "url": f"db://u:{secret}@h/x?token={secret}&schema=a"}}}
+        return _store_identity(type("K", (), {"config": config})())
+
+    assert identity("one") == identity("two")
+
+
+def test_removing_a_file_keeps_a_chunk_that_another_file_shares(knowledge, docs):
+    knowledge.index("docs", user_id="alice")
+    knowledge.memory.__dict__["merges_entries"] = True
+    state = states(docs)[0]
+    records = json.loads(state.read_text())
+    ids = [i for record in records.values() for i in record["memory_ids"]]
+    for record in records.values():
+        record["memory_ids"] = ids  # as if the store had merged both texts
+    state.write_text(json.dumps(records))
+    (docs / "a.md").unlink()
+    knowledge.index("docs", user_id="alice")
+    assert texts(knowledge) == BOTH
+

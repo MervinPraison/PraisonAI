@@ -231,3 +231,16 @@ class BackendNotAvailableError(KnowledgeBackendError):
         if reason:
             msg += f": {reason}"
         super().__init__(msg)
+
+
+@runtime_checkable
+class KnowledgeStoreExistsProtocol(Protocol):
+    """Optional: a knowledge store that can tell a gone entry from an unreachable store.
+
+    ``Knowledge.index()`` asks it when a delete fails, so that it keeps the ids
+    of chunks that may still be stored.
+    """
+
+    def exists(self, memory_id: str) -> bool:
+        """Whether the entry is stored; raises when the store cannot be asked."""
+        ...
