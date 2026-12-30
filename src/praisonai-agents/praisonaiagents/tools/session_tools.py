@@ -113,7 +113,8 @@ class SessionTools:
             scope = _caller_scope()
             if scope is None:
                 raise PermissionError("session_search runs as an agent tool; no calling user or agent")
-            fetch = max(limit, 1) * 5  # other callers' sessions are filtered out below
+            limit = max(limit, 0)
+            fetch = limit * 5  # other callers' sessions are filtered out below
 
             if query:  # discovery
                 hits = store.search(query, limit=fetch, window=window)

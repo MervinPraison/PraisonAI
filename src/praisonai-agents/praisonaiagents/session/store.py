@@ -2666,6 +2666,8 @@ class DefaultSessionStore:
 
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
         """List sessions with metadata; directory read errors propagate."""
+        if limit is not None and limit <= 0:
+            return []
         sessions = []
         for stem, data in self._iter_session_files():
             sessions.append(self._session_row(data, stem))
@@ -3007,8 +3009,9 @@ class DefaultSessionStore:
         from .protocols import SessionHit
 
         query = (query or "").strip()
-        if not query:
+        if not query or limit <= 0:
             return []
+        window = max(0, window)
 
         needle = query.lower()
         terms = [t for t in needle.split() if t]
@@ -3121,6 +3124,7 @@ class DefaultSessionStore:
                 anchor = len(messages) - 1
         anchor = max(0, min(anchor, len(messages) - 1))
 
+        window = max(0, window)
         start = max(0, anchor - window)
         end = min(len(messages), anchor + window + 1)
         return [

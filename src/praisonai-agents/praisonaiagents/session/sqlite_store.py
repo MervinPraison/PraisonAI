@@ -908,8 +908,9 @@ class SqliteSessionStore(DefaultSessionStore):
         from .protocols import SessionHit
 
         query = (query or "").strip()
-        if not query:
+        if not query or limit <= 0:
             return []
+        window = max(0, window)
 
         needle = query.lower()
         terms = [t for t in needle.split() if t]

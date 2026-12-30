@@ -395,8 +395,10 @@ class SearchableSessionStoreProtocol(Protocol):
 
         Args:
             query: Free-text query to match against message content.
-            limit: Maximum number of matching sessions to return.
-            window: Number of messages to include around each hit for context.
+            limit: Maximum number of matching sessions to return; zero or
+                less returns an empty list.
+            window: Number of messages to include around each hit for context;
+                a negative value is treated as zero (the hit only).
 
         Returns:
             List of :class:`SessionHit`, best matches first.
@@ -416,7 +418,8 @@ class SearchableSessionStoreProtocol(Protocol):
             session_id: The session to read from.
             around_message_id: Index (as string) of the anchor message. If
                 omitted or invalid, the most recent messages are returned.
-            window: Number of messages to include on each side of the anchor.
+            window: Number of messages to include on each side of the anchor;
+                a negative value is treated as zero (the anchor only).
 
         Returns:
             List of message dicts with their index for further scrolling.
@@ -427,7 +430,8 @@ class SearchableSessionStoreProtocol(Protocol):
         """Return the most recently updated sessions.
 
         Args:
-            limit: Maximum number of sessions to return.
+            limit: Maximum number of sessions to return; zero or less returns
+                an empty list.
 
         Returns:
             List of :class:`SessionSummary`, most recent first.
