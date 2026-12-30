@@ -212,4 +212,4 @@ def test_gateway_keeps_its_own_order_of_env_files():
 def test_commands_that_call_a_model_read_the_project_env():
     from praisonai_code.cli.app import _PROJECT_ENV_COMMANDS
 
-    assert {None, "chat", "code", "eval", "research"} <= _PROJECT_ENV_COMMANDS
+    assert {None, "chat", "code", "eval", "research", "schedule"} <= _PROJECT_ENV_COMMANDS
