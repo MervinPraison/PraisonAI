@@ -25,10 +25,8 @@ _KNOWN_TOP_LEVEL = frozenset(YAMLConfig.model_fields.keys())
 _KNOWN_AGENT_FIELDS = frozenset(AgentConfig.model_fields.keys()) | {"name"}
 # Task fields, likewise schema-derived. The extras are task keys the runtime
 # reads beyond TaskConfig, so they must not warn: ``name`` names a task in the
-# top-level ``tasks:`` list form, the CrewAI adapter reads the first group from
-# the task mapping (framework_adapters/crewai_adapter.py), and the workflow
-# parser reads the second one from tasks under a role
-# (workflows/yaml_parser.py, _extract_steps_from_roles).
+# top-level ``tasks:`` list form, and the CrewAI adapter reads the rest from
+# the task mapping (framework_adapters/crewai_adapter.py).
 _KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
     "name",
     "config",
@@ -37,6 +35,11 @@ _KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
     "callback",
     "human_input",
     "create_directory",
+}
+# Task keys that only the workflow parser reads, from tasks under a role
+# (workflows/yaml_parser.py, _extract_steps_from_roles). A team ignores them, so
+# a ``guardrail`` there must warn.
+_WORKFLOW_TASK_FIELDS = _KNOWN_TASK_FIELDS | {
     "action",
     "guardrail",
     "max_retries",
@@ -44,6 +47,15 @@ _KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
     "retry_delay",
     "skip_on_failure",
 }
+
+
+def runs_as_workflow(config: Dict[str, Any]) -> bool:
+    """True when ``praisonai file.yaml`` runs this configuration as a workflow, not as a team."""
+    return (
+        config.get('process', 'sequential') == 'workflow'
+        or ('steps' in config and 'workflow' in config)
+        or config.get('type') in ('job', 'hybrid')
+    )
 
 
 class ConfigValidator:
@@ -338,6 +350,7 @@ class ConfigValidator:
             List of warnings about unknown fields
         """
         warnings = []
+        role_task_fields = _WORKFLOW_TASK_FIELDS if runs_as_workflow(config) else _KNOWN_TASK_FIELDS
 
         # Check top-level unknown fields (derived from YAMLConfig schema)
         for field in config:
@@ -366,6 +379,7 @@ class ConfigValidator:
                                     task_config,
                                     f"{section}.{agent_name}.tasks.{task_name}",
                                     file_prefix,
+                                    role_task_fields,
                                 ))
 
         # Top-level tasks: list form
@@ -378,7 +392,9 @@ class ConfigValidator:
         return warnings
 
     @staticmethod
-    def _unknown_task_fields(task_config: Any, where: str, file_prefix: str) -> List[str]:
+    def _unknown_task_fields(
+        task_config: Any, where: str, file_prefix: str, known: frozenset = _KNOWN_TASK_FIELDS,
+    ) -> List[str]:
         """Warn about each task field the runtime will ignore."""
         if not isinstance(task_config, dict):
             return []
@@ -386,5 +402,5 @@ class ConfigValidator:
             f"{file_prefix}{where}: Unknown field '{field}'. "
             f"This field will be ignored."
             for field in task_config
-            if field not in _KNOWN_TASK_FIELDS
+            if field not in known
         ]

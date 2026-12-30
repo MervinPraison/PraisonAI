@@ -33,6 +33,8 @@ def _score(query, text):
         # Curly and straight apostrophes are the same word.
         ("company's deductible", "company’s deductible is $500."),
         ("company’s deductible", "company's deductible is $500."),
+        # A route keeps its name without the slash in front.
+        ("2fa", "/2fa login"),
         # An acronym possessive matches however it is capitalised.
         ("NASA's mission", "NASA'S EXPLORATION MISSION"),
         ("WHO's guidelines", "WHO'S GUIDELINES"),
@@ -66,6 +68,9 @@ def test_the_answer_ranks_above_a_passage_that_only_repeats_the_question():
         ("Who paid $1,200.50?", "Invoice total $1,200 or 200.50."),
         ("What is the deductible?", "What is needed is the policy number."),
         ("What's the deductible?", "What's the policy number."),
+        # A fraction is one number, and "can't" is not "can".
+        ("1 tablet?", "Take 1/2 daily"),
+        ("can't connect", "Can he?"),
     ],
 )
 def test_a_different_word_does_not_count(query, text):
@@ -98,6 +103,16 @@ def test_common_words_in_the_passage_do_not_dilute_the_score():
         "What is the deductible?", "What is the deductible? It is $500."
     )
     assert sentence == plain > 0
+
+
+def test_a_negation_is_not_a_common_word():
+    results = SimpleReranker().rerank("can't connect", ["You can connect.", "You can't connect."])
+    assert results[0].original_index == 1
+
+
+def test_a_versioned_name_does_not_lower_the_score_of_its_passage():
+    results = SimpleReranker().rerank("HTTP/2 nginx", ["nginx", "HTTP/2 nginx connection"], top_k=1)
+    assert results[0].original_index == 1
 
 
 def test_a_question_of_only_common_words_still_matches_them():
