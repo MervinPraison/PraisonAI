@@ -14,7 +14,7 @@ from weakref import ref
 import anyio
 import pytest
 
-pytest.importorskip("mcp", reason="MCP module not installed")
+pytest.importorskip("mcp.shared.exceptions", reason="MCP SDK is not installed")
 
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, ErrorData
