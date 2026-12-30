@@ -5,6 +5,7 @@ Provides the main DoctorHandler class that integrates with the CLI.
 """
 
 import argparse
+import re
 import sys
 from typing import List, Optional
 
@@ -13,6 +14,15 @@ from .models import CheckCategory, DoctorConfig, DoctorReport
 from .engine import DoctorEngine
 from .registry import get_registry
 from .formatters import get_formatter
+
+# The two notes that "doctor fix --execute" added up to 4.11.0. They did nothing,
+# and every run warned about them as unknown fields.
+_LEFTOVER_NOTES = re.compile(
+    r"^migration_info:[ ]*\r?\n(?:[ ]+.*\n)*?[ ]+migrated_by: praisonai doctor fix.*(?:\n|\Z)"
+    r"|^(?P<indent>[ ]+)_migration_note: cli_backend is deprecated when model.*(?:\n|\Z)"
+    r"(?:(?P=indent)[ ]+.*(?:\n|\Z))*",
+    re.MULTILINE,
+)
 
 
 class DoctorHandler(CommandHandler):
@@ -340,130 +350,78 @@ class DoctorHandler(CommandHandler):
         return category_map.get(subcommand)
     
     def _run_fix_mode(self, config: DoctorConfig) -> int:
-        """Run fix mode to migrate deprecated cli_backend configurations."""
-        import os
-        import yaml
+        """Remove the notes that earlier versions of ``doctor fix`` wrote into YAML files."""
         import glob
-        
+        import os
+        import shutil
+
         if not config.quiet:
-            print("🔧 PraisonAI Configuration Migration Tool")
-            print("   Checking for deprecated cli_backend usage...")
-        
-        # Find YAML files to check
-        yaml_files = []
+            print("🔧 PraisonAI Configuration Fix Tool")
+            print("   Checking for notes left by earlier versions of 'doctor fix'...")
+
         if config.config_file:
             yaml_files = [config.config_file]
         else:
-            # Look for common YAML files in current directory
-            patterns = ["*.yaml", "*.yml", "agents.yaml", "config.yaml"]
-            for pattern in patterns:
-                yaml_files.extend(glob.glob(pattern))
-            yaml_files = list(dict.fromkeys(yaml_files))  # Remove duplicates while preserving order
-        
-        if not yaml_files:
-            if not config.quiet:
-                print("ℹ️  No YAML files found to migrate.")
-            return 0
-        
-        issues_found = 0
-        files_modified = 0
+            yaml_files = sorted(glob.glob("*.yaml") + glob.glob("*.yml"))
+
+        files_found = 0
         files_failed = 0
-        
+
         for yaml_file in yaml_files:
             if not os.path.exists(yaml_file):
                 continue
-                
+
             try:
-                from praisonaiagents.utils.text_file import open_text
-                with open_text(yaml_file) as f:
-                    data = yaml.safe_load(f)
-                
-                # Check for deprecated cli_backend usage
-                if self._has_deprecated_cli_backend(data):
-                    issues_found += 1
+                # UTF-8, or else the platform's encoding, and written back the same way.
+                # newline="" keeps the line endings of the file as they are.
+                try:
+                    encoding = "utf-8"
+                    with open(yaml_file, "r", encoding=encoding, newline="") as f:
+                        text = f.read()
+                except UnicodeDecodeError:
+                    encoding = "locale"
+                    with open(yaml_file, "r", encoding=encoding, newline="") as f:
+                        text = f.read()
+                cleaned = _LEFTOVER_NOTES.sub("", text)
+                if cleaned == text:
+                    continue
+
+                files_found += 1
+                if not config.quiet:
+                    print(f"⚠️  Found migration notes in: {yaml_file}")
+                if not config.execute:
+                    continue
+
+                if not config.no_backup:
+                    # An older backup may be the only copy that still has the
+                    # comments of the original file, so never overwrite it.
+                    backup_file = f"{yaml_file}.bak"
+                    number = 0
+                    while os.path.exists(backup_file):
+                        number += 1
+                        backup_file = f"{yaml_file}.bak.{number}"
+                    shutil.copy2(yaml_file, backup_file)
                     if not config.quiet:
-                        print(f"⚠️  Found deprecated cli_backend in: {yaml_file}")
-                    
-                    if config.execute:
-                        # Create backup if needed
-                        if not config.no_backup:
-                            backup_file = f"{yaml_file}.bak"
-                            import shutil
-                            shutil.copy2(yaml_file, backup_file)
-                            if not config.quiet:
-                                print(f"💾 Backup created: {backup_file}")
-                        
-                        # Apply migration (simplified)
-                        migrated_data = self._migrate_cli_backend_config(data)
-                        
-                        # Write back the file
-                        with open(yaml_file, 'w') as f:
-                            yaml.dump(migrated_data, f, default_flow_style=False)
-                        
-                        files_modified += 1
-                        if not config.quiet:
-                            print(f"✅ Migrated: {yaml_file}")
-                    else:
-                        if not config.quiet:
-                            print("   Run with --execute to apply migration")
-                            
+                        print(f"💾 Backup created: {backup_file}")
+
+                with open(yaml_file, "w", encoding=encoding, newline="") as f:
+                    f.write(cleaned)
+                if not config.quiet:
+                    print(f"✅ Removed the notes from: {yaml_file}")
+
             except Exception as e:
                 files_failed += 1
                 if not config.quiet:
                     print(f"❌ Error processing {yaml_file}: {e}")
-        
+
         if not config.quiet:
-            if issues_found == 0:
-                print("✅ No deprecated cli_backend configurations found.")
-            else:
-                action = "would be" if not config.execute else "were"
-                print(f"📊 Summary: {issues_found} files with deprecated configs, {files_modified} {action} migrated.")
-                
-                if not config.execute and issues_found > 0:
-                    print("\n💡 To apply migrations, run: praisonai doctor fix --execute")
-        
+            if files_found == 0 and files_failed == 0:
+                print("✅ Nothing to fix.")
+            elif files_found and not config.execute:
+                print("\n💡 To remove them, run: praisonai doctor fix --execute")
+
         return 1 if files_failed > 0 else 0
-    
-    def _has_deprecated_cli_backend(self, data: dict) -> bool:
-        """Check if YAML config has deprecated cli_backend usage."""
-        if not isinstance(data, dict):
-            return False
-            
-        # Check roles and agents sections for cli_backend
-        for section in ['roles', 'agents']:
-            section_data = data.get(section, {})
-            if isinstance(section_data, dict):
-                for agent_config in section_data.values():
-                    if isinstance(agent_config, dict) and 'cli_backend' in agent_config:
-                        # Check if there's also model configuration
-                        if 'llm' in agent_config or 'model' in agent_config:
-                            return True
-        return False
-    
-    def _migrate_cli_backend_config(self, data: dict) -> dict:
-        """Migrate cli_backend configuration (simplified migration)."""
-        migrated = data.copy()
-        
-        # Add migration comment at top level
-        if 'migration_info' not in migrated:
-            migrated['migration_info'] = {
-                'cli_backend_migration': 'Agent-level cli_backend deprecated. Consider model-scoped runtime configuration.',
-                'migrated_by': 'praisonai doctor fix',
-            }
-        
-        # For now, just add comments rather than removing cli_backend
-        # since full migration requires understanding the intended model-scoped runtime pattern
-        for section in ['roles', 'agents']:
-            section_data = migrated.get(section, {})
-            if isinstance(section_data, dict):
-                for agent_name, agent_config in section_data.items():
-                    if isinstance(agent_config, dict) and 'cli_backend' in agent_config:
-                        if 'llm' in agent_config or 'model' in agent_config:
-                            # Add migration note
-                            agent_config['_migration_note'] = f"cli_backend is deprecated when model is specified. Consider model-scoped runtime."
-        
-        return migrated
-    
+
     def execute(self, action: str, action_args: List[str], **kwargs) -> int:
         """
         Execute the doctor command.

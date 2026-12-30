@@ -173,6 +173,8 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "checkpoint": (".commands.checkpoint", "app", "File-level checkpoint management (save/restore/diff)"),
     "profile": ("praisonai.cli.commands.profile", "app", "Performance profiling and diagnostics"),
     "benchmark": (".commands.benchmark", "app", "Comprehensive performance benchmarking"),
+    "perf": (".commands.perf", "app", "Check import time and memory of praisonaiagents"),
+    "lite": (".commands.lite", "app", "Small agent without heavy dependencies"),
     "paths": (".commands.paths", "app", "Storage path inspection and migration"),
     
     # Terminal-native commands

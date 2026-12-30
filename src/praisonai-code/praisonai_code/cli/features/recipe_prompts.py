@@ -95,7 +95,7 @@ AVAILABLE TOOLS (Use exact names)
 # Hierarchical process documentation
 HIERARCHICAL_PROCESS_DOC = """
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-HIERARCHICAL PROCESS (CRITICAL - MUST PRESERVE)
+HIERARCHICAL PROCESS (only for recipes that already use it)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ## What is Hierarchical Process?
@@ -103,10 +103,10 @@ In hierarchical mode, a MANAGER agent validates each step's output before
 proceeding to the next step. If the manager rejects a step, the workflow
 stops with status='failed' and includes a failure_reason.
 
-## MANDATORY YAML Fields (NEVER REMOVE):
+## YAML Fields (KEEP them if the recipe has them, do NOT add them if it does not):
 ```yaml
 process: hierarchical
-manager_llm: gpt-6-luna
+manager_llm: <the model the recipe already names>
 ```
 
 ## Why Hierarchical Matters:

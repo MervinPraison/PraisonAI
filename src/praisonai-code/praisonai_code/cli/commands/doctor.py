@@ -260,7 +260,8 @@ def doctor_fix(
     Use --execute to apply fixes (a .bak backup is created unless --no-backup).
 
     Scope (phase 1):
-      • Migrate deprecated cli_backend YAML configuration
+      • Remove the notes that earlier versions wrote next to cli_backend
+        (migration_info and _migration_note); cli_backend itself stays
 
     Examples:
         praisonai doctor fix             # Dry-run: list proposed changes

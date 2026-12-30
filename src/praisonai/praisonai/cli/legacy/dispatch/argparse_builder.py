@@ -393,6 +393,7 @@ def build_argument_parser(in_test_env: bool):
     else:
         args, unknown_args = parser.parse_known_args()
     _normalize_max_tokens(args)
+    _report_options_without_effect(args)
     args._tool_timeout_explicit = getattr(args, "tool_timeout", None) is not None
     if not args._tool_timeout_explicit:
         args.tool_timeout = 60
@@ -403,6 +404,34 @@ def build_argument_parser(in_test_env: bool):
     for flag in retry_defaults.keys() - args._tool_retry_explicit:
         setattr(args, flag, retry_defaults[flag])
     return args, unknown_args, special_commands
+
+
+# Accepted options that no code reads, with what to use instead.
+_OPTIONS_WITHOUT_EFFECT = {
+    "research": 'run praisonai research "your question" instead',
+    "auto_approve_plan": "this command never waits for approval of a plan",
+    "configurable_model": "use --model to choose the model",
+    "llm_provider": "name the provider in the model: --model <provider>/<model>",
+    "ollama_model": "use --model ollama/<name>",
+    "ollama_host": "set the environment variable OLLAMA_API_BASE",
+}
+# These work for a prompt. An agent file sets them for each agent.
+_PROMPT_ONLY_OPTIONS = {
+    "temperature": "set it in the agent file, under llm",
+    "rpm": "set max_rpm on the agent in the file",
+    "tpm": "it is available for a prompt only",
+}
+
+
+def _report_options_without_effect(args) -> None:
+    """Say on stderr which of the given options do nothing in this run."""
+    options = dict(_OPTIONS_WITHOUT_EFFECT)
+    if str(getattr(args, "command", None) or "").lower().endswith((".yaml", ".yml")):
+        options.update(_PROMPT_ONLY_OPTIONS)
+    for name, hint in options.items():
+        value = getattr(args, name, None)
+        if value is not None and value is not False:
+            print(f"Warning: --{name.replace('_', '-')} has no effect here: {hint}.", file=sys.stderr)
 
 
 def _normalize_max_tokens(args) -> None:

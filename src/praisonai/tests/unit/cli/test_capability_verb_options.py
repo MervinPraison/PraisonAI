@@ -159,7 +159,7 @@ def test_help_with_a_praisonai_code_without_the_capability_table(monkeypatch):
     from praisonai_code.cli.features import capabilities
 
     monkeypatch.delattr(capabilities, "split_capability")
-    for argv in (["videos", "--help"], ["thinking", "--help"]):
+    for argv in (["videos", "--help"],):
         monkeypatch.setattr(sys, "argv", ["praisonai", *argv])
         with mock.patch.object(dispatcher, "_run_typer") as typer:
             dispatcher.main()

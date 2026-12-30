@@ -108,6 +108,7 @@ def run_all_groups(
 
         group_report_dir = output_dir / group_name
         group_report_dir.mkdir(parents=True, exist_ok=True)
+        group_source = source_class(root=root, groups=[group_name])
         executor = SuiteExecutor(
             suite=suite,
             source_path=root,
@@ -115,8 +116,15 @@ def run_all_groups(
             timeout=timeout,
             stream_output=False,
             groups=[group_name],
+            pythonpath_additions=group_source.get_pythonpath(),
         )
         return {'group': group_name, **executor.run(items=items, **callbacks).totals}
+
+    def failed_group(group_name: str, error: Exception) -> dict:
+        """A group that stopped with an error counts as one failure, so the run does not exit 0."""
+        typer.echo(f"{'FAIL' if ci else '❌'} {group_name}: Error - {error}")
+        return {'group': group_name, 'total': 1, 'passed': 0, 'failed': 1,
+                'skipped': 0, 'timeout': 0, 'not_run': 0, 'xfail': 0, 'error': str(error)}
 
     group_summaries = []
     if parallel and len(all_groups) > 1:
@@ -128,7 +136,7 @@ def run_all_groups(
                 try:
                     totals = future.result()
                 except Exception as e:
-                    typer.echo(f"{'FAIL' if ci else '❌'} {group_name}: Error - {e}")
+                    group_summaries.append(failed_group(group_name, e))
                     continue
                 group_summaries.append(totals)
                 if quiet:
@@ -154,7 +162,11 @@ def run_all_groups(
         for group_name in all_groups:
             if not quiet:
                 typer.echo(f"\n{'=' * 60}\nGROUP: {group_name}\n{'=' * 60}")
-            totals = run_group(group_name, **callbacks)
+            try:
+                totals = run_group(group_name, **callbacks)
+            except Exception as e:
+                group_summaries.append(failed_group(group_name, e))
+                continue
             group_summaries.append(totals)
             if quiet:
                 continue

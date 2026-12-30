@@ -285,6 +285,8 @@ print('{module}' not in sys.modules)
             print("Available: benchmark, import-time, memory, check, lazy-check")
             return False
 
+    execute = handle
+
 
 # Convenience function for CLI integration
 def run_performance_command(args) -> int:

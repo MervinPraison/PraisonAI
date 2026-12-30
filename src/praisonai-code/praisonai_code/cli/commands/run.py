@@ -3282,9 +3282,11 @@ def _run_prompt(
         # PRAISONAI_APPEND_SYSTEM_PROMPT export, and it reuses a cached agent
         # whose system prompt is already assembled — so attaching would silently
         # drop the requested suffix. The in-process path applies it correctly.
-        stateful_attach = bool(session_id) and not fork
+        # The warm runtime saves each turn of a session, so --no-save with a
+        # session runs here.
+        stateful_attach = bool(session_id) and not fork and not no_save
         runtime_eligible = (
-            (no_save or stateful_attach)
+            ((no_save and not session_id) or stateful_attach)
             and thinking_budget is None
             # The warm runtime API has no per-request output-budget field. A
             # resolved non-default budget must stay in-process so it cannot be
@@ -3387,7 +3389,8 @@ def _run_prompt(
                 approve_all_tools=approve_all_tools,
                 approval_timeout=approval_timeout,
                 permissions_config=permissions_config,
-                session_id=session_id,
+                # An agent with a session in its memory config saves to it.
+                session_id=None if no_save else session_id,
                 auto_save_name=auto_save_name,
                 no_rules=no_rules,
                 instructions=instructions,
@@ -3407,7 +3410,10 @@ def _run_prompt(
             if thinking_budget is not None:
                 agent.thinking_budget = thinking_budget
             if session_id or auto_save_name:
-                apply_cli_session_continuity(agent, session_id or auto_save_name, auto_save=auto_save_name)
+                apply_cli_session_continuity(
+                    agent, session_id or auto_save_name,
+                    auto_save=auto_save_name, persist=not no_save,
+                )
 
             # Bridge per-step agent events into the structured output stream
             # so `--output stream-json` surfaces tool/text events, not just
@@ -3442,6 +3448,7 @@ def _run_prompt(
                 model,
                 output,
                 suppress_info=_json_stdout,
+                agent_saves_totals=not no_save,
             )
 
             # `--output json` is a scripting surface, so *every* terminal outcome
@@ -4492,7 +4499,7 @@ def _run_prompt_profiled(
     if session_id or auto_save_name:
         from ..state.project_sessions import build_cli_memory_config, apply_cli_session_continuity
         
-        memory_cfg = build_cli_memory_config(session_id, auto_save_name)
+        memory_cfg = None if no_save else build_cli_memory_config(session_id, auto_save_name)
         if memory_cfg is not None:
             agent_config["memory"] = memory_cfg
     
@@ -4501,7 +4508,10 @@ def _run_prompt_profiled(
     )
     agent = Agent(**agent_config)
     if session_id or auto_save_name:
-        apply_cli_session_continuity(agent, session_id or auto_save_name, auto_save=auto_save_name)
+        apply_cli_session_continuity(
+            agent, session_id or auto_save_name,
+            auto_save=auto_save_name, persist=not no_save,
+        )
     
     profiler.mark_init_end()
     
@@ -4514,7 +4524,9 @@ def _run_prompt_profiled(
         typer.echo(str(cut), err=True)
     profiler.mark_exec_end()
     
-    _record_session_usage(session_id or auto_save_name, model, None)
+    _record_session_usage(
+        session_id or auto_save_name, model, None, agent_saves_totals=not no_save
+    )
     
     profiler.stop()
     

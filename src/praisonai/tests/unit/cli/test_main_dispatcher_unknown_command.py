@@ -101,6 +101,31 @@ class TestDispatcherRouting(unittest.TestCase):
                 f"{word!r} shares a command prefix; no suggestion",
             )
 
+    def test_documented_words_without_a_command_give_a_hint(self):
+        for line, hint in (
+            ("background list --status running", "praisonai schedule"),
+            ("background status task_1 --json", "praisonai schedule"),
+            ("background submit --recipe x", "praisonai schedule"),
+            ("background", "praisonai schedule"),
+            ("policy check tool:delete_file", "praisonai permissions"),
+            ("policy --help", "praisonai permissions"),
+        ):
+            kind, (code, text) = self.route(line.split())
+            self.assertEqual((kind, code), ("exit", 2), line)
+            self.assertIn(hint, text, line)
+
+    def test_prompts_that_start_with_such_a_word_are_untouched(self):
+        for line in ("background music ideas for a cafe", "background list of artists",
+                     "policy check for my travel expenses", "policy ideas"):
+            self.assertEqual(self.route(line.split()), ("typer", ["run", line]))
+        self.assertEqual(self.route(["background list"]), ("typer", ["run", "background list"]))
+
+    def test_help_of_a_verb_that_only_the_legacy_dispatcher_knows(self):
+        self.assertEqual(self.route(["persistence", "--help"]), ("legacy", ["persistence", "help"]))
+        self.assertEqual(self.route(["migrate", "--help"]), ("legacy", ["migrate", "--help"]))
+        self.assertEqual(self.route(["memory", "--help"]), ("typer", ["memory", "--help"]))
+        self.assertEqual(self.route(["--help"]), ("typer", ["--help"]))
+
     def test_yaml_exact_command_and_failed_discovery_disable_the_guard(self):
         m = dispatcher._mistyped_command_suggestions
         self.assertEqual(m(["deploi.yaml"], "deploi.yaml"), [])

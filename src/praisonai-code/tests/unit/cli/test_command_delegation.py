@@ -15,9 +15,9 @@ DEBUG_CALLS = [
     (["interactive", "-p", "hi", "--no-lsp", "--json", "-m", "m"],
      ["interactive", "--prompt", "hi", "--workspace", ".", "--approval", "auto", "--timeout", "60.0",
       "--no-lsp", "--json", "--model", "m"]),
-    (["lsp", "-l", "python"], ["lsp", "--workspace", ".", "--language", "python"]),
-    (["acp", "--json"], ["acp", "--workspace", ".", "--json"]),
-    (["trace", "diff", "-t", "7"], ["trace", "diff", "--trace-id", "7"]),
+    (["lsp", "symbols", "a.py"], ["lsp", "symbols", "a.py"]),
+    (["acp", "--json"], ["acp", "status", "--json"]),
+    (["trace", "diff", "a.json", "b.json"], ["trace", "diff", "a.json", "b.json"]),
 ]
 LSP_CALLS = [
     (["start", "-l", "python"], ["start", "--workspace", ".", "--language", "python"]),

@@ -19,12 +19,11 @@ def _apply(tmp_path, monkeypatch, original, answer):
     return applied, (tmp_path / "agents.yaml").read_text(encoding="utf-8")
 
 
-def test_missing_hierarchical_fields_are_added(tmp_path, monkeypatch):
+def test_missing_hierarchical_fields_are_not_added(tmp_path, monkeypatch):
     applied, written = _apply(tmp_path, monkeypatch, yaml.dump(AGENTS), yaml.dump(AGENTS))
     data = yaml.safe_load(written)
     assert applied
-    assert list(data)[:2] == ["process", "manager_llm"]
-    assert (data["process"], data["manager_llm"]) == ("hierarchical", "gpt-6-luna")
+    assert "process" not in data and "manager_llm" not in data
 
 
 def test_hierarchical_fields_of_the_original_are_restored(tmp_path, monkeypatch):

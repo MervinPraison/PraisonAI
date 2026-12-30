@@ -864,19 +864,14 @@ MANDATORY RULES FOR OUTPUT:
    NOT: action: Return findings with: title, description
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-HIERARCHICAL PROCESS PRESERVATION (CRITICAL - NEVER REMOVE):
+HIERARCHICAL PROCESS PRESERVATION:
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-If the original YAML contains these fields, you MUST preserve them EXACTLY:
-- process: hierarchical
-- manager_llm: gpt-6-luna
-
-These fields enable manager-based validation. NEVER remove them.
-If they are missing, ADD them after the metadata section.
+If the current agents.yaml has the fields `process` or `manager_llm`, keep them with the same values.
+If it does not have them, do NOT add them.
 
 CRITICAL: Do NOT remove any existing agents or steps unless explicitly requested.
 CRITICAL: Do NOT change the overall structure of the file.
-CRITICAL: ALWAYS preserve process: hierarchical and manager_llm fields.
 
 Output the complete, updated agents.yaml file now:
 """
@@ -932,64 +927,30 @@ Output the complete, updated agents.yaml file now:
     
     def _ensure_hierarchical_preserved(self, original_yaml: str, new_yaml: str) -> str:
         """
-        Ensure hierarchical process fields are preserved from original YAML.
-        
-        The LLM sometimes removes process: hierarchical and manager_llm fields.
-        This method ensures they are always preserved or added.
-        
-        Args:
-            original_yaml: Original YAML content
-            new_yaml: New YAML content from LLM
-            
-        Returns:
-            YAML with hierarchical fields preserved
+        Keep the ``process`` and ``manager_llm`` of the recipe.
+
+        A recipe that has them keeps their values when the model drops or changes
+        them. A recipe without them does not get them added.
         """
         import yaml
-        
+
         try:
-            original_data = yaml.safe_load(original_yaml)
-            new_data = yaml.safe_load(new_yaml)
-            
-            if not new_data:
+            original = yaml.safe_load(original_yaml) or {}
+            data = yaml.safe_load(new_yaml)
+            lost = {key: original[key] for key in ("process", "manager_llm")
+                    if key in original and data.get(key) != original[key]}
+            if not lost:
                 return new_yaml
-            
-            # Check if original had hierarchical process
-            had_hierarchical = original_data.get('process') == 'hierarchical'
-            had_manager_llm = 'manager_llm' in original_data
-            
-            # Preserve or add hierarchical fields
-            if had_hierarchical or 'process' not in new_data:
-                new_data['process'] = 'hierarchical'
-            
-            if had_manager_llm or 'manager_llm' not in new_data:
-                new_data['manager_llm'] = original_data.get('manager_llm', 'gpt-6-luna')
-            
-            # Rebuild YAML with proper ordering
-            ordered_data = {}
-            
-            # Put metadata first
-            if 'metadata' in new_data:
-                ordered_data['metadata'] = new_data.pop('metadata')
-            
-            # Put process and manager_llm next
-            if 'process' in new_data:
-                ordered_data['process'] = new_data.pop('process')
-            if 'manager_llm' in new_data:
-                ordered_data['manager_llm'] = new_data.pop('manager_llm')
-            
-            # Put variables next if present
-            if 'variables' in new_data:
-                ordered_data['variables'] = new_data.pop('variables')
-            
-            # Add remaining keys
-            ordered_data.update(new_data)
-            
-            return yaml.dump(ordered_data, default_flow_style=False, sort_keys=False, allow_unicode=True)
-            
+            data.update(lost)
+            logger.info(f"Restored from the recipe: {', '.join(lost)}")
+            # metadata, process and manager_llm stay at the top of the file
+            first = [key for key in ("metadata", "process", "manager_llm") if key in data]
+            data = {**{key: data[key] for key in first}, **data}
+            return yaml.safe_dump(data, default_flow_style=False, sort_keys=False, allow_unicode=True)
         except Exception as e:
-            logger.warning(f"Failed to ensure hierarchical preserved: {e}")
+            logger.warning(f"Failed to keep the process of the recipe: {e}")
             return new_yaml
-    
+
     def _fix_yaml_string_quoting(self, yaml_content: str) -> str:
         """
         Fix YAML strings that contain colons but aren't properly quoted.

@@ -201,15 +201,19 @@ def batch_run(
                 typer.echo("   Tip: Use --sub to include subdirectories")
         raise typer.Exit(0)
     
+    if max_items:
+        items = items[:max_items]
+    
     # Parallel execution
     if parallel:
         _run_parallel(
             items=items,
             source=source,
             search_path=search_path,
-            output_dir=output_dir,
+            output_dir=None if no_report else output_dir,
             timeout=effective_timeout,
             max_workers=max_workers,
+            fail_fast=fail_fast,
             quiet=quiet,
             ci=ci,
         )
@@ -368,19 +372,18 @@ def _run_parallel(
     items,
     source,
     search_path: Path,
-    output_dir: Path,
+    output_dir: Optional[Path],
     timeout: int,
     max_workers: int,
+    fail_fast: bool,
     quiet: bool,
     ci: bool = False,
 ):
-    """Run items in parallel with async reporting."""
-    import subprocess
-    import sys
+    """Run items in parallel with async reporting (no report without ``output_dir``)."""
+    import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    from praisonai.suite_runner import RunResult, RunReport, SuiteReporter
+    from praisonai.suite_runner import RunResult, RunReport, ScriptRunner, SuiteReporter
     from praisonai.suite_runner.summary import summary_lines
-    from datetime import timezone
     
     if ci:
         print("=" * 60)
@@ -390,7 +393,8 @@ def _run_parallel(
         print(f"Workers: {max_workers}")
         print(f"Timeout: {timeout}s")
         print(f"Scripts: {len(items)}")
-        print(f"Reports: {output_dir}")
+        if output_dir:
+            print(f"Reports: {output_dir}")
         print("")
         print("Running... Progress:")
         print("-" * 60)
@@ -402,137 +406,56 @@ def _run_parallel(
         typer.echo(f"Workers: {max_workers}")
         typer.echo(f"Timeout: {timeout}s")
         typer.echo(f"Scripts: {len(items)}")
-        typer.echo(f"Reports: {output_dir}")
+        if output_dir:
+            typer.echo(f"Reports: {output_dir}")
         typer.echo("")
         typer.echo("Running in background... Progress:")
         typer.echo("-" * 60)
     
-    results = []
-    completed = 0
+    # The same runner as in sequential mode, so that the settings inside a script
+    # (``# praisonai: timeout=120``, ``require_env=KEY``) count here too.
+    runner = ScriptRunner(timeout=timeout, stream_output=False, pythonpath_additions=source.get_pythonpath())
+    stop = threading.Event()
     total = len(items)
-    
-    # Build environment
-    import os
-    env = os.environ.copy()
-    pythonpath = source.get_pythonpath()
-    if pythonpath:
-        existing = env.get('PYTHONPATH', '')
-        env['PYTHONPATH'] = os.pathsep.join(pythonpath + ([existing] if existing else []))
     
     def run_item(item):
         """Run a single item and return result."""
-        nonlocal completed
-        
+        reason = None
         if not item.runnable:
-            completed += 1
+            reason = item.skip_reason or item.runnable_decision
+        elif stop.is_set():
+            reason = "Skipped due to --fail-fast"
+        if reason is not None:
             return RunResult(
                 item_id=item.item_id,
                 suite="batch",
                 group=item.group,
                 source_path=item.source_path,
-                status="skipped" if item.skip else "not_run",
-                skip_reason=item.skip_reason,
+                status="skipped" if item.runnable or item.skip else "not_run",
+                skip_reason=reason,
                 code_hash=item.code_hash,
             )
-        
-        start_time = datetime.now(timezone.utc)
-        
-        try:
-            result = subprocess.run(
-                [sys.executable, '-u', str(item.script_path)],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=env,
-                cwd=item.script_path.parent,
-            )
-            
-            end_time = datetime.now(timezone.utc)
-            duration = (end_time - start_time).total_seconds()
-            
-            status = "passed" if result.returncode == 0 else "failed"
-            if item.xfail and result.returncode != 0:
-                status = "xfail"
-            
-            error_message = None
-            if result.returncode != 0 and result.stderr:
-                lines = result.stderr.strip().split('\n')
-                error_message = lines[-1][:200] if lines else None
-            
-            completed += 1
-            
-            # Progress indicator
-            if ci:
-                icon = "PASS" if status == "passed" else "FAIL" if status == "failed" else "XFAIL"
-            else:
-                icon = "✅" if status == "passed" else "❌" if status == "failed" else "⚠️"
-            if not quiet:
-                if ci:
-                    print(f"  [{completed}/{total}] {icon} {item.display_name} ({duration:.2f}s)")
-                else:
-                    typer.echo(f"  [{completed}/{total}] {icon} {item.display_name} ({duration:.2f}s)")
-            
-            return RunResult(
-                item_id=item.item_id,
-                suite="batch",
-                group=item.group,
-                source_path=item.source_path,
-                status=status,
-                exit_code=result.returncode,
-                duration_seconds=duration,
-                start_time=start_time.isoformat(),
-                end_time=end_time.isoformat(),
-                error_message=error_message,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                code_hash=item.code_hash,
-            )
-            
-        except subprocess.TimeoutExpired:
-            completed += 1
-            end_time = datetime.now(timezone.utc)
-            duration = (end_time - start_time).total_seconds()
-            
-            if not quiet:
-                if ci:
-                    print(f"  [{completed}/{total}] TIMEOUT {item.display_name} (timeout)")
-                else:
-                    typer.echo(f"  [{completed}/{total}] ⏱️ {item.display_name} (timeout)")
-            
-            return RunResult(
-                item_id=item.item_id,
-                suite="batch",
-                group=item.group,
-                source_path=item.source_path,
-                status="timeout",
-                duration_seconds=duration,
-                error_message=f"Exceeded {timeout}s timeout",
-                code_hash=item.code_hash,
-            )
-        except Exception as e:
-            completed += 1
-            if not quiet:
-                if ci:
-                    print(f"  [{completed}/{total}] FAIL {item.display_name} (error: {e})")
-                else:
-                    typer.echo(f"  [{completed}/{total}] ❌ {item.display_name} (error: {e})")
-            
-            return RunResult(
-                item_id=item.item_id,
-                suite="batch",
-                group=item.group,
-                source_path=item.source_path,
-                status="failed",
-                error_message=str(e),
-                code_hash=item.code_hash,
-            )
+        result = runner.run(item)
+        if fail_fast and result.status == "failed":
+            stop.set()
+        return result
+    
+    if ci:
+        icons = {"passed": "PASS", "failed": "FAIL", "timeout": "TIMEOUT", "xfail": "XFAIL"}
+    else:
+        icons = {"passed": "✅", "failed": "❌", "timeout": "⏱️", "xfail": "⚠️"}
     
     # Run in parallel
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(run_item, item): item for item in items}
-        for future in as_completed(futures):
+        for completed, future in enumerate(as_completed(futures), 1):
             result = future.result()
-            results.append(result)
+            if not quiet and result.status in icons:
+                typer.echo(
+                    f"  [{completed}/{total}] {icons[result.status]} "
+                    f"{futures[future].display_name} ({result.duration_seconds or 0:.2f}s)"
+                )
+    results = [future.result() for future in futures]
     
     # Create report
     report = RunReport(
@@ -543,12 +466,13 @@ def _run_parallel(
     )
     
     # Generate reports
-    output_dir.mkdir(parents=True, exist_ok=True)
-    reporter = SuiteReporter(output_dir)
-    reporter.save_logs(results)
-    reporter.generate_json(report)
-    reporter.generate_markdown(report)
-    reporter.generate_csv(report)
+    if output_dir:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        reporter = SuiteReporter(output_dir)
+        reporter.save_logs(results)
+        reporter.generate_json(report)
+        reporter.generate_markdown(report)
+        reporter.generate_csv(report)
     
     # Print summary
     totals = report.totals
@@ -561,7 +485,8 @@ def _run_parallel(
         for line in summary_lines(totals, ci=True):
             print(line)
         print("=" * 60)
-        print(f"Reports: {output_dir}")
+        if output_dir:
+            print(f"Reports: {output_dir}")
     else:
         typer.echo("-" * 60)
         typer.echo("\nSUMMARY")
@@ -569,7 +494,8 @@ def _run_parallel(
         for line in summary_lines(totals):
             typer.echo(line)
         typer.echo("=" * 60)
-        typer.echo(f"\n📁 Reports saved to: {output_dir}")
+        if output_dir:
+            typer.echo(f"\n📁 Reports saved to: {output_dir}")
     
     # Exit code
     if totals['failed'] > 0 or totals['timeout'] > 0:
