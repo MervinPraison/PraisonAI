@@ -726,7 +726,7 @@ class TestVideoDefaultModelParity:
         generate.assert_called_once()
         command = capsys.readouterr().out.strip().splitlines()[-1]
         assert shlex.split(command) == [
-            "praisonai", "videos", "--id", "video_1", "--model", "azure/sora-2", "--output", str(output)]
+            "praisonai", "videos", "--id", "video_1", "--model", "azure/sora-2", f"--output={output}"]
 
         with patch("litellm.videos.video_generation") as generate, \
              patch("litellm.videos.video_status", return_value=done) as status, \
@@ -736,7 +736,7 @@ class TestVideoDefaultModelParity:
         assert status.call_args.kwargs["video_id"] == "video_1"
         assert output.read_bytes() == b"mp4"
 
-    @pytest.mark.parametrize("argv", [[], ["a cat", "--id", "video_1", "-o", "x.mp4"], ["--id", "video_1"]])
+    @pytest.mark.parametrize("argv", [[], ["a cat", "--id", "video_1", "-o", "x.mp4"], ["a cat", "--id", "", "-o", "x.mp4"], ["--id", "video_1"]])
     def test_videos_command_refuses_unclear_options(self, argv):
         from unittest.mock import patch
         from praisonai_code.cli.features.capabilities import CapabilitiesHandler
@@ -753,7 +753,7 @@ class TestVideoDefaultModelParity:
         job = SimpleNamespace(id="video_1", status="queued", url=None)
         with patch("litellm.video_generation", return_value=job):
             assert CapabilitiesHandler.handle_videos(None, ["a cat", "-m", "azure/sora-2"]) == 0
-        assert "praisonai videos --id video_1 --model azure/sora-2 --output video.mp4" in capsys.readouterr().out
+        assert "praisonai videos --id video_1 --model azure/sora-2 --output=video.mp4" in capsys.readouterr().out
 
     def test_videos_command_reports_a_failed_video(self, tmp_path, capsys):
         from types import SimpleNamespace

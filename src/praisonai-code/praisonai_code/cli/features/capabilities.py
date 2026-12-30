@@ -1067,6 +1067,8 @@ class CapabilitiesHandler:
             parsed = parser.parse_args(unknown_args)
             if bool(parsed.prompt) == bool(parsed.id):
                 parser.error("give either a video description or --id")
+            if parsed.id == "":
+                parser.error("--id is empty")
             if parsed.id and not parsed.output:
                 parser.error("--id needs --output")
         except SystemExit:
@@ -1105,7 +1107,7 @@ class CapabilitiesHandler:
         """The command line that saves a video which was already made and paid for."""
         import shlex
 
-        return shlex.join(["praisonai", "videos", "--id", str(video_id), "--model", model, "--output", output])
+        return shlex.join(["praisonai", "videos", "--id", str(video_id), "--model", model, f"--output={output}"])
     
     @staticmethod
     def _save_video(prompt, model, seconds, output, video_id=None):
