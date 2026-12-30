@@ -164,6 +164,8 @@ async def classify_with_llm(
     1. Determine intent: ``approved`` (bool).
     2. Extract any **modified arguments** the user specified.
 
+    The LLM gets the names of the arguments, not their values.
+
     Args:
         text:       The raw user reply text.
         tool_name:  Name of the tool awaiting approval.
@@ -183,7 +185,8 @@ async def classify_with_llm(
     import json as _json
     import os as _os
 
-    args_str = _json.dumps(arguments, indent=2, default=str)
+    # Names and kinds only: a value was written by the model and is not part of the answer.
+    args_str = _json.dumps({name: type(value).__name__ for name, value in arguments.items()}, indent=2)
 
     system_prompt = (
         "You are a tool-approval classifier. A human was asked to approve or deny "
@@ -208,7 +211,7 @@ async def classify_with_llm(
     user_prompt = (
         f"Tool: {tool_name}\n"
         f"Risk: {risk_level}\n"
-        f"Original arguments:\n{args_str}\n\n"
+        f"Original arguments (name: type):\n{args_str}\n\n"
         f"Human reply: \"{text}\"\n\n"
         "Classify this reply as JSON:"
     )
@@ -320,6 +323,29 @@ class DurableApprovalMixin:
                 getattr(request, "approval_id", "?"),
                 exc_info=True,
             )
+
+    async def _confirm_edits(self, request: Any, decision: Any) -> Any:
+        """Show a call that a free-text reply changed once more, and return the answer to that.
+
+        A reply that is no plain "yes" is read by an LLM, so the person approves the result.
+        """
+        if not decision.approved or not (decision.modified_args or getattr(decision, "removed_args", None)):
+            return decision
+        from praisonaiagents.approval.utils import approved_arguments
+
+        # Without an id, the store keeps the one entry of the original request.
+        shown = replace(request, approval_id=None, context={},
+                        arguments=approved_arguments(decision, request.arguments))
+        answer = await self.request_approval(shown)
+        if not answer.approved:
+            return answer
+        final = approved_arguments(answer, shown.arguments)
+        before = request.arguments
+        return replace(
+            answer,
+            modified_args={k: v for k, v in final.items() if k not in before or before[k] != v},
+            removed_args=[name for name in before if name not in final],
+        )
 
     async def rehydrate(self) -> List[Tuple[str, Any]]:
         """Return still-pending approvals from the durable store on startup.

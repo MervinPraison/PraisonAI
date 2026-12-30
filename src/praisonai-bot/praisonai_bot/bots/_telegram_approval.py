@@ -188,7 +188,7 @@ class TelegramApproval(DurableApprovalMixin):
                 decision = await self._poll_for_callback(
                     chat_id, message_id, request=request, session=session,
                 )
-                decision = enforce_deny_only(decision, deny_only)
+                decision = await self._confirm_edits(request, enforce_deny_only(decision, deny_only))
 
                 # 3. Update original message with result
                 await self._update_message(
