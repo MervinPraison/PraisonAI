@@ -160,3 +160,30 @@ def test_the_tool_gets_its_real_arguments_and_the_model_keeps_counts(redaction, 
     _assert_clean(2)
     call = str(REQUESTS[-1])
     assert '"max_tokens": 100' in call and "Fix login" in call
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_a_text_that_cannot_be_checked_is_left_out_of_the_request(redaction, mode, route, monkeypatch, caplog):
+    def broken(text):
+        raise RuntimeError(f"cannot read {text}")
+
+    monkeypatch.setattr("praisonaiagents.trace.redact.scrub_pii_text", broken)
+    STATE["tool_rounds"] = 1
+    agent = _agent(route, redaction, tools=[_tool(PRIVATE)])
+    with caplog.at_level("DEBUG", logger="praisonaiagents.trace.redact"):
+        assert _turn(agent, mode, f"say {PRIVATE}") == "hello"
+    assert len(REQUESTS) == 2
+    sent = json.dumps(REQUESTS)
+    assert MAIL not in sent and "could not be checked for private data" in sent
+    assert "RuntimeError" in caplog.text
+    assert MAIL not in "".join(r.getMessage() for r in caplog.records if r.name == "praisonaiagents.trace.redact")
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_nothing_is_sent_when_the_messages_cannot_be_read(redaction, mode, route, monkeypatch):
+    def broken(messages):
+        raise RuntimeError("unusual message")
+
+    monkeypatch.setattr("praisonaiagents.trace.redact._scrub_messages", broken)
+    _turn(_agent(route, redaction), mode, f"say {PRIVATE}")
+    assert not REQUESTS
