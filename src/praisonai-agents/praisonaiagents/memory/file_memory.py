@@ -92,7 +92,7 @@ def _shared_store_lock(path):
 
 # Two texts have no word in common because of the endings of "she'll", "we're" and "I've",
 # or because "won't" and "can't" start with "won" and "can".
-_CONTRACTION_RE = re.compile("(?:\\w*n['\u2019]t|['\u2019](?:ll|re|ve))$")
+_CONTRACTION_RE = re.compile("(?:\\b\\w*n['\u2019]t|['\u2019](?:ll|re|ve))$")
 
 
 def _without_punctuation(word: str) -> Set[str]:
@@ -100,6 +100,7 @@ def _without_punctuation(word: str) -> Set[str]:
 
     "alice?" gives "alice", "alice's" gives "alice's" and "alice", "c++?" gives "c++".
     """
+    word = word.replace("\u2019", "'")  # typed and typeset text use different apostrophes
     marks = {c for c in word if unicodedata.category(c)[0] in "PS"}
     # The marks at the end of "C++" and "C#" are part of the name.
     core = word.lstrip("".join(marks)).rstrip("".join(marks - {"+", "#"}))
