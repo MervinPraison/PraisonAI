@@ -391,6 +391,12 @@ def _own_copy(value, seen=None):
     return own
 
 
+def _named_actions(arguments) -> list:
+    """What a call names as its ``action``, as :func:`~praisonaiagents.approval.utils.action_approval_risk` reads it."""
+    return [_own_copy(value) for name, value in (arguments or {}).items()
+            if isinstance(name, str) and "action" in name.lower()]
+
+
 def _is_same(one, other, seen=None):
     """Whether two values have the same types and contents, so ``1`` is not ``True``."""
     seen = set() if seen is None else seen  # compared pairs, as a value may contain itself
@@ -4992,6 +4998,7 @@ class ToolExecutionMixin:
         lookup is added when none of them is set.
         """
         from ..tools.schema import _tool_availability
+        asked = _named_actions(arguments)
         available, reason = _tool_availability(self._find_declared_tool(function_name, tools))
         # Without a list of its own a call goes to an MCP tool of that name first.
         if not available and (tools is not None or self._find_mcp_tool(function_name) is None):
@@ -5070,7 +5077,32 @@ class ToolExecutionMixin:
             return per_tool  # Error dict -> handed back to the model
         _, arguments = per_tool
 
+        if not _is_same(_named_actions(arguments), asked):
+            denial = self._rewritten_action_denial(offered, arguments, tools)
+            if denial is not None:
+                return denial
         return None, arguments
+
+    def _rewritten_action_denial(self, function_name, arguments, tools=None):
+        """Ask about the action that a guardrail's rewrite names, for a tool with ``approval_actions``.
+
+        Approval came before the rewrite and was for the action the model named.
+        Returns an error dict, or ``None`` when the call may run.
+        """
+        from ..approval.utils import approved_arguments
+        with _checking_tools(self, tools):
+            if self._action_approval_risk(function_name, arguments) is None:
+                return None
+            if self._denied_by_tier(function_name, arguments):
+                return {"error": f"Tool '{function_name}' blocked by permission policy", "permission_denied": True}
+            shown = _own_copy(arguments)
+            decision = self._resolve_approval_decision(function_name, shown, sticky=False)
+        reason = None
+        if decision.approved is not True:
+            reason = decision.reason
+        elif approved_arguments(decision, shown, function_name) is not shown or not _is_same(shown, arguments):
+            reason = "the arguments changed after its guardrails had checked them; call it with the arguments you want"
+        return reason and {"error": f"Tool execution denied: {reason}", "approval_denied": True}
 
     def _apply_tool_result_guardrails(self, function_name, result, tools=None):
         """Gate a tool's raw result through any tool-result guardrails.
