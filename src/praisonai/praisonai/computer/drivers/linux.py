@@ -650,6 +650,69 @@ class LinuxComputerDriver(BaseComputerDriver):
         finally:
             d.close()
 
+    @staticmethod
+    def _x11_window_label(d: Any, win: Any) -> Tuple[Optional[int], str]:
+        """Process id and name of one X11 window."""
+        pid_atom = d.intern_atom("_NET_WM_PID")
+        name_atom = d.intern_atom("_NET_WM_NAME")
+        pid_val: Optional[int] = None
+        pid_prop = win.get_full_property(pid_atom, 0)
+        if pid_prop is not None and getattr(pid_prop, "value", None):
+            pid_val = int(pid_prop.value[0]) or None
+
+        app_name = ""
+        name_prop = win.get_full_property(name_atom, 0)
+        if name_prop is not None and getattr(name_prop, "value", None):
+            raw_name = name_prop.value
+            app_name = (
+                raw_name.decode("utf-8", errors="replace")
+                if isinstance(raw_name, (bytes, bytearray))
+                else str(raw_name)
+            )
+        if not app_name:
+            wm_class = win.get_wm_class()
+            if wm_class:
+                app_name = str(wm_class[-1] or wm_class[0] or "")
+        if not app_name:
+            wm_name = win.get_wm_name()
+            if wm_name:
+                app_name = (
+                    wm_name.decode("utf-8", errors="replace")
+                    if isinstance(wm_name, (bytes, bytearray))
+                    else str(wm_name)
+                )
+        return (pid_val, app_name.strip())
+
+    def _x11_window_at_via_xlib(self, x: int, y: int) -> Optional[Tuple[Optional[int], str]]:
+        """The application window at a pixel; ``(None, "")`` for the bare desktop.
+
+        Goes from the root to the innermost window. The one with ``WM_STATE`` is
+        the application's own; menus and tooltips have none, only a name.
+        """
+        xlib = self._try_xlib()
+        if xlib is None:
+            return None
+        xdisplay, _ = xlib
+        d = xdisplay.Display()
+        try:
+            root = win = d.screen().root
+            state_atom = d.intern_atom("WM_STATE")
+            popup: Tuple[Optional[int], str] = (None, "")
+            while True:
+                child = win.translate_coords(root, x, y).child
+                if not child:
+                    return popup
+                win = child if hasattr(child, "get_full_property") else d.create_resource_object("window", child)
+                if win.get_full_property(state_atom, 0) is not None:
+                    return self._x11_window_label(d, win)
+                if not popup[1]:
+                    popup = self._x11_window_label(d, win)
+        except Exception as exc:
+            logger.debug("X11 window query at a point failed: %s", exc)
+            return None
+        finally:
+            d.close()
+
     def _x11_frontmost_via_xlib(self) -> Optional[Tuple[Optional[int], str]]:
         xlib = self._try_xlib()
         if xlib is None:
@@ -659,8 +722,6 @@ class LinuxComputerDriver(BaseComputerDriver):
         try:
             root = d.screen().root
             active_atom = d.intern_atom("_NET_ACTIVE_WINDOW")
-            pid_atom = d.intern_atom("_NET_WM_PID")
-            name_atom = d.intern_atom("_NET_WM_NAME")
             prop = root.get_full_property(active_atom, 0)
             if prop is None or not getattr(prop, "value", None):
                 return (None, "")
@@ -669,33 +730,7 @@ class LinuxComputerDriver(BaseComputerDriver):
                 return (None, "")
             win = d.create_resource_object("window", win_id)
 
-            pid_val: Optional[int] = None
-            pid_prop = win.get_full_property(pid_atom, 0)
-            if pid_prop is not None and getattr(pid_prop, "value", None):
-                pid_val = int(pid_prop.value[0]) or None
-
-            app_name = ""
-            name_prop = win.get_full_property(name_atom, 0)
-            if name_prop is not None and getattr(name_prop, "value", None):
-                raw_name = name_prop.value
-                app_name = (
-                    raw_name.decode("utf-8", errors="replace")
-                    if isinstance(raw_name, (bytes, bytearray))
-                    else str(raw_name)
-                )
-            if not app_name:
-                wm_class = win.get_wm_class()
-                if wm_class:
-                    app_name = str(wm_class[-1] or wm_class[0] or "")
-            if not app_name:
-                wm_name = win.get_wm_name()
-                if wm_name:
-                    app_name = (
-                        wm_name.decode("utf-8", errors="replace")
-                        if isinstance(wm_name, (bytes, bytearray))
-                        else str(wm_name)
-                    )
-            return (pid_val, app_name.strip())
+            return self._x11_window_label(d, win)
         except Exception as exc:
             logger.debug("X11 _NET_ACTIVE_WINDOW query failed: %s", exc)
             return None
@@ -741,7 +776,21 @@ class LinuxComputerDriver(BaseComputerDriver):
         point: NormPoint,
         display_id: Optional[str] = None,
     ) -> Tuple[Optional[int], str]:
-        return self.frontmost_app()
+        """The window under ``point``; ``(None, "")`` when it cannot be told (Wayland).
+
+        No fallback to ``xdotool`` here: it would have to move the user's pointer.
+        """
+        self._require_linux()
+        if self.tier != "x11":
+            return (None, "")
+        gx, gy = self.layout().norm_to_global_point(point)
+        x, y = int(round(gx)), int(round(gy))
+        res = self._x11_window_at_via_xlib(x, y)
+        if res is None:
+            return (None, "")
+        front = self.frontmost_app()
+        # A menu of the app in front is a window of its own, with its own name.
+        return front if res[0] is not None and res[0] == front[0] else res
 
 
 __all__ = [

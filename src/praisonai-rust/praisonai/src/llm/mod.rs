@@ -542,6 +542,10 @@ pub enum LlmEvent {
 pub type LlmEventStream = futures::stream::BoxStream<'static, Result<LlmEvent>>;
 
 /// Trait for LLM providers
+///
+/// Messages can have [`images`](Message::images). A provider that cannot send
+/// them should return [`Error::Unsupported`](crate::Error::Unsupported) instead
+/// of leaving them out.
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     /// Send a chat completion request

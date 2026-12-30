@@ -203,6 +203,7 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
   let printTrace: (() => void) | undefined;
 
   try {
+    if (options.pauseId !== undefined && options.answer === undefined) throw new Error('--pause-id goes with --answer.');
     if (options.trace) printTrace = await startTrace();
     // Read and parse workflow file
     const filePath = path.resolve(workflowFile);
@@ -238,7 +239,6 @@ export async function execute(args: string[], options: WorkflowOptions): Promise
 
     if (options.cache && !isFlow) throw new Error("--cache does not work with this file: its steps have a 'task'. It keeps the steps of a file whose steps have an 'action'.");
     if (options.answer !== undefined && !isFlow) throw new Error("--answer does not work with this file: it has no 'pause:' step.");
-    if (options.pauseId !== undefined && options.answer === undefined) throw new Error('--pause-id goes with --answer.');
 
     // A scalar `steps: foo` parses to a string, whose `.length` passes the
     // empty check below and then throws `steps.map is not a function`. Reject

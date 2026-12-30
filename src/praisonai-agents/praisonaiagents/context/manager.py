@@ -535,7 +535,11 @@ class ContextManager:
         # Add conversation compaction parameters for CONVERSATION strategy
         if self.config.strategy.value == "conversation":
             optimizer_kwargs.update({
-                "llm_analyze_fn": self._llm_summarize_fn if self.config.conversation_compaction else None,
+                # The analyzer sends a complete prompt, not a text to summarize.
+                "llm_analyze_fn": (
+                    getattr(self._llm_summarize_fn, "ask", self._llm_summarize_fn)
+                    if self.config.conversation_compaction else None
+                ),
                 "min_compaction_ratio": self.config.conversation_min_compaction_ratio,
                 "analyzer_strategy": self.config.conversation_analyzer_strategy,
             })

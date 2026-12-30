@@ -584,7 +584,9 @@ Format your response as:
         skill_path: str,
         display_title: Optional[str] = None
     ) -> Optional[str]:
-        """Upload a skill to Anthropic Skills API.
+        """Upload a skill to Anthropic Skills API, with every file of its directory.
+        
+        Hidden files (such as ``.env``), ``__pycache__`` and links stay behind.
         
         Args:
             skill_path: Path to the skill directory
@@ -629,13 +631,29 @@ Format your response as:
             if self.verbose:
                 print(f"Uploading skill '{skill_name}' to Anthropic...")
             
+            import mimetypes
+            
+            files = [(f"{skill_name}/SKILL.md", skill_md_path.read_bytes(), "text/markdown")]
+            left_out = []
+            for file in sorted(path.rglob("*")):
+                name = file.relative_to(path)
+                if file == skill_md_path or not file.is_file() or "__pycache__" in name.parts:
+                    continue
+                if file.is_symlink() or any(part.startswith(".") for part in name.parts):
+                    left_out.append(name.as_posix())
+                    continue
+                media_type = mimetypes.guess_type(name.name)[0] or "application/octet-stream"
+                files.append((f"{skill_name}/{name.as_posix()}", file.read_bytes(), media_type))
+            if left_out and self.verbose:
+                shown = [name for name in left_out if not name.startswith(".git/")]
+                print(f"Not uploaded (hidden files and links): {', '.join(shown) or '.git'}")
+            
             # Create skill using Anthropic API
-            with open(skill_md_path, 'rb') as f:
-                response = client.beta.skills.create(
-                    display_title=title,
-                    files=[(f"{skill_name}/SKILL.md", f, "text/markdown")],
-                    betas=["skills-2025-10-02"]
-                )
+            response = client.beta.skills.create(
+                display_title=title,
+                files=files,
+                betas=["skills-2025-10-02"]
+            )
             
             if self.verbose:
                 print("✓ Skill uploaded successfully!")

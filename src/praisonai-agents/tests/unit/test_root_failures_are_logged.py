@@ -28,25 +28,20 @@ def _debug_records(caplog, logger_name):
             if r.name == logger_name and r.levelno == logging.DEBUG and r.exc_info]
 
 
-def test_redaction_failure_is_logged_and_registered_redaction_kept(monkeypatch, caplog):
-    monkeypatch.setattr(secrets, "_redaction_values", set())
-    secrets.register_secret_for_redaction("t08-registered-value-123")
-    text = "token t08-registered-value-123 here"
-    expected = secrets.redact_secrets(text)
+@pytest.mark.parametrize("broken", ["_get_credential_shape_re", "redact_secrets"])
+def test_a_text_the_secret_filter_cannot_check_is_left_out(monkeypatch, caplog, broken):
+    def _boom(*args):
+        raise RuntimeError("regex broke on private words")
 
-    def _boom():
-        raise RuntimeError("regex broke")
-
-    monkeypatch.setattr(secrets, "_get_credential_shape_re", _boom)
+    monkeypatch.setattr(secrets, broken, _boom)
+    monkeypatch.setattr(secrets, "_failure_logged", False)
     with caplog.at_level(logging.DEBUG, logger=secrets.__name__):
-        result = secrets.redact_outbound(text)
+        results = {secrets.redact_outbound("private words") for _ in range(2)}
 
-    assert result == expected
-    assert "t08-registered-value-123" not in result
-    records = _debug_records(caplog, secrets.__name__)
-    assert records
-    # The text being scrubbed is never put in the log.
-    assert all("t08-registered" not in r.getMessage() for r in records)
+    assert results == {secrets._HELD_BACK}
+    logged = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(logged) == 1 and "RuntimeError" in caplog.text
+    assert "private words" not in caplog.text
 
 
 def test_version_metadata_failure_is_logged_and_unknown_returned(monkeypatch, caplog):

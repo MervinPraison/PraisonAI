@@ -113,4 +113,4 @@ def test_xml_recovery_is_still_reachable():
     from praisonaiagents.llm import llm as llm_module
 
     source = inspect.getsource(llm_module.LLM)
-    assert "_supports_xml_tool_format" in source
+    assert "_recover_tool_call_tags" in source

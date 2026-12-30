@@ -624,6 +624,27 @@ def litellm_provider(model_name: str):
 
 
 @lru_cache(maxsize=256)
+def cannot_read_images(model_name: str) -> bool:
+    """True only for a model that is known to read no images, such as o3-mini.
+
+    ``supports_vision()`` is also False for a model that LiteLLM does not know.
+    The names come first: the built-in OpenAI client should not load LiteLLM.
+    """
+    if not model_name:
+        return False
+    if any(p in _base_model_name(model_name) for p in ("o1-mini", "o1-preview", "o3-mini")):
+        return True
+    if _fallback_supports_vision(model_name):
+        return False
+    try:
+        from .._logging import configure_litellm
+        configure_litellm()  # else it prints a hint for each unknown name
+        return _get_litellm().get_model_info(model=model_name).get("supports_vision") is False
+    except Exception:  # an unknown name, or no LiteLLM
+        return False
+
+
+@lru_cache(maxsize=256)
 def max_output_tokens(model_name: str):
     """Best-effort maximum *output* tokens for a model, or ``None`` if unknown.
 

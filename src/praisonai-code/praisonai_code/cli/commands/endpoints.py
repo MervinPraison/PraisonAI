@@ -8,6 +8,8 @@ Provides API endpoint management commands. Handlers dispatch directly to
 
 import typer
 
+from ._forward import forward_commands
+
 app = typer.Typer(help="API endpoint management")
 
 
@@ -18,10 +20,20 @@ def _run(argv):
     raise typer.Exit(handle_endpoints_command(argv))
 
 
-@app.command("list")
-def endpoints_list():
-    """List available endpoints."""
-    _run(["list"])
+COMMANDS = (
+    ("list", "", "List available endpoints.",
+     {"--url": "URL", "--type": "TYPE", "--tags": "A,B", "--format": "table|json"}),
+    ("describe", "NAME", "Show details of an endpoint.",
+     {"--schema": "", "--url": "URL", "--type": "TYPE"}),
+    ("invoke", "NAME", "Call an endpoint.",
+     {"--input": "TEXT|FILE", "-i": "TEXT|FILE", "--input-json": "JSON",
+      "--config": "KEY=VALUE", "--type": "TYPE", "--url": "URL", "--api-key": "KEY",
+      "--stream": "", "--dry-run": "", "--json": ""}),
+    ("health", "", "Check the health of the server.", {"--url": "URL", "--format": "table|json"}),
+    ("types", "", "List the supported provider types.", {"--format": "table|json"}),
+    ("discovery", "", "Show the raw discovery document.", {"--url": "URL"}),
+)
+forward_commands(app, _run, COMMANDS)
 
 
 @app.command("test")

@@ -590,29 +590,37 @@ class AgentSchedulerHandler:
             return 1
         
         # Create YAML config from state
-        yaml_config = {
-            'framework': 'praisonai',
-            'agents': [{
-                'name': name,
-                'role': 'Task Executor',
-                'goal': state.get('task', ''),
-                'instructions': state.get('task', ''),
-                'verbose': True
-            }],
-            'task': state.get('task', ''),
+        if state.get('recipe_name'):
+            yaml_config = {'recipe': state['recipe_name']}
+        else:
+            yaml_config = {
+                'framework': 'praisonai',
+                'agents': [{
+                    'name': name,
+                    'role': 'Task Executor',
+                    'goal': state.get('task', ''),
+                    'instructions': state.get('task', ''),
+                    'verbose': True
+                }],
+                'task': state.get('task', ''),
+            }
+        yaml_config.update({
             'schedule': {
                 'interval': state.get('interval', 'hourly'),
                 'max_retries': state.get('max_retries', 3),
                 'run_immediately': True
             }
-        }
+        })
         
         # Add optional fields
         if state.get('timeout'):
             yaml_config['schedule']['timeout'] = state['timeout']
         
-        if state.get('max_cost'):
+        if state.get('max_cost') is not None:
             yaml_config['schedule']['max_cost'] = state['max_cost']
+        
+        if state.get('deliver'):
+            yaml_config['schedule']['deliver'] = state['deliver']
         
         # Write to file
         try:

@@ -149,13 +149,15 @@ export interface LearnStorageBackend {
  *
  * Same schema as Python (`key TEXT PRIMARY KEY, data TEXT, created_at,
  * updated_at`) so a database written by either SDK is readable by the other.
- * Uses `better-sqlite3` when it is installed, else the driver built into Node
+ * Uses `better-sqlite3` when it is installed and works, else the driver built into Node
  * 22.5 and later; without either it throws {@link LearnBackendNotAvailableError}
  * at construction.
  */
 export class SQLiteLearnBackend implements LearnStorageBackend {
   readonly dbPath: string;
   readonly tableName: string;
+  /** `better-sqlite3` is there and does not work. Versions before 1.15 then wrote to a JSON file, which the stores still read. */
+  readonly afterFile: boolean = false;
   private _db: any;
 
   /**
@@ -172,13 +174,23 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
     this.dbPath = dbPath ? expandUser(dbPath) : path.join(getLearnDir(), 'learn.db');
     this.tableName = tableName;
 
-    let Database: any;
+    const open = (Database: any) => {
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+      return new Database(this.dbPath);
+    };
     try {
       // Optional dependency; resolved synchronously so the store API stays sync like Python.
-      Database = nodeRequire()('better-sqlite3');
+      // It loads its native part when a file is opened, so that can still fail here.
+      const Database = nodeRequire()('better-sqlite3');
+      this.afterFile = true;
+      this._db = open(Database);
+      this.afterFile = false;
     } catch (err) {
-      Database = builtinSqlite();
-      if (!Database) throw new LearnBackendNotAvailableError(
+      // The driver works, and the file is at fault.
+      if (String((err as { code?: unknown })?.code).startsWith('SQLITE_')) throw err;
+      const Builtin = builtinSqlite();
+      if (Builtin) this._db = open(Builtin);
+      else throw new LearnBackendNotAvailableError(
         'sqlite',
         `Learn backend 'sqlite' requires the optional 'better-sqlite3' package, which could not be loaded: ${
           (err as Error)?.message ?? String(err)
@@ -187,8 +199,6 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
       );
     }
 
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    this._db = new Database(this.dbPath);
     // backends.py:211-213
     try {
       this._db.pragma('journal_mode = WAL');
@@ -232,6 +242,11 @@ export class SQLiteLearnBackend implements LearnStorageBackend {
     } catch {
       return null;
     }
+  }
+
+  /** The second in which `key` was saved, 0 when it was not. */
+  savedAt(key: string): number {
+    return Number(this._db.prepare(`SELECT updated_at FROM ${this.tableName} WHERE key = ?`).get(key)?.updated_at ?? 0);
   }
 
   /** backends.py:273-284 */
@@ -381,7 +396,8 @@ const STALE_LOCK_MS = 5_000;
 
 /**
  * Minimal port of `BaseJSONStore` (storage/base.py:119-256): a JSON object on
- * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`.
+ * disk, or a key in a {@link LearnStorageBackend}. As long as nothing is saved there, it has what is in `old`,
+ * with what was saved in `files` after that.
  */
 class JSONStore {
   readonly storagePath: string;
@@ -393,6 +409,7 @@ class JSONStore {
     backend: LearnStorageBackend | null,
     private readonly _key: string,
     private readonly _old?: { file?: string; key: string },
+    private readonly _files?: JSONStore,
   ) {
     this.storagePath = storagePath;
     this._backend = backend;
@@ -400,16 +417,33 @@ class JSONStore {
 
   /** Whether nothing is saved in its own place yet, and it has another one to read. */
   readsOld(): boolean {
-    return Boolean(this._old) && !(this._backend ? this._backend.exists(this._key) : fs.existsSync(this.storagePath));
+    if (!this._old) return false;
+    if (!this._backend) return !fs.existsSync(this.storagePath);
+    return !this._backend.exists(this._key) && (this._backend.exists(this._old.key) || Boolean(this._files?.readsOld()));
+  }
+
+  private _file(): string {
+    return this._old?.file && this.readsOld() ? this._old.file : this.storagePath;
+  }
+
+  /** The second in which the file was saved, 0 without one. */
+  savedAt(): number {
+    return Math.floor((fs.statSync(this._file(), { throwIfNoEntry: false })?.mtimeMs ?? 0) / 1000);
   }
 
   /** `null` for a damaged file, which the next save keeps under another name. Throws when there is a file that cannot be read. */
   load(): Record<string, any> | null {
     this._damaged = false;
     if (this._backend) {
-      return this._backend.load(this.readsOld() ? this._old!.key : this._key) ?? {};
+      const key = this._old && !this._backend.exists(this._key) ? this._old.key : this._key;
+      const files = this._files;
+      // Each file is compared with the row of the same place, and what is for all does not go into a row of one owner.
+      const own = this._old && !files?.readsOld();
+      const since = files && (own || key !== this._key || !this._old)
+        && files.savedAt() > (this._backend as SQLiteLearnBackend).savedAt(own ? this._key : key);
+      return { ...this._backend.load(key), ...(since && files.load()) };
     }
-    const file = this._old?.file && this.readsOld() ? this._old.file : this.storagePath;
+    const file = this._file();
     let text: string;
     try {
       text = fs.readFileSync(file, 'utf-8');
@@ -548,7 +582,8 @@ export abstract class BaseStore implements LearnProtocol {
 
     // stores.py:89-103: fall back to FILE if the backend cannot be used.
     try {
-      this._store = new JSONStore(this.storePath, this._backend, key, old);
+      const afterFile = (this._backend as { afterFile?: boolean } | null)?.afterFile;
+      this._store = new JSONStore(this.storePath, this._backend, key, old, afterFile ? new JSONStore(this.storePath, null, key, old) : undefined);
       // Probe the backend once so a broken connection surfaces here, like
       // BaseJSONStore.__init__ (storage/base.py:156) does with `backend.load`.
       if (this._backend) this._backend.load(key);

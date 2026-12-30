@@ -685,3 +685,34 @@ def skills_eligible(
     except ImportError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
+
+
+@app.command("prompt")
+def skills_prompt(
+    skill_dirs: str = typer.Option(
+        None, "--dirs", "-d", help="Comma-separated skill directories"
+    ),
+):
+    """Print the prompt block that tells an agent about the available skills."""
+    from praisonaiagents.skills import SkillManager
+
+    manager = SkillManager()
+    manager.discover(skill_dirs.split(",") if skill_dirs else None, include_defaults=True)
+    typer.echo(manager.to_prompt())
+
+
+@app.command("upload")
+def skills_upload(
+    path: str = typer.Option(..., "--path", help="Skill directory"),
+    title: str = typer.Option(None, "--title", help="Display title"),
+):
+    """Upload a skill to the Skills API of Anthropic (needs ANTHROPIC_API_KEY)."""
+    from praisonai_code.cli.features.skills import SkillsHandler
+
+    try:
+        skill_id = SkillsHandler(verbose=True).upload_skill(path, title)
+    except ValueError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
+    if not skill_id:
+        raise typer.Exit(1)

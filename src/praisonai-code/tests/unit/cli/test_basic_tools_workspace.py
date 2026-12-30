@@ -201,3 +201,31 @@ def test_a_write_outside_the_folder_of_the_rules_is_refused(dirs):
     agent = _agent_with_rules(workspace, {"external_dir:*": "deny"}, root=elsewhere)
 
     assert agent.execute_tool("write_file", {"filepath": "n.txt", "content": "x"})["permission_denied"] is True
+
+
+@pytest.mark.parametrize("tool", ["execute_command", "acp_execute_command"])
+@pytest.mark.parametrize("console", [True, False])
+def test_an_allowed_command_stays_in_the_workspace_it_runs_in(dirs, monkeypatch, tool, console):
+    """An allow covers the files of the workspace, not those a link there leads to."""
+    from praisonaiagents import Agent
+    from praisonaiagents.permissions.user_rules import set_user_permissions
+    from praisonai_code.cli.features import interactive_tools
+    from praisonai_code.cli.features._approval_bridge import resolve_run_approval
+
+    workspace, elsewhere = dirs
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE")
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)  # a test that serves agents ends it
+    (workspace / "link").symlink_to(elsewhere)
+    rules = {"bash:cat *": "allow"}
+    previous = set_user_permissions(rules)
+    runtime = interactive_tools._runtime_var.set(None)  # not the one of another test
+    try:
+        agent = Agent(name="Worker", approval=resolve_run_approval(None, permissions_config=rules) if console else None,
+                      tools=get_interactive_tools(groups=["basic", "acp"], workspace=str(workspace)))
+        for path, allowed in (("a.txt", True), (workspace / "a.txt", True), ("link/b.txt", False),
+                              (elsewhere / "b.txt", False)):
+            decision = agent._resolve_approval_decision(tool, {"command": f"cat {path}"}, is_async=False)
+            assert decision.approved is allowed, path
+    finally:
+        interactive_tools._runtime_var.reset(runtime)
+        set_user_permissions(previous)

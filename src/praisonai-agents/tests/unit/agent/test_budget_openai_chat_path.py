@@ -137,3 +137,40 @@ async def test_task_cancel_while_tool_is_pending_keeps_billed_completion(monkeyp
     create.assert_awaited_once()
     assert agent.cost_summary["llm_calls"] == 1
     assert agent.total_cost == pytest.approx(COST)
+
+
+from tests.unit.contract.test_chat_path_contract import (  # noqa: E402, F401
+    MODES, REQUESTS, _agent, _turn, stub,
+)
+
+
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+@pytest.mark.parametrize("mode", MODES)
+def test_a_spent_budget_raises_and_pays_for_nothing_more(stub, mode, route):  # noqa: F811
+    agent = _agent(route, stub, execution=ExecutionConfig(max_budget=0.5))
+    assert _turn(agent, mode) == "hello"
+    history = list(agent.chat_history)
+    agent._total_cost = 0.6
+    REQUESTS.clear()
+    for _ in range(2):
+        with pytest.raises(BudgetExceededError):
+            _turn(agent, mode)
+    assert REQUESTS == []
+    if mode != "chat":
+        assert agent.chat_history == history
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_estimate_of_the_next_request_counts_too(stub, monkeypatch, mode):  # noqa: F811
+    agent = _agent("openai_client", stub, execution=ExecutionConfig(max_budget=0.5))
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda messages, max_tokens=None: 0.6)
+    with pytest.raises(BudgetExceededError, match="would exceed budget before call"):
+        _turn(agent, mode)
+    assert REQUESTS == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_warn_mode_goes_on(stub, mode):  # noqa: F811
+    agent = _agent("openai_client", stub, execution=ExecutionConfig(max_budget=0.5, on_budget_exceeded="warn"))
+    agent._total_cost = 0.6
+    assert _turn(agent, mode) == "hello"

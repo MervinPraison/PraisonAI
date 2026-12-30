@@ -705,7 +705,7 @@ mod tests {
         let provider = AnthropicProvider::new(config);
         let result = (provider.0.prepare(LlmRequest::new(messages, None), false))
             .and_then(|call| call.body());
-        let failure = result.err().expect("should be refused");
+        let failure = result.expect_err("should be refused");
         assert_eq!(failure.kind, InvalidRequest);
         failure.message
     }
@@ -1330,8 +1330,10 @@ mod tests {
 
         let server = TestServer::start([misses(), ok()]).await;
         assert_eq!(chat(config(&server.base_url)).await.unwrap().content, "ok");
-        let requests = server.requests();
-        assert_eq!(requests[0].body, requests[1].body);
+        {
+            let requests = server.requests();
+            assert_eq!(requests[0].body, requests[1].body);
+        }
 
         let body = reply(json!([text("{")]), SCHEMA_FAILED).to_string();
         let gateway_says_no = Answered::new("200 OK", "x-should-retry: false\r\n", &body);

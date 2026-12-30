@@ -1178,6 +1178,7 @@ class LatencyEngine:
         frontmost_app = action.app_name or ""
         target_window_app = action.app_name or ""
         is_secure_input = False
+        window_unknown = False
         if self.driver is not None:
             try:
                 _, fm_app = self.driver.frontmost_app()
@@ -1186,6 +1187,7 @@ class LatencyEngine:
             except Exception as exc:
                 logger.warning("driver.frontmost_app() failed during safety check: %s", exc)
             if action.point is not None:
+                window_unknown = True
                 try:
                     action_display_id = self._resolve_action_display_id(action, frame)
                     _, win_app = self._query_window_at(
@@ -1193,6 +1195,7 @@ class LatencyEngine:
                     )
                     if win_app:
                         target_window_app = win_app
+                        window_unknown = getattr(self.driver, "window_at_is_guess", False) is True
                 except Exception as exc:
                     logger.warning("driver.window_at() failed during safety check: %s", exc)
             try:
@@ -1280,6 +1283,16 @@ class LatencyEngine:
         ):
             decision = "confirm"
             reason = f"review_mode_mutation:{verb_low}"
+            risk_level = "medium"
+
+        # Nobody could say which window is under the pointer (Wayland never can),
+        # so ``app_scope`` rests on the app that the model named: ask the user.
+        if (
+            self.app_scope and window_unknown and verb_low in _PHYSICAL_POINT_VERBS
+            and decision not in {"confirm", "require_confirmation"}
+        ):
+            decision = "confirm"
+            reason = "app_scope_unknown_window"
             risk_level = "medium"
 
         if decision in {"confirm", "require_confirmation"}:

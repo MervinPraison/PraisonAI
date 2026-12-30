@@ -259,7 +259,7 @@ _SKIP_PERMISSION_RULES = frozenset({
 # Commands that call a model and read the ``.env`` of the working directory before
 # they look for a key (``None``: plain ``praisonai``). Commands left out read it
 # themselves (``run``, after its own flags) or must not: ``gateway`` lets ``~/.praisonai/.env`` win over it.
-_PROJECT_ENV_COMMANDS = frozenset({None, "chat", "code", "loop", "tracker", "eval"})
+_PROJECT_ENV_COMMANDS = frozenset({None, "chat", "code", "loop", "tracker", "eval", "research", "schedule"})
 
 # C9: Bot/channel commands implemented in ``praisonai_bot.cli.commands.*``.
 # Their ``_LAZY_COMMANDS`` entries point there; ``get_command()`` serves them only

@@ -11,8 +11,8 @@ For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 - `Agent::execute_with_images` and `Agent::execute_stream_with_images` show images to an agent.
 - **Breaking:** `Message` has the field `images`. Make messages with `Message::user(..)` and its siblings, or add `images: Vec::new()`. New: `ImageInput` and `Message::with_images` send images to Chat Completions, the Responses API, Claude and Gemini.
 - With `context_config`, a run that is asked to answer again keeps its question. Before, a long rejected answer could push it out of the conversation.
-- The MCP client speaks the revision 2026-07-28 over HTTP too, with the headers that this revision asks for.
-- The MCP client speaks the revision 2026-07-28 with servers that it starts itself. It asks with `server/discover` first, and goes on with `initialize` where the server is older. A server that never answers the question is connected one second later than before, and one that ends because of it is started a second time.
+- The MCP client speaks the revision 2026-07-28 over HTTP too, with the headers that this revision asks for. A tool whose `x-mcp-header` annotations break the rules is left out of the tool list, with a warning.
+- The MCP client speaks the revision 2026-07-28 with servers that it starts itself. It asks with `server/discover` first, and goes on with `initialize` where the server is older. A server that never answers the question is connected one second later than before, and one that ends before it answers, for whatever reason, is started a second time.
 - `MCPServer` also answers clients of the MCP revision 2026-07-28, which has no `initialize`.
 - The specialized agents made with `Default` are not verbose, like those made with `new().build()`. `AGUIEvent::with("runId", ...)` removes a run ID that was written into `data` by hand.
 - The packages contain the license text. The features `tui`, `ratatui` and `crossterm`, which did nothing, no longer bring in dependencies.

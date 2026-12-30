@@ -30,6 +30,14 @@ def _get_create_manager():
     return create_context_manager
 
 
+def context_overrides(**settings: Any) -> Dict[str, Any]:
+    """The settings that were given. A monitor setting also turns the monitor on."""
+    overrides = {name: value for name, value in settings.items() if value is not None}
+    if overrides.keys() & {"monitor_path", "monitor_format", "monitor_frequency"}:
+        overrides.setdefault("monitor_enabled", True)
+    return overrides
+
+
 class ContextManagerHandler:
     """
     Handles context management for interactive CLI sessions.
@@ -65,6 +73,8 @@ class ContextManagerHandler:
             config_file=config_file,
             cli_overrides=cli_overrides,
         )
+        # One agent: write to the path the user gave, without the agent's name in it.
+        self._manager._monitor.multi_agent_files = False
         
         # Expose model for compatibility
         self.model = model
@@ -175,6 +185,19 @@ class ContextManagerHandler:
             trigger=trigger,
         )
     
+    def after_turn(self, messages: List[Dict[str, Any]], used_tool: bool = False) -> Optional[str]:
+        """Write the snapshot that the monitor frequency asks for, if any.
+
+        ``used_tool`` tells whether a tool ran in this turn (frequency ``tool_call``).
+        """
+        if not self.config.monitor_enabled:
+            return None
+        self.track_history(messages)
+        trigger = "overflow" if self.check_overflow() else "turn"
+        if trigger == "turn" and used_tool and self.config.monitor_frequency == "tool_call":
+            trigger = "tool_call"
+        return self.write_snapshot(messages, trigger=trigger)
+
     def enable_monitor(self) -> None:
         """Enable context monitoring."""
         self._manager.config.monitor_enabled = True
@@ -257,10 +280,11 @@ def handle_context_command(
         /context history      - Show optimization history
         /context config       - Show resolved configuration
     """
-    args = args.strip().lower() if args else ""
-    parts = args.split(maxsplit=1)
-    subcommand = parts[0] if parts else ""
-    subargs = parts[1] if len(parts) > 1 else ""
+    parts = args.split(maxsplit=1) if args else []
+    subcommand = parts[0].lower() if parts else ""
+    subargs = parts[1].strip() if len(parts) > 1 else ""
+    if subcommand != "path":  # a path keeps its upper case letters
+        subargs = subargs.lower()
     
     # Get or create context manager
     if context_manager is None:

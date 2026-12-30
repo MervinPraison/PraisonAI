@@ -70,6 +70,23 @@ def _list_to_dict(entries: list, prefix: str, kind: str, strict: bool | None = N
     return normalized
 
 
+def _agent_with_defaults(agent_name: str, agent_config: Optional[dict]) -> dict:
+    """Copy of an entry under ``agents:`` with ``role``, ``goal`` and ``backstory`` filled in.
+
+    Used by the run and by ``praisonai validate``, so that both accept the same files.
+    """
+    filled = dict(agent_config) if agent_config else {}
+    if 'instructions' in filled and 'backstory' not in filled:
+        filled['backstory'] = filled['instructions']
+    if 'role' not in filled:
+        filled['role'] = str(agent_name).replace('_', ' ').title()
+    if 'goal' not in filled:
+        filled['goal'] = filled.get('backstory', 'Complete the assigned task')
+    if 'backstory' not in filled:
+        filled['backstory'] = f'You are a {filled["role"]}'
+    return filled
+
+
 def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
     """Normalise list-format agents/tasks YAML to dict format expected by merge/run.
 
@@ -1080,9 +1097,14 @@ class AgentsGenerator:
                     return {**own, **value}
                 return value
 
+            # Values that the user did not type give way to the file.
+            defaults = cli_config.get('_defaults') or ()
+
             # Apply to 'roles' section (canonical format)
             for role_name, role_config in roles.items():
                 for field, value in agent_overrides.items():
+                    if field in defaults and role_config.get(field) is not None:
+                        continue
                     value = merged(role_config, field, value)
                     role_config[field] = value
                     self.logger.debug(f"CLI override for role {role_name}: {field} = {value}")
@@ -1090,6 +1112,8 @@ class AgentsGenerator:
             # Apply to 'agents' section (backward compatibility)
             for agent_name, agent_config in agents.items():
                 for field, value in agent_overrides.items():
+                    if field in defaults and agent_config.get(field) is not None:
+                        continue
                     value = merged(agent_config, field, value)
                     agent_config[field] = value
                     self.logger.debug(f"CLI override for agent {agent_name}: {field} = {value}")
@@ -1120,18 +1144,7 @@ class AgentsGenerator:
                 # wins; only agents-only entries are promoted.
                 if agent_name in config['roles']:
                     continue
-                role_config = dict(agent_config) if agent_config else {}
-                # Convert 'instructions' to 'backstory' if present
-                if 'instructions' in role_config and 'backstory' not in role_config:
-                    role_config['backstory'] = role_config['instructions']
-                # Ensure required fields have defaults
-                if 'role' not in role_config:
-                    role_config['role'] = agent_name.replace('_', ' ').title()
-                if 'goal' not in role_config:
-                    role_config['goal'] = role_config.get('backstory', 'Complete the assigned task')
-                if 'backstory' not in role_config:
-                    role_config['backstory'] = f'You are a {role_config["role"]}'
-                config['roles'][agent_name] = role_config
+                config['roles'][agent_name] = _agent_with_defaults(agent_name, agent_config)
             # Drop the shorthand bucket so validators and the executor agree.
             del config['agents']
 
@@ -1380,6 +1393,11 @@ class AgentsGenerator:
     def _declared_agent_timeout(entity):
         """Return a numeric ``tool_timeout``, including an explicit zero."""
         v = entity.get("tool_timeout") if isinstance(entity, dict) else None
+        if isinstance(v, str):  # "300" passes the check of the file as a number
+            try:
+                v = float(v)
+            except ValueError:
+                return None
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v)
         return None
@@ -1395,17 +1413,23 @@ class AgentsGenerator:
         avoids both the old "tightest wins for everyone" downgrade and forcing a
         lone declared budget onto agents that never asked for one (greptile P1).
         """
-        cli_timeout = (self.cli_config or {}).get("tool_timeout")
+        cli_config = self.cli_config or {}
+        cli_timeout = cli_config.get("tool_timeout")
+        default = None
         if isinstance(cli_timeout, (int, float)) and not isinstance(cli_timeout, bool):
-            return float(cli_timeout)
+            if "tool_timeout" not in (cli_config.get("_defaults") or ()):
+                return float(cli_timeout)
+            default = float(cli_timeout)  # only for agents that declare nothing
 
         entities = {**(config.get("roles") or {}), **(config.get("agents") or {})}
         if not entities:
-            return None
+            return default
 
         values = set()
         for entity in entities.values():
             t = self._declared_agent_timeout(entity)
+            if t is None:
+                t = default
             if t is None:
                 # An agent without a declared budget must not inherit another
                 # agent's timeout via the shared-dict wrap. Defer entirely to the
@@ -1685,15 +1709,8 @@ class AgentsGenerator:
 
     def _is_workflow_yaml(self, config):
         """Check if configuration is workflow mode YAML."""
-        process_type = config.get('process', 'sequential')
-        has_steps = 'steps' in config
-        has_workflow_config = 'workflow' in config
-        workflow_type = config.get('type')
-        return (
-            process_type == 'workflow'
-            or (has_steps and has_workflow_config)
-            or workflow_type in {'job', 'hybrid'}
-        )
+        from .config.validator import runs_as_workflow
+        return runs_as_workflow(config)
 
     def _validate_adapter_cli_capabilities(self, adapter) -> None:
         """Reject CLI modes an adapter would otherwise silently ignore."""

@@ -17,7 +17,7 @@ export interface LocalToolOptions {
 }
 
 /** A file larger than this is not loaded as a whole. */
-const MAX_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 
 /** The text of a file, and what is needed to write it back the same way. */
 export interface TextFile {
@@ -57,10 +57,14 @@ export class Workspace {
    */
   async askForSecret<T extends object>(tool: string, args: T, given: string, context?: ToolContext): Promise<T> {
     const target = this.resolve(given);
+    return fs.statSync(target, { throwIfNoEntry: false })?.isFile() ? this.askAbout(tool, args, given, target, this.show(target), context) : args;
+  }
+
+  /** The same for the file `target`, shown as `name`, wherever it is. */
+  async askAbout<T extends object>(tool: string, args: T, given: string, target: string, name: string, context?: ToolContext): Promise<T> {
     const named = isSecretFile(given);
     if (!(named || isSecretFile(target)) || (named && context?.approved)) return args;
-    if (!fs.statSync(target, { throwIfNoEntry: false })?.isFile()) return args;
-    const reason = `${this.show(target)} can hold keys or passwords, so ${tool} needs approval to read it`;
+    const reason = `${name} can hold keys or passwords, so ${tool} needs approval to read it`;
     try {
       return await approvedArguments({ toolName: tool, input: args, reason, riskLevel: 'high' }, context);
     } catch (error) {
@@ -96,11 +100,21 @@ export class Workspace {
   }
 
   /** Throws when the file was read earlier and is different now. */
-  assertUnchanged(target: string, text: string): void {
+  assertUnchanged(target: string, text: string | undefined, name?: string): void {
     const known = this.seen.get(target);
-    if (known !== undefined && known !== hash(text)) {
-      throw new Error(`${this.show(target)} changed since it was read. Read it again first, or pass force: true.`);
+    if (known !== undefined && (text === undefined || known !== hash(text))) {
+      throw new Error(`${name ?? this.show(target)} changed since it was read. Read it again first, or pass force: true.`);
     }
+  }
+
+  /** Whether the agent has read or written this file. */
+  knows(target: string): boolean {
+    return this.seen.has(target);
+  }
+
+  /** Whether the agent knows a file whose path starts with `start`. */
+  hasSeen(start: string): boolean {
+    return [...this.seen.keys()].some((path) => path.startsWith(start));
   }
 
   /** `assertUnchanged` for a file that is about to be replaced or removed. */
@@ -110,17 +124,20 @@ export class Workspace {
   }
 
   private lookAlikes(target: string): string {
-    const name = path.basename(target).toLowerCase();
-    const stem = name.replace(/\.[^.]*$/, '');
     try {
-      const near = fs.readdirSync(path.dirname(target))
-        .filter((entry) => entry.toLowerCase() === name || (stem.length > 2 && entry.toLowerCase().includes(stem)))
-        .slice(0, 3);
+      const near = nearNames(path.basename(target), fs.readdirSync(path.dirname(target)));
       return near.length ? ` Did you mean ${near.map((entry) => this.show(path.join(path.dirname(target), entry))).join(', ')}?` : '';
     } catch {
       return '';
     }
   }
+}
+
+/** Up to three of `entries` that may have been meant by `name`. */
+export function nearNames(name: string, entries: string[]): string[] {
+  const wanted = name.toLowerCase();
+  const stem = wanted.replace(/\.[^.]*$/, '');
+  return entries.filter((entry) => entry.toLowerCase() === wanted || (stem.length > 2 && entry.toLowerCase().includes(stem))).slice(0, 3);
 }
 
 const hash = (text: string): string => createHash('sha256').update(text).digest('hex');

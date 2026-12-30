@@ -17,6 +17,7 @@ from typing import (
     Protocol,
     Set,
     Tuple,
+    Union,
     runtime_checkable,
 )
 
@@ -1625,6 +1626,7 @@ class ChannelRouteConfig:
         routes: Mapping of context → agent_id
                 Keys: "dm", "group", "channel", "default"
                 Values: agent ID strings
+                A webhook channel takes a list of event filters instead.
         enabled: Whether this channel is enabled
         metadata: Additional channel-specific configuration
     """
@@ -1632,7 +1634,8 @@ class ChannelRouteConfig:
     channel_type: str
     token_env: str = ""
     app_token_env: Optional[str] = None
-    routes: Dict[str, str] = field(default_factory=lambda: {"default": "default"})
+    routes: Union[Dict[str, str], List[Dict[str, Any]]] = field(
+        default_factory=lambda: {"default": "default"})
     enabled: bool = True
     metadata: Dict[str, Any] = field(default_factory=dict)
     
@@ -1645,6 +1648,8 @@ class ChannelRouteConfig:
         Returns:
             The agent ID for the given context, falling back to "default" route.
         """
+        if isinstance(self.routes, list):
+            return next((r["agent"] for r in self.routes if r.get("agent")), "default")
         return self.routes.get(context, self.routes.get("default", "default"))
     
     def to_dict(self) -> Dict[str, Any]:
@@ -1653,7 +1658,7 @@ class ChannelRouteConfig:
             "channel_type": self.channel_type,
             "token_env": self.token_env,
             "app_token_env": self.app_token_env,
-            "routes": dict(self.routes),
+            "routes": self.routes.copy(),
             "enabled": self.enabled,
             "metadata": dict(self.metadata),
         }
