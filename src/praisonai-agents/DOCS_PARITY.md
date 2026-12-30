@@ -30,7 +30,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ CLI | 5 | 128 | 39891 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
-| ✅ Code Execution | 2 | 14 | 4712 |
+| ✅ Code Execution | 2 | 14 | 4752 |
 | ✅ Conditions | 1 | 3 | 1651 |
 | ✅ Configuration | 3 | 8 | 3453 |
 | ✅ Context Management | 16 | 37 | 13206 |
@@ -61,7 +61,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Planning | 6 | 7 | 2079 |
 | ✅ Plugins | 8 | 10 | 5759 |
 | ✅ Prompts | 2 | 9 | 2166 |
-| ✅ Providers | 1 | 52 | 9045 |
+| ✅ Providers | 1 | 52 | 9072 |
 | ✅ Query | 1 | 2 | 736 |
 | ✅ RAG | 5 | 14 | 2938 |
 | ✅ Realtime | 2 | 5 | 696 |
@@ -72,7 +72,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Security | 1 | 3 | 3434 |
 | ✅ Sessions | 4 | 20 | 8787 |
 | ✅ Skills | 6 | 15 | 5977 |
-| ✅ Tasks | 2 | 10 | 3328 |
+| ✅ Tasks | 2 | 10 | 3360 |
 | ✅ Telemetry | 1 | 2 | 644 |
 | ✅ Templates | 1 | 8 | 1811 |
 | ✅ Tools | 13 | 138 | 45421 |
