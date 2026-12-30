@@ -17,6 +17,8 @@ import sys
 from collections import OrderedDict
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-bot"))
 sys.path.insert(0, str(REPO_ROOT / "src" / "praisonai-agents"))
@@ -302,3 +304,51 @@ def test_streaming_opt_out_disables_redaction():
         assert "sk-stream-optout-9999" in streamer._render_content()
 
     asyncio.run(run())
+
+
+# ── A filter that fails holds the text back ────────────────────────────────
+
+
+class _BrokenRedactor:
+    def redact(self, text: str) -> str:
+        raise RuntimeError(f"cannot read {text}")
+
+
+@pytest.mark.parametrize("own_filter", [True, False], ids=["injected", "core"])
+def test_a_failing_filter_holds_the_text_back_on_every_path(monkeypatch, caplog, own_filter):
+    from praisonaiagents import secrets
+    from praisonai_bot.bots._relay_adapter import RelayAdapter
+
+    def broken(*_args):
+        raise RuntimeError("cannot read private words")
+
+    if not own_filter:
+        monkeypatch.setattr(secrets, "_get_credential_shape_re", broken)
+
+    def give(target):
+        if own_filter:
+            target._outbound_redactor = _BrokenRedactor()
+        return target
+
+    async def run():
+        sent = [give(_FakeBot()).fire_message_sending("chan", "private words")["content"]]
+
+        streamer = DraftStreamer(give(_FakeAdapter()), "chan", StreamingConfig(
+            mode=StreamingMode.DRAFT, min_interval=0, min_delta=0))
+        await streamer.start()
+        streamer._content_buffer = "private words"
+        sent.append(streamer._render_content())
+
+        transport = _FakeTransport()
+        await give(RelayAdapter(transport, "telegram")).send_message("chan", "private words")
+        sent.append(transport.sent[-1])
+
+        bot = give(_RouterBot())
+        assert await _bare_router(bot).deliver("telegram:123", "private words")
+        return [*sent, bot.last]
+
+    with caplog.at_level("DEBUG"):
+        sent = asyncio.run(run())
+    assert len(sent) == 4
+    assert all("could not be checked for secrets" in text for text in sent)
+    assert "private words" not in " ".join(sent) + caplog.text

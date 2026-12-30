@@ -18,6 +18,7 @@ from enum import Enum
 from typing import Any, Dict, Optional, Protocol, TYPE_CHECKING
 
 from ._chunk import _calculate_length, chunk_message, enforce_hard_cap
+from ._redact import redact_outbound_text
 
 if TYPE_CHECKING:
     from praisonaiagents.streaming.events import StreamEvent
@@ -48,40 +49,6 @@ _REASONING_OPEN_RE = re.compile(
     r"<(?:think|reasoning)\b[^>]*>.*\Z",
     re.IGNORECASE | re.DOTALL,
 )
-
-
-def redact_outbound_text(text: str, adapter: Any = None) -> str:
-    """Scrub registered secrets + credential-shaped tokens from streamed text.
-
-    The progressive draft/edit path does not pass through the adapters'
-    ``fire_message_sending`` seam (only the final content does), so an
-    intermediate edit could otherwise flash a secret to the user before the
-    final scrub. Applying the same core primitive here closes that window.
-
-    When an ``adapter`` is supplied, the same controls as the mixin seam apply:
-    an injected ``_outbound_redactor`` (e.g. one that also enforces a PII
-    policy) takes precedence and ``_redact_secrets_outbound = False`` opts out,
-    so one consistent redaction policy governs every outbound seam (Issue #5055).
-    Best-effort — a scrubber error leaves the text unchanged.
-    """
-    if not text:
-        return text
-    if adapter is not None and not getattr(adapter, "_redact_secrets_outbound", True):
-        return text
-    redactor = getattr(adapter, "_outbound_redactor", None) if adapter is not None else None
-    try:
-        if redactor is not None:
-            masked = redactor.redact(text)
-            # Only honour a well-behaved injected redactor (returns a str);
-            # anything else falls back to the core primitive so a stray/mock
-            # attribute cannot yield a coroutine or drop the scrub.
-            if isinstance(masked, str):
-                return masked
-        from praisonaiagents.secrets import redact_outbound
-
-        return redact_outbound(text)
-    except Exception:  # pragma: no cover — never block a stream on a scrubber bug
-        return text
 
 
 # Privacy-safe activity surface: stable mapping from tool-name substrings to a

@@ -103,13 +103,13 @@ def _creator_is_blocked(gateway: Any, bot: Any, origin: Dict[str, Any]) -> bool:
 def _outcome_text(outcome: Dict[str, Any], bot: Any) -> str:
     from praisonaiagents.session.context import neutralize_untrusted_text
 
-    from ..bots.delivery import _redact_outbound_text
+    from ..bots._redact import redact_outbound_text
 
     # Redact before cutting: half a secret is no longer recognised as one.
     title = neutralize_untrusted_text(
-        _redact_outbound_text(outcome["title"], bot), max_chars=_MAX_TITLE_CHARS,
+        redact_outbound_text(outcome["title"], bot), max_chars=_MAX_TITLE_CHARS,
     )
-    detail = _redact_outbound_text(outcome["detail"], bot).strip()
+    detail = redact_outbound_text(outcome["detail"], bot).strip()
     text = f"{title} is {outcome['status']}"
     if detail:
         text += f"\n\n{detail}"
