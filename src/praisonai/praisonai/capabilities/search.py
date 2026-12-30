@@ -4,6 +4,8 @@ Search Capabilities Module
 Provides search functionality.
 """
 
+import asyncio
+import logging
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
@@ -34,7 +36,7 @@ def search(
     
     Args:
         query: Search query
-        sources: Optional list of sources to search
+        sources: Has no effect. The search covers the whole web
         max_results: Maximum number of results
         timeout: Request timeout in seconds
         api_key: Optional API key override
@@ -49,6 +51,9 @@ def search(
         >>> for r in result.results:
         ...     print(r['title'], r['url'])
     """
+    if sources:
+        logging.getLogger(__name__).warning("search() ignores sources=%r: it searches the whole web", sources)
+
     # Search is backed by the DuckDuckGo tool shipped with praisonaiagents.
     from praisonaiagents.tools.duckduckgo_tools import internet_search
 
@@ -94,8 +99,9 @@ async def asearch(
     
     See search() for full documentation.
     """
-    # For now, delegate to sync version
-    return search(
+    # The search tool has no async version, and it waits between its retries
+    return await asyncio.to_thread(
+        search,
         query=query,
         sources=sources,
         max_results=max_results,

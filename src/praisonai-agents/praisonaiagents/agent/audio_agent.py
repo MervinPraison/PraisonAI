@@ -177,7 +177,6 @@ class AudioAgent(_MediaAgentHelpers):
             try:
                 import litellm
                 litellm.telemetry = False
-                litellm.success_callback = []
                 self._litellm = litellm
             except ImportError:
                 raise ImportError(

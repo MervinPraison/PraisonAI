@@ -399,7 +399,6 @@ class VideoAgent:
                 
                 # Disable LiteLLM telemetry and debug logging
                 litellm.telemetry = False
-                litellm.success_callback = []
                 
                 self._litellm_video = {
                     "video_generation": video_generation,

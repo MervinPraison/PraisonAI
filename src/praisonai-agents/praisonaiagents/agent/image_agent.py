@@ -184,8 +184,7 @@ class ImageAgent(Agent):
                 import litellm
                 from litellm import image_generation
                 
-                # Configure litellm to disable success handler logs
-                litellm.success_callback = []
+                # Quiet LiteLLM, but leave the callbacks that the user registered
                 litellm._logging._disable_debugging()
                 
                 self._litellm = image_generation

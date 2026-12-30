@@ -4,6 +4,8 @@ OCR Capabilities Module
 Provides optical character recognition functionality via LiteLLM.
 """
 
+import asyncio
+import os
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict
 
@@ -21,17 +23,32 @@ class OCRResult:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+# Not from ``mimetypes``: its table depends on the system, and some lack WebP.
+_IMAGE_TYPES = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+}
+
+
 def _to_document(document: Union[str, Dict[str, str]]) -> Dict[str, str]:
-    """The document as LiteLLM takes it: a URL as it is, a local file as base64."""
+    """The document as LiteLLM takes it: a URL as it is, a local file as base64.
+
+    Reads the file and encodes it, so async code runs this in a thread.
+    """
     if not isinstance(document, str):
         return document
-    is_image = document.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp'))
     url = document
-    if not document.startswith(('http://', 'https://')):
-        import base64
-        with open(document, 'rb') as f:
-            content = base64.b64encode(f.read()).decode('utf-8')
-        url = f"data:{'image/png' if is_image else 'application/pdf'};base64,{content}"
+    if document.startswith('data:'):
+        is_image = document.startswith('data:image/')
+    else:
+        is_url = document.startswith(('http://', 'https://'))
+        path = document.split('?', 1)[0].split('#', 1)[0] if is_url else document
+        image_type = _IMAGE_TYPES.get(os.path.splitext(path)[1].lower())
+        is_image = image_type is not None
+        if not is_url:
+            import base64
+            with open(document, 'rb') as f:
+                content = base64.b64encode(f.read()).decode('utf-8')
+            url = f"data:{image_type or 'application/pdf'};base64,{content}"
     if is_image:
         return {"type": "image_url", "image_url": url}
     return {"type": "document_url", "document_url": url}
