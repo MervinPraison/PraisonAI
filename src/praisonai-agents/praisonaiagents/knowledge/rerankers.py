@@ -112,11 +112,18 @@ class SimpleReranker:
         **kwargs
     ) -> List[RerankResult]:
         """Rerank using simple term overlap."""
-        query_terms = set(query.lower().split())
-        
+        from ..rag.retriever import _words
+        from ..storage.sqlite import _SEARCH_STOP_WORDS
+
+        # "What is the ...?" is in most passages; compare the other words, unless
+        # the query has no others.
+        query_terms = _words(query)
+        ignored = _SEARCH_STOP_WORDS if query_terms - _SEARCH_STOP_WORDS else frozenset()
+        query_terms -= ignored
+
         results = []
         for i, doc in enumerate(documents):
-            doc_terms = set(doc.lower().split())
+            doc_terms = _words(doc) - ignored
             
             # Calculate Jaccard similarity
             if not query_terms or not doc_terms:
