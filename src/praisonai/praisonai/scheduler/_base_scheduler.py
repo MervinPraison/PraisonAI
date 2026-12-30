@@ -148,7 +148,23 @@ def build_from_yaml(
     the only difference between the two is ``scheduler_cls``. The agent created
     here is framework-agnostic, so no executor-agent wrapper parameter is needed.
     """
-    from .yaml_loader import load_agent_yaml_with_schedule, create_agent_from_config
+    from .yaml_loader import create_agent_from_config, load_agent_yaml_with_schedule, load_recipe_schedule
+
+    recipe = load_recipe_schedule(yaml_path)
+    if recipe:
+        name, schedule = recipe
+        scheduler = scheduler_cls.from_recipe(
+            name,
+            interval_override=interval_override or schedule['interval'],
+            max_retries_override=schedule['max_retries'] if max_retries_override is None else max_retries_override,
+            timeout_override=schedule['timeout'] if timeout_override is None else timeout_override,
+            max_cost_override=schedule['max_cost'] if max_cost_override is None else max_cost_override,
+            deliver=schedule['deliver'],
+            on_success=on_success,
+            on_failure=on_failure,
+        )
+        scheduler._yaml_schedule_config.update(tz=schedule['tz'], run_immediately=schedule['run_immediately'])
+        return scheduler
 
     # Load configuration from YAML
     agent_config, schedule_config = load_agent_yaml_with_schedule(yaml_path)

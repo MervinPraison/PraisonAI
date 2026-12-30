@@ -6,7 +6,7 @@ import os
 
 import yaml
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from pydantic import ValidationError
 
 from .schema import YAMLConfig, ValidationResult, AgentConfig, TaskConfig
@@ -72,7 +72,7 @@ class ConfigValidator:
                 errors=[f"YAML syntax error: {e}"]
             )
         
-        return self.validate_config(config_dict, strict=strict)
+        return self._validate_as_run(config_dict, strict)
     
     def validate_yaml_file(self, file_path: str, strict: bool = False) -> ValidationResult:
         """Validate YAML configuration from file.
@@ -107,7 +107,61 @@ class ConfigValidator:
                 errors=[f"Error reading file {file_path}: {e}"]
             )
         
-        return self.validate_config(config_dict, strict=strict, file_path=file_path)
+        return self._validate_as_run(config_dict, strict, file_path)
+
+    def _validate_as_run(self, config: Any, strict: bool, file_path: Optional[str] = None) -> ValidationResult:
+        """Validate the configuration that a run makes of the YAML."""
+        prefix = f"{file_path}: " if file_path else ""
+        try:
+            config, duplicates = self._as_the_run_reads_it(config)
+        except ValueError as e:
+            return ValidationResult(valid=False, errors=[f"{prefix}{e}"])
+        result = self.validate_config(config, strict=strict, file_path=file_path)
+        # A strict run refuses a name that is used twice, another one renames the second.
+        if strict and duplicates:
+            result.errors.extend(f"[strict mode] {prefix}{text}" for text in duplicates)
+            result.valid = False
+        else:
+            result.warnings.extend(prefix + text for text in duplicates)
+        return result
+
+    @staticmethod
+    def _as_the_run_reads_it(config: Any) -> Tuple[Any, List[str]]:
+        """Fill in what the run fills in, so a file that runs is not refused.
+
+        ``agents`` and ``roles`` may be lists, and an entry under ``agents`` needs no
+        ``role`` or ``goal``. ``tasks`` stay as written, so that a task of an unknown
+        agent is still an error here. Also returns a message for each section that uses a
+        name twice. Raises ``ValueError`` for a name that is no text.
+        """
+        if not isinstance(config, dict):
+            return config, []
+        from ..agents_generator import _agent_with_defaults, _list_to_dict
+
+        config = dict(config)
+        duplicates = []
+        for section, prefix in (("agents", "agent"), ("roles", "role")):
+            entries = config.get(section)
+            if not isinstance(entries, list):
+                continue
+            names = []
+            for i, entry in enumerate(entries):
+                name = entry.get("name") if isinstance(entry, dict) else None
+                if name and not isinstance(name, str):
+                    raise ValueError(f"{section}.{i}.name: Input should be a valid string")
+                if name:
+                    names.append(name)
+            repeated = sorted({name for name in names if names.count(name) > 1})
+            if repeated:
+                duplicates.append(f"Duplicate {prefix} name(s): {', '.join(repeated)}")
+            config[section] = _list_to_dict(entries, prefix, prefix, strict=False)
+        agents = config.get("agents")
+        if isinstance(agents, dict):
+            config["agents"] = {
+                name: _agent_with_defaults(name, entry) if entry is None or isinstance(entry, dict) else entry
+                for name, entry in agents.items()
+            }
+        return config, duplicates
     
     def validate_config(self, config: Dict[str, Any], strict: bool = False, file_path: Optional[str] = None) -> ValidationResult:
         """Validate configuration dictionary.

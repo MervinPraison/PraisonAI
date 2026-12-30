@@ -14,6 +14,8 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+from ._forward import forward_commands
+
 app = typer.Typer(help="Tool management and discovery")
 console = Console()
 
@@ -170,6 +172,27 @@ def tools_doctor(
     args = ["--json"] if json_output else []
     if not tools_feature.ToolsHandler().action_doctor(args):
         raise typer.Exit(1)
+
+
+def _run_handler(argv):
+    """Run a command that the tools handler of the praisonai package parses itself."""
+    from praisonai_code._wrapper_bridge import import_wrapper_module
+
+    try:
+        tools_feature = import_wrapper_module("praisonai.cli.features.tools")
+    except ImportError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
+    result = tools_feature.ToolsHandler().execute(argv[0], argv[1:])
+    if not result or result.get("resolved") is False:
+        raise typer.Exit(1)
+
+
+forward_commands(app, _run_handler, (
+    ("discover", "", "Show every tool that can be found, by source.", {"--include": "PACKAGE"}),
+    ("resolve", "NAME", "Show where a tool comes from.", {"--tools": "FILE", "--tools-dir": "DIR"}),
+    ("show-sources", "", "Show the places where tools are looked for.", {"--template": "NAME"}),
+))
 
 
 @app.command("list")

@@ -10,13 +10,30 @@ from functools import lru_cache
 from typing import Any, Dict, Optional, List
 
 import typer
+from typer.core import TyperGroup
 
 from ..output.console import get_output_controller, OutputMode
 from ..state.identifiers import get_current_context
 from ..configuration.resolver import resolve_config
 from ..utils.env_utils import scopes_no_plugins
 
-app = typer.Typer(help="Run agents")
+_JOB_COMMANDS = frozenset({"submit", "status", "result", "cancel", "list", "stream"})
+
+
+class _RunGroup(TyperGroup):
+    """``praisonai run submit|status|result|cancel|list|stream`` manage jobs on a
+    jobs server. Every other argument is a prompt or a file for ``run_main``."""
+
+    def parse_args(self, ctx, args):
+        if args and args[0] in _JOB_COMMANDS:
+            from ..features.jobs import handle_run_command
+
+            handle_run_command(list(args))
+            ctx.exit(0)
+        return super().parse_args(ctx, args)
+
+
+app = typer.Typer(help="Run agents", cls=_RunGroup)
 
 
 _FRAMEWORK_HELP = "Framework: praisonai, crewai, autogen"

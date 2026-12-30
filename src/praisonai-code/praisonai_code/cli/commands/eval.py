@@ -247,3 +247,80 @@ def list_judges_cmd():
 def eval_list():
     """List registered judge types (alias for list-judges)."""
     list_judges_cmd()
+
+
+def _names(text) -> list:
+    return [name.strip() for name in (text or "").split(",") if name.strip()]
+
+
+def _run_evaluation(method: str, **arguments) -> None:
+    """Run one evaluation of the praisonai package and print its result as JSON."""
+    import json
+    import sys
+    from contextlib import redirect_stdout
+
+    from praisonai_code._wrapper_bridge import import_wrapper_module
+
+    try:
+        evaluation = import_wrapper_module("praisonai.cli.features.eval")
+    except ImportError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
+    with redirect_stdout(sys.stderr):  # the evaluation prints a summary, and stdout is for the JSON
+        result = getattr(evaluation.EvalHandler(), method)(**arguments)
+    if "error" in result:
+        typer.echo(f"Error: {result['error']}", err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(result, indent=2, default=str))
+    outcomes = [case["result"] for case in result["results"]] if method == "run_batch" else [result]
+    if any("error" in one or one.get("passed") is False or one.get("status") == "FAILED" for one in outcomes):
+        raise typer.Exit(1)
+
+
+@app.command("reliability")
+def eval_reliability(
+    agent: str = typer.Option("agents.yaml", "--agent", "-a", help="Agent file"),
+    input_text: str = typer.Option(..., "--input", "-i", help="Input text"),
+    expected_tools: str = typer.Option(..., "--expected-tools", help="Tools that must be called (comma-separated)"),
+    forbidden_tools: str = typer.Option(None, "--forbidden-tools", help="Tools that must not be called (comma-separated)"),
+    output: str = typer.Option(None, "--output", "-o", help="Write the result to this file"),
+):
+    """Check that an agent calls the right tools."""
+    _run_evaluation(
+        "run_reliability", agent_file=agent, input_text=input_text,
+        expected_tools=_names(expected_tools), forbidden_tools=_names(forbidden_tools) or None,
+        output_file=output,
+    )
+
+
+@app.command("criteria")
+def eval_criteria(
+    agent: str = typer.Option("agents.yaml", "--agent", "-a", help="Agent file"),
+    input_text: str = typer.Option(..., "--input", "-i", help="Input text"),
+    criteria: str = typer.Option(..., "--criteria", "-c", help="What a good answer looks like"),
+    scoring: str = typer.Option("numeric", "--scoring", help="numeric or binary"),
+    threshold: float = typer.Option(7.0, "--threshold", help="Lowest score that passes (numeric)"),
+    iterations: int = typer.Option(1, "--iterations", "-n", min=1, help="Number of iterations"),
+    model: str = typer.Option(None, "--model", "-m", help="Model of the judge"),
+    output: str = typer.Option(None, "--output", "-o", help="Write the result to this file"),
+):
+    """Let a model judge an answer by your own criteria."""
+    if scoring not in ("numeric", "binary"):
+        raise typer.BadParameter("must be numeric or binary", param_hint="--scoring")
+    _run_evaluation(
+        "run_criteria", agent_file=agent, input_text=input_text, criteria=criteria, scoring_type=scoring,
+        threshold=threshold, iterations=iterations, model=model, output_file=output,
+    )
+
+
+@app.command("batch")
+def eval_batch(
+    agent: str = typer.Option("agents.yaml", "--agent", "-a", help="Agent file"),
+    test_file: str = typer.Option(..., "--test-file", "-t", help="JSON file with the test cases"),
+    batch_type: str = typer.Option("accuracy", "--batch-type", help="accuracy or criteria"),
+    output: str = typer.Option(None, "--output", "-o", help="Write the results to this file"),
+):
+    """Run the test cases of a file."""
+    if batch_type not in ("accuracy", "criteria"):
+        raise typer.BadParameter("must be accuracy or criteria", param_hint="--batch-type")
+    _run_evaluation("run_batch", agent_file=agent, test_file=test_file, eval_type=batch_type, output_file=output)

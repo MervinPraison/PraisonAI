@@ -109,6 +109,96 @@ def memory_clear(
     run_wrapper_command(argv, feature="memory")
 
 
+def _file_memory(user_id):
+    """The store that ``memory add`` and ``memory search`` use."""
+    from praisonaiagents.memory import FileMemory
+
+    return FileMemory(user_id=user_id or "default")
+
+
+def _fail(message: str) -> None:
+    typer.echo(f"Error: {message}", err=True)
+    raise typer.Exit(1)
+
+
+@app.command("save")
+def memory_save(
+    name: str = typer.Argument(..., help="Session name"),
+    user_id: str = typer.Option(None, "--user-id", help="User ID for memory isolation"),
+):
+    """Save the current memory as a named session."""
+    try:
+        _file_memory(user_id).save_session(name)
+    except ValueError as exc:
+        _fail(str(exc))
+    typer.echo(f"Session saved: {name}")
+
+
+@app.command("resume")
+def memory_resume(
+    name: str = typer.Argument(..., help="Session name"),
+    user_id: str = typer.Option(None, "--user-id", help="User ID for memory isolation"),
+):
+    """Load the short-term memory of a saved session."""
+    try:
+        _file_memory(user_id).resume_session(name)
+    except (ValueError, FileNotFoundError) as exc:
+        _fail(str(exc))
+    typer.echo(f"Session resumed: {name}")
+
+
+@app.command("sessions")
+def memory_sessions(
+    user_id: str = typer.Option(None, "--user-id", help="User ID for memory isolation"),
+):
+    """List saved sessions."""
+    sessions = _file_memory(user_id).list_sessions()
+    for session in sessions:
+        typer.echo(f"{session['name']} (saved: {session['saved_at']})")
+    if not sessions:
+        typer.echo("No saved sessions found.")
+
+
+@app.command("checkpoint")
+def memory_checkpoint(
+    name: str = typer.Argument(None, help="Checkpoint name (default: a generated one)"),
+    user_id: str = typer.Option(None, "--user-id", help="User ID for memory isolation"),
+):
+    """Save a copy of the whole memory."""
+    try:
+        checkpoint_id = _file_memory(user_id).create_checkpoint(name)
+    except ValueError as exc:
+        _fail(str(exc))
+    typer.echo(f"Checkpoint created: {checkpoint_id}")
+
+
+@app.command("restore")
+def memory_restore(
+    checkpoint_id: str = typer.Argument(..., help="Checkpoint name"),
+    user_id: str = typer.Option(None, "--user-id", help="User ID for memory isolation"),
+):
+    """Replace the memory by the copy in a checkpoint."""
+    try:
+        restored = _file_memory(user_id).restore_checkpoint(checkpoint_id)
+    except ValueError as exc:
+        _fail(str(exc))
+    if not restored:
+        _fail(f"Checkpoint '{checkpoint_id}' not found")
+    typer.echo(f"Checkpoint restored: {checkpoint_id}")
+
+
+@app.command("checkpoints")
+def memory_checkpoints(
+    user_id: str = typer.Option(None, "--user-id", help="User ID for memory isolation"),
+):
+    """List checkpoints."""
+    checkpoints = _file_memory(user_id).list_checkpoints()
+    for checkpoint in checkpoints:
+        typer.echo(f"{checkpoint['id']} (created: {checkpoint['created_at']})")
+    if not checkpoints:
+        typer.echo("No checkpoints found.")
+
+
 # Learn subcommand group
 learn_app = typer.Typer(help="Continuous learning management")
 app.add_typer(learn_app, name="learn")

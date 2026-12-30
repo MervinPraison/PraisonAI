@@ -174,6 +174,8 @@ class PackageHandler:
         remaining = args[1:]
         
         commands = {
+            "install": self.cmd_install,
+            "uninstall": self.cmd_uninstall,
             "list": self.cmd_list,
             "search": self.cmd_search,
             "index": self.cmd_index,
