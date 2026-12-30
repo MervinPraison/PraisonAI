@@ -19,7 +19,9 @@ from .adapters import get_memory_adapter, get_first_available_memory_adapter
 from .adapters.sqlite_adapter import (
     SqliteMemoryAdapter,
     _metadata_user_id,
+    _owner_key,
     _register_ltm_search_functions,
+    _register_owner_functions,
 )
 from .adapters.factories import (
     _CHROMA_MEMORY_TIER,
@@ -574,6 +576,7 @@ class Memory(MemoryCoreMixin):
                 timeout=30.0,  # 30 second timeout for lock contention
                 busy_timeout_ms=30000,  # 30 seconds
             )
+            _register_owner_functions(self._local.stm_conn)
             # The direct-SQLite paths read and write short_mem; create it so a
             # first search or fallback write cannot fail on a missing table (R-02).
             self._local.stm_conn.execute(
@@ -1083,7 +1086,11 @@ class Memory(MemoryCoreMixin):
                     # Over-fetch when a metadata_filter is present so post-filtering
                     # can still return up to `limit` scoped results.
                     adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
-                    adapter_results = self.memory_adapter.search_short_term(query, limit=adapter_limit, **kwargs)
+                    search = self.memory_adapter.search_short_term
+                    owner = (metadata_filter or {}).get("user_id")
+                    if owner is not None and getattr(search, "__func__", None) is SqliteMemoryAdapter.search_short_term:
+                        kwargs["user_id"] = owner  # before the limit, so that others' rows don't use it up
+                    adapter_results = search(query, limit=adapter_limit, **kwargs)
                     adapter_results = self._apply_metadata_filter(adapter_results, metadata_filter)
                     if min_quality > 0:
                         adapter_results = [
@@ -1451,8 +1458,9 @@ class Memory(MemoryCoreMixin):
                 adapter_limit = self._fetch_limit(limit, metadata_filter, min_trust, min_quality, relevance_cutoff)
                 search = self.memory_adapter.search_long_term
                 if getattr(search, "__func__", None) is SqliteMemoryAdapter.search_long_term:
-                    if user_id is not None:
-                        kwargs["user_id"] = user_id
+                    owner = (metadata_filter or {}).get("user_id")
+                    if owner is not None:
+                        kwargs["user_id"] = owner  # before the limit, so that others' rows don't use it up
                     category = (metadata_filter or {}).get("category")
                     if isinstance(category, str):
                         kwargs["_category"] = category
@@ -1650,7 +1658,7 @@ class Memory(MemoryCoreMixin):
                     if user_id:
                         cursor = conn.execute(
                             f"DELETE FROM {table} WHERE id = ? AND memory_user_id({metadata_column}) = ?",
-                            (memory_id, str(user_id)),
+                            (memory_id, _owner_key(user_id)),
                         )
                     else:
                         cursor = conn.execute(f"DELETE FROM {table} WHERE id = ?", (memory_id,))
