@@ -2898,6 +2898,7 @@ Your Role: {self.role}
         state = self._history_lock
         with state.lock():
             state.value = value
+            self._prune_pre_compress_seen(state)
     
     @property
     def _history_lock(self):
@@ -2941,31 +2942,80 @@ Your Role: {self.role}
             if owned is not None:
                 owned.extend(messages)
     
+    @staticmethod
+    def _is_append_only_history(history, expected_history, snapshot):
+        return (history is expected_history and snapshot is not None
+                and len(history) >= len(snapshot)
+                and all(old is live for old, live in zip(snapshot, history)))
+
+    def _history_snapshot_matches(self, expected_history, snapshot):
+        state = self._history_lock
+        with state.lock():
+            matches = self._is_append_only_history(state.value, expected_history, snapshot)
+            if not matches:
+                self._prune_pre_compress_seen(state)
+            return matches
+
+    @staticmethod
+    def _merge_compaction_appends(new_history, previous_history, appended):
+        """Represent old deferred completions as independent history notices."""
+        old_calls = {
+            call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+            for message in previous_history
+            for call in message.get("tool_calls") or ()
+        }
+        answered = {message.get("tool_call_id") for message in previous_history
+                    if message.get("role") == "tool"}
+        result, aliases = list(new_history), {}
+        for message in appended:
+            call_id = message.get("tool_call_id") if message.get("role") == "tool" else None
+            if call_id and call_id in old_calls and call_id in answered:
+                # The original call already received its provisional result.
+                # A late completion is a notification, not a second tool reply.
+                # Keep its content (including any external-content fence) and
+                # append position; relocating it breaks the auto-save cursor.
+                notice = {"role": "assistant", "content": f"[deferred-result:{call_id}] {message.get('content', '')}"}
+                aliases[id(notice)] = id(message)
+                result.append(notice)
+            else:
+                result.append(message)
+        return result, aliases
+
     def _replace_chat_history(
-        self, new_history: List[Dict[str, Any]], *, previous_history=None, require_current_prefix=False
+        self, new_history: List[Dict[str, Any]], *, previous_history=None,
+        expected_history=None, require_current_prefix=False,
     ):
         """Replace history, retaining messages appended since a supplied snapshot."""
         # Share _auto_save_session's lock so a save cannot interleave with the
         # rewrite and the cursor update below (#6217).
         with self._auto_save_lock, self._history_lock.lock():
             history = self._history_lock.value
+            if expected_history is not None and not self._is_append_only_history(
+                history, expected_history, previous_history
+            ):
+                # A reset or rewrite invalidated the snapshot; do not restore it
+                # or retain removed messages in the notification cache.
+                self._prune_pre_compress_seen(self._history_lock)
+                return False
+            aliases = {}
             if previous_history is not None:
                 # A pending compaction must not undo a concurrent rollback or rewrite.
-                if require_current_prefix and (
-                    len(history) < len(previous_history)
-                    or any(current is not original for current, original in zip(history, previous_history))
+                if require_current_prefix and not self._is_append_only_history(
+                    history, history, previous_history
                 ):
-                    return
+                    self._prune_pre_compress_seen(self._history_lock)
+                    return False
                 known = {id(message) for message in previous_history}
                 known.update(id(message) for message in new_history)
                 appended = [message for message in history if id(message) not in known]
-                new_history = new_history + appended
+                new_history, aliases = self._merge_compaction_appends(new_history, previous_history, appended)
             # Re-sync the positional auto-save cursor (#6217): resume at the
             # first unsaved survivor, or right after the last survivor so
             # appended messages (e.g. durable replays) are saved; summaries
             # placed before survivors are not re-persisted.
             last = getattr(self, '_auto_save_last_index', 0)
             old = {id(m): i >= last for i, m in enumerate(history)}
+            old.update({new_id: old[old_id] for new_id, old_id in aliases.items()})
             cursor = len(new_history)
             survivors = [i for i, m in enumerate(new_history) if id(m) in old]
             if survivors:
@@ -2975,7 +3025,9 @@ Your Role: {self.role}
                         cursor = i
                         break
             history[:] = new_history
+            self._prune_pre_compress_seen(self._history_lock)
             self._auto_save_last_index = cursor
+            return True
 
     @property
     def _cache_lock(self):

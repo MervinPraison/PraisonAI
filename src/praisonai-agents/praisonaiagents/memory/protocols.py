@@ -403,7 +403,12 @@ class AgentMemoryLifecycleProtocol(Protocol):
         Implementations should extract and persist any facts worth preserving
         from ``messages``. The return value is a short text summary that the
         compactor MAY include in the structured summary it generates.
-        Called synchronously on the agent thread — keep it fast.
+        Keep it fast. Default chat compaction may run this hook in a worker
+        thread to enforce turn cancellation and deadlines. Providers with
+        thread-bound clients should implement a thread-safe hook (and
+        ``aon_pre_compress`` for async chat). A callback that raises after
+        persisting data may be retried; durable writes should be idempotent.
+        Preservation is best effort: a failing provider does not block compaction.
         
         Args:
             messages: List of message dictionaries about to be discarded
