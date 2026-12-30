@@ -40,7 +40,7 @@ def get_workspace() -> Optional[str]:
 
 
 def _in_code_workspace(tool):
-    """Tell the agent's read rules which directory the paths of *tool* start from."""
+    """Tell the agent's file rules which directory the paths of *tool* start from."""
     tool.read_root = get_workspace
     return tool
 
@@ -88,6 +88,7 @@ def code_read_file(
         return f"Error reading {path}: {result['error']}"
 
 
+@_in_code_workspace
 def code_write_file(path: str, content: str) -> str:
     """
     Write content to a file, creating it if it doesn't exist.
@@ -179,6 +180,7 @@ def code_list_files(
         return f"Error listing {path}: {result['error']}"
 
 
+@_in_code_workspace
 def code_apply_diff(path: str, diff: str) -> str:
     """
     Apply a SEARCH/REPLACE diff to modify a file.
@@ -234,6 +236,7 @@ def code_apply_diff(path: str, diff: str) -> str:
         return error_msg
 
 
+@_in_code_workspace
 def code_search_replace(
     path: str,
     search: str,

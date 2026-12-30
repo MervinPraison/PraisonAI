@@ -493,7 +493,8 @@ class InteractiveCLIApprovalBackend:
         An allow of a command must stay inside the project; what else it does not
         cover is decided by :meth:`PermissionManager.uncovered`.
         """
-        from praisonaiagents.approval.utils import READ_CONTENT_TOOLS, build_permission_target, read_tool_paths
+        from praisonaiagents.approval import utils
+        from praisonaiagents.approval.utils import build_permission_target, read_tool_paths
 
         name, agent = request.tool_name, request.agent_name
         call = self._call_target(request)
@@ -513,13 +514,22 @@ class InteractiveCLIApprovalBackend:
         def covered(result: PermissionResult) -> PermissionResult:
             """An allow, unless it leaves a question about a command or a file open."""
             paths = read_tool_paths(name, args)
+            # Older cores have no ``reaches_contents``.
+            shows = getattr(utils, "reaches_contents", utils.READ_CONTENT_TOOLS.__contains__)(name)
             if paths and result.action == PermissionAction.ALLOW and not stored:
                 # Under every spelling of the file, as the agent judged it.
                 read = manager.resolve_read_action(
-                    paths, agent, read_file=name.endswith("read_file"), contents=name in READ_CONTENT_TOOLS,
+                    paths, agent, read_file=name.endswith("read_file"), contents=shows,
                     call_targets=(name, f"tool:{name}"), consume=False, root=os.environ.get("PRAISONAI_WORKSPACE"))
                 if read in (PermissionAction.ASK, PermissionAction.DENY):
                     return PermissionResult(action=read, target=target, reason=f"A rule about reads covers {target}")
+                for written in utils.patch_targets(name, args) if name in ("copy_file", "move_file") else ():
+                    if not written.startswith("write:") or not hasattr(manager, "_weighed_by_name"):
+                        continue  # an older core names no destination
+                    with manager._set_aside(manager._weighed_by_name(name, written)):
+                        write = manager.check(written, agent)
+                    if write.rule is not None and write.action != PermissionAction.ALLOW:
+                        return write
             if shell is None or result.action != PermissionAction.ALLOW or (
                     stored and first.rule is not None and first.rule.pattern == f"{name}:*"):
                 return result
