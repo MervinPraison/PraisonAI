@@ -21,13 +21,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Agent | 22 | 67 | 21186 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3571 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
-| ✅ Approval | 1 | 10 | 5441 |
+| ✅ Approval | 1 | 10 | 5468 |
 | ✅ Audio | 2 | 12 | 1076 |
 | ✅ Auto Generation | 5 | 12 | 4148 |
 | ✅ Autonomy | 3 | 7 | 3174 |
-| ✅ Bots | 7 | 42 | 17919 |
+| ✅ Bots | 7 | 42 | 17936 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39863 |
+| ✅ CLI | 5 | 128 | 39891 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4712 |
@@ -43,13 +43,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 618 |
 | ✅ Files | 2 | 7 | 2936 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 118 | 45524 |
+| ✅ Gateway | 7 | 118 | 45562 |
 | ✅ Guardrails | 5 | 5 | 2805 |
 | ✅ Handoffs | 11 | 6 | 2724 |
 | ✅ Hooks | 2 | 9 | 5557 |
 | ✅ Image | 1 | 12 | 1935 |
 | ✅ Knowledge | 4 | 17 | 5388 |
-| ✅ LLM | 3 | 19 | 7442 |
+| ✅ LLM | 3 | 19 | 7443 |
 | ✅ Loops | 4 | 5 | 1699 |
 | ✅ MCP | 1 | 72 | 19470 |
 | ✅ Memory | 6 | 18 | 6828 |
@@ -59,7 +59,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Output | 3 | 6 | 1666 |
 | ✅ Parallel Execution | 3 | 2 | 547 |
 | ✅ Planning | 6 | 7 | 2079 |
-| ✅ Plugins | 8 | 10 | 5757 |
+| ✅ Plugins | 8 | 10 | 5759 |
 | ✅ Prompts | 2 | 9 | 2166 |
 | ✅ Providers | 1 | 52 | 9045 |
 | ✅ Query | 1 | 2 | 736 |
@@ -70,18 +70,18 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Routing | 1 | 2 | 434 |
 | ✅ Sandbox | 5 | 7 | 4001 |
 | ✅ Security | 1 | 3 | 3434 |
-| ✅ Sessions | 4 | 20 | 8760 |
+| ✅ Sessions | 4 | 20 | 8787 |
 | ✅ Skills | 6 | 15 | 5977 |
 | ✅ Tasks | 2 | 10 | 3328 |
 | ✅ Telemetry | 1 | 2 | 644 |
 | ✅ Templates | 1 | 8 | 1811 |
-| ✅ Tools | 13 | 138 | 45297 |
+| ✅ Tools | 13 | 138 | 45370 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1243 |
 | ✅ Video | 2 | 13 | 2054 |
 | ✅ Vision | 2 | 1 | 354 |
 | ✅ Web | 3 | 10 | 2968 |
-| ✅ Workflows | 5 | 22 | 10494 |
+| ✅ Workflows | 5 | 22 | 10512 |
 
 ## Documentation Without Features
 
