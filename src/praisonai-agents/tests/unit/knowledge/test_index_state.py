@@ -189,7 +189,7 @@ def test_a_record_from_before_there_was_one_for_each_store(knowledge, docs, tmp_
     records = {}
     for name, record in json.loads(state.read_text()).items():
         records[os.path.join("docs", name)] = record
-    records[str(docs / "a.md")] = {**records["docs/a.md"], "memory_ids": []}
+    records[str(docs / "a.md")] = {**records[os.path.join("docs", "a.md")], "memory_ids": []}
     state.unlink()
     state.with_name(state.name.rpartition("-")[0] + ".json").write_text(json.dumps(records))
 
@@ -307,7 +307,7 @@ def test_every_folder_is_filled_again_after_the_store_lost_them(knowledge, docs,
 @pytest.mark.parametrize("setting", ["keyspace", "key_prefix", "tokenizer"])
 def test_a_setting_that_only_sounds_secret_tells_stores_apart(setting):
     def identity(value):
-        config = {"vector_store": {"config": {setting: value, "url": "db://h/x?schema=" + value}}}
+        config = {"vector_store": {"config": {setting: value, "url": "db://h/x"}}}
         return _store_identity(type("K", (), {"config": config})())
 
     assert identity("one") != identity("two")
