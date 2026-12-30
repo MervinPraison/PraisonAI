@@ -4564,6 +4564,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             )
                             
                             tool_results = []
+                            _deferred_media_followups: List[Dict[str, Any]] = []
                             for tool_call_obj, tool_result_obj in zip(tool_calls_batch, tool_results_batch):
                                 self._track_tool_result(skipped_ids, tool_result_obj)
                                 if tool_result_obj.error is not None:
@@ -4587,15 +4588,23 @@ Respond with ONLY a valid JSON tool call in this format:
                                 notify_tool_call(
                                     tool_call_obj.function_name, tool_call_obj.arguments, tool_result, agent_name=agent_name)
 
-                                # Append tool result as standard tool message
-                                messages.append(self._create_tool_message(
-                                    tool_result_obj.function_name, tool_result,
-                                    tool_result_obj.tool_call_id, is_ollama=False))
+                                # A picture goes to the model as a picture, anything
+                                # else as a standard tool message.
+                                if not self._try_append_multimodal_tool_result(
+                                    messages, tool_result, tool_result_obj.tool_call_id,
+                                    function_name=tool_result_obj.function_name,
+                                    deferred_followups=_deferred_media_followups,
+                                ):
+                                    messages.append(self._create_tool_message(
+                                        tool_result_obj.function_name, tool_result,
+                                        tool_result_obj.tool_call_id, is_ollama=False))
 
                             # Report any unparseable tool-call arguments so the
                             # model can re-emit them (never dispatched with {}).
                             for _err_msg in parse_error_messages:
                                 messages.append(_err_msg)
+                            # Pictures only after every tool reply of this round.
+                            messages.extend(_deferred_media_followups)
                             _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
                             # Safety: break after max_iter iterations
@@ -7079,6 +7088,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             _parsed_calls.append((function_name, arguments, tool_call_id))
                             _dispatch_specs.append((function_name, arguments, tool_call_id))
                         _batch_results = await _dispatch_tool_batch(_dispatch_specs, iteration_count)
+                        _deferred_media_followups: List[Dict[str, Any]] = []
                         for (function_name, arguments, tool_call_id), tool_result in zip(_parsed_calls, _batch_results):
                             tool_call_count += 1  # Increment tool call counter for guardrails
                             accumulated_tool_results.append(tool_result)
@@ -7089,9 +7099,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 _get_display_functions()['display_tool_call'](display_message, console=self.console, notify=False)
                             notify_tool_call(function_name, arguments, tool_result, agent_name=agent_name)
 
-                            # Append tool result
-                            messages.append(self._create_tool_message(
-                                function_name, tool_result, tool_call_id, is_ollama=False))
+                            # A picture goes to the model as a picture, anything
+                            # else as a standard tool message.
+                            if not self._try_append_multimodal_tool_result(
+                                messages, tool_result, tool_call_id,
+                                function_name=function_name,
+                                deferred_followups=_deferred_media_followups,
+                            ):
+                                messages.append(self._create_tool_message(
+                                    function_name, tool_result, tool_call_id, is_ollama=False))
+                        # Pictures only after every tool reply of this round.
+                        messages.extend(_deferred_media_followups)
                         _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
                         if iteration_count + 1 >= max_iterations:
