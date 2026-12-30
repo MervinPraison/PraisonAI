@@ -389,6 +389,8 @@ class CompareHandler:
                     if isinstance(agent_model, str) and agent_model:
                         model_used = agent_model
             outcome = agent.run(query, return_outcome=True)
+            if outcome.reason == "cancelled":
+                raise KeyboardInterrupt  # Ctrl-C ends the comparison, not only this mode
             if outcome.succeeded:
                 output = str(outcome.output)
             else:

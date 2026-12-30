@@ -186,3 +186,30 @@ def test_compare_runs_the_basic_and_the_web_search_mode(model):
 
     results = CompareHandler().compare("hello", ["basic", "web_search"]).comparisons
     assert [(r.output, r.error) for r in results] == [("blue", None)] * 2
+
+
+def test_an_inline_workflow_stops_when_the_model_call_fails(model, capsys, monkeypatch):
+    from praisonai_code.cli.legacy.praison_ai import PraisonAI
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    cli = PraisonAI()
+    cli.args = argparse.Namespace(workflow="one,two", llm={"model": "gpt-4o-mini", "max_retries": 0})
+    cli._run_inline_workflow("go")
+    out = capsys.readouterr().out
+    assert "Failed: one" in out and "Completed" not in out and "Step 2" not in out
+
+
+def test_ctrl_c_ends_a_comparison(model, monkeypatch):
+    from praisonai_code.cli.features.compare import CompareHandler
+    from praisonaiagents import Agent
+
+    asked = []
+
+    def interrupted(self, *args, **kwargs):
+        asked.append(1)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Agent, "chat", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        CompareHandler().compare("hi", ["basic", "tools"])
+    assert len(asked) == 1

@@ -1950,6 +1950,8 @@ class PraisonAI:
             
             try:
                 output = agent.chat(full_prompt)
+                if output is None and (error := getattr(agent, "_last_error", None)) is not None:
+                    raise error  # the model call failed: the next step has nothing to go on
                 results.append({"step": step_name, "status": "success", "output": output})
                 context = output  # Pass output to next step
                 print(f"[green]  ✓ Completed: {step_name}[/green]")
