@@ -138,7 +138,9 @@ def resolve(
         workflow_config=workflow_config,
         agents_config=agents_config,
         input_data=input_data,
-        config={**template_config.defaults, **config},
+        # A run puts its config over the input, so a default may not hide an input value.
+        config={**{k: v for k, v in template_config.defaults.items()
+                   if not (isinstance(input_data, dict) and k in input_data)}, **config},
         runtime_config=template_config.runtime,
         session_id=session_id,
         options=options,

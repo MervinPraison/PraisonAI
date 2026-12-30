@@ -177,11 +177,20 @@ class RecipeConfig:
     
     def get_allowed_tools(self) -> List[str]:
         """Get list of explicitly allowed tools."""
-        return self.tools.get("allow", [])
+        return self._tool_names("allow")
     
     def get_denied_tools(self) -> List[str]:
         """Get list of explicitly denied tools."""
-        return self.tools.get("deny", [])
+        return self._tool_names("deny")
+    
+    def _tool_names(self, key: str) -> List[str]:
+        """The tool names in ``tools.<key>``; a single name is a list of one."""
+        names = self.tools.get(key) if isinstance(self.tools, dict) else None
+        if isinstance(names, str):
+            return [names]
+        if names and not (isinstance(names, (list, tuple, set)) and all(isinstance(n, str) for n in names)):
+            raise ValueError(f"tools.{key} of the recipe {self.name!r} must be a list of tool names")
+        return list(names or [])
     
     def get_required_packages(self) -> List[str]:
         """Get list of required Python packages."""

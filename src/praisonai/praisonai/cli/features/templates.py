@@ -591,6 +591,16 @@ class TemplatesHandler:
             # Load and run workflow
             workflow_config = loader.load_workflow_config(template)
             
+            # The tools the template itself forbids
+            from praisonai.recipe.core import _check_tool_policy
+            from praisonai.recipe.models import RecipeConfig
+            refused = _check_tool_policy(
+                RecipeConfig(name=template.name, tools=template.raw.get("tools") or {}),
+                workflow_config=workflow_config, default_denied=())
+            if refused:
+                print(f"\n✗ {refused}")
+                return 1
+            
             # Merge config
             if config:
                 workflow_config = {**workflow_config, **config}
