@@ -22,6 +22,12 @@ on:
 permissions:
   contents: write
 
+# Overlapping runs regenerate the same files, so the later one could not be rebased.
+# Queue them; each run checks out main when it starts.
+concurrency:
+  group: update-parity-tracker
+  cancel-in-progress: false
+
 jobs:
   update-parity-tracker:
     # Push only. On a PR the parity-gate.yml `names` job CHECKS instead --
@@ -84,24 +90,10 @@ jobs:
         cd $GITHUB_WORKSPACE
         python3 -m praisonai._dev.parity.behaviour --write
 
-    - name: Check for changes
-      id: check_changes
-      run: |
-        if git diff --quiet src/praisonai-ts/FEATURE_PARITY_TRACKER.json src/praisonai-ts/PARITY.md src/praisonai-rust/FEATURE_PARITY_TRACKER.json src/praisonai-rust/PARITY.md src/praisonai-ts/SIGNATURE_PARITY.md src/praisonai-ts/signature-parity.json src/praisonai-ts/BEHAVIOUR_PARITY.md src/praisonai-ts/behaviour-parity.json 2>/dev/null; then
-          echo "changes=false" >> $GITHUB_OUTPUT
-          echo "No changes to parity trackers"
-        else
-          echo "changes=true" >> $GITHUB_OUTPUT
-          echo "Parity trackers have been updated"
-          git diff src/praisonai-ts/FEATURE_PARITY_TRACKER.json | head -50
-        fi
-
     - name: Commit and push changes
-      if: steps.check_changes.outputs.changes == 'true'
-      uses: stefanzweifel/git-auto-commit-action@v5
-      with:
-        commit_message: "docs: auto-update feature parity trackers [skip ci]"
-        file_pattern: 'src/praisonai-ts/FEATURE_PARITY_TRACKER.json src/praisonai-ts/PARITY.md src/praisonai-rust/FEATURE_PARITY_TRACKER.json src/praisonai-rust/PARITY.md src/praisonai-ts/SIGNATURE_PARITY.md src/praisonai-ts/signature-parity.json src/praisonai-ts/BEHAVIOUR_PARITY.md src/praisonai-ts/behaviour-parity.json'
-        commit_user_name: "MervinPraison"
-        commit_user_email: "454862+MervinPraison@users.noreply.github.com"
-        commit_author: "MervinPraison <454862+MervinPraison@users.noreply.github.com>"
+      run: |
+        bash .github/scripts/push_generated.sh "docs: auto-update feature parity trackers [skip ci]" \
+          src/praisonai-ts/FEATURE_PARITY_TRACKER.json src/praisonai-ts/PARITY.md \
+          src/praisonai-rust/FEATURE_PARITY_TRACKER.json src/praisonai-rust/PARITY.md \
+          src/praisonai-ts/SIGNATURE_PARITY.md src/praisonai-ts/signature-parity.json \
+          src/praisonai-ts/BEHAVIOUR_PARITY.md src/praisonai-ts/behaviour-parity.json
