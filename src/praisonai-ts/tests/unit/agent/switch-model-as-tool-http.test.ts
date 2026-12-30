@@ -99,6 +99,41 @@ describe('switchModel', () => {
     }
   });
 
+  it.each([
+    ['before the first turn', 0], ['after a turn', 1],
+  ])('stays on its own server when no provider is named, %s', async (_when, turns) => {
+    server.setScript(() => ({ text: 'ok' }));
+    const elsewhere = await startModelServer(() => ({ text: 'not from here' }));
+    process.env.OPENAI_BASE_URL = elsewhere.url;
+    process.env.OPENAI_API_KEY = 'env-key';
+    try {
+      const agent = make({ instructions: 'x', llm: 'meta-llama/A' });
+      for (let turn = 0; turn < turns; turn++) await agent.chat('hi');
+      for (const model of ['foo', 'mistralai/B', 'gpt-4o-mini', 'meta-llama/C']) {
+        agent.switchModel(model);
+        await expect(agent.chat('hi')).resolves.toBe('ok');
+        expect(server.requests.at(-1)).toMatchObject({ headers: { authorization: 'Bearer k' }, body: { model } });
+      }
+      agent.switchModel('mistralai/B');
+      agent.switchModel('foo');
+      await agent.chat('hi');
+      expect(server.requests).toHaveLength(turns + 5);
+      expect(elsewhere.requests).toHaveLength(0);
+      agent.switchModel('openai/gpt-4o-mini');
+      expect((agent as any)._baseURL).toBe(server.url);
+    } finally {
+      process.env.OPENAI_BASE_URL = server.url;
+      delete process.env.OPENAI_API_KEY;
+      await elsewhere.close();
+    }
+  });
+
+  it('leaves the server of another vendor with a model of OpenAI', () => {
+    const agent = make({ instructions: 'x', llm: 'anthropic/claude-sonnet-5' });
+    agent.switchModel('gpt-4o-mini');
+    expect([(agent as any)._apiKey, (agent as any)._baseURL]).toEqual([undefined, undefined]);
+  });
+
   it('uses the sign-in of `auth` again when it comes back', async () => {
     const { registerAuthProvider } = await import('../../../src/llm/auth');
     registerAuthProvider('switch-test', () => ({ apiKey: 'seat', baseURL: server.url, headers: { 'x-seat': '1' } }));

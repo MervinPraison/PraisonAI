@@ -48,6 +48,9 @@ What changed in each release of the `praisonai` npm package.
 - The webhook listener of `N8NIntegration` answers `{}` when the handler returns nothing. The body was empty, which is no JSON.
 - `start()` of a Slack or Discord bot rejects when no WebSocket can be opened, for example
   without the package `ws` on Node 20 and older. It waited for ever, or ended the program.
+- `switchModel()` on an agent with a `baseURL` of its own keeps the server when the new name has no provider in it,
+  also before the first turn, and with names such as `mistralai/Mistral-Small`. A name that begins with a provider,
+  such as `anthropic/claude-opus-5`, goes to that provider as before.
 - Agents answer in React Native again. In 1.14.0 every call through `praisonai/mobile` failed
   there with "undefined is not a function".
 - A plain function as a tool in React Native gives a warning that names `tool({ ... })`. The
