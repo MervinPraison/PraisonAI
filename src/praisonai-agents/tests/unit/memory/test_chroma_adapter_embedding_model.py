@@ -1,7 +1,9 @@
 """Chroma model selection and legacy-store compatibility without provider calls."""
+import asyncio
 import importlib
 import sys
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -166,3 +168,136 @@ def test_unavailable_configured_embedder_keeps_write_failure(embedded_with, tmp_
     with pytest.raises(LookupError, match="embedder unavailable"):
         getattr(memory, f"store_{tier}_term")("fail")
     assert memory.chroma_col.rows == []
+
+
+@pytest.mark.parametrize("tier", ["short", "long"])
+def test_configured_async_writes_remain_in_chroma(embedded_with, tmp_path, tier, monkeypatch):
+    memory = _memory(tmp_path, chroma_use_configured_embedder=True)
+    fallback = Mock(return_value="sqlite-id")
+    monkeypatch.setattr(memory._sqlite_adapter, f"store_{tier}_term", fallback)
+    writer = getattr(memory, f"store_{tier}_term_async")
+
+    ident = asyncio.run(writer(
+        "configured async text", metadata={"origin": "test"}, quality_score=6.0,
+        user_id="writer", embedding_model=LARGE,
+    ))
+
+    result, = getattr(memory, f"search_{tier}_term")("configured async text", user_id="writer")
+    assert result["id"] == ident
+    assert result["metadata"]["origin"] == "test"
+    assert result["metadata"]["quality"] == 6.0
+    fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("tier", ["short", "long"])
+def test_configured_async_embedder_failure_reaches_caller(embedded_with, tmp_path, tier, monkeypatch):
+    memory = _memory(tmp_path, chroma_use_configured_embedder=True)
+    fallback = Mock(return_value="sqlite-id")
+    monkeypatch.setattr(memory._sqlite_adapter, f"store_{tier}_term", fallback)
+    embedding = importlib.import_module("praisonaiagents.embedding")
+    monkeypatch.setattr(embedding, "embedding", Mock(side_effect=LookupError("embedder unavailable")))
+
+    writer = getattr(memory, f"store_{tier}_term_async")
+    with pytest.raises(LookupError, match="embedder unavailable"):
+        asyncio.run(writer("configured async text", quality_score=9.0))
+
+    assert memory.chroma_col.rows == []
+    fallback.assert_not_called()
+
+
+def test_configured_structured_write_returns_failure_without_fallback(embedded_with, tmp_path, monkeypatch):
+    from praisonaiagents.memory.results import MemoryResultStatus
+
+    memory = _memory(tmp_path, chroma_use_configured_embedder=True)
+    fallback = Mock(return_value="sqlite-id")
+    monkeypatch.setattr(memory._sqlite_adapter, "store_short_term", fallback)
+    embedding = importlib.import_module("praisonaiagents.embedding")
+    monkeypatch.setattr(embedding, "embedding", Mock(side_effect=LookupError("embedder unavailable")))
+
+    result = memory.store_short_term_structured("configured structured text", quality_score=9.0)
+
+    assert result.status is MemoryResultStatus.FAILED
+    assert result.memory_id is None
+    assert "embedder unavailable" in result.error_message
+    assert memory.chroma_col.rows == []
+    fallback.assert_not_called()
+
+
+def test_configured_structured_write_returns_chroma_id(embedded_with, tmp_path, monkeypatch):
+    from praisonaiagents.memory.results import MemoryResultStatus
+
+    memory = _memory(tmp_path, chroma_use_configured_embedder=True)
+    fallback = Mock(return_value="sqlite-id")
+    monkeypatch.setattr(memory._sqlite_adapter, "store_short_term", fallback)
+
+    result = memory.store_short_term_structured("configured structured text", user_id="writer", quality_score=6.0)
+
+    assert result.status is MemoryResultStatus.SUCCESS
+    found, = memory.search_short_term("configured structured text", user_id="writer")
+    assert result.memory_id == found["id"]
+    fallback.assert_not_called()
+
+
+def test_legacy_async_long_term_keeps_sqlite_copy(embedded_with, tmp_path, monkeypatch):
+    memory = _memory(tmp_path, model=SMALL)
+    fallback = Mock(return_value="sqlite-id")
+    monkeypatch.setattr(memory._sqlite_adapter, "store_long_term", fallback)
+
+    ident = asyncio.run(memory.store_long_term_async("legacy async text", quality_score=6.0))
+
+    result, = memory.search_long_term("legacy async text")
+    assert result["id"] == ident
+    fallback.assert_called_once()
+
+
+def test_configured_long_term_search_never_reads_sqlite(embedded_with, tmp_path, monkeypatch):
+    from praisonaiagents.memory.protocols import MemoryTrust
+
+    memory = _memory(tmp_path, chroma_use_configured_embedder=True)
+    sqlite_connection = Mock(side_effect=AssertionError("configured search accessed legacy SQLite"))
+    monkeypatch.setattr(memory, "_get_ltm_conn", sqlite_connection)
+    assert memory.search_long_term("configured text") == []
+
+    expected = memory.store_long_term(
+        "configured text", metadata={"team": "a", "quality": 8.0, "user_id": "writer"},
+        trust=MemoryTrust.TRUSTED,
+    )
+    memory.store_long_term(
+        "other team", metadata={"team": "b", "quality": 8.0, "user_id": "writer"},
+        trust=MemoryTrust.TRUSTED,
+    )
+    memory.store_long_term(
+        "untrusted text", metadata={"team": "a", "quality": 8.0, "user_id": "writer"},
+        trust=MemoryTrust.UNTRUSTED,
+    )
+    memory.store_long_term(
+        "low quality", metadata={"team": "a", "quality": 2.0, "user_id": "writer"},
+        trust=MemoryTrust.TRUSTED,
+    )
+    found = memory.search_long_term(
+        "configured text", user_id="writer", metadata_filter={"team": "a"},
+        min_quality=7.0, min_trust=MemoryTrust.TRUSTED,
+    )
+    assert [row["id"] for row in found] == [expected]
+    sqlite_connection.assert_not_called()
+
+
+def test_agent_memory_config_opens_configured_chroma(embedded_with, tmp_path):
+    from praisonaiagents import Agent, MemoryConfig
+
+    agent = Agent(
+        name="memory probe", instructions="Retain a test memory.", llm="gpt-4o-mini",
+        memory=MemoryConfig(backend="chroma", config={
+            "rag_db_path": str(tmp_path / "agent-chroma"),
+            "embedder": {"provider": "openai", "config": {"model": LARGE}},
+            "chroma_use_configured_embedder": True,
+        }),
+    )
+    memory = agent._memory_instance
+    assert memory.provider == "chroma"
+    assert memory.memory_adapter.configured_embedding_model == LARGE
+
+    agent.store_memory("configured Agent text")
+    result, = memory.search_short_term("configured Agent text")
+    assert result["text"] == "configured Agent text"
+    assert embedded_with == [LARGE, LARGE]

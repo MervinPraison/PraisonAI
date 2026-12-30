@@ -1471,29 +1471,30 @@ class Memory(MemoryCoreMixin):
                 # Avoid re-triggering the legacy long_mem schema mismatch.
                 return []
 
-        # Always try SQLite as fallback or additional source
-        conn = self._get_ltm_conn()
-        c = conn.cursor()
-        rows = c.execute(
-            "SELECT id, content, meta, created_at FROM long_mem WHERE content LIKE ? LIMIT ?",
-            (f"%{query}%", fetch_limit)
-        ).fetchall()
+        # Configured Chroma search stays within its model-bound collection.
+        if not self._uses_configured_chroma():
+            conn = self._get_ltm_conn()
+            c = conn.cursor()
+            rows = c.execute(
+                "SELECT id, content, meta, created_at FROM long_mem WHERE content LIKE ? LIMIT ?",
+                (f"%{query}%", fetch_limit)
+            ).fetchall()
 
-        for row in rows:
-            meta = json.loads(row[2] or "{}")
-            text = row[1]
-            # Add memory record citation if not already present
-            if "(Memory record:" not in text:
-                text = f"{text} (Memory record: {row[0]})"
-            # Only add if not already found by ChromaDB/Mem0
-            if not any(f["id"] == row[0] for f in found):
-                found.append({
-                    "id": row[0],
-                    "text": text,
-                    "metadata": meta,
-                    "created_at": row[3]
-                })
-        logger.info(f"Found {len(found)} total results after SQLite")
+            for row in rows:
+                meta = json.loads(row[2] or "{}")
+                text = row[1]
+                # Add memory record citation if not already present
+                if "(Memory record:" not in text:
+                    text = f"{text} (Memory record: {row[0]})"
+                # Only add if not already found by ChromaDB/Mem0
+                if not any(f["id"] == row[0] for f in found):
+                    found.append({
+                        "id": row[0],
+                        "text": text,
+                        "metadata": meta,
+                        "created_at": row[3]
+                    })
+            logger.info(f"Found {len(found)} total results after SQLite")
 
         results = found
 
