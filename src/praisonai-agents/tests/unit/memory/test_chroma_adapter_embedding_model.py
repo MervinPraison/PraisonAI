@@ -24,19 +24,26 @@ class _Collection:
         assert all(row is None or row for row in metadatas)
         self.rows.extend(zip(ids, documents, metadatas, embeddings))
 
+    @staticmethod
+    def _matches(metadata, where):
+        if not where:
+            return True
+        if "$and" in where:
+            return all(_Collection._matches(metadata, part) for part in where["$and"])
+        return all((metadata or {}).get(key) == value for key, value in where.items())
+
     def get(self, ids, where=None, include=None):
-        return {"ids": [row[0] for row in self.rows if row[0] in ids and (
-            where is None or all((row[2] or {}).get(key) == value for key, value in where.items())
-        )]}
+        matching = [row for row in self.rows if row[0] in ids and self._matches(row[2], where)]
+        return {"ids": [row[0] for row in matching], "metadatas": [row[2] for row in matching]}
 
     def delete(self, ids, where=None):
         matched = self.get(ids=ids, where=where)["ids"]
         self.rows = [row for row in self.rows if row[0] not in matched]
 
-    def query(self, query_embeddings, n_results, include=None):
+    def query(self, query_embeddings, n_results, include=None, where=None):
         if self.rows and len(query_embeddings[0]) != len(self.rows[0][3]):
             raise ValueError("query dimension differs from collection")
-        rows = self.rows[:n_results]
+        rows = [row for row in self.rows if self._matches(row[2], where)][:n_results]
         return {
             "ids": [[r[0] for r in rows]],
             "documents": [[r[1] for r in rows]],
@@ -391,3 +398,48 @@ def test_memory_reset_still_delegates_without_chroma_state():
     memory.reset_long_term()
     memory.memory_adapter.reset_short_term.assert_called_once_with()
     memory.memory_adapter.reset_long_term.assert_called_once_with()
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_chroma_typed_deletion_preserves_disjoint_tiers(embedded_with, tmp_path, configured):
+    model = LARGE if configured else SMALL
+    memory = _memory(tmp_path, model=model, chroma_use_configured_embedder=configured)
+    long_id = memory.store_long_term("long memory")
+    short_id = memory.store_short_term("short memory")
+    assert memory.delete_memory(long_id, memory_type="short_term") is False
+    assert memory.delete_long_term(short_id) is False
+    assert memory.delete_memories_matching("short memory", memory_type="short_term", limit=1) == 1
+    assert memory.search_short_term("long memory")[0]["id"] == long_id
+    assert memory.delete_long_term(long_id) is True
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_chroma_unmarked_rows_are_not_typed_bulk_targets(embedded_with, tmp_path, configured):
+    model = LARGE if configured else SMALL
+    memory = _memory(tmp_path, model=model, chroma_use_configured_embedder=configured)
+    original = "legacy-chroma"
+    memory.chroma_col.add(documents=["legacy memory"], ids=[original], metadatas=None,
+                          embeddings=[[0.1, 0.2, 0.3] if configured else [0.1, 0.2]])
+    conn = memory._get_ltm_conn()
+    conn.execute("INSERT INTO long_mem VALUES (?, ?, ?, ?)", (original, "legacy mirror", "{}", 0.0))
+    conn.commit()
+    assert memory.delete_short_term(original) is False
+    assert memory.delete_memories_matching("legacy", memory_type="long_term") == 0
+    if configured:
+        assert memory.delete_long_term(original) is False
+        assert memory.delete_memory(original) is True
+    else:
+        assert memory.delete_long_term(original) is True
+    assert memory.chroma_col.get(ids=[original], include=[])["ids"] == []
+    assert conn.execute("SELECT id FROM long_mem").fetchall() == []
+
+
+def test_chroma_untyped_bulk_cleans_unmarked_rows_and_mirrors(embedded_with, tmp_path):
+    memory = _memory(tmp_path, model=SMALL)
+    ident = "legacy bulk id"
+    memory.chroma_col.add(documents=["legacy data"], ids=[ident], metadatas=None, embeddings=[[0.1, 0.2]])
+    conn = memory._get_ltm_conn()
+    conn.execute("INSERT INTO long_mem VALUES (?, ?, ?, ?)", (ident, "legacy mirror", "{}", 0.0))
+    conn.commit()
+    assert memory.delete_memories_matching("legacy", limit=1) == 1
+    assert memory.chroma_col.get(ids=[ident], include=[])["ids"] == []
+    assert conn.execute("SELECT id FROM long_mem").fetchall() == []

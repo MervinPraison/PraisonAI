@@ -21,7 +21,11 @@ from .adapters.sqlite_adapter import (
     _metadata_user_id,
     _register_ltm_search_functions,
 )
-from .adapters.factories import sanitize_chroma_metadata
+from .adapters.factories import (
+    _CHROMA_MEMORY_TIER,
+    _chroma_public_metadata,
+    sanitize_chroma_metadata,
+)
 from ..llm.model_providers import default_auxiliary_model
 
 # Disable litellm telemetry before any imports, unless the host chose (T-07)
@@ -1054,7 +1058,7 @@ class Memory(MemoryCoreMixin):
                 results = []
                 if resp["ids"]:
                     for i in range(len(resp["ids"][0])):
-                        metadata = (resp["metadatas"][0][i] or {}) if resp.get("metadatas") else {}
+                        metadata = _chroma_public_metadata(resp["metadatas"][0][i]) if resp.get("metadatas") else {}
                         quality = metadata.get("quality", 0.0)
                         score = 1.0 - (resp["distances"][0][i] if "distances" in resp else 0.0)
                         if quality >= min_quality and score >= relevance_cutoff:
@@ -1278,7 +1282,8 @@ class Memory(MemoryCoreMixin):
                 
                 # Sanitize metadata for ChromaDB
                 sanitized_metadata = self._sanitize_metadata(metadata)
-                
+                sanitized_metadata[_CHROMA_MEMORY_TIER] = "long"
+
                 # Store in ChromaDB with embedding
                 self.chroma_col.add(
                     documents=[text],
@@ -1423,7 +1428,7 @@ class Memory(MemoryCoreMixin):
                     results = []
                     if resp["ids"]:
                         for i in range(len(resp["ids"][0])):
-                            metadata = (resp["metadatas"][0][i] or {}) if resp.get("metadatas") else {}
+                            metadata = _chroma_public_metadata(resp["metadatas"][0][i]) if resp.get("metadatas") else {}
                             text = resp["documents"][0][i]
                             # Add memory record citation
                             text = f"{text} (Memory record: {resp['ids'][0][i]})"
@@ -1586,32 +1591,55 @@ class Memory(MemoryCoreMixin):
     #                       Selective Deletion Methods
     # -------------------------------------------------------------------------
     
-    def _delete_chroma_memory(self, memory_id: str, *, tier: str) -> bool:
-        """Delete from the shared Chroma collection, then look for old SQLite IDs."""
+    @staticmethod
+    def _chroma_memory_filter(user_id, tier=None):
+        owner_filter = {"user_id": user_id} if user_id else None
+        tier_filter = {_CHROMA_MEMORY_TIER: tier} if tier is not None else None
+        if owner_filter and tier_filter:
+            return {"$and": [owner_filter, tier_filter]}
+        return owner_filter or tier_filter
+
+    def _delete_chroma_memory(self, memory_id: str, *, tier=None, allow_unmarked_long=False) -> bool:
+        """Delete a scoped Chroma row and clear the corresponding SQLite tier copies."""
         user_id = self._default_user_id
         selection: Dict[str, Any] = {"ids": [memory_id]}
-        if user_id:
-            selection["where"] = {"user_id": user_id}
+        owner_filter = self._chroma_memory_filter(user_id)
+        if owner_filter:
+            selection["where"] = owner_filter
 
         try:
-            ids = self.chroma_col.get(**selection, include=[])["ids"]
-        except Exception as exc:
-            self._log_verbose(f"Error looking up ChromaDB memory for deletion: {exc}", logging.ERROR)
-            return False
-        if ids:
-            try:
+            matches = self.chroma_col.get(**selection, include=["metadatas"])
+            if matches["ids"]:
+                metadata = matches.get("metadatas") or [None]
+                record_tier = (metadata[0] or {}).get(_CHROMA_MEMORY_TIER)
+                if tier is not None and record_tier != tier:
+                    legacy_exact_long = (
+                        tier == "long" and record_tier is None and allow_unmarked_long
+                        and not self._uses_configured_chroma()
+                    )
+                    if not legacy_exact_long:
+                        return False
+                if tier is not None and record_tier == tier:
+                    selection["where"] = self._chroma_memory_filter(user_id, tier)
                 self.chroma_col.delete(**selection)
-                return True
-            except Exception as exc:
-                self._log_verbose(f"Error deleting from ChromaDB: {exc}", logging.ERROR)
-                return False
+        except Exception as exc:
+            self._log_verbose(f"Error looking up or deleting ChromaDB memory: {exc}", logging.ERROR)
+            return False
 
-        # The pre-adapter fallback used short_mem; older async and structured
-        # short-term writes could also have returned an ID from short_term_memory.
+        removed = bool(matches["ids"])
+        tiers = ("short", "long") if tier is None else (tier,)
+        for selected_tier in tiers:
+            if self._delete_chroma_sqlite_copy(memory_id, tier=selected_tier, user_id=user_id):
+                removed = True
+        return removed
+
+    def _delete_chroma_sqlite_copy(self, memory_id, *, tier, user_id):
+        # The old fallback could use the pre-adapter or adapter short-term table.
         if tier == "short":
             tables = (("short_mem", "meta"), ("short_term_memory", "metadata"))
         else:
             tables = (("long_mem", "meta"),)
+        deleted = False
         try:
             conn = self._get_stm_conn() if tier == "short" else self._get_ltm_conn()
             with self._write_lock, conn:
@@ -1631,10 +1659,11 @@ class Memory(MemoryCoreMixin):
                     else:
                         cursor = conn.execute(f"DELETE FROM {table} WHERE id = ?", (memory_id,))
                     if cursor.rowcount > 0:
-                        return True
+                        deleted = True
         except Exception as exc:
             self._log_verbose(f"Error deleting legacy SQLite {tier}-term memory: {exc}", logging.ERROR)
-        return False
+            return False
+        return deleted
 
     def delete_short_term(self, memory_id: str) -> bool:
         """
@@ -1707,7 +1736,7 @@ class Memory(MemoryCoreMixin):
             return self.memory_adapter.delete_memory(memory_id, tier="long")
 
         if self.use_rag and hasattr(self, "chroma_col"):
-            return self._delete_chroma_memory(memory_id, tier="long")
+            return self._delete_chroma_memory(memory_id, tier="long", allow_unmarked_long=True)
 
         deleted = False
         
@@ -1785,6 +1814,9 @@ class Memory(MemoryCoreMixin):
         elif memory_type == "long_term":
             return self.delete_long_term(memory_id)
         
+        if getattr(self, "use_rag", False) and hasattr(self, "chroma_col"):
+            return self._delete_chroma_memory(memory_id)
+
         # No tier given: delete from BOTH tiers, never short-circuit on the first
         # hit. The SQLite adapter gives each tier its own AUTOINCREMENT sequence
         # (sqlite_adapter.py:83 and :107), so the Nth short-term row and the Nth
@@ -1833,6 +1865,43 @@ class Memory(MemoryCoreMixin):
         Returns:
             Number of memories deleted
         """
+        if getattr(self, "use_rag", False) and hasattr(self, "chroma_col"):
+            if memory_type in ("short_term", "long_term"):
+                tier = "short" if memory_type == "short_term" else "long"
+                adapter = getattr(self, "memory_adapter", None)
+                search = getattr(adapter, "_search_vectors", None)
+                if search is None:
+                    return 0
+                try:
+                    results = search(
+                        query, limit, {"embedding_model": self.embedding_model},
+                        where=self._chroma_memory_filter(self._default_user_id, tier),
+                    )
+                except Exception as exc:
+                    self._log_verbose(f"Error searching ChromaDB for deletion: {exc}", logging.ERROR)
+                    return 0
+                if tier == "short":
+                    results = [
+                        row for row in results
+                        if row.get("score", 1.0) >= 0 and row["metadata"].get("quality", 0.0) >= 0
+                    ]
+                return sum(self._delete_chroma_memory(row["id"], tier=tier) for row in results)
+
+            if memory_type is None:
+                deleted = 0
+                seen = set()
+                for search in (self.search_short_term, self.search_long_term):
+                    if deleted >= limit:
+                        break
+                    results = search(query, limit=limit - deleted, user_id=self._default_user_id)
+                    for row in results:
+                        memory_id = row.get("id")
+                        if memory_id and memory_id not in seen:
+                            seen.add(memory_id)
+                            if self._delete_chroma_memory(memory_id):
+                                deleted += 1
+                return deleted
+
         deleted = 0
         
         # Search short-term if applicable

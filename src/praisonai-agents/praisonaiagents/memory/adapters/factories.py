@@ -299,6 +299,13 @@ def _create_chroma_client(chromadb, chroma_settings, path):
         ) from exc
 
 
+_CHROMA_MEMORY_TIER = "praisonai:memory_tier:v1"
+
+
+def _chroma_public_metadata(metadata):
+    return {key: value for key, value in (metadata or {}).items() if key != _CHROMA_MEMORY_TIER}
+
+
 class ChromaMemoryAdapter:
     """
     Memory adapter that uses ChromaDB to implement MemoryProtocol.
@@ -357,18 +364,20 @@ class ChromaMemoryAdapter:
         return model
 
     def store_short_term(self, text: str, metadata: Optional[Dict[str, Any]] = None, **kwargs) -> str:
-        """Store in ChromaDB (short-term and long-term treated the same)."""
-        return self.store_long_term(text, metadata, **kwargs)
+        """Store short-term memory in ChromaDB's shared collection."""
+        return self._store_with_tier(text, metadata, "short", kwargs)
     
     def search_short_term(self, query: str, limit: int = 5, **kwargs) -> List[Dict[str, Any]]:
         """Search ChromaDB."""
         return self.search_long_term(query, limit, **kwargs)
     
     def store_long_term(self, text: str, metadata: Optional[Dict[str, Any]] = None, **kwargs) -> str:
-        """Store text in ChromaDB with embedding."""
-        # Get embedding
+        """Store long-term memory in ChromaDB's shared collection."""
+        return self._store_with_tier(text, metadata, "long", kwargs)
+
+    def _store_with_tier(self, text, metadata, tier, options):
         from praisonaiagents.embedding import embedding
-        embedding_model = self._embedding_model_for_call(kwargs)
+        embedding_model = self._embedding_model_for_call(options)
         
         result = embedding(text, model=embedding_model)
         text_embedding = result.embeddings[0] if result.embeddings else None
@@ -382,10 +391,11 @@ class ChromaMemoryAdapter:
         
         # Sanitize metadata for ChromaDB
         sanitized_metadata = self._sanitize_metadata(metadata or {})
+        sanitized_metadata[_CHROMA_MEMORY_TIER] = tier
         
         self.collection.add(
             documents=[text],
-            metadatas=[sanitized_metadata] if sanitized_metadata else None,
+            metadatas=[sanitized_metadata],
             ids=[doc_id],
             embeddings=[text_embedding]
         )
@@ -394,8 +404,11 @@ class ChromaMemoryAdapter:
     
     def search_long_term(self, query: str, limit: int = 5, **kwargs) -> List[Dict[str, Any]]:
         """Search ChromaDB using vector similarity."""
+        return self._search_vectors(query, limit, kwargs)
+
+    def _search_vectors(self, query, limit, options, where=None):
         from praisonaiagents.embedding import embedding
-        embedding_model = self._embedding_model_for_call(kwargs)
+        embedding_model = self._embedding_model_for_call(options)
         
         result = embedding(query, model=embedding_model)
         query_embedding = result.embeddings[0] if result.embeddings else None
@@ -407,13 +420,14 @@ class ChromaMemoryAdapter:
         response = self.collection.query(
             query_embeddings=[query_embedding],
             n_results=limit,
-            include=["documents", "metadatas", "distances"]
+            include=["documents", "metadatas", "distances"],
+            **({"where": where} if where else {}),
         )
         
         results = []
         if response["ids"]:
             for i in range(len(response["ids"][0])):
-                metadata = (response["metadatas"][0][i] or {}) if response.get("metadatas") else {}
+                metadata = _chroma_public_metadata(response["metadatas"][0][i]) if response.get("metadatas") else {}
                 text = response["documents"][0][i]
                 score = 1.0 - (response["distances"][0][i] if "distances" in response else 0.0)
                 
@@ -433,11 +447,12 @@ class ChromaMemoryAdapter:
         results = []
         if response["ids"]:
             for i, doc_id in enumerate(response["ids"]):
+                metadata = (response["metadatas"][i] or {}) if response.get("metadatas") else {}
                 results.append({
                     "id": doc_id,
                     "text": response["documents"][i],
-                    "metadata": (response["metadatas"][i] or {}) if response.get("metadatas") else {},
-                    "type": "long_term"
+                    "metadata": _chroma_public_metadata(metadata),
+                    "type": "short_term" if metadata.get(_CHROMA_MEMORY_TIER) == "short" else "long_term",
                 })
         
         return results
