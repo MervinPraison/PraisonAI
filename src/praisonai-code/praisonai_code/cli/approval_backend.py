@@ -213,13 +213,14 @@ class InteractiveCLIApprovalBackend:
         print(f"Tool: {tool_display}")
         print(f"Risk: {request.risk_level}")
         if request.agent_name:
-            print(f"Agent: {request.agent_name}")
+            print(f"Agent: {_visible_name(request.agent_name)}")
 
         # Show a preview of the actual change for file-mutating tools so the
         # user approves the concrete change, not just a tool name.
         preview = self._render_preview(request)
         if preview:
-            print(_visible(preview))
+            title, _, body = preview.lstrip("\n").partition("\n")
+            print("\n" + _visible_name(title) + (_visible("\n" + body).replace("\n", "\n    ") if body else ""))
 
         # Compute the narrow pattern once so the user can see exactly what a
         # persisted "always" will grant.
@@ -330,7 +331,7 @@ class InteractiveCLIApprovalBackend:
             if isinstance(content, str):
                 shown = content if len(content) <= 2000 else (
                     f"{content[:2000]}\n... ({len(content) - 2000:,} more characters)")
-                header = f" to {path}" if path else ""
+                header = f" to {_visible_name(path)}" if path else ""
                 return f"\nPreview (content{header}):\n{shown}"
 
         return None

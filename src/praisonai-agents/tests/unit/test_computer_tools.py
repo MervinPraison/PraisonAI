@@ -375,10 +375,6 @@ class TestApprovalRegistryIntegration:
         assert reg._configured_backend(None) is sentinel
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 @pytest.mark.parametrize("edits, removed, clicked", [
     ({"x": 5}, [], {"x": 5, "y": 2, "button": "right"}),
     ({}, ["button"], {"x": 1, "y": 2, "button": "left"}),
@@ -424,3 +420,28 @@ def test_an_edited_screenshot_path_stays_in_the_working_folder(monkeypatch, tmp_
     monkeypatch.setattr(get_approval_registry(), "_global_backend", _Editor())
     assert "denied" in computer_tools.computer_screenshot("in.png")
     screen.screenshot.assert_not_called()
+
+
+def test_an_edit_that_the_action_does_not_have_runs_nothing(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
+    from praisonaiagents.approval import get_approval_registry
+    from praisonaiagents.approval.protocols import ApprovalDecision
+    from praisonaiagents.tools import computer_tools
+
+    asked = []
+
+    class _Editor:
+        def request_approval_sync(self, request, timeout=None):
+            asked.append(request.arguments)
+            return ApprovalDecision(approved=True, modified_args={"action": "move(1, 2)"})
+
+    screen = MagicMock()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    monkeypatch.setattr(computer_tools, "_approval_callback", None)
+    monkeypatch.setattr(computer_tools, "_get_backend", lambda: screen)
+    monkeypatch.setattr(get_approval_registry(), "_global_backend", _Editor())
+    assert "denied" in computer_tools.computer_click(1, 2, "right")
+    assert "denied" in computer_tools.computer_screenshot("in.png", return_image=True)
+    assert not screen.mock_calls and asked[1]["return_image"] is True
