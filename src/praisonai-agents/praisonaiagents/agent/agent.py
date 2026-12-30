@@ -32,6 +32,7 @@ from .unified_execution_mixin import UnifiedExecutionMixin
 from .sandbox_mixin import SandboxMixin
 from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
+from .turn_model import TurnModelMixin
 from ..goal.loop import GoalLoopMixin
 from ..llm.model_providers import DEFAULT_MODEL
 
@@ -297,7 +298,7 @@ _COMPLETION_PATTERNS = (
 _LOCAL_ENDPOINT_DEFAULT_MODEL_WARNED = False
 
 
-class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
+class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
     # Class-level counter for generating unique display names for nameless agents
     _agent_counter = 0
     # Partial result of the last cancelled run_autonomous_async(); None otherwise.
@@ -525,7 +526,8 @@ class Agent(GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, Unifie
 
     @property
     def llm_instance(self):
-        return self._ensure_llm_instance()
+        state = self._active_turn_state()
+        return (state and state["llm_instance"]) or self._ensure_llm_instance()
 
     @llm_instance.setter
     def llm_instance(self, value):

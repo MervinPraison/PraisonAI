@@ -1190,7 +1190,8 @@ Write the complete compiled report:"""
         """
         # Serialise against an in-flight sync model fallback (which also swaps
         # self.llm / self._unified_dispatcher) so the two can't interleave.
-        with self._get_model_fallback_lock().sync():
+        # A turn with a model of its own keeps it; the switch is for the later ones.
+        with self._get_model_fallback_lock().sync(), self._bind_turn_model(None):
             # Store the new model name
             self.llm = new_model
 
