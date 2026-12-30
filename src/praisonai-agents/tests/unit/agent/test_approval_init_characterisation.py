@@ -259,10 +259,11 @@ def test_permissions_dict_builds_a_manager_for_this_agent(tmp_path):
     assert [(r.pattern, r.action) for r in mgr.get_rules()] == [("lookup", PermissionAction.DENY)]
 
 
-def test_permissions_list_keeps_only_rule_objects():
+def test_permissions_list_takes_only_rule_objects():
     rule = PermissionRule(pattern="lookup", action=PermissionAction.DENY)
-    mgr = _agent(approval={"permissions": [rule, "junk"]})._permission_manager
-    assert mgr.get_rules() == [rule]
+    assert _agent(approval={"permissions": [rule]})._permission_manager.get_rules() == [rule]
+    with pytest.raises(ValueError, match="must hold PermissionRule objects, got 'junk'"):
+        _agent(approval={"permissions": [rule, "junk"]})
 
 
 def test_rules_and_session_approvals_end_with_their_agent():
@@ -281,11 +282,9 @@ def test_rules_and_session_approvals_end_with_their_agent():
     assert not later.check("bash:ls", "a").approved and later.check("bash:pwd", "a").approved
 
 
-@pytest.mark.parametrize("permissions, has_manager", [({}, False), ([], False), ("junk", True)])
-def test_other_permissions_values(permissions, has_manager):
-    mgr = _agent(approval={"permissions": permissions})._permission_manager
-    assert (mgr is not None) is has_manager
-    assert mgr is None or mgr.get_rules() == []
+@pytest.mark.parametrize("permissions", [{}, []])
+def test_empty_permissions_need_no_manager(permissions):
+    assert _agent(approval={"permissions": permissions})._permission_manager is None
 
 
 def test_rules_that_cannot_be_applied_stop_the_agent(monkeypatch):

@@ -990,17 +990,18 @@ def _permissions_from_config(config) -> Optional[dict]:
         PermissionRulesError: for a section that cannot be read. It names the file.
     """
     permissions = getattr(config, "permissions", None)
-    if not permissions:
+    if permissions is None or permissions in ({}, []):
         return None
 
     from praisonaiagents.permissions.config_rules import PermissionRulesError, read_permission_rules
 
-    if isinstance(permissions, dict) and isinstance(listed := permissions.get("rules"), list):
-        # The lists of the config files are joined: a later file has the last word on a pattern.
-        last = {str(r["pattern"]): r for r in listed if isinstance(r, dict) and r.get("pattern")}
-        permissions = {**permissions, "rules": [r for r in listed if not isinstance(r, dict) or not r.get("pattern")
-                                                or last[str(r["pattern"])] is r]}
     try:
+        if isinstance(permissions, dict) and isinstance(listed := permissions.get("rules"), list):
+            # The lists of the config files are joined: a later file has the last word on a pattern.
+            for entry in listed:
+                read_permission_rules({"rules": [entry]})
+            last = {r["pattern"]: r for r in listed if r.get("enabled", True)}
+            permissions = {**permissions, "rules": list(last.values())}
         rules = read_permission_rules(permissions)
     except PermissionRulesError as e:
         raise _named_after_its_file(e, getattr(config, "sources", None) or []) from None

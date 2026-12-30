@@ -60,14 +60,19 @@ def read_permission_rules(value: Any) -> Dict[str, Any]:
     for action in reversed(ACTIONS):
         for pattern in lists.get(action, ()):
             rules = _placed(rules, pattern, action)
-    if default is not None:
-        rules.setdefault("*", default)  # last: the first matching rule decides
+    if default is not None and not _in_force(rules.get("*")):
+        rules.pop("*", None)
+        rules["*"] = default  # last: the first matching rule decides
     return rules
 
 
 def _is_block(rule: Any) -> bool:
     """Whether *rule* is a mapping of patterns, not the fields of one rule."""
     return isinstance(rule, dict) and "action" not in rule
+
+
+def _in_force(rule: Any) -> bool:
+    return bool(rule.get("enabled", True) if isinstance(rule, dict) else rule)
 
 
 def _action(rule: Any) -> Any:

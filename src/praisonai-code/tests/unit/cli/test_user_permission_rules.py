@@ -1360,3 +1360,40 @@ def test_a_rule_of_a_permissions_file_leaves_the_question_of_a_managed_policy(
     agent = Agent(name="a", instructions="i")
     assert not agent._user_rules_allow("execute_command", {"command": "git log x"})
     assert agent._user_rules_allow("write_file", {"filepath": "a.md", "content": "x"})
+
+
+@pytest.mark.parametrize("value", ["false", "0", '""'])
+def test_a_section_of_a_wrong_type_is_refused(tmp_path, value):
+    (tmp_path / "home/.praisonai/config.yaml").write_text(f"permissions: {value}\n")
+    apply_user_permissions()
+    with pytest.raises(ValueError, match="must map patterns"):
+        get_user_permissions()
+
+
+def test_a_comment_is_not_a_section(tmp_path):
+    (tmp_path / "home/.praisonai/config.yaml").write_text("# See the permissions: documentation\nagent: [\n")
+    apply_user_permissions({"write:*": "deny"})
+    assert get_user_permissions() == {"write:*": "deny"}
+
+
+def test_a_repeated_pattern_in_the_list(tmp_path):
+    rule = '    - {pattern: "bash:*", action: %s}\n'
+    _config(tmp_path, "home", "  rules:\n" + rule % "ask" + rule % "deny" + rule % "allow, enabled: false")
+    apply_user_permissions()
+    assert get_user_permissions() == {"bash:*": "deny"}
+    _config(tmp_path, "home", "  rules:\n" + rule % "denny" + rule % "allow")
+    apply_user_permissions()
+    with pytest.raises(ValueError, match="has the action 'denny'"):
+        get_user_permissions()
+
+
+def test_an_older_core_runs_without_rules_and_not_with_them(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "praisonaiagents.permissions.config_rules", None)
+    apply_user_permissions()
+    assert not get_user_permissions()
+    _config(tmp_path, "home", '  "bash:*": deny\n')
+    apply_user_permissions()
+    with pytest.raises(ImportError):
+        get_user_permissions()

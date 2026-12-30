@@ -54,6 +54,17 @@ def test_rules_that_cannot_be_read_are_refused(rules, problem):
     assert problem in str(error.value)
 
 
+@pytest.mark.parametrize("rules", ["junk", 5, ["bash:*"], [{"pattern": "bash:*", "action": "deny"}]])
+def test_no_agent_runs_with_rules_of_a_wrong_type(rules):
+    with pytest.raises(ValueError, match="could not be applied to agent"):
+        Agent(name="a", instructions="x", approval={"permissions": rules})
+
+
+def test_a_default_holds_next_to_a_rule_that_is_switched_off():
+    rules = {"default": "deny", "*": {"action": "allow", "enabled": False}, "read:*": "allow"}
+    assert list(read_permission_rules(rules).items()) == [("read:*", "allow"), ("*", "deny")]
+
+
 @pytest.mark.parametrize("source", ["user", "python", "file", "manager"])
 def test_no_agent_runs_without_a_rule_that_cannot_be_read(source):
     rules = {"write:*": "deny", "bash:*": "denny"}

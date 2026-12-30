@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import threading
 import warnings
@@ -245,15 +246,14 @@ def _opened(folder: Optional[str], sources: tuple, left_out: tuple) -> List[str]
 
 def _refuse_without_rules(left_out: Dict[str, str]) -> None:
     """Raise for a config that was *left_out* although it has a ``permissions`` section."""
-    from praisonaiagents.permissions.config_rules import PermissionRulesError
-
     for source, problem in left_out.items():
         try:
             with open(source, "rb") as f:
                 text = f.read()
         except OSError:
             text = os.environ.get(source, "").encode("utf-8", "replace")
-        if b"permissions" in text:
+        if re.search(rb"""(?m)^[^#\n]*\bpermissions["']?[ \t]*:""", text):
+            from praisonaiagents.permissions.config_rules import PermissionRulesError
             raise PermissionRulesError(f"The permission rules in {source} cannot be read: {problem}")
 
 
@@ -268,7 +268,10 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
     def load() -> dict:
         from praisonai_code.cli.commands.run import _layer_flag_rules
         from praisonai_code.cli.configuration.resolver import ConfigResolver
-        from praisonaiagents.permissions.config_rules import PermissionRulesError
+        try:
+            from praisonaiagents.permissions.config_rules import PermissionRulesError as Unreadable
+        except ImportError:  # older core, which cannot read any rules: a config without rules still works
+            Unreadable = ImportError
 
         # A file that cannot be loaded does not switch off the rules of the others.
         # The managed one goes before the user's own, which names it.
@@ -280,7 +283,7 @@ def _user_rules(flag_rules: Optional[dict] = None) -> Callable[[], dict]:
                     warnings.simplefilter("ignore")
                     resolver = ConfigResolver(folder, skip=skip)
                     rules = _layer_flag_rules(resolver.resolve(), flag_rules) or {}
-            except PermissionRulesError:
+            except Unreadable:
                 raise
             except Exception as e:  # noqa: BLE001 -- commands that need no config still run
                 if not skip:

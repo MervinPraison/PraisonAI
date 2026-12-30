@@ -436,7 +436,7 @@ class ResolvedConfig:
             quiet=output_data.get("quiet", False),
             telemetry=data.get("telemetry", True),
             mcp=mcp_data if isinstance(mcp_data := data.get("mcp"), dict) else {},
-            permissions=data.get("permissions") or {},  # any type: a wrong one is reported when the rules are read
+            permissions={} if (rules := data.get("permissions")) is None else rules,  # any type: a wrong one is reported when the rules are read
             model_allowlist=allow if isinstance(allow := data.get("model_allowlist"), list) else [],
             plugins=plugins_data if isinstance(plugins_data := data.get("plugins"), dict) else {},
             sources=data.get("sources", []),
