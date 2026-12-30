@@ -164,7 +164,7 @@ def test_agent_summarizer_handles_tool_output(reply):
 
     agent = Agent(instructions="Check stock", model="gpt-4o", context={"llm_summarize": True})
     client = MagicMock()
-    create = client.chat.completions.create
+    create = client.create_completion
     if isinstance(reply, Exception):
         create.side_effect = reply
     else:
@@ -177,7 +177,7 @@ def test_agent_summarizer_handles_tool_output(reply):
     )
     with patch(
         "praisonaiagents.agent.agent._get_llm_functions",
-        return_value={"get_openai_client": lambda *a: client},
+        return_value={"get_openai_client": lambda **kwargs: client},
     ):
         result, stats = optimizer.optimize([tool], target_tokens=100)
 
@@ -200,7 +200,7 @@ def test_smart_context_passes_tool_evidence_to_agent_summarizer():
         context={"strategy": "smart", "llm_summarize": True, "keep_recent_turns": 0},
     )
     client = MagicMock()
-    client.chat.completions.create.return_value.choices[0].message.content = "A1 has seven units"
+    client.create_completion.return_value.choices[0].message.content = "A1 has seven units"
     messages = [
         {"role": "user", "content": "How many A1 units?"},
         {"role": "assistant", "content": "", "tool_calls": [
@@ -211,9 +211,72 @@ def test_smart_context_passes_tool_evidence_to_agent_summarizer():
     manager = agent.context_manager
     with patch(
         "praisonaiagents.agent.agent._get_llm_functions",
-        return_value={"get_openai_client": lambda *a: client},
+        return_value={"get_openai_client": lambda **kwargs: client},
     ):
         result = manager.process(messages)
     assert result["optimized"]
     assert result["messages"][-1]["content"] == "A1 has seven units"
     assert result["messages"][-1]["tool_call_id"] == "call_1"
+
+
+@pytest.mark.parametrize("tool_output", [True, False])
+def test_agent_summarizer_uses_openai_client_wrapper(monkeypatch, tool_output):
+    from types import SimpleNamespace
+
+    from praisonaiagents import Agent
+    from praisonaiagents.config import loader
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    monkeypatch.setattr(loader, "get_small_model", lambda **kwargs: "gpt-4o-mini")
+    requests = []
+
+    def create(self, **request):
+        requests.append(request)
+        assert self.api_key == "test-key"
+        assert self.base_url == "http://localhost:8080/v1"
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="A1 has seven units"))]
+        )
+
+    monkeypatch.setattr(OpenAIClient, "create_completion", create)
+    agent = Agent(name="test", model="gpt-4o", api_key="test-key", base_url="http://localhost:8080/v1")
+    evidence = "A1: 7" if tool_output else [{"role": "user", "content": "A1: 7"}]
+    assert agent._create_llm_summarize_fn()(evidence, 100) == "A1 has seven units"
+    assert len(requests) == 1
+    assert requests[0]["model"] == "gpt-4o-mini"
+    assert requests[0]["max_tokens"] == 100
+    assert "A1: 7" in requests[0]["messages"][0]["content"]
+
+
+def test_agent_summarizer_fits_mixed_script_tool_output_to_auxiliary_window(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from praisonaiagents import Agent
+    from praisonaiagents.config import loader
+    from praisonaiagents.context import budgeter
+    from praisonaiagents.context.tokens import estimate_messages_tokens
+
+    client = MagicMock()
+    client.create_completion.return_value.choices[0].message.content = "A1 has seven units"
+    # Support both call forms in this probe so the distinction is the budget.
+    client.chat.completions.create = client.create_completion
+    monkeypatch.setattr(loader, "get_small_model", lambda **kwargs: "gpt-3.5-turbo")
+    monkeypatch.setattr(budgeter, "_litellm_model_info", lambda model: None)
+    agent = Agent(name="test", model="gpt-4o")
+    summarize = agent._create_llm_summarize_fn()
+    raw = "inventory head: " + "row 在📦 " * 25_000 + "A1: 7"
+    with patch(
+        "praisonaiagents.agent.agent._get_llm_functions",
+        return_value={"get_openai_client": lambda *args, **kwargs: client},
+    ):
+        assert summarize(raw, 100) == "A1 has seven units"
+        request = client.create_completion.call_args.kwargs
+        assert request["model"] == "gpt-3.5-turbo"
+        assert estimate_messages_tokens(request["messages"]) + request["max_tokens"] <= 16_385
+        assert summarize(raw, 16_385) == ""
+
+    client.create_completion.assert_called_once()
+    prompt = request["messages"][0]["content"]
+    assert "inventory head:" in prompt
+    assert "A1: 7" in prompt
+    assert raw not in prompt
