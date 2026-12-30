@@ -6,13 +6,15 @@ a rule that cannot be read stops the run instead of being left out.
 
 from typing import Any, Dict, List
 
+from ..errors import PraisonAIError
+
 ACTIONS = ("allow", "ask", "deny")
 FIELDS = ("action", "description", "is_regex", "priority", "agent_name", "enabled", "id", "created_at")
 ACCEPTED = ("Write 'pattern: allow|deny|ask' lines, or 'allow:', 'deny:' and 'ask:' lists of patterns, "
             "or 'default:' with 'rules:', a list of {pattern, action} or such lines.")
 
 
-class PermissionRulesError(ValueError):
+class PermissionRulesError(ValueError, PraisonAIError):
     """Permission rules that cannot be read. ``entry`` is the text of the one at fault, if there is one."""
 
     def __init__(self, message: str, entry: Any = None):
@@ -124,10 +126,11 @@ def _items(entries: Any) -> Dict[str, Any]:
 
 
 def _stricter(rule: Any, other: Any) -> bool:
-    """Whether *rule* permits less than *other*; one that is not in force permits as an ``allow`` does."""
+    """Whether *rule* permits less than *other*; one that is not in force gives way to any other."""
     from .manager import _action_of
 
-    return ACTIONS.index(_action_of(rule) or "allow") > ACTIONS.index(_action_of(other) or "allow")
+    rank = {None: -1, **{action: i for i, action in enumerate(ACTIONS)}}
+    return rank[_action_of(rule)] > rank[_action_of(other)]
 
 
 def _patterns(action: str, value: Any) -> List[str]:

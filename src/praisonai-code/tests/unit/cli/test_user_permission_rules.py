@@ -324,6 +324,58 @@ def test_a_config_with_a_syntax_error_is_named(tmp_path, monkeypatch, caplog, so
     assert "*.txt" not in caplog.text
 
 
+@pytest.mark.parametrize("name, text", [
+    ("other.toml", b'broken = @\n[permissions]\n"bash:*" = "deny"\n'),
+    ("other.toml", b'broken = @\npermissions = {"bash:*" = "deny"}\n'),
+    ("other.yaml", 'permissions: {"bash:*": deny}\nkey: [\n'.encode("utf-16")),
+    ("folder.yaml", None),
+])
+def test_a_config_that_may_hold_rules_stops_the_run_in_each_format(tmp_path, monkeypatch, name, text):
+    path = tmp_path / name
+    path.mkdir() if text is None else path.write_bytes(text)
+    monkeypatch.setenv("PRAISONAI_CONFIG", str(path))
+    apply_user_permissions()
+    with pytest.raises(ValueError, match="The permission rules in .* cannot be read"):
+        get_user_permissions()
+
+
+def test_a_file_named_like_the_variable_does_not_stand_for_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT", 'permissions: {"bash:*": deny}\nkey: [\n')
+    (tmp_path / "work/PRAISONAI_CONFIG_CONTENT").write_text("no config")
+    apply_user_permissions()
+    with pytest.raises(ValueError, match="cannot be read"):
+        get_user_permissions()
+
+
+@pytest.mark.parametrize("argv", [["acp"], ["serve", "acp"], ["serve", "acp", "--deny", "read:*"]])
+def test_an_ide_server_does_not_start_with_rules_that_cannot_be_read(tmp_path, argv):
+    from typer.testing import CliRunner
+
+    from praisonai_code.cli.app import app, register_commands
+
+    register_commands()
+    _config(tmp_path, "home", '  "bash:*": denny\n')
+    result = CliRunner().invoke(app, argv)
+    assert result.exit_code == 2 and "denny" in result.output
+
+
+def test_a_permissions_file_that_refers_to_itself_is_refused(tmp_path):
+    import typer
+
+    from praisonai_code.cli.commands.run import _parse_permissions
+
+    (tmp_path / "rules.yaml").write_text("&loop [*loop]\n")
+    with pytest.raises(typer.BadParameter, match="must map patterns"):
+        _parse_permissions(None, None, str(tmp_path / "rules.yaml"), None)
+
+
+def test_a_flag_comes_before_the_default_of_the_file(tmp_path):
+    from praisonai_code.cli.commands.run import _parse_permissions
+
+    (tmp_path / "rules.yaml").write_text("default: deny\n")
+    assert list(_parse_permissions(["web:read *"], None, str(tmp_path / "rules.yaml"), None)) == ["web:read *", "*"]
+
+
 @pytest.mark.parametrize("home, project", [
     ("", "agent: x\npermissions: {'bash:*': deny}\n"),
     ("  'read:*': allow\n", "agent: x\npermissions: {'bash:*': deny}\n"),
@@ -1390,6 +1442,10 @@ def test_a_repeated_pattern_in_the_list(tmp_path):
 def test_an_older_core_runs_without_rules_and_not_with_them(tmp_path, monkeypatch):
     import sys
 
+    import typer
+
+    from praisonai_code.cli.features._approval_bridge import check_user_permissions
+
     monkeypatch.setitem(sys.modules, "praisonaiagents.permissions.config_rules", None)
     apply_user_permissions()
     assert not get_user_permissions()
@@ -1397,6 +1453,8 @@ def test_an_older_core_runs_without_rules_and_not_with_them(tmp_path, monkeypatc
     apply_user_permissions()
     with pytest.raises(ImportError):
         get_user_permissions()
+    with pytest.raises(typer.BadParameter):
+        check_user_permissions()
 
 
 @pytest.mark.parametrize("tool", ["copy_file", "move_file"])

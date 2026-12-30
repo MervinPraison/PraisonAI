@@ -50,8 +50,9 @@ def acp_main(
     if allow or deny or permissions or permission_default:
         from praisonai_code.cli.commands.run import _parse_permissions
         from praisonai_code.cli.features._approval_bridge import apply_user_permissions
-        # "json": warnings go to stderr, because stdout carries the protocol
         apply_user_permissions(_parse_permissions(allow, deny, permissions, permission_default), ctx)
+    from praisonai_code.cli.features._approval_bridge import check_user_permissions
+    check_user_permissions()
 
     # Build args for existing handler
     args = [

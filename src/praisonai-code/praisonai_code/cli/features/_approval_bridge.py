@@ -247,12 +247,17 @@ def _opened(folder: Optional[str], sources: tuple, left_out: tuple) -> List[str]
 def _refuse_without_rules(left_out: Dict[str, str]) -> None:
     """Raise for a config that was *left_out* although it has a ``permissions`` section."""
     for source, problem in left_out.items():
-        try:
-            with open(source, "rb") as f:
-                text = f.read()
-        except OSError:
-            text = os.environ.get(source, "").encode("utf-8", "replace")
-        if re.search(rb"""(?m)^[^#\n]*\bpermissions["']?[ \t]*:""", text):
+        text: Optional[bytes] = os.environ.get(source, "").encode("utf-8", "replace")  # the variable with a config in it
+        if not text:
+            try:
+                with open(source, "rb") as f:
+                    text = f.read().replace(b"\0", b"")  # as in UTF-16
+            except FileNotFoundError:
+                pass
+            except OSError:
+                text = None  # nobody can tell whether it has rules
+        if text is None or re.search(
+                rb"""(?m)^[^#\n]*\bpermissions["']?[ \t]*[:=]|^[ \t]*\[[ \t]*["']?permissions["']?[ \t]*[].]""", text):
             from praisonaiagents.permissions.config_rules import PermissionRulesError
             raise PermissionRulesError(f"The permission rules in {source} cannot be read: {problem}")
 
@@ -323,6 +328,19 @@ def apply_user_permissions(flag_rules: Optional[dict] = None, ctx: Optional[Any]
         set_user_permissions(load)
     else:
         ctx.call_on_close(_hold_rules(load))
+
+
+def check_user_permissions() -> None:
+    """End the command now if the rules of the config cannot be read, not when the first agent is built."""
+    try:
+        from praisonaiagents.permissions.user_rules import get_user_permissions
+    except ImportError:  # older core
+        return
+    try:
+        get_user_permissions()
+    except (ImportError, ValueError) as exc:  # ImportError: a core that cannot read the rules
+        import typer
+        raise typer.BadParameter(str(exc)) from exc
 
 
 def mark_served_to_others() -> None:

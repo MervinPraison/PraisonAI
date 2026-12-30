@@ -597,8 +597,12 @@ def _line_of(text: str, entry: Any) -> str:
         nodes = [yaml.compose(text)]
     except yaml.YAMLError:
         return ""
+    seen = set()
     while nodes:
         node = nodes.pop(0)
+        if id(node) in seen:  # a YAML alias may lead back to a node around it
+            continue
+        seen.add(id(node))
         if isinstance(node, yaml.ScalarNode):
             if node.value == str(entry):
                 return f", line {node.start_mark.line + 1}"
@@ -653,6 +657,8 @@ def _parse_permissions(allow: Optional[List[str]], deny: Optional[List[str]], pe
     if deny:
         for pattern in deny:
             config[pattern] = "deny"
+    if "*" in config:
+        config["*"] = config.pop("*")  # the file's default comes after the flags
     
     # Add default pattern if specified
     if default:
@@ -1907,18 +1913,12 @@ def run_main(
         ctx.with_resource(_events_only_on_stdout(output, use_stream_mode=bool(agent)))
 
     # Config and flag permission rules hold on every branch below.
-    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions, check_user_permissions
     flag_rules = _parse_permissions(
         allow, deny, permissions, permission_default,
     )
     apply_user_permissions(flag_rules, ctx)
-    try:  # rules that cannot be read stop the run here, not when the first agent is built
-        from praisonaiagents.permissions.user_rules import get_user_permissions
-        get_user_permissions()
-    except ImportError:  # older core
-        pass
-    except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from exc
+    check_user_permissions()
     # The key of a project's .env counts for the checks below.
     from praisonai_code.cli.legacy.env_security import load_env_after_rules
     load_env_after_rules()
