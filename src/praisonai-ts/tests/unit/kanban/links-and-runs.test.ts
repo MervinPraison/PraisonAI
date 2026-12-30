@@ -174,6 +174,69 @@ describe('failures', () => {
     expect((await board.listEvents())[0]).toMatchObject({ event_type: 'circuit_broken', data: { error: 'x', max_retries: 3 } });
   });
 
+  it.each(['open', 'failed'] as const)('retains a newer reported failure when its attempt is %s', async (outcome) => {
+    const id = await add('a', 'ready');
+    const older = await board.startRun(id);
+    const newer = await board.startRun(id);
+    await board.recordFailure(id);
+    if (outcome === 'failed') await board.closeRun(newer, outcome);
+
+    await board.closeRun(older, 'completed');
+    expect(await board.getTask(id)).toMatchObject({
+      status: 'ready', current_run_id: outcome === 'open' ? newer : null, consecutive_failures: 1,
+    });
+  });
+
+  it('keeps the circuit open while a newer failed attempt is still active', async () => {
+    const id = await add('a', 'ready', { max_retries: 1 });
+    const older = await board.startRun(id);
+    const newer = await board.startRun(id);
+    await board.recordFailure(id);
+
+    await board.closeRun(older, 'completed');
+    expect(await board.getTask(id)).toMatchObject({
+      status: 'blocked', current_run_id: newer, consecutive_failures: 1,
+    });
+    await board.closeRun(newer, 'completed');
+    expect(await board.getTask(id)).toMatchObject({
+      status: 'ready', current_run_id: null, consecutive_failures: 0,
+    });
+  });
+
+  it('counts failures after the latest success when an older attempt completes late', async () => {
+    const id = await add('a', 'ready');
+    const older = await board.startRun(id);
+    const completed = await board.startRun(id);
+    await board.closeRun(completed, 'completed');
+    await board.recordFailure(id);
+
+    await board.closeRun(older, 'completed');
+    expect(await board.getTask(id)).toMatchObject({ consecutive_failures: 1 });
+  });
+
+  it('unblocks a circuit break when the same attempt succeeds', async () => {
+    const id = await add('a', 'ready', { max_retries: 1 });
+    const run = await board.startRun(id);
+    await board.recordFailure(id);
+    await board.closeRun(run, 'completed');
+
+    expect(await board.getTask(id)).toMatchObject({ status: 'ready', consecutive_failures: 0 });
+    expect((await board.listEvents()).filter(({ event_type }) => event_type === 'moved')).toMatchObject([
+      { data: { old_status: 'blocked', new_status: 'ready', reason: 'stale_circuit_break_reconciled' } },
+    ]);
+  });
+
+  it.each(['manual', 'dependency'] as const)('does not unblock a task with a %s block', async (kind) => {
+    const id = await add('a', 'ready', { max_retries: 1 });
+    const run = await board.startRun(id);
+    if (kind === 'manual') await board.moveTask(id, 'blocked');
+    await board.recordFailure(id);
+    if (kind === 'dependency') await board.linkTasks(await add('unfinished parent'), id);
+
+    await board.closeRun(run, 'completed');
+    expect(await board.getTask(id)).toMatchObject({ status: 'blocked', consecutive_failures: 0 });
+  });
+
   it('use the limit of the task, and leave one that is finished', async () => {
     const [strict, finished] = [await add('a', 'running', { max_retries: 1 }), await add('b', 'done')];
     expect([await board.recordFailure(strict), await board.recordFailure(finished)]).toEqual([true, false]);
@@ -201,4 +264,21 @@ result = [comments, run["profile"], board.get_task("${child}").status, other]`);
   expect(await board.getTask(parent)).toMatchObject({ consecutive_failures: 0, current_run_id: null });
   expect(await board.closeRun(seen[3], 'failed')).toMatchObject({ profile: 'py', outcome: 'failed' });
   expect(await board.getTask(child)).toMatchObject({ consecutive_failures: 1 });
+});
+
+(hasPython ? it : it.skip)('reconciles Python failure events and writes the same circuit-break event history', async () => {
+  const id = await add('a', 'ready', { max_retries: 1 });
+  const older = await board.startRun(id);
+  const newer = inPython(file, `
+run = board.start_run("${id}", "py")
+board.record_failure("${id}", run_id=run)
+result = run`);
+
+  await board.closeRun(older, 'completed');
+  expect(await board.getTask(id)).toMatchObject({
+    status: 'blocked', current_run_id: newer, consecutive_failures: 1,
+  });
+  await board.closeRun(newer, 'completed');
+  const task = inPython(file, `result = board.get_task("${id}").to_dict()`);
+  expect(task).toMatchObject({ status: 'ready', current_run_id: null, consecutive_failures: 0 });
 });

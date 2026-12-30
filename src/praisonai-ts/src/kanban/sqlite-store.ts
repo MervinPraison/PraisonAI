@@ -222,6 +222,55 @@ function insertRun(db: SqliteConnection, taskId: string, profile = ''): number {
   return id;
 }
 
+/** Determine what put the task in its current blocked state, including events written by Python. */
+function wasCircuitBroken(db: SqliteConnection, taskId: string, started?: number): boolean {
+  const history = db.prepare(`SELECT rowid, event_type, data FROM task_events WHERE task_id = ?
+    AND event_type IN ('circuit_broken', 'created', 'updated', 'moved', 'promoted', 'claimed', 'reclaimed')
+    ORDER BY rowid DESC`).all(taskId);
+  let circuitBreak: number | undefined;
+  for (const { rowid, event_type, data } of history) {
+    if (event_type === 'circuit_broken') {
+      circuitBreak = rowid;
+      continue; // repeated failures can log another event while already blocked
+    }
+    if (event_type === 'created' || event_type === 'updated' || event_type === 'moved') {
+      const status = readObject(data)[event_type === 'moved' ? 'new_status' : 'status'];
+      if (status === undefined) continue; // an edit that did not change status
+      if (status === 'blocked') return false;
+    }
+    return circuitBreak !== undefined && (started === undefined || circuitBreak > started);
+  }
+  return false;
+}
+
+const maxRetries = ({ max_retries }: KanbanTask) => max_retries && max_retries > 0 ? max_retries : DEFAULT_MAX_RETRIES;
+
+function reconcileCompletedRun(db: SqliteConnection, taskId: string, runId: number, now: string): void {
+  if (db.prepare("SELECT 1 FROM task_runs WHERE task_id = ? AND id > ? AND outcome = 'completed'").get(taskId, runId)) return;
+
+  const started = db.prepare(`SELECT rowid FROM task_events WHERE task_id = ? AND event_type = 'run_started'
+    AND CASE WHEN json_valid(data) THEN json_extract(data, '$.run_id') END = ? ORDER BY rowid DESC LIMIT 1`).get(taskId, runId)?.rowid;
+  // Failure events count even before a run's result is saved. For events without a run ID, use their order.
+  const newerFailures = started === undefined
+    ? db.prepare(`SELECT COUNT(*) AS count FROM task_runs WHERE task_id = ? AND id > ?
+      AND outcome IN ('failed', 'crashed', 'gave_up')`).get(taskId, runId).count
+    : db.prepare(`SELECT COUNT(*) AS count FROM task_events WHERE task_id = ? AND rowid > ?
+      AND event_type IN ('failure_recorded', 'circuit_broken')
+      AND CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.run_id') > ?, 1) ELSE 0 END`)
+        .get(taskId, started, runId).count;
+
+  const task = taskOf(db, taskId);
+  const remaining = Math.min(task.consecutive_failures, newerFailures);
+  if (remaining === task.consecutive_failures) return;
+
+  change(db, 'UPDATE tasks SET consecutive_failures = ?, updated_at = ? WHERE id = ?', remaining, now, taskId);
+  if (task.status === 'blocked' && task.current_run_id === null && remaining < maxRetries(task)
+    && wasCircuitBroken(db, taskId, started)
+    && !db.prepare(`SELECT 1 FROM tasks WHERE id = ? AND ${WAITS_FOR_PARENT}`).get(taskId)) {
+    setStatus(db, taskId, 'ready', 'moved', { reason: 'stale_circuit_break_reconciled' });
+  }
+}
+
 function finishRun(db: SqliteConnection, id: number, outcome: KanbanRunOutcome, { summary, metadata, error }: KanbanRunResult = {}): KanbanRun | undefined {
   if (!KANBAN_RUN_OUTCOMES.includes(outcome)) throw new Error(`Unknown outcome "${outcome}". Use one of: ${KANBAN_RUN_OUTCOMES.join(', ')}`);
   const read = () => db.prepare('SELECT * FROM task_runs WHERE id = ?').get(id);
@@ -232,11 +281,7 @@ function finishRun(db: SqliteConnection, id: number, outcome: KanbanRunOutcome, 
   change(db, 'UPDATE task_runs SET outcome = ?, summary = ?, metadata = ?, error = ?, ended_at = ? WHERE id = ?',
     outcome, summary ?? run.summary ?? '', metadata ? JSON.stringify(metadata) : run.metadata ?? '{}', error ?? run.error ?? '', now, id);
   change(db, 'UPDATE tasks SET current_run_id = NULL, updated_at = ? WHERE id = ? AND current_run_id = ?', now, run.task_id, id);
-  if (outcome === 'completed') {
-    // Failures of later attempts still count.
-    change(db, `UPDATE tasks SET consecutive_failures = MIN(COALESCE(consecutive_failures, 0),
-      (SELECT COUNT(*) FROM task_runs WHERE task_id = tasks.id AND id > ? AND outcome IN ('failed', 'crashed', 'gave_up'))) WHERE id = ?`, id, run.task_id);
-  }
+  if (outcome === 'completed') reconcileCompletedRun(db, run.task_id, id, now);
   log(db, run.task_id, 'run_closed', { run_id: id, outcome });
   return readRun(read());
 }
@@ -586,7 +631,7 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
       const task = taskOf(db, id);
       if (task.status === 'done' || task.status === 'archived') return false;
       const consecutive_failures = task.consecutive_failures + 1;
-      const max_retries = task.max_retries && task.max_retries > 0 ? task.max_retries : DEFAULT_MAX_RETRIES;
+      const max_retries = maxRetries(task);
       const blocked = consecutive_failures >= max_retries;
       change(db, `UPDATE tasks SET consecutive_failures = ?, updated_at = ?, version = version + 1${blocked ? `, status = 'blocked', ${NO_CLAIM}` : ''} WHERE id = ?`,
         consecutive_failures, timeText(), id);
