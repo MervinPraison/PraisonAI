@@ -163,6 +163,37 @@ def test_filters_without_an_agent_run_the_first_agent():
     assert gateway._channel_routes(settings) == {"default": "helper"}
 
 
+def test_routing_without_a_default_runs_its_agent():
+    loaded = _load({**_webhook(), "routing": {"dm": "triage"}})["channels"]["github"]
+    assert WebSocketGateway(port=0)._channel_routes(loaded)["default"] == "triage"
+
+
+def test_the_platform_is_read_without_its_spaces():
+    channel = _webhook(platform=" WeBhOoK ")
+    del channel["type"]
+    assert _load(channel)["channels"]["github"]["platform"] == "webhook"
+
+
+def test_a_number_is_a_group_too():
+    config = _config(_webhook())
+    config["access_groups"] = {"team": 777, "ops": [1, "two"]}
+    config["channels"]["github"]["allowed_users"] = ["group:team", "group:ops"]
+    loaded = WebSocketGateway.load_gateway_config(config)["channels"]["github"]
+    assert loaded["allowed_users"] == ["777", "1", "two"]
+
+
+@pytest.mark.parametrize("name", ["type", "platform"])
+def test_a_typed_config_reads_the_variable_of_the_platform(monkeypatch, name):
+    from praisonaiagents.gateway.config import MultiChannelGatewayConfig
+
+    monkeypatch.setenv("CHANNEL_TYPE", "webhook")
+    channel = _webhook()
+    del channel["type"]
+    channel[name] = "${CHANNEL_TYPE}"
+    typed = MultiChannelGatewayConfig.from_dict(_config(channel))
+    assert WebSocketGateway.load_gateway_config(typed)["channels"]["github"]["platform"] == "webhook"
+
+
 def test_a_typed_config_keeps_the_list():
     from praisonaiagents.gateway.config import MultiChannelGatewayConfig
 
@@ -192,6 +223,28 @@ async def test_the_preflight_knows_a_webhook_channel(monkeypatch, verify, insecu
     result = (await probe_channels({"github": _webhook(verify=verify)}))["github"]
     assert (result.ok, result.platform) == (ok, "webhook")
     assert ok or "secret" in result.error
+
+
+async def test_an_unset_variable_is_no_secret(monkeypatch):
+    from praisonai_bot.bots.webhook import WebhookBot
+
+    monkeypatch.delenv("PRAISONAI_INSECURE_WEBHOOKS", raising=False)
+    assert not (await WebhookBot(verify=_verify("${NOT_SET_ANYWHERE}")).probe()).ok
+
+
+def test_deep_status_names_the_queue_of_the_webhook(monkeypatch, tmp_path):
+    import yaml
+    from typer.testing import CliRunner
+
+    from praisonai_bot.cli.commands import gateway
+    from praisonai_bot.daemon import launchd
+
+    monkeypatch.setenv("CHANNEL_TYPE", "webhook")
+    monkeypatch.setattr(launchd, "get_logs", lambda lines: "")
+    path = tmp_path / "gateway.yaml"
+    path.write_text(yaml.safe_dump(_config(_webhook(type="${CHANNEL_TYPE}"))))
+    result = CliRunner().invoke(gateway.app, ["status", "--deep", "--config", str(path)])
+    assert "/webhook/inbound_dlq.sqlite" in result.output.replace("\n", ""), result.output
 
 
 def test_an_edit_keeps_the_webhook_type(tmp_path):

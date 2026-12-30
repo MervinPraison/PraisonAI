@@ -1477,12 +1477,13 @@ def _typed_config_to_mapping(cfg: MultiChannelGatewayConfig) -> Dict[str, Any]:
     Do not use ``to_dict()`` here: it masks secrets.
     """
     from praisonai_bot.bots._channel_access import channel_platform
+    from praisonai_bot.gateway.preflight import resolve_env_token
 
     agents = dict(cfg.agents or {})
     channels: Dict[str, Any] = {}
     for name, ch in (cfg.channels or {}).items():
         entry = dict(ch.metadata or {})
-        entry["platform"] = channel_platform(ch.channel_type or name, entry)
+        entry["platform"] = channel_platform(resolve_env_token(ch.channel_type) or name, entry, resolve_env_token)
         # A webhook channel takes a list of event filters.
         routes = list(ch.routes) if isinstance(ch.routes, list) else dict(
             ch.routes or {"default": "default"})
@@ -11442,7 +11443,9 @@ class WebSocketGateway:
                 if isinstance(existing, dict):
                     merged[name] = {**validated_fields, **existing}
                     for key, val in validated_fields.items():
-                        if existing.get(key) in (None, "") or key in ("unknown_user_policy", "mode"):
+                        if existing.get(key) in (None, "") or key in (
+                            "unknown_user_policy", "mode", "platform"
+                        ):
                             merged[name][key] = val
                         # A resolved secret string always wins over a raw
                         # secret-reference dict so adapters get the value.
@@ -12096,6 +12099,11 @@ class WebSocketGateway:
         if isinstance(routes, list):
             named = [r["agent"] for r in routes if isinstance(r, dict) and r.get("agent")]
             return {"default": named[0]} if named else None
+        if isinstance(routes, dict) and routes and "default" not in routes:
+            from praisonai_bot.bots._channel_access import channel_platform
+
+            if channel_platform("", ch_cfg) == "webhook":
+                return {**routes, "default": next(iter(routes.values()))}
         return routes
 
     def _channel_routes(self, ch_cfg: Dict[str, Any]) -> Dict[str, str]:
