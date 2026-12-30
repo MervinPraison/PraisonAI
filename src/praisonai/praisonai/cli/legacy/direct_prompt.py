@@ -983,15 +983,23 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
             # available — not just the first stdio server.
             mcp_command = getattr(self.args, 'mcp', None)
             mcp_servers = getattr(self.args, 'mcp_servers', None) or []
+            if mcp_servers and not getattr(self.args, 'no_tools', False):
+                # The default tools loaded above already hold the tools of these
+                # servers; connecting again would register them twice.
+                from praisonai_code.cli.features.interactive_tools import configured_mcp_servers
+                connected = configured_mcp_servers()
+                mcp_servers = [server for server in mcp_servers if server not in connected]
             if mcp_command or mcp_servers:
                 # Single source of truth for MCP tool aggregation, shared
                 # with the actions-mode run path (commands/run.py).
                 from ..commands.run import _build_mcp_tools
+                current_tools = agent_config.get('tools', [])
                 aggregated_mcp_tools = _build_mcp_tools(
                     mcp_command,
                     getattr(self.args, 'mcp_env', None),
                     mcp_servers,
                     verbose=getattr(self.args, 'verbose', False),
+                    existing_tools=current_tools if isinstance(current_tools, list) else None,
                 )
                 if aggregated_mcp_tools:
                     existing_tools = agent_config.get('tools', [])

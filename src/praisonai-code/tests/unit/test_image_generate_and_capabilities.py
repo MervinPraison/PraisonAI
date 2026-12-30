@@ -88,3 +88,36 @@ def test_capabilities_images_generate_omits_quality_when_unspecified(monkeypatch
     assert rc == 0
     assert captured["model"] == "gpt-image-2.5-flare"
     assert "quality" not in captured
+
+
+@pytest.mark.parametrize("model, accepted", [
+    (None, True), ("openai/gpt-image-2.6-flare", True), ("gpt-image-3", True),
+    ("dall-e-3", False), ("openai/gpt-image-1", False), ("gpt-6-luna", False),
+])
+def test_image_command_refuses_ended_models_and_takes_new_ones(monkeypatch, model, accepted):
+    import praisonaiagents
+    from praisonai_code.cli.features.image import ImageGenerateHandler
+
+    asked = []
+
+    class FakeImageAgent:
+        def __init__(self, **kwargs):
+            asked.append(kwargs)
+
+        def chat(self, *args, **kwargs):
+            return {"data": []}
+
+        generate_image = generate = start = chat
+
+    monkeypatch.setattr(praisonaiagents, "ImageAgent", FakeImageAgent, raising=False)
+    result = ImageGenerateHandler().generate_image("a cat", llm=model)
+    assert bool(asked) is accepted
+    assert ("Invalid model" in str(result)) is not accepted
+
+
+def test_short_model_list_offers_no_retiring_openai_model(monkeypatch):
+    import inspect
+
+    from praisonai_code.cli.commands import models
+
+    assert "gpt-4o" not in inspect.getsource(models)

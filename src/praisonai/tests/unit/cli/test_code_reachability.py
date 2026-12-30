@@ -147,6 +147,7 @@ def test_mcp_builder_is_reused_from_run_py():
 
 def test_mcp_tools_load_without_servers_configured(tmp_path, monkeypatch):
     """No MCP config must mean zero tools, not an exception."""
+    monkeypatch.setenv("PRAISONAI_CONFIG_CONTENT", "{}")  # not the servers of whoever runs this
     it = pytest.importorskip("praisonai_code.cli.features.interactive_tools")
     monkeypatch.chdir(tmp_path)
     tools = it._load_mcp_tools()
@@ -252,15 +253,18 @@ def test_local_mcp_server_is_not_started_without_trust(tmp_path, monkeypatch):
     )
 
 
-def test_mcp_config_resolves_from_selected_workspace(monkeypatch):
+def test_mcp_config_resolves_from_selected_workspace(monkeypatch, tmp_path):
     """MCP config must be read from the workspace, not the process cwd."""
-    import inspect
-
     it = pytest.importorskip("praisonai_code.cli.features.interactive_tools")
-    src = inspect.getsource(it._load_mcp_tools)
-    # The resolver call must be workspace-aware, not a bare resolve_config().
-    assert "PRAISONAI_WORKSPACE" in src
-    assert "resolve_config(cwd=" in src
+    asked = []
+    monkeypatch.setattr("praisonai_code.cli.configuration.resolver.resolve_config",
+                        lambda cwd=None, **kwargs: asked.append(cwd))
+    monkeypatch.delenv("PRAISON_WORKSPACE", raising=False)
+    monkeypatch.setenv("PRAISONAI_WORKSPACE", str(tmp_path))
+    assert it._load_mcp_tools() == {}
+    monkeypatch.delenv("PRAISONAI_WORKSPACE")
+    assert it._load_mcp_tools() == {}
+    assert asked == [tmp_path, None]
 
 
 # ---------------------------------------------------------------------------

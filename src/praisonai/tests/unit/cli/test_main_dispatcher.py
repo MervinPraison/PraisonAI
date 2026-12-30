@@ -931,6 +931,8 @@ class TestPromptFileRouting(unittest.TestCase):
         ["--model", "x"],
         ["--model=x"],
         ["--max-tokens", "5"],
+        ["--mcp", "python server.py"],
+        ["--mcp-env", "KEY=value"],
         ["--memory"],
         ["--no-rules"],
         ["--stream"],

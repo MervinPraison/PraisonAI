@@ -27,11 +27,11 @@ DEFAULT_VISION_MODEL = "openai/gpt-6-luna"
 
 # Default image generation models
 DEFAULT_IMAGE_GEN_MODEL = "gpt-image-2.5-flare"
-SUPPORTED_IMAGE_GEN_MODELS = [
-    'gpt-image-2.5-flare', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst',
-    'gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5',
-    'chatgpt-image-latest', 'dall-e-2', 'dall-e-3'
-]
+SUPPORTED_IMAGE_GEN_MODELS = ['gpt-image-2.5-flare', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst']
+# Switched off by OpenAI in 2026.
+_ENDED_IMAGE_GEN_MODELS = {
+    'gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5', 'chatgpt-image-latest', 'dall-e-2', 'dall-e-3'
+}
 
 
 def _resolve_image_gen_model(model: str) -> str:
@@ -297,7 +297,8 @@ class ImageGenerateHandler(FlagHandler):
         
         # Validate model is supported for generation (accept optional openai/ prefix)
         bare_model = model.split("/", 1)[1] if model.startswith("openai/") else model
-        if bare_model not in SUPPORTED_IMAGE_GEN_MODELS:
+        # A later ``gpt-image-*`` needs no entry here: OpenAI refuses a name that it does not have.
+        if bare_model in _ENDED_IMAGE_GEN_MODELS or not bare_model.startswith('gpt-image-'):
             return {
                 "error": f"Invalid model: '{model}'. Supported image generation models: {', '.join(SUPPORTED_IMAGE_GEN_MODELS)}"
             }
