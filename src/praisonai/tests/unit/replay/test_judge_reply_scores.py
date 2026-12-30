@@ -92,6 +92,13 @@ def test_chunked_and_tool_scores_are_read(tmp_path):
     assert tool.issues == []
 
 
+def test_an_older_sdk_reads_plain_numbers_only(tmp_path, monkeypatch):
+    # praisonaiagents 1.12.0 would read 80/100 as 10.
+    monkeypatch.delattr("praisonaiagents.eval.grader.parse_score_value")
+    report = _judge("TASK_SCORE: 80/100\n**CONTEXT_SCORE:** 2\nQUALITY_SCORE: 8.5", tmp_path)
+    assert _scores(report.agent_scores[0])[:3] == [5.0, 2.0, 8.5]
+
+
 @pytest.mark.parametrize("reply, expected", [
     ("SCORE: 45/100", 4.5), ("**SCORE:** 4 out of 5", 8.0),
     ("SCORE: 8", 8.0), ("SCORE:\n8.5", 8.5), ("SCORE: 8-9", 8.0),

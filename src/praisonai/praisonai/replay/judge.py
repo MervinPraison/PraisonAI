@@ -57,10 +57,20 @@ _JUDGE_FIELD = re.compile(
 )
 
 
+def _read_score(value: str) -> Optional[float]:
+    """Read a 1-10 score, or return None when it cannot be read."""
+    try:
+        from praisonaiagents.eval.grader import parse_score_value
+    except ImportError:  # praisonaiagents 1.12.0 and older: plain numbers only
+        try:
+            return max(1.0, min(10.0, float(value.strip(' \t*_`'))))
+        except ValueError:
+            return None
+    return parse_score_value(value)
+
+
 def _plain_fields(response_text: str) -> str:
     """Rewrite decorated fields (``**TASK_SCORE:** 8/10``) as the plain ``TASK_SCORE: 8.0``."""
-    from praisonaiagents.eval.grader import _parse_score_value
-
     lines = []
     in_suggestions = False
     for line in response_text.strip().split('\n'):
@@ -70,7 +80,7 @@ def _plain_fields(response_text: str) -> str:
             decoration, name, value = field.groups()
             in_suggestions = in_suggestions or name == 'SUGGESTIONS'
             if name.endswith('_SCORE'):
-                score = _parse_score_value(value)
+                score = _read_score(value)
                 line = f"{name}: {'' if score is None else score}"
             elif decoration.strip():
                 line = f"{name}: {value.strip().strip('*_`').strip()}"
@@ -636,11 +646,10 @@ class ChunkedEvaluator:
     def _extract_score(self, response_text: str) -> float:
         """Extract score from LLM response."""
         import re
-        from praisonaiagents.eval.grader import _parse_score_value
         
         # Look for SCORE: pattern
         for value in re.findall(r'SCORE:[\s*_`]*(.*)', response_text):
-            score = _parse_score_value(value)
+            score = _read_score(value)
             if score is not None:
                 return score
         
