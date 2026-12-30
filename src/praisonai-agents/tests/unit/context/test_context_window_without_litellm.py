@@ -68,7 +68,6 @@ def test_limits_match_litellm_data_without_importing_it(monkeypatch, model, expe
     monkeypatch.delitem(sys.modules, "litellm", raising=False)
     if importlib.util.find_spec("litellm") is None:
         pytest.skip("litellm not installed; static table is the only source")
-    budgeter._bundled_model_cost.cache_clear()  # an earlier test may have stood in for litellm
     # litellm is installed, so its bundled data must load; an empty dict here
     # means the file lookup broke and lookups silently fell back to the table.
     assert budgeter._bundled_model_cost(), "litellm installed but bundled model data did not load"
