@@ -6277,7 +6277,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 if execute_tool_fn and not follow_tool_calls:
                                     follow_tool_calls = self._recover_text_tool_calls(follow_content, formatted_tools)
                                     if follow_tool_calls:
-                                        follow_prose = None  # the text is the call, not an answer
+                                        from .adapters import _text_without_tool_calls
+                                        follow_prose = _text_without_tool_calls(follow_content)
 
                                 # Terminal turn: no further tool calls. Yield the
                                 # final answer and stop.
@@ -6541,7 +6542,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if execute_tool_fn and not tool_calls:
                             tool_calls = self._recover_text_tool_calls(content, formatted_tools)
                             if tool_calls:
-                                prose = None  # the text is the call, not an answer
+                                from .adapters import _text_without_tool_calls
+                                prose = _text_without_tool_calls(content)
 
                         if not tool_calls or not execute_tool_fn:
                             # Nothing to dispatch: emit whatever prose we have.

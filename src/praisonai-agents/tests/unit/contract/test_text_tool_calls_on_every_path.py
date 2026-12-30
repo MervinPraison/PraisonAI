@@ -68,7 +68,7 @@ def test_a_second_call_after_a_tool_result_runs_too(stub, monkeypatch, ran, weat
 
     def reply(request):
         cities = ["Paris", "Rome"][sum("sunny" in str(m.get("content")) for m in request["messages"]):]
-        call = '<tool_call>{"name": "weather", "arguments": {"city": "%s"}}</tool_call>'
+        call = 'Next city. <tool_call>{"name": "weather", "arguments": {"city": "%s"}}</tool_call> One moment.'
         return {"role": "assistant", "content": call % cities[0] if cities else "hello"}, "stop"
 
     monkeypatch.setattr(contract, "_chat_reply", reply)
@@ -76,4 +76,18 @@ def test_a_second_call_after_a_tool_result_runs_too(stub, monkeypatch, ran, weat
     answer = _turn(_agent("litellm_chat", stub, llm="openai/local-model", tools=[weather]), mode, **options)
     assert ran == ["Paris", "Rome"]
     assert answer.endswith("hello") and "Rome" not in answer
+    if mode == "stream":  # the text around the call reaches the caller
+        assert answer.endswith("Next city.  One moment.hello")
     assert len(REQUESTS) == 3
+
+
+@pytest.mark.parametrize("text, rest", [
+    ('{"name": "weather", "arguments": {}}', ""),
+    ('A <tool_call>{"name": "weather"}</tool_call> B <function=weather>{}</function> C', "A  B  C"),
+    ('Thought: look.\nAction: weather\nAction Input: {"city": "Rome"}\nDone.', "Thought: look.\n\nDone."),
+    ('See\n```\n<tool_call>{"name": "x"}</tool_call>\n```\n<|python_tag|>{"name": "weather", "parameters": {}}',
+     'See\n```\n<tool_call>{"name": "x"}</tool_call>\n```'),
+])
+def test_the_text_around_a_recovered_call(text, rest):
+    from praisonaiagents.llm.adapters import _text_without_tool_calls
+    assert _text_without_tool_calls(text) == rest
