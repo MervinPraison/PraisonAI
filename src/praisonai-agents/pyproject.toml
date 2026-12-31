@@ -72,13 +72,13 @@ parallel-search = [
 
 
 memory = [
-    "chromadb>=1.0.0",
+    "chromadb>=1.0.9",
     "litellm>=1.101.0,<1.114",  # litellm imports mcp>=2 types only in its own MCP client and proxy, which PraisonAI does not use
 ]
 
 knowledge = [
     "mem0ai>=0.1.0",
-    "chromadb>=1.0.0",
+    "chromadb>=1.0.9",
     "markitdown[all]>=0.1.0",
     # markitdown[all] pulls pandas unpinned; without a floor pip 26.3 backtracks
     # to the pandas 1.4.4 sdist, whose setup.py needs the removed pkg_resources.
@@ -89,7 +89,7 @@ knowledge = [
 # Graph memory support (includes Mem0 with graph capabilities)
 graph = [
     "mem0ai[graph]>=0.1.0,<2",  # mem0ai 2 has no graph store
-    "chromadb>=1.0.0"
+    "chromadb>=1.0.9"
 ]
 
 # Add LLM dependencies
