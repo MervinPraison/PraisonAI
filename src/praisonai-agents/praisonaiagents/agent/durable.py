@@ -331,11 +331,15 @@ class DurableRunContext:
         """
         if not tool_call_id:
             return None
+        sent_id = str(tool_call_id)
+        fingerprint = self._fingerprint(function_name, arguments)
         with self._lock:
-            entry = self._journalled_results.get(str(tool_call_id))
-            if entry is None or entry[0] != self._fingerprint(function_name, arguments):
-                return None
-            return self._journalled_results.pop(str(tool_call_id))
+            for key, entry in self._journalled_results.items():
+                # A later call under a reused id was journalled as "<id>-<seq>".
+                reused = key.startswith(f"{sent_id}-") and key[len(sent_id) + 1:].isdigit()
+                if (key == sent_id or reused) and entry[0] == fingerprint:
+                    return self._journalled_results.pop(key)
+        return None
 
     def _is_inflight_call(
         self,

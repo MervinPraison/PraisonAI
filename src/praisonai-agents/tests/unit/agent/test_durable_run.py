@@ -1272,6 +1272,12 @@ def test_a_reused_tool_call_id_runs_the_second_tool(mode):
     assert _call(resumed, mode, ran, "book_flight", {}, "call_0") == "book_flight 1"
     assert len(ran) == 4
     assert _call(resumed, mode, ran, "book_flight", {}, "call_0") == "book_flight 5"
+
+    # A later call under the reused id was journalled under another id, and is
+    # still not booked twice.
+    again = DurableRunContext(journal, "run-1", replaying=True)
+    assert _call(again, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 2"
+    assert len(ran) == 5
     journal.close()
 
 
