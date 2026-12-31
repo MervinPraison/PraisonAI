@@ -241,7 +241,9 @@ def _register_builtin_knowledge_stores(registry: StoreRegistry):
         return MongoDBVectorKnowledgeStore(url=url, **kwargs)
     
     def _couchbase(url=None, **kwargs):
-        kwargs.pop("url", None)  # Couchbase doesn't use url parameter
+        kwargs.pop("url", None)
+        if url is not None and "connection_string" not in kwargs:
+            kwargs["connection_string"] = url
         from .knowledge.couchbase import CouchbaseKnowledgeStore
         return CouchbaseKnowledgeStore(**kwargs)
     
