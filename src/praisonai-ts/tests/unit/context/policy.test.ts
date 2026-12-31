@@ -663,3 +663,8 @@ describe('computeContextBudget routing (Python: test_policy_routing_logic)', () 
     expect(isContextCompactionPolicy(custom)).toBe(true);
   });
 });
+
+it('the picture model of a Gemini version does not get the size of its family', () => {
+  expect(getModelLimit('gemini/gemini-2.5-flash-image')).toBe(32768);
+  expect(getModelLimit('gemini/gemini-2.5-flash')).toBe(1048576);
+});

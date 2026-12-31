@@ -90,6 +90,21 @@ describe('a picture that a tool returns', () => {
     expect(shownIn(server.requests[1])).toEqual([png()]);
   });
 
+  it.each([
+    ['audio', { type: 'audio', data: 'AAAA', mimeType: 'audio/wav' }],
+    ['audio without a type of data', { type: 'audio', data: 'AAAA' }],
+    ['another kind with a type of data', { type: 'blob', data: 'AAAA', mediaType: 'application/pdf' }],
+  ])('does not put the data of %s beside it into the text', async (_, other) => {
+    await agentWith(() => [shot(), other], once()).chat('go');
+    expect(server.requests[1].toolMessages[0].content).toBe('[image: image/png]\n[image: not shown]');
+  });
+
+  it('stays when a part beside it cannot be written as JSON', async () => {
+    await agentWith(() => [shot(), { data: 'ok', count: BigInt(1) }], once()).chat('go');
+    expect(server.requests[1].toolMessages[0].content).toBe('[image: image/png]\n[not shown]');
+    expect(shownIn(server.requests[1])).toEqual([png()]);
+  });
+
   it('is only named when no model takes it', async () => {
     const big = 'iVBOR'.padEnd(5_000_000, 'A');
     await agentWith(() => [{ type: 'image', data: 'AAAA', mimeType: 'image/tiff' }, { type: 'image', data: big, mimeType: 'image/png' }], once()).chat('go');
@@ -175,6 +190,31 @@ describe('a model that cannot read pictures', () => {
     expect(warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'))).toHaveLength(1);
   });
 
+  it('goes by the model that a tool has switched to', async () => {
+    const agent: Agent = agentWith(() => { agent.switchModel('gpt-4o'); return shot(); }, blind(400));
+    expect(await agent.chat('go')).toBe('I cannot see it.');
+    expect(server.requests.map((r) => shownIn(r).length)).toEqual([0, 1, 0, 0]);
+  });
+
+  it('keeps a key that the provider quotes out of the warning', async () => {
+    const quoting: ModelScript = ({ rawBody }, index) => (rawBody.includes('iVBOR')
+      ? { status: 400, error: { message: 'bad image for key sk-abcdefghijklmnopqrstuvwx' } }
+      : index ? { text: 'I cannot see it.' } : { tools: [{ name: 'look', args: {} }] });
+    await agentWith(() => shot(), quoting).chat('go');
+    const logged = warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'));
+    expect(logged).toHaveLength(1);
+    expect(logged.map((call) => call.map((one: unknown) => (one instanceof Error ? one.message : String(one))).join(' ')).join()).not.toContain('sk-abcdefghijklmnop');
+  });
+
+  it('is sent once when a tool both adds it and returns it', async () => {
+    const both = tool({
+      name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+      execute: async (_: any, context?: any) => { context?.addPicture?.(shot()); return shot(); },
+    });
+    await agentWith(() => null, once(), { tools: [both] }).chat('go');
+    expect(shownIn(server.requests[1])).toEqual([png()]);
+  });
+
   it('gets the request without them: nothing stands after the tool results', async () => {
     const strict: ModelScript = (request, index) => {
       const after = request.messages.some((m: any, i: number) => m.role === 'user' && request.messages[i - 1]?.role === 'tool');
@@ -201,6 +241,11 @@ describe('a model that cannot read pictures', () => {
     expect(shownIn(server.requests[server.requests.length - 1])).not.toEqual([]);
   });
 
+  it('is told that the picture it was promised is not shown', async () => {
+    await agentWith(() => shot(), blind(400)).chat('go');
+    expect(server.requests[server.requests.length - 1].toolMessages[0].content).toBe('[image: image/png, not shown]');
+  });
+
   it('gets the text from a server that says so with status 500', async () => {
     expect(await agentWith(() => shot(), blind(500)).chat('go')).toBe('I cannot see it.');
   });
@@ -213,10 +258,13 @@ describe('a model that cannot read pictures', () => {
   });
 
   it('is made shorter first when it is too long, and keeps its pictures', async () => {
-    let asked = 0;
     const tooLong = { status: 400, error: { message: "This model's maximum context length is exceeded", code: 'context_length_exceeded' } };
-    const script = [{ text: 'a'.repeat(4000) }, { tools: [{ name: 'look', args: {} }] }, tooLong, { text: 'I see it.' }];
-    const agent = agentWith(() => shot(), () => script[asked++]);
+    // With the picture, the request is taken only without the long first question.
+    const agent = agentWith(() => shot(), ({ messages, rawBody }) => {
+      if (!messages.some((m: any) => m.content === 'go')) return { text: 'a'.repeat(4000) };
+      if (!rawBody.includes('iVBOR')) return { tools: [{ name: 'look', args: {} }] };
+      return rawBody.includes('b'.repeat(4000)) ? tooLong : { text: 'I see it.' };
+    });
     await agent.chat('b'.repeat(4000));
     expect(await agent.chat('go')).toBe('I see it.');
     expect(shownIn(server.requests[server.requests.length - 1])).toEqual([png()]);
@@ -351,3 +399,52 @@ it('calls a jpg a jpeg, which providers know', () => {
   expect(found?.pictures[0].url.startsWith('data:image/jpeg;base64,')).toBe(true);
 });
 
+it('keeps an object that only has a field called data', () => {
+  const found = splitToolResult([shot(), { id: 1, data: 'measured width=10' }]);
+  expect(found?.text).toBe('[image: image/png]\n{"id":1,"data":"measured width=10"}');
+});
+
+it('shows only the pictures of the attempt of a tool that succeeded, with its own retryPolicy', async () => {
+  let attempt = 0;
+  const look = tool({
+    name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+    retryPolicy: { maxAttempts: 2, initialDelayMs: 1, retryOn: ['unknown'] },
+    execute: async (_args: unknown, context) => {
+      context?.addPicture?.(shot(attempt) as { type: 'image'; data: string });
+      if (!attempt++) throw new Error('not yet');
+      return 'text';
+    },
+  });
+  await agentWith(() => 1, once(), { tools: [look] }).chat('go');
+  expect(attempt).toBe(2);
+  expect(shownIn(server.requests[1])).toEqual([png(1)]);
+});
+
+it.each([
+  ['refuses', () => ({ success: false, error: 'not allowed' })],
+  ['changes', () => ({ success: true, result: 'redacted' })],
+])('shows no picture of a result that an output guardrail %s', async (_what, check) => {
+  const look = tool({
+    name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+    outputGuardrails: check,
+    execute: async (_args: unknown, context) => {
+      context?.addPicture?.(shot() as { type: 'image'; data: string });
+      return 'text';
+    },
+  });
+  await agentWith(() => 1, once(), { tools: [look] }).chat('go');
+  expect(shownIn(server.requests[1])).toEqual([]);
+});
+
+it('shows the picture of a result that an output guardrail approves', async () => {
+  const look = tool({
+    name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+    outputGuardrails: () => true,
+    execute: async (_args: unknown, context) => {
+      context?.addPicture?.(shot() as { type: 'image'; data: string });
+      return 'text';
+    },
+  });
+  await agentWith(() => 1, once(), { tools: [look] }).chat('go');
+  expect(shownIn(server.requests[1])).toEqual([png()]);
+});

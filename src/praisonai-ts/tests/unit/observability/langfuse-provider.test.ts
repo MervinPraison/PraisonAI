@@ -3,6 +3,7 @@
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createLangfuseObservability } from '../../../src/integrations/observability/langfuse';
+import { LangfuseObservabilityAdapter } from '../../../src/observability/adapters/external/langfuse';
 import { OtlpExporter } from '../../../src/observability/otlp/exporter';
 import type { OtlpSpan } from '../../../src/observability/otlp/encode';
 
@@ -170,4 +171,55 @@ it('keeps the trace of a span that ends after the first one', async () => {
   await langfuse.shutdown();
 
   expect(attributesOf(named('late'))).toMatchObject({ 'langfuse.trace.name': 'job' });
+});
+
+it('keeps the tags a score was recorded with', async () => {
+  const langfuse = connect();
+  const { traceId } = langfuse.startSpan('job');
+  const tags = { phase: 'first' };
+  langfuse.recordMetric({ name: 'm', value: 1, type: 'gauge', timestamp: 1, tags, traceId });
+  tags.phase = 'second';
+  await langfuse.shutdown();
+  expect(JSON.parse(requests[0].body).batch[0].body.metadata).toEqual({ phase: 'first' });
+});
+
+it('says how many scores it had to drop', async () => {
+  const langfuse = connect({ flushAt: 5000 });
+  const { traceId } = langfuse.startSpan('job');
+  for (let i = 0; i < 1003; i++) langfuse.recordMetric({ name: 'm', value: i, type: 'gauge', timestamp: 1, traceId });
+  await langfuse.shutdown();
+  expect(warnings).toEqual(['[OBSERVABILITY] 3 metric(s) were NOT delivered to langfuse: more than 1000 were waiting.']);
+});
+
+it('sends a score recorded while a flush() with nothing to send is under way', async () => {
+  const langfuse = connect();
+  const { traceId } = langfuse.startSpan('job');
+  const empty = langfuse.flush();
+  langfuse.recordMetric({ name: 'm', value: 1, type: 'gauge', timestamp: 1, traceId });
+  await langfuse.shutdown();
+  expect(requests.map(({ url }) => url)).toEqual([SCORES]);
+  await empty;
+});
+
+it('lets the adapter fall back from blank settings, and keeps what the caller passed', async () => {
+  const saved = { ...process.env };
+  Object.assign(process.env, { LANGFUSE_PUBLIC_KEY: 'pk', LANGFUSE_SECRET_KEY: 'my-secret', LANGFUSE_HOST: baseUrl, LANGFUSE_BASE_URL: baseUrl });
+  try {
+    const adapter = new LangfuseObservabilityAdapter({ name: 'langfuse', apiKey: '', baseUrl: '' });
+    await adapter.initialize();
+    const trace = adapter.startTrace('job', { traceName: 'release-7', big: BigInt(1) });
+    const span = trace.startSpan('ask', 'llm');
+    span.setAttributes({ n: BigInt(2) });
+    span.setProviderMetadata({ provider: 'p', model: 'm', latencyMs: 12, retryCount: 1 });
+    span.end();
+    trace.end();
+    await adapter.shutdown();
+    expect(requests.map(({ url }) => url)).toEqual([TRACES]);
+    expect(attributesOf(named('ask'))).toMatchObject({
+      'langfuse.trace.name': 'job', 'langfuse.trace.metadata.traceName': 'release-7', 'langfuse.trace.metadata.big': '1',
+      'praisonai.n': '2', 'praisonai.retryCount': expect.anything(), 'langfuse.observation.metadata.latencyMs': expect.anything(),
+    });
+  } finally {
+    process.env = saved;
+  }
 });

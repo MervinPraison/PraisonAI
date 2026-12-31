@@ -2370,9 +2370,10 @@ export class Agent {
         (from, to) => Logger.warn(`Agent ${this.name}: the request was too long for ${agent.llm}. Trying again with less of the conversation (about ${from} -> ${to} tokens).`),
       ),
       turn.transcript,
-      agent.llm,
+      () => agent.llm,
       mayRepeat,
-      (error) => Logger.warn(`Agent ${this.name}: ${agent.llm} refused the pictures that a tool returned, and got the text only. If it cannot read pictures, use a model that can.`, error),
+      // A provider can quote a key in its error.
+      async (error) => Logger.warn(`Agent ${this.name}: ${agent.llm} refused the pictures that a tool returned, and got the text only. If it cannot read pictures, use a model that can.`, (await import('../observability/redact')).redactError(error)),
     );
     // Asks for the answer; again, shorter or of another model when that fails. A tool that ran does not run again.
     const ask = async () => (this.retryConfig || this._llmConfig?.fallbackModels
@@ -2582,7 +2583,7 @@ export class Agent {
       // Until the run ends, so that callers can tell a completed run from a truncated one.
       this.lastStopReason = turn.stopReason = null;
       const end = await runLoop({
-        port: leavingOutPictures(this.portToOwnModel(), transcript, this.llm),
+        port: leavingOutPictures(this.portToOwnModel(), transcript, () => this.llm),
         messages,
         tools,
         toolChoice: turn.toolChoice,

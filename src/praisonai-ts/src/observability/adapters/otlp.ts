@@ -147,8 +147,10 @@ export abstract class OtlpObservabilityAdapter implements ObservabilityAdapter {
     const missing: string[] = [];
     const need = (what: string, value: string | undefined) => value ?? (missing.push(what), '');
 
-    const base = need(vendor.baseEnv?.[0] ?? 'baseUrl', this.config.baseUrl ?? first(vendor.baseEnv) ?? vendor.base).replace(/\/+$/, '');
-    const key = this.config.apiKey ?? first(vendor.key) ?? (OBSERVABILITY_TOOLS[this.name].keyOptional?.(base) ? '' : need(vendor.key[0], undefined));
+    const base = need(vendor.baseEnv?.[0] ?? 'baseUrl', this.config.baseUrl || first(vendor.baseEnv) || vendor.base).replace(/\/+$/, '');
+    // Langfuse's own package reads a blank key as not given. For the others it says: send none.
+    const given = this.name === 'langfuse' ? this.config.apiKey || undefined : this.config.apiKey;
+    const key = given ?? first(vendor.key) ?? (OBSERVABILITY_TOOLS[this.name].keyOptional?.(base) ? '' : need(vendor.key[0], undefined));
     const { headers, resource } = vendor.connect({ key, project: this.config.projectId, base, env, need });
     if (missing.length > 0) {
       return this.warn(`The "${this.name}" adapter sends nothing yet: set ${missing.join(' and ')}. Traces are held in memory only.`);

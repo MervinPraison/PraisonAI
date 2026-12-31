@@ -22,6 +22,7 @@ it('ModelRouter chooses by difficulty, needs, price and size', () => {
   expect(router.selectModel('Refactor this code', { requiredCapabilities: ['vision'] })).toBe('gemini/gemini-3.8-flash');
   expect(router.selectModel('Prove the theorem', { budgetConscious: false, contextSize: 1040000 })).toBe('gemini/gemini-3.8-flash');
   expect(router.selectModel('Prove the theorem', { budgetConscious: false, contextSize: 300000 })).toBe('claude-sonnet-5-5');
+  expect(router.selectModel('Prove the theorem', { contextSize: 300000, allowedModels: ['claude-opus-5-5'] })).toBe('claude-opus-5-5');
   // Longer than any model takes: the default model, as for every task without a match.
   expect(router.selectModel('Prove the theorem', { contextSize: 1500000 })).toBe('gpt-6-luna');
   expect(new ModelRouter({ preferredProviders: ['anthropic'] }).selectModel('Explain rain')).toBe('claude-haiku-4-5-20251001');

@@ -64,13 +64,15 @@ def test_a_reflection_that_regenerates_only_spaces_gives_an_empty_answer():
         server.close()
 
 
-def test_an_answer_from_given_context_completes():
+def test_an_answer_from_given_context_completes(monkeypatch):
+    marked = []
+    monkeypatch.setattr(Agent, "_mark_db_run_error", lambda self: marked.append(1))
     server = ModelServer([{"text": "from the context"}], lambda body: None)
     try:
         os.environ["OPENAI_BASE_URL"] = server.url
         agent = Agent(llm="gpt-4o-mini", output="silent")
         pack = ContextPack(context="the sky is blue", citations=[], query="colour?")
         assert agent.chat_with_context("colour?", pack) == "from the context"
-        assert agent.last_stop_reason == "completed"
+        assert agent.last_stop_reason == "completed" and not marked
     finally:
         server.close()

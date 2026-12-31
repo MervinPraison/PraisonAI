@@ -272,7 +272,10 @@ export async function runToolCalls(
           if (passesTo && isSuspended(error)) return void wait(call, error.pendingApprovals);
           return failed(call, error);
         }
-        await answer(call, true, content, undefined, [...seen?.pictures ?? [], ...shownWith?.pictures ?? []]);
+        // An MCP result can hold one picture twice: in its content and as structured content.
+        const returned = seen?.pictures ?? [];
+        const more = shownWith?.pictures.filter(({ url }) => !returned.some((one) => one.url === url)) ?? [];
+        await answer(call, true, content, undefined, [...returned, ...more]);
         // The data of a picture is not for the log.
         await Logger.debug(`Tool call result for ${name}:`, { result: seen ? content : result });
       };

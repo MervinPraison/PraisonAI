@@ -47,7 +47,8 @@ function clean(values: Record<string, unknown>, prefix = ''): Attributes {
 export const langfuseNames = {
   /** The attributes a span starts with. An `event` is a span that takes no time. */
   span: (kind: SpanKind | 'event', traceName: string | undefined, metadata: Record<string, unknown> = {}, attribution?: AttributionContext): Attributes => ({
-    ...clean({ ...metadata, traceName: undefined }, 'langfuse.trace.metadata.'),
+    // A `traceName` that only repeats the name of the trace is not metadata of the caller
+    ...clean({ ...metadata, traceName: metadata.traceName === traceName ? undefined : metadata.traceName }, 'langfuse.trace.metadata.'),
     ...clean({
       'langfuse.observation.type': OBSERVATION[kind] ?? 'span',
       'langfuse.trace.name': traceName,

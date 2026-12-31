@@ -5951,6 +5951,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 cancel_source, explicit=cancel_token is not None
             )
             self._active_turn_token = _cancel
+            self._last_stop_reason = "completed"  # setup may raise before the turn starts
             _cancel_ctx = _enter_turn(self, _cancel)
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before LLM call"
@@ -6725,6 +6726,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             cancel_source, explicit=cancel_token is not None
         )
         self._active_turn_token = _cancel
+        self._last_stop_reason = "completed"  # setup may raise before the turn starts
         _cancel_ctx = _enter_turn(self, _cancel)
         try:
             if _cancel is not None and _cancel.is_set():
@@ -6774,6 +6776,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             raise
         except (InterruptedError, asyncio.CancelledError):
             db_status = "cancelled"
+            if self._last_stop_reason == "completed":  # cancelled before the turn had a reason
+                self._last_stop_reason = "cancelled"
             if durable_context is not None:
                 await durable_context.afinalize("cancelled")
                 self.execution.resume_run_id = None

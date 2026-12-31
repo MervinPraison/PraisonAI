@@ -45,7 +45,7 @@ export function toolCallOutput(name: string, result: any, addPicture?: ToolConte
   if (result?.isError) throw new Error(text.trim() || `MCP tool '${name}' reported an error`);
   const structured = result?.structuredContent;
   if (addPicture) {
-    for (const block of result?.content ?? []) {
+    for (const block of Array.isArray(result?.content) ? result.content : []) {
       if (isPicture(block)) addPicture({ type: 'image', data: block.data, mimeType: block.mimeType });
     }
   }

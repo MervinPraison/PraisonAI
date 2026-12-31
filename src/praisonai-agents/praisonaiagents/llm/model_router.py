@@ -122,7 +122,7 @@ class ModelRouter:
             cost_per_1k_tokens=0.006,  # Average of $0.002 input, $0.01 output ($2/$10 per 1M)
             strengths=["reasoning", "code-generation", "analysis", "writing"],
             capabilities=["text", "vision", "function-calling"],
-            context_window=200000
+            context_window=1000000
         ),
         
         # High-end models for complex tasks
@@ -133,7 +133,7 @@ class ModelRouter:
             cost_per_1k_tokens=0.00225,  # Average of $0.00075 input, $0.00375 output ($0.75/$3.75 per 1M)
             strengths=["reasoning", "long-context", "multimodal"],
             capabilities=["text", "vision", "function-calling"],
-            context_window=2097152  # 2M context
+            context_window=1048576
         ),
         ModelProfile(
             name="claude-opus-5-5",
@@ -142,7 +142,7 @@ class ModelRouter:
             cost_per_1k_tokens=0.012,  # Average of $0.004 input, $0.02 output ($4/$20 per 1M)
             strengths=["deep-reasoning", "complex-analysis", "creative-writing"],
             capabilities=["text", "vision", "function-calling"],
-            context_window=200000
+            context_window=1000000
         ),
         ModelProfile(
             name="deepseek/deepseek-flash",
