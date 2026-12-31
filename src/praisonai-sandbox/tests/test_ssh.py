@@ -425,6 +425,28 @@ async def test_list_files_preserves_spaces_and_handles_empty_or_error():
     assert await sandbox.list_files("/dir") == []
 
 
+@pytest.mark.asyncio
+async def test_list_files_does_not_split_on_non_newline_line_breaks():
+    mock_connection = AsyncMock()
+    expected = [
+        "/dir/car\rreturn.txt",
+        "/dir/line\u2028sep.txt",
+        "/dir/vert\vtab.txt",
+        "/dir/form\ffeed.txt",
+        " /dir/leading ",
+    ]
+    mock_connection.run.return_value = SimpleNamespace(
+        exit_status=0,
+        stdout="\n".join(expected) + "\n",
+        stderr="",
+    )
+    sandbox = SSHSandbox(host="test.example.com")
+    sandbox._connection = mock_connection
+    sandbox._is_running = True
+
+    assert await sandbox.list_files("/dir") == expected
+
+
 @pytest.mark.skipif(
     os.name != "posix" or os.geteuid() == 0,
     reason="needs non-root POSIX permissions",

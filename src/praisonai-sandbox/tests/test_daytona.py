@@ -164,6 +164,26 @@ class TestDaytonaSandbox:
         mock_sandbox.process.exec.side_effect = RuntimeError("exec failed")
         assert await sandbox.list_files("/dir") == []
 
+    @pytest.mark.asyncio
+    async def test_list_files_does_not_split_on_non_newline_line_breaks(self):
+        sandbox = DaytonaSandbox(api_key="test-key")
+        sandbox._is_running = True
+        expected = [
+            "/dir/car\rreturn.txt",
+            "/dir/line\u2028sep.txt",
+            "/dir/vert\vtab.txt",
+            "/dir/form\ffeed.txt",
+            " /dir/leading ",
+        ]
+        mock_sandbox = Mock()
+        mock_sandbox.process.exec.return_value = Mock(
+            result="\n".join(expected) + "\n",
+            exit_code=0,
+        )
+        sandbox._sandbox = mock_sandbox
+
+        assert await sandbox.list_files("/dir") == expected
+
 
 class _LocalDaytonaProcess:
     """Runs commands locally with merged stdout/stderr like Daytona process.exec."""
