@@ -941,7 +941,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     await self._send_response_with_media(
                         event.get("channel"), say, response, thread_ts=thread_ts
                     )
-                    self.fire_message_sent(event.get("channel", ""), response)
+                    await self.afire_message_sent(event.get("channel", ""), response)
                 except Exception as e:
                     logger.error(f"Agent error: {e}")
                     if not bot_author:
