@@ -160,7 +160,8 @@ class ModalSandbox:
                 gpu=self.gpu or None,
                 # Longer than one run may take, so a run that hits its limit
                 # is still reported as a timeout, with what it printed.
-                timeout=self.timeout + 10,
+                # Modal takes at most a day.
+                timeout=max(self.timeout, min(self.timeout + 10, 86400)),
                 # Modal renamed these on 2025-02-24 and the old spellings now
                 # raise rather than warn, so `run_in="modal"` failed before the
                 # sandbox was ever built. Both names are passed through a

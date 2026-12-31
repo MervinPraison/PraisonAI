@@ -324,7 +324,7 @@ class DockerSandbox:
         # written. A bash script is a command; anything else runs under Python,
         # where only the interpreter itself is a command.
         policy_error = self._validate_command_against_policy(
-            ["bash", "-c", code] if language == "bash" else ["python"],
+            ["bash", "-c", code, *map(str, args)] if language == "bash" else ["python"],
             self.config.security_policy,
             working_dir,
         )

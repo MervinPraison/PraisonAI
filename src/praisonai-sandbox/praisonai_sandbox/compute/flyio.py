@@ -14,7 +14,7 @@ Fly.io Machines API:
 """
 
 from ._sync_base import SyncComputeProvider
-from ._upload import shell_path, upload_commands
+from ._upload import SMALL_PIECE, shell_path, upload_commands
 import asyncio
 import logging
 import math
@@ -248,6 +248,7 @@ class FlyioCompute(SyncComputeProvider):
         self, instance_id: str, local_path: str, remote_path: str,
     ) -> bool:
         # Fly.io has no file transfer in its API, so the bytes go through commands.
+        cleanup = None
         try:
             size = os.path.getsize(local_path)
             if size > _MAX_UPLOAD:
@@ -256,7 +257,7 @@ class FlyioCompute(SyncComputeProvider):
                     "machine download it instead.", local_path, size, _MAX_UPLOAD)
                 return False
             with open(local_path, "rb") as f:
-                commands, cleanup = upload_commands(f.read(), remote_path)
+                commands, cleanup = upload_commands(f.read(), remote_path, piece=SMALL_PIECE)
             for command in commands:
                 result = await self.execute(instance_id, command)
                 if result["exit_code"] != 0:
@@ -267,6 +268,11 @@ class FlyioCompute(SyncComputeProvider):
             return True
         except Exception as e:
             logger.error("[flyio_compute] upload of %s to %s failed: %s", local_path, remote_path, e)
+            if cleanup:
+                try:
+                    await self.execute(instance_id, cleanup)
+                except Exception:  # noqa: BLE001 - the upload's own error is logged above
+                    pass
             return False
 
     async def download_file(

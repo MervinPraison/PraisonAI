@@ -177,3 +177,17 @@ def test_flyio_download_of_a_path_with_a_space(tmp_path, monkeypatch):
     call = lambda compute: compute.download_file("box", str(tmp_path / "a b"), str(tmp_path / "c"))
     assert _with_fly(_FlyApi(), monkeypatch, call) is True
     assert (tmp_path / "c").read_bytes() == b"\x00data"
+
+
+def test_small_pieces_and_a_name_that_starts_with_a_hyphen(tmp_path):
+    import subprocess
+
+    from praisonai_sandbox.compute._upload import SMALL_PIECE, upload_commands
+
+    data = bytes(range(256)) * 100
+    commands, _ = upload_commands(data, "-out", piece=SMALL_PIECE)
+    for command in commands:
+        assert len(command) < 16_000
+        subprocess.run(["sh", "-c", command], cwd=tmp_path, check=True)
+    assert (tmp_path / "-out").read_bytes() == data
+    assert [p.name for p in tmp_path.iterdir()] == ["-out"]

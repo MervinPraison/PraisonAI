@@ -162,7 +162,9 @@ def test_a_noisy_docker_client_does_not_hold_the_cancel(monkeypatch):
             raise OSError("no docker here")
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", no_docker)
-        done, _ = await asyncio.wait({asyncio.ensure_future(_kill_container("c", proc))}, timeout=10)
+        kill = asyncio.ensure_future(_kill_container("c", proc))
+        done, _ = await asyncio.wait({kill}, timeout=10)
         assert done
+        kill.result()
 
     asyncio.run(run())

@@ -233,6 +233,7 @@ class ModalCompute(SyncComputeProvider):
             proc.wait()
             return proc.returncode == 0
 
+        cleanup = None
         try:
             # Modal's own file transfer needs modal 1.4 and an absolute path.
             files = getattr(sandbox, "filesystem", None)
@@ -248,6 +249,11 @@ class ModalCompute(SyncComputeProvider):
             return False
         except Exception as e:
             logger.error("[modal_compute] upload of %s to %s failed: %s", local_path, remote_path, e)
+            if cleanup:
+                try:
+                    run(cleanup)
+                except Exception:  # noqa: BLE001 - the upload's own error is logged above
+                    pass
             return False
 
 
