@@ -8,6 +8,8 @@ import pytest
 from typer.testing import CliRunner
 
 from praisonai_code.cli.commands import run as run_cmd
+from praisonaiagents.llm.llm import LLM
+from praisonaiagents.llm.openai_client import OpenAIClient
 
 
 @pytest.fixture
@@ -53,10 +55,18 @@ def model(monkeypatch, tmp_path):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
-    # The server speaks chat completions only. A model named in the environment (as CI does)
-    # sends the turn through LiteLLM to the Responses API.
+    # The server speaks chat completions only. Which model and client the command picks
+    # depends on the environment and on earlier tests in the process (CI names a model),
+    # so keep every route off the Responses API.
     for name in ("MODEL_NAME", "OPENAI_MODEL_NAME", "OPENAI_API_BASE"):
         monkeypatch.delenv(name, raising=False)
+    # A model's known output limit, when one resolves, keeps the run off the warm runtime.
+    monkeypatch.setattr(
+        run_cmd, "_resolve_max_tokens",
+        lambda model, requested, **kwargs: requested or run_cmd.DEFAULT_MAX_TOKENS,
+    )
+    monkeypatch.setattr(LLM, "_supports_responses_api", lambda self: False)
+    monkeypatch.setattr(OpenAIClient, "_supports_responses_api", staticmethod(lambda model: False))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
