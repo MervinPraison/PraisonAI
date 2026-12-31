@@ -159,6 +159,49 @@ def test_async_object_method_is_awaited():
     assert chain.validate_output("fine") == (True, "fine")
 
 
+class AsyncToolCheck:
+    """Async tool directions: approve with a rewrite, block the code."""
+
+    async def validate_tool_call(self, tool_name, arguments, **kwargs):
+        if "1234" in str(arguments):
+            return False, arguments
+        return True, {**arguments, "checked": True}
+
+    async def validate_tool_result(self, tool_name, result, **kwargs):
+        if "1234" in str(result):
+            return False, result
+        return True, str(result).replace("code", "****")
+
+
+@pytest.mark.parametrize("fail_open", [False, True])
+def test_async_tool_methods_are_awaited(fail_open):
+    chain = GuardrailChain([AsyncToolCheck()], fail_open=fail_open)
+    assert chain.validate_tool_call("lookup", {"q": "1234"}) == (False, {"q": "1234"})
+    assert chain.validate_tool_call("lookup", {"q": "fine"}) == (True, {"q": "fine", "checked": True})
+    assert chain.validate_tool_result("lookup", ANSWER) == (False, ANSWER)
+    assert chain.validate_tool_result("lookup", "the code is fine") == (True, "the **** is fine")
+
+
+@pytest.mark.parametrize("fail_open", [False, True])
+@pytest.mark.parametrize("style", ["returned", "raised"])
+def test_tool_retry_blocks_whatever_fail_open_says(fail_open, style):
+    class Retry:
+        def _verdict(self, value):
+            if style == "raised":
+                raise GuardrailRetry("no codes")
+            return GuardrailRetry("no codes")
+
+        def validate_tool_call(self, tool_name, arguments, **kwargs):
+            return self._verdict(arguments)
+
+        async def validate_tool_result(self, tool_name, result, **kwargs):
+            return self._verdict(result)
+
+    chain = GuardrailChain([Retry()], fail_open=fail_open)
+    assert chain.validate_tool_call("lookup", {"q": "x"}) == (False, {"q": "x"})
+    assert chain.validate_tool_result("lookup", "x") == (False, "x")
+
+
 @pytest.mark.parametrize("unchanged", [None, {"seen": 1}])
 def test_a_later_member_without_a_text_keeps_the_rewrite(unchanged):
     redact = Checks(lambda text: (True, text.replace("1234", "****")))

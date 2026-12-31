@@ -110,33 +110,43 @@ class GuardrailChain:
         
     def validate_tool_call(self, tool_name: str, arguments: Dict[str, Any], **kwargs) -> Tuple[bool, Dict[str, Any]]:
         """Validate tool call through all guardrails."""
-        for guardrail in self.guardrails:
-            if hasattr(guardrail, 'validate_tool_call'):
-                try:
-                    is_valid, processed_args = guardrail.validate_tool_call(tool_name, arguments, **kwargs)
-                    if not is_valid:
-                        return False, arguments  # Failed validation
-                    arguments = processed_args  # Update arguments with processing
-                except Exception as e:
-                    if not self.fail_open:
-                        return False, arguments  # Fail closed on error
-                        
-        return True, arguments
+        return self._validate_tool_direction("validate_tool_call", tool_name, arguments, **kwargs)
 
     def validate_tool_result(self, tool_name: str, result: Any, **kwargs) -> Tuple[bool, Any]:
         """Validate a tool result through all guardrails (fail-closed)."""
-        for guardrail in self.guardrails:
-            if hasattr(guardrail, 'validate_tool_result'):
-                try:
-                    is_valid, processed_result = guardrail.validate_tool_result(tool_name, result, **kwargs)
-                    if not is_valid:
-                        return False, result  # Failed validation
-                    result = processed_result  # Update result with processing (e.g. redaction)
-                except Exception as e:
-                    if not self.fail_open:
-                        return False, result  # Fail closed on error
+        return self._validate_tool_direction("validate_tool_result", tool_name, result, **kwargs)
 
-        return True, result
+    def _validate_tool_direction(self, method_name: str, tool_name: str, value: Any, **kwargs) -> Tuple[bool, Any]:
+        """Thread ``value`` through every member's tool verdict, async ones included.
+
+        A member may be ``async def`` here just as for input/output, and a
+        deliberate ``GuardrailRetry`` block is honoured whatever ``fail_open``
+        says -- the same discipline ``_validate_through_chain`` and the
+        per-tool chain already apply. Only an unexpected error follows
+        ``fail_open``.
+        """
+        for guardrail in self.guardrails:
+            method = getattr(guardrail, method_name, None)
+            if method is None:
+                continue
+            try:
+                verdict = method(tool_name, value, **kwargs)
+                if inspect.isawaitable(verdict):
+                    from ..utils.async_bridge import run_coroutine_from_any_context
+                    verdict = run_coroutine_from_any_context(verdict)
+                if isinstance(verdict, GuardrailRetry):
+                    return False, value
+                is_valid, processed = verdict
+            except GuardrailRetry:
+                return False, value
+            except Exception:
+                if not self.fail_open:
+                    return False, value  # Fail closed on error
+                continue
+            if not is_valid:
+                return False, value  # Failed validation
+            value = processed  # Update with processing (e.g. redaction)
+        return True, value
 
     def _validate_through_chain(self, method_name: str, content: str, **kwargs) -> Tuple[bool, str]:
         """Internal helper to validate content through the guardrail chain."""
