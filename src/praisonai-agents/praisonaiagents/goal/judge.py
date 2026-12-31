@@ -196,6 +196,7 @@ def judge_goal(
     judge_model: Optional[str] = None,
     verification_block: Optional[str] = None,
     on_reply: Optional[Callable[[Any, str], None]] = None,
+    before_request: Optional[Callable[[], None]] = None,
 ) -> Tuple[str, str]:
     """Judge whether ``state.goal`` is met given the latest agent output.
 
@@ -206,6 +207,8 @@ def judge_goal(
             ``OPENAI_MODEL_NAME`` or ``gpt-6-luna``.
         on_reply: Called with each reply the provider sends and the judge's
             model, so that the caller can count what it paid for.
+        before_request: Called before each provider request so a spent budget
+            refuses repeated or additional judge calls.
 
     Returns:
         ``(verdict, reason)`` where verdict is ``"done"`` or ``"continue"``.
@@ -221,6 +224,8 @@ def judge_goal(
         litellm = judge._get_litellm()
 
         def request(**params):  # model hooks may skip or repeat it
+            if before_request is not None:
+                before_request()
             reply = litellm.completion(**params)
             if on_reply is not None:
                 on_reply(reply, judge.model)

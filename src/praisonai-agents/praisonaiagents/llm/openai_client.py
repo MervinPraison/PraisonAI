@@ -3096,7 +3096,10 @@ class OpenAIClient:
                 break
             # Charge the previous round before the next request: a spent budget
             # ends the turn here, and a limiter counts its tokens first.
-            paid.settle()
+            try:
+                paid.settle()
+            except Exception as exc:
+                raise _with_tool_turns(exc)
 
             # G2: Mid-run steering - inject pending steering notes before next call.
             _steering_notes += inject_steering(messages, steering_drain)

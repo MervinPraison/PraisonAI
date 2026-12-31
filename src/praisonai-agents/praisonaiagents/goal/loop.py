@@ -269,6 +269,7 @@ class GoalLoopMixin:
                 judge_model=getattr(self, "_goal_judge_model", None),
                 verification_block=verification_block,
                 on_reply=self._count_goal_judge_reply,
+                before_request=self._check_goal_judge_budget,
             )
         state.last_verdict, state.last_reason = verdict, reason
 
@@ -300,6 +301,19 @@ class GoalLoopMixin:
 
         self._persist_goal_state()
         return "continue", reason
+
+    def _check_goal_judge_budget(self) -> None:
+        """Refuse a paid goal-judge request once ``max_budget`` is spent."""
+        spent = getattr(self, "_budget_spent", None)
+        if spent and spent():
+            current_cost = self._budget_cost()
+            raise BudgetExceededError(
+                f"Agent '{self.name}' exceeded budget: ${current_cost:.4f} >= ${self._max_budget:.4f}",
+                budget_type="cost",
+                limit=self._max_budget,
+                used=current_cost,
+                agent_id=self.name,
+            )
 
     def _count_goal_judge_reply(self, reply: Any, model: str) -> None:
         """Count a paid judge reply in this agent's totals and budget.

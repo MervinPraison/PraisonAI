@@ -1879,7 +1879,7 @@ class ChatMixin:
 
     def _rollback_unanswered_prompt(self, *, stream_stored=False, cancelled=False):
         """Keep an already saved prompt so a same-text retry will not write it twice."""
-        if not cancelled and (stream_stored or self._db is not None):
+        if not cancelled and stream_stored:
             return
         from .memory_mixin import _active_turn_owned
         owned = _active_turn_owned.get()
@@ -1888,7 +1888,7 @@ class ChatMixin:
 
     def _stage_prompt(self, content, stored, prompt):
         """Make the prompt visible to handoffs now, but save it with the approved reply."""
-        staging = not stored and self._db is None and self._session_store is not None
+        staging = not stored and (self._db is not None or self._session_store is not None)
         message = self._add_to_chat_history_if_not_duplicate("user", content, prompt, staging=staging)
         if message and not stored:  # a retried stream may have stored it already
             if staging:
@@ -1898,7 +1898,7 @@ class ChatMixin:
 
     async def _astage_prompt(self, content, prompt):
         """Keep DB callbacks in run order, including native async adapters."""
-        staging = self._db is None and self._session_store is not None
+        staging = self._db is not None or self._session_store is not None
         message = self._add_to_chat_history_if_not_duplicate("user", content, prompt, staging=staging)
         if message:
             if staging:
@@ -1941,11 +1941,25 @@ class ChatMixin:
         else:
             self._persist_message("assistant", text)
 
-    async def _acommit_assistant_messages(self, reply, persist, tool_turns=(), deferred=None):
+    async def _acommit_assistant_messages(self, reply, persist, tool_turns=(), deferred=None, session_prompt=None):
+        text = self._assistant_reply_text(reply)
+        if session_prompt is not None:
+            prompt, _ = session_prompt
+            outcome = self._turn_outcome()
+            missing = not text.strip() and not _emptied(outcome, text)
+            if not tool_turns and (outcome.get("notice") or missing):
+                self._remove_unanswered_prompt(prompt)
+                return
         turns = [self._normalize_tool_turn(turn) for turn in tool_turns]
         self._append_to_chat_history(*turns)  # at once: a deferred result must not come between them
         if deferred is not None:
             deferred.release()
+        if session_prompt is not None:
+            ok = await self._apersist_message("user", prompt.get("content") or "")
+            if not ok and not self._is_ephemeral():
+                if reply is not _STOPPED_TURN:
+                    self._append_to_chat_history({"role": "assistant", "content": text})
+                return
         for turn in turns:
             await self._apersist_message(
                 turn["role"],
@@ -1955,20 +1969,21 @@ class ChatMixin:
             )
         if reply is _STOPPED_TURN:
             return
-        text = self._assistant_reply_text(reply)
         self._append_to_chat_history({"role": "assistant", "content": text})
-        if persist:
+        if persist or session_prompt is not None:
             await self._apersist_message("assistant", text)
 
     async def _acommit_assistant_reply(self, reply, persist=True, tool_turns=None, session_prompt=None, deferred=None):
         """Async twin of :meth:`_commit_assistant_reply` (DB write off-loop)."""
         if tool_turns or session_prompt is not None:
             # Finish the exchange even if the caller cancels during the write.
-            if persist and self._db is not None and any(
+            if (persist or session_prompt is not None) and self._db is not None and any(
                 self._async_db_hook(name)
-                for name in ("on_assistant_message", "on_tool_message", "on_agent_message")
+                for name in ("on_user_message", "on_assistant_message", "on_tool_message", "on_agent_message")
             ):
-                commit = self._acommit_assistant_messages(reply, persist, tool_turns or (), deferred)
+                commit = self._acommit_assistant_messages(
+                    reply, persist, tool_turns or (), deferred, session_prompt=session_prompt
+                )
             else:
                 commit = asyncio.to_thread(
                     self._commit_assistant_reply, reply, persist=persist, tool_turns=tool_turns,
@@ -7234,10 +7249,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Rollback chat history on guardrail failure
                         self._rollback_chat_history_to(chat_history_length)
                         return self._guardrail_blocked_message(e)
-                except ToolExecutionError:
-                    raise
-                except BudgetExceededError:
-                    self._undo_turn_over_budget(chat_history_length)
+                except (ToolExecutionError, BudgetExceededError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -8398,6 +8410,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             compacted = compacted[:-1]
                         stream_llm_kwargs["chat_history"] = list(compacted)
 
+                    self._check_budget_before_request(
+                        self._custom_llm_hook_messages(stream_llm_kwargs),
+                        max_tokens=kwargs.get('max_tokens'),
+                    )
+
                     _own_prompt = self._add_to_chat_history_if_not_duplicate(
                         "user", normalized_content, actual_prompt)
                     if _own_prompt is not None:
@@ -8509,10 +8526,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     original_prompt = prompt
                 
                 messages = self._apply_context_to_native_messages(messages, tool_param)
-                # Before a steering note leaves its queue and before the prompt is stored.
-                self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
+                _raw_steering = []
                 _steering_drain = self._drain_steering_messages
-                _steering_notes = inject_steering(messages, _steering_drain)
+                _steering_notes = inject_steering(
+                    messages, lambda: _steering_drain(_raw=_raw_steering)
+                )
 
                 # Trigger BEFORE_LLM before the first streamed request. The
                 # shared gate gives the stream the same payload, message
@@ -8526,6 +8544,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     yield self._refused_stream_text(
                         prompt, f"[LLM request blocked by hook: {_before_llm_block}]", _turn_started)
                     return "failed"
+
+                # Check the post-hook payload once, before storing the prompt
+                # or consuming the steering notes.
+                try:
+                    self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
+                except BudgetExceededError:
+                    self._requeue_steering_messages(_raw_steering)
+                    raise
 
                 # Normalize original_prompt for consistent chat history storage
                 normalized_content = original_prompt
@@ -8559,8 +8585,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Check if OpenAI client is available
                     if self._openai_client is None:
                         raise ValueError("OpenAI client is not initialized. Please provide OPENAI_API_KEY or use a custom LLM provider.")
-                    # chat() and the custom-LLM stream refuse here too: a spent budget pays for nothing more.
-                    self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
                     
                     # Format tools for OpenAI and let hooks/plugins inspect
                     # or rewrite the advertised definitions, exactly as the

@@ -100,11 +100,20 @@ def test_a_spent_budget_pays_for_no_further_request(server, paid, monkeypatch, m
 
 @every_path
 def test_a_turn_that_the_budget_ends_is_a_failed_turn(server, monkeypatch, mode, route):  # noqa: F811
-    agent = _agent(route, server, monkeypatch, tools=[lookup], execution=ExecutionConfig(max_budget=0.005, max_iter=1))
+    ran = []
+
+    def track(query: str) -> str:
+        """Look something up."""
+        ran.append(query)
+        return lookup(query)
+
+    track.__name__ = "lookup"
+    agent = _agent(route, server, monkeypatch, tools=[track], execution=ExecutionConfig(max_budget=0.005, max_iter=1))
     monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *a, response=None, **k: 0.01 if response else 0.0)
     turn = _turn(agent, mode, faults._always(None))
     assert isinstance(turn.error, BudgetExceededError)
-    assert (agent.last_stop_reason, agent.chat_history) == ("error", [])
+    assert agent.last_stop_reason == "error"
+    assert [m["role"] for m in agent.chat_history] == (["user", "assistant", "tool"] if ran else [])
     assert agent._last_error is None  # raised to the caller, not kept behind a None reply
 
 

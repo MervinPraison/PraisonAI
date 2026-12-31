@@ -344,3 +344,51 @@ class TestAsyncGoalGate:
                    return_value=("done", "met")):
             result = agent.run_until("task", goal="reach the goal", max_iterations=5)
         assert result.completion_reason == "goal_met"
+
+    def test_wrap_model_call_cannot_repeat_goal_judge_after_budget_spent(self, monkeypatch):
+        """A wrap_model_call hook that retries the judge must not send a second paid call after budget is spent."""
+        from types import SimpleNamespace
+        from praisonaiagents import Agent
+        from praisonaiagents.config.feature_configs import ExecutionConfig
+        from praisonaiagents.hooks import wrap_model_call
+
+        sent = []
+
+        def fake_completion(**params):
+            sent.append(params)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(
+                    message=SimpleNamespace(content='{"verdict": "continue", "reason": "not yet"}')
+                )],
+                usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+            )
+
+        @wrap_model_call
+        def retry_twice(request, call_next):
+            first = call_next(request)
+            return call_next(request)
+
+        agent = Agent(
+            name="goal-budget",
+            instructions="test",
+            llm="gpt-4o-mini",
+            output="silent",
+            hooks=[retry_twice],
+            execution=ExecutionConfig(max_budget=0.01),
+        )
+        monkeypatch.setattr(
+            agent,
+            "_calculate_llm_cost",
+            lambda *_, response=None, **__: 0.02 if response else 0.0,
+        )
+        agent._goal_state = GoalState(goal="ship it")
+        agent._goal_judge_model = "openai/gpt-4o"
+
+        fake_litellm = SimpleNamespace(completion=fake_completion)
+        with patch("praisonaiagents.eval.judge.Judge._get_litellm", return_value=fake_litellm):
+            outcome, _ = agent._goal_gate("working on it")
+
+        assert len(sent) == 1
+        assert agent._llm_call_count == 1
+        assert outcome == "continue"
+
