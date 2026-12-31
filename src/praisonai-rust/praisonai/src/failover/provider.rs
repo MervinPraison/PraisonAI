@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::StreamExt;
 
-use super::{AuthProfile, FailoverConfig, FailoverManager, FailoverStatus, ProviderStatus};
+use super::{
+    AuthProfile, FailoverConfig, FailoverManager, FailoverStatus, PickResult, ProviderStatus,
+};
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
 use crate::llm::{
     jittered, provider_of, text_of, LlmConfig, LlmEvent, LlmEventStream, LlmProvider, LlmRequest,
@@ -209,19 +211,24 @@ impl FailoverProvider {
     }
 
     /// The next provider to ask that `skip` does not rule out, for a request
-    /// that has the given `turn`.
-    fn pick(
-        &self,
-        turn: usize,
-        skip: impl Fn(&str) -> bool,
-    ) -> Option<(String, Arc<dyn LlmProvider>)> {
+    /// that has the given `turn`. Atomically records the RPM slot under the lock.
+    fn pick(&self, turn: usize, skip: impl Fn(&str) -> bool) -> ProviderPick {
         let mut manager = lock(&self.manager);
-        let profile = manager.next_profile_except(turn, skip)?;
-        let provider = self
+        let name = match manager.pick_profile_except(turn, skip) {
+            PickResult::Profile(profile) => profile.name.clone(),
+            PickResult::RateLimited(wait) => return ProviderPick::RateLimited(wait),
+            PickResult::None => return ProviderPick::None,
+        };
+        let Some(provider) = self
             .providers
             .iter()
-            .find(|(name, _)| *name == profile.name);
-        provider.cloned()
+            .find(|(candidate, _)| *candidate == name)
+            .cloned()
+        else {
+            return ProviderPick::None;
+        };
+        manager.record_request(&name);
+        ProviderPick::Ready(provider.0, provider.1)
     }
 
     /// Run `ask` with one provider after another until one succeeds. Returns
@@ -245,6 +252,7 @@ impl FailoverProvider {
             let round_started = Instant::now();
             let mut asked: Vec<String> = Vec::new();
             let mut left: Option<String> = None;
+            let mut local_limit_wait: Option<Option<Duration>> = None;
             loop {
                 let next = self.pick(turn, |name| {
                     asked.iter().any(|asked| asked == name)
@@ -252,7 +260,14 @@ impl FailoverProvider {
                             f.name == name && f.again_at.is_none_or(|at| at > round_started)
                         })
                 });
-                let Some((name, provider)) = next else { break };
+                let (name, provider) = match next {
+                    ProviderPick::Ready(name, provider) => (name, provider),
+                    ProviderPick::RateLimited(wait) => {
+                        local_limit_wait = Some(wait);
+                        break;
+                    }
+                    ProviderPick::None => break,
+                };
                 if let Some(from) = left.take() {
                     self.announce(&from, &name);
                 }
@@ -270,27 +285,45 @@ impl FailoverProvider {
                 left = Some(name);
             }
 
-            // Everyone was asked. Wait for the first one that may recover.
-            let ready = failed.iter().filter_map(|f| f.again_at).min();
-            let wait = ready.map(|at| {
-                let until_ready = at.saturating_duration_since(Instant::now());
-                jittered(delay).max(until_ready)
-            });
+            // Everyone was asked or locally rate-limited. Wait for the first one that may recover.
+            let failure_wait = failed
+                .iter()
+                .filter_map(|f| f.again_at)
+                .min()
+                .map(|at| {
+                    let until_ready = at.saturating_duration_since(Instant::now());
+                    jittered(delay).max(until_ready)
+                });
+            let limit_wait = local_limit_wait.flatten();
+            let wait = match (failure_wait, limit_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             match wait {
                 Some(wait) if round < max_retries && wait <= MAX_RETRY_AFTER.max(delay) => {
                     round += 1;
                     tracing::warn!(
-                        "every model failed, retry {round} of {max_retries} in {wait:?}"
+                        "every model unavailable, retry {round} of {max_retries} in {wait:?}"
                     );
                     tokio::time::sleep(wait).await;
                     delay = lock(&self.manager).get_retry_delay(round);
                 }
                 _ => {
-                    let Some(last) = failed.pop() else {
-                        // Only if every profile were disabled, which `build` refuses.
-                        return Err(Error::config("no failover provider is enabled"));
-                    };
-                    return Err(all_failed(failed, describe(&last), last.error));
+                    if let Some(last) = failed.pop() {
+                        return Err(all_failed(failed, describe(&last), last.error));
+                    }
+                    if let Some(retry_after) = local_limit_wait {
+                        let mut failure = LlmFailure::new(
+                            LlmErrorKind::RateLimited,
+                            "all failover profiles reached their local rate limit",
+                        );
+                        failure.retry_after = retry_after;
+                        return Err(failure.into());
+                    }
+                    // Only if every profile were disabled, which `build` refuses.
+                    return Err(Error::config("no failover provider is enabled"));
                 }
             }
         }
@@ -326,6 +359,20 @@ impl FailoverProvider {
     }
 }
 
+enum ProviderPick {
+    Ready(String, Arc<dyn LlmProvider>),
+    RateLimited(Option<Duration>),
+    None,
+}
+
+fn response_tokens(reply: &LlmResponse) -> u64 {
+    match &reply.usage {
+        Some(usage) if usage.total_tokens > 0 => u64::from(usage.total_tokens),
+        Some(usage) => u64::from(usage.prompt_tokens) + u64::from(usage.completion_tokens),
+        None => 0,
+    }
+}
+
 /// Lock the manager, ignoring poisoning: its state is usable after a panic.
 fn lock(manager: &Mutex<FailoverManager>) -> MutexGuard<'_, FailoverManager> {
     manager.lock().unwrap_or_else(PoisonError::into_inner)
@@ -344,9 +391,10 @@ fn note_failure(manager: &Mutex<FailoverManager>, name: &str, error: &Error) {
     lock(manager).record_failure(name, &error.to_string(), is_limit, retry_after);
 }
 
-/// End a cooldown, unless another request failed after this one was sent.
-fn note_success(manager: &Mutex<FailoverManager>, name: &str, started: Instant) {
+/// End a cooldown, unless another request failed after this one was sent, and record token usage.
+fn note_success(manager: &Mutex<FailoverManager>, name: &str, started: Instant, tokens: u64) {
     let mut manager = lock(manager);
+    manager.record_tokens(name, tokens);
     let failed_since = manager
         .get_profile(name)
         .and_then(|profile| profile.last_error_time)
@@ -432,7 +480,7 @@ impl LlmProvider for FailoverProvider {
         let (reply, name, started) = self
             .first_success(|provider| async move { provider.respond(request).await })
             .await?;
-        note_success(&self.manager, &name, started);
+        note_success(&self.manager, &name, started, response_tokens(&reply));
         Ok(reply)
     }
 
@@ -455,7 +503,9 @@ impl LlmProvider for FailoverProvider {
         let manager = self.manager.clone();
         let events = futures::stream::once(futures::future::ready(Ok(first))).chain(rest);
         Ok(Box::pin(events.inspect(move |event| match event {
-            Ok(LlmEvent::Completed(_)) => note_success(&manager, &name, started),
+            Ok(LlmEvent::Completed(reply)) => {
+                note_success(&manager, &name, started, response_tokens(reply))
+            }
             Err(error) if is_worth_switching(error) => note_failure(&manager, &name, error),
             Err(_) | Ok(_) => {}
         })))
@@ -668,9 +718,9 @@ mod tests {
         let (pool, _) = pool(2, one_pass());
         let sent = Instant::now();
         note_failure(&pool.manager, "mock-model", &failure(RateLimited));
-        note_success(&pool.manager, "mock-model", sent);
+        note_success(&pool.manager, "mock-model", sent, 0);
         assert_eq!(pool.status().available_profiles, 1);
-        note_success(&pool.manager, "mock-model", Instant::now());
+        note_success(&pool.manager, "mock-model", Instant::now(), 0);
         assert_eq!(pool.status().available_profiles, 2);
     }
 
@@ -1035,5 +1085,184 @@ mod tests {
         let schema = json!({"type": "object", "properties": {"n": {"minimum": 1}}});
         let schema = OutputSchema::new("any", schema);
         assert!(pool.supports_output_schema(&request.with_output(&schema)));
+    }
+
+    struct UsageMock {
+        tag: String,
+        usage: Option<crate::llm::Usage>,
+        asked: AtomicU32,
+    }
+
+    impl UsageMock {
+        fn new(tag: &str, usage: Option<crate::llm::Usage>) -> Arc<Self> {
+            Arc::new(Self {
+                tag: tag.to_string(),
+                usage,
+                asked: AtomicU32::new(0),
+            })
+        }
+
+        fn calls(&self) -> u32 {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for UsageMock {
+        async fn chat(&self, _: &[Message], _: Option<&[ToolDefinition]>) -> Result<LlmResponse> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(LlmResponse {
+                content: self.tag.clone(),
+                usage: self.usage.clone(),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            })
+        }
+
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: Option<&[ToolDefinition]>,
+        ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>> {
+            Err(Error::unsupported("events only"))
+        }
+
+        async fn chat_events(
+            &self,
+            _: &[Message],
+            _: Option<&[ToolDefinition]>,
+        ) -> Result<LlmEventStream> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let reply = LlmResponse {
+                content: self.tag.clone(),
+                usage: self.usage.clone(),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            };
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(LlmEvent::TextDelta(self.tag.clone())),
+                Ok(LlmEvent::Completed(reply)),
+            ])))
+        }
+
+        fn model(&self) -> &str {
+            &self.tag
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_enforces_rpm_and_tpm_with_fake_clock_and_streams() {
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let clock_now = now.clone();
+        let clock: super::super::Clock = Arc::new(move || *clock_now.lock().unwrap());
+
+        let mut manager = FailoverManager::new(one_pass()).with_clock(clock);
+        manager.add_profile(
+            AuthProfile::new("primary", "custom", "")
+                .priority(0)
+                .rate_limit_rpm(2)
+                .rate_limit_tpm(100),
+        );
+        manager.add_profile(
+            AuthProfile::new("backup", "custom", "")
+                .priority(1)
+                .rate_limit_rpm(1),
+        );
+
+        let primary = UsageMock::new(
+            "primary",
+            Some(crate::llm::Usage {
+                prompt_tokens: 30,
+                completion_tokens: 30,
+                total_tokens: 0, // tests fallback sum prompt + completion = 60
+            }),
+        );
+        let backup = UsageMock::new("backup", None);
+        let pool = FailoverProvider::build(
+            manager,
+            vec![
+                ("primary".into(), primary.clone() as Arc<dyn LlmProvider>),
+                ("backup".into(), backup.clone() as Arc<dyn LlmProvider>),
+            ],
+        )
+        .unwrap();
+
+        // 1st request (chat) -> primary (1 RPM, 60 TPM)
+        assert_eq!(ask(&pool).await.unwrap(), "primary");
+        // 2nd request (stream) -> primary (2 RPM, 120 TPM after Completed)
+        let events: Vec<_> = pool
+            .chat_events(&[Message::user("Hi")], None)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(matches!(events.last(), Some(Ok(LlmEvent::Completed(_)))));
+        // 3rd request -> primary capped (both RPM and TPM), switches to backup (1 RPM)
+        assert_eq!(ask(&pool).await.unwrap(), "backup");
+        assert_eq!((primary.calls(), backup.calls()), (2, 1));
+
+        // 4th request -> all profiles locally capped: returns RateLimited with retry_after, sends nothing.
+        let err = ask(&pool).await.unwrap_err();
+        let failure = err.llm_failure().expect("typed rate-limit error");
+        assert_eq!(failure.kind, RateLimited);
+        assert!(failure.retry_after.is_some());
+        assert_eq!((primary.calls(), backup.calls()), (2, 1));
+
+        // Advance fake clock past 60s window: primary is eligible again.
+        *now.lock().unwrap() += Duration::from_secs(60);
+        assert_eq!(ask(&pool).await.unwrap(), "primary");
+        assert_eq!((primary.calls(), backup.calls()), (3, 1));
+    }
+
+    #[tokio::test]
+    async fn zero_rate_limit_returns_rate_limited_without_waiting() {
+        let mut manager = FailoverManager::new(FailoverConfig::new().max_retries(3));
+        manager.add_profile(AuthProfile::new("capped", "custom", "").rate_limit_rpm(0));
+        let mock = UsageMock::new("capped", None);
+        let pool = FailoverProvider::build(
+            manager,
+            vec![("capped".into(), mock.clone() as Arc<dyn LlmProvider>)],
+        )
+        .unwrap();
+
+        let err = ask(&pool).await.unwrap_err();
+        let failure = err.llm_failure().expect("typed rate-limit error");
+        assert_eq!(failure.kind, RateLimited);
+        assert_eq!(failure.retry_after, None);
+        assert_eq!(mock.calls(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_never_exceed_rpm_cap() {
+        let mut manager = FailoverManager::new(one_pass());
+        manager.add_profile(
+            AuthProfile::new("primary", "custom", "")
+                .priority(0)
+                .rate_limit_rpm(2),
+        );
+        manager.add_profile(AuthProfile::new("backup", "custom", "").priority(1));
+        let primary = UsageMock::new("primary", None);
+        let backup = UsageMock::new("backup", None);
+        let pool = Arc::new(
+            FailoverProvider::build(
+                manager,
+                vec![
+                    ("primary".into(), primary.clone() as Arc<dyn LlmProvider>),
+                    ("backup".into(), backup.clone() as Arc<dyn LlmProvider>),
+                ],
+            )
+            .unwrap(),
+        );
+        let tasks: Vec<_> = (0..6)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move { ask(&pool).await.unwrap() })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(primary.calls(), 2);
+        assert_eq!(backup.calls(), 4);
     }
 }
