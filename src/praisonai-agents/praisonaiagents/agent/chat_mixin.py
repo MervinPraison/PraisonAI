@@ -480,7 +480,7 @@ def _enter_turn(agent, cancel):
                 "outer": outer[2] if outer and len(outer) > 2 else None}
     for turns in _turn_counters.get():
         turns.append(counters)
-    slot = [agent, None, _new_loop_window(agent)]
+    slot = [agent, None, _new_loop_window(agent), []]
     return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set(slot), limit
 
 
@@ -527,6 +527,12 @@ def _current_turn_loop_window(agent):
     """This turn's loop detector window, or ``None`` when not inside one of ``agent``'s turns."""
     slot = _turn_loop_guard.get()
     return slot[2] if slot is not None and slot[0] is agent else None
+
+
+def _turn_results(agent):
+    """The list with the results of this turn's finished tool calls, or None outside a turn of ``agent``."""
+    slot = _turn_loop_guard.get()
+    return slot[3] if slot is not None and slot[0] is agent else None
 
 
 @contextlib.contextmanager
@@ -975,6 +981,13 @@ class ChatMixin:
         ``run_autonomous`` timeout become the token's deadline.
         """
         limit = getattr(self, "max_execution_time", None)
+        begin_turn = None if explicit else getattr(source, "_begin_turn", None)
+        turn_id = begin_turn() if callable(begin_turn) else None  # from here a stop reaches the turn
+        cancelled = getattr(source, "is_set", None)
+        if limit and getattr(self, "_using_custom_llm", False) and not (cancelled and cancelled()):
+            # Loading LiteLLM takes seconds the first time: it is not the turn's time.
+            with contextlib.suppress(Exception):  # the turn itself reports what is wrong
+                self.llm_instance
         deadline = time.monotonic() + limit if limit else None
         outer = _run_deadline.get()
         if outer is not None:
@@ -983,10 +996,7 @@ class ChatMixin:
             if deadline is None and not _run_stops.get():
                 return None
             return _TurnCancelToken(None, deadline=deadline)
-        begin_turn = getattr(source, "_begin_turn", None)
-        if explicit or not callable(begin_turn):
-            return _TurnCancelToken(source, deadline=deadline)
-        return _TurnCancelToken(source, turn_id=begin_turn(), deadline=deadline)
+        return _TurnCancelToken(source, turn_id=turn_id, deadline=deadline)
 
     @contextlib.contextmanager
     def _backend_turn(self, cancel_token):
@@ -7967,7 +7977,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # A stream is a turn too: give it its own loop guard (as chat/achat get
         # via _enter_turn) so overlapping streams on a shared agent neither
         # exhaust nor inherit each other's per-turn limits.
-        guard_token = _turn_loop_guard.set([self, None, _new_loop_window(self)])
+        guard_token = _turn_loop_guard.set([self, None, _new_loop_window(self), []])
         # Record the streamed turn like chat()/achat() do, so a live replay can
         # show the agent running while its words stream (no-op when tracing is off).
         from ..trace.context_events import get_context_emitter
@@ -8934,7 +8944,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             self._notify_tool_call(
                                                 tool_call['function']['name'],
                                                 parsed_args,
-                                                {"error": str(_exec_error)},
+                                                {"error": str(_exec_error) or type(_exec_error).__name__},
                                                 elapsed_time=time_module.perf_counter() - _tool_started,
                                                 success=False,
                                                 agent_name=self.name,

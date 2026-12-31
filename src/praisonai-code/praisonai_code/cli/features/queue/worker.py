@@ -5,6 +5,7 @@ Manages async workers that execute queued runs.
 """
 
 import asyncio
+import inspect
 import logging
 import time
 from collections import deque
@@ -83,6 +84,15 @@ class StreamBuffer:
     def dropped_count(self) -> int:
         """Number of dropped chunks."""
         return self._dropped_count
+
+
+def _takes_success(callback) -> bool:
+    """Whether a tool call receiver accepts the ``success`` keyword."""
+    try:
+        parameters = inspect.signature(callback).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "success" or p.kind == p.VAR_KEYWORD for p in parameters)
 
 
 class WorkerPool:
@@ -259,9 +269,12 @@ class WorkerPool:
                     from praisonaiagents.main import register_display_callback
                     _tool_call_cb = self.on_tool_call  # Capture for closure
                     _run_id = run.run_id
-                    def _tui_tool_call_cb(message=None, tool_name=None, tool_input=None, tool_output=None, **kwargs):
+                    def _tui_tool_call_cb(message=None, tool_name=None, tool_input=None, tool_output=None,
+                                          success=True, **kwargs):
                         try:
-                            _tool_call_cb(_run_id, tool_name, tool_input, tool_output)
+                            # Only a receiver that takes ``success`` is told of a failure.
+                            extra = {"success": False} if not success and _takes_success(_tool_call_cb) else {}
+                            _tool_call_cb(_run_id, tool_name, tool_input, tool_output, **extra)
                         except Exception:
                             pass
                     register_display_callback('tool_call', _tui_tool_call_cb)
@@ -372,7 +385,8 @@ class WorkerPool:
                 await asyncio.sleep(0)  # Yield control
         else:
             # No streaming available: yield full response at once (don't fake-stream)
-            result = await agent.achat(input_content)
+            from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut
+            result = await achat_or_raise_if_cut(agent, input_content)
             if result is not None:
                 yield result
     

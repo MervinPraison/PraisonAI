@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .tool_execution import _answer_scope, approver_edits_scope
+from .tool_execution import _RETRY_ON_KINDS, _answer_scope, _AskedRetryError, approver_edits_scope
 from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn, serial_stream_turn
 from ..utils.turn_limit import acall as arun_limited, call as run_limited, tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
@@ -1936,7 +1936,9 @@ Write the complete compiled report:"""
             work_clock.reset(clock_token)
             _tool_retry_key.reset(key_token)
             _model_facing_holder.reset(token)
-        return _swap_in_model_facing(result, holder)
+        result = _swap_in_model_facing(result, holder)
+        # Small test classes use this mixin alone, without the sync tool methods.
+        return self._note_tool_result(result) if hasattr(self, "_note_tool_result") else result
 
     async def _gate_tool_async(self, function_name: str, arguments: Dict[str, Any], tools_override=None):
         """BEFORE_TOOL hook, loop detection and argument validation, once per call.
@@ -2394,7 +2396,9 @@ Write the complete compiled report:"""
                     # contain "retryable" (common for HTTP-API wrappers) and must
                     # never steer our retry loop.
                     if (not retry_policy.should_retry(error_type, attempt)
-                            and result.get("_praison_retryable") is not True):
+                            and (result.get("_praison_retryable") is not True
+                                 or (error_type in _RETRY_ON_KINDS and not isinstance(result, _AskedRetryError))
+                                 or getattr(result, "kind", None) not in (None, *retry_policy.retry_on))):
                         return await _finish(result)
                     
                     # Don't retry on last attempt
@@ -3101,10 +3105,8 @@ Write the complete compiled report:"""
                 error = self._raised_call_error(e, function_name, func, bind_target, call_arguments)
                 # The retry loop decides on this raw error; what the model gets of
                 # it goes through _raised_error_for_model_async.
-                return {
-                    **error,
-                    "_praison_raised": True,
-                }
+                error["_praison_raised"] = True  # kept as it is: its class says how it is retried
+                return error
 
         except ToolExecutionError:
             # A loop-guard HALT must propagate to stop the run, mirroring the sync

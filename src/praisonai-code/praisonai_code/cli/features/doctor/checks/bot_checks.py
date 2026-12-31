@@ -41,6 +41,21 @@ def check_bot_tokens(config: DoctorConfig) -> CheckResult:
         if os.environ.get(var):
             found.append(name)
 
+    if os.environ.get("WHATSAPP_GRAPH_API_VERSION"):
+        try:
+            from praisonai_bot.bots.whatsapp import graph_api_base
+            graph_api_base()
+        except ImportError:
+            pass  # without the bot package nothing reads it
+        except ValueError as e:
+            return CheckResult(
+                id="bot_tokens",
+                title="Bot Tokens",
+                category=CheckCategory.BOTS,
+                status=CheckStatus.FAIL,
+                message=f"WHATSAPP_GRAPH_API_VERSION: {e}",
+                remediation="Unset WHATSAPP_GRAPH_API_VERSION, or give it a version such as v26.0",
+            )
     if found:
         return CheckResult(
             id="bot_tokens",

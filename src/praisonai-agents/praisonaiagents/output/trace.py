@@ -85,6 +85,8 @@ class TraceOutput:
         with self._lock:
             console = self._get_console()
             if console and self._use_color:
+                from rich.markup import escape
+                message = escape(message)  # a tool result may hold square brackets
                 if style:
                     console.print(f"[dim]{ts_str}[/dim][{style}]{message}[/{style}]")
                 else:
@@ -197,7 +199,7 @@ class TraceOutput:
                         # Fallback if markdown-it not available
                         console.print(content)
                 else:
-                    console.print(content)
+                    console.print(content, markup=False)
             else:
                 from .encoding import safe_text
                 print("", file=self._file)

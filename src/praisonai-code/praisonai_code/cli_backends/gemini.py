@@ -62,6 +62,15 @@ class GeminiBackend:
                 if flag not in self.config.args:
                     self.config.args.insert(0, flag)
 
+    def capabilities(self):
+        from praisonaiagents.runtime.capabilities import RuntimeCapabilityMatrix
+
+        # stream() yields one final block, so streaming_deltas stays False.
+        return RuntimeCapabilityMatrix(
+            basic_chat=True, async_execution=True,
+            session_persistence=self.config.session_mode != "none",
+        )
+
     async def execute(
         self,
         prompt: str,

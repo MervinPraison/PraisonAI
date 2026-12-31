@@ -54,6 +54,16 @@ class GrokBackend:
         self._sessions = ToolSessions()
         self._approve_all = unsafe and os.getenv("PRAISONAI_GROK_BYPASS_PERMISSIONS") == "1"
 
+    def capabilities(self):
+        from praisonaiagents.runtime.capabilities import RuntimeCapabilityMatrix
+
+        # stream() yields one final block, so streaming_deltas stays False.
+        return RuntimeCapabilityMatrix(
+            basic_chat=True, async_execution=True,
+            multi_modal=True,  # images always go out as --image
+            session_persistence=self.config.session_mode != "none",
+        )
+
     async def execute(
         self,
         prompt: str,

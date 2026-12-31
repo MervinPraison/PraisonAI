@@ -342,8 +342,25 @@ def _raised_retry_verdict(exc):
     return False if isinstance(exc, _CALLER_ERROR_TYPES) else None
 
 
+# The kinds of failure that a RetryPolicy names in ``retry_on``: only it decides on them.
+_RETRY_ON_KINDS = frozenset({"timeout", "rate_limit", "connection_error"})
+
+
 class _FinalToolError(dict):
     """An error that is never retried, whatever its text says: the tool is unavailable, or its author said so."""
+
+
+class _TransientToolError(dict):
+    """The error of a timeout or a connection failure, which keeps its ``kind`` when its text does not say it."""
+
+    def __init__(self, error, kind):
+        super().__init__(error)
+        self.kind = kind
+
+
+class _AskedRetryError(dict):
+    """The error of a ``ToolExecutionError`` whose author asked for a retry: it gets
+    one whatever ``retry_on`` names."""
 
 
 def _raised_error(exc):
@@ -360,6 +377,14 @@ def _raised_error(exc):
         error["policy_denied"] = True
     if isinstance(exc, ToolExecutionError) and error["_praison_retryable"] is False:
         return _FinalToolError(error)
+    if isinstance(exc, ToolExecutionError) and not exc._from_agent and exc._asked_for_retry and exc.is_retryable:
+        return _AskedRetryError(error)
+    if error["_praison_retryable"] is True:
+        names = [c.__name__ for c in type(exc).__mro__]
+        if isinstance(exc, TimeoutError) or any("Timeout" in name for name in names):
+            return _TransientToolError(error, "timeout")
+        if isinstance(exc, ConnectionError) or any("Connection" in name for name in names):
+            return _TransientToolError(error, "connection_error")
     return error
 
 
@@ -1771,6 +1796,25 @@ class ToolExecutionMixin:
             return None
         return lambda: not event.is_set()
 
+    def _note_tool_result(self, result):
+        """Keep ``result`` for the tools that run later in this turn, and return it."""
+        from .chat_mixin import _turn_results
+        results = _turn_results(self)
+        if results is not None:
+            results.append(result)
+        return result
+
+    def _last_messages(self):
+        """The newest user message, and the agent's last answer before it."""
+        asked = None
+        for message in reversed(list(getattr(self, 'chat_history', None) or ())):
+            role, content = message.get('role'), message.get('content')
+            if asked is None:
+                asked = content if role == 'user' else None
+            elif role == 'assistant' and content and not message.get('tool_calls'):
+                return asked, content
+        return asked, None
+
     def _build_agent_state(self, retry_key=None):
         """Construct the AgentState injected into tools for the current call.
 
@@ -1780,6 +1824,7 @@ class ToolExecutionMixin:
         drift where one path silently omits injected state.
         """
         from ..tools.injected import AgentState, current_conversation_id
+        from .chat_mixin import _turn_results
         from .turn_lock import _current_turn_id
 
         run_id = getattr(self, '_current_run_id', None)
@@ -1793,6 +1838,7 @@ class ToolExecutionMixin:
         except ImportError:
             idempotency_key = None
         run_id = run_id or _current_turn_id(self)
+        asked, answered = self._last_messages()
         return AgentState(
             agent_id=self.name,
             run_id=run_id or getattr(self, '_current_run_id', 'unknown'),
@@ -1800,7 +1846,9 @@ class ToolExecutionMixin:
             # object's, the chat a bot is answering, or that of the agent that called it.
             session_id=(getattr(self, '_session_id', None) or getattr(self, '_owner_session_id', None)
                         or current_conversation_id() or 'default'),
-            last_user_message=self.chat_history[-1].get('content') if self.chat_history else None,
+            last_user_message=asked,
+            last_agent_message=answered,
+            previous_tool_results=list(_turn_results(self) or ()),
             memory=getattr(self, '_memory_instance', None),
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
             metadata={'agent_name': self.name, 'idempotency_key': idempotency_key or retry_key or uuid4().hex},
@@ -1846,7 +1894,8 @@ class ToolExecutionMixin:
         # into _execute_tool_with_context.
         manager = self._get_tool_middleware_manager()
         if manager is None:
-            return self._execute_tool_with_context(function_name, arguments, state, tool_call_id)
+            return self._note_tool_result(
+                self._execute_tool_with_context(function_name, arguments, state, tool_call_id))
 
         from ..hooks import ToolRequest, ToolResponse, InvocationContext
         request = ToolRequest(
@@ -1869,7 +1918,7 @@ class ToolExecutionMixin:
             return ToolResponse(tool_name=req.tool_name, result=result)
 
         response = manager.execute_tool_call(request, _final_handler)
-        return response.result if isinstance(response, ToolResponse) else response
+        return self._note_tool_result(response.result if isinstance(response, ToolResponse) else response)
 
     def _get_tool_middleware_manager(self):
         """Return a MiddlewareManager if user tool hooks are registered, else None.
@@ -2583,7 +2632,11 @@ class ToolExecutionMixin:
                                 (result.get("_outer_timeout")
                                     and self._is_tool_idempotent(function_name))
                                 or (result.get("_praison_retryable") is True
-                                    and error_type not in inner_policy.retry_on
+                                    and error_type not in inner_policy.retry_on | (
+                                        frozenset() if isinstance(result, _AskedRetryError) else _RETRY_ON_KINDS)
+                                    # nor for a timeout or connection failure that
+                                    # retry_on does not name, whatever its text says
+                                    and getattr(result, "kind", None) in (None, *inner_policy.retry_on)
                                     # The body already ran and may have completed
                                     # its side effect before raising. Honour an
                                     # explicit non-idempotent declaration here, as
@@ -6067,7 +6120,7 @@ class ToolExecutionMixin:
                     deferrable_tools=deferrable_tools,
                     config=self._tool_search_config
                 )
-                return json.dumps(result, indent=2)
+                return self._note_tool_result(json.dumps(result, indent=2))
             except ImportError:
                 return "Tool search module not available"
             except Exception as e:
@@ -6084,7 +6137,7 @@ class ToolExecutionMixin:
                     tool_name=tool_name,
                     deferrable_tools=deferrable_tools
                 )
-                return json.dumps(result, indent=2)
+                return self._note_tool_result(json.dumps(result, indent=2))
             except ImportError:
                 return "Tool search module not available"
             except Exception as e:

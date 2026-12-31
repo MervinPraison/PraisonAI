@@ -589,6 +589,7 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
     # Create agent from agent_config if provided and no agent assigned
     if executor_agent is None and getattr(task, 'agent_config', None):
         executor_agent = agents_instance._create_agent_from_config(task.agent_config)
+        executor_agent._made_by_team = True  # its whole history comes from the team's runs
         task.agent = executor_agent
         agents_instance._join_batch_item(executor_agent)
     
@@ -2815,11 +2816,13 @@ class AgentTeam(SpawnAnnounceProtocol):
         # Re-entrant on the owning thread so batch runs (astart_for_each) can hold
         # the guard across the whole batch while still calling astart() per item.
         with self._guard_execution():
+            fresh = getattr(self, "_previous_run_finished", False)
             self._reset_if_previous_run_finished()
             try:
                 from ..trace.context_events import _workflow_scope
                 with _workflow_scope("team", self._replay_name(), self.process,
-                                     graph_fn=self.to_graph, run_id=self.run_id) as _run:
+                                     graph_fn=self.to_graph, run_id=self.run_id) as _run, \
+                        self._agent_histories(fresh):
                     result = await self._astart_impl(content=content, return_dict=return_dict, **kwargs)
                     self._mark_run_status(_run)
                     return result
@@ -3222,11 +3225,13 @@ class AgentTeam(SpawnAnnounceProtocol):
         # Re-entrant on the owning thread so batch runs (start_for_each) can hold
         # the guard across the whole batch while still calling start() per item.
         with self._guard_execution():
+            fresh = getattr(self, "_previous_run_finished", False)
             self._reset_if_previous_run_finished()
             try:
                 from ..trace.context_events import _workflow_scope
                 with _workflow_scope("team", self._replay_name(), self.process,
-                                     graph_fn=self.to_graph, run_id=self.run_id) as _run:
+                                     graph_fn=self.to_graph, run_id=self.run_id) as _run, \
+                        self._agent_histories(fresh):
                     result = self._start_impl(content=content, return_dict=return_dict,
                                               output=output, **kwargs)
                     self._mark_run_status(_run)
@@ -3521,6 +3526,13 @@ class AgentTeam(SpawnAnnounceProtocol):
                     variables.pop(name)
                 else:
                     variables[name] = previous
+
+    def _agent_histories(self, fresh):
+        """Scope of one run: a fresh one starts without the messages of earlier runs."""
+        from ..agent.agent import _run_histories
+        return _run_histories(
+            lambda: [*(self.agents or []), *(task.agent for task in self.tasks.values())],
+            self.__dict__.setdefault("_histories_of_last_run", {}), fresh)
 
     def _reset_if_previous_run_finished(self):
         """Make a repeated ``start()``/``astart()`` a fresh run.

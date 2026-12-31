@@ -8,7 +8,7 @@ import re
 import inspect
 import asyncio
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial, wraps
 from io import StringIO
 from dataclasses import dataclass
@@ -676,19 +676,34 @@ class _AnyToken:
         return getattr(self._first_set(), "reason", None)
 
 
-def _obey_passed_token(stream_method):
-    """Let a stream obey the ``cancel_token`` passed to it, and that of the Agent turn it runs in, if any."""
-    @wraps(stream_method)
-    def stream(self, *args, **kwargs):
-        chunks, token = stream_method(self, *args, **kwargs), kwargs.get("cancel_token")
+def _obey_passed_token(method):
+    """Let a call obey the ``cancel_token`` passed to it, and that of the Agent turn it runs in, if any."""
+    def binding(self, token):
         bound = self._bound_cancel_token()
-        if token is not None and token is not bound:
-            from ..utils.turn_limit import yield_bound
-            token = token if bound is None else _AnyToken(bound, token)
-            chunks = yield_bound(partial(
-                _bind_agent_request_limiter, self, self._additional_request_limiter(), token), chunks)
-        yield from chunks
-    return stream
+        if token is None or token is bound:
+            return nullcontext
+        return partial(_bind_agent_request_limiter, self, self._additional_request_limiter(),
+                       token if bound is None else _AnyToken(bound, token))
+
+    if inspect.isgeneratorfunction(method):
+        @wraps(method)
+        def call(self, *args, **kwargs):
+            bind, chunks = binding(self, kwargs.get("cancel_token")), method(self, *args, **kwargs)
+            if bind is not nullcontext:
+                from ..utils.turn_limit import yield_bound
+                chunks = yield_bound(bind, chunks)
+            yield from chunks
+    elif inspect.iscoroutinefunction(method):
+        @wraps(method)
+        async def call(self, *args, **kwargs):
+            with binding(self, kwargs.get("cancel_token"))():
+                return await method(self, *args, **kwargs)
+    else:
+        @wraps(method)
+        def call(self, *args, **kwargs):
+            with binding(self, kwargs.get("cancel_token"))():
+                return method(self, *args, **kwargs)
+    return call
 
 
 class _AgentRequestCancelled(InterruptedError, PraisonAIError):
@@ -4321,6 +4336,7 @@ Respond with ONLY a valid JSON tool call in this format:
             return messages
 
     @_request_stop_reason
+    @_obey_passed_token
     def get_response(
         self,
         prompt: Union[str, List[Dict]],
@@ -4733,7 +4749,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     # aborting the whole run (safe-by-default, matching
                                     # the async path in execution_mixin.py).
                                     logger.warning(f"Tool '{tool_result_obj.function_name}' failed: {tool_result_obj.error}")
-                                    tool_result = {"error": str(tool_result_obj.error)}
+                                    tool_result = {"error": str(tool_result_obj.error) or type(tool_result_obj.error).__name__}
                                 else:
                                     tool_result = tool_result_obj.result
                                 tool_results.append(tool_result)
@@ -5476,7 +5492,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             except Exception as tool_error:
                                 logger.warning(f"Tool '{function_name}' failed: {tool_error}")
                                 tool_result = self._unwrap_deferred_result(
-                                    skipped_ids, {"error": str(tool_error)}, function_name, tool_call_id, arguments)
+                                    skipped_ids, {"error": str(tool_error) or type(tool_error).__name__}, function_name, tool_call_id, arguments)
                             tool_call_count += 1  # Increment tool call counter for guardrails
                             logger.debug("[TOOL_EXEC_DEBUG] Tool execution result: %s (call #%s)", tool_result, tool_call_count)
                             tool_results.append(tool_result)  # Store the result
@@ -7026,6 +7042,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         return False
 
     @_request_stop_reason
+    @_obey_passed_token
     async def get_response_async(
         self,
         prompt: Union[str, List[Dict]],

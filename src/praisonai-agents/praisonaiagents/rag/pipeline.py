@@ -7,6 +7,7 @@ Provides citations, streaming, and async support.
 
 from praisonaiagents._logging import get_logger
 from praisonaiagents.errors import BudgetExceededError
+import inspect
 import re
 import time
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
@@ -41,6 +42,21 @@ def store_reranks(knowledge: Any) -> bool:
     if not isinstance(backend, dict) or not backend.get("provider"):
         return False
     return getattr(getattr(knowledge, "memory", None), "reranks", True) is not False
+
+
+def _accepted(function, options):
+    """The ``options`` that ``function`` takes, so a plain function as the model is not given others."""
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return options
+    if any(parameter.kind == parameter.VAR_KEYWORD for parameter in parameters):
+        return options
+    names = {parameter.name for parameter in parameters}
+    left_out = sorted(set(options) - names)
+    if left_out:
+        logger.warning("The model function takes no %s: left out", ", ".join(left_out))
+    return {name: value for name, value in options.items() if name in names}
 
 
 class DefaultCitationFormatter:
@@ -234,6 +250,8 @@ class RAG:
         if hybrid:
             # Copies would take the places of other passages in the cut below.
             results = self._fuse_keyword_ranks(query, deduplicate_chunks(results))
+        elif len(results) > (self.config.top_k if top_k is None else top_k):
+            results = deduplicate_chunks(results)  # a wider pool: copies must not use up top_k
         results = self._rerank(query, results, rerank=rerank)
         return results[:self.config.top_k if top_k is None else top_k]
     
@@ -384,10 +402,10 @@ class RAG:
                 messages.append({"role": "user", "content": prompt})
                 response = self.llm.chat(messages=messages, **kwargs)
             elif hasattr(self.llm, 'generate'):
-                response = self.llm.generate(prompt, **kwargs)
+                response = self.llm.generate(prompt, **_accepted(self.llm.generate, kwargs))
                 coerce_answer = False
             elif callable(self.llm):
-                response = self.llm(prompt, **kwargs)
+                response = self.llm(prompt, **_accepted(self.llm, kwargs))
                 coerce_answer = False
             else:
                 if _metadata is not None:
