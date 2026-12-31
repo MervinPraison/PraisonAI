@@ -234,6 +234,77 @@ def _keep_user_rules_approval_per_test():
         rules().let_user_rules_approve(before)
 
 
+def _snapshot_tool_registry():
+    """Capture the process-global ToolRegistry state without importing it."""
+    mod = sys.modules.get("praisonaiagents.tools.registry")
+    reg = getattr(mod, "_global_registry", None)
+    if reg is None:
+        return None
+    with reg._lock:
+        return (
+            reg,
+            dict(reg._tools),
+            dict(reg._availability_cache),
+            dict(reg._availability_last_success),
+            reg._discovered,
+            reg._discovery_enabled,
+            reg._availability_grace,
+            reg._availability_cache_ttl,
+        )
+
+
+def _restore_tool_registry(snapshot) -> None:
+    """Restore the process-global ToolRegistry to a captured snapshot."""
+    mod = sys.modules.get("praisonaiagents.tools.registry")
+    if mod is None:
+        return
+    if snapshot is None:
+        current = getattr(mod, "_global_registry", None)
+        if current is not None and hasattr(current, "clear"):
+            current.clear()
+        mod._global_registry = None
+        return
+
+    (
+        reg,
+        tools,
+        cache,
+        last_success,
+        discovered,
+        discovery_enabled,
+        grace,
+        ttl,
+    ) = snapshot
+    mod._global_registry = reg
+    with reg._lock:
+        reg._tools.clear()
+        reg._tools.update(tools)
+        reg._availability_cache.clear()
+        reg._availability_cache.update(cache)
+        reg._availability_last_success.clear()
+        reg._availability_last_success.update(last_success)
+        reg._discovered = discovered
+        reg._discovery_enabled = discovery_enabled
+        reg._availability_grace = grace
+        reg._availability_cache_ttl = ttl
+
+
+@pytest.fixture(autouse=True)
+def _keep_registered_tools_per_test():
+    """Forget the tools a test registered, or they leak into later tests.
+
+    ``@tool``, ``register_tool()``, and ``get_registry().register()`` all
+    mutate the process-global ``ToolRegistry``. Restoring the registry after
+    each test stops registered tools, ``clear()`` calls, and availability
+    tuning from bleeding across tests in the same worker.
+    """
+    snapshot = _snapshot_tool_registry()
+    try:
+        yield
+    finally:
+        _restore_tool_registry(snapshot)
+
+
 def clear_warning_registries():
     """Clear every loaded module's ``__warningregistry__``.
 
