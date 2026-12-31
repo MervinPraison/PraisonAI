@@ -380,3 +380,31 @@ it('shows only the pictures of the attempt of a tool that succeeded, with its ow
   expect(shownIn(server.requests[1])).toEqual([png(1)]);
 });
 
+it.each([
+  ['refuses', () => ({ success: false, error: 'not allowed' })],
+  ['changes', () => ({ success: true, result: 'redacted' })],
+])('shows no picture of a result that an output guardrail %s', async (_what, check) => {
+  const look = tool({
+    name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+    outputGuardrails: check,
+    execute: async (_args: unknown, context) => {
+      context?.addPicture?.(shot() as { type: 'image'; data: string });
+      return 'text';
+    },
+  });
+  await agentWith(() => 1, once(), { tools: [look] }).chat('go');
+  expect(shownIn(server.requests[1])).toEqual([]);
+});
+
+it('shows the picture of a result that an output guardrail approves', async () => {
+  const look = tool({
+    name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+    outputGuardrails: () => true,
+    execute: async (_args: unknown, context) => {
+      context?.addPicture?.(shot() as { type: 'image'; data: string });
+      return 'text';
+    },
+  });
+  await agentWith(() => 1, once(), { tools: [look] }).chat('go');
+  expect(shownIn(server.requests[1])).toEqual([png()]);
+});

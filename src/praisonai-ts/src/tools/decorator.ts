@@ -245,6 +245,15 @@ function resolveApproval(
   return resolved;
 }
 
+/** A value as text, to tell whether a guardrail changed it. One that cannot be read counts as changed. */
+function snapshot(value: unknown): unknown {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return NaN;
+  }
+}
+
 /**
  * Tool class - Represents an executable tool
  */
@@ -467,11 +476,16 @@ export class FunctionTool<TParams = any, TResult = any> {
       if (processed && typeof processed === 'object') args = processed as TParams;
     }
 
-    const result = await this.runWithRetry(args, context);
+    // With an output guardrail, the pictures wait for its verdict.
+    const add = this.outputGuardrails ? context?.addPicture : undefined;
+    const shown: unknown[] = [];
+    const result = await this.runWithRetry(args, add ? { ...context, addPicture: (picture) => void shown.push(picture) } : context);
 
     // Per-tool output guardrail runs FIRST on the way out, before any
     // agent-wide result handling, so it sees the RAW result.
     if (this.outputGuardrails) {
+      // Taken before the check, which may change the object itself.
+      const before = shown.length ? snapshot(result) : undefined;
       const [ok, processed] = this.outputGuardrails.validateToolResult(this.name, result);
       if (!ok) {
         console.warn(
@@ -479,6 +493,8 @@ export class FunctionTool<TParams = any, TResult = any> {
         );
         return toolGuardrailDenial(this.name, OUTPUT, String(processed)) as unknown as TResult;
       }
+      // A result that was changed may have had something taken out: its pictures go too.
+      if (add && shown.length && snapshot(processed) === before) shown.forEach((picture) => add(picture as Parameters<typeof add>[0]));
       return processed as TResult;
     }
 
