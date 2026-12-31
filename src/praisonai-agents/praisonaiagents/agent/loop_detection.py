@@ -390,7 +390,13 @@ def detect_tool_loop(
 
     # --- generic_repeat detector ---
     if detectors.get("generic_repeat", True) and not is_poll_tool:
+        # The current call counts whether or not it is recorded yet (the
+        # plugin detects before recording), matching ping_pong above. The
+        # poll detector needs no such adjustment: it counts identical
+        # results, and the current call has no result either way.
         count = _count_generic_repeat(history, args_hash, tool_name)
+        if not call_recorded:
+            count += 1
         if count >= critical:
             msg = (
                 f"CRITICAL: '{tool_name}' called {count} times with identical args. "

@@ -181,6 +181,56 @@ class TestDetectToolLoop:
         assert result["stuck"] is True
         assert result["level"] == "critical"
 
+    @pytest.mark.parametrize(("total", "level"), [
+        (2, None), (3, "warning"), (5, "critical"),
+    ])
+    def test_generic_repeat_counts_current_call_recorded_or_not(self, total, level):
+        """The plugin detects before recording; the agent paths detect after.
+
+        The same (total-th) identical call must get the same verdict either
+        way, so the unrecorded current call counts toward the repeat total.
+        """
+        cfg = self.Config(enabled=True, warn_threshold=3, critical_threshold=5)
+        recorded, unrecorded = [], []
+        for _ in range(total):
+            self.record(recorded, "search", {"q": "foo"}, cfg)
+        for _ in range(total - 1):
+            self.record(unrecorded, "search", {"q": "foo"}, cfg)
+        results = [
+            self.detect(recorded, "search", {"q": "foo"}, cfg),
+            self.detect(unrecorded, "search", {"q": "foo"}, cfg, call_recorded=False),
+        ]
+        for result in results:
+            if level is None:
+                assert not result["stuck"]
+            else:
+                assert (result["level"], result["detector"], result["count"]) == (
+                    level, "generic_repeat", total,
+                )
+
+    @pytest.mark.parametrize(("streak", "level"), [(3, "warning"), (5, "critical")])
+    def test_poll_no_progress_same_recorded_or_not(self, streak, level):
+        """Poll counts identical results; the current call has none yet, so
+        recording it first must not change the verdict or count."""
+        from praisonaiagents.agent.loop_detection import record_tool_outcome
+        cfg = self.Config(enabled=True, warn_threshold=3, critical_threshold=5)
+        histories = []
+        for recorded in (True, False):
+            history = []
+            for _ in range(streak):
+                self.record(history, "job_status", {"id": 1}, cfg)
+                record_tool_outcome(history, "job_status", {"id": 1}, "pending", cfg)
+            if recorded:
+                self.record(history, "job_status", {"id": 1}, cfg)
+            histories.append((history, recorded))
+        for history, recorded in histories:
+            result = self.detect(
+                history, "job_status", {"id": 1}, cfg, call_recorded=recorded,
+            )
+            assert (result["level"], result["detector"], result["count"]) == (
+                level, "poll_no_progress", streak,
+            )
+
     def test_different_tools_no_false_positive(self):
         """Alternating different tools should NOT trigger generic_repeat."""
         cfg = self.Config(enabled=True, warn_threshold=3, critical_threshold=6)
@@ -300,10 +350,12 @@ class TestLoopDetectionPlugin:
             tool_name="get_command_output", tool_input={"process_id": "cmd_1"},
         )
         assert hook.func(event).decision == "allow"
-        assert hook.func(event).decision == "allow"
+        # warn_threshold=2: the second identical call already warns, even
+        # though the plugin detects before recording it.
         warning = hook.func(event)
         assert warning.decision == "allow"
         assert warning.reason and "called 2 times with identical args" in warning.reason
+        # critical_threshold=3: the third identical call blocks.
         assert hook.func(event).decision == "block"
 
     def test_plugin_blocks_the_twentieth_alternating_call(self, tmp_path, monkeypatch):
