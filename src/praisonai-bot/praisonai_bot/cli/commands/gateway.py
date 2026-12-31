@@ -2608,19 +2608,17 @@ def _resolve_outbox_path(path: Optional[str]) -> str:
     """Resolve the durable outbox sqlite path.
 
     Precedence: explicit ``--path`` → ``PRAISONAI_OUTBOX_PATH`` env →
-    the canonical gateway outbox (``~/.praisonai/state/gateway_outbox.sqlite``)
-    that ``GatewayServer.scheduled_outbox`` writes.
+    the canonical gateway outbox (``state/gateway_outbox.sqlite`` under
+    ``PRAISONAI_HOME`` or ``~/.praisonai``) that ``GatewayServer.scheduled_outbox``
+    writes.
     """
     import os
 
-    if path:
+    from ...scheduler._handoff import outbox_path
+
+    if path := path or os.environ.get("PRAISONAI_OUTBOX_PATH"):
         return os.path.expanduser(path)
-    return os.path.expanduser(
-        os.environ.get(
-            "PRAISONAI_OUTBOX_PATH",
-            "~/.praisonai/state/gateway_outbox.sqlite",
-        )
-    )
+    return str(outbox_path())
 
 
 @outbox_app.command("list")

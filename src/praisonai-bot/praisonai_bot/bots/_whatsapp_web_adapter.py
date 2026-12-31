@@ -12,6 +12,7 @@ required when mode="web" is used.
 """
 
 from __future__ import annotations
+from praisonai_bot._home import praisonai_home
 
 import asyncio
 import logging
@@ -25,6 +26,18 @@ logger = logging.getLogger(__name__)
 
 # Default credential storage path
 DEFAULT_CREDS_DIR = os.path.join(str(Path.home()), ".praisonai", "whatsapp")
+
+
+def default_creds_dir() -> str:
+    """The login folder under ``PRAISONAI_HOME``. An older login is used where it is.
+
+    It is not copied: two processes with one login log each other out.
+    """
+    folder = str(praisonai_home() / "whatsapp")
+    if not os.path.isdir(folder) and os.path.isdir(DEFAULT_CREDS_DIR):
+        logger.info("Using the WhatsApp login in %s; there is none in %s", DEFAULT_CREDS_DIR, folder)
+        return DEFAULT_CREDS_DIR
+    return folder
 
 
 def jid_text(jid: Any) -> str:
@@ -66,9 +79,7 @@ class WhatsAppWebAdapter:
         on_connected: Optional[Callable] = None,
         on_disconnected: Optional[Callable] = None,
     ):
-        self._creds_dir = creds_dir or os.environ.get(
-            "WHATSAPP_CREDS_DIR", DEFAULT_CREDS_DIR
-        )
+        self._creds_dir = creds_dir or os.environ.get("WHATSAPP_CREDS_DIR") or default_creds_dir()
         self._bot_name = bot_name
         self._on_message = on_message
         self._on_qr = on_qr

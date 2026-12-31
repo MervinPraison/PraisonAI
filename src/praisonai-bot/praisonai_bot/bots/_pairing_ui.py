@@ -34,9 +34,9 @@ def _persisted_callback_secret() -> str:
     visible instead of silently rotating keys on every call.
     """
     try:
-        from praisonai_bot.gateway.pairing import _DEFAULT_STORE_DIR, _load_or_create_secret
+        from praisonai_bot.gateway.pairing import _load_or_create_secret, default_store_dir
 
-        return _load_or_create_secret(_DEFAULT_STORE_DIR).decode()
+        return _load_or_create_secret(default_store_dir()).decode()
     except (OSError, IOError) as exc:  # pragma: no cover - defensive fallback
         import secrets
 

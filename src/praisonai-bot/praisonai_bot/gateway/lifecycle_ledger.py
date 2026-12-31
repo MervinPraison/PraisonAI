@@ -22,6 +22,7 @@ gateway it is meant to protect.
 """
 
 from __future__ import annotations
+from praisonai_bot._home import praisonai_home
 
 import json
 import logging
@@ -243,10 +244,8 @@ class SentinelRestartStore:
 
 
 def default_sentinel_path() -> str:
-    """Return the default lifecycle sentinel path under ``~/.praisonai``."""
-    return os.path.join(
-        os.path.expanduser("~"), ".praisonai", "gateway", "lifecycle.json"
-    )
+    """Return the default lifecycle sentinel path under ``PRAISONAI_HOME``."""
+    return str(praisonai_home() / "gateway" / "lifecycle.json")
 
 
 def build_persistent_restart_guard(

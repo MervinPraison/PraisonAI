@@ -37,8 +37,10 @@ def _generate_unit(config_path: str) -> str:
     python = service_python().replace("\\", "\\\\")
     abs_config = service_config_path(config_path)
     working_dir = os.path.dirname(abs_config) or os.getcwd()
-    from . import stop_timeout_seconds
+    from . import service_home, stop_timeout_seconds
     stop_timeout = stop_timeout_seconds(abs_config)
+    home = (service_home() or "").replace("\\", "\\\\")
+    home_line = f'Environment="PRAISONAI_HOME={home}"\n' if home else ""
 
     return f"""[Unit]
 Description=PraisonAI Bot Service
@@ -63,7 +65,7 @@ RestartPreventExitStatus={GATEWAY_FATAL_CONFIG_EXIT_CODE}
 TimeoutStopSec={stop_timeout}
 KillMode=mixed
 Environment=PATH={os.environ.get('PATH', '/usr/bin')}
-
+{home_line}
 [Install]
 WantedBy=default.target
 """

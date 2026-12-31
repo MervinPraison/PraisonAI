@@ -8,6 +8,7 @@ This is a *heavy implementation* and lives in the wrapper, not the core SDK.
 """
 
 from __future__ import annotations
+from praisonai_bot._home import adopted
 
 import hashlib
 import hmac
@@ -26,9 +27,8 @@ from typing import Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 # Where pairing data is persisted
-_DEFAULT_STORE_DIR = os.path.join(
-    os.path.expanduser("~"), ".praisonai", "gateway"
-)
+# Set by a test or an embedder to replace the folder; else it follows PRAISONAI_HOME.
+_DEFAULT_STORE_DIR: Optional[str] = None
 _DEFAULT_STORE_FILE = "pairing.json"
 
 # Unambiguous alphabet for human-entered codes (drops 0/O/1/I) so a code
@@ -44,6 +44,16 @@ _LOCKOUT_WINDOW_SECONDS = 60.0
 _LOCKOUT_COOLDOWN_SECONDS = 300.0
 
 
+def default_store_dir() -> str:
+    """The folder of the pairing secret and the paired chats."""
+    if _DEFAULT_STORE_DIR:
+        return _DEFAULT_STORE_DIR
+    # Copied together: a paired chat is signed with the secret.
+    secret = adopted("gateway/.gateway_secret")
+    adopted("gateway/pairing.json")
+    return str(secret.parent)
+
+
 def _get_secret() -> str:
     """Return the HMAC signing secret.
 
@@ -51,7 +61,7 @@ def _get_secret() -> str:
     persisted, auto-provisioned secret is loaded (and created 0600 on first
     use) so pairing codes survive process restarts with zero operator action.
     """
-    return _load_or_create_secret(_DEFAULT_STORE_DIR).decode()
+    return _load_or_create_secret(default_store_dir()).decode()
 
 
 def _secure_secret_permissions(secret_path: str) -> None:
@@ -282,7 +292,7 @@ class PairingStore:
         lockout_window: float = _LOCKOUT_WINDOW_SECONDS,
         lockout_cooldown: float = _LOCKOUT_COOLDOWN_SECONDS,
     ) -> None:
-        self._dir = store_dir or _DEFAULT_STORE_DIR
+        self._dir = store_dir or default_store_dir()
         self._path = os.path.join(self._dir, _DEFAULT_STORE_FILE)
         self._code_ttl = code_ttl
         self._secret = secret.encode() if secret else _load_or_create_secret(self._dir)
