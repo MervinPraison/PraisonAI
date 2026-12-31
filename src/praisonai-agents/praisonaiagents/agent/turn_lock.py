@@ -15,6 +15,7 @@ import asyncio
 import contextvars
 import functools
 import threading
+import types
 import weakref
 from contextlib import asynccontextmanager, contextmanager
 from uuid import uuid4
@@ -80,12 +81,87 @@ def _place():
         return threading.current_thread()
 
 
+_SKIP_ATTR_TYPES = frozenset({
+    type(None), bool, int, float, str, bytes, tuple, list, dict, set, frozenset,
+    asyncio.Future, asyncio.Task, types.BuiltinFunctionType, types.MethodType,
+})
+_TASK_ATTRS = ("_task", "_host_task", "_parent_task")
+
+
 def _attribute(obj, name):
     """``obj.name`` or None. Timers of other libraries may hold any kind of object."""
     try:
         return getattr(obj, name, None)
     except Exception:
         return None
+
+
+def _obj_hits_targets(obj, targets):
+    """Whether ``obj`` or its task-holder attribute is in ``targets``."""
+    if obj is None:
+        return False
+    obj_type = type(obj)
+    if obj_type in (asyncio.Future, asyncio.Task) or asyncio.isfuture(obj):
+        if obj in targets:
+            return True
+        if obj_type in _SKIP_ATTR_TYPES:
+            return False
+    elif obj_type in _SKIP_ATTR_TYPES:
+        return False
+    for name in _TASK_ATTRS:
+        cand = _attribute(obj, name)
+        if cand is not None and (type(cand) in (asyncio.Future, asyncio.Task) or asyncio.isfuture(cand)) and cand in targets:
+            return True
+    return False
+
+
+def _closure_hits_targets(closure, targets):
+    """Whether any populated cell in ``closure`` references a future in ``targets``."""
+    if not closure:
+        return False
+    for cell in closure:
+        try:
+            val = cell.cell_contents
+        except ValueError:
+            continue
+        if _obj_hits_targets(val, targets):
+            return True
+    return False
+
+
+def _timer_hits_targets(call, args, targets):
+    """Fast check whether a timer's callback/args reference any future in ``targets``."""
+    if args:
+        for arg in args:
+            if _obj_hits_targets(arg, targets):
+                return True
+    while type(call) is functools.partial or isinstance(call, functools.partial):
+        for arg in call.args:
+            if _obj_hits_targets(arg, targets):
+                return True
+        call = call.func
+    call_type = type(call)
+    if call_type is types.MethodType:
+        return (
+            _obj_hits_targets(call.__self__, targets)
+            or _closure_hits_targets(_attribute(call.__func__, "__closure__"), targets)
+        )
+    if call_type is types.FunctionType:
+        return _closure_hits_targets(call.__closure__, targets)
+    if call_type is types.BuiltinFunctionType:
+        return _obj_hits_targets(getattr(call, "__self__", None), targets)
+    # Generic callable object (may define .args, .__self__, ._task, or custom __getattr__)
+    if _obj_hits_targets(call, targets):
+        return True
+    owner_self = _attribute(call, "__self__")
+    if owner_self is not None and _obj_hits_targets(owner_self, targets):
+        return True
+    bound = _attribute(call, "args")
+    if isinstance(bound, tuple):
+        for arg in bound:
+            if _obj_hits_targets(arg, targets):
+                return True
+    return _closure_hits_targets(_attribute(call, "__closure__"), targets)
 
 
 def _futures(call, args=()):
@@ -103,19 +179,22 @@ def _futures(call, args=()):
         except ValueError:  # not set yet
             pass
     # asyncio.timeout(), anyio's CancelScope and TaskGroup keep their task in an attribute
-    held += [_attribute(o, name) for o in held for name in ("_task", "_host_task", "_parent_task")]
+    extra = []
+    for o in held:
+        if type(o) not in _SKIP_ATTR_TYPES:
+            for name in _TASK_ATTRS:
+                cand = _attribute(o, name)
+                if cand is not None:
+                    extra.append(cand)
+    held.extend(extra)
     return [o for o in held if asyncio.isfuture(o)]
 
 
 def _has_time_limit(task, timers):
     """Whether a pending timer, or one that just ended a wait, acts on ``task`` or its waiters."""
-    timed = {f for t in timers if (call := getattr(t, "_callback", None)) is not None  # None: cancelled
-             for f in _futures(call, getattr(t, "_args", None) or ())}
     todo, seen = [task], set()
     while todo:
         future = todo.pop()
-        if future in timed:
-            return True
         if future.done():
             if type(future).__name__ != "_GatheringFuture":  # that one ended by a sibling's error
                 return True
@@ -124,6 +203,14 @@ def _has_time_limit(task, timers):
             seen.add(future)
             for callback, *_ in getattr(future, "_callbacks", None) or ():
                 todo += _futures(callback)
+    if not seen or not timers:
+        return False
+    for t in timers:
+        call = getattr(t, "_callback", None)
+        if call is None:  # cancelled
+            continue
+        if _timer_hits_targets(call, getattr(t, "_args", None) or (), seen):
+            return True
     return False
 
 
@@ -146,8 +233,11 @@ def _blocked_turn():
         # uvloop hides its timers.
         loop = place.get_loop()
         timers = getattr(loop, "_scheduled", None)
-        if timers is None or getattr(place, "_must_cancel", False) or _has_time_limit(
-                place, [*timers, *filter(_stops_a_task, list(getattr(loop, "_ready", ())))]):
+        if timers is None or getattr(place, "_must_cancel", False):
+            return None
+        ready = getattr(loop, "_ready", None)
+        stopping = [h for h in list(ready) if _stops_a_task(h)] if ready else ()
+        if _has_time_limit(place, [*timers, *stopping] if stopping else timers):
             return None
     return turn
 
