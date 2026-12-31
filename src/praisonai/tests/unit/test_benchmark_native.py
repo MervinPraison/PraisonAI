@@ -146,6 +146,10 @@ def test_the_workflow_offers_every_profile():
     assert sorted(options) == sorted(_load("bench").PROFILES)
 
 
+def test_the_workflow_writes_reports_as_utf_8():
+    assert _workflow()["jobs"]["benchmark"]["env"]["PYTHONUTF8"] == "1"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="needs bash")
 @pytest.mark.parametrize("measured, pairs", [
     (["praisonaiagents-A", "praisonaiagents-B"], [("praisonaiagents-A", "praisonaiagents-B")]),

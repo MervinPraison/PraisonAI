@@ -34,6 +34,8 @@ jobs:
   benchmark:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 240
+    env:
+      PYTHONUTF8: '1'  # Windows writes cp1252 by default, which has no arrow for the reports
     steps:
       - uses: actions/checkout@v4
         with:
