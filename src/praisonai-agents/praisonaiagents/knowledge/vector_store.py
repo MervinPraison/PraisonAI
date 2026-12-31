@@ -7,8 +7,11 @@ NO heavy imports - only stdlib and typing.
 Implementations are provided by praisonai-tools or wrapper layer.
 """
 
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, is_dataclass
+import math
+import threading
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, runtime_checkable
 from praisonaiagents._logging import get_logger
 from praisonaiagents.errors import PraisonAIError
 
@@ -161,6 +164,63 @@ class VectorStoreProtocol(Protocol):
         """
         ...
 
+def _canonical_sort_key(node: Any) -> Tuple[Any, ...]:
+    """Return a totally-orderable sort key for any frozen config node."""
+    node_type = type(node)
+    if node_type is tuple:
+        return ("tuple", tuple(_canonical_sort_key(item) for item in node))
+    if node_type is bool:
+        return ("bool", int(node))
+    if node_type in (int, float, str, bytes):
+        return (node_type.__name__, node)
+    if isinstance(node, type):
+        return ("type", f"{node.__module__}.{node.__qualname__}")
+    return ("repr", f"{node_type.__module__}.{node_type.__qualname__}", repr(node))
+
+
+def _freeze_config_value(value: Any, _seen: Optional[set] = None) -> Any:
+    """Convert an arbitrary config value into a deterministic, hashable key."""
+    if value is None:
+        return ("none",)
+    value_type = type(value)
+    if value_type is float:
+        return ("float", "nan" if math.isnan(value) else value)
+    if value_type in (bool, int, str, bytes):
+        return (value_type.__name__, value)
+    if value_type is bytearray:
+        return ("bytearray", bytes(value))
+
+    obj_id = id(value)
+    if _seen is None:
+        _seen = set()
+    if obj_id in _seen:
+        return ("cycle", obj_id)
+
+    _seen.add(obj_id)
+    try:
+        if isinstance(value, Mapping):
+            items = [(_freeze_config_value(k, _seen), _freeze_config_value(v, _seen)) for k, v in value.items()]
+            items.sort(key=_canonical_sort_key)
+            return ("mapping", tuple(items))
+        if isinstance(value, (list, tuple)):
+            return ("seq", value_type, tuple(_freeze_config_value(v, _seen) for v in value))
+        if isinstance(value, (set, frozenset)):
+            items = [_freeze_config_value(v, _seen) for v in value]
+            items.sort(key=_canonical_sort_key)
+            return ("set", value_type, tuple(items))
+        if is_dataclass(value) and not isinstance(value, type):
+            items = tuple((f.name, _freeze_config_value(getattr(value, f.name), _seen)) for f in fields(value))
+            return ("dataclass", value_type, items)
+    finally:
+        _seen.discard(obj_id)
+
+    try:
+        hash(value)
+    except TypeError:
+        return ("unhashable", value_type, obj_id)
+    return ("obj", value_type, value)
+
+
 class VectorStoreRegistry:
     """
     Registry for vector stores.
@@ -169,12 +229,16 @@ class VectorStoreRegistry:
     """
     
     _instance: Optional["VectorStoreRegistry"] = None
+    _lock = threading.RLock()
     
     def __new__(cls) -> "VectorStoreRegistry":
         if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._stores: Dict[str, Callable[..., VectorStoreProtocol]] = {}
-            cls._instance._initialized_stores: Dict[str, VectorStoreProtocol] = {}
+            with cls._lock:
+                if cls._instance is None:
+                    instance = super().__new__(cls)
+                    instance._stores: Dict[str, Callable[..., VectorStoreProtocol]] = {}
+                    instance._initialized_stores: Dict[Tuple[str, str, Any], VectorStoreProtocol] = {}
+                    cls._instance = instance
         return cls._instance
     
     def register(
@@ -189,7 +253,23 @@ class VectorStoreRegistry:
             name: Unique name for the store (e.g., "chroma", "pinecone")
             factory: Callable that returns a VectorStoreProtocol instance
         """
-        self._stores[name] = factory
+        with self._lock:
+            if self._stores.get(name) is not factory:
+                self._initialized_stores = {
+                    key: store
+                    for key, store in self._initialized_stores.items()
+                    if key[0] != name
+                }
+            self._stores[name] = factory
+
+    @staticmethod
+    def _make_cache_key(
+        name: str,
+        config: Optional[Dict[str, Any]],
+        namespace: Optional[str],
+    ) -> Tuple[str, str, Any]:
+        normalized_config = {} if config is None else config
+        return (name, namespace or "default", _freeze_config_value(normalized_config))
     
     def get(
         self, 
@@ -200,6 +280,9 @@ class VectorStoreRegistry:
         """
         Get a vector store by name (lazy initialization).
         
+        Cached instances are keyed by store name, namespace, and configuration
+        so distinct configurations return distinct store instances.
+        
         Args:
             name: Store name
             config: Optional configuration dict
@@ -208,29 +291,35 @@ class VectorStoreRegistry:
         Returns:
             VectorStoreProtocol instance or None
         """
-        cache_key = f"{name}:{namespace or 'default'}"
+        cache_key = self._make_cache_key(name, config, namespace)
         
-        if cache_key in self._initialized_stores:
-            return self._initialized_stores[cache_key]
+        with self._lock:
+            if cache_key in self._initialized_stores:
+                return self._initialized_stores[cache_key]
+            factory = self._stores.get(name)
         
-        if name in self._stores:
+        if factory is not None:
             try:
-                store = self._stores[name](config=config, namespace=namespace)
-                self._initialized_stores[cache_key] = store
-                return store
+                store = factory(config=config, namespace=namespace)
             except Exception as e:
                 logger.warning(f"Failed to initialize vector store '{name}': {e}")
                 return None
+            with self._lock:
+                if self._stores.get(name) is factory:
+                    return self._initialized_stores.setdefault(cache_key, store)
+            return store
         return None
     
     def list_stores(self) -> List[str]:
         """List all registered store names."""
-        return list(self._stores.keys())
+        with self._lock:
+            return list(self._stores.keys())
     
     def clear(self) -> None:
         """Clear all registered stores (mainly for testing)."""
-        self._stores.clear()
-        self._initialized_stores.clear()
+        with self._lock:
+            self._stores.clear()
+            self._initialized_stores.clear()
 
 def get_vector_store_registry() -> VectorStoreRegistry:
     """Get the global vector store registry instance."""
