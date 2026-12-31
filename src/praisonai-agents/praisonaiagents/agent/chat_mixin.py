@@ -8574,8 +8574,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             logger.debug("Failed to close native provider stream", exc_info=True)
 
                     def _new_part():
-                        nonlocal _finish
-                        _finish = None  # each part reports its own end
+                        nonlocal _finish, _last
+                        _finish = _last = None  # each part reports its own end
 
                     def _continue_with(sent_args, record_usage):
                         """Return the function that asks for the rest of a cut answer."""

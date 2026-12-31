@@ -1015,7 +1015,9 @@ def test_custom_usage_uses_known_prices_or_the_configured_model(routed, reported
         }
 
 
-def test_manual_routing_keeps_the_configured_name_of_a_bare_model():
+def test_manual_routing_keeps_the_configured_name_of_a_bare_model(monkeypatch):
+    for variable in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(variable, raising=False)
     name = "claude-sonnet-4-5"
     agent = RouterAgent(
         instructions="Help", rules=False, output="silent",

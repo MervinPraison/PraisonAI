@@ -293,7 +293,7 @@ def own_provider_model_name(model):
 
 def names_own_route(settings) -> bool:
     """True when LLM settings name an endpoint, sign-in or provider of their own."""
-    return any(settings.get(key) for key in ('auth', 'base_url', 'api_base', 'provider'))
+    return any(settings.get(key) for key in ('auth', 'base_url', 'api_base', 'provider', 'custom_llm_provider'))
 
 
 def _resolve_agent_provider(model_name: str) -> Optional[str]:

@@ -264,11 +264,12 @@ class TestConnectorsCli:
             assert "connect" in out  # distinguishes from `praisonai connect`
 
 
-def test_connectors_tools_runs_the_listing(monkeypatch):
+def test_connectors_tools_runs_the_listing(monkeypatch, tmp_path):
     from praisonai_mcp.cli.commands import connectors, mcp
     from praisonai_mcp.mcp_server.tool_index import MCPToolIndex
 
     asked = []
+    monkeypatch.setenv("HOME", str(tmp_path))  # the tool index makes its folder there
     monkeypatch.setattr(mcp, "_require_code", lambda: None)
     monkeypatch.setattr(MCPToolIndex, "list_tools", lambda self, name: asked.append(name) or [])
     result = CliRunner().invoke(connectors.app, ["tools", "example"])

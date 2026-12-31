@@ -340,3 +340,11 @@ def test_a_long_error_is_cut_as_text_and_a_key_error_is_named():
     assert cut["error"].startswith("EEEE") and len(cut["error"]) < 20000
     assert _raised_error(KeyError("amount"))["error"] == "KeyError: 'amount'"
     assert _raised_error(AssertionError())["error"] == "AssertionError"
+
+
+def test_an_error_beside_a_long_field_is_still_cut():
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", output="silent")
+    agent.tool_output_limit = 10000
+    result = {"error": "E" * 9000, "log": "L" * 8000}
+
+    assert len(str(agent._truncate_tool_result("load", result))) < len(str(result))

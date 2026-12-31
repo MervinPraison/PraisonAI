@@ -2106,11 +2106,13 @@ class ToolExecutionMixin:
         try:
             result_str = str(result)
             error = result.get("error") if isinstance(result, dict) else None
-            if isinstance(error, str) and len(error) * 2 > len(result_str):
-                result_str = error  # cut the text of the error, not the printed dict around it
 
             # Get configured limit
             limit = getattr(self, 'tool_output_limit', DEFAULT_TOOL_OUTPUT_LIMIT)
+            # A long error with only a few flags beside it: cut the text of the
+            # error, not the printed dict around it. Other fields keep their own limits.
+            if isinstance(error, str) and len(error) > limit and len(result_str) - len(error) < 500:
+                result_str = error
             
             # Initialize artifact reference before limit check so downstream
             # `if artifact_ref:` guards remain valid on short-result paths.
