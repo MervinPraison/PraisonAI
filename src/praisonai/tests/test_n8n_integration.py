@@ -184,7 +184,7 @@ class TestN8nConverter:
         assert tool_agent is not None
         assert tool_agent["type"] == "n8n-nodes-base.httpRequest"
         assert tool_agent["parameters"]["method"] == "POST"
-        assert "/api/v1/agents/tool_agent/invoke" in tool_agent["parameters"]["url"]
+        assert tool_agent["parameters"]["url"] == "http://127.0.0.1:8000/agents/tool_agent"
         
         # Check simple agent is also converted to HTTP request node
         simple_agent = next((n for n in agent_nodes if "Simple Agent" in n["name"]), None)
@@ -226,7 +226,51 @@ class TestN8nConverter:
         converter = YAMLToN8nConverter()
         result = converter.convert(yaml_workflow)
         agent_node = next(n for n in result["nodes"] if n["type"] == "n8n-nodes-base.httpRequest")
-        assert agent_node["parameters"]["url"].endswith("/api/v1/agents/Agent/One?/invoke")
+        assert agent_node["parameters"]["url"] == "http://127.0.0.1:8000/agents/agent_one"
+
+    def test_colliding_sanitized_agent_ids_are_disambiguated(self):
+        """Agents whose raw IDs sanitize to the same slug get unique URLs and survive round-trip."""
+        from praisonai.n8n import YAMLToN8nConverter, N8nToYAMLConverter
+
+        yaml_workflow = {
+            "name": "Collision Test",
+            "agents": {
+                "sales-agent": {"name": "Sales Dash", "instructions": "Handle dash"},
+                "sales_agent": {"name": "Sales Underscore", "instructions": "Handle underscore"},
+                "sales_agent_2": {"name": "Sales Two", "instructions": "Handle two"},
+            },
+            "steps": [
+                {"agent": "sales-agent"},
+                {"agent": "sales_agent"},
+                {"agent": "sales_agent_2"},
+            ],
+        }
+
+        exported = YAMLToN8nConverter().convert(yaml_workflow)
+        http_nodes = {
+            n["name"]: n["parameters"]["url"]
+            for n in exported["nodes"]
+            if n["type"] == "n8n-nodes-base.httpRequest"
+        }
+
+        assert http_nodes == {
+            "Sales Underscore": "http://127.0.0.1:8000/agents/sales_agent",
+            "Sales Two": "http://127.0.0.1:8000/agents/sales_agent_2",
+            "Sales Dash": "http://127.0.0.1:8000/agents/sales_agent_3",
+        }
+        assert len(set(http_nodes.values())) == 3
+
+        reimported = N8nToYAMLConverter().convert(exported)
+        assert set(reimported["agents"].keys()) == {
+            "sales_agent",
+            "sales_agent_2",
+            "sales_agent_3",
+        }
+        assert [s["agent"] for s in reimported["steps"]] == [
+            "sales_agent_3",
+            "sales_agent",
+            "sales_agent_2",
+        ]
 
     def test_node_positions_are_sequential(self, sample_agents_yaml_dict):
         """Test that node positions are laid out sequentially."""
@@ -321,6 +365,232 @@ class TestN8nReverseConverter:
         # Check agents converted
         assert len(result["agents"]) == 2
 
+    def test_n8n_to_yaml_recognizes_serve_agent_urls(self):
+        """Reverse converter accepts current /agents/{id} URLs alongside legacy /api/v1/.../invoke."""
+        from praisonai.n8n import N8nToYAMLConverter
+
+        workflow = {
+            "name": "Serve URL Workflow",
+            "nodes": [
+                {
+                    "name": "Manual Trigger",
+                    "type": "n8n-nodes-base.manualTrigger",
+                    "position": [250, 300],
+                    "parameters": {},
+                },
+                {
+                    "name": "Research Agent",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [450, 300],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "http://127.0.0.1:8000/agents/researcher",
+                    },
+                },
+                {
+                    "name": "External Call",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [650, 300],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "https://example.com/webhook",
+                    },
+                },
+            ],
+            "connections": {
+                "Manual Trigger": {
+                    "main": [[{"node": "Research Agent", "type": "main", "index": 0}]]
+                }
+            },
+        }
+
+        result = N8nToYAMLConverter().convert(workflow)
+        assert list(result["agents"].keys()) == ["researcher"]
+        assert result["steps"] == [{"agent": "researcher"}]
+
+    def test_n8n_to_yaml_preserves_legacy_dotted_agent_ids(self):
+        """Legacy /api/v1/agents/{id}/invoke URLs with dotted IDs are recognized and preserved."""
+        from praisonai.n8n import N8nToYAMLConverter
+
+        workflow = {
+            "name": "Legacy Dotted Workflow",
+            "nodes": [
+                {
+                    "name": "Manual Trigger",
+                    "type": "n8n-nodes-base.manualTrigger",
+                    "position": [250, 300],
+                    "parameters": {},
+                },
+                {
+                    "name": "Dotted Agent Display Name",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [450, 300],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "http://localhost:8000/api/v1/agents/foo.bar/invoke",
+                    },
+                },
+                {
+                    "name": "Versioned Agent",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [650, 300],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "http://localhost:8000/api/v1/agents/team.v2-helper_1/invoke?mode=sync",
+                    },
+                },
+            ],
+            "connections": {
+                "Manual Trigger": {
+                    "main": [[{"node": "Dotted Agent Display Name", "type": "main", "index": 0}]]
+                },
+                "Dotted Agent Display Name": {
+                    "main": [[{"node": "Versioned Agent", "type": "main", "index": 0}]]
+                },
+            },
+        }
+
+        result = N8nToYAMLConverter().convert(workflow)
+        assert list(result["agents"].keys()) == ["foo.bar", "team.v2-helper_1"]
+        assert result["steps"] == [
+            {"agent": "foo.bar"},
+            {"agent": "team.v2-helper_1"},
+        ]
+
+    def test_n8n_to_yaml_switch_resolves_url_derived_agent_ids(self):
+        """Switch routes resolve target nodes to their URL-derived agent IDs, not display names."""
+        from praisonai.n8n import N8nToYAMLConverter
+
+        workflow = {
+            "name": "Switch Display Name Mismatch",
+            "nodes": [
+                {
+                    "name": "Manual Trigger",
+                    "type": "n8n-nodes-base.manualTrigger",
+                    "position": [250, 300],
+                    "parameters": {},
+                },
+                {
+                    "name": "Intake Classifier",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [450, 300],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "http://127.0.0.1:8000/agents/triage_bot",
+                    },
+                },
+                {
+                    "name": "Router 1",
+                    "type": "n8n-nodes-base.switch",
+                    "position": [650, 300],
+                    "parameters": {
+                        "rules": {
+                            "rules": [
+                                {"operation": "equal", "value1": "={{$json.condition}}", "value2": "billing"},
+                                {"operation": "equal", "value1": "={{$json.condition}}", "value2": "legacy"},
+                            ]
+                        }
+                    },
+                },
+                {
+                    "name": "Premium Billing Desk",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [850, 200],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "http://127.0.0.1:8000/agents/billing_agent",
+                    },
+                },
+                {
+                    "name": "Legacy Escalation Queue",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [850, 400],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "http://localhost:8000/api/v1/agents/ops.tier2/invoke",
+                    },
+                },
+            ],
+            "connections": {
+                "Manual Trigger": {
+                    "main": [[{"node": "Intake Classifier", "type": "main", "index": 0}]]
+                },
+                "Intake Classifier": {
+                    "main": [[{"node": "Router 1", "type": "main", "index": 0}]]
+                },
+                "Router 1": {
+                    "main": [
+                        [{"node": "Premium Billing Desk", "type": "main", "index": 0}],
+                        [{"node": "Legacy Escalation Queue", "type": "main", "index": 0}],
+                    ]
+                },
+            },
+        }
+
+        result = N8nToYAMLConverter().convert(workflow)
+        assert set(result["agents"].keys()) == {"triage_bot", "billing_agent", "ops.tier2"}
+        assert result["steps"] == [
+            {"agent": "triage_bot"},
+            {"route": {"billing": ["billing_agent"], "legacy": ["ops.tier2"]}},
+        ]
+
+    def test_n8n_to_yaml_if_resolves_url_derived_agent_ids(self):
+        """IF branches resolve target nodes to their URL-derived agent IDs, not display names."""
+        from praisonai.n8n import N8nToYAMLConverter
+
+        workflow = {
+            "name": "IF Display Name Mismatch",
+            "nodes": [
+                {
+                    "name": "Manual Trigger",
+                    "type": "n8n-nodes-base.manualTrigger",
+                    "position": [250, 300],
+                    "parameters": {},
+                },
+                {
+                    "name": "Priority Gate",
+                    "type": "n8n-nodes-base.if",
+                    "position": [450, 300],
+                    "parameters": {},
+                },
+                {
+                    "name": "VIP Concierge Team",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [650, 200],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "http://127.0.0.1:8000/agents/vip_agent",
+                    },
+                },
+                {
+                    "name": "Standard Queue Worker",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [650, 400],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "http://localhost:8000/api/v1/agents/std.worker/invoke",
+                    },
+                },
+            ],
+            "connections": {
+                "Manual Trigger": {
+                    "main": [[{"node": "Priority Gate", "type": "main", "index": 0}]]
+                },
+                "Priority Gate": {
+                    "main": [
+                        [{"node": "VIP Concierge Team", "type": "main", "index": 0}],
+                        [{"node": "Standard Queue Worker", "type": "main", "index": 0}],
+                    ]
+                },
+            },
+        }
+
+        result = N8nToYAMLConverter().convert(workflow)
+        assert set(result["agents"].keys()) == {"vip_agent", "std.worker"}
+        assert result["steps"] == [
+            {"route": {"true": ["vip_agent"], "false": ["std.worker"]}}
+        ]
+
 
 class TestN8nClient:
     """Tests for N8nClient API integration."""
@@ -387,6 +657,30 @@ class TestN8nCLIIntegration:
         # Commands should be callable functions
         assert callable(export)
         assert callable(preview)
+
+    def test_export_cli_supports_api_url_option(self, tmp_path):
+        """``praisonai n8n export --api-url`` writes serve-compatible node URLs."""
+        from typer.testing import CliRunner
+        from praisonai.cli.commands.n8n import app
+
+        yaml_file = tmp_path / "team.yaml"
+        yaml_file.write_text(
+            "name: Team\n"
+            "agents:\n"
+            "  researcher:\n"
+            "    name: Researcher\n"
+            "    instructions: Research\n"
+        )
+        out_file = tmp_path / "out.json"
+        result = CliRunner().invoke(
+            app,
+            ["export", str(yaml_file), "--output", str(out_file), "--api-url", "http://127.0.0.1:9000/"],
+        )
+        assert result.exit_code == 0, result.output
+        exported = json.loads(out_file.read_text())
+        http_nodes = [n for n in exported["nodes"] if n["type"] == "n8n-nodes-base.httpRequest"]
+        assert len(http_nodes) == 1
+        assert http_nodes[0]["parameters"]["url"] == "http://127.0.0.1:9000/agents/researcher"
 
 
 class TestN8nCommandErrors:

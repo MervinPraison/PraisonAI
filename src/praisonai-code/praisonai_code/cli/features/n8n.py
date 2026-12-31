@@ -28,6 +28,44 @@ except ImportError:
 from .base import FlagHandler
 
 
+def _sanitize_agent_url_id(agent_id: str, fallback: str = "agent") -> str:
+    """Convert an agent identifier into a single safe URL path segment."""
+    agent_url_id = re.sub(r"[^a-z0-9_]", "_", agent_id.lower())
+    return re.sub(r"_+", "_", agent_url_id).strip("_") or fallback
+
+
+def _allocate_agent_url_ids(agent_ids: List[str]) -> Dict[str, str]:
+    """Map each distinct agent identifier to a unique sanitized URL path segment.
+
+    Identifiers that are already sanitized keep their exact name when another
+    identifier collides with them after sanitization (e.g. ``sales_agent`` stays
+    ``sales_agent`` while ``sales-agent`` becomes ``sales_agent_2``).
+    """
+    distinct_ids = list(dict.fromkeys(agent_ids))
+    allocated: Dict[str, str] = {}
+    used: set[str] = set()
+
+    for idx, raw_id in enumerate(distinct_ids, start=1):
+        base = _sanitize_agent_url_id(raw_id, fallback=f"agent_{idx}")
+        if raw_id == base and base not in used:
+            allocated[raw_id] = base
+            used.add(base)
+
+    for idx, raw_id in enumerate(distinct_ids, start=1):
+        if raw_id in allocated:
+            continue
+        base = _sanitize_agent_url_id(raw_id, fallback=f"agent_{idx}")
+        candidate = base
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        allocated[raw_id] = candidate
+        used.add(candidate)
+
+    return allocated
+
+
 def _default_api_url(n8n_url: str, port: int = 8005) -> str:
     """Return a host-reachable URL for PraisonAI API based on where n8n runs."""
     # If n8n is local Docker and explicit Docker env flag is set, use host.docker.internal on mac/windows
@@ -306,6 +344,13 @@ class N8nHandler(FlagHandler):
         prev_node_name = trigger_node["name"]
         x_position = 450
         
+        # Pre-allocate disambiguated sanitized URL IDs across all agents and steps
+        all_agent_ids = list(agents.keys()) if isinstance(agents, dict) else []
+        for step in steps:
+            if isinstance(step, dict) and step.get('agent'):
+                all_agent_ids.append(step['agent'])
+        agent_url_ids = _allocate_agent_url_ids(all_agent_ids)
+
         # Create one HTTP node per agent step
         for i, step in enumerate(steps):
             if isinstance(step, dict):
@@ -320,7 +365,8 @@ class N8nHandler(FlagHandler):
                     action=action,
                     position=[x_position, 300],
                     index=i,
-                    is_first=(i == 0)
+                    is_first=(i == 0),
+                    agent_url_id=agent_url_ids.get(agent_id),
                 )
                 nodes.append(agent_node)
                 
@@ -420,7 +466,8 @@ class N8nHandler(FlagHandler):
     
     def _create_per_agent_node(self, agent_id: str, agent_config: Dict,
                                 action: str, position: List[int],
-                                index: int, is_first: bool = False) -> Dict[str, Any]:
+                                index: int, is_first: bool = False,
+                                agent_url_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Create an HTTP Request node that calls a specific agent endpoint.
         
@@ -431,14 +478,13 @@ class N8nHandler(FlagHandler):
             position: Node position [x, y]
             index: Node index
             is_first: Whether this is the first agent (uses webhook input)
+            agent_url_id: Optional pre-allocated disambiguated URL path segment
             
         Returns:
             n8n HTTP Request node configuration
         """
         agent_name = agent_config.get('name', agent_id.title())
-        # Convert agent_id to a safe identifier (lowercase, underscores)
-        agent_url_id = re.sub(r"[^a-z0-9_]", "_", agent_id.lower())
-        agent_url_id = re.sub(r"_+", "_", agent_url_id).strip("_") or "agent"
+        resolved_url_id = agent_url_id or _sanitize_agent_url_id(agent_id)
         
         # Build the query - first agent uses webhook input, others use previous response
         # Use JSON.dumps to properly escape action for JavaScript
@@ -458,7 +504,7 @@ class N8nHandler(FlagHandler):
             "position": position,
             "parameters": {
                 "method": "POST",
-                "url": f"{self.praisonai_api_url}/agents/{agent_url_id}/invoke",
+                "url": f"{self.praisonai_api_url.rstrip('/')}/agents/{resolved_url_id}",
                 "sendBody": True,
                 "specifyBody": "json",
                 "jsonBody": f"={{{{ JSON.stringify({{ query: {query_expr} }}) }}}}",
@@ -495,7 +541,7 @@ class N8nHandler(FlagHandler):
             "position": position,
             "parameters": {
                 "method": "POST",
-                "url": f"{self.praisonai_api_url.rstrip('/')}/workflow/execute",
+                "url": f"{self.praisonai_api_url.rstrip('/')}/agents",
                 "sendBody": True,
                 "specifyBody": "json",
                 # Pass the query from webhook body, or use a default
@@ -547,18 +593,11 @@ class N8nHandler(FlagHandler):
     
     def _create_http_request_node(self, agent_id: str, agent_config: Dict,
                                    action: str, position: List[int], 
-                                   index: int) -> Dict[str, Any]:
+                                   index: int,
+                                   agent_url_id: Optional[str] = None) -> Dict[str, Any]:
         """Create an HTTP Request node for an agent."""
         agent_name = agent_config.get('name', agent_id.title())
-        
-        # Build the request body
-        request_body = {
-            "query": action,
-            "agent": agent_id
-        }
-        
-        # Convert agent_id to a safe identifier for URL path
-        agent_url_id = re.sub(r"[^a-z0-9_]", "_", agent_id.lower().replace(" ", "_"))
+        resolved_url_id = agent_url_id or _sanitize_agent_url_id(agent_id)
         
         return {
             "id": f"agent_{index}",
@@ -568,7 +607,7 @@ class N8nHandler(FlagHandler):
             "position": position,
             "parameters": {
                 "method": "POST",
-                "url": f"{self.praisonai_api_url.rstrip('/')}/agents/{agent_url_id}/invoke",
+                "url": f"{self.praisonai_api_url.rstrip('/')}/agents/{resolved_url_id}",
                 "sendBody": True,
                 "specifyBody": "json",
                 "jsonBody": json.dumps({"query": action}),

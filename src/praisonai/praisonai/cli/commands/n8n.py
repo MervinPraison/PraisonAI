@@ -39,7 +39,12 @@ def _n8n_errors(hint: str = "Make sure n8n is running and accessible"):
 def export(
     yaml_path: Path = typer.Argument(..., help="Path to YAML workflow file"),
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="Output JSON file path"),
-    format: str = typer.Option("n8n", "--format", help="Export format (currently only n8n supported)")
+    format: str = typer.Option("n8n", "--format", help="Export format (currently only n8n supported)"),
+    api_url: Optional[str] = typer.Option(
+        None,
+        "--api-url",
+        help="PraisonAI API base URL for exported HTTP Request nodes (default: http://127.0.0.1:8000)",
+    ),
 ):
     """Export PraisonAI YAML workflow to n8n JSON format.
     
@@ -61,7 +66,7 @@ def export(
             yaml_workflow = yaml_lib.safe_load(f)
         
         # Convert to n8n format
-        converter = YAMLToN8nConverter()
+        converter = YAMLToN8nConverter(api_url=api_url) if api_url else YAMLToN8nConverter()
         n8n_json = converter.convert(yaml_workflow)
         
         # Determine output path
