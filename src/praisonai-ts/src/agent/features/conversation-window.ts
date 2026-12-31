@@ -96,6 +96,8 @@ function wholeRuns(rows: readonly DbMessage[]): readonly DbMessage[] {
   });
 }
 
+export const isBranchMessage = (row?: Pick<DbMessage, 'metadata'>): boolean => Boolean(row?.metadata?.branch);
+
 /**
  * Saved rows as conversation messages. Rows of 1.11.0 and earlier hold text only.
  * A limited read can begin, and a store without tool columns always ends, in half
@@ -103,6 +105,7 @@ function wholeRuns(rows: readonly DbMessage[]): readonly DbMessage[] {
  * Gemini refuses a conversation that begins with a tool call.
  */
 export function restoredMessages(rows: readonly DbMessage[], limited = false): any[] {
+  rows = rows.filter((row) => !isBranchMessage(row));
   const answerFirst = limited && (rows[0]?.role === 'assistant' || rows[0]?.role === 'tool');
   if (answerFirst) rows = rows.slice(Math.max(0, rows.findIndex((row) => row.role === 'user')));
   return completeToolRounds(wholeRuns(rows).map((row) => ({

@@ -162,7 +162,7 @@ export async function conversationOf(agent: unknown, context?: WorkflowContext):
 export async function savedConversation(agent: unknown, context?: WorkflowContext): Promise<any[]> {
   const { dbAdapter, autoRestore, sessionId } = agent as any;
   if (!dbAdapter || !autoRestore || (await forkedHistory(agent, context))?.separate) return [];
-  return dbAdapter.getMessages(sessionId);
+  return (await dbAdapter.getMessages(sessionId)).filter((m: any) => !m?.metadata?.branch);
 }
 
 /** Note which agent a step made by `AgentFlow.agent()` runs, for {@link sharedAgents}. */

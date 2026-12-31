@@ -19,8 +19,8 @@ export async function openConversation(options: { session?: unknown; db?: unknow
   if (id === undefined) return { history: [], save: async () => undefined, replace: async () => undefined };
   if (typeof id !== 'string' || !id) throw new Error('--session needs a session ID');
   const { store } = await openStore(options);
-  const history = (await store.getMessages(id)).flatMap(({ role, content }) =>
-    (role === 'user' || role === 'assistant') && content ? [{ role, content }] : []);
+  const history = (await store.getMessages(id)).flatMap(({ role, content, metadata }) =>
+    !metadata?.branch && (role === 'user' || role === 'assistant') && content ? [{ role, content }] : []);
   const add = async (turns: Turn[]) => {
     const now = Date.now();
     if (!(await store.getSession(id))) await store.createSession({ id, createdAt: now, updatedAt: now });
