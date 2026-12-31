@@ -9,7 +9,7 @@ from ..agent.agent import Agent
 from ..errors import BudgetExceededError
 from ..output.models import TaskOutput
 from ..task.task import Task
-from ..main import display_error
+from ..main import clean_triple_backticks, display_error
 from ..run_outcome import AgentRunOutcome, RunStatus, validate_decision_string
 from .manager_schema import ManagerInstructions
 import csv
@@ -449,7 +449,10 @@ class Process:
             Exception: If parsing fails
         """
         try:
-            parsed_json = json.loads(response)
+            # Models without a native JSON mode often wrap the object in a
+            # ```json fence; strip it as clean_json_output does for tasks.
+            text = clean_triple_backticks(response) if isinstance(response, str) else response
+            parsed_json = json.loads(text)
             return ManagerInstructions(**parsed_json)
         except (json.JSONDecodeError, ValueError, TypeError) as e:
             raise Exception(f"Failed to parse response: {response}") from e
