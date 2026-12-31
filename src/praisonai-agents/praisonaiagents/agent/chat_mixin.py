@@ -7102,10 +7102,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         )
 
                 try:
-                    _custom_system_prompt = self._build_system_prompt(
-                        tools,
-                        memory_prefetch_context=memory_prefetch_context,
-                    )
+                    if getattr(self, "_memory_instance", None):
+                        _custom_system_prompt = await asyncio.to_thread(
+                            self._build_system_prompt,
+                            tools,
+                            memory_prefetch_context=memory_prefetch_context,
+                        )
+                    else:
+                        _custom_system_prompt = self._build_system_prompt(
+                            tools,
+                            memory_prefetch_context=memory_prefetch_context,
+                        )
                     # C1 - per-call seed forwarding (async path)
                     llm_kwargs = {
                         'prompt': model_prompt,
@@ -7218,16 +7225,29 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     return await self._anone_after_failed_turn(e)
 
             # For OpenAI client
-            # Use the new _build_messages helper method
-            messages, original_prompt = self._build_messages(
-                model_prompt,
-                temperature,
-                output_json,
-                output_pydantic,
-                tools=tools,
-                restore_durable=False,
-                memory_prefetch_context=memory_prefetch_context,
-            )
+            # Use the new _build_messages helper method; offload when memory is
+            # active so synchronous memory/embedding lookups do not stall the loop.
+            if getattr(self, "_memory_instance", None):
+                messages, original_prompt = await asyncio.to_thread(
+                    self._build_messages,
+                    model_prompt,
+                    temperature,
+                    output_json,
+                    output_pydantic,
+                    tools=tools,
+                    restore_durable=False,
+                    memory_prefetch_context=memory_prefetch_context,
+                )
+            else:
+                messages, original_prompt = self._build_messages(
+                    model_prompt,
+                    temperature,
+                    output_json,
+                    output_pydantic,
+                    tools=tools,
+                    restore_durable=False,
+                    memory_prefetch_context=memory_prefetch_context,
+                )
             if model_prompt is not prompt:
                 original_prompt = prompt
             durable_context = self._get_durable_run_context()

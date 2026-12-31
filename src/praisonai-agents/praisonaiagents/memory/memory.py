@@ -708,12 +708,48 @@ class Memory(MemoryCoreMixin):
             self.use_rag = False
 
 
+    _QUERY_EMBEDDING_CACHE_MAXSIZE = 64
+
     def _get_embedding(self, text: str) -> List[float]:
-        """Get embedding for text using the unified embedding module."""
+        """Get embedding for text using the unified embedding module.
+
+        Reuses a small per-instance thread-safe LRU cache keyed by
+        ``(self.embedding_model, text)`` so back-to-back searches in
+        ``build_context_for_task`` (short-term, long-term, entity) and
+        repeated turns with the same goal avoid redundant embedding calls.
+        """
+        from collections import OrderedDict
+
+        model = getattr(self, "embedding_model", None)
+        cache_key = (
+            (model, text)
+            if isinstance(text, str) and (model is None or isinstance(model, str))
+            else None
+        )
+        lock = self.__dict__.setdefault("_embedding_cache_lock", threading.Lock())
+        cache = self.__dict__.setdefault("_embedding_cache", OrderedDict())
+
+        if cache_key is not None:
+            with lock:
+                cached = cache.get(cache_key)
+                if cached is not None:
+                    cache.move_to_end(cache_key)
+                    return list(cached)
+
         try:
             from praisonaiagents.embedding import embedding
-            result = embedding(text, model=self.embedding_model)
-            return result.embeddings[0] if result.embeddings else None
+            result = embedding(text, model=model)
+            raw_vec = result.embeddings[0] if result.embeddings else None
+            vec = raw_vec if raw_vec else None
+            if vec is not None and cache_key is not None:
+                stored = list(vec)
+                with lock:
+                    cache[cache_key] = stored
+                    cache.move_to_end(cache_key)
+                    while len(cache) > self._QUERY_EMBEDDING_CACHE_MAXSIZE:
+                        cache.popitem(last=False)
+                return list(stored)
+            return vec
         except Exception as e:
             self._log_verbose(f"Error getting embedding: {e}", logging.ERROR)
             return None
@@ -1066,9 +1102,7 @@ class Memory(MemoryCoreMixin):
             
         elif self.use_rag and hasattr(self, "chroma_col"):
             try:
-                from praisonaiagents.embedding import embedding
-                result = embedding(query, model=self.embedding_model)
-                query_embedding = result.embeddings[0] if result.embeddings else None
+                query_embedding = self._get_embedding(query)
                 
                 if query_embedding is None:
                     self._log_verbose("Failed to get embedding for query", logging.WARNING)
@@ -1439,9 +1473,7 @@ class Memory(MemoryCoreMixin):
 
         if not found and self.use_rag and hasattr(self, "chroma_col"):
             try:
-                from praisonaiagents.embedding import embedding as get_embedding
-                result = get_embedding(query, model=self.embedding_model)
-                query_embedding = result.embeddings[0] if result.embeddings else None
+                query_embedding = self._get_embedding(query)
                 
                 if query_embedding is None:
                     self._log_verbose("Failed to get embedding for query", logging.WARNING)
