@@ -146,7 +146,9 @@ def test_non_string_llm_argument_does_not_raise(clean_env, monkeypatch):
 
     agent = Agent(instructions="test", llm={"temperature": 0.5})
 
-    assert agent._using_custom_llm is False
+    # The dict's settings go to the default model, on the route that applies them.
+    assert isinstance(agent.llm, str)
+    assert agent._llm_init_params["temperature"] == 0.5
 
 
 @pytest.mark.parametrize("container", ["team", "flow"])

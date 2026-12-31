@@ -3056,6 +3056,11 @@ class BotSessionManager:
                     # Store response to return after cleanup
                     result = response
                     
+            except asyncio.CancelledError:
+                # Stopped on purpose, so the next start must not report it as lost.
+                if journal_key is not None:
+                    self._ingress_journal.disown(journal_key)
+                raise
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
                 if journal_key is not None and not may_repeat(e):
@@ -3583,7 +3588,10 @@ class BotSessionManager:
         """
         found: Dict[Tuple[str, str, str], List[Any]] = {}
         for entry in self._ingress_journal.lost() if self._ingress_journal else []:
-            if entry.platform != self._platform or not entry.account.endswith(self._bot_key):
+            # "name:key" for a bot with a token; a bot without one takes no other bot's entries.
+            mine = (entry.account.endswith(f":{self._bot_key}") if self._bot_key
+                    else ":" not in entry.account)
+            if entry.platform != self._platform or not mine:
                 continue
             data = json.loads(entry.payload)
             where = (entry.channel_id, data.get("thread_id") or "", data.get("user_id") or "")

@@ -4,6 +4,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 from praisonaiagents.bots import BotConfig
@@ -171,3 +172,25 @@ def test_a_journal_file_of_an_earlier_version_is_opened(tmp_path):
     journal = InboundJournal(path)
     assert journal.size() == 1
     assert journal.receive("telegram", "default", "42", "17", {}) is not None
+
+
+def test_a_cancelled_turn_gives_up_its_claim_at_once():
+    class SlowAgent:
+        chat_history = []
+
+        def chat(self, prompt):
+            time.sleep(1)
+
+    session = build_session_manager(BotConfig(token="token-1"), "telegram")
+    owners = []
+
+    async def main():
+        turn = asyncio.create_task(session.chat(SlowAgent(), "7", "hello", chat_id="42", message_id="17"))
+        await asyncio.sleep(0.3)
+        turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
+        with sqlite3.connect(session._ingress_journal.path) as db:  # while the process still runs
+            owners.extend(db.execute("SELECT owner FROM ingress_journal").fetchall())
+
+    asyncio.run(main())
+    assert owners == [(None,)]
