@@ -30,6 +30,7 @@ def test_the_conversation_of_the_request_is_what_the_model_gets(server):
     with serve(AGUI(agent=make())) as client:
         post(client, messages)
         post(client, messages)  # the same thread asks again
+    assert len(server.bodies) == 2
     for body in server.bodies:
         assert body.count("FIRST-QUESTION") == 1 and body.count("THE-ANSWER") == 1 and body.count("NEXT") == 1
         assert body.index("FIRST-QUESTION") < body.index("THE-ANSWER") < body.index("NEXT")
@@ -96,3 +97,159 @@ def test_state_changed_by_a_tool_in_a_run_reaches_the_client(server):
     with serve(AGUI(agent=make(tools=[first, second]))) as client:
         text = post(client, [user("GO")], state={"seen": None}, forwardedProps={"who": "ME"})
     assert 'STATE_SNAPSHOT' in text and '"seen":"ME"' in text.replace(" ", "")
+
+
+def test_tool_replacing_metadata_state_propagates_without_leaking_local_keys():
+    seen_by_second = {}
+
+    def replace_state(state: Injected[AgentState]) -> str:
+        state.metadata["state"] = {"count": 42}
+        state.metadata["local_only"] = "secret"
+        state.metadata["agent_name"] = "spoofed"
+        return "ok"
+
+    def read_and_update(state: Injected[AgentState]) -> str:
+        seen_by_second["state"] = dict(state.metadata["state"])
+        seen_by_second["has_local"] = "local_only" in state.metadata
+        seen_by_second["agent_name"] = state.metadata["agent_name"]
+        state.metadata.update({"state": {"count": 43}})
+        return "ok"
+
+    agent = make(tools=[replace_state, read_and_update])
+    shared = _SharedState({"count": 1}, {"user_id": "u"})
+    set_host_metadata(shared.metadata)
+    try:
+        agent.execute_tool("replace_state", {})
+        events_1 = list(shared.changes())
+        agent.execute_tool("read_and_update", {})
+        events_2 = list(shared.changes())
+    finally:
+        set_host_metadata({})
+    assert len(events_1) == 1 and events_1[0].snapshot == {"count": 42}
+    assert seen_by_second == {"state": {"count": 42}, "has_local": False, "agent_name": agent.name}
+    assert len(events_2) == 1 and events_2[0].snapshot == {"count": 43}
+    assert "local_only" not in shared.metadata and "agent_name" not in shared.metadata
+    assert get_host_metadata() == {}
+
+
+def test_sync_team_sees_host_metadata_in_executor():
+    class SyncTeam:
+        def start(self, prompt):
+            meta = get_host_metadata()
+            meta["state"]["who"] = meta.get("forwarded_props", {}).get("who")
+            return f"hi {prompt}"
+
+    with serve(AGUI(agents=SyncTeam())) as client:
+        text = post(client, [user("GO")], state={"who": None}, forwardedProps={"who": "TEAM-USER"})
+    assert "STATE_SNAPSHOT" in text and '"who":"TEAM-USER"' in text.replace(" ", "")
+    assert get_host_metadata() == {}
+
+
+def test_client_history_is_not_trailed_by_db_restore(server):
+    from types import SimpleNamespace
+    from praisonaiagents import MemoryConfig
+
+    class FakeDb:
+        def __init__(self):
+            self.started = 0
+
+        def on_agent_start(self, **_kwargs):
+            self.started += 1
+            return [
+                SimpleNamespace(role="user", content="OLD-DB-USER", tool_calls=None, tool_call_id=None),
+                SimpleNamespace(role="assistant", content="OLD-DB-ASSISTANT", tool_calls=None, tool_call_id=None),
+            ]
+
+        def on_user_message(self, *_args, **_kwargs):
+            pass
+
+        def on_agent_message(self, *_args, **_kwargs):
+            pass
+
+    db = FakeDb()
+    messages = [user("CLIENT-FIRST"), {"id": "2", "role": "assistant", "content": "CLIENT-REPLY"}, user("CLIENT-NEXT")]
+    with serve(AGUI(agent=make(memory=MemoryConfig(db=db)))) as client:
+        post(client, messages)
+    assert db.started == 1
+    assert len(server.bodies) == 1
+    body = server.bodies[0]
+    assert "OLD-DB-USER" not in body and "OLD-DB-ASSISTANT" not in body
+    assert body.index("CLIENT-FIRST") < body.index("CLIENT-REPLY") < body.index("CLIENT-NEXT")
+
+
+def test_client_history_is_auto_saved_without_duplicates(server):
+    from praisonaiagents import MemoryConfig
+
+    def start():
+        return serve(AGUI(agent=make(memory=MemoryConfig(session_id="shop", auto_save="shop"))))
+
+    turn1 = [user("CLIENT-FIRST"), {"id": "2", "role": "assistant", "content": "CLIENT-ANSWER"}, user("SECOND")]
+    with start() as client:
+        post(client, turn1)
+        # Re-sending the same prefix + new message should not duplicate stored turns
+        turn2 = turn1 + [{"id": "4", "role": "assistant", "content": "ok"}, user("THIRD")]
+        post(client, turn2)
+    server.bodies.clear()
+    # After restart, sending only a new message should still see CLIENT-FIRST from disk
+    with start() as client:
+        post(client, [user("AFTER-RESTART")])
+    assert len(server.bodies) == 1
+    body = server.bodies[0]
+    assert body.count("CLIENT-FIRST") == 1
+    assert body.count("CLIENT-ANSWER") == 1
+    assert "AFTER-RESTART" in body
+
+
+def test_concurrent_requests_on_same_thread_do_not_race_history():
+    import asyncio
+    from praisonaiagents.ui.agui.types import RunAgentInput
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    seen_histories = []
+
+    agent = make()
+    agui = AGUI(agent=agent)
+    entity = agui._conversations.get("same-thread")
+
+    async def fake_achat(prompt, **_kwargs):
+        snap_before = [m["content"] for m in entity.chat_history]
+        if prompt == "TURN-1":
+            entered.set()
+            await release.wait()
+        snap_after = [m["content"] for m in entity.chat_history]
+        seen_histories.append((prompt, snap_before, snap_after))
+        return f"done:{prompt}"
+
+    entity.achat = fake_achat
+
+    async def run():
+        req1 = RunAgentInput(
+            threadId="same-thread",
+            runId="r1",
+            messages=[user("HIST-1"), {"id": "a1", "role": "assistant", "content": "ANS-1"}, user("TURN-1")],
+        )
+        req2 = RunAgentInput(
+            threadId="same-thread",
+            runId="r2",
+            messages=[user("HIST-2"), {"id": "a2", "role": "assistant", "content": "ANS-2"}, user("TURN-2")],
+        )
+
+        async def consume(req):
+            return [e async for e in agui._run_agent(req)]
+
+        t1 = asyncio.create_task(consume(req1))
+        await entered.wait()
+        t2 = asyncio.create_task(consume(req2))
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.gather(t1, t2)
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(run())
+    finally:
+        loop.close()
+
+    assert seen_histories[0] == ("TURN-1", ["HIST-1", "ANS-1"], ["HIST-1", "ANS-1"])
+    assert seen_histories[1] == ("TURN-2", ["HIST-2", "ANS-2"], ["HIST-2", "ANS-2"])

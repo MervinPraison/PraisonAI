@@ -32,7 +32,7 @@ from praisonaiagents.ui.agui.types import (
 from praisonaiagents._logging import get_logger
 from praisonaiagents.ui.protocols import is_a2ui_mime_type
 from praisonaiagents.streaming.events import StreamEventType as _SE
-from praisonaiagents.tools.injected import set_host_metadata
+from praisonaiagents.tools.injected import get_host_metadata, set_host_metadata
 
 logger = get_logger(__name__)
 
@@ -532,11 +532,19 @@ class _SharedState:
     """The ``state`` of a run: tools change it, the client gets it back."""
 
     def __init__(self, state: Optional[Dict[str, Any]], forwarded_props: Any = None):
-        self.state = dict(state or {})
-        self._sent = self._dump()
-        self.metadata: Dict[str, Any] = {"state": self.state}
+        self.metadata: Dict[str, Any] = {"state": dict(state or {})}
         if forwarded_props is not None:
             self.metadata["forwarded_props"] = forwarded_props
+        self._sent = self._dump()
+
+    @property
+    def state(self) -> Dict[str, Any]:
+        current = self.metadata.get("state")
+        return current if isinstance(current, dict) else {}
+
+    @state.setter
+    def state(self, value: Optional[Dict[str, Any]]) -> None:
+        self.metadata["state"] = dict(value) if isinstance(value, Mapping) else {}
 
     def _dump(self) -> str:
         return json.dumps(self.state, sort_keys=True, default=str)
@@ -639,7 +647,10 @@ async def async_stream_agent_response(
             if errored:  # RUN_ERROR is the last event of a run
                 continue
             for agui_event in stream_event_to_agui_events(payload, message_id, buffer):
-                errored = errored or isinstance(agui_event, RunErrorEvent)
+                if isinstance(agui_event, RunErrorEvent):
+                    errored = True
+                    for state_event in shared.changes():
+                        yield state_event
                 if isinstance(agui_event, TextMessageStartEvent):
                     text_started = True
                 yield agui_event
@@ -667,6 +678,8 @@ async def async_stream_agent_response(
 
     except Exception as e:
         if not errored:
+            for state_event in shared.changes():
+                yield state_event
             yield _run_failed_event(e, run_id)
     finally:
         if original_emitter is not None:
@@ -699,6 +712,7 @@ async def async_stream_agents_response(
     
     message_id = str(uuid.uuid4())
     shared = _SharedState(session_state, forwarded_props)
+    prev_metadata = get_host_metadata()
     set_host_metadata(shared.metadata)
     
     try:
@@ -706,9 +720,12 @@ async def async_stream_agents_response(
         if hasattr(agents, 'astart'):
             result = await agents.astart(user_input)
         elif hasattr(agents, 'start'):
-            # Run sync start in executor
+            # run_in_executor does not copy ContextVars; carry the host metadata.
             loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(None, agents.start, user_input)
+            ctx = contextvars.copy_context()
+            result = await loop.run_in_executor(
+                None, lambda: ctx.run(agents.start, user_input)
+            )
         else:
             raise ValueError("Agents must have 'start' or 'astart' method")
         
@@ -716,6 +733,8 @@ async def async_stream_agents_response(
         if isinstance(result, dict):
             task_status = result.get("task_status")
             if isinstance(task_status, Mapping) and "failed" in task_status.values():
+                for state_event in shared.changes():
+                    yield state_event
                 yield _run_failed_event(result.get("task_errors") or "a task failed", run_id)
                 return
         
@@ -741,4 +760,8 @@ async def async_stream_agents_response(
         yield create_run_finished_event(thread_id, run_id)
         
     except Exception as e:
+        for state_event in shared.changes():
+            yield state_event
         yield _run_failed_event(e, run_id)
+    finally:
+        set_host_metadata(prev_metadata)

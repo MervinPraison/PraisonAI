@@ -5,10 +5,12 @@ Exposes PraisonAI Agents via the AG-UI protocol.
 """
 
 import asyncio
+from contextlib import nullcontext
 from praisonaiagents._logging import get_logger
 import uuid
-from typing import AsyncIterator, List, Optional, TYPE_CHECKING
+from typing import Any, AsyncIterator, Dict, List, Optional, TYPE_CHECKING
 
+from praisonaiagents.agent.turn_lock import holding_aturn
 from praisonaiagents.ui._access import access_check, cors_headers
 from praisonaiagents.ui._conversations import Conversations
 from praisonaiagents.ui.agui.types import (
@@ -35,6 +37,45 @@ if TYPE_CHECKING:
     from fastapi import APIRouter
 
 logger = get_logger(__name__)
+
+
+def _same_message(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    return (
+        a.get("role") == b.get("role")
+        and (a.get("content") or "") == (b.get("content") or "")
+        and a.get("tool_calls") == b.get("tool_calls")
+        and a.get("tool_call_id") == b.get("tool_call_id")
+    )
+
+
+async def _sync_client_history(entity: Any, history: List[Dict[str, Any]]) -> None:
+    """Apply AG-UI client history after DB/session init and keep auto-save cursor accurate."""
+    if getattr(entity, "_db", None) is not None and hasattr(entity, "_ainit_db_session"):
+        await entity._ainit_db_session()
+    elif (
+        getattr(entity, "_session_id", None) is not None
+        and not getattr(entity, "_session_store_initialized", True)
+        and hasattr(entity, "_init_session_store")
+    ):
+        await asyncio.to_thread(entity._init_session_store)
+
+    auto_save_lock = getattr(entity, "_auto_save_lock", None)
+    lock_ctx = auto_save_lock if auto_save_lock is not None else nullcontext()
+    with lock_ctx:
+        last_saved = getattr(entity, "_auto_save_last_index", 0)
+        saved_prefix = list(getattr(entity, "chat_history", ()))[:last_saved]
+    matched = 0
+    for old_msg, new_msg in zip(saved_prefix, history):
+        if not _same_message(old_msg, new_msg):
+            break
+        matched += 1
+
+    entity._replace_chat_history(history)
+    with lock_ctx:
+        if hasattr(entity, "_auto_save_last_index"):
+            entity._auto_save_last_index = matched
+    if getattr(entity, "auto_save", None) and matched < len(history) and hasattr(entity, "_auto_save_session"):
+        await asyncio.to_thread(entity._auto_save_session)
 
 class AGUI:
     """
@@ -215,18 +256,19 @@ class AGUI:
                 # A client that sends the whole conversation decides what was
                 # said; one that sends only the new message keeps our history.
                 history = earlier_messages(messages)
-                if history and entity is not self.agent and hasattr(entity, "_replace_chat_history"):
-                    entity._replace_chat_history(history)
-                async for event in async_stream_agent_response(
-                    agent=entity,
-                    user_input=user_input,
-                    thread_id=thread_id,
-                    run_id=run_id,
-                    session_state=session_state,
-                    messages=agui_messages_to_praisonai(messages),
-                    forwarded_props=run_input.forwarded_props,
-                ):
-                    yield event
+                async with holding_aturn(entity):
+                    if history and entity is not self.agent and hasattr(entity, "_replace_chat_history"):
+                        await _sync_client_history(entity, history)
+                    async for event in async_stream_agent_response(
+                        agent=entity,
+                        user_input=user_input,
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        session_state=session_state,
+                        messages=agui_messages_to_praisonai(messages),
+                        forwarded_props=run_input.forwarded_props,
+                    ):
+                        yield event
             
             elif self.agents:
                 async for event in async_stream_agents_response(

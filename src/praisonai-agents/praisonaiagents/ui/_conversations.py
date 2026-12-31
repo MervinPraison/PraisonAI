@@ -8,6 +8,7 @@ see only the messages of the conversation that runs.
 import asyncio
 import hashlib
 import threading
+import types
 from collections import OrderedDict
 from contextlib import nullcontext
 from typing import Any, Dict, Tuple
@@ -73,7 +74,18 @@ def _copy_agent(agent: Any, conversation_id: str) -> Any:
     copy.stream_emitter = agent.stream_emitter  # callbacks that the host added
     for name in ("chat", "achat"):  # replaced on the instance by the host
         if name in vars(agent):
-            setattr(copy, name, vars(agent)[name])
+            override = vars(agent)[name]
+            if isinstance(override, types.MethodType) and override.__self__ is agent:
+                setattr(copy, name, types.MethodType(override.__func__, copy))
+            else:
+                logger.warning(
+                    "Agent %r has an instance-level %r override; copying it onto per-conversation "
+                    "clones may route all conversations through the source agent's history if the "
+                    "override closes over the original agent.",
+                    agent.name,
+                    name,
+                )
+                setattr(copy, name, override)
     stored = agent._session_id or agent.auto_save
     if stored or agent._db is not None:
         # Stored apart too, under a name that is the same after a restart.

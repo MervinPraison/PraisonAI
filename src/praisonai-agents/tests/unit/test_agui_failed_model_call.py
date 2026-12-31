@@ -105,3 +105,54 @@ def test_custom_team_with_scalar_status_finishes(use_async):
     text, types = _post(AGUI(agents=AsyncTeam() if use_async else SyncTeam()))
     assert types[-1] == "RUN_FINISHED" and "RUN_ERROR" not in types
     assert "all done" in text
+
+
+def test_agent_flushes_state_snapshot_before_run_error_on_exception():
+    from praisonaiagents.tools.injected import get_host_metadata
+
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini")
+
+    async def mutate_and_raise(*_args, **_kwargs):
+        get_host_metadata()["state"]["progress"] = "partial"
+        raise RuntimeError("boom")
+
+    agent.achat = mutate_and_raise
+    text, types = _post(AGUI(agent=agent))
+    assert "STATE_SNAPSHOT" in types and types[-1] == "RUN_ERROR"
+    assert types.index("STATE_SNAPSHOT") < types.index("RUN_ERROR")
+    assert '"progress":"partial"' in text.replace(" ", "")
+
+
+def test_agent_flushes_state_snapshot_before_stream_error_event():
+    from praisonaiagents.streaming.events import StreamEvent, StreamEventType
+    from praisonaiagents.tools.injected import get_host_metadata
+
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini")
+
+    async def mutate_and_emit_error(*_args, **_kwargs):
+        get_host_metadata()["state"]["progress"] = "before-stream-err"
+        agent.stream_emitter.emit(StreamEvent(type=StreamEventType.ERROR, error="stream-boom"))
+        return None
+
+    agent.achat = mutate_and_emit_error
+    text, types = _post(AGUI(agent=agent))
+    assert "STATE_SNAPSHOT" in types and types[-1] == "RUN_ERROR"
+    assert types.index("STATE_SNAPSHOT") < types.index("RUN_ERROR")
+    assert '"progress":"before-stream-err"' in text.replace(" ", "")
+
+
+@pytest.mark.parametrize("mode", ["failed_summary", "exception"])
+def test_team_flushes_state_snapshot_before_run_error(mode):
+    from praisonaiagents.tools.injected import get_host_metadata
+
+    class Team:
+        def start(self, _prompt):
+            get_host_metadata()["state"]["step"] = mode
+            if mode == "exception":
+                raise RuntimeError("team-boom")
+            return {"task_status": {"t1": "failed"}, "task_errors": "task-boom"}
+
+    text, types = _post(AGUI(agents=Team()))
+    assert "STATE_SNAPSHOT" in types and types[-1] == "RUN_ERROR"
+    assert types.index("STATE_SNAPSHOT") < types.index("RUN_ERROR")
+    assert f'"step":"{mode}"' in text.replace(" ", "")

@@ -312,6 +312,11 @@ async def subscribe_task(task_id: str, task_store, encoder=None) -> AsyncIterato
 
     encoder = encoder or A2AEventEncoder()
     task = task_store.get_task(task_id)
+    if task is None:  # evicted
+        done = encoder.encode_done()
+        if done:
+            yield done
+        return
     state, sent = task.status.state, len(task.artifacts or [])
     yield encoder.encode_task(task)
     while state not in TERMINAL_STATES:
