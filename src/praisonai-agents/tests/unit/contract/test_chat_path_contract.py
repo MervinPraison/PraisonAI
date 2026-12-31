@@ -78,6 +78,32 @@ def _responses_output(req):
              "content": [{"type": "output_text", "text": "hello", "annotations": []}]}]
 
 
+def _order_error(req):
+    """Why a model API refuses the order of this request, or None: one reply per call, directly after it."""
+    if req.get("previous_response_id"):  # the server holds the calls
+        return None
+    if isinstance(req.get("input"), list):  # Responses API: an output needs its call before it
+        waiting = set()
+        for item in req["input"]:
+            if item.get("type") == "function_call":
+                waiting.add(item["call_id"])
+            elif item.get("type") == "function_call_output":
+                if item["call_id"] not in waiting:
+                    return f"No tool call found for function call output {item['call_id']}"
+                waiting.remove(item["call_id"])
+        return f"No tool output found for function call {waiting}" if waiting else None
+    waiting = set()
+    for message in [*req.get("messages", ()), {"role": "end"}]:
+        if message["role"] == "tool":
+            if message["tool_call_id"] not in waiting:
+                return "a 'tool' message must answer a call of the preceding message with 'tool_calls', once"
+            waiting.remove(message["tool_call_id"])
+        elif waiting:
+            return f"tool_call_ids did not have response messages: {waiting}"
+        else:
+            waiting = {call["id"] for call in message.get("tool_calls") or ()}
+
+
 def _sse(events):
     return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
 
@@ -100,6 +126,8 @@ class _Handler(BaseHTTPRequestHandler):
         time.sleep(STATE["delay"])
         if STATE["fail"]:
             return self._send(401, json.dumps(_ERR))
+        if error := _order_error(req):
+            return self._send(400, json.dumps({"error": {"message": error, "type": "invalid_request_error"}}))
         if path.endswith("/responses"):
             output = _responses_output(req)
             resp = {"id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
@@ -575,6 +603,26 @@ def test_cancel_token_set_before_turn_stops_it(stub, mode, route):
         result = None
     assert result != "hello"
     assert REQUESTS == []
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_every_deferral_of_a_tool_that_is_called_often_is_registered(stub, mode, route):
+    """The loop guard adds a notice to the third call; the handle must still reach the resolver."""
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    STATE["tool_batch"] = 4
+    handles = [f"often-{mode}-{route}-{n}" for n in range(4)]
+    waiting = list(handles)
+
+    def lookup(query: str):
+        """Look something up."""
+        return DeferredToolResult(handle_id=waiting.pop(0), note="started")
+
+    agent = _agent(route, stub, tools=[lookup])
+    assert _turn(agent, mode) == "hello"
+    assert "[loop-guard]" in str(REQUESTS[-1][1])
+    assert waiting == []
+    assert [get_deferred_resolver().resolve(handle, handle) for handle in handles] == [True] * 4
 
 
 @pytest.mark.parametrize("mode,route", _cells())

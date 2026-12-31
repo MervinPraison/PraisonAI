@@ -3545,8 +3545,8 @@ Respond with ONLY a valid JSON tool call in this format:
         ``defer(handle_id=...)`` the run loop already surfaces the note (carried
         in ``tool_result.result``); here we also register the handle on the
         global :class:`DeferredResolver` so a later ``resolve_deferred(handle_id,
-        value)`` (fired on background completion) re-injects the result into the
-        shared ``messages`` history as a follow-up tool message.
+        value)`` (fired on background completion) hands the result, with its call,
+        to the history of the Agent.
 
         No-op for non-deferred results, preserving existing behaviour. A gateway
         that wants to deliver the result to an external channel can register its
@@ -3561,6 +3561,7 @@ Respond with ONLY a valid JSON tool call in this format:
             resolver = get_deferred_resolver()
             tool_call_id = tool_result.tool_call_id
             function_name = tool_result.function_name
+            arguments = tool_result.arguments
             history_append = getattr(self, "_agent_history_append", None)
             staged = _deferred_history_sink.get()
             if staged is not None and staged[0] is self:
@@ -3579,7 +3580,10 @@ Respond with ONLY a valid JSON tool call in this format:
                     "content": deferred.late_message(function_name, value),
                 }
                 if history_append is not None:
-                    history_append(message)
+                    # The stored turn leaves out a call that has no result yet: hand it over too.
+                    history_append(message, deferred.note, {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": tool_call_id, "type": "function", "function": {
+                            "name": function_name, "arguments": json.dumps(arguments, default=str)}}]})
 
             # Atomic: only register when not already pending, so a gateway that
             # registered its own resolver for this handle first is never
@@ -3588,7 +3592,9 @@ Respond with ONLY a valid JSON tool call in this format:
         except Exception as e:  # noqa: BLE001 — registration must never break the turn
             logger.debug("Deferred registration skipped (non-fatal): %s", e)
 
-    def _unwrap_deferred_result(self, skipped_ids, result: Any, function_name: str, tool_call_id: Optional[str]) -> Any:
+    def _unwrap_deferred_result(
+        self, skipped_ids, result: Any, function_name: str, tool_call_id: Optional[str], arguments: Dict,
+    ) -> Any:
         """Register a ``defer(...)`` value returned by a direct tool call and
         return its note, as the executor-based loop does. Loops that call the
         tool function directly (async, sync Chat Completions) otherwise lost
@@ -3601,7 +3607,7 @@ Respond with ONLY a valid JSON tool call in this format:
             return result
         from types import SimpleNamespace
         self._track_tool_result(skipped_ids, SimpleNamespace(
-            deferred=result, tool_call_id=tool_call_id, function_name=function_name))
+            deferred=result, tool_call_id=tool_call_id, function_name=function_name, arguments=arguments))
         return result.note
 
     def _finalise_on_limit(self, messages: List[Dict], response_text: str,
@@ -5379,13 +5385,13 @@ Respond with ONLY a valid JSON tool call in this format:
                                         **_durable_iteration_kwargs(
                                             execute_tool_fn, iteration_count
                                         ),
-                                    ), function_name, tool_call_id)
+                                    ), function_name, tool_call_id, arguments)
                             except ToolExecutionError:
                                 raise
                             except Exception as tool_error:
                                 logger.warning(f"Tool '{function_name}' failed: {tool_error}")
                                 tool_result = self._unwrap_deferred_result(
-                                    skipped_ids, {"error": str(tool_error)}, function_name, tool_call_id)
+                                    skipped_ids, {"error": str(tool_error)}, function_name, tool_call_id, arguments)
                             tool_call_count += 1  # Increment tool call counter for guardrails
                             logger.debug("[TOOL_EXEC_DEBUG] Tool execution result: %s (call #%s)", tool_result, tool_call_count)
                             tool_results.append(tool_result)  # Store the result
@@ -6910,7 +6916,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         async def _dispatch_tool(fn, args, tc_id, iteration_index):
             # Judged as each tool ends: a parallel sibling may outlast the turn.
             return self._unwrap_deferred_result(skipped_ids, await dispatch_async(
-                execute_tool_fn, fn, args, tc_id, iteration_index), fn, tc_id)
+                execute_tool_fn, fn, args, tc_id, iteration_index), fn, tc_id, args)
 
         # G2: Cooperative cancellation - honour InterruptController between tool iterations
         # so /stop (and cancellation generally) halts mid-flight runs on every provider.

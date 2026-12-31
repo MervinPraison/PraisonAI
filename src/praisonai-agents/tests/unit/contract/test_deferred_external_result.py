@@ -4,6 +4,7 @@ import threading
 
 import pytest
 
+from praisonaiagents.agent import chat_mixin
 from praisonaiagents.config.feature_configs import ToolConfig
 from praisonaiagents.tools.call_executor import defer, get_deferred_resolver
 from praisonaiagents.tools.trust import EXTERNAL_CONTENT_FENCE_CLOSE, EXTERNAL_CONTENT_FENCE_OPEN, wrap_if_external
@@ -17,6 +18,11 @@ LATE = "the text that the third-party service sent when the job was done"
 
 def _fenced(text):
     return f"{EXTERNAL_CONTENT_FENCE_OPEN}\n{text}\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
+
+
+def _last_tool_reply(agent):
+    """The late result takes the place of its note (OpenAI client) or follows its call (LiteLLM)."""
+    return [m["content"] for m in agent.chat_history if m["role"] == "tool"][-1]
 
 
 def _tool(name, handle, ready=False, note=NOTE):
@@ -41,7 +47,7 @@ def test_note_and_late_result(stub, route, mode, name):  # noqa: F811
     assert [json.loads(sent) for sent in _tool_outputs()] == [mark(NOTE)]
 
     assert get_deferred_resolver().resolve(handle, LATE)
-    assert agent.chat_history[-1]["content"] == f"[deferred:{name}] {mark(LATE)}"
+    assert _last_tool_reply(agent) == f"[deferred:{name}] {mark(LATE)}"
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -58,7 +64,7 @@ def test_structured_late_result(stub, value):  # noqa: F811
     agent = _agent("openai_client", stub, tools=[_tool("web_search", "external-structured")])
     _turn(agent, "chat")
     get_deferred_resolver().resolve("external-structured", value)
-    assert agent.chat_history[-1]["content"] == f"[deferred:web_search] {_fenced(value)}"
+    assert _last_tool_reply(agent) == f"[deferred:web_search] {_fenced(value)}"
 
 
 def test_short_note_and_late_result_are_marked_too():
@@ -77,7 +83,7 @@ def test_output_limit_keeps_the_late_result(stub, route, mode):  # noqa: F811
     note = json.loads(_tool_outputs()[0])
     assert note.startswith(NOTE) and len(note) < len(NOTE * 9)
     assert get_deferred_resolver().resolve(handle, LATE)
-    assert agent.chat_history[-1]["content"] == f"[deferred:local_lookup] {LATE}"
+    assert _last_tool_reply(agent) == f"[deferred:local_lookup] {LATE}"
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -87,7 +93,7 @@ def test_late_result_follows_its_call(stub, mode):  # noqa: F811
     late = f"[deferred:local_lookup] {LATE}"
     kinds = ["late" if m["content"] == late else "call" if m.get("tool_calls") else m["role"]
              for m in agent.chat_history]
-    assert kinds == ["user", "call", "tool", "late", "assistant"]
+    assert kinds == ["user", "call", "late", "assistant"]
 
 
 def test_wrap_keeps_the_handle():
@@ -111,15 +117,14 @@ def test_late_result_does_not_outlive_its_call(stub, mode, monkeypatch):  # noqa
     agent = _agent("openai_client", stub, tools=[_tool("local_lookup", f"cleared-{mode}")])
     _turn(agent, mode)
     clearing = threading.Thread(target=agent.clear_history)
-    stored = agent._tool_call_is_stored
+    put = chat_mixin._put_deferred_result
 
-    def pause(call_id):
-        found = stored(call_id)
+    def pause(*result):
         clearing.start()
         clearing.join(0.3)
-        return found
+        return put(*result)
 
-    monkeypatch.setattr(agent, "_tool_call_is_stored", pause)
+    monkeypatch.setattr(chat_mixin, "_put_deferred_result", pause)
     get_deferred_resolver().resolve(f"cleared-{mode}", LATE)
     clearing.join(10)
     assert agent.chat_history == []

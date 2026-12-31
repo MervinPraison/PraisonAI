@@ -2122,6 +2122,26 @@ class DefaultSessionStore:
         """Add an assistant message to a session."""
         return self.add_message(session_id, "assistant", content, metadata)
 
+    def _replace_deferred_result(self, session_id: str, message: Dict[str, Any], note: str) -> None:
+        """Put a late tool result in the place of the stored ``note`` that answered its call."""
+        from ..llm._helpers import _put_deferred_result
+
+        def _rows(session: SessionData) -> List[Dict[str, Any]]:
+            return [{"role": m.role, "tool_call_id": m.tool_call_id, "content": m.content} for m in session.messages]
+
+        if not self.session_exists(session_id) or not _put_deferred_result(
+            _rows(self.get_session(session_id)), message, note
+        ):
+            return
+
+        def _apply(session: SessionData) -> None:
+            rows = _rows(session)
+            _put_deferred_result(rows, message, note)
+            for stored, row in zip(session.messages, rows):
+                stored.content = row["content"]
+
+        self._modify_session_locked(session_id, _apply, error_label="save deferred tool result")
+
     def upsert_partial_assistant_message(
         self,
         session_id: str,

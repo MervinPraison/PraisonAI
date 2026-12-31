@@ -59,12 +59,12 @@ def chat_with_transcript_filter(
             messages = [{**messages[0], "_staged_at": None}, *messages[1:]]
         defer(agent._persist_messages, messages)
 
-    def append_deferred(message):
+    def append_deferred(*result):
         with agent._auto_save_lock:
             if committed is None:
-                deferred.append(message)
+                deferred.append(result)
             elif committed:
-                add_result(message)
+                add_result(*result)
 
     def checkpoint(result, messages=None, compacted=None, captured=None, compactor=None):
         # Passing a message snapshot keeps the default store's anchoring check
@@ -123,7 +123,8 @@ def chat_with_transcript_filter(
                 write()
             with agent._history_lock:
                 agent.chat_history.extend(messages)
-                agent.chat_history.extend(deferred)
+                for result in deferred:
+                    add_result(*result)
             committed = True
         agent._auto_save_session()
         return reply

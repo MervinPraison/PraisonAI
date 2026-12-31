@@ -540,10 +540,14 @@ class MemoryMixin:
         if not blocks:
             return self._append_deferred_tool_message
 
-        def append(message):
+        def append(message, note, call=None):
             with self._history_lock:
-                if all(blocks):
-                    self._append_deferred_tool_message(message)
+                if not all(blocks):
+                    return
+                if call is None:
+                    self._append_deferred_tool_message(message, note)
+                else:  # owned by no turn, so the end of the block removes it
+                    self.chat_history.extend((call, message))
 
         return append
 
@@ -1106,8 +1110,7 @@ class MemoryMixin:
                     if content and saved is not False and self.auto_save and self.auto_save == session_id:
                         with self._history_lock:
                             # Late results of deferred tools are only in chat_history so far.
-                            late = [m for m in self.chat_history[getattr(self, "_auto_save_last_index", 0):]
-                                    if m["role"] == "tool" and str(m["content"]).startswith("[deferred:")]
+                            late, self._late_results = list(getattr(self, "_late_results", ())), []
                             self._auto_save_last_index = len(self.chat_history) - len(late)
                         if late:
                             self._store_messages(late)
@@ -1533,6 +1536,9 @@ class MemoryMixin:
                     last_saved = getattr(self, "_auto_save_last_index", 0)
                     history = list(self.chat_history)
                     live = _live_turn_message_ids() if self._session_store is not None and self._db is None else set()
+                    # Deferred results that the position counts but no save has written.
+                    late = {id(m) for m in getattr(self, "_late_results", ())}
+                    written_late = set()
 
                 if self._session_store is not None:
                     shared = self.auto_save == self._session_id
@@ -1547,7 +1553,7 @@ class MemoryMixin:
                         if id(msg) in live:
                             cursor = min(cursor, index)
                             continue
-                        if index < last_saved or id(msg) in saved_tail:
+                        if (index < last_saved and id(msg) not in late) or id(msg) in saved_tail:
                             continue
                         tool_fields = {
                             k: msg[k]
@@ -1565,6 +1571,8 @@ class MemoryMixin:
                             # Do not append a reply after a rejected prompt.
                             cursor = min(cursor, index)
                             break
+                        if id(msg) in late:
+                            written_late.add(id(msg))
                         if index >= cursor:
                             saved_tail[id(msg)] = msg
                     # Rollback can shift indices. Retain references only for
@@ -1574,6 +1582,9 @@ class MemoryMixin:
                     }
                     if not shared or cursor > last_saved:
                         self._auto_save_last_index = cursor
+                    if written_late:
+                        with self._history_lock:
+                            self._late_results = [m for m in self._late_results if id(m) not in written_late]
                 elif self._memory_instance and hasattr(self._memory_instance, 'save_session'):
                     # Fallback to Memory.save_session() for backward compatibility
                     # Memory.save_session() replaces entire history, so no duplicate issue

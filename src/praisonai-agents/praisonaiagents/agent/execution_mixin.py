@@ -2963,7 +2963,7 @@ Write the complete compiled report:"""
                 # truncation. Zero-cost for trusted tools. Multimodal results
                 # pass through untouched (their text parts are fenced when the
                 # tool message is built).
-                from .tool_execution import _normalize_multimodal_result
+                from .tool_execution import _normalize_multimodal_result, _with_loop_guard_notice
                 _is_multimodal_result = _normalize_multimodal_result(result) is not None
                 _resolve_view = getattr(self, "_resolve_model_facing_result", None)
                 if not _is_multimodal_result and _resolve_view is not None:
@@ -3014,12 +3014,7 @@ Write the complete compiled report:"""
                     loop_guard.record(function_name, arguments, is_success, result=result)
                     decision = loop_guard.check(function_name, arguments, is_pre_execution=False)
                     if decision.action.value in ("warn", "block", "halt"):
-                        if isinstance(result, str):
-                            result = f"{result}\n\n[loop-guard] {decision.message}"
-                        elif isinstance(result, dict):
-                            result["_loop_guard"] = {"message": decision.message, "action": decision.action.value}
-                        else:
-                            result = {"value": result, "_loop_guard": {"message": decision.message, "action": decision.action.value}}
+                        result = _with_loop_guard_notice(result, decision)
                         _model_facing_annotations.append(f"[loop-guard] {decision.message}")
 
                 # Hand the compact view to execute_tool_async, which swaps it in
