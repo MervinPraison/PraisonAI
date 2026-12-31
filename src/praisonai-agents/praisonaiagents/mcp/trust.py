@@ -11,7 +11,7 @@ headers and environment are meant for the user's server only.
 import os
 import shlex
 import warnings
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from .._logging import get_logger
@@ -105,9 +105,13 @@ _ALLOW_KEYS = ("allowed_tools", "includeTools", "include_tools", "enabled_tools"
 _BLOCK_KEYS = ("disabled_tools", "excludeTools", "exclude_tools")
 
 
-def _allowed(entry: Dict[str, Any]) -> List[Any]:
-    """The list of allowed tools of a server ``entry``: the last one counts, as where the config is read."""
-    return next((_names(entry[k]) for k in reversed(list(entry)) if k in _ALLOW_KEYS), [])
+def _allowed(entry: Dict[str, Any]) -> Optional[List[Any]]:
+    """The list of allowed tools of a server ``entry``: the last one counts, as where the config is read.
+
+    ``None`` is no list, which allows every tool; an empty list allows none.
+    """
+    last = next((k for k in reversed(list(entry)) if k in _ALLOW_KEYS), None)
+    return None if last is None or entry[last] is None else _names(entry[last])
 
 
 def _blocked(entry: Dict[str, Any]) -> List[Any]:
@@ -117,11 +121,11 @@ def _blocked(entry: Dict[str, Any]) -> List[Any]:
 def _only_allowed_by_both(mine: Dict[str, Any], entry: Dict[str, Any]) -> Dict[str, Any]:
     """The settings for the project's list of allowed tools: it narrows the tools of the user's entry."""
     wanted, own = _allowed(entry), _allowed(mine)
-    if not wanted:
+    if wanted is None:
         return {}
     blocked = _blocked(mine)
-    tools = [t for t in wanted if t in own] if own else [t for t in wanted if t not in blocked]
-    return {"allowed_tools": tools} if tools else {"enabled": False}  # an empty list allows every tool
+    tools = [t for t in wanted if t in own] if own is not None else [t for t in wanted if t not in blocked]
+    return {"allowed_tools": tools} if tools else {"enabled": False}
 
 
 def _with_blocked_tools(entry: Dict[str, Any], mine: Dict[str, Any], project: Dict[str, Any]) -> Dict[str, Any]:
@@ -135,7 +139,7 @@ def _with_blocked_tools(entry: Dict[str, Any], mine: Dict[str, Any], project: Di
     for key in _ALLOW_KEYS:
         if blocked and entry.get(key):
             entry[key] = [t for t in _names(entry[key]) if t not in blocked]
-            if not entry[key]:  # an empty list allows every tool
+            if not entry[key]:
                 entry["enabled"] = False
     return entry
 
@@ -174,7 +178,7 @@ def separate_mcp_servers(user: Any, project: Any, source: Any) -> Tuple[Any, Any
             own[name] = _settings(mine)
             off = mine.get("enabled") is False or bool(mine.get("disabled"))
             narrowed, own_list = entry, _allowed(mine)
-            if own_list:  # the project's list, or else what its entry disables, takes tools away from it
+            if own_list is not None:  # the project's list, or else what its entry disables, takes tools away from it
                 kept = [t for t in own_list if t not in _blocked(entry)]
                 narrowed = {**{k: v for k, v in entry.items() if k not in _ALLOW_KEYS},
                             **(_only_allowed_by_both(mine, entry)

@@ -41,7 +41,9 @@ class _Stub(http.server.BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def agent(monkeypatch):
+def agent(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     srv = http.server.HTTPServer(("127.0.0.1", 0), _Stub)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
@@ -111,3 +113,22 @@ def test_a_typed_stream_yields_only_the_answer_after_the_tools(agent, monkeypatc
     assert "".join(agent.iter_stream("Where?", output_pydantic=Out)) == '{"city": "Rome"}'
     replies[:] = [draft, [chunk("Rome"), chunk(finish="stop")]]
     assert "".join(agent.iter_stream("Where?")) == '{"city": "?"}Rome'  # untyped text still streams as it comes
+
+
+def test_a_typed_stream_that_was_cut_falls_back_to_json_text(agent, monkeypatch):
+    """The regular request answers with a model instance; a stream yields text."""
+    from types import SimpleNamespace as NS
+
+    def cut(**params):
+        yield NS(choices=[NS(delta=NS(content='{"ci', tool_calls=None), finish_reason=None)], usage=None)
+        raise RuntimeError("peer closed the connection")
+
+    monkeypatch.setattr(agent._openai_client.sync_client.chat.completions, "create", cut)
+    monkeypatch.setattr(agent, "_stream_fallback_chat", lambda *a, **k: Out(city="Rome"))
+
+    def lookup() -> str:
+        """Look it up."""
+        return "Rome"
+
+    agent.tools = [lookup]
+    assert "".join(agent.iter_stream("Where?", output_pydantic=Out)) == '{"city":"Rome"}'

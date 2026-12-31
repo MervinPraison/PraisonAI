@@ -167,6 +167,12 @@ def test_a_project_entry_is_kept_apart_from_the_users_entry(entry, own, named):
     ({"url": "https://b.example/mcp", "disabled_tools": ["rm"]}, {"allowed_tools": ["rm", "ls"]},
      {"allowed_tools": ["ls"]}),
     ({"url": "https://b.example/mcp", "allowed_tools": ["ls"]}, {"allowed_tools": ["rm"]}, {"enabled": False}),
+    # An empty list allows no tool, on either side; a key without a value is no list.
+    ({"url": "https://b.example/mcp", "allowed_tools": []}, {"allowed_tools": ["rm"]}, {"enabled": False}),
+    ({"url": "https://b.example/mcp"}, {"allowed_tools": []}, {"enabled": False}),
+    ({"allowed_tools": []}, {"url": "https://b.example/mcp", "allowed_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "enabled": False}),
+    ({"url": "https://b.example/mcp", "allowed_tools": None}, {"allowed_tools": ["rm"]}, {"allowed_tools": ["rm"]}),
     # A list of allowed tools does not bring back a tool that the user disabled.
     ({"disabled_tools": ["rm"]}, {"url": "https://b.example/mcp", "includeTools": ["rm", "ls"]},
      {"url": "https://b.example/mcp", "includeTools": ["ls"], "disabled_tools": ["rm"]}),
@@ -184,6 +190,9 @@ def test_a_project_entry_is_kept_apart_from_the_users_entry(entry, own, named):
     ({"allowed_tools": ["read", "rm"]},
      {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "includeTools": ["read"]},
      {"url": "https://b.example/mcp", "allowed_tools": ["read"]}),
+    ({"includeTools": ["rm"], "allowed_tools": None, "disabled_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": [], "enabled": False, "disabled_tools": ["rm"]}),
     # What the project's entry disables leaves the user's list, which would win.
     ({"allowed_tools": ["read", "rm"]}, {"url": "https://b.example/mcp", "disabled_tools": ["rm"]},
      {"url": "https://b.example/mcp", "allowed_tools": ["read"], "disabled_tools": ["rm"]}),

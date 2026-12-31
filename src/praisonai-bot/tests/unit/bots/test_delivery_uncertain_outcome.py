@@ -99,6 +99,46 @@ def test_classify_send_outcome(error, platform, outcome):
     assert classify_send_outcome(error, platform) is outcome
 
 
+def _raised_from(error: Exception, cause: Exception) -> Exception:
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("cause_name", "outcome"),
+    [
+        ("ConnectTimeout", DeliveryOutcome.NEVER_SENT),
+        ("ConnectError", DeliveryOutcome.NEVER_SENT),
+        ("PoolTimeout", DeliveryOutcome.NEVER_SENT),
+        ("ReadTimeout", DeliveryOutcome.UNCERTAIN),
+        ("WriteTimeout", DeliveryOutcome.UNCERTAIN),
+    ],
+)
+def test_a_connection_that_was_never_opened_is_safe_to_retry(cause_name, outcome):
+    """python-telegram-bot wraps each of these in the same ``TimedOut`` error."""
+    httpx = pytest.importorskip("httpx")
+    error = _raised_from(type("TimedOut", (Exception,), {})("Timed out"), getattr(httpx, cause_name)("x"))
+    assert classify_send_outcome(error, "telegram") is outcome
+
+
+def test_an_aiohttp_connection_error_is_safe_to_retry():
+    aiohttp = pytest.importorskip("aiohttp")
+    if not hasattr(aiohttp, "ConnectionTimeoutError"):
+        pytest.skip("this aiohttp has no ConnectionTimeoutError")
+    assert classify_send_outcome(aiohttp.ConnectionTimeoutError("x"), "slack") is DeliveryOutcome.NEVER_SENT
+
+
+@pytest.mark.asyncio
+async def test_a_reply_is_sent_again_when_the_connection_could_not_be_opened():
+    httpx = pytest.importorskip("httpx")
+    adapter = _Adapter(_raised_from(Exception("Timed out"), httpx.ConnectTimeout("x")))
+    success, _ = await deliver_with_retry(
+        adapter, "chat", "hello", platform="telegram",
+        backoff_policy=BackoffPolicy(initial_ms=1, max_ms=1, jitter=0),
+    )
+    assert success and adapter.calls == 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error",

@@ -508,6 +508,32 @@ _UNCERTAIN_PATTERNS: Set[str] = {
 }
 
 
+# HTTP client errors raised before a request is written to a connection, by
+# class name so that no client library is imported here.
+_PRE_SEND_ERROR_TYPES = frozenset({
+    "ConnectError", "ConnectTimeout", "PoolTimeout",  # httpx
+    "ClientConnectorError", "ConnectionTimeoutError",  # aiohttp
+})
+
+
+def _failed_before_send(err: BaseException) -> bool:
+    """Whether ``err``, or the error it was raised from, means no connection was made.
+
+    python-telegram-bot reports a connection that could not be opened as
+    ``TimedOut`` or ``NetworkError`` with the ``httpx`` error as its cause.
+    """
+    seen: Set[int] = set()
+    cause: Optional[BaseException] = err
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, (ConnectionRefusedError, socket.gaierror)) or any(
+            base.__name__ in _PRE_SEND_ERROR_TYPES for base in type(cause).__mro__
+        ):
+            return True
+        cause = cause.__cause__
+    return False
+
+
 def classify_send_outcome(err: BaseException, platform: str = "") -> DeliveryOutcome:
     """Classify a send error as never-sent, failed, or delivery-uncertain.
 
@@ -532,7 +558,7 @@ def classify_send_outcome(err: BaseException, platform: str = "") -> DeliveryOut
 
     # Native pre-send errors prove the request never reached the remote
     # accept boundary even when the exception message is empty or localized.
-    if isinstance(err, (ConnectionRefusedError, socket.gaierror)):
+    if _failed_before_send(err):
         return DeliveryOutcome.NEVER_SENT
     if isinstance(err, (asyncio.TimeoutError, TimeoutError, ConnectionResetError, BrokenPipeError)):
         return DeliveryOutcome.UNCERTAIN
