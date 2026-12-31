@@ -31,14 +31,16 @@ def _resolve_run_inputs(framework: str | None,
     if registry is None:
         from .framework_adapters.registry import get_default_registry
         registry = get_default_registry()
-    if framework is None:
+    explicit_framework = framework.strip() if isinstance(framework, str) else framework
+    if not explicit_framework:
         # Single source of truth for default selection: the registry, which
         # honours entry-point plugins as well as the built-in priority order.
         framework = registry.pick_default()
     else:
         # Validate explicit framework like CLI does
         from .framework_adapters.validators import assert_framework_available
-        assert_framework_available(framework, registry=registry)
+        assert_framework_available(explicit_framework, registry=registry)
+        framework = explicit_framework
 
     adapter = registry.create(framework)
     return adapter, _build_config_list()
@@ -118,12 +120,19 @@ def run(agent_file: str,
     _apply_model_override(config_list, kwargs)
     cli_config = _merge_cli_config(cli_config, kwargs)
 
+    # Only pass an explicit framework override to AgentsGenerator; leaving it
+    # None lets YAML's top-level `framework:` win while still handing down the
+    # pre-resolved default adapter for hot-path reuse when the YAML agrees.
+    explicit_framework = (
+        adapter.name if (framework and str(framework).strip()) else None
+    )
+
     # Own the generator's lifecycle so its lazily-allocated tool-timeout
     # executor is released once the single run completes, instead of leaking
     # daemon threads per call in long-lived server workers.
     with AgentsGenerator(
         agent_file=agent_file,
-        framework=adapter.name,
+        framework=explicit_framework,
         config_list=config_list,
         tools=tools,
         agent_yaml=agent_yaml,
@@ -171,13 +180,17 @@ async def arun(agent_file: str,
     _apply_model_override(config_list, kwargs)
     cli_config = _merge_cli_config(cli_config, kwargs)
 
+    explicit_framework = (
+        adapter.name if (framework and str(framework).strip()) else None
+    )
+
     # Own the generator's lifecycle so its lazily-allocated tool-timeout
     # executor is released once the single run completes, instead of leaking
     # daemon threads per call in long-lived async server workers. Adapter wiring
     # was pre-warmed above, so __init__ hits the fast path without blocking loop.
     with AgentsGenerator(
         agent_file=agent_file,
-        framework=adapter.name,
+        framework=explicit_framework,
         config_list=config_list,
         tools=tools,
         agent_yaml=agent_yaml,

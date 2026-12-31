@@ -3053,7 +3053,7 @@ def _run_from_file(
 
         praison = PraisonAI(
             agent_file=file_path,
-            framework=framework or "praisonai",
+            framework=framework,
         )
         
         # Set model if provided
@@ -3898,7 +3898,7 @@ def _run_from_file_profiled(
     profiler.mark_init_start()
     praison = PraisonAI(
         agent_file=file_path,
-        framework=framework or "praisonai",
+        framework=framework,
     )
     if model:
         praison.config_list[0]['model'] = model
