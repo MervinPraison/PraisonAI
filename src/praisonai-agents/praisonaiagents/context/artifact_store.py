@@ -83,10 +83,11 @@ class FileSystemArtifactStore:
         Returns:
             ArtifactRef pointing to the stored artifact
         """
-        is_text = isinstance(content, (str, bytes))
+        is_bytes = isinstance(content, bytes)
+        is_str = isinstance(content, str)
 
         # Redact before serializing, so that structured data stays loadable
-        if self.redact_secrets and isinstance(content, bytes):
+        if self.redact_secrets and is_bytes:
             try:
                 content = redact_content(content.decode("utf-8")).encode("utf-8")
             except UnicodeDecodeError:
@@ -94,9 +95,13 @@ class FileSystemArtifactStore:
         elif self.redact_secrets:
             content = redact_content(content)
         
-        if is_text:
-            content_str = content if isinstance(content, str) else None
-            content_bytes = content.encode("utf-8") if isinstance(content, str) else content
+        if is_bytes:
+            content_str = None
+            content_bytes = content
+            mime_type = "application/octet-stream"
+        elif is_str:
+            content_str = content
+            content_bytes = content.encode("utf-8")
             mime_type = "text/plain"
         else:
             # JSON serialize structured data
@@ -199,8 +204,13 @@ class FileSystemArtifactStore:
         # Deserialize based on mime type
         if ref.mime_type == "application/json":
             return json.loads(content_bytes.decode("utf-8"))
+        elif ref.mime_type == "application/octet-stream":
+            return content_bytes
         else:
-            return content_bytes.decode("utf-8")
+            try:
+                return content_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                return content_bytes
     
     def tail(self, ref: ArtifactRef, lines: int = 50) -> str:
         """
