@@ -440,3 +440,13 @@ def test_achat_restarts_a_broken_stream_only_if_nobody_heard_it(server, monkeypa
         assert turn.error is not None and agent.last_stop_reason == "error"
     else:
         assert (turn.text, turn.error, len(REQUESTS)) == ("hello", None, 2)
+
+
+def test_a_failed_continuation_is_asked_again(server, monkeypatch):
+    """The first half was heard, so the turn cannot start again: only the request for the rest is repeated."""
+    heard = []
+    agent = _agent("native_chat", server, monkeypatch, fallbacks=False)
+    agent.stream_emitter.add_callback(lambda event: heard.append(event.content) if event.content else None)
+    faults = {0: _edit("stop", "length"), **dict.fromkeys(range(1, 5), _status(503))}  # more than the SDK retries
+    turn = _turn(agent, "achat_stream", lambda n, req: faults.get(n), "go")
+    assert (turn.text, turn.error, "".join(heard), len(REQUESTS)) == ("hellohello", None, "hellohello", 6)

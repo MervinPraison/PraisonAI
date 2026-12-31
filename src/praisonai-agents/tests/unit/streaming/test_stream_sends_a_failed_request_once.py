@@ -102,3 +102,29 @@ def test_which_failures_are_final(error, other_endpoint, final):
     wrapped = RuntimeError("the turn failed")
     wrapped.__cause__ = error
     assert stream_request_is_final(wrapped, other_endpoint=other_endpoint) is final
+
+
+@every_route
+def test_a_turn_started_by_a_hook_sends_its_own_request(stub, refuse, route):
+    """The error of the outer turn stays with that turn."""
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+
+    refuse(401, "bad key", when=lambda request: "outer" in json.dumps(request))
+    hooks, inner = HookRegistry(), []
+    agent = _agent(route, stub, hooks=hooks)
+
+    def before_llm(_data):
+        if len(inner) == 1 and inner[0] is None:  # the stream's own gate came first
+            inner[0] = ""
+            agent_history, agent.chat_history = agent.chat_history, []
+            inner[0] = agent.chat("inner", stream=False)
+            agent.chat_history = agent_history
+        elif not inner:
+            inner.append(None)
+        return HookResult.allow()
+
+    hooks.register_function(HookEvent.BEFORE_LLM, before_llm)
+    REQUESTS.clear()
+    assert not _turn(agent, "stream", "outer")
+    assert inner[0].strip() == "hello"
+    assert sum("outer" in json.dumps(request) for _path, request in REQUESTS) == 1

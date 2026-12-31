@@ -207,10 +207,10 @@ _failed_stream_request = contextvars.ContextVar("praisonai_failed_stream_request
 
 def _raise_failed_stream_request(agent):
     """Raise, once, the error that the stream before this chat() fallback got for its request."""
-    failed = _failed_stream_request.get()
-    if failed is not None and failed[0] is agent:
-        _failed_stream_request.set(None)
-        raise failed[1]
+    turn = _active_turn_cancel.get()  # a turn that a hook started has its own entry
+    error = turn[2].pop("failed_stream", None) if turn and turn[0] is agent and len(turn) > 2 else None
+    if error is not None:
+        raise error
 
 
 # ``(agent, sink)`` for the deferred tool results of a chat() turn on the OpenAI-native route.
@@ -6106,6 +6106,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # started inside this one still stores its own.
         prompt_stored = _stream_stored_prompt.get() is self
         _stream_stored_prompt.set(None)
+        failed, turn = _failed_stream_request.get(), _active_turn_cancel.get()
+        if failed is not None and failed[0] is self:
+            _failed_stream_request.set(None)
+            turn[2]["failed_stream"] = failed[1]
         # Reset the per-turn tool buffer so the self-improve review policy only
         # sees tools used in this turn (not during a nested skill-review turn).
         self._reset_turn_tools()

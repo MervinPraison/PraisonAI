@@ -3474,6 +3474,9 @@ class OpenAIClient:
                 _choice = final_response.choices[0]
                 _truncated = classify_finish_reason(getattr(_choice, "finish_reason", None)) == "length_truncated"
                 if _continuation.take(messages, _choice.message.content, _truncated):
+                    kwargs.pop("_single_try", None)
+                    if followup_backoff:  # as after a tool: the agent cannot start the turn again
+                        kwargs["_wrap_create"] = _wrap_followup
                     continue
                 if _continuation.text:
                     _choice.message.content = _continuation.stitch(_choice.message.content)
