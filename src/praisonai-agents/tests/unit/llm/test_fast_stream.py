@@ -244,9 +244,11 @@ def test_a_stopped_turn_does_not_wait_for_the_read(serve):
 
 def test_interruptible_read_survives_pauses_reuses_connection_and_wakes_without_os_shutdown(serve, monkeypatch):
     """Exercises the Windows interruptible reader on every OS: multi-poll pause, keep-alive, and wake-only shutdown."""
-    import httpx
-    import openai
     from praisonaiagents.llm import _fast_transport
+    from praisonaiagents.llm._fast_client import _sdk_tools
+
+    tools = _sdk_tools()
+    openai, hx = tools.openai, tools.hx
 
     monkeypatch.setattr(_fast_transport, "_USE_INTERRUPTIBLE_READ", True)
     monkeypatch.setattr(_fast_transport, "_WAKE_POLL_SECONDS", 0.02)
@@ -288,7 +290,7 @@ def test_interruptible_read_survives_pauses_reuses_connection_and_wakes_without_
     timeout_client = OpenAIClient(base_url=timeout_server.url).sync_client
     timeout_stream = timeout_client.chat.completions.create(**ARGS, timeout=0.15)
     assert isinstance(timeout_stream, FastStream)
-    with pytest.raises((openai.APITimeoutError, httpx.ReadTimeout)):
+    with pytest.raises((openai.APITimeoutError, hx.ReadTimeout)):
         list(timeout_stream)
 
 
