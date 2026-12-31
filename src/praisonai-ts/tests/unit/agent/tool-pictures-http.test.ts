@@ -1,6 +1,7 @@
 /** Pictures that a tool returns reach the model, over a real local server. */
 import { startModelServer, type ModelScript, type ModelServer, type RecordedRequest } from '../../helpers/http-model-server';
 import { Agent, type SimpleAgentConfig } from '../../../src/agent/simple';
+import { isPictureNote } from '../../../src/llm/providers/image-parts';
 import { RouterAgent } from '../../../src/agent/router';
 import { HooksManager } from '../../../src/hooks';
 import { toolCallOutput } from '../../../src/mcp/result';
@@ -167,6 +168,10 @@ describe('a model that cannot read pictures', () => {
     expect(warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'))).toHaveLength(1);
   });
 
+  it('gets the text from a server that says so with status 500', async () => {
+    expect(await agentWith(() => shot(), blind(500)).chat('go')).toBe('I cannot see it.');
+  });
+
   it('is not guessed from a request that fails without pictures too', async () => {
     const agent = agentWith(() => shot(), (_, index) => (index === 0 ? { tools: [{ name: 'look', args: {} }] } : { status: 400, error: { message: 'bad request' } }));
     await expect(agent.chat('go')).rejects.toThrow('bad request');
@@ -273,5 +278,19 @@ it('keeps the pictures for the next model when leaving them out did not help', a
   const agent = agentWith(() => shot(), () => script[asked++], { llm: { model: 'gpt-4o-mini', fallbackModels: ['gpt-4o'] } } as any);
   expect(await agent.chat('go')).toBe('I see it.');
   expect(shownIn(server.requests[server.requests.length - 1])).toEqual([png()]);
+});
+
+it('takes no picture without data, and reads a long blank one in no time', () => {
+  const addPicture = jest.fn();
+  const from = (data: string) => toolCallOutput('look', { content: [{ type: 'image', data, mimeType: 'image/png' }] }, addPicture);
+  const began = Date.now();
+  for (const data of ['   ', `${' '.repeat(100_000)}!`]) from(data);
+  expect(addPicture).not.toHaveBeenCalled();
+  expect(Date.now() - began).toBeLessThan(1000);
+});
+
+it('reads past its own picture messages only, not past a user who begins the same way', () => {
+  expect(isPictureNote('Returned by the tool look, not written by the user:')).toBe(true);
+  expect(isPictureNote('Returned by the tool shed, where is the ladder?')).toBe(false);
 });
 

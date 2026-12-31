@@ -113,6 +113,8 @@ export function addToolResults(messages: Message[], answers: ReadonlyArray<Messa
 function isRefused(error: any): boolean {
   for (let at = error, depth = 0; at && typeof at === 'object' && depth < 4; at = at.cause, depth++) {
     if ([400, 404, 413, 415, 422].includes(at.status ?? at.statusCode) || at.name === 'AI_UnsupportedFunctionalityError') return true;
+    // llama.cpp without a vision part answers with 500.
+    if (/image input is not supported/i.test(at.message)) return true;
   }
   return false;
 }

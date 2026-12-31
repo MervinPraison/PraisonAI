@@ -270,6 +270,7 @@ describe('what a trace may contain', () => {
     for (const key of keys) expect(redactText(`refused: ${key}.`)).toBe('refused: [REDACTED].');
     expect(redactText('a task-list for gsk_ and AIza')).toBe('a task-list for gsk_ and AIza');
     expect(redactText(`data:image/png;base64,${'A'.repeat(3000)}`)).toBe('data:image/png;base64,[3000 characters of base64]');
+    expect(redactText(`at https://${'A'.repeat(2500)}:hunter2@host/`)).toBe('at https://[REDACTED]@host/');
   });
 
   it.each([

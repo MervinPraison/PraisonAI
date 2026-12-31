@@ -23,7 +23,7 @@ const hasText = (block: ContentBlock) => Boolean((block.text ?? block.resource?.
 
 /** A picture block with data that can be read; any other stays a short marker. */
 const isPicture = (block: ContentBlock) =>
-  block?.type === 'image' && typeof block.data === 'string' && /^[A-Za-z0-9+/\s]+(?:=\s*){0,2}$/.test(block.data);
+  block?.type === 'image' && typeof block.data === 'string' && /^\s*[A-Za-z0-9+/][A-Za-z0-9+/\s]*(?:=\s*){0,2}$/.test(block.data);
 
 /** Whether `text` is only the JSON of `value`, as the MCP specification asks servers to send it. */
 function isJsonOf(text: string, value: unknown): boolean {

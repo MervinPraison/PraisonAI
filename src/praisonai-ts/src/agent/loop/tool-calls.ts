@@ -283,7 +283,7 @@ export async function runToolCalls(
   await runToolRound(asked.length, alone, begin, signal);
   if (waiting.length) throw durable!.suspended(waiting);
   turn?.repeats?.record(asked, comparable(answers));
-  // Only what the model reads says that it repeats itself, after the guard has seen the plain result.
+  // The result that the model reads, and keeps, says that it repeats itself; events and the guard have the plain one.
   const hint = turn?.repeats?.hint();
   if (hint && asked.length) answers[asked.length - 1].content += `\n\n${hint}`;
 

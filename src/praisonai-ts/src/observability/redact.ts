@@ -39,11 +39,12 @@ const MAX_DEPTH = 12;
 const MAX_OBJECTS = 10_000;
 
 export function redactText(text: string): string {
-  const short = text.replace(BASE64, (data) => (data.length < BASE64_LENGTH ? data : `[${data.length} characters of base64]`));
+  // Addresses with a password first: the note below has spaces, and an address ends at a space.
+  const short = text.replace(URL_USER, `$1${REDACTED}@`)
+    .replace(BASE64, (data) => (data.length < BASE64_LENGTH ? data : `[${data.length} characters of base64]`));
   const kept = short.length > TEXT_LIMIT ? `${short.slice(0, TEXT_LIMIT)}...[${text.length} chars]` : short;
   return kept
     .replace(HEADER_VALUE, `$1${REDACTED}$2`)
-    .replace(URL_USER, `$1${REDACTED}@`)
     .replace(URL_BOT_TOKEN, `/bot${REDACTED}`)
     .replace(URL_KEY, `$1${REDACTED}`)
     .replace(KEY_VALUE, `$1$2$3${REDACTED}`)
