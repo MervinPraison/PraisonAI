@@ -51,10 +51,17 @@ CALLS = {
 @pytest.mark.parametrize("style", CALLS)
 def test_a_model_option_goes_to_the_model_only(style):
     store, model = Store(), Model()
-    answer = CALLS[style](RAG(store, llm=model), user_id="u", temperature=0, max_tokens=50, seed=None)
+    answer = CALLS[style](
+        RAG(store, llm=model),
+        user_id="u",
+        temperature=0,
+        max_tokens=50,
+        max_completion_tokens=100,
+        seed=None,
+    )
 
     assert answer == "14 days"
-    assert model.calls == [{"temperature": 0, "max_tokens": 50}]
+    assert model.calls == [{"temperature": 0, "max_tokens": 50, "max_completion_tokens": 100}]
     assert store.searches == [{"limit": 5, "user_id": "u"}]
 
 

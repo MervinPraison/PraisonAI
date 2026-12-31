@@ -22,8 +22,8 @@ logger = get_logger(__name__)
 _SEARCH_ONLY_OPTIONS = ("top_k", "limit", "hybrid", "rerank", "filters", "visible_to")
 
 # Options of one model call: never sent to the store
-_MODEL_OPTIONS = ("temperature", "max_tokens", "top_p", "stop", "seed", "presence_penalty",
-                  "frequency_penalty", "reasoning_effort")
+_MODEL_OPTIONS = ("temperature", "max_tokens", "max_completion_tokens", "top_p", "stop", "seed",
+                  "presence_penalty", "frequency_penalty", "reasoning_effort")
 
 
 def _model_options(options: Dict[str, Any]) -> Dict[str, Any]:
@@ -40,6 +40,8 @@ def store_reranks(knowledge: Any) -> bool:
     config = getattr(knowledge, "config", None)
     backend = config.get("reranker") if isinstance(config, dict) else None
     if not isinstance(backend, dict) or not backend.get("provider"):
+        return False
+    if getattr(knowledge, "reranks", None) is False:
         return False
     return getattr(getattr(knowledge, "memory", None), "reranks", True) is not False
 

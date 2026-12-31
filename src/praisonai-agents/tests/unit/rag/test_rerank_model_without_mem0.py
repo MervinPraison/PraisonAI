@@ -101,3 +101,25 @@ def test_builtin_adapters_say_that_they_do_not_rerank(name):
 
     adapter = getattr(factories, name, None) or getattr(mongodb_adapter, name)
     assert not store_reranks(_with_adapter(adapter.__new__(adapter)))
+
+
+def test_direct_store_with_reranks_false_is_respected():
+    class DirectStoreNoRerank:
+        config = {"reranker": RERANKER}
+        reranks = False
+
+        def search(self, query, **options):
+            return [{"text": "refund", "score": 1.0, "metadata": {}}]
+
+    class DirectStoreWithRerank:
+        config = {"reranker": RERANKER}
+        reranks = True
+
+    class DirectStoreImplicitRerank:
+        config = {"reranker": RERANKER}
+
+    assert store_reranks(DirectStoreNoRerank()) is False
+    assert store_reranks(DirectStoreWithRerank()) is True
+    assert store_reranks(DirectStoreImplicitRerank()) is True
+    pack = RAG(DirectStoreNoRerank(), config=RAGConfig(top_k=1)).retrieve("refund")
+    assert pack.metadata["reranked"] is False
