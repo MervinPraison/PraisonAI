@@ -162,6 +162,8 @@ class ChromaKnowledgeAdapter:
         self._embedder = config.get("embedder") or {}
 
         collection_name = vector_config.get("collection_name", "praisonai_knowledge")
+        if len(collection_name) < 3:  # Chroma takes no shorter name
+            collection_name = f"{collection_name}_kb"
         persist_dir = vector_config.get("path") or _default_chroma_path()
         os.makedirs(persist_dir, exist_ok=True)
         

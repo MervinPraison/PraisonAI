@@ -684,7 +684,14 @@ class FileLock:
         start_time = time.time()
         while True:
             try:
-                self._lock_file = open(self._lock_path, "w")
+                try:
+                    self._lock_file = open(self._lock_path, "w")
+                except PermissionError:
+                    if sys.platform == "win32":
+                        raise  # there it can pass, as while the file is being deleted
+                    # Another user's file stays closed to this one: waiting does not help.
+                    logger.warning(f"No permission to open the lock file {self._lock_path}")
+                    return False
                 if sys.platform == "win32":
                     # Windows locking
                     import msvcrt

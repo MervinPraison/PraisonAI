@@ -1,6 +1,7 @@
 """Small engine faults: trace brackets, task guardrail configs, RAG copies and options."""
 import io
 import re
+import time
 
 import pytest
 
@@ -74,3 +75,30 @@ def test_the_flow_display_marks_a_failed_tool():
     finally:
         display.tracking = False
     assert display.agent_tools["a"] == ["ls (failed)"]
+
+
+def test_a_two_letter_collection_name_works_with_chroma(tmp_path):
+    pytest.importorskip("chromadb")
+    from praisonaiagents.knowledge.adapters.factories import create_chroma_knowledge_adapter
+
+    store = create_chroma_knowledge_adapter(config={"vector_store": {
+        "config": {"collection_name": "ab", "path": str(tmp_path)}}})
+    assert store.collection.name == "ab_kb"
+
+
+def test_a_lock_file_of_another_user_is_given_up_at_once(tmp_path, monkeypatch):
+    import sys
+
+    from praisonaiagents.session import store
+
+    if sys.platform == "win32":
+        pytest.skip("Windows keeps waiting: a refusal there can pass")
+
+    def refused(*args, **kwargs):
+        raise PermissionError("not yours")
+
+    monkeypatch.setattr(store, "open", refused, raising=False)
+    lock = store.FileLock(str(tmp_path / "s"), timeout=30)
+    started = time.monotonic()
+    assert lock.acquire() is False
+    assert time.monotonic() - started < 5
