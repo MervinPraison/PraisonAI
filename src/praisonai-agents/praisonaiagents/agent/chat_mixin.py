@@ -9122,12 +9122,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)
                             _finish = _last = _refusal = None
+                            _followup_part_budget_error = None
 
                             def _record_followup_part():
-                                nonlocal _followup_usage
-                                if _followup_usage is not None:
-                                    used, _followup_usage = self._extract_llm_usage(_followup_usage), None
+                                nonlocal _followup_usage, _followup_part_budget_error
+                                if _followup_usage is None:
+                                    return
+                                used, _followup_usage = self._extract_llm_usage(_followup_usage), None
+                                try:
                                     self._record_model_llm_usage(*used, model=self.llm)
+                                except BudgetExceededError as exc:
+                                    _followup_part_budget_error = exc  # raised after the end events
+                                    return False
 
                             provider_stream = continue_cut_stream(
                                 provider_stream, _unprepared["messages"], _continuation,
@@ -9191,7 +9197,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 ))
                             _followup_prompt_tokens = _followup_completion_tokens = 0
                             _followup_cost = None
-                            _followup_budget_error = None
+                            _followup_budget_error = _followup_part_budget_error
                             if _followup_usage is not None:  # the follow-up is billed too (F-08)
                                 _followup_prompt_tokens, _followup_completion_tokens, _followup_cost = (
                                     self._extract_llm_usage(_followup_usage)

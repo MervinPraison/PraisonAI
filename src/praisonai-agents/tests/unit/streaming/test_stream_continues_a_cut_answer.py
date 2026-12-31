@@ -224,3 +224,30 @@ def test_a_native_continuation_without_an_end_is_reported_as_a_lost_stream(stub,
         pass
     assert len(REQUESTS) == last_request
     assert agent.last_stop_reason != "length_truncated"
+
+
+@pytest.mark.parametrize("with_tool", [False, True])
+def test_a_budget_stop_before_a_continuation_still_ends_the_stream(stub, parts, monkeypatch, with_tool):
+    from praisonaiagents.errors import BudgetExceededError
+    from praisonaiagents.streaming.events import StreamEventType
+
+    parts[:] = ["one, ", "two."]
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = _agent("openai_client", stub, **({"tools": [lookup]} if with_tool else {}))
+    last_request = 2 if with_tool else 1
+    ended = []
+    agent.stream_emitter.add_callback(lambda event: ended.append(event.type == StreamEventType.STREAM_END))
+
+    def over_on_the_cut_part(*args, **kwargs):
+        if len(REQUESTS) == last_request:
+            raise BudgetExceededError("c", 2.0, 1.0)
+
+    monkeypatch.setattr(agent, "_record_model_llm_usage", over_on_the_cut_part)
+    with pytest.raises(BudgetExceededError):
+        _turn(agent, "stream")
+    assert len(REQUESTS) == last_request
+    assert ended and ended[-1]
