@@ -31,7 +31,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Protocol, runtime_checkable
 
+from ..errors import PraisonAIError
+
 logger = logging.getLogger(__name__)
+
+
+class UnsupportedIdentityFormatError(ValueError, PraisonAIError):
+    """Raised when an identity file uses an unrecognised format version."""
 
 
 @dataclass(frozen=True)
@@ -150,7 +156,8 @@ class FileIdentityResolver(InMemoryIdentityResolver):
     and are rewritten as version 2 on the next mutation. Only an
     absent ``version`` means legacy: a file whose ``version`` is
     present but unrecognised (including ``null``) is neither decoded
-    nor overwritten, and mutations on it raise ``ValueError`` rather
+    nor overwritten, and mutations on it raise
+    ``UnsupportedIdentityFormatError`` rather
     than reporting success for a change that cannot persist.
     """
 
@@ -238,7 +245,7 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
     def _raise_if_unsupported(self) -> None:
         if self._unsupported_version:
-            raise ValueError(
+            raise UnsupportedIdentityFormatError(
                 f"unsupported identity file format version "
                 f"{self._unsupported_version_value!r} in {self._path}; "
                 f"refusing to modify it"
@@ -301,6 +308,7 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
 
 __all__ = [
+    "UnsupportedIdentityFormatError",
     "IdentityLink",
     "IdentityResolverProtocol",
     "InMemoryIdentityResolver",

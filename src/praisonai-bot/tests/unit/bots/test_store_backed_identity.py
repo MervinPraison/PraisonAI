@@ -151,3 +151,27 @@ def test_from_env_degrades_without_pairing(tmp_path, monkeypatch):
     assert resolver.resolve("telegram", "x") == "telegram:x"
     resolver.link("telegram", "x", "alice")
     assert resolver.resolve("telegram", "x") == "alice"
+
+
+def test_link_paired_unsupported_version_changes_nothing(tmp_path):
+    """link_paired must reject before materialising links in memory."""
+    import json
+
+    from praisonai_bot.bots import StoreBackedIdentityResolver
+    from praisonaiagents.session.identity import UnsupportedIdentityFormatError
+
+    pairing = _make_pairing_store(tmp_path)
+    code = pairing.generate_code(channel_type="telegram", channel_id="u1")
+    pairing.verify_and_pair(code, "u1", "telegram", label="alice")
+
+    path = tmp_path / "identity.json"
+    original = json.dumps({"version": 3, "links": {}})
+    path.write_text(original, encoding="utf-8")
+    resolver = StoreBackedIdentityResolver(
+        path=path, pairing_store=pairing, use_pairing_label=False
+    )
+    with pytest.raises(UnsupportedIdentityFormatError):
+        resolver.link_paired()
+    assert resolver.resolve("telegram", "u1") == "telegram:u1"
+    assert resolver.all_links() == []
+    assert path.read_text(encoding="utf-8") == original

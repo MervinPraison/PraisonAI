@@ -167,6 +167,10 @@ def __getattr__(name: str):
         from .identity import FileIdentityResolver
         _module_cache[name] = FileIdentityResolver
         return FileIdentityResolver
+    if name == "UnsupportedIdentityFormatError":
+        from .identity import UnsupportedIdentityFormatError
+        _module_cache[name] = UnsupportedIdentityFormatError
+        return UnsupportedIdentityFormatError
 
     # W1 — Task-local session context
     if name == "SessionContext":
@@ -249,6 +253,7 @@ __all__ = [
     "IdentityLink",
     "InMemoryIdentityResolver",
     "FileIdentityResolver",
+    "UnsupportedIdentityFormatError",
     "SessionContext",
     "set_session_context",
     "get_session_context",

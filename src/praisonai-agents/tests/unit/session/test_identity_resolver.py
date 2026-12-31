@@ -318,7 +318,14 @@ class TestFileIdentityResolver:
         """
         import json
 
-        from praisonaiagents.session.identity import FileIdentityResolver
+        from praisonaiagents.errors import PraisonAIError
+        from praisonaiagents.session.identity import (
+            FileIdentityResolver,
+            UnsupportedIdentityFormatError,
+        )
+
+        assert issubclass(UnsupportedIdentityFormatError, ValueError)
+        assert issubclass(UnsupportedIdentityFormatError, PraisonAIError)
 
         path = tmp_path / "identity.json"
         original = json.dumps(
@@ -328,9 +335,13 @@ class TestFileIdentityResolver:
         r = FileIdentityResolver(path=path)
         assert r.resolve("telegram", "12345") == "telegram:12345"
 
-        with pytest.raises(ValueError, match="unsupported identity file format"):
+        with pytest.raises(
+            UnsupportedIdentityFormatError, match="unsupported identity file format"
+        ):
             r.link("discord", "snowflake-1", "alice")
-        with pytest.raises(ValueError, match="unsupported identity file format"):
+        with pytest.raises(
+            UnsupportedIdentityFormatError, match="unsupported identity file format"
+        ):
             r.unlink("telegram", "12345")
         assert r.resolve("discord", "snowflake-1") == "discord:snowflake-1"
         assert path.read_text(encoding="utf-8") == original
