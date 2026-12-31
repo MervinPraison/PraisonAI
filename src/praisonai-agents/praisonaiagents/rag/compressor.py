@@ -231,7 +231,9 @@ class ContextCompressor:
                             '_truncated': True,
                         },
                     })
-                break
+                    break
+                # Too big for what is left; a later chunk may still fit whole.
+                continue
         
         return result
     

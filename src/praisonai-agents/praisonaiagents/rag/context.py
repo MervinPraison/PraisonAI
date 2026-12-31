@@ -333,14 +333,14 @@ def build_context(
         if truncated:
             # Try to fit partial chunk
             remaining_tokens = max_tokens - _budget_estimate_tokens(prefix)
-            if remaining_tokens <= 100:  # Only include if meaningful
-                break
+            if remaining_tokens <= 100:  # Only include a partial if meaningful
+                # Too big for what is left; a later chunk may still fit whole.
+                continue
             chunk_text = _truncate_context(chunk_text, max_tokens, "...", prefix=prefix)
             joined = prefix + chunk_text
         passage = chunk_text.removesuffix("...") if truncated else chunk_text
         if not passage[len(label):].strip():
-            if truncated:
-                break
+            # Nothing of this chunk fits; a later chunk may still fit whole.
             continue
         context = joined
         used_results.append(result)

@@ -175,7 +175,9 @@ def synthesize_answer(
             remaining = max_context_length - total_length
             if remaining > 100:
                 selected_contexts.append(ctx[:remaining] + "...")
-            break
+                break
+            # Too big for what is left; a later context may still fit whole.
+            continue
         selected_contexts.append(ctx)
         total_length += len(ctx)
     
