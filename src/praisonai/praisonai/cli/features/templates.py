@@ -625,11 +625,28 @@ class TemplatesHandler:
                 # Workflow format (steps) - share YAMLWorkflowParser execution with recipe run
                 from praisonai.recipe.core import _execute_steps_workflow
                 from praisonai.recipe.exceptions import RecipeExecutionError
+                from praisonaiagents.tools.path_safety import resolve_inside
+
+                step_config = dict(template.defaults)
+                workflow_file_path = None
+                if template.path and isinstance(template.workflow_file, str):
+                    candidate = Path(resolve_inside(str(template.path), template.workflow_file))
+                    if (
+                        not candidate.is_file()
+                        and "workflow" not in template.raw
+                        and isinstance(template.agents_file, str)
+                    ):
+                        agents_candidate = Path(resolve_inside(str(template.path), template.agents_file))
+                        if agents_candidate.is_file():
+                            candidate = agents_candidate
+                    if candidate.is_file():
+                        workflow_file_path = str(candidate)
+                step_config["_workflow_file"] = workflow_file_path
 
                 error = None
                 try:
                     _execute_steps_workflow(
-                        workflow_config, dict(template.defaults), tool_registry, {},
+                        workflow_config, step_config, tool_registry, {},
                     )
                 except RecipeExecutionError as exc:
                     error = str(exc)

@@ -1495,10 +1495,18 @@ def _build_agents_team(
         task_map = {t.name: t for t in tasks if t.name}
         for task, raw_ctx in pending_contexts:
             items = [raw_ctx] if isinstance(raw_ctx, str) else list(raw_ctx)
-            resolved_ctx = [
-                task_map[item] if isinstance(item, str) and item in task_map else item
-                for item in items
-            ]
+            resolved_ctx = []
+            for item in items:
+                if isinstance(item, str):
+                    if item not in task_map:
+                        available = ", ".join(repr(k) for k in task_map) or "none"
+                        raise ValueError(
+                            f"Task {task.name!r} references unknown task "
+                            f"{item!r} in context/depends_on (available tasks: {available})"
+                        )
+                    resolved_ctx.append(task_map[item])
+                else:
+                    resolved_ctx.append(item)
             task.context = resolved_ctx
             task._depends_on = resolved_ctx
 

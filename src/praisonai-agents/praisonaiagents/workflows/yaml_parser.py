@@ -192,11 +192,19 @@ class YAMLWorkflowParser:
         # 4. Normalize agent fields: backstory -> instructions (for agents section)
         if 'agents' in normalized:
             if isinstance(normalized['agents'], list):
-                normalized['agents'] = {
-                    (a.get('name') or f'agent_{i}'): a
-                    for i, a in enumerate(normalized['agents'])
-                    if isinstance(a, dict)
-                }
+                agents_by_name: Dict[str, Any] = {}
+                for i, a in enumerate(normalized['agents']):
+                    if not isinstance(a, dict):
+                        continue
+                    agent_key = a.get('name') or f'agent_{i}'
+                    if agent_key in agents_by_name:
+                        logger.warning(
+                            "Duplicate agent name '%s' in workflow agents list; "
+                            "later definition overrides earlier one",
+                            agent_key,
+                        )
+                    agents_by_name[agent_key] = a
+                normalized['agents'] = agents_by_name
             if isinstance(normalized['agents'], dict):
                 for agent_id, agent_config in normalized['agents'].items():
                     if isinstance(agent_config, dict):
@@ -449,6 +457,8 @@ class YAMLWorkflowParser:
         
         # Store additional attributes for feature parity with agents.yaml
         workflow.description = description
+        if self._source_path:
+            workflow._base_dir = Path(self._source_path).resolve().parent
         # Metadata only: native Workflow engine does not dispatch on framework != praisonai.
         # Wrapper validates via framework_adapters.workflow_framework.validate_workflow_framework().
         workflow.framework = framework

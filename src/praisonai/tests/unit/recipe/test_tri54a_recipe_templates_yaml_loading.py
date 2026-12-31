@@ -409,3 +409,82 @@ def test_fault5_execute_steps_workflow_fallback_resolves_inline_step_agent_and_t
     assert agent.name == "StepHelper"
     assert _tool_names(agent.tools) == ["shout"]
     assert "Assist with oceans" in prompt
+
+
+# ---------------------------------------------------------------------------
+# Review hardening: relative include in templates run, duplicate agents, unknown context
+# ---------------------------------------------------------------------------
+
+
+def test_templates_run_resolves_relative_include_step(folder, chats, capsys):
+    """templates run sets _workflow_file so relative include: resolves against template dir."""
+    (folder / "TEMPLATE.yaml").write_text(
+        'name: demo\nversion: "1.0.0"\nworkflow: workflow.yaml\n'
+    )
+    (folder / "workflow.yaml").write_text(
+        "name: Parent Flow\n"
+        "steps:\n"
+        "  - include: ./sub\n"
+    )
+    sub = folder / "sub"
+    sub.mkdir()
+    (sub / "agents.yaml").write_text(
+        "name: Included Sub\n"
+        "agents:\n"
+        "  helper:\n"
+        "    name: IncludedHelper\n"
+        "    role: Helper\n"
+        "steps:\n"
+        "  - agent: helper\n"
+        '    action: "Handle {{input}}"\n'
+    )
+
+    # Note: cwd is tmp_path (parent of folder), NOT folder itself.
+    rc = TemplatesHandler().cmd_run([str(folder), "--input", "widgets"])
+    out = capsys.readouterr().out
+
+    assert rc == 0, out
+    assert len(chats) == 1
+    agent, prompt, _ = chats[0]
+    assert agent.name == "IncludedHelper"
+    assert "Handle widgets" in prompt
+
+
+@pytest.mark.parametrize("field", ["context", "depends_on"])
+def test_unknown_task_in_context_or_depends_on_raises_value_error(folder, chats, capsys, field):
+    (folder / "agents.yaml").write_text(
+        'metadata: {name: demo, version: "1.0.0"}\n'
+        "agents:\n"
+        "  - {name: writer, role: Writer}\n"
+        "tasks:\n"
+        "  - {name: draft, agent: writer, description: Write}\n"
+        f"  - {{name: review, agent: writer, description: Review, {field}: [missing_task]}}\n"
+    )
+
+    with pytest.raises(ValueError, match="missing_task"):
+        core._build_agents_team(
+            {
+                "agents": [{"name": "writer", "role": "Writer"}],
+                "tasks": [
+                    {"name": "draft", "agent": "writer", "description": "Write"},
+                    {
+                        "name": "review",
+                        "agent": "writer",
+                        "description": "Review",
+                        field: ["missing_task"],
+                    },
+                ],
+            },
+            {},
+            agent_output=lambda _: "silent",
+        )
+
+    res = recipe.run(str(folder))
+    assert not res.ok
+    assert "missing_task" in (res.error or "")
+    assert chats == []
+
+    rc = TemplatesHandler().cmd_run([str(folder)])
+    assert rc == 1
+    assert "missing_task" in capsys.readouterr().out
+    assert chats == []

@@ -281,3 +281,25 @@ steps:
                 assert writer.retry_delay == 2.0
             finally:
                 os.unlink(f.name)
+
+    def test_duplicate_agent_names_in_list_emit_warning(self, caplog):
+        """Normalizing a list of agents with duplicate names warns instead of silently overwriting."""
+        import logging
+        from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
+
+        data = {
+            "name": "Duplicate Agents Workflow",
+            "agents": [
+                {"name": "worker", "role": "First Worker", "instructions": "First"},
+                {"name": "worker", "role": "Second Worker", "instructions": "Second"},
+            ],
+            "steps": [{"agent": "worker", "action": "Do work"}],
+        }
+
+        parser = YAMLWorkflowParser()
+        with caplog.at_level(logging.WARNING, logger="praisonaiagents.workflows.yaml_parser"):
+            workflow = parser.parse_dict(data)
+
+        assert workflow is not None
+        assert any("Duplicate agent name 'worker'" in rec.getMessage() for rec in caplog.records)
+        assert workflow.steps[0].agent.role == "Second Worker"

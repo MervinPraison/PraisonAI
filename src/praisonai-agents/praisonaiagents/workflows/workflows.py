@@ -5708,6 +5708,14 @@ CONCISE SUMMARY:"""
                 recipe_path = None
             if not recipe_path:
                 from pathlib import Path
+                base_dir = getattr(self, "_base_dir", None)
+                if base_dir is not None and not Path(recipe_name).is_absolute():
+                    from ..tools.path_safety import resolve_within_root
+                    contained = resolve_within_root(recipe_name, str(base_dir))
+                    if contained is not None and Path(contained).exists():
+                        recipe_path = Path(contained)
+            if not recipe_path:
+                from pathlib import Path
                 if Path(recipe_name).exists():
                     recipe_path = Path(recipe_name)
                 else:
@@ -5726,11 +5734,15 @@ CONCISE SUMMARY:"""
             from pathlib import Path
             recipe_path = Path(recipe_path)
             
-            for yaml_name in ["agents.yaml", "workflow.yaml", "TEMPLATE.yaml"]:
-                yaml_path = recipe_path / yaml_name
-                if yaml_path.exists():
-                    recipe_yaml = yaml_path
-                    break
+            if recipe_path.is_file() and recipe_path.suffix.lower() in (".yaml", ".yml"):
+                recipe_yaml = recipe_path
+                recipe_path = recipe_path.parent
+            else:
+                for yaml_name in ["agents.yaml", "workflow.yaml", "TEMPLATE.yaml"]:
+                    yaml_path = recipe_path / yaml_name
+                    if yaml_path.exists():
+                        recipe_yaml = yaml_path
+                        break
             
             if not recipe_yaml:
                 return _fail(f"No workflow YAML found in {recipe_path}")
@@ -5790,6 +5802,7 @@ CONCISE SUMMARY:"""
             # Match parse_file's decoding policy, but read only once: the cache
             # namespace must describe the same snapshot that the parser saw.
             recipe_content = read_text(recipe_yaml)
+            parser._source_path = str(recipe_yaml)
             included_workflow = parser.parse_string(recipe_content)
             host_setup = getattr(self, "_host_setup", None)
             if host_setup is not None:
