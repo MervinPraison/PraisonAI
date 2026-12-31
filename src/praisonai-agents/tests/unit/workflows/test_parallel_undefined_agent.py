@@ -8,6 +8,15 @@ import pytest
 
 from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_MODEL_NAME", "MODEL_NAME"):
+        monkeypatch.delenv(name, raising=False)
+
 AGENTS = """
 name: fan-out
 agents:
