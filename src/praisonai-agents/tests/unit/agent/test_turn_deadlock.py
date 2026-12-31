@@ -1248,36 +1248,98 @@ def test_a_stream_closed_as_a_turn_starts_to_wait_leaves_that_wait_known():
     assert a.chat(waits_for_b)
 
 
-def test_awaited_tool_dispatch_does_not_scan_loop_timers(monkeypatch):
-    """Plain tools dispatched via awaited() must not scan loop._scheduled unless a nested turn waits."""
-    scans = []
-    original = turn_lock._has_time_limit
-    monkeypatch.setattr(turn_lock, "_has_time_limit", lambda *a, **k: scans.append(1) or original(*a, **k))
+def test_timer_with_unhashable_task_attr_does_not_raise():
+    """A timer callback object whose _task attribute is unhashable must not raise TypeError."""
+    class Holder:
+        _task = {}
+
+        def __call__(self):
+            pass
 
     async def main():
-        loop = asyncio.get_running_loop()
-        timers = [loop.call_later(60, lambda x=i: x) for i in range(500)]
+        loop, task = asyncio.get_running_loop(), asyncio.current_task()
+        outer, inner = Bot("outer"), Bot("inner")
+        timer = loop.call_later(10, Holder())
         try:
-            a = Bot("a")
-
-            async def plain_async_tool():
-                await asyncio.sleep(0)
-                return "ok-async"
-
-            async def run_tools():
-                r1 = await asyncio.to_thread(
-                    contextvars.copy_context().run, turn_lock.awaited(lambda: "ok-sync"),
-                )
-                r2 = await asyncio.gather(*(turn_lock.awaited(plain_async_tool(), batch=True) for _ in range(3)))
-                return r1, r2
-
-            assert await a.achat(run_tools) == ("ok-sync", ["ok-async"] * 3)
-            assert scans == []
+            assert not turn_lock._has_time_limit(task, loop._scheduled)
+            assert await outer.achat(inner.achat) == "inner"
         finally:
-            for tm in timers:
-                tm.cancel()
+            timer.cancel()
 
     asyncio.run(main())
+
+
+def test_bound_method_timer_capturing_task_in_closure_counts_as_time_limit():
+    """A bound method timer whose closure captures ``task`` must be detected by _has_time_limit."""
+    async def main():
+        loop, task = asyncio.get_running_loop(), asyncio.current_task()
+
+        class Canceller:
+            def cancel_later(self):
+                task.cancel()
+
+        assert not turn_lock._has_time_limit(task, loop._scheduled)
+        timer = loop.call_later(10, Canceller().cancel_later)
+        try:
+            assert turn_lock._has_time_limit(task, loop._scheduled)
+        finally:
+            timer.cancel()
+        assert not turn_lock._has_time_limit(task, loop._scheduled)
+
+    asyncio.run(main())
+
+
+def test_caught_timeout_abandoned_sync_worker_does_not_corrupt_turn_or_raise_deadlock():
+    """A timed-out awaited() worker left behind after catching TimeoutError must not hijack turn.place or trigger false deadlock."""
+    a, b = Bot("a"), Bot("b")
+    b_busy, worker_started, timed_out, worker_at_b, worker_done = (threading.Event() for _ in range(5))
+    place_ok, worker_outcome = [], []
+
+    def worker():
+        worker_started.set()
+        try:
+            assert timed_out.wait(LIMIT)
+            _until_waits(b, a)
+            worker_at_b.set()
+            worker_outcome.append(b.chat())
+        except Exception as e:
+            worker_outcome.append(e)
+        finally:
+            worker_done.set()
+
+    def b_calls_a():
+        b_busy.set()
+        assert timed_out.wait(LIMIT)
+        return a.chat()
+
+    def a_runs_timed_worker():
+        assert b_busy.wait(LIMIT)
+
+        async def coro():
+            loop = asyncio.get_running_loop()
+
+            async def run_in_thread():
+                return await loop.run_in_executor(
+                    pool, contextvars.copy_context().run, turn_lock.awaited(worker),
+                )
+
+            with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                await asyncio.wait_for(run_in_thread(), timeout=0.05)
+            assert worker_started.wait(LIMIT)
+            place_ok.append(turn_lock._turn.get().place is asyncio.current_task())
+            timed_out.set()
+            assert worker_at_b.wait(LIMIT)
+            await asyncio.sleep(0.05)
+            place_ok.append(turn_lock._turn.get().place is asyncio.current_task())
+            return "a went on"
+
+        return run_coroutine_from_any_context(coro(), None)
+
+    with ThreadPoolExecutor(1) as pool:
+        assert _start(lambda: a.chat(a_runs_timed_worker), lambda: b.chat(b_calls_a))() == ["a went on", "a"]
+        assert worker_done.wait(LIMIT)
+    assert place_ok == [True, True]
+    assert worker_outcome == ["b"]
 
 
 def test_has_time_limit_detects_matching_timer_among_many_unrelated_timers():

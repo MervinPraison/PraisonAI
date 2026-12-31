@@ -31,7 +31,6 @@ class _Turn:
     place = None  # the thread or task it runs in now; None once it has ended
     wants = None  # the lock it waits for
     lent = False  # whether a worker or task may run as it
-    waiters = ()  # enclosing asyncio tasks awaiting this turn/branch (checked lazily)
 
     whole = property(lambda self: self._of or self)  # the turn that a branch belongs to
 
@@ -40,27 +39,21 @@ class _Turn:
         self.branches = []  # calls that the turn runs side by side; it goes on after the last
 
     @contextmanager
-    def here(self, *, waiter=None):
-        before, before_waiters = self.place, self.waiters
-        self.place = _place()
-        if waiter is not None:
-            self.waiters = (*before_waiters, waiter)
+    def here(self):
+        before, self.place = self.place, _place()
         try:
             yield
         finally:
             self.place = before
-            self.waiters = before_waiters
 
     @contextmanager
-    def branch(self, *, waiter=None):
+    def branch(self):
         """One of several calls that the turn waits for together: with a place and a wait of its own."""
         branch = _Turn(self.whole)
-        if self.waiters:
-            branch.waiters = self.waiters
         self.whole.branches.append(branch)
         token = _turn.set(branch)
         try:
-            with branch.here(waiter=waiter):
+            with branch.here():
                 yield
         finally:
             _turn.reset(token)
@@ -117,7 +110,21 @@ def _obj_hits_targets(obj, targets):
         return False
     for name in _TASK_ATTRS:
         cand = _attribute(obj, name)
-        if cand is not None and cand in targets:
+        if cand is not None and (type(cand) in (asyncio.Future, asyncio.Task) or asyncio.isfuture(cand)) and cand in targets:
+            return True
+    return False
+
+
+def _closure_hits_targets(closure, targets):
+    """Whether any populated cell in ``closure`` references a future in ``targets``."""
+    if not closure:
+        return False
+    for cell in closure:
+        try:
+            val = cell.cell_contents
+        except ValueError:
+            continue
+        if _obj_hits_targets(val, targets):
             return True
     return False
 
@@ -135,18 +142,12 @@ def _timer_hits_targets(call, args, targets):
         call = call.func
     call_type = type(call)
     if call_type is types.MethodType:
-        return _obj_hits_targets(call.__self__, targets)
+        return (
+            _obj_hits_targets(call.__self__, targets)
+            or _closure_hits_targets(_attribute(call.__func__, "__closure__"), targets)
+        )
     if call_type is types.FunctionType:
-        closure = call.__closure__
-        if closure:
-            for cell in closure:
-                try:
-                    val = cell.cell_contents
-                except ValueError:
-                    continue
-                if _obj_hits_targets(val, targets):
-                    return True
-        return False
+        return _closure_hits_targets(call.__closure__, targets)
     if call_type is types.BuiltinFunctionType:
         return _obj_hits_targets(getattr(call, "__self__", None), targets)
     # Generic callable object (may define .args, .__self__, ._task, or custom __getattr__)
@@ -160,14 +161,7 @@ def _timer_hits_targets(call, args, targets):
         for arg in bound:
             if _obj_hits_targets(arg, targets):
                 return True
-    for cell in _attribute(call, "__closure__") or ():
-        try:
-            val = cell.cell_contents
-        except ValueError:
-            continue
-        if _obj_hits_targets(val, targets):
-            return True
-    return False
+    return _closure_hits_targets(_attribute(call, "__closure__"), targets)
 
 
 def _futures(call, args=()):
@@ -229,36 +223,21 @@ def _stops_a_task(handle):
     return any(word in name for word in ("cancel", "timeout", "release_waiter"))  # the last: asyncio.wait
 
 
-def _task_is_timed(task):
-    """Whether ``task`` has an active cancel/timeout or runs on a loop whose timers are hidden."""
-    loop = task.get_loop()
-    timers = getattr(loop, "_scheduled", None)
-    if timers is None or getattr(task, "_must_cancel", False):
-        return True
-    ready = getattr(loop, "_ready", None)
-    stopping = []
-    if ready:
-        try:
-            ready_items = list(ready)
-        except RuntimeError:  # deque mutated concurrently by loop thread
-            ready_items = list(ready)
-        stopping = [h for h in ready_items if _stops_a_task(h)]
-    timers_snapshot = list(timers)
-    if stopping:
-        timers_snapshot.extend(stopping)
-    return _has_time_limit(task, timers_snapshot)
-
-
 def _blocked_turn():
     """The enclosing turn if it surely cannot go on until this call returns, else None."""
     turn, place = _turn.get(), _place()
     if turn is None or turn.place is not place:
         return None
     if not isinstance(place, threading.Thread):
-        if _task_is_timed(place):
+        # Not certain if a cancel is on its way (asked for, due now or timed), or if
+        # uvloop hides its timers.
+        loop = place.get_loop()
+        timers = getattr(loop, "_scheduled", None)
+        if timers is None or getattr(place, "_must_cancel", False):
             return None
-    for waiter in turn.waiters:
-        if waiter is not place and _task_is_timed(waiter):
+        ready = getattr(loop, "_ready", None)
+        stopping = [h for h in list(ready) if _stops_a_task(h)] if ready else ()
+        if _has_time_limit(place, [*timers, *stopping] if stopping else timers):
             return None
     return turn
 
@@ -267,14 +246,11 @@ def awaited(work, *, batch=False):
     """Wrap a function for a worker thread, or a coroutine for another task, that the
     caller waits for without a time limit. ``batch``: it is one of several that run side
     by side, and the caller waits for all of them."""
-    turn, place = _turn.get(), _place()
-    if turn is None or turn.place is not place:
-        return work
-    if not isinstance(place, threading.Thread) and getattr(place, "_must_cancel", False):
+    turn = _blocked_turn()
+    if turn is None:
         return work
     turn.lent = True
-    parent_waiter = None if isinstance(place, threading.Thread) else place
-    here = (lambda: turn.branch(waiter=parent_waiter)) if batch else (lambda: turn.here(waiter=parent_waiter))
+    here = turn.branch if batch else turn.here
     if not asyncio.iscoroutine(work):
         return here()(work)
 
