@@ -1,4 +1,4 @@
-"""Default transport for the opt-in fast path (``PRAISONAI_NATIVE=1``).
+"""Default transport for the fast path (``PRAISONAI_NATIVE=0`` turns it off).
 
 Sync requests use ``http.client`` and async requests generally use aiohttp.
 A lone sync caller on the sync bridge (``agent.start()``) also uses

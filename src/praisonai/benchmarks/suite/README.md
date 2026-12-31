@@ -31,19 +31,19 @@ python src/praisonai/benchmarks/suite/bench.py run --profile standard --competit
 # Release run: more repeats, rigorous pyperf, container images
 python src/praisonai/benchmarks/suite/bench.py run --profile full
 
-# PRAISONAI_NATIVE fast path: B (today's path) vs C (same checkout, flag on), B/B noise repeat.
-# C runs only when named; a C run that imports the openai SDK is flagged in the compare.
-# PRAISONAI_NATIVE* set in your shell is ignored: only a target's own env (C) turns the path on.
+# Fast path: C (same checkout, PRAISONAI_NATIVE=0, openai SDK) vs B (the default), B/B noise repeat.
+# C runs only when named; a B run that imports the openai SDK is flagged in the compare.
+# PRAISONAI_NATIVE* set in your shell is ignored: only a target's own env (C) turns the path off.
 python src/praisonai/benchmarks/suite/bench.py run --profile native --out results/native
 python src/praisonai/benchmarks/suite/bench.py compare results/native/results.json results/native/results.json \
-    --baseline-id praisonaiagents-B --candidate-id praisonaiagents-C
+    --baseline-id praisonaiagents-C --candidate-id praisonaiagents-B
 
 # How people really run it (opt-in): only OPENAI_API_KEY set, https, first tool task,
 # many agents at once, the one-shot command. B, C and their command lines (~30 min)
 python src/praisonai/benchmarks/suite/bench.py run --profile scenarios --out results/scenarios
 
-# This checkout and another one (e.g. a PR) in the same run: adds praisonaiagents-C@pr
-python src/praisonai/benchmarks/suite/bench.py run --profile scenarios --frameworks praisonaiagents-C \
+# This checkout and another one (e.g. a PR) in the same run: adds praisonaiagents-B@pr
+python src/praisonai/benchmarks/suite/bench.py run --profile scenarios --frameworks praisonaiagents-B \
     --checkout pr=../PraisonAI-pr --wheels ~/.cache/praison-bench-wheels
 
 # Only some workloads, more agents, a slower model

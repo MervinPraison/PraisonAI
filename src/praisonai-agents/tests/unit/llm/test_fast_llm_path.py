@@ -49,9 +49,9 @@ def transport(request, monkeypatch, tmp_path):
 
 def _set_mode(monkeypatch, fast):
     if fast:
-        monkeypatch.setenv("PRAISONAI_NATIVE", "1")
+        monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)  # the default
     else:
-        monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)
+        monkeypatch.setenv("PRAISONAI_NATIVE", "0")
 
 
 def _both(monkeypatch, transport, script, run):
@@ -95,6 +95,19 @@ def test_flag_off_or_no_transport_builds_the_real_sdk_client(monkeypatch, transp
     assert isinstance(OpenAIClient(base_url="http://127.0.0.1:9/v1").sync_client, openai.OpenAI)
     monkeypatch.setattr(_fast_client, "_transport", transport)
     assert isinstance(OpenAIClient(base_url="http://127.0.0.1:9/v1").sync_client, _fast_client.FastOpenAIClient)
+
+
+@pytest.mark.parametrize("value, fast", [(None, True), ("", True), ("1", True), ("on", True),
+                                         ("0", False), ("false", False), ("off", False), ("maybe", False)])
+def test_the_fast_path_is_the_default_and_can_be_turned_off(monkeypatch, transport, value, fast):
+    import openai
+    if value is None:
+        monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)
+    else:
+        monkeypatch.setenv("PRAISONAI_NATIVE", value)
+    client = OpenAIClient(base_url="http://127.0.0.1:9/v1")
+    assert isinstance(client.sync_client, _fast_client.FastOpenAIClient if fast else openai.OpenAI)
+    assert isinstance(client.async_client, _fast_client.AsyncFastOpenAIClient if fast else openai.AsyncOpenAI)
 
 
 def test_replaced_sdk_classes_keep_the_sdk_route(monkeypatch, transport):

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: 'quick (A vs B with A/A noise check, ~15 min) | native (PRAISONAI_NATIVE off vs on) | scenarios (native, many agents, command line) | standard (all PraisonAI targets) | full'
+        description: 'quick (A vs B with A/A noise check, ~15 min) | native (fast path: PRAISONAI_NATIVE=0 vs default) | scenarios (native, many agents, command line) | standard (all PraisonAI targets) | full'
         type: choice
         options: [quick, native, scenarios, standard, full]
         default: quick
@@ -67,11 +67,11 @@ jobs:
       - name: Compare the pairs that were measured
         shell: bash
         run: |
-          # A: last release, B: this checkout, C: this checkout with PRAISONAI_NATIVE=1.
-          for pair in "praisonaiagents-A praisonaiagents-B" "praisonaiagents-B praisonaiagents-C" "praisonai-B praisonai-C"; do
+          # A: last release, B: this checkout (fast path), C: this checkout with PRAISONAI_NATIVE=0.
+          for pair in "praisonaiagents-A praisonaiagents-B" "praisonaiagents-C praisonaiagents-B" "praisonai-C praisonai-B"; do
             read -r before after <<< "$pair"
             if python -c "import json,sys; f=json.load(open('bench-results/results.json'))['frameworks']; sys.exit(0 if set(sys.argv[1:]) <= set(f) else 1)" "$before" "$after"; then
-              out="bench-results/COMPARE-$after.md"
+              out="bench-results/COMPARE-$before-to-$after.md"
               python src/praisonai/benchmarks/suite/bench.py compare bench-results/results.json bench-results/results.json \
                 --baseline-id "$before" --candidate-id "$after" --out "$out"
               { echo "## $before to $after"; cat "$out"; } >> "$GITHUB_STEP_SUMMARY"

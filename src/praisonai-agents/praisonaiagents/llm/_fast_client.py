@@ -1,6 +1,6 @@
-"""Opt-in fast path for OpenAI chat completions and responses (``PRAISONAI_NATIVE=1``).
+"""Fast path for OpenAI chat completions and responses (``PRAISONAI_NATIVE=0`` turns it off).
 
-With the flag set, ``OpenAIClient.sync_client``/``async_client`` return a
+Unless it is turned off, ``OpenAIClient.sync_client``/``async_client`` return a
 :class:`FastOpenAIClient` over the registered :class:`LLMTransportProtocol`
 (the built-in ``_fast_transport`` unless another one is registered).
 Eligible non-streaming ``chat.completions.create`` and ``responses.create``
@@ -10,7 +10,7 @@ Eligibility is decided before any byte is sent, and a request the transport
 started is never re-sent through the SDK. Errors, retry rules and printed
 responses come from the installed openai SDK, imported only when needed.
 
-Differences a caller can see when the flag is on:
+Differences a caller can see from the SDK:
 
 * Responses are ``FastView`` objects. Attribute access, ``str``/``repr``,
   ``model_dump``, ``==``, copy and pickle match the SDK's ``ChatCompletion`` or
@@ -80,20 +80,20 @@ if hasattr(os, "register_at_fork"):
 
 
 def register_llm_transport(transport):
-    """Install the transport used when ``PRAISONAI_NATIVE=1`` (``None`` removes it)."""
+    """Install the transport of the fast path (``None`` removes it)."""
     global _transport
     with _transport_lock:
         _transport = transport
 
 
 def native_flag_on(value=None):
-    """Whether ``PRAISONAI_NATIVE`` (or ``value``) turns the fast path on: 1, true, yes or on."""
+    """Whether the fast path is on: ``PRAISONAI_NATIVE`` (or ``value``) is unset, empty, 1, true, yes or on."""
     raw = os.environ.get("PRAISONAI_NATIVE", "") if value is None else value
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return raw.strip().lower() in ("", "1", "true", "yes", "on")
 
 
 def get_llm_transport():
-    """The registered transport when ``PRAISONAI_NATIVE`` is on, else ``None``."""
+    """The registered transport, or ``None`` when ``PRAISONAI_NATIVE`` turns the fast path off."""
     global _transport
     if not native_flag_on():
         return None
@@ -104,7 +104,7 @@ def get_llm_transport():
 
 
 def _load_default_transport():
-    """The built-in transport, or ``None`` (one warning) when it cannot load."""
+    """The built-in transport, or ``None`` when it cannot load (a warning if the user asked for it)."""
     try:
         import importlib.util
         if importlib.util.find_spec("aiohttp") is None:
@@ -112,8 +112,9 @@ def _load_default_transport():
         from ._fast_transport import FastTransport
         return FastTransport()
     except Exception as e:  # noqa: BLE001 - any failure means "use the SDK"
-        logger.warning("PRAISONAI_NATIVE is set but the fast LLM transport could not load (%s); "
-                       "using the openai SDK.", e)
+        asked = os.environ.get("PRAISONAI_NATIVE", "").strip()
+        logger.log(logging.WARNING if asked else logging.DEBUG,
+                   "The fast LLM transport could not load (%s); using the openai SDK.", e)
         return None
 
 
