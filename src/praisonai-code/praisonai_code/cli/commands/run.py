@@ -3616,21 +3616,22 @@ def _run_prompt(
             data={"result": str(result) if result else None}
         )
 
-        # ``handle_direct_prompt`` owns stdout for normal agent display modes. Vision
-        # returns early without printing; restore stdout for ``--image`` only.
-        if image and succeeded:
+        # ``handle_direct_prompt`` owns stdout for normal agent display modes. It
+        # prints nothing for ``--output plain``/``silent``, and vision returns early
+        # without printing, so print the answer here for those.
+        if succeeded and (answer_only or image):
             try:
                 _wrapper_display = praison._resolve_display_mode()
             except Exception:
                 _wrapper_display = None
             if (
-                _wrapper_display not in ("silent", "json", "jsonl")
+                (answer_only or _wrapper_display not in ("silent", "json", "jsonl"))
                 and not _json_stdout
                 and not getattr(output, "is_json_mode", False)
             ):
-                _vision_text = _wrapper_result_text(result)
-                if _vision_text:
-                    print(_vision_text)
+                _answer = _wrapper_result_text(result)
+                if _answer:
+                    print(_answer)
 
         # Text paths: ``handle_direct_prompt`` already printed (no duplicate echo).
     

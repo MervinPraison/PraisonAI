@@ -90,6 +90,13 @@ def test_no_save_reads_the_session_only(model, isolated_session_stores, mode):
     assert not stores[1].get_chat_history("X")
 
 
+@pytest.mark.parametrize("mode", ["plain", "silent"])
+def test_plain_and_silent_output_print_the_answer_once(model, isolated_session_stores, mode):
+    result = CliRunner().invoke(run_cmd.app, ["--output", mode, "hi"])
+    assert result.exit_code == 0, result.output
+    assert result.output.count("PONG") == 1, result.output
+
+
 def test_without_no_save_the_session_grows(model, isolated_session_stores):
     store = isolated_session_stores[0]
     store.add_message("X", "user", "first question")

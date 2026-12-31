@@ -63,6 +63,25 @@ def test_cancelled_program_is_stopped(tmp_path, how):
     assert _ends(int(pid_file.read_text()))
 
 
+@pytest.mark.parametrize("how", ["execute", "run_command"])
+def test_cancelling_a_program_that_keeps_writing_returns(tmp_path, how):
+    started = tmp_path / "started"
+    code = f"open({str(started)!r}, 'w').write('1')\nwhile True:\n    print('x' * 4096)\n"
+    script = tmp_path / "noisy.py"
+    script.write_text(code)
+
+    async def go():
+        sandbox = SubprocessSandbox(SandboxConfig())
+        await sandbox.start()
+        call = sandbox.execute(code) if how == "execute" else sandbox.run_command([sys.executable, str(script)])
+        try:
+            await asyncio.wait_for(_cancel_when(started.exists, call), 20)
+        finally:
+            await sandbox.stop()
+
+    asyncio.run(go())
+
+
 @pytest.fixture
 def docker_calls(tmp_path, monkeypatch):
     """A stand-in for the docker program that logs its calls; ``docker run`` takes a minute."""

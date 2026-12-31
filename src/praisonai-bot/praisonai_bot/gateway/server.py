@@ -15006,6 +15006,16 @@ class WebSocketGateway:
                         "Cannot remove gateway.auth.trusted_proxy without gateway.auth_token; "
                         "set one, or restart the gateway"
                     )
+            # Checked here: a selective reload drops the live agents before it
+            # builds the new ones.
+            for agent_id, agent_def in (new_cfg.get("agents") or {}).items():
+                if isinstance(agent_def, dict) and agent_def.get("tool_retry_policy") is not None:
+                    from praisonaiagents.tools.retry import retry_policy_from_yaml
+
+                    try:
+                        retry_policy_from_yaml(agent_def["tool_retry_policy"])
+                    except ValueError as e:
+                        raise ValueError(f"agents.{agent_id}: {e}") from e
         except (FileNotFoundError, ValueError) as e:
             logger.error(f"Reload failed — config invalid: {e}")
             # Issue #3049: record the failure so the operator sees the edit was

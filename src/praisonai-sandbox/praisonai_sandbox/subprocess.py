@@ -39,6 +39,10 @@ async def _kill_group(proc) -> None:
             proc.kill()
         except ProcessLookupError:
             pass
+    # Drain first: before Python 3.12 wait() also waits for the pipes to close,
+    # which never happens while unread output has paused them.
+    pipes = (getattr(proc, "stdout", None), getattr(proc, "stderr", None))
+    await asyncio.gather(*(pipe.read() for pipe in pipes if isinstance(pipe, asyncio.StreamReader)))
     await proc.wait()
 
 
