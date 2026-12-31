@@ -50,11 +50,10 @@ function base64Of(value: unknown): string | undefined {
 export const PICTURE_NOTES = {
   returned: 'Returned by the tool ',
   earlier: '(An earlier picture was here. It is no longer shown.)',
-  refused: '(The pictures of the tools cannot be shown to you.)',
 } as const;
 
 /** Whether this is the whole beginning of such a message: a user can write the first words too. */
-export const isPictureNote = (text: string): boolean => text === PICTURE_NOTES.earlier || text === PICTURE_NOTES.refused
+export const isPictureNote = (text: string): boolean => text === PICTURE_NOTES.earlier
   || (text.startsWith(PICTURE_NOTES.returned) && /^\S+, not written by the user:/.test(text.slice(PICTURE_NOTES.returned.length)));
 
 /** Message content for an OpenAI-compatible API; anything but a picture stays as it is. */

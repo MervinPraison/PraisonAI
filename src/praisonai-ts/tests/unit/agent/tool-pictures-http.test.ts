@@ -168,6 +168,23 @@ describe('a model that cannot read pictures', () => {
     expect(warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'))).toHaveLength(1);
   });
 
+  it('gets the request without them: nothing stands after the tool results', async () => {
+    const strict: ModelScript = (request, index) => {
+      const after = request.messages.some((m: any, i: number) => m.role === 'user' && request.messages[i - 1]?.role === 'tool');
+      if (after) return { status: 400, error: { message: "Unexpected role 'user' after role 'tool'" } };
+      return index ? { text: 'I cannot see it.' } : { tools: [{ name: 'look', args: {} }] };
+    };
+    expect(await agentWith(() => shot(), strict).chat('go')).toBe('I cannot see it.');
+  });
+
+  it('is kept from the pictures when a later request fails for another reason', async () => {
+    const script = [{ tools: [{ name: 'look', args: {} }] }, { status: 400, error: { message: 'no pictures' } },
+      { tools: [{ name: 'look', args: {} }] }, { status: 400, error: { message: 'bad request' } }];
+    await expect(agentWith(() => shot(), script).chat('go')).rejects.toThrow('bad request');
+    expect(server.requests.map((r) => shownIn(r).length)).toEqual([0, 1, 0, 0]);
+    expect(warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'))).toHaveLength(1);
+  });
+
   it('gets the text from a server that says so with status 500', async () => {
     expect(await agentWith(() => shot(), blind(500)).chat('go')).toBe('I cannot see it.');
   });
@@ -254,20 +271,26 @@ it('an MCP picture that cannot be read is a marker, and the others are shown', (
 it.each([
   ['and leaves the picture with it', undefined, [png()]],
   ['and lets them keep the picture back', 'redacted', []],
+  ['also by changing the result object', 'edit', []],
 ])('gives the hooks of a screenshot or MCP tool the text they got before, %s', async (_, replacement, shown) => {
   const seen: unknown[] = [];
   const hooks = new HooksManager();
   const look = tool({
     name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
-    execute: async (_args: unknown, context) => { context?.addPicture?.(shot() as { type: 'image'; data: string }); return 'text'; },
+    execute: async (_args: unknown, context) => {
+      context?.addPicture?.(shot() as { type: 'image'; data: string });
+      return replacement === 'edit' ? { said: 'text' } : 'text';
+    },
   });
   hooks.register('post_tool_call', (context: any) => {
-    seen.push(context.result);
-    if (replacement) context.result = replacement;
+    seen.push(typeof context.result === 'string' ? context.result : context.result.said);
+    if (replacement === 'edit') context.result.said = 'redacted';
+    else if (replacement) context.result = replacement;
   });
   await agentWith(() => 1, once(), { tools: [look], hooks }).chat('go');
   expect(seen).toEqual(['text']);
-  expect(server.requests[1].toolMessages[0].content).toBe(replacement ?? 'text');
+  const told = replacement === 'edit' ? '{"said":"redacted"}' : replacement ?? 'text';
+  expect(server.requests[1].toolMessages[0].content).toBe(told);
   expect(shownIn(server.requests[1])).toEqual(shown);
 });
 
@@ -292,5 +315,19 @@ it('takes no picture without data, and reads a long blank one in no time', () =>
 it('reads past its own picture messages only, not past a user who begins the same way', () => {
   expect(isPictureNote('Returned by the tool look, not written by the user:')).toBe(true);
   expect(isPictureNote('Returned by the tool shed, where is the ladder?')).toBe(false);
+});
+
+it('shows only the pictures of the attempt that succeeded', async () => {
+  let attempt = 0;
+  const look = tool({
+    name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+    execute: async (_args: unknown, context) => {
+      context?.addPicture?.(shot(attempt) as { type: 'image'; data: string });
+      if (!attempt++) throw new Error('not yet');
+      return 'text';
+    },
+  });
+  await agentWith(() => 1, once(), { tools: [look], toolConfig: { retryPolicy: { maxAttempts: 2, initialDelay: 0.001 } } as any }).chat('go');
+  expect(shownIn(server.requests[1])).toEqual([png(1)]);
 });
 

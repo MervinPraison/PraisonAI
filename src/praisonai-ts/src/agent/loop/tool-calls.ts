@@ -250,18 +250,22 @@ export async function runToolCalls(
         let content: string;
         let seen: ReturnType<typeof splitToolResult>;
         let shownWith: ReturnType<typeof readPictures> | undefined;
-        const added: unknown[] = [];
-        const addPicture = pictures ? (picture: unknown) => void added.push(picture) : undefined;
-        let own: unknown;
+        const added: unknown[] | undefined = pictures ? [] : undefined;
+        // The result as the tool gave it: a hook may change the object itself.
+        let own: string | undefined;
         const passesTo = durable && (host.suspends || shown?.run) && agentBehind(toolFunction(host, name, turn));
         const work = () => runToolWithHooks(host.agent, { ...hooked, args: input }, signal,
-          async () => (own = await invokeTool(host, name, input, turn, signal, id, noted, addPicture)));
+          async () => {
+            const given = await invokeTool(host, name, input, turn, signal, id, noted, added);
+            if (added?.length) own = asText(given);
+            return given;
+          });
         try {
           result = await (passesTo ? durable.handing({ id, name, args: input }, passesTo, work) : work());
           seen = pictures ? splitToolResult(result) : undefined;
           content = seen?.text ?? asText(result);
           // A hook that changed the result may have meant to take something out of it: the pictures go too.
-          if (added.length && result === own) shownWith = readPictures(added);
+          if (added?.length && asText(result) === own) shownWith = readPictures(added);
           if (shownWith?.notes.length) content += `\n${shownWith.notes.join('\n')}`;
           if (host.config) content = truncateToolOutput(host.config, content);
         } catch (error) {
@@ -379,7 +383,7 @@ function refuseLoop(turn: ToolTurn | undefined, name: string, args: Args): strin
 /** Run a tool, where `toolsRunOn` says and within `toolConfig`. Every tool of an agent runs through here. */
 export function invokeTool(
   host: ToolHost, name: string, args: Args, turn?: ToolTurn, signal?: AbortSignal, callId?: string, noted?: DurableCall,
-  addPicture?: ToolContext['addPicture'],
+  pictures?: unknown[],
 ): Promise<unknown> {
   // One for all attempts of `toolConfig`.
   const key = noted ?? durableCalls.inside?.(host.agent, turn?.prompt, turn, name, args);
@@ -389,10 +393,18 @@ export function invokeTool(
     const tool = toolObjects.get(fn);
     const handoff = handoffTools.get(fn);
     const input = place ? await askBeforePlacing(name, tool, args, { agentName: host.agent.name, signal, toolCallId: callId }) : args;
-    const context = tool && contextOf(host, input, signal, callId, key, addPicture);
+    const context = tool && contextOf(host, input, signal, callId, key);
     const run = handoff
       ? () => host.handOff(handoff, input, turn, signal)
-      : async () => (tool ? fn(input, context) : fn(input));
+      : async () => {
+        if (!tool) return fn(input);
+        if (!pictures) return fn(input, context);
+        // Each attempt has its own pictures: those of one that failed are not the call's.
+        const shown: unknown[] = [];
+        const result = await fn(input, { ...context!, addPicture: (picture: unknown) => void shown.push(picture) });
+        pictures.splice(0, pictures.length, ...shown);
+        return result;
+      };
     const here = key ? () => durableCalls.during!(key, run) : run;
     const placed = place ? () => place.runTool(name, input, here, tool, context) : here;
     return config ? executeWithToolConfig(config, name, placed, (ms) => wait(ms, signal), signal) : placed();
@@ -400,9 +412,9 @@ export function invokeTool(
 }
 
 /** What a tool object is told besides its arguments, so that a cancelled run can stop its work. */
-function contextOf(host: ToolHost, args: Args, signal?: AbortSignal, callId?: string, noted?: DurableCall, addPicture?: ToolContext['addPicture']) {
+function contextOf(host: ToolHost, args: Args, signal?: AbortSignal, callId?: string, noted?: DurableCall) {
   const context: ToolContext = {
-    agentName: host.agent.name, sessionId: host.agent.getSessionId(), signal, ...(wasApproved(args) && { approved: true }), ...(addPicture && { addPicture }), ...noted,
+    agentName: host.agent.name, sessionId: host.agent.getSessionId(), signal, ...(wasApproved(args) && { approved: true }), ...noted,
   };
   // The AI SDK's names for the same things.
   return { ...context, abortSignal: signal, toolCallId: callId };

@@ -12,7 +12,7 @@ import type { BackendResolutionResult } from '../llm/backend-resolver';
 import { ApprovalManager, turnApproval } from '../ai/tool-approval';
 import { createDefaultApprovalManager, resolveApprovalOption } from './features/approval-gate';
 import { settledEvents } from './features/turn-transcript';
-import { addToolResults, withPictures } from './features/tool-pictures';
+import { addToolResults, leavingOutPictures, withPictures } from './features/tool-pictures';
 import { ranOutOfTime, resolveTimeLimit, runTurnUntil } from './features/turn-end';
 import { handoffTools, runToolCalls, toolObjects, type ToolAnswer, type ToolHost, type ToolTurn } from './loop/tool-calls';
 import { roundToolChoice } from './features/step-limit';
@@ -2581,7 +2581,7 @@ export class Agent {
       // Until the run ends, so that callers can tell a completed run from a truncated one.
       this.lastStopReason = turn.stopReason = null;
       const end = await runLoop({
-        port: this.portToOwnModel(),
+        port: leavingOutPictures(this.portToOwnModel(), transcript),
         messages,
         tools,
         toolChoice: turn.toolChoice,

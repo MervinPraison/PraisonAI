@@ -9,6 +9,7 @@
  */
 import { PICTURE_NOTES, pictureOf, type PictureLink } from '../../llm/providers/image-parts';
 import type { Message, TurnTranscript } from './turn-transcript';
+import type { ModelPort } from '../loop/types';
 
 /** The formats that every provider reads. */
 const FORMATS = /^data:image\/(png|jpeg|gif|webp);base64,/;
@@ -98,7 +99,7 @@ export function addToolResults(messages: Message[], answers: ReadonlyArray<Messa
       ...pictures.map((picture) => ({ type: 'image_url', image_url: picture })),
     ] : [];
   });
-  if (transcript.withoutPictures || !content.length) return;
+  if (!content.length) return;
   const added = pictureMessage(content);
   let room = MAX_PICTURES - count(added);
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -120,6 +121,22 @@ function isRefused(error: any): boolean {
 }
 
 /**
+ * `port`, without the messages with pictures once the provider has refused them: the request is
+ * then the one a tool round without pictures makes, which every provider takes.
+ */
+export function leavingOutPictures(port: ModelPort, transcript: TurnTranscript): ModelPort {
+  return {
+    ...port,
+    ask: async (request) => {
+      if (!transcript.withoutPictures) return port.ask(request);
+      const reply = await port.ask({ ...request, messages: request.messages.filter((message) => !isPictureMessage(message)) });
+      transcript.answeredWithout = true;
+      return reply;
+    },
+  };
+}
+
+/**
  * Run one attempt of a turn. When the provider refuses a request with pictures of
  * tools, ask again without them: no list says which models can see.
  */
@@ -129,26 +146,19 @@ export async function withPictures<T>(
   try {
     return await run();
   } catch (error) {
-    const { sent } = transcript;
-    if (!isRefused(error) || !sent.some((message) => isPictureMessage(message) && count(message)) || !mayRepeat()) throw error;
-    const replaced = new Map<Message, Message>();
-    for (let i = 0; i < sent.length; i++) {
-      if (!isPictureMessage(sent[i])) continue;
-      const note = pictureMessage(PICTURE_NOTES.refused);
-      replaced.set(note, sent[i]);
-      sent[i] = note;
-    }
+    const shown = () => transcript.sent.some((message) => isPictureMessage(message) && count(message));
+    if (transcript.withoutPictures || !isRefused(error) || !shown() || !mayRepeat()) throw error;
     transcript.withoutPictures = true;
+    transcript.answeredWithout = false;
     try {
       const answer = await run();
       await onRefused(error);
       return answer;
     } catch (again) {
-      // It was not the pictures: a retry or another model gets them.
-      // The retry may have rebuilt the list.
-      const now = transcript.sent;
-      for (let i = 0; i < now.length; i++) now[i] = replaced.get(now[i]) ?? now[i];
-      transcript.withoutPictures = false;
+      // A model that answered without them could not take them. Otherwise it was something
+      // else, and a retry or another model gets them.
+      if (transcript.answeredWithout) await onRefused(error);
+      else transcript.withoutPictures = false;
       throw again;
     }
   }
