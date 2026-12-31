@@ -12,6 +12,7 @@ All commands support --profile for performance profiling using the existing
 praisonai profile infrastructure.
 """
 
+import copy
 import os
 
 import typer
@@ -21,6 +22,124 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 app = typer.Typer(help="RAG (Retrieval Augmented Generation) commands")
+
+
+_BOOL_VALUES = {
+    "1": True, "true": True, "yes": True, "on": True,
+    "0": False, "false": False, "no": False, "off": False,
+}
+
+
+def _env_str(name: str) -> Optional[str]:
+    raw = os.environ.get(name)
+    value = raw.strip() if raw is not None else ""
+    return value or None
+
+
+def _parse_bool(raw: str, source: str) -> bool:
+    parsed = _BOOL_VALUES.get(raw.strip().lower())
+    if parsed is None:
+        raise ValueError(f"Invalid {source}={raw!r}: expected true/false, 1/0, yes/no, or on/off")
+    return parsed
+
+
+def _parse_int(value, source: str, *, minimum: int = 1) -> int:
+    if isinstance(value, (bool, float)):
+        raise ValueError(f"Invalid {source}={value!r}: expected an integer >= {minimum}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {source}={value!r}: expected an integer >= {minimum}") from exc
+    if parsed < minimum:
+        raise ValueError(f"Invalid {source}={value!r}: expected an integer >= {minimum}")
+    return parsed
+
+
+def _env_int(name: str, *, minimum: int = 1) -> Optional[int]:
+    raw = _env_str(name)
+    if raw is None:
+        return None
+    return _parse_int(raw, name, minimum=minimum)
+
+
+def _file_opt(file_config: Optional[dict], *paths):
+    if not isinstance(file_config, dict):
+        return None
+    for path in paths:
+        cur = file_config
+        for part in path:
+            cur = cur.get(part) if isinstance(cur, dict) else None
+        if cur is not None:
+            return cur
+    return None
+
+
+def _resolve_collection(collection: Optional[str], file_config: Optional[dict] = None) -> str:
+    """Resolve collection: CLI option > PRAISONAI_COLLECTION > config file > 'default'."""
+    if collection is not None:
+        return collection
+    if (env_val := _env_str("PRAISONAI_COLLECTION")) is not None:
+        return env_val
+    file_val = _file_opt(
+        file_config,
+        ("knowledge", "collection"),
+        ("knowledge", "vector_store", "config", "collection_name"),
+        ("collection",),
+    )
+    return file_val.strip() if isinstance(file_val, str) and file_val.strip() else "default"
+
+
+def _resolve_rag_settings(
+    file_config: Optional[dict] = None,
+    *,
+    collection: Optional[str] = None,
+    top_k: Optional[int] = None,
+    hybrid: Optional[bool] = None,
+    rerank: Optional[bool] = None,
+    model: Optional[str] = None,
+) -> tuple[str, int, bool, bool, Optional[str]]:
+    """Resolve the five documented RAG settings: CLI > env > config file > default."""
+    resolved_collection = _resolve_collection(collection, file_config)
+
+    if top_k is not None:
+        resolved_top_k = top_k
+    elif (env_top_k := _env_int("PRAISONAI_TOP_K", minimum=1)) is not None:
+        resolved_top_k = env_top_k
+    elif (file_top_k := _file_opt(file_config, ("retrieval", "top_k"), ("rag", "top_k"), ("top_k",))) is not None:
+        resolved_top_k = _parse_int(file_top_k, "top_k", minimum=1)
+    else:
+        resolved_top_k = 5
+
+    def _resolve_bool(cli_val: Optional[bool], env_name: str, *file_paths) -> Optional[bool]:
+        if cli_val is not None:
+            return cli_val
+        if (env_raw := _env_str(env_name)) is not None:
+            return _parse_bool(env_raw, env_name)
+        file_val = _file_opt(file_config, *file_paths)
+        if file_val is None:
+            return None
+        return _parse_bool(file_val, file_paths[-1][-1]) if isinstance(file_val, str) else bool(file_val)
+
+    resolved_hybrid_opt = _resolve_bool(hybrid, "PRAISONAI_HYBRID", ("retrieval", "hybrid"), ("hybrid",))
+    if resolved_hybrid_opt is not None:
+        resolved_hybrid = resolved_hybrid_opt
+    else:
+        file_strategy = _file_opt(file_config, ("knowledge", "retrieval", "strategy"))
+        resolved_hybrid = isinstance(file_strategy, str) and file_strategy.strip().lower() == "hybrid"
+
+    resolved_rerank = bool(
+        _resolve_bool(rerank, "PRAISONAI_RERANK", ("retrieval", "rerank"), ("rag", "rerank"), ("rerank",))
+    )
+
+    if model is not None:
+        resolved_model = model
+    elif (env_model := _env_str("PRAISONAI_MODEL")) is not None:
+        resolved_model = env_model
+    else:
+        file_model = _file_opt(file_config, ("rag", "model"), ("model",))
+        resolved_model = file_model.strip() if isinstance(file_model, str) and file_model.strip() else None
+
+    return resolved_collection, resolved_top_k, resolved_hybrid, resolved_rerank, resolved_model
 
 
 def _chroma_store_config(collection: str) -> dict:
@@ -34,6 +153,64 @@ def _chroma_store_config(collection: str) -> dict:
             "path": get_knowledge_store_path(collection),
         },
     }
+
+
+def _build_knowledge_config(
+    file_config: Optional[dict],
+    *,
+    collection: str,
+    collection_override: bool = False,
+    hybrid: Optional[bool] = None,
+    hybrid_override: bool = False,
+    chunker: Optional[dict] = None,
+) -> dict:
+    """Build Knowledge config with strict CLI > env > config file > default precedence.
+
+    Starts from a deep copy of ``file_config["knowledge"]`` so ``file_config`` is
+    never mutated, then overlays resolved ``collection`` / ``hybrid`` settings.
+    """
+    raw_knowledge = file_config.get("knowledge") if isinstance(file_config, dict) else None
+    knowledge_config = copy.deepcopy(raw_knowledge) if isinstance(raw_knowledge, dict) else {}
+
+    existing_vs = knowledge_config.get("vector_store")
+    if collection_override:
+        if isinstance(existing_vs, dict):
+            vs_cfg = existing_vs.get("config")
+            if not isinstance(vs_cfg, dict):
+                vs_cfg = {}
+                existing_vs["config"] = vs_cfg
+            vs_cfg["collection_name"] = collection
+            if "collection" in vs_cfg:
+                vs_cfg["collection"] = collection
+            if existing_vs.get("provider") in (None, "chroma"):
+                existing_vs["provider"] = "chroma"
+                if not vs_cfg.get("path"):
+                    vs_cfg["path"] = _chroma_store_config(collection)["config"]["path"]
+        else:
+            knowledge_config["vector_store"] = _chroma_store_config(collection)
+        if "collection" in knowledge_config:
+            knowledge_config["collection"] = collection
+    elif not isinstance(existing_vs, dict):
+        knowledge_config["vector_store"] = _chroma_store_config(collection)
+
+    if hybrid is not None:
+        if hybrid:
+            if isinstance(knowledge_config.get("retrieval"), dict):
+                knowledge_config["retrieval"]["strategy"] = "hybrid"
+            else:
+                knowledge_config["retrieval"] = {"strategy": "hybrid"}
+        elif hybrid_override and isinstance(knowledge_config.get("retrieval"), dict):
+            if knowledge_config["retrieval"].get("strategy") == "hybrid":
+                knowledge_config["retrieval"]["strategy"] = "basic"
+
+    if chunker is not None:
+        merged_chunker = dict(chunker)
+        file_chunker = knowledge_config.get("chunker")
+        if isinstance(file_chunker, dict):
+            merged_chunker.update(file_chunker)
+        knowledge_config["chunker"] = merged_chunker
+
+    return knowledge_config
 
 
 @contextmanager
@@ -100,7 +277,7 @@ def _index_sources(console, knowledge, sources: List[str], collection: str, scop
 @app.command("index")
 def rag_index(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),
-    collection: str = typer.Option("default", "--collection", "-c", help="Collection/index name"),
+    collection: Optional[str] = typer.Option(None, "--collection", "-c", help="Collection/index name (env: PRAISONAI_COLLECTION)"),
     user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (Chroma; same as query)"),
     agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
     run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
@@ -132,31 +309,26 @@ def rag_index(
         try:
             # Lazy import to avoid startup cost
             from praisonaiagents.knowledge import Knowledge
-            
-            # Build config - use unified knowledge path
-            knowledge_config = {
-                "vector_store": _chroma_store_config(collection),
-                # --chunking and --chunk-size were declared, shown in this
-                # command's own example, and never read: knowledge_config
-                # carried only vector_store, so Knowledge used its defaults
-                # (recursive / 512) whatever the user asked for.
-                "chunker": {
-                    "type": chunking,
-                    "chunk_size": chunk_size,
-                },
-            }
-            
             from praisonai_code.cli.commands.retrieval import _load_config, resolve_scope
 
             file_config = _load_config(config)
-            if "knowledge" in file_config:
-                file_knowledge = file_config["knowledge"] or {}
-                cli_chunker = dict(knowledge_config["chunker"])
-                file_chunker = file_knowledge.get("chunker")
-                knowledge_config.update(file_knowledge)
-                if isinstance(file_chunker, dict):
-                    cli_chunker.update(file_chunker)
-                    knowledge_config["chunker"] = cli_chunker
+            cli_collection = collection
+            collection = _resolve_collection(cli_collection, file_config)
+
+            # Build config - use unified knowledge path
+            # --chunking and --chunk-size were declared, shown in this
+            # command's own example, and never read: knowledge_config
+            # carried only vector_store, so Knowledge used its defaults
+            # (recursive / 512) whatever the user asked for.
+            knowledge_config = _build_knowledge_config(
+                file_config,
+                collection=collection,
+                collection_override=cli_collection is not None or _env_str("PRAISONAI_COLLECTION") is not None,
+                chunker={
+                    "type": chunking,
+                    "chunk_size": chunk_size,
+                },
+            )
             scope = resolve_scope(
                 file_config, user_id=user_id, agent_id=agent_id, run_id=run_id
             )
@@ -186,10 +358,10 @@ def rag_index(
 @app.command("query")
 def rag_query(
     question: str = typer.Argument(..., help="Question to answer"),
-    collection: str = typer.Option("default", "--collection", "-c", help="Collection to query"),
-    top_k: int = typer.Option(5, "--top-k", "-k", help="Number of results to retrieve"),
-    hybrid: bool = typer.Option(False, "--hybrid", help="Use hybrid retrieval (dense + BM25)"),
-    rerank: bool = typer.Option(False, "--rerank", help="Enable reranking of results"),
+    collection: Optional[str] = typer.Option(None, "--collection", "-c", help="Collection to query (env: PRAISONAI_COLLECTION)"),
+    top_k: Optional[int] = typer.Option(None, "--top-k", "-k", help="Number of results to retrieve (env: PRAISONAI_TOP_K)"),
+    hybrid: Optional[bool] = typer.Option(None, "--hybrid/--no-hybrid", help="Use hybrid retrieval (dense + BM25) (env: PRAISONAI_HYBRID)"),
+    rerank: Optional[bool] = typer.Option(None, "--rerank/--no-rerank", help="Enable reranking of results (env: PRAISONAI_RERANK)"),
     citations: bool = typer.Option(True, "--citations/--no-citations", help="Include citations"),
     user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (use the same scope as index)"),
     agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
@@ -221,23 +393,26 @@ def rag_query(
             from praisonaiagents.knowledge import Knowledge
             from praisonaiagents.rag import RAG, RAGConfig
             from praisonaiagents.rag.models import RetrievalStrategy
-            
-            # Build config - use unified knowledge path
-            knowledge_config = {
-                "vector_store": _chroma_store_config(collection),
-            }
-            
-            # Add hybrid retrieval config if enabled
-            if hybrid:
-                knowledge_config["retrieval"] = {
-                    "strategy": "hybrid",
-                }
-            
-            # Load config file if provided
             from praisonai_code.cli.commands.retrieval import _load_config, resolve_scope
 
             file_config = _load_config(config)
-            knowledge_config.update(file_config.get("knowledge") or {})
+            cli_collection, cli_hybrid = collection, hybrid
+            collection, top_k, hybrid, rerank, model = _resolve_rag_settings(
+                file_config,
+                collection=cli_collection,
+                top_k=top_k,
+                hybrid=cli_hybrid,
+                rerank=rerank,
+            )
+
+            # Build config - use unified knowledge path
+            knowledge_config = _build_knowledge_config(
+                file_config,
+                collection=collection,
+                collection_override=cli_collection is not None or _env_str("PRAISONAI_COLLECTION") is not None,
+                hybrid=hybrid,
+                hybrid_override=cli_hybrid is not None or _env_str("PRAISONAI_HYBRID") is not None,
+            )
             scope = resolve_scope(file_config, user_id=user_id, agent_id=agent_id, run_id=run_id)
 
             # Initialize
@@ -251,6 +426,7 @@ def rag_query(
                 include_citations=citations,
                 retrieval_strategy=retrieval_strategy,
                 rerank=rerank,
+                model=model,
             )
             rag = RAG(knowledge=knowledge, config=rag_config)
             
@@ -302,10 +478,10 @@ def rag_query(
 
 @app.command("chat")
 def rag_chat(
-    collection: str = typer.Option("default", "--collection", "-c", help="Collection to chat with"),
-    top_k: int = typer.Option(5, "--top-k", "-k", help="Number of results per query"),
-    hybrid: bool = typer.Option(False, "--hybrid", help="Use hybrid retrieval (dense + BM25)"),
-    rerank: bool = typer.Option(False, "--rerank", help="Enable reranking of results"),
+    collection: Optional[str] = typer.Option(None, "--collection", "-c", help="Collection to chat with (env: PRAISONAI_COLLECTION)"),
+    top_k: Optional[int] = typer.Option(None, "--top-k", "-k", help="Number of results per query (env: PRAISONAI_TOP_K)"),
+    hybrid: Optional[bool] = typer.Option(None, "--hybrid/--no-hybrid", help="Use hybrid retrieval (dense + BM25) (env: PRAISONAI_HYBRID)"),
+    rerank: Optional[bool] = typer.Option(None, "--rerank/--no-rerank", help="Enable reranking of results (env: PRAISONAI_RERANK)"),
     user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (use the same scope as index)"),
     agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
     run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
@@ -331,23 +507,26 @@ def rag_chat(
         from praisonaiagents.knowledge import Knowledge
         from praisonaiagents.rag import RAG, RAGConfig
         from praisonaiagents.rag.models import RetrievalStrategy
-        
-        # Build config - use unified knowledge path
-        knowledge_config = {
-            "vector_store": _chroma_store_config(collection),
-        }
-        
-        # Add hybrid retrieval config if enabled
-        if hybrid:
-            knowledge_config["retrieval"] = {
-                "strategy": "hybrid",
-            }
-        
-        # Load config file if provided
         from praisonai_code.cli.commands.retrieval import _load_config, resolve_scope
 
         file_config = _load_config(config)
-        knowledge_config.update(file_config.get("knowledge") or {})
+        cli_collection, cli_hybrid = collection, hybrid
+        collection, top_k, hybrid, rerank, model = _resolve_rag_settings(
+            file_config,
+            collection=cli_collection,
+            top_k=top_k,
+            hybrid=cli_hybrid,
+            rerank=rerank,
+        )
+
+        # Build config - use unified knowledge path
+        knowledge_config = _build_knowledge_config(
+            file_config,
+            collection=collection,
+            collection_override=cli_collection is not None or _env_str("PRAISONAI_COLLECTION") is not None,
+            hybrid=hybrid,
+            hybrid_override=cli_hybrid is not None or _env_str("PRAISONAI_HYBRID") is not None,
+        )
         scope = resolve_scope(file_config, user_id=user_id, agent_id=agent_id, run_id=run_id)
         
         # Initialize
@@ -359,6 +538,7 @@ def rag_chat(
             stream=stream,
             retrieval_strategy=retrieval_strategy,
             rerank=rerank,
+            model=model,
         )
         rag = RAG(knowledge=knowledge, config=rag_config)
         
@@ -419,8 +599,8 @@ def rag_chat(
 @app.command("eval")
 def rag_eval(
     test_file: Path = typer.Argument(..., help="JSON file with test queries"),
-    collection: str = typer.Option("default", "--collection", "-c", help="Collection to evaluate"),
-    top_k: int = typer.Option(5, "--top-k", "-k", help="Number of results to retrieve"),
+    collection: Optional[str] = typer.Option(None, "--collection", "-c", help="Collection to evaluate (env: PRAISONAI_COLLECTION)"),
+    top_k: Optional[int] = typer.Option(None, "--top-k", "-k", help="Number of results to retrieve (env: PRAISONAI_TOP_K)"),
     user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (use the same scope as index)"),
     agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
     run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
@@ -454,31 +634,48 @@ def rag_eval(
         try:
             from praisonaiagents.knowledge import Knowledge
             from praisonaiagents.rag import RAG, RAGConfig
-            
+            from praisonaiagents.rag.models import RetrievalStrategy
+
             # Load test file
             if not test_file.exists():
                 console.print(f"[red]Error:[/red] Test file not found: {test_file}")
                 raise typer.Exit(1)
-            
+
             with open(test_file) as f:
                 tests = json.load(f)
-            
+
             if not isinstance(tests, list):
                 console.print("[red]Error:[/red] Test file must contain a JSON array")
                 raise typer.Exit(1)
-            
+
+            collection, top_k, hybrid, rerank, model = _resolve_rag_settings(
+                collection=collection,
+                top_k=top_k,
+            )
+
             # Build config - use unified knowledge path
             knowledge_config = {
-"vector_store": _chroma_store_config(collection)
+                "vector_store": _chroma_store_config(collection),
             }
-            
+            if hybrid:
+                knowledge_config["retrieval"] = {
+                    "strategy": "hybrid",
+                }
+
             from praisonai_code.cli.commands.retrieval import resolve_scope
 
             scope = resolve_scope(user_id=user_id, agent_id=agent_id, run_id=run_id)
 
             # Initialize
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
-            rag_config = RAGConfig(top_k=top_k, include_citations=True)
+            retrieval_strategy = RetrievalStrategy.HYBRID if hybrid else RetrievalStrategy.BASIC
+            rag_config = RAGConfig(
+                top_k=top_k,
+                include_citations=True,
+                retrieval_strategy=retrieval_strategy,
+                rerank=rerank,
+                model=model,
+            )
             rag = RAG(knowledge=knowledge, config=rag_config)
             
             # Run evaluation
@@ -572,11 +769,11 @@ def rag_eval(
 
 @app.command("serve")
 def rag_serve(
-    collection: str = typer.Option("default", "--collection", "-c", help="Collection to serve"),
+    collection: Optional[str] = typer.Option(None, "--collection", "-c", help="Collection to serve (env: PRAISONAI_COLLECTION)"),
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind"),
     port: int = typer.Option(8080, "--port", "-p", help="Port to bind"),
-    hybrid: bool = typer.Option(False, "--hybrid", help="Use hybrid retrieval (dense + BM25)"),
-    rerank: bool = typer.Option(False, "--rerank", help="Enable reranking of results"),
+    hybrid: Optional[bool] = typer.Option(None, "--hybrid/--no-hybrid", help="Use hybrid retrieval (dense + BM25) (env: PRAISONAI_HYBRID)"),
+    rerank: Optional[bool] = typer.Option(None, "--rerank/--no-rerank", help="Enable reranking of results (env: PRAISONAI_RERANK)"),
     openai_compat: bool = typer.Option(False, "--openai-compat", help="Enable OpenAI-compatible /v1/chat/completions endpoint"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
@@ -621,11 +818,11 @@ def rag_serve(
 
 
 def _run_rag_server(
-    collection: str,
-    host: str,
-    port: int,
-    hybrid: bool = False,
-    rerank: bool = False,
+    collection: Optional[str] = None,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    hybrid: Optional[bool] = None,
+    rerank: Optional[bool] = None,
     openai_compat: bool = False,
     config: Optional[Path] = None,
     verbose: bool = False,
@@ -655,31 +852,35 @@ def _run_rag_server(
             from praisonaiagents.knowledge import Knowledge
             from praisonaiagents.rag import RAG, RAGConfig
             from praisonaiagents.rag.models import RetrievalStrategy
-            
-            # Build config - use unified knowledge path
-            knowledge_config = {
-"vector_store": _chroma_store_config(collection)
-            }
-            
-            # Add hybrid retrieval config if enabled
-            if hybrid:
-                knowledge_config["retrieval"] = {
-                    "strategy": "hybrid",
-                }
-            
-            # Load config file if provided
             from praisonai_code.cli.commands.retrieval import _load_config, resolve_scope
 
             file_config = _load_config(config)
-            knowledge_config.update(file_config.get("knowledge") or {})
+            cli_collection, cli_hybrid = collection, hybrid
+            collection, top_k, hybrid, rerank, model = _resolve_rag_settings(
+                file_config,
+                collection=cli_collection,
+                hybrid=cli_hybrid,
+                rerank=rerank,
+            )
+
+            # Build config - use unified knowledge path
+            knowledge_config = _build_knowledge_config(
+                file_config,
+                collection=collection,
+                collection_override=cli_collection is not None or _env_str("PRAISONAI_COLLECTION") is not None,
+                hybrid=hybrid,
+                hybrid_override=cli_hybrid is not None or _env_str("PRAISONAI_HYBRID") is not None,
+            )
             scope = resolve_scope(file_config)
             
             # Initialize
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
             retrieval_strategy = RetrievalStrategy.HYBRID if hybrid else RetrievalStrategy.BASIC
             rag_config = RAGConfig(
+                top_k=top_k,
                 retrieval_strategy=retrieval_strategy,
                 rerank=rerank,
+                model=model,
             )
             rag = RAG(knowledge=knowledge, config=rag_config)
             
@@ -693,7 +894,7 @@ def _run_rag_server(
             # Request/Response models
             class QueryRequest(BaseModel):
                 question: str
-                top_k: int = 5
+                top_k: int = Field(default=rag_config.top_k)
                 include_citations: bool = True
                 hybrid: bool = Field(default=False, description="Use hybrid retrieval")
                 rerank: bool = Field(default=False, description="Enable reranking")
