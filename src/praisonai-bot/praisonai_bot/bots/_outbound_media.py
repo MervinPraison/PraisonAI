@@ -71,7 +71,24 @@ _DENY_HOME_SUBDIRS: List[str] = [
     ".praisonai/state",
     ".praisonai/secrets",
     ".praisonai/pairing",
+    ".praisonai/gateway",
+    ".praisonai/whatsapp",
+    ".praisonai/.magic-secret",
+    ".praisonai/magic-links.json",
+    ".praisonai/last-link.txt",
 ]
+
+# Sensitive directories and root secret files under a custom PRAISONAI_HOME.
+_PRAISONAI_HOME_DENY_SUBPATHS: tuple[str, ...] = (
+    "state",
+    "secrets",
+    "pairing",
+    "gateway",
+    "whatsapp",
+    ".magic-secret",
+    "magic-links.json",
+    "last-link.txt",
+)
 
 # Basenames denied wherever they appear in the resolved path — these are the
 # canonical "drop a secret next to the project" files a prompt injection might
@@ -244,6 +261,15 @@ def validate_media_delivery_path(
             raise MediaDeliveryError(
                 f"Refusing to deliver from protected location: ~/{sub}"
             )
+    from .._paths import is_custom_praisonai_home, praisonai_home
+
+    if is_custom_praisonai_home():
+        custom_root = praisonai_home().resolve(strict=False)
+        for sub in _PRAISONAI_HOME_DENY_SUBPATHS:
+            if _is_within(resolved, custom_root / sub):
+                raise MediaDeliveryError(
+                    f"Refusing to deliver from protected location: PRAISONAI_HOME/{sub}"
+                )
 
     # Deny well-known credential basenames regardless of directory (e.g. a
     # project-local ``.env`` or an SSH key sitting outside ``~/.ssh``).

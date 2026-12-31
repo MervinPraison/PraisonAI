@@ -42,6 +42,23 @@ def service_config_path(config_path: str) -> str:
     return abs_path
 
 
+def service_praisonai_home() -> Optional[str]:
+    """Return validated ``PRAISONAI_HOME`` when set in the environment, else ``None``.
+
+    Checked with the same unsafe-character guard as :func:`service_config_path`
+    so systemd, launchd and Windows startup files can propagate it safely.
+    """
+    raw = os.environ.get("PRAISONAI_HOME", "").strip()
+    if not raw:
+        return None
+    expanded = os.path.abspath(os.path.expanduser(raw))
+    if _UNSAFE_SERVICE_PATH.search(expanded):
+        raise ValueError(
+            f"PRAISONAI_HOME cannot be used in a service file: {expanded!r}"
+        )
+    return expanded
+
+
 # Interpreters under these paths are caches that ``uvx`` / ``pipx run`` delete.
 _DISPOSABLE_PYTHON_MARKERS = ("/.cache/uv/", "/uv/cache/", "/pipx/.cache/")
 
@@ -200,6 +217,7 @@ def install_daemon(config_path: str = "bot.yaml", **kwargs: Any) -> Dict[str, An
     """Install the bot as an OS daemon service."""
     try:
         service_config_path(config_path)
+        service_praisonai_home()
     except ValueError as e:
         return {"ok": False, "error": str(e)}
     plat = _detect_platform()

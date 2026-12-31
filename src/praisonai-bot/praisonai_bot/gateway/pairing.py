@@ -25,11 +25,27 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-# Where pairing data is persisted
-_DEFAULT_STORE_DIR = os.path.join(
+# Where pairing data is persisted by default (kept as a module attribute so
+# callers/tests that monkeypatch ``_DEFAULT_STORE_DIR`` keep working).
+_LEGACY_DEFAULT_STORE_DIR = os.path.join(
     os.path.expanduser("~"), ".praisonai", "gateway"
 )
+_DEFAULT_STORE_DIR = _LEGACY_DEFAULT_STORE_DIR
 _DEFAULT_STORE_FILE = "pairing.json"
+_DEFAULT_SECRET_FILE = ".gateway_secret"
+
+
+def _resolve_store_dir(store_dir: Optional[str] = None) -> str:
+    """Resolve the pairing store directory, honouring ``PRAISONAI_HOME``."""
+    if store_dir:
+        return os.fspath(store_dir)
+    if _DEFAULT_STORE_DIR != _LEGACY_DEFAULT_STORE_DIR:
+        return os.fspath(_DEFAULT_STORE_DIR)
+    from .._paths import praisonai_gateway_dir, resolve_home_path
+
+    resolve_home_path("gateway", _DEFAULT_STORE_FILE, migrate_legacy=True)
+    resolve_home_path("gateway", _DEFAULT_SECRET_FILE, migrate_legacy=True)
+    return str(praisonai_gateway_dir())
 
 # Unambiguous alphabet for human-entered codes (drops 0/O/1/I) so a code
 # read aloud or retyped from another device is not mis-entered.
@@ -51,7 +67,7 @@ def _get_secret() -> str:
     persisted, auto-provisioned secret is loaded (and created 0600 on first
     use) so pairing codes survive process restarts with zero operator action.
     """
-    return _load_or_create_secret(_DEFAULT_STORE_DIR).decode()
+    return _load_or_create_secret(_resolve_store_dir()).decode()
 
 
 def _secure_secret_permissions(secret_path: str) -> None:
@@ -282,7 +298,7 @@ class PairingStore:
         lockout_window: float = _LOCKOUT_WINDOW_SECONDS,
         lockout_cooldown: float = _LOCKOUT_COOLDOWN_SECONDS,
     ) -> None:
-        self._dir = store_dir or _DEFAULT_STORE_DIR
+        self._dir = _resolve_store_dir(store_dir)
         self._path = os.path.join(self._dir, _DEFAULT_STORE_FILE)
         self._code_ttl = code_ttl
         self._secret = secret.encode() if secret else _load_or_create_secret(self._dir)

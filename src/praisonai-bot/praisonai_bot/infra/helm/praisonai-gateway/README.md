@@ -123,7 +123,10 @@ the earlier messages of that session.
 - The volume also holds pairings and the secrets that sign them, so restrict who can
   read it. `helm uninstall` leaves the created claim in place. To delete all of it,
   delete the claim `<fullname>-state` yourself.
-- Do not set `PRAISONAI_HOME` in `env`: it moves part of the state off the volume.
+- All gateway state (locks, queues, pairing, home channels) lives under
+  `PRAISONAI_HOME` when set (else `~/.praisonai`). If you set `PRAISONAI_HOME`
+  in `env`, set `persistence.mountPath` to the same directory so state stays on
+  the volume.
 - To turn this on for a release of an older chart, use `--reset-then-reuse-values`
   or `-f values.yaml`. `--reuse-values` does not load the new defaults.
 - To turn this on for a release that Helm 4 installed, add `--server-side=false` to

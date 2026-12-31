@@ -23,8 +23,10 @@ from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
-# Default credential storage path
-DEFAULT_CREDS_DIR = os.path.join(str(Path.home()), ".praisonai", "whatsapp")
+# Default credential storage path (kept as a module attribute for back-compat;
+# runtime resolution honours PRAISONAI_HOME when unset/unpatched).
+_LEGACY_CREDS_DIR = os.path.join(str(Path.home()), ".praisonai", "whatsapp")
+DEFAULT_CREDS_DIR = _LEGACY_CREDS_DIR
 
 
 def jid_text(jid: Any) -> str:
@@ -66,10 +68,20 @@ class WhatsAppWebAdapter:
         on_connected: Optional[Callable] = None,
         on_disconnected: Optional[Callable] = None,
     ):
-        self._creds_dir = creds_dir or os.environ.get(
-            "WHATSAPP_CREDS_DIR", DEFAULT_CREDS_DIR
-        )
         self._bot_name = bot_name
+        if creds_dir:
+            self._creds_dir = creds_dir
+        elif os.environ.get("WHATSAPP_CREDS_DIR"):
+            self._creds_dir = os.environ["WHATSAPP_CREDS_DIR"]
+        elif DEFAULT_CREDS_DIR != _LEGACY_CREDS_DIR:
+            self._creds_dir = DEFAULT_CREDS_DIR
+        else:
+            from .._paths import resolve_home_path
+
+            db_path = resolve_home_path(
+                "whatsapp", f"{self._bot_name}.db", migrate_legacy=True
+            )
+            self._creds_dir = str(db_path.parent)
         self._on_message = on_message
         self._on_qr = on_qr
         self._on_connected = on_connected

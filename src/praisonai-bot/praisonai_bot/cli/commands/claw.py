@@ -28,8 +28,18 @@ import typer
 # unaffected -- only the help surface has to survive cp1252.
 app = typer.Typer(help="PraisonAI Dashboard: chat, agents, memory, knowledge, cron and more")
 
-CLAW_DIR = Path.home() / ".praisonai" / "claw"
-DEFAULT_APP = CLAW_DIR / "app.py"
+_LEGACY_CLAW_DIR = Path.home() / ".praisonai" / "claw"
+_LEGACY_DEFAULT_APP = _LEGACY_CLAW_DIR / "app.py"
+CLAW_DIR = _LEGACY_CLAW_DIR
+DEFAULT_APP = _LEGACY_DEFAULT_APP
+
+
+def _resolve_default_app() -> Path:
+    if DEFAULT_APP != _LEGACY_DEFAULT_APP:
+        return DEFAULT_APP
+    from praisonai_bot._paths import resolve_home_path
+
+    return resolve_home_path("claw", "app.py")
 
 
 # First line of every copy we write: the sha256 of the rest of the file, so an
@@ -76,23 +86,24 @@ def _sync_default_app(bundled: Path, target: Path) -> str:
 
 
 def _ensure_default_app() -> Path:
-    """Keep ~/.praisonai/claw/app.py on the bundled default unless the user edited it."""
+    """Keep <PRAISONAI_HOME>/claw/app.py on the bundled default unless the user edited it."""
+    default_app = _resolve_default_app()
     bundled = Path(__file__).parent.parent.parent / "claw" / "default_app.py"
     if not bundled.exists():
-        if DEFAULT_APP.exists():
-            return DEFAULT_APP
+        if default_app.exists():
+            return default_app
         print(f"ERROR: Bundled default_app.py not found at {bundled}")
         raise typer.Abort()
 
-    state = _sync_default_app(bundled, DEFAULT_APP)
+    state = _sync_default_app(bundled, default_app)
     if state == "created":
-        print(f"   ✓ Created default dashboard config: {DEFAULT_APP}")
+        print(f"   ✓ Created default dashboard config: {default_app}")
     elif state == "updated":
-        print(f"   ✓ Updated {DEFAULT_APP} to the latest default")
+        print(f"   ✓ Updated {default_app} to the latest default")
     elif state == "edited":
-        print(f"   Using your edited {DEFAULT_APP}. A newer default is at {bundled};"
+        print(f"   Using your edited {default_app}. A newer default is at {bundled};"
               " delete your copy to get it.")
-    return DEFAULT_APP
+    return default_app
 
 
 def _run_server(cmd, env=None) -> None:

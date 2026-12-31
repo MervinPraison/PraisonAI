@@ -146,12 +146,12 @@ class GatewayPIDLock:
         """Initialize PID lock manager.
         
         Args:
-            lock_dir: Directory for lock file (default: ~/.praisonai/)
+            lock_dir: Directory for lock file (default: PRAISONAI_HOME or ~/.praisonai/)
             host: Gateway host
             port: Gateway port
             lock_name: Override the lock file name (used by the state lock)
         """
-        self.lock_dir = lock_dir or Path.home() / ".praisonai"
+        self.lock_dir = Path(lock_dir) if lock_dir is not None else resolve_state_dir()
         self.ssl_cert = ""  # certificate file; set before ``acquire_lock`` to serve HTTPS
         # Make lock file specific to host and port to allow multiple instances
         safe_host = host.replace(":", "_").replace(".", "_")
@@ -373,13 +373,15 @@ class GatewayPIDLock:
 
 
 def resolve_state_dir() -> Path:
-    """Return the gateway's shared mutable state root (``~/.praisonai``).
+    """Return the gateway's shared mutable state root (``PRAISONAI_HOME`` or ``~/.praisonai``).
 
-    The durable outbox, DLQ, pairing and hook stores are hard-wired under
-    ``~/.praisonai`` (they do not honour ``PRAISONAI_HOME``), so the home root -
-    not the TCP port or ``PRAISONAI_HOME`` - is what identifies a gateway.
+    All gateway locks, durable queues, pairing stores, home channels and hook
+    stores live under this root, so ``PRAISONAI_HOME`` identifies and isolates
+    a gateway instance.
     """
-    return Path.home() / ".praisonai"
+    from .._paths import praisonai_home
+
+    return praisonai_home()
 
 
 def state_lock(state_dir: Optional[Path] = None, host: str = "127.0.0.1",
@@ -391,6 +393,41 @@ def state_lock(state_dir: Optional[Path] = None, host: str = "127.0.0.1",
     """
     return GatewayPIDLock(lock_dir=state_dir or resolve_state_dir(), host=host,
                           port=port, lock_name="gateway.state.pid")
+
+
+def has_live_state_lock(state_dir: Path) -> bool:
+    """Return ``True`` if a live gateway currently holds the state lock in *state_dir*.
+
+    Performs a non-destructive read-only probe without creating *state_dir* or
+    any lock files. Checks both the PID lock file and the POSIX kernel lock
+    sidecar (without disturbing any kernel lock held by the current process).
+    """
+    root = Path(state_dir)
+    if not root.is_dir():
+        return False
+
+    lock_file = root / "gateway.state.pid"
+    if lock_file.is_file():
+        info = state_lock(state_dir=root).get_lock_info()
+        if info and info.get("is_running"):
+            return True
+
+    guard_path = os.path.realpath(lock_file) + ".guard"
+    if (os.getpid(), guard_path) in _kernel_locks:
+        return True
+    if os.path.isfile(guard_path):
+        try:
+            import fcntl
+        except ImportError:
+            return False
+        try:
+            with open(guard_path, "a") as guard:
+                fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            return True
+        except OSError:
+            return False
+    return False
 
 
 def tls_files(config) -> Tuple[Optional[str], Optional[str]]:
@@ -467,7 +504,7 @@ def format_state_collision_error(state_dir: Path, lock_info: Optional[dict] = No
         "  queues, causing 409 Conflict errors and duplicate delivery.",
         "  Stop it:  praisonai gateway stop",
         "  Or run an isolated gateway with its own state and bot tokens:",
-        "    HOME=/srv/gateway-b praisonai gateway start",
+        "    PRAISONAI_HOME=/srv/gateway-b praisonai gateway start",
     ])
 
 
@@ -497,7 +534,7 @@ def format_collision_error(host: str, port: int, lock_info: Optional[dict] = Non
             "",
             "  Only ONE gateway process may poll each bot token. To run a second,",
             "  isolated gateway give it its own state, bot tokens and port:",
-            f"    HOME=/srv/gateway-b GATEWAY_PORT={port + 1} praisonai gateway start",
+            f"    PRAISONAI_HOME=/srv/gateway-b GATEWAY_PORT={port + 1} praisonai gateway start",
         ])
     else:
         lines.extend([

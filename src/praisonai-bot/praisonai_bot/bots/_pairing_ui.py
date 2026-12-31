@@ -20,23 +20,12 @@ logger = logging.getLogger(__name__)
 APPROVED_BY_PREFIX = "Approved by "
 
 
-@lru_cache(maxsize=1)
-def _persisted_callback_secret() -> str:
-    """Return the persisted gateway signing secret (cached read).
-
-    Resolves through the same auto-provisioned, owner-only secret store used
-    by the pairing code path so approve/deny buttons survive process restarts.
-
-    If the store is genuinely unwritable/unreadable, a single per-process
-    random secret is cached (via ``lru_cache``) and an explicit warning is
-    emitted. This keeps *this* process internally consistent (buttons it
-    issues verify against the same key) while making the degraded mode
-    visible instead of silently rotating keys on every call.
-    """
+@lru_cache(maxsize=8)
+def _load_cached_callback_secret(store_dir: str) -> str:
     try:
-        from praisonai_bot.gateway.pairing import _DEFAULT_STORE_DIR, _load_or_create_secret
+        from praisonai_bot.gateway.pairing import _load_or_create_secret
 
-        return _load_or_create_secret(_DEFAULT_STORE_DIR).decode()
+        return _load_or_create_secret(store_dir).decode()
     except (OSError, IOError) as exc:  # pragma: no cover - defensive fallback
         import secrets
 
@@ -48,6 +37,20 @@ def _persisted_callback_secret() -> str:
             exc,
         )
         return secrets.token_hex(32)
+
+
+def _persisted_callback_secret() -> str:
+    """Return the persisted gateway signing secret (cached read per store dir).
+
+    Resolves through the same auto-provisioned, owner-only secret store used
+    by the pairing code path so approve/deny buttons survive process restarts.
+    """
+    from praisonai_bot.gateway.pairing import _resolve_store_dir
+
+    return _load_cached_callback_secret(_resolve_store_dir())
+
+
+_persisted_callback_secret.cache_clear = _load_cached_callback_secret.cache_clear  # type: ignore[attr-defined]
 
 
 def _get_callback_secret() -> str:

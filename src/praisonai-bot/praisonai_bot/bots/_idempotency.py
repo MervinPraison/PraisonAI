@@ -87,7 +87,9 @@ def _watch_error_type():
 
 
 def hook_db_path() -> Path:
-    return Path.home() / ".praisonai" / "state" / "hook_idempotency.sqlite"
+    from .._paths import resolve_home_path
+
+    return resolve_home_path("state", "hook_idempotency.sqlite", migrate_legacy=True)
 
 
 def _owner_only(path: Path, mode: int) -> None:

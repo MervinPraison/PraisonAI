@@ -26,7 +26,9 @@ def _plist_path() -> str:
 
 
 def _log_dir() -> str:
-    d = os.path.expanduser("~/.praisonai/logs")
+    from .._paths import resolve_home_path
+
+    d = str(resolve_home_path("logs"))
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -34,14 +36,21 @@ def _log_dir() -> str:
 def _generate_plist(config_path: str) -> str:
     """Generate a launchd plist XML for the bot."""
     from xml.sax.saxutils import escape
-    from . import service_config_path, service_python
+    from . import service_config_path, service_praisonai_home, service_python
     python = service_python()
     abs_config = service_config_path(config_path)
+    praisonai_home_env = service_praisonai_home()
     working_dir = escape(os.path.dirname(abs_config) or os.getcwd())
     log_dir = escape(_log_dir())
     python = escape(python)
     from . import stop_timeout_seconds
     stop_timeout = stop_timeout_seconds(abs_config)
+    praisonai_home_entry = ""
+    if praisonai_home_env:
+        praisonai_home_entry = (
+            "\n        <key>PRAISONAI_HOME</key>\n"
+            f"        <string>{escape(praisonai_home_env)}</string>"
+        )
 
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -89,7 +98,7 @@ def _generate_plist(config_path: str) -> str:
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>{escape(os.environ.get('PATH', '/usr/bin:/usr/local/bin'))}</string>
+        <string>{escape(os.environ.get('PATH', '/usr/bin:/usr/local/bin'))}</string>{praisonai_home_entry}
     </dict>
 </dict>
 </plist>

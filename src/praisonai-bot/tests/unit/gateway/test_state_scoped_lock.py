@@ -33,7 +33,7 @@ def test_second_gateway_on_another_port_is_refused(tmp_path, monkeypatch):
     assert second.lock_file == first.lock_file
     assert second.acquire_lock("127.0.0.1", 8766) is False
     msg = format_state_collision_error(tmp_path, second.get_lock_info())
-    assert str(tmp_path) in msg and "HOME=" in msg and "PRAISONAI_HOME" not in msg
+    assert str(tmp_path) in msg and "PRAISONAI_HOME=" in msg
 
 
 def test_distinct_state_dirs_are_independent(tmp_path):
@@ -49,10 +49,12 @@ def test_stale_state_lock_is_reclaimed(tmp_path, monkeypatch):
     assert lock.acquire_lock("127.0.0.1", 8765) is True
 
 
-def test_state_dir_ignores_praisonai_home(tmp_path, monkeypatch):
-    # The stores live under ~/.praisonai regardless of PRAISONAI_HOME, so a
-    # different PRAISONAI_HOME must not escape the lock.
+def test_state_dir_honours_praisonai_home(tmp_path, monkeypatch):
+    # All gateway state (locks, queues, pairing, home channels) lives under
+    # PRAISONAI_HOME when set, so PRAISONAI_HOME isolates each gateway.
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    assert resolve_state_dir() == tmp_path
+    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
     assert resolve_state_dir() == Path.home() / ".praisonai"
 
 
@@ -157,7 +159,7 @@ def test_start_failure_keeps_state_lock_owned_by_start_with_config(tmp_path, mon
 def test_collision_error_no_longer_suggests_bare_port_change():
     msg = format_collision_error("127.0.0.1", 8765, {"pid": 1, "is_running": True})
     assert "Or use a different port" not in msg
-    assert "HOME=" in msg and "PRAISONAI_HOME" not in msg
+    assert "PRAISONAI_HOME=" in msg
 
 
 def test_lock_of_a_killed_gateway_with_our_pid_is_replaced(tmp_path):

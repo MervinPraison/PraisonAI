@@ -103,8 +103,9 @@ class MagicLinkStore:
         if storage_path:
             self.storage_path = Path(storage_path)
         else:
-            praisonai_home = Path(os.environ.get("PRAISONAI_HOME", Path.home() / ".praisonai"))
-            self.storage_path = praisonai_home / "magic-links.json"
+            from .._paths import praisonai_home
+
+            self.storage_path = praisonai_home() / "magic-links.json"
         
         # Ensure parent directory exists
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,10 +125,12 @@ class MagicLinkStore:
     
     def _get_or_create_secret(self) -> str:
         """Get or create a persistent secret key for HMAC signing."""
-        praisonai_home = Path(os.environ.get("PRAISONAI_HOME", Path.home() / ".praisonai"))
-        secret_file = praisonai_home / ".magic-secret"
+        from .._paths import praisonai_home
+
+        home = praisonai_home()
+        secret_file = home / ".magic-secret"
         
-        praisonai_home.mkdir(parents=True, exist_ok=True)
+        home.mkdir(parents=True, exist_ok=True)
         
         if secret_file.exists():
             try:

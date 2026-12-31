@@ -42,10 +42,12 @@ def mint_fresh_link(ttl: int = 600) -> str:
     
     # Also save to last-link.txt for convenience
     try:
-        praisonai_home = Path(os.environ.get("PRAISONAI_HOME", Path.home() / ".praisonai"))
-        praisonai_home.mkdir(parents=True, exist_ok=True)
-        
-        last_link_file = praisonai_home / "last-link.txt"
+        from praisonai_bot._paths import praisonai_home
+
+        home = praisonai_home()
+        home.mkdir(parents=True, exist_ok=True)
+
+        last_link_file = home / "last-link.txt"
         last_link_file.write_text(magic_url)
         os.chmod(last_link_file, 0o600)
     except OSError:

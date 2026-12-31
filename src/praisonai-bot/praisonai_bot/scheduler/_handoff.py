@@ -35,9 +35,9 @@ _KEPT_START_SECONDS = 30.0
 
 
 def outbox_path() -> Path:
-    from ..gateway.port_utils import resolve_state_dir
+    from .._paths import resolve_home_path
 
-    return resolve_state_dir() / "state" / "gateway_outbox.sqlite"
+    return resolve_home_path("state", "gateway_outbox.sqlite", migrate_legacy=True)
 
 
 def _open_outbox() -> Any:
