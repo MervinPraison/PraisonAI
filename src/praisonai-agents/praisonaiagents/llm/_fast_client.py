@@ -135,6 +135,7 @@ _PATCH_POINTS = {
     "openai": ("OpenAI", "AsyncOpenAI"),
     "openai.resources.chat.completions": ("Completions", "AsyncCompletions"),
     "openai.resources.responses.responses": ("Responses", "AsyncResponses"),
+    "openai._streaming": ("Stream", "AsyncStream"),
     "openai._base_client": ("SyncHttpxClientWrapper", "AsyncHttpxClientWrapper"),
     **dict.fromkeys(("httpx", "httpx2"), ("Client", "AsyncClient", "HTTPTransport", "AsyncHTTPTransport")),
     **dict.fromkeys(("httpcore", "httpcore2"), (
@@ -594,8 +595,11 @@ class _FastClientBase:
         transport = get_llm_transport()  # re-read: the flag or the registration may have changed
         if transport is None or self._closed:
             raise _Ineligible("flag off or no transport" if transport is None else "client closed")
-        if kwargs.get("stream") or not endpoint.required <= kwargs.keys():
-            raise _Ineligible("stream or missing args")
+        if not endpoint.required <= kwargs.keys():
+            raise _Ineligible("missing args")
+        stream = kwargs.get("stream")
+        if stream and (endpoint is not _CHAT or not hasattr(transport, self._opens_stream)):
+            raise _Ineligible("stream")
         options = dict(self._options)
         body = dict(kwargs)
         timeout = _timeout_pair(body.pop("timeout") if "timeout" in body else options["timeout"])
@@ -642,6 +646,8 @@ class _FastClientBase:
             raise err_cls(request=request) from cause
         status, headers, body = outcome
         if 200 <= status < 300:
+            if not isinstance(body, (bytes, bytearray)):
+                return body  # a stream, already wrapped
             result = _parse(headers, body, endpoint.parse)
             if isinstance(result, FastView) or hasattr(type(result), "model_fields"):  # not plain JSON or text
                 result._request_id = _header(headers, "x-request-id")  # as the SDK does
@@ -655,8 +661,43 @@ class _FastClientBase:
         raise tools.status_error(response) from None
 
 
+def _sync_outcome(url, answer):
+    """A streamed answer as ``_step`` takes it: the stream for a 2xx, else the whole error body."""
+    status, headers, body = answer
+    if 200 <= status < 300:
+        from ._fast_stream import FastStream
+        return status, headers, FastStream(url, status, headers, body)
+    parts = []
+    try:
+        while True:
+            part = body.read_chunk()
+            if not part:
+                return status, headers, b"".join(parts)
+            parts.append(part)
+    finally:
+        body.close()
+
+
+async def _async_outcome(url, answer):
+    status, headers, body = answer
+    if 200 <= status < 300:
+        from ._fast_stream import AsyncFastStream
+        return status, headers, AsyncFastStream(url, status, headers, body)
+    parts = []
+    try:
+        while True:
+            part = await body.read_chunk()
+            if not part:
+                return status, headers, b"".join(parts)
+            parts.append(part)
+    finally:
+        body.close()
+
+
 class FastOpenAIClient(_FastClientBase):
     """Stands in for ``openai.OpenAI``; see the module docstring."""
+
+    _opens_stream = "open_stream"
 
     def close(self):
         """Close like the SDK client: later calls fail as they would on a closed SDK client.
@@ -682,9 +723,13 @@ class FastOpenAIClient(_FastClientBase):
         except _Ineligible as why:
             logger.debug("Fast LLM path not used: %s", why)
             return endpoint.sdk_resource(self._sdk()).create(**to_sdk(kwargs))
+        stream = kwargs.get("stream")
         for attempt in range(max_retries + 1):
             try:
-                outcome = transport.send("POST", url, headers, data, timeout)
+                if stream:
+                    outcome = _sync_outcome(url, transport.open_stream("POST", url, headers, data, timeout))
+                else:
+                    outcome = transport.send("POST", url, headers, data, timeout)
             except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
                 outcome = err
             result = self._step(attempt, url, max_retries, outcome, endpoint)
@@ -697,6 +742,8 @@ class FastOpenAIClient(_FastClientBase):
 
 class AsyncFastOpenAIClient(_FastClientBase):
     """Stands in for ``openai.AsyncOpenAI``."""
+
+    _opens_stream = "aopen_stream"
 
     def close(self):
         """Async twin of :meth:`FastOpenAIClient.close`; returns a coroutine, as ``AsyncOpenAI.close()`` does."""
@@ -722,9 +769,14 @@ class AsyncFastOpenAIClient(_FastClientBase):
             if self._closed and not client.is_closed():
                 await client.close()  # used after close(): fail as a closed SDK client does
             return await endpoint.sdk_resource(client).create(**to_sdk(kwargs))
+        stream = kwargs.get("stream")
         for attempt in range(max_retries + 1):
             try:
-                outcome = await transport.asend("POST", url, headers, data, timeout)
+                if stream:
+                    outcome = await _async_outcome(url, await transport.aopen_stream(
+                        "POST", url, headers, data, timeout))
+                else:
+                    outcome = await transport.asend("POST", url, headers, data, timeout)
             except Exception as err:  # noqa: BLE001 - mapped to the SDK's error by _step
                 outcome = err
             result = self._step(attempt, url, max_retries, outcome, endpoint)

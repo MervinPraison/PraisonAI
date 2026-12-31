@@ -1,0 +1,307 @@
+"""Streaming on the fast path: the same chunks and errors as ``openai.Stream`` / ``AsyncStream``."""
+
+import asyncio
+import json
+import os
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from praisonaiagents.llm import _fast_client, openai_client
+from praisonaiagents.llm._fast_stream import AsyncFastStream, FastStream
+from praisonaiagents.llm._fast_transport import FastTransport
+from praisonaiagents.llm.openai_client import OpenAIClient
+
+from ._fake_llm_transport import FakeLLMTransport, LocalProxy, ScriptedServer, tls_files
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    for name in list(os.environ):
+        if name.upper().startswith("OPENAI_") or name.upper() in _fast_client._SDK_ONLY_ENV:
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    monkeypatch.setenv("OPENAI_MAX_RETRIES", "0")
+    monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)  # the default, whatever the run was started with
+    monkeypatch.setattr(openai_client, "_global_client", None)
+    monkeypatch.setattr(_fast_client, "_transport", FastTransport())
+
+
+def _event(delta=None, finish=None, **extra):
+    choice = {"index": 0, "delta": delta or {}, "finish_reason": finish}
+    data = {"id": "c1", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [choice], **extra}
+    return b"data: " + json.dumps(data).encode() + b"\n\n"
+
+
+ANSWER = [_event({"role": "assistant", "content": ""}), _event({"content": "Hello "}),
+          _event({"content": "w\u00f6rld"}), _event(finish="stop"), b"data: [DONE]\n\n"]
+TOOL = [_event({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                "function": {"name": "f", "arguments": ""}}]}),
+        _event({"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]}),
+        _event(finish="tool_calls"),
+        b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[],'
+        b'"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}\n\n',
+        b"data: [DONE]\n\n"]
+
+
+class _Server:
+    """Sends ``pieces`` as a chunked event stream; a float is a pause, ``None`` cuts the connection."""
+
+    def __init__(self, pieces, status=200):
+        self.connections, self.requests = set(), []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                outer.connections.add(self.client_address)
+                outer.requests.append(self.rfile.read(int(self.headers["content-length"])))
+                self.send_response(status)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("transfer-encoding", "chunked")
+                self.end_headers()
+                try:
+                    for piece in pieces:
+                        if piece is None:
+                            self.close_connection = True
+                            return
+                        if isinstance(piece, float):
+                            time.sleep(piece)
+                            continue
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                except OSError:
+                    self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def serve():
+    servers = []
+
+    def start(pieces, **kwargs):
+        servers.append(_Server(pieces, **kwargs))
+        return servers[-1]
+    yield start
+    for server in servers:
+        server.close()
+
+
+ARGS = {"model": "m", "messages": [{"role": "user", "content": "x"}], "stream": True}
+
+
+def _outcome(chunks, error=None):
+    cause = getattr(error, "__cause__", None)
+    return ([chunk.model_dump() for chunk in chunks],
+            error and (type(error).__name__, str(error), type(cause).__name__ if cause else None))
+
+
+def _sync(url, **extra):
+    stream = OpenAIClient(base_url=url).sync_client.chat.completions.create(**ARGS, **extra)
+    chunks, error = [], None
+    try:
+        with stream:
+            for chunk in stream:
+                chunks.append(chunk)
+    except Exception as e:  # noqa: BLE001 - the error itself is compared
+        error = e
+    return stream, _outcome(chunks, error)
+
+
+def _async(url, **extra):
+    async def run():
+        client = OpenAIClient(base_url=url).async_client
+        stream = await client.chat.completions.create(**ARGS, **extra)
+        chunks, error = [], None
+        try:
+            async with stream:
+                async for chunk in stream:
+                    chunks.append(chunk)
+        except Exception as e:  # noqa: BLE001
+            error = e
+        return stream, _outcome(chunks, error)
+    return asyncio.run(run())
+
+
+RUNNERS = [(_sync, FastStream), (_async, AsyncFastStream)]
+
+
+def _compare(monkeypatch, serve, run, fast_type, pieces, **extra):
+    out = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("PRAISONAI_NATIVE", flag)
+        monkeypatch.setattr(openai_client, "_global_client", None)
+        stream, outcome = run(serve(pieces).url, **extra)
+        assert isinstance(stream, fast_type) is (flag == "1")
+        out.append(outcome)
+    assert out[1] == out[0]
+    return out[1]
+
+
+@pytest.mark.parametrize("run,fast_type", RUNNERS)
+@pytest.mark.parametrize("pieces", [
+    ANSWER, TOOL, [b"".join(ANSWER)], [bytes([byte]) for byte in b"".join(ANSWER)],
+    [b": keep-alive\r\n\r\n", b"".join(ANSWER).replace(b"\n", b"\r\n")],
+    ANSWER[:-1],  # no end marker
+    ANSWER + [_event({"content": "after the end"})],
+    ANSWER[:2] + [_event({"content": "unfinished"})[:-1]],  # no blank line: not an event
+], ids=["answer", "tool", "one-read", "byte-by-byte", "crlf-and-comment", "no-done", "after-done", "unfinished"])
+def test_chunks_match_the_sdk(monkeypatch, serve, run, fast_type, pieces):
+    chunks, error = _compare(monkeypatch, serve, run, fast_type, pieces)
+    assert chunks and error is None
+
+
+@pytest.mark.parametrize("run,fast_type", RUNNERS)
+@pytest.mark.parametrize("pieces,extra", [
+    (ANSWER[:2] + [b'data: {"error": {"message": "overloaded"}}\n\n'], {}),
+    (ANSWER[:2] + [None], {}),
+    (ANSWER[:2] + [1.0] + ANSWER[2:], {"timeout": 0.2}),
+], ids=["error-event", "cut-off", "stalled"])
+def test_errors_match_the_sdk(monkeypatch, serve, run, fast_type, pieces, extra):
+    chunks, error = _compare(monkeypatch, serve, run, fast_type, pieces, **extra)
+    assert len(chunks) == 2 and error is not None
+
+
+@pytest.mark.parametrize("run,fast_type", RUNNERS)
+def test_an_error_status_matches_the_sdk(monkeypatch, serve, run, fast_type):
+    errors = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("PRAISONAI_NATIVE", flag)
+        monkeypatch.setattr(openai_client, "_global_client", None)
+        server = serve([b'{"error": {"message": "nope", "code": "x"}}'], status=400)
+        with pytest.raises(Exception) as caught:
+            run(server.url)
+        errors.append((type(caught.value).__name__, str(caught.value), caught.value.body))
+    assert errors[0] == errors[1]
+
+
+def test_a_read_stream_returns_its_connection(serve):
+    server = serve(ANSWER)
+    client = OpenAIClient(base_url=server.url).sync_client
+    for _ in range(3):
+        assert len(list(client.chat.completions.create(**ARGS))) == 4
+    assert len(server.connections) == 1
+
+
+def test_closing_early_drops_the_connection(serve):
+    server = serve(ANSWER[:2] + [5.0])
+    client = OpenAIClient(base_url=server.url).sync_client
+    started = time.monotonic()
+    with client.chat.completions.create(**ARGS) as stream:
+        next(stream)
+    with client.chat.completions.create(**ARGS) as stream:
+        next(stream)
+    assert len(server.connections) == 2 and time.monotonic() - started < 3
+
+
+def test_a_blocked_read_can_be_woken_from_another_thread(serve):
+    client = OpenAIClient(base_url=serve(ANSWER[:2] + [5.0]).url).sync_client
+    stream = client.chat.completions.create(**ARGS)
+    sock = stream.response.extensions["network_stream"].get_extra_info("socket")
+    next(stream)
+    next(stream)
+    threading.Timer(0.2, sock.shutdown, (socket.SHUT_RDWR,)).start()
+    started = time.monotonic()
+    with pytest.raises(Exception):  # noqa: B017 - which error is the SDK's choice of wrapping
+        list(stream)
+    assert time.monotonic() - started < 3
+
+
+def test_a_cancelled_async_read_closes_the_connection(serve):
+    server = serve(ANSWER[:2] + [5.0])
+
+    async def run():
+        client = OpenAIClient(base_url=server.url).async_client
+        stream = await client.chat.completions.create(**ARGS)
+
+        async def consume():
+            async for _ in stream:
+                pass
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(consume(), 0.3)
+        await stream.close()
+
+    started = time.monotonic()
+    asyncio.run(run())
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.parametrize("run,fast_type", RUNNERS)
+def test_an_agent_streams_on_the_fast_path(monkeypatch, serve, run, fast_type):
+    server = serve(ANSWER)
+    stream, (chunks, error) = run(server.url)
+    assert isinstance(stream, fast_type) and error is None
+    assert "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks) == "Hello w\u00f6rld"
+    assert json.loads(server.requests[0])["stream"] is True
+
+
+def _text(client):
+    return "".join(chunk.choices[0].delta.content or "" for chunk in client.chat.completions.create(**ARGS))
+
+
+@pytest.mark.parametrize("proxied", [False, True], ids=["direct", "tunnel"])
+def test_streaming_over_https(monkeypatch, tmp_path, proxied):
+    pytest.importorskip("trustme")
+    ca, cert, key = tls_files(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    server = ScriptedServer([(200, {"content-type": "text/event-stream"}, b"".join(ANSWER))], tls=(cert, key))
+    proxy = LocalProxy() if proxied else None
+    if proxy:
+        monkeypatch.setenv("https_proxy", proxy.url)
+        monkeypatch.setattr(_fast_client, "_transport", FastTransport())
+    try:
+        client = OpenAIClient(base_url=server.url).sync_client
+        assert _text(client) == _text(client) == "Hello w\u00f6rld"
+        assert not proxy or [method for method, _, _ in proxy.seen] == ["CONNECT"]
+    finally:
+        server.close()
+        if proxy:
+            proxy.close()
+
+
+def test_a_redirected_stream_is_followed(serve):
+    target = serve(ANSWER)
+    front = ScriptedServer([(307, {"location": target.url + "/chat/completions"}, b"")])
+    try:
+        assert _text(OpenAIClient(base_url=front.url).sync_client) == "Hello w\u00f6rld"
+    finally:
+        front.close()
+
+
+def test_a_transport_without_open_stream_leaves_streaming_to_the_sdk(monkeypatch, serve):
+    transport = FakeLLMTransport()
+    monkeypatch.setattr(_fast_client, "_transport", transport)
+    assert _text(OpenAIClient(base_url=serve(ANSWER).url).sync_client) == "Hello w\u00f6rld"
+    assert transport.calls == []
+
+
+def test_leaving_a_loop_keeps_the_rest_of_the_stream(serve):
+    stream = OpenAIClient(base_url=serve(ANSWER).url).sync_client.chat.completions.create(**ARGS)
+    for _ in stream:
+        break
+    assert len(list(stream)) == 3
+
+
+def test_a_body_that_trickles_after_the_end_does_not_hold_the_stream(serve):
+    server = serve(ANSWER + [0.3, b": more\n\n"] * 20)
+    client = OpenAIClient(base_url=server.url).sync_client
+    started = time.monotonic()
+    assert len(list(client.chat.completions.create(**ARGS))) == 4
+    assert time.monotonic() - started < 3
