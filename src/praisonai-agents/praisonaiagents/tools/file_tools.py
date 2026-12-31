@@ -109,9 +109,10 @@ class FileTools:
         
         # Fallback to basic validation (when workspace=None)
         
-        # Check for path traversal attempts BEFORE normalization
-        # We check the original input for '..' to catch traversal attempts
-        if '..' in filepath:
+        # Check for path traversal attempts BEFORE normalization.
+        # Only a '..' path component is a traversal; a name such as
+        # 'v1..2.md' is an ordinary file (the edit tools accept it too).
+        if '..' in filepath.replace('\\', '/').split('/'):
             raise ValueError(f"Path traversal detected: {filepath}")
         
         # Normalize the path and securely resolve symlinks
