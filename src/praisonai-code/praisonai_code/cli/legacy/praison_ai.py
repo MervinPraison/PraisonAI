@@ -281,6 +281,15 @@ def _run_acp(acp_args):
     sys.exit(_acp_mod.run_acp_command(acp_args))
 
 
+def _yaml_rules_off_context(args):
+    """Return a context manager disabling project rules for legacy YAML runs."""
+    from ..commands.run import _auto_rules_off_in_config, _rules_off_for_the_run
+
+    return _rules_off_for_the_run(
+        bool(getattr(args, "no_rules", False) or _auto_rules_off_in_config())
+    )
+
+
 class PraisonAI:
     def __init__(
         self, agent_file="agents.yaml", framework="", auto=False, init=False,
@@ -453,6 +462,8 @@ class PraisonAI:
             ):
                 if hasattr(preserved_args, attr):
                     setattr(args, attr, getattr(preserved_args, attr))
+            if getattr(preserved_args, 'no_rules', False):
+                args.no_rules = True
         
         # Store args for use in handle_direct_prompt
         self.args = args
@@ -874,8 +885,9 @@ class PraisonAI:
             AgentsGenerator = _get_agents_generator()
             # Extract CLI configuration for YAML CLI parity
             cli_config = self._extract_cli_config_for_yaml()
-            with AgentsGenerator(self.agent_file, self.framework, self.config_list, cli_config=cli_config) as agents_generator:
-                result = agents_generator.generate_crew_and_kickoff()
+            with _yaml_rules_off_context(args):
+                with AgentsGenerator(self.agent_file, self.framework, self.config_list, cli_config=cli_config) as agents_generator:
+                    result = agents_generator.generate_crew_and_kickoff()
             print(result)
             return result
         elif args.init or self.init:
@@ -918,15 +930,16 @@ class PraisonAI:
                 AgentsGenerator = _get_agents_generator()
                 # Extract CLI configuration for YAML CLI parity
                 cli_config = self._extract_cli_config_for_yaml()
-                with AgentsGenerator(
-                    self.agent_file,
-                    self.framework,
-                    self.config_list,
-                    agent_yaml=self.agent_yaml,
-                    tools=self.tools,
-                    cli_config=cli_config
-                ) as agents_generator:
-                    result = agents_generator.generate_crew_and_kickoff()
+                with _yaml_rules_off_context(args):
+                    with AgentsGenerator(
+                        self.agent_file,
+                        self.framework,
+                        self.config_list,
+                        agent_yaml=self.agent_yaml,
+                        tools=self.tools,
+                        cli_config=cli_config
+                    ) as agents_generator:
+                        result = agents_generator.generate_crew_and_kickoff()
                 print(result)
                 return result
         else:
@@ -994,15 +1007,16 @@ class PraisonAI:
                 AgentsGenerator = _get_agents_generator()
                 # Extract CLI configuration for YAML CLI parity 
                 cli_config = self._extract_cli_config_for_yaml()
-                with AgentsGenerator(
-                    self.agent_file,
-                    self.framework,
-                    self.config_list,
-                    agent_yaml=self.agent_yaml,
-                    tools=self.tools,
-                    cli_config=cli_config
-                ) as agents_generator:
-                    result = agents_generator.generate_crew_and_kickoff()
+                with _yaml_rules_off_context(args):
+                    with AgentsGenerator(
+                        self.agent_file,
+                        self.framework,
+                        self.config_list,
+                        agent_yaml=self.agent_yaml,
+                        tools=self.tools,
+                        cli_config=cli_config
+                    ) as agents_generator:
+                        result = agents_generator.generate_crew_and_kickoff()
                 print(result)
             if recording is not None:
                 print(f"[cyan]📝 Replay trace saved: {run_id}[/cyan]")
