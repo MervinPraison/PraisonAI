@@ -19,6 +19,12 @@ if TYPE_CHECKING:
     from rich.console import Console
     from rich.live import Live
     
+
+def _unless_blank(text):
+    """The answer as the model wrote it; "" when there is nothing but spaces."""
+    return text if text and text.strip() else ""
+
+
 class FailoverManagerProtocol(Protocol):
     """Protocol for failover manager implementations."""
     def get_next_profile(self) -> Optional["AuthProfile"]: ...
@@ -3658,14 +3664,14 @@ Respond with ONLY a valid JSON tool call in this format:
             resp = self._completion_with_retry(**final_params)
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
-                return summary.strip()
+                return summary
         except (BudgetExceededError, _AgentRequestCancelled):
             raise
         except Exception as e:
             logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
 
         if response_text and response_text.strip():
-            return response_text.strip()
+            return response_text
         return self.STEP_LIMIT_FALLBACK_MESSAGE
 
     async def _finalise_on_limit_async(self, messages: List[Dict], response_text: str,
@@ -3695,14 +3701,14 @@ Respond with ONLY a valid JSON tool call in this format:
             resp = await self._acompletion_with_retry(**final_params)
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
-                return summary.strip()
+                return summary
         except (BudgetExceededError, _AgentRequestCancelled):
             raise
         except Exception as e:
             logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
 
         if response_text and response_text.strip():
-            return response_text.strip()
+            return response_text
         return self.STEP_LIMIT_FALLBACK_MESSAGE
 
     def _needs_system_message_skip(self) -> bool:
@@ -4704,7 +4710,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 response_text = ""
                                 continue
                             response_text = _continuation.stitch(response_text)
-                            final_response_text = response_text.strip() if response_text else ""
+                            final_response_text = _unless_blank(response_text)
                             break
 
                     # ── Chat Completions path (unchanged) ───────────────────
@@ -5044,9 +5050,9 @@ Respond with ONLY a valid JSON tool call in this format:
                                     raise streaming_error
                             
                             if streaming_success:
-                                # Keep whitespace at a continuation seam; the stitched answer is stripped later.
+                                # A continuation seam keeps even a part that is only spaces.
                                 if not (self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated") and not _continuation.text:
-                                    response_text = response_text.strip() if response_text else ""
+                                    response_text = _unless_blank(response_text)
                                 
                                 # Execute callbacks after streaming completes (only if not verbose, since verbose will call display_interaction later)
                                 if not verbose and not callback_executed:
@@ -5456,7 +5462,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Only break if the response explicitly indicates completion
                         if response_text and len(response_text.strip()) > 50 and "final answer" in response_text.lower():
                             # LLM provided an explicit final answer, don't continue
-                            final_response_text = response_text.strip()
+                            final_response_text = _unless_blank(response_text)
                             break
                         
                         
@@ -5509,7 +5515,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             response_text = ""
                             continue
                         response_text = _continuation.stitch(response_text)
-                        final_response_text = response_text.strip() if response_text else ""
+                        final_response_text = _unless_blank(response_text)
                         break
                         
                 except _ResponsesEndpointMissing:
@@ -5618,7 +5624,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
                 callback_executed = True
             
-            response_text = response_text.strip() if response_text else ""
+            response_text = _unless_blank(response_text)
             
             # Return reasoning content if reasoning_steps is True and we have it
             if reasoning_steps and stored_reasoning_content:
@@ -5853,7 +5859,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if chunk and chunk.choices and chunk.choices[0].delta.content:
                                 response_text += chunk.choices[0].delta.content
                     
-                    response_text = response_text.strip() if response_text else ""
+                    response_text = _unless_blank(response_text)
                     continue
 
                 except json.JSONDecodeError:
@@ -7265,7 +7271,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             response_text = ""
                             continue
                         response_text = _continuation.stitch(response_text)
-                        final_response_text = response_text.strip() if response_text else ""
+                        final_response_text = _unless_blank(response_text)
                         break
 
                 # ── Chat Completions path ───────────────────────────
@@ -7328,9 +7334,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     )
                         
                         reasoning = _reasoning_key(self.model, None, tool_calls)
-                        # Keep whitespace at a continuation seam; the stitched answer is stripped later.
+                        # A continuation seam keeps even a part that is only spaces.
                         if not (self._last_stop_reason == "length_truncated" and _stop_before != "length_truncated") and not _continuation.text:
-                            response_text = response_text.strip() if response_text else ""
+                            response_text = _unless_blank(response_text)
                         
                         # We already have tool_calls from streaming if supported
                         # No need for a second API call!
@@ -7634,11 +7640,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     response_text = _continuation.stitch(response_text)
                     # If we've executed tools in previous iterations, this response contains the final answer
                     if iteration_count > 0 and not final_response_text:
-                        final_response_text = response_text.strip()
+                        final_response_text = _unless_blank(response_text)
                     break
 
             # Preserve tool-loop finalization for structured output and reflection.
-            response_text = final_response_text or response_text
+            response_text = _unless_blank(final_response_text) or _unless_blank(response_text)
 
             # Handle output formatting
             if output_json or output_pydantic:

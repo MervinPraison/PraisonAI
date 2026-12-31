@@ -6091,12 +6091,12 @@ Your Role: {self.role}
             _turn_context.reset(token)
 
         # Add citations if configured
-        answered = isinstance(response, str) and response != self._guardrail_blocked_message()
+        answered = isinstance(response, str) and response != self._GUARDRAIL_BLOCKED_REPLY
         if answered and text and citations_mode == "append" and context.has_citations:
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
-            response = response + sources
+            response = response.rstrip() + sources  # one blank line before "Sources:"
         
         return response
     
@@ -6318,6 +6318,8 @@ Your Role: {self.role}
         """The most recent rejection message a guardrail sent back to the model."""
         return getattr(self, "_last_guardrail_error", None)
 
+    _GUARDRAIL_BLOCKED_REPLY = "I'm sorry, but I can't share that response because it did not pass the safety guardrail."
+
     def _guardrail_blocked_message(self, error=None):
         """Fixed, user-facing string returned when an input or output guardrail blocks a run.
 
@@ -6336,10 +6338,11 @@ Your Role: {self.role}
             raise error  # the turn was stopped; no guardrail refused anything
         self._mark_db_run_error()
         self._mark_planned_turn_blocked()
+        self._last_stop_reason = "error"
         reason = str(error) if error else getattr(self, "_last_guardrail_error", None)
         if reason:
             logger.info(f"Agent {self.name}: guardrail block reason: {reason}")
-        return "I'm sorry, but I can't share that response because it did not pass the safety guardrail."
+        return self._GUARDRAIL_BLOCKED_REPLY
 
     def _process_guardrail(self, task_output):
         """Process the guardrail validation for a task output.

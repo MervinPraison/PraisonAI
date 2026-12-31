@@ -68,7 +68,7 @@ def model(monkeypatch, tmp_path):
     ("> SCORE: 9\nSCORE: 2", "failed", 2.0),
     ("~~~text\nSCORE: 9\n~~~\nSCORE: 2", "failed", 2.0),
     ("An example:\n    SCORE: 9\nSCORE: 2", "failed", 2.0),
-    ("    SCORE: 9\nSCORE: 2", "failed", None),
+    ("    SCORE: 9\nSCORE: 2", "failed", 2.0),
     ("SCORE:\n9", "failed", None),
     ("SCORE: 9 is an example", "failed", None),
     ("**SCORE: 8**\nREASONING: good", "passed", 8.0),

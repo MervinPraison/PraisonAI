@@ -371,3 +371,15 @@ class TestCSVTestRunner:
         score = runner._parse_judge_score(response)
         
         assert score is None
+
+    def test_parse_judge_score_preserves_initial_indentation(self, tmp_path):
+        from praisonai.cli.features.csv_test_runner import CSVTestRunner
+
+        csv_path = tmp_path / "cases.csv"
+        csv_path.write_text("id,name,prompts\n", encoding="utf-8")
+        runner = CSVTestRunner(csv_path=csv_path)
+
+        assert runner._parse_judge_score("    SCORE: 9\n") is None
+        assert runner._parse_judge_score("    SCORE: 9\n\nSCORE: 6\n") == 6.0
+        assert runner._parse_judge_score("  SCORE: 7\n") == 7.0
+        assert runner._parse_judge_score("  8.5  \n") == 8.5

@@ -5967,6 +5967,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 self.execution.resume_run_id = None
             return result
         except ToolExecutionError as exc:
+            self._record_raised_turn()
             if durable_context is not None and not exc.is_retryable:
                 durable_context.finalize("failed")
                 self.execution.resume_run_id = None
@@ -5978,6 +5979,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 self.execution.resume_run_id = None
             raise
         except Exception as exc:
+            self._record_raised_turn()
             self._call_on_error(exc)  # raised to the caller instead of returning None
             raise
         finally:
@@ -6001,6 +6003,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 if _cancel is not None:
                     _note_stopped_turn(self, _cancel)
                     _cancel.close()
+
+    def _record_raised_turn(self):
+        """A turn that ends by raising stopped with an error, unless something else already stopped it."""
+        if getattr(self, "_last_stop_reason", "completed") == "completed":
+            self._last_stop_reason = "error"
 
     def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None, turn_context=None):
         """Internal chat implementation (extracted for trace wrapping)."""
@@ -6402,7 +6409,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         else:
                             message = response.choices[0].message
                             content = message.content
-                        response_text = content.strip() if content else ""
+                        response_text = content if content and content.strip() else ""
                         if output_pydantic and not response_text and message is not None:
                             parsed_only = getattr(message, "parsed", None)
                             if parsed_only is not None:
@@ -6740,6 +6747,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self.execution.resume_run_id = None
             return result
         except ToolExecutionError as exc:
+            self._record_raised_turn()
             if durable_context is not None and not exc.is_retryable:
                 await durable_context.afinalize("failed")
                 self.execution.resume_run_id = None
@@ -6751,6 +6759,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self.execution.resume_run_id = None
             raise
         except Exception as exc:
+            self._record_raised_turn()
             self._call_on_error(exc)  # raised to the caller instead of returning None
             raise
         finally:
@@ -7253,8 +7262,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         # Extract response content using the same method as sync
                         response_text = self._extract_llm_response_content(response)
-                        if isinstance(response_text, str):
-                            response_text = response_text.strip()
+                        if isinstance(response_text, str) and not response_text.strip():
+                            response_text = ""
 
                         # Handle output_json or output_pydantic if specified
                         if output_json or output_pydantic:
@@ -7411,7 +7420,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if new_response:
                                         new_response_text = self._extract_llm_response_content(new_response)
                                         if isinstance(new_response_text, str):
-                                            response_text = new_response_text.strip()
+                                            response_text = new_response_text if new_response_text.strip() else ""
                                         # The next round reflects on the new response
                                         reflection_messages = regenerate_messages + answer_to_reflect_on()
                                     
@@ -8013,6 +8022,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 status = yield from stream
             except Exception as exc:
                 # The fallback request is a chat() turn, which has told on_error itself.
+                self._record_raised_turn()
                 if not getattr(exc, "_praisonai_stream_fallback_exhausted", False):
                     self._call_on_error(exc)
                 raise

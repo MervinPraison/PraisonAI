@@ -56,8 +56,7 @@
     "name": "spaces and lines of an answer stay",
     "ask": ["a list"],
     "server": [{"text": "  - one\n  - two\n"}],
-    "expect": {"results": ["  - one\n  - two\n"], "stopReasons": ["completed"], "order": ["request"], "requests": [{"messages": ["user: a list"]}]},
-    "differs": {"python": {"why": "Python takes the spaces off both ends of an answer.", "expect": {"results": ["- one\n  - two"]}}}
+    "expect": {"results": ["  - one\n  - two\n"], "stopReasons": ["completed"], "order": ["request"], "requests": [{"messages": ["user: a list"]}]}
   },
   {
     "name": "an empty answer",

@@ -95,10 +95,10 @@
     },
     "differs": {
       "python": {
-        "why": "Both tell the model in the answers of the tool that it repeats itself, Python from the third call on and JavaScript from the fourth equal result. Python then runs the eighth call and fails, with no stop reason of its own. JavaScript stops before the eighth and asks for an answer with what is there.",
+        "why": "Both tell the model in the answers of the tool that it repeats itself, Python from the third call on and JavaScript from the fourth equal result. Python then runs the eighth call and fails. JavaScript stops before the eighth and asks for an answer with what is there.",
         "expect": {
           "results": [{"failed": "…No progress detected…"}],
-          "stopReasons": ["completed"],
+          "stopReasons": ["error"],
           "order": [
             "request",
             "weather Paris",
@@ -209,7 +209,6 @@
     "agent": {"tools": ["weather"], "maxBudget": 1e-05},
     "ask": ["go"],
     "server": [{"text": "x"}],
-    "expect": {"results": [{"failed": "…exceed budget…"}], "stopReasons": ["error"], "order": [], "requests": []},
-    "differs": {"python": {"why": "Python sets no stop reason when no request was sent.", "expect": {"stopReasons": ["completed"]}}}
+    "expect": {"results": [{"failed": "…exceed budget…"}], "stopReasons": ["error"], "order": [], "requests": []}
   }
 ]

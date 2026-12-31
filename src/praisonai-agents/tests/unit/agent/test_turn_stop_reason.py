@@ -10,6 +10,7 @@ import pytest
 pytest.importorskip("litellm")
 
 from praisonaiagents.agent.interrupt import InterruptController  # noqa: E402
+from praisonaiagents.errors import BudgetExceededError  # noqa: E402
 from praisonaiagents.agent.retry_utils import RetryBackoffConfig  # noqa: E402
 from praisonaiagents.llm.llm import LLM  # noqa: E402
 from praisonaiagents.llm.rate_limiter import RateLimiter  # noqa: E402
@@ -186,3 +187,35 @@ def test_a_limit_reached_in_a_streams_before_agent_hook_is_a_timeout(server):
     out, _ = run(agent, "stream")
     assert isinstance(out, InterruptedError) and server.requests == 0
     assert agent.last_stop_reason == "timeout"
+
+
+@pytest.mark.parametrize("run_async", [False, True], ids=["chat", "achat"])
+@pytest.mark.parametrize("route", ["native", "litellm"])
+def test_a_refused_answer_stops_with_an_error(server, route, run_async):
+    agent = make(server, route, guardrails=lambda output: (False, "no"))
+    agent.max_guardrail_retries = 0
+    server.mode = "ok"
+    asyncio.run(agent.achat("go")) if run_async else agent.chat("go")
+    assert agent.last_stop_reason == "error"
+
+
+@pytest.mark.parametrize("run_async", [False, True], ids=["chat", "achat"])
+def test_a_budget_that_is_used_up_stops_with_an_error(server, run_async):
+    agent = make(server, "native")
+    agent._last_stop_reason = "timeout"  # that of an earlier turn
+    agent._max_budget = 1e-05  # after the warm-up turn of make()
+    server.mode = "ok"
+    with pytest.raises(BudgetExceededError):
+        asyncio.run(agent.achat("go")) if run_async else agent.chat("go")
+    assert agent.last_stop_reason == "error"
+
+
+@pytest.mark.parametrize("route", ["native", "litellm"])
+def test_a_stream_that_ends_by_raising_stops_with_an_error(server, route):
+    agent = make(server, route)
+    agent._last_stop_reason = "timeout"  # that of an earlier turn
+    agent._max_budget = 1e-05
+    server.mode = "ok"
+    with pytest.raises(BudgetExceededError):
+        run(agent, "stream")
+    assert agent.last_stop_reason == "error"
