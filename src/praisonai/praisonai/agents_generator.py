@@ -94,13 +94,16 @@ def _agent_with_defaults(agent_name: str, agent_config: Optional[dict]) -> dict:
     Used by the run and by ``praisonai validate``, so that both accept the same files.
     """
     filled = dict(agent_config) if agent_config else {}
-    if 'instructions' in filled and 'backstory' not in filled:
+    # An empty value (``backstory:`` with nothing under it loads as None)
+    # counts as missing, so it cannot block the instructions alias or the
+    # defaults below and leave a None goal/backstory behind.
+    if filled.get('instructions') and not filled.get('backstory'):
         filled['backstory'] = filled['instructions']
-    if 'role' not in filled:
+    if not filled.get('role'):
         filled['role'] = str(agent_name).replace('_', ' ').title()
-    if 'goal' not in filled:
-        filled['goal'] = filled.get('backstory', 'Complete the assigned task')
-    if 'backstory' not in filled:
+    if not filled.get('goal'):
+        filled['goal'] = filled.get('backstory') or 'Complete the assigned task'
+    if not filled.get('backstory'):
         filled['backstory'] = f'You are a {filled["role"]}'
     return filled
 
@@ -132,7 +135,7 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
         bucket = config.get(bucket_key)
         if isinstance(bucket, dict):
             for agent_config in bucket.values():
-                if isinstance(agent_config, dict) and "instructions" in agent_config and "backstory" not in agent_config:
+                if isinstance(agent_config, dict) and agent_config.get("instructions") and not agent_config.get("backstory"):
                     agent_config["backstory"] = agent_config["instructions"]
 
     tasks = config.get("tasks")
@@ -142,14 +145,28 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
         # with zero agents.
         existing_roles = config.get("roles") if isinstance(config.get("roles"), dict) else None
         bucket_from_roles = bool(existing_roles)
-        bucket = existing_roles or config.get("agents") or {}
-        if not isinstance(bucket, dict):
-            bucket = {}
+        # A task may name an agent defined only under ``agents:`` even when
+        # ``roles:`` is populated, so look in both buckets. A ``roles:``
+        # entry wins, except an empty one (``writer:`` / ``writer: {}``),
+        # which must not discard the full ``agents:`` entry for that name.
+        bucket = dict(config["agents"]) if isinstance(config.get("agents"), dict) else {}
+        for name, entry in (existing_roles or {}).items():
+            if entry is None or entry == {}:
+                if name in bucket:
+                    continue
+            bucket[name] = entry
+        grafted = set()
         for i, task in enumerate(tasks):
             if not isinstance(task, dict):
                 continue
             agent_key = task.get("agent")
-            if not agent_key or agent_key not in bucket or not isinstance(bucket[agent_key], dict):
+            # An agent with an empty body (``writer:`` loads as None) is a
+            # defined agent the defaults fill in later, not an unknown one.
+            if (
+                not agent_key
+                or agent_key not in bucket
+                or not (bucket[agent_key] is None or isinstance(bucket[agent_key], dict))
+            ):
                 msg = (
                     f"Task {task.get('name', f'task_{i}')!r} references "
                     f"unknown agent {agent_key!r}; skipping."
@@ -158,8 +175,15 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
                     raise ValueError(msg)
                 logger.warning(msg)
                 continue
-            entry = bucket[agent_key].setdefault("tasks", {})
-            task_name = task.get("name", f"task_{i}")
+            if bucket[agent_key] is None:
+                bucket[agent_key] = {}
+            # An empty ``tasks:`` section loads as None (or another falsy
+            # non-mapping such as ``[]``/``''``/``0``/``false``); read it as
+            # empty instead of crashing on ``task_name in entry``.
+            entry = bucket[agent_key].get("tasks")
+            if not isinstance(entry, dict) and not entry:
+                entry = bucket[agent_key]["tasks"] = {}
+            task_name = task.get("name") or f"task_{i}"
             if task_name in entry:
                 dup_msg = (
                     f"Duplicate task name {task_name!r} for agent {agent_key!r} in YAML"
@@ -171,10 +195,23 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
             entry[task_name] = {
                 k: v for k, v in task.items() if k != "agent"
             }
+            grafted.add(agent_key)
+        # A grafted agent lands in ``roles``, where _prepare_for_run no
+        # longer applies the shorthand defaults; fill them here so an
+        # empty-bodied agent does not fail role/goal validation.
+        for agent_key in grafted:
+            bucket[agent_key] = _agent_with_defaults(agent_key, bucket[agent_key])
         # Always merge the grafted bucket back into ``roles`` so an initially
-        # empty ``roles: {}`` never leaves the run with zero agents.
-        if not bucket_from_roles and bucket:
+        # empty ``roles: {}`` never leaves the run with zero agents. When
+        # ``roles:`` was already populated, only the grafted agents move
+        # over; the rest of ``agents:`` is promoted (with defaults) later.
+        if bucket and not bucket_from_roles:
             config["roles"] = {**(existing_roles or {}), **bucket}
+        elif grafted:
+            config["roles"] = {
+                **(existing_roles or {}),
+                **{name: bucket[name] for name in grafted},
+            }
         config.pop("tasks", None)
 
     return config
@@ -1024,7 +1061,8 @@ class AgentsGenerator:
         
         # Handle global config overrides (acp, lsp)
         if 'acp' in cli_config or 'lsp' in cli_config:
-            if 'config' not in config:
+            # An empty ``config:`` section loads as None, like a missing one.
+            if not config.get('config'):
                 config['config'] = {}
             
             if 'acp' in cli_config:
@@ -1122,9 +1160,16 @@ class AgentsGenerator:
             agent_overrides['guardrails'] = cli_config['guardrail']
         
         if agent_overrides or approval:
-            # Apply to all agents in the config
-            roles = config.get('roles', {})
-            agents = config.get('agents', {})
+            # Apply to all agents in the config. An empty section
+            # (``roles:`` loads as None) has no agents to override, and an
+            # empty entry (``writer:``) is an agent the defaults fill in
+            # later, so read it as ``{}`` and write the override into it.
+            roles = config.get('roles') if isinstance(config.get('roles'), dict) else {}
+            agents = config.get('agents') if isinstance(config.get('agents'), dict) else {}
+            for section in (roles, agents):
+                for name, entry in section.items():
+                    if entry is None:
+                        section[name] = {}
             
             # CLI approval replaces the file's approval settings, not its rules.
             if approval:
@@ -1191,8 +1236,14 @@ class AgentsGenerator:
                 config['roles'] = {}
             for agent_name, agent_config in config['agents'].items():
                 # An entry already present under ``roles:`` is canonical and
-                # wins; only agents-only entries are promoted.
-                if agent_name in config['roles']:
+                # wins; only agents-only entries are promoted. An empty
+                # ``roles:`` entry is no entry at all, though: it must not
+                # discard the full ``agents:`` config for that name.
+                existing = config['roles'].get(agent_name)
+                if agent_name in config['roles'] and not (
+                    (existing is None or existing == {})
+                    and (agent_config is None or isinstance(agent_config, dict))
+                ):
                     continue
                 config['roles'][agent_name] = _agent_with_defaults(agent_name, agent_config)
             # Drop the shorthand bucket so validators and the executor agree.
