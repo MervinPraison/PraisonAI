@@ -58,6 +58,7 @@ Usage (YAML gateway channel)::
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -77,6 +78,11 @@ from praisonaiagents.bots import (
 )
 
 from ._turn_outcome import may_repeat
+from ._webhook_lifecycle import (
+    WEBHOOK_SHUTDOWN_TIMEOUT,
+    drain_tasks,
+    stop_aiohttp_server,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -262,9 +268,11 @@ class WebhookBot:
             self._routes.append(WebhookRoute())
 
         self._is_running = False
+        self._draining = False
         self._started_at: Optional[float] = None
         self._runner: Any = None
         self._site: Any = None
+        self._active_tasks: set[asyncio.Task[Any]] = set()
         # Issue #5146: set True by the gateway when it mounts this adapter on
         # its shared listener. Standalone ``bot start`` never mounts it, so a
         # lone webhook bot with no explicit port still binds a default server.
@@ -361,6 +369,7 @@ class WebhookBot:
         """
         if self._is_running:
             return
+        self._draining = False
 
         if self._shared_mounted:
             self._is_running = True
@@ -386,7 +395,9 @@ class WebhookBot:
         app.router.add_post(self._path, self._handle_webhook)
         app.router.add_get(self._path, self._handle_health)
 
-        self._runner = web.AppRunner(app)
+        self._runner = web.AppRunner(
+            app, shutdown_timeout=WEBHOOK_SHUTDOWN_TIMEOUT
+        )
         await self._runner.setup()
         from praisonai_bot.bots.webhook_security import webhook_bind_host
 
@@ -407,18 +418,34 @@ class WebhookBot:
             self._path,
         )
 
+    async def drain(self, timeout: float) -> int:
+        """Stop accepting new webhook connections and let in-flight turns finish."""
+        self._draining = True
+        if self._site is not None:
+            site, self._site = self._site, None
+            await site.stop()
+        return await drain_tasks(
+            self._active_tasks, session_mgr=self._session_mgr, timeout=timeout
+        )
+
     async def stop(self) -> None:
         """Stop the webhook HTTP server.
 
         In shared-listener mode there is no private ``TCPSite``/runner to tear
-        down (the gateway owns the listener); this just clears the running flag.
+        down (the gateway owns the listener); this just cancels any in-flight
+        turns and clears the running flag.
         """
-        if not self._is_running:
+        if (
+            not self._is_running
+            and self._site is None
+            and self._runner is None
+            and not self._active_tasks
+        ):
             return
-        if self._site:
-            await self._site.stop()
-        if self._runner:
-            await self._runner.cleanup()
+        self._draining = True
+        site, self._site = self._site, None
+        runner, self._runner = self._runner, None
+        await stop_aiohttp_server(site, runner, tasks=self._active_tasks)
         self._is_running = False
         self._started_at = None
         logger.info("Webhook channel stopped")
@@ -471,10 +498,22 @@ class WebhookBot:
         if route.silent:
             return 200, "OK"
 
+        if self._draining:
+            return 503, "Channel is restarting"
+
         if self._on_inbound is not None:
             self._on_inbound()
+        task = asyncio.create_task(self._dispatch(route, event, raw_body))
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
         try:
-            await self._dispatch(route, event, raw_body)
+            await task
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+            if self._draining:
+                return 503, "Channel is restarting"
+            raise
         except Exception as exc:  # noqa: BLE001
             # Fail loud on dispatch: surface a 5xx so the sender retries the
             # delivery instead of a false 200 ack that silently drops the event.

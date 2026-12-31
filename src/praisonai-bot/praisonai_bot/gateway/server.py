@@ -70,6 +70,10 @@ from praisonaiagents.gateway.protocols import (
 # The oldest supported core does not have this event yet.
 GATEWAY_DRAINING = getattr(EventType, "GATEWAY_DRAINING", "gateway_draining")
 
+# Upper bound for a single channel bot's stop() during reload or teardown so
+# one stuck adapter cannot keep all other channels down.
+_BOT_STOP_TIMEOUT: float = 5.0
+
 # Live deltas a full /ws client buffer may shed instead of evicting the
 # client (Issue #7727). Tool-call argument deltas stay reliable because
 # clients assemble them.
@@ -14249,13 +14253,40 @@ class WebSocketGateway:
                 drain = getattr(self._channel_session(bot), "drain", None)
             if not callable(drain):
                 return
-            abandoned = await drain(timeout)
+            abandoned = await asyncio.wait_for(
+                drain(timeout), timeout=timeout + _BOT_STOP_TIMEOUT
+            )
             if abandoned:
                 logger.warning(
                     "Drain timeout for channel '%s': %d turn(s) abandoned", name, abandoned,
                 )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Drain for channel '%s' exceeded bound (%.1fs); continuing teardown",
+                name,
+                timeout,
+            )
         except Exception as e:
             logger.warning("Error draining channel '%s': %s", name, e)
+
+    async def _stop_channel_bot(self, name: str, bot: Any) -> None:
+        """Stop one channel bot with a bounded timeout so a stuck adapter
+        cannot keep other channels down during reload or shutdown.
+        """
+        stop = getattr(bot, "stop", None)
+        if not callable(stop):
+            return
+        try:
+            await asyncio.wait_for(stop(), timeout=_BOT_STOP_TIMEOUT)
+            logger.info("Stopped bot '%s'", name)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out stopping bot '%s' after %.1fs; continuing teardown",
+                name,
+                _BOT_STOP_TIMEOUT,
+            )
+        except Exception as e:
+            logger.error("Error stopping bot '%s': %s", name, e)
 
     async def stop_channels(self, drain_timeout: Optional[float] = None) -> None:
         """Gracefully stop all running channel bots.
@@ -14283,20 +14314,28 @@ class WebSocketGateway:
             task.cancel()
 
         if self._channel_tasks:
-            await asyncio.gather(*self._channel_tasks.values(), return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*self._channel_tasks.values(), return_exceptions=True),
+                    timeout=_BOT_STOP_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Timed out waiting for channel tasks to cancel after %.1fs",
+                    _BOT_STOP_TIMEOUT,
+                )
             self._channel_tasks.clear()
 
-        for name, bot in list(self._channel_bots.items()):
-            try:
-                if hasattr(bot, "stop"):
-                    await bot.stop()
-                logger.info(f"Stopped bot '{name}'")
-            except Exception as e:
-                logger.error(f"Error stopping bot '{name}': {e}")
-            # As in ``_restart_channel``: no job starts a turn in this session now.
-            old_session = self._channel_session(bot)
-            if hasattr(old_session, "_delivery_router"):
-                old_session._delivery_router = None
+        if self._channel_bots:
+            await asyncio.gather(*[
+                self._stop_channel_bot(name, bot)
+                for name, bot in list(self._channel_bots.items())
+            ])
+            for bot in list(self._channel_bots.values()):
+                # As in ``_restart_channel``: no job starts a turn in this session now.
+                old_session = self._channel_session(bot)
+                if hasattr(old_session, "_delivery_router"):
+                    old_session._delivery_router = None
 
         # Clean up supervisor state for all channels
         for name in list(self._channel_bots.keys()):
@@ -14675,11 +14714,7 @@ class WebSocketGateway:
         if channel_name in self._channel_bots:
             # Stop the bot
             bot = self._channel_bots[channel_name]
-            try:
-                if hasattr(bot, "stop"):
-                    await bot.stop()
-            except Exception as e:
-                logger.error(f"Error stopping bot '{channel_name}': {e}")
+            await self._stop_channel_bot(channel_name, bot)
             
             # A job launched before the restart must not start a turn in the old
             # session (#8562): its history, agent and access rules are outdated.

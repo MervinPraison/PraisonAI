@@ -36,6 +36,11 @@ from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
 from ._unknown_user import is_open_channel_sender_allowed
+from ._webhook_lifecycle import (
+    WEBHOOK_SHUTDOWN_TIMEOUT,
+    drain_tasks,
+    stop_aiohttp_server,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +178,9 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         app.router.add_post(self._webhook_path, self._handle_webhook)
         app.router.add_get(self._webhook_path, self._handle_webhook_verify)
         
-        self._runner = web.AppRunner(app)
+        self._runner = web.AppRunner(
+            app, shutdown_timeout=WEBHOOK_SHUTDOWN_TIMEOUT
+        )
         await self._runner.setup()
         
         from praisonai_bot.bots.webhook_security import webhook_bind_host
@@ -192,27 +199,34 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         
         logger.info(f"Linear bot started on http://{host}:{self._webhook_port}{self._webhook_path}")
 
+    async def drain(self, timeout: float) -> int:
+        """Stop accepting new Linear webhooks and let in-flight turns finish."""
+        if self._site is not None:
+            site, self._site = self._site, None
+            await site.stop()
+        return await drain_tasks(
+            self._background_tasks, session_mgr=self._session_mgr, timeout=timeout
+        )
+
     async def stop(self) -> None:
         """Stop the Linear webhook server."""
-        if not self._is_running:
+        if (
+            not self._is_running
+            and self._site is None
+            and self._runner is None
+            and not self._background_tasks
+        ):
             return
 
         logger.info("Stopping Linear bot...")
-        
-        # Wait for background tasks to complete
-        if self._background_tasks:
-            logger.info(f"Waiting for {len(self._background_tasks)} background tasks...")
-            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        site, self._site = self._site, None
+        runner, self._runner = self._runner, None
+        await stop_aiohttp_server(site, runner, tasks=self._background_tasks)
 
-        # Stop HTTP server
-        if self._site:
-            await self._site.stop()
-        if self._runner:
-            await self._runner.cleanup()
-            
         # Close HTTP session
         if self._http_session:
             await self._http_session.close()
+            self._http_session = None
 
         self._is_running = False
         self._started_at = None

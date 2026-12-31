@@ -62,6 +62,11 @@ from ._channel_access import (
     split_ids, user_key, warn_if_nobody_matches, whatsapp_filter, with_numbers,
 )
 from ._unknown_user import is_open_channel_sender_allowed, is_web_sender_allowed
+from ._webhook_lifecycle import (
+    WEBHOOK_SHUTDOWN_TIMEOUT,
+    drain_tasks,
+    stop_aiohttp_server,
+)
 from ._whatsapp_web_adapter import jid_text, undump_jid
 
 logger = logging.getLogger(__name__)
@@ -377,7 +382,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         app.router.add_post(self._webhook_path, self._handle_webhook)
         app.router.add_get("/health", self._handle_health)
 
-        self._runner = web.AppRunner(app)
+        self._runner = web.AppRunner(
+            app, shutdown_timeout=WEBHOOK_SHUTDOWN_TIMEOUT
+        )
         await self._runner.setup()
         from praisonai_bot.bots.webhook_security import webhook_bind_host
 
@@ -678,27 +685,32 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         if self._web_adapter and self._web_adapter.is_connected:
             await self._web_adapter.send_message(to, text)
 
+    async def drain(self, timeout: float) -> int:
+        """Stop accepting new webhook deliveries and let in-flight turns finish."""
+        if self._site is not None:
+            site, self._site = self._site, None
+            await site.stop()
+        return await drain_tasks(
+            self._background_tasks, session_mgr=self._session_mgr, timeout=timeout
+        )
+
     async def stop(self) -> None:
         """Stop the bot (both Cloud and Web modes)."""
         self._is_running = False
-        # Cloud mode cleanup
-        if self._site:
-            await self._site.stop()
-        if self._runner:
-            await self._runner.cleanup()
+        self._debouncer.cancel_all()
+        # Cloud mode cleanup: stop listening and cancel in-flight tasks before
+        # runner.cleanup() so cleanup does not block on active requests.
+        site, self._site = self._site, None
+        runner, self._runner = self._runner, None
+        await stop_aiohttp_server(site, runner, tasks=self._background_tasks)
+        self._background_tasks.clear()
         # Web mode cleanup
         if self._web_adapter:
+            adapter, self._web_adapter = self._web_adapter, None
             try:
-                await self._web_adapter.disconnect()
+                await adapter.disconnect()
             except Exception as e:
                 logger.warning(f"Web adapter disconnect error: {e}")
-        self._debouncer.cancel_all()
-        # Cancel pending background tasks
-        for task in self._background_tasks:
-            task.cancel()
-        if self._background_tasks:
-            await asyncio.gather(*self._background_tasks, return_exceptions=True)
-        self._background_tasks.clear()
         if self._http_session:
             await self._http_session.close()
             self._http_session = None
