@@ -19,6 +19,8 @@ What changed in each release of the `praisonai` npm package.
   while `clear()` runs no longer comes back after a restart, and a failed `fromJSON()` keeps the old
   entries. A `clear()` or `fromJSON()` asked for after an `add()` or `update()` wins over it.
   If the disk reports a failure after a whole record reached the file, that record is there after a restart.
+  `get(id)` and `getVersions(id)` wait for an `update()` of that entry; `getAll()` and `search()` show the old
+  text until it is saved.
 
 ## 1.15.0 (December 2026)
 
