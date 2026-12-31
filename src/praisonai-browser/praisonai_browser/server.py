@@ -42,6 +42,34 @@ def _port_in_use(host: str, port: int) -> bool:
 # What this bridge speaks, and what an extension must handle to run a goal.
 BRIDGE_PROTOCOL = 1
 REQUIRED_COMMANDS = ("start_automation",)
+_CHROME_EXTENSION_ORIGIN_REGEX = r"chrome-extension://[a-z0-9]{32}$"
+
+
+def _resolve_cors_policy():
+    """Return ``(allowed_origins, origin_regex)`` from environment configuration.
+
+    When ``BROWSER_CORS_ORIGINS`` is explicitly set, only the configured origins
+    are permitted and no extension wildcard regex is attached.
+    """
+    raw_origins = os.getenv("BROWSER_CORS_ORIGINS")
+    if raw_origins is not None and raw_origins.strip():
+        cors_origins = [
+            origin.strip()
+            for origin in raw_origins.split(",")
+            if origin.strip() and origin.strip() != "*"
+        ]
+        return cors_origins, None
+
+    if os.getenv("ENVIRONMENT") == "production":
+        cors_origins = []
+    else:
+        cors_origins = [
+            "http://localhost:3000",  # Development frontend
+            "http://localhost:8000",  # Local development
+            "http://127.0.0.1:3000",  # Local development
+            "http://127.0.0.1:8000",  # Local development
+        ]
+    return cors_origins, _CHROME_EXTENSION_ORIGIN_REGEX
 
 
 @dataclass
@@ -108,8 +136,8 @@ class BrowserServer:
                 )
                 host = "127.0.0.1"
 
-        # Remote mode is token-gated: clients off loopback must send ?token=
-        # or ``Authorization: Bearer`` (an Origin header can be forged).
+        # Token authentication applies whenever PRAISONAI_BROWSER_TOKEN is
+        # configured, and is required for non-loopback binds.
         from praisonaiagents.agent.launch_security import require_bind_token
 
         self._token = require_bind_token(
@@ -148,34 +176,14 @@ class BrowserServer:
             version="1.0.0",
         )
         
-        # Configure CORS origins based on environment
-        cors_origins = os.getenv("BROWSER_CORS_ORIGINS", "").split(",")
-        cors_origins = [origin.strip() for origin in cors_origins if origin.strip() and origin.strip() != "*"]
-        
-        # Default secure origins if none specified
-        if not cors_origins:
-            # Environment-specific defaults for security
-            if os.getenv("ENVIRONMENT") == "production":
-                # In production, require explicit configuration
-                cors_origins = []
-            else:
-                # Development defaults - restrict to local origins
-                cors_origins = [
-                    "http://localhost:3000",  # Development frontend
-                    "http://localhost:8000",  # Local development
-                    "http://127.0.0.1:3000",  # Local development
-                    "http://127.0.0.1:8000",  # Local development
-                ]
-        
-        # Enable CORS for extension with secure origins.
-        # allow_origin_regex enables Chrome extension support since extension IDs
-        # (chrome-extension://<32-char-id>) cannot be listed as exact strings
-        # and the glob pattern chrome-extension://* is NOT supported by CORSMiddleware.
-        # Set BROWSER_CORS_ORIGINS to restrict to a specific extension ID.
+        cors_origins, origin_regex = _resolve_cors_policy()
+
+        # Enable CORS for configured origins; attach the extension regex only
+        # when BROWSER_CORS_ORIGINS is not explicitly configured.
         app.add_middleware(
             CORSMiddleware,
             allow_origins=cors_origins,
-            allow_origin_regex=r"chrome-extension://[a-z0-9]{32}$",
+            allow_origin_regex=origin_regex,
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type", "Origin", "Accept"],
@@ -219,26 +227,16 @@ class BrowserServer:
         import re
         
         # Use same CORS origins configuration for WebSocket validation
-        cors_origins = os.getenv("BROWSER_CORS_ORIGINS", "").split(",")
-        cors_origins = [origin.strip() for origin in cors_origins if origin.strip() and origin.strip() != "*"]
-        
-        if not cors_origins:
-            if os.getenv("ENVIRONMENT") == "production":
-                cors_origins = []
-            else:
-                cors_origins = [
-                    "http://localhost:3000", "http://localhost:8000",
-                    "http://127.0.0.1:3000", "http://127.0.0.1:8000"
-                ]
-        
+        cors_origins, origin_regex = _resolve_cors_policy()
+
         client_ip = websocket.client.host if websocket.client else None
-        if self._token and client_ip not in ("127.0.0.1", "localhost", "::1"):
+        if self._token:
             from praisonaiagents.agent.launch_security import token_matches
 
             auth = websocket.headers.get("authorization", "")
             supplied = websocket.query_params.get("token") or (auth[7:] if auth.startswith("Bearer ") else None)
             if not token_matches(supplied, self._token):
-                logger.warning(f"[SECURITY] Rejecting remote WebSocket without token from {client_ip}")
+                logger.warning(f"[SECURITY] Rejecting WebSocket without valid token from {client_ip}")
                 await websocket.close(code=1008)
                 return
 
@@ -258,16 +256,9 @@ class BrowserServer:
             is_cli = True
             logger.debug(f"[SECURITY] Allowing missing Origin from localhost {client_host}")
         else:
-            import urllib.parse
-            parsed_origin = urllib.parse.urlparse(origin)
-            is_allowed = False
-            
-            # Check exact origin matches
-            if origin in cors_origins:
-                is_allowed = True
-            # Check chrome extension regex pattern (same as CORS middleware)
-            elif parsed_origin.scheme == "chrome-extension" and re.match(r"chrome-extension://[a-z0-9]{32}$", origin):
-                is_allowed = True
+            is_allowed = origin in cors_origins or (
+                origin_regex is not None and bool(re.fullmatch(origin_regex, origin))
+            )
             
             if not is_allowed:
                 logger.warning(f"[SECURITY] Rejecting WebSocket with invalid Origin: {origin}")
