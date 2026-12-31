@@ -893,9 +893,9 @@ def _build_mcp_tools(
             name = _tool_name(tool)
             if name in taken:
                 tool = _rename_mcp_tool(tool, server_name, taken)
-                handler.print_status(
+                typer.echo(  # stderr: stdout may be JSON or piped
                     f"MCP tool {name} of server {server_name} is offered as {tool.__name__}, "
-                    "because the name is in use", "info"
+                    "because the name is in use", err=True
                 )
             try:
                 tool._offered_by_server = server_name  # for _rename_clashing_mcp_tools
@@ -2199,6 +2199,8 @@ def run_main(
             )
         approval = "plan"
 
+    if mcp_env and not mcp:
+        raise typer.BadParameter("--mcp-env sets the environment of the --mcp server; give --mcp too")
     if mcp and (profile or profile_deep):
         raise typer.BadParameter("--mcp cannot be combined with --profile or --profile-deep")
     if mcp and (agent or (not command and (not target or _is_yaml_file(target)))):

@@ -567,9 +567,11 @@ class ConfigResolver:
             # Servers saved by `praisonai mcp add`. An entry of the same name in
             # the user's YAML wins; one in the managed defaults does not.
             declared = (global_config or {}).get("mcp")
-            saved = self._load_saved_mcp_servers(declared.get("servers") if isinstance(declared, dict) else None)
+            saved = None if "global" in self._skip else self._load_saved_mcp_servers(
+                declared.get("servers") if isinstance(declared, dict) else None)
             if saved:
-                servers = config.mcp.get("servers") or {}
+                servers = config.mcp.get("servers")
+                servers = servers if isinstance(servers, dict) else {}
                 config.mcp = {**config.mcp, "servers": {**servers, **saved["mcp"]["servers"]}}
                 config.sources.append(f"global:{saved['_source']}")
 
@@ -1075,7 +1077,8 @@ class ConfigResolver:
             # Layer 3: global user config, over the servers of `praisonai mcp add`.
             global_config = self._load_global_config()
             declared = (global_config or {}).get("mcp")
-            saved = self._load_saved_mcp_servers(declared.get("servers") if isinstance(declared, dict) else None)
+            saved = None if "global" in self._skip else self._load_saved_mcp_servers(
+                declared.get("servers") if isinstance(declared, dict) else None)
             if saved:
                 _record("global", saved["_source"], {"mcp": saved["mcp"]})
             if global_config:

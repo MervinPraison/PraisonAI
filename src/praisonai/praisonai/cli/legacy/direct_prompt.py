@@ -983,12 +983,13 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
             # available — not just the first stdio server.
             mcp_command = getattr(self.args, 'mcp', None)
             mcp_servers = getattr(self.args, 'mcp_servers', None) or []
-            if mcp_servers and not getattr(self.args, 'no_tools', False):
-                # The default tools loaded above already hold the tools of these
-                # servers; connecting again would register them twice.
-                from praisonai_code.cli.features.interactive_tools import configured_mcp_servers
-                connected = configured_mcp_servers()
-                mcp_servers = [server for server in mcp_servers if server not in connected]
+            if mcp_servers:
+                # The default tools loaded above may hold the tools of these
+                # servers already; connecting again would register them twice.
+                connected = {getattr(tool, '_offered_by_server', None)
+                             for tool in agent_config.get('tools') or []}
+                mcp_servers = [server for server in mcp_servers
+                               if str(server.get('name') or 'mcp') not in connected]
             if isinstance(agent_config.get('tools'), list):
                 # --tools and --toolset were added after the default tools had been named.
                 from ..commands.run import _rename_clashing_mcp_tools

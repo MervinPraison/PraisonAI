@@ -68,7 +68,8 @@ def test_built_in_tool_keeps_its_name(servers, capsys):
     assert tools[0].get_schema()["function"]["name"] == "my_files_read_file"
     assert tools[0]() == "read_file of files"
     assert read_file.__name__ == "read_file"
-    assert "my_files_read_file" in capsys.readouterr().out.replace("\n", "")
+    printed = capsys.readouterr()
+    assert "my_files_read_file" in printed.err and printed.out == ""
 
 
 def test_command_without_a_name_uses_mcp_as_prefix(servers):
@@ -206,3 +207,10 @@ def test_tools_added_later_take_the_name_from_a_server(servers):
     tools.append(read_file)
     run_module._rename_clashing_mcp_tools(tools)
     assert _names(tools) == ["files_read_file", "count", "read_file"]
+
+
+def test_mcp_env_without_a_server_command_is_refused():
+    from typer.testing import CliRunner
+
+    result = CliRunner().invoke(run_module.app, ["--mcp-env", "A=1", "hi"])
+    assert result.exit_code == 2 and "--mcp" in result.output
