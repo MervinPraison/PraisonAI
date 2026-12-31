@@ -1,5 +1,7 @@
 """An MCP tool with a name that is in use is offered as ``<server>_<tool>``."""
 
+import re
+
 import pytest
 
 from praisonai_code.cli.commands import run as run_module
@@ -213,4 +215,5 @@ def test_mcp_env_without_a_server_command_is_refused():
     from typer.testing import CliRunner
 
     result = CliRunner().invoke(run_module.app, ["--mcp-env", "A=1", "hi"])
-    assert result.exit_code == 2 and "--mcp" in result.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)  # CI colours the options
+    assert result.exit_code == 2 and "--mcp" in plain
