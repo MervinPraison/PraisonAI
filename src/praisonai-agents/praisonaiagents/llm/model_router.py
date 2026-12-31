@@ -37,6 +37,8 @@ class ModelProfile:
     context_window: int
     supports_tools: bool = True
     supports_streaming: bool = True
+    # False keeps a retiring model known (cost, profile) but never auto-selected.
+    auto_select: bool = True
 
 class _ModelSelectionError(ValueError, PraisonAIError):
     """No configured profile supports a requested route."""
@@ -72,7 +74,8 @@ class ModelRouter:
             cost_per_1k_tokens=0.000375,  # Average of $0.00015 input, $0.0006 output
             strengths=["speed", "cost-effective", "basic-reasoning"],
             capabilities=["text", "function-calling"],
-            context_window=128000
+            context_window=128000,
+            auto_select=False
         ),
         ModelProfile(
             name="gemini/gemini-3.5-flash-lite",
@@ -94,9 +97,9 @@ class ModelRouter:
         ),
         
         # Mid-tier models for moderate complexity
-        # gpt-4o and gpt-4o-mini stay listed until OpenAI retires them on 2027-01-14.
-        # Selection never prefers them: gpt-6.2-sol and gpt-6-luna come first, cost
-        # less and cover the same tiers.
+        # gpt-4o and gpt-4o-mini stay listed with auto_select=False until OpenAI
+        # retires them on 2027-01-14, so explicit callers still resolve cost/profile
+        # while automatic selection and failover never route to them.
         ModelProfile(
             name="gpt-6.2-sol",
             provider="openai",
@@ -113,7 +116,8 @@ class ModelRouter:
             cost_per_1k_tokens=0.00625,  # Average of $0.0025 input, $0.01 output
             strengths=["reasoning", "code-generation", "general-purpose"],
             capabilities=["text", "vision", "function-calling"],
-            context_window=128000
+            context_window=128000,
+            auto_select=False
         ),
         ModelProfile(
             name="claude-sonnet-5-5",
@@ -303,6 +307,7 @@ class ModelRouter:
         budget_conscious: bool = True,
         *,
         allowed_models: Optional[List[str]] = None,
+        auto_select_only: Optional[bool] = None,
     ) -> str:
         """Select among declared profiles when RouterAgent limits the model pool."""
         # Analyze task complexity
@@ -315,6 +320,10 @@ class ModelRouter:
                 profile = self.get_model_info(name)
                 if profile is not None:
                     allowed_profiles.append(profile)
+            if auto_select_only:
+                auto_profiles = [m for m in allowed_profiles if m.auto_select]
+                if auto_profiles:
+                    allowed_profiles = auto_profiles
             tier_matches = [
                 m for m in allowed_profiles
                 if m.complexity_range[0].value <= complexity.value <= m.complexity_range[1].value
@@ -349,6 +358,8 @@ class ModelRouter:
         else:
             # Get candidate models for this complexity level
             candidates = self._models_by_complexity.get(complexity, [])
+            if auto_select_only is not False and any(m.auto_select for m in self.models):
+                candidates = [m for m in candidates if m.auto_select]
 
             if not candidates:
                 logger.warning(f"No models found for complexity {complexity}, using default")

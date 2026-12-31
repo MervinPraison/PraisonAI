@@ -64,6 +64,7 @@ class RouterAgent(Agent):
         self.routing_strategy = routing_strategy
 
         # Process models configuration
+        self._explicit_models = bool(models)
         self.available_models = self._process_models_config(
             models, has_own_endpoint=bool(kwargs.get('base_url') or kwargs.get('api_key')),
             subscription_model=self._subscription_model(kwargs.get('auth'), primary_model),
@@ -73,13 +74,17 @@ class RouterAgent(Agent):
         if primary_model:
             kwargs['llm'] = primary_model
         elif self.available_models:
-            # Use the most cost-effective model as default
-            cheapest_model = min(
-                self.available_models.keys(),
-                key=lambda m: self.model_router.get_model_info(m).cost_per_1k_tokens
-                if self.model_router.get_model_info(m) else float('inf')
-            )
-            kwargs['llm'] = cheapest_model
+            # Use the most cost-effective model as default, preferring auto-selectable models
+            def _default_rank(name: str) -> tuple:
+                info = self.model_router.get_model_info(name)
+                if info is None:
+                    return (1, float('inf'))
+                return (
+                    0 if self._explicit_models or info.auto_select else 1,
+                    info.cost_per_1k_tokens,
+                )
+
+            kwargs['llm'] = min(self.available_models.keys(), key=_default_rank)
 
         named_model = None if kwargs.get('auth') else os.getenv('OPENAI_MODEL_NAME')
         if fallback_model:
@@ -395,7 +400,10 @@ class RouterAgent(Agent):
                     # A single explicit model needs no profile to rank it.
                     return model
             selected_model = self.model_router._select_model(
-                task_description, allowed_models=configured_models, **selection
+                task_description,
+                allowed_models=configured_models,
+                auto_select_only=not self._explicit_models,
+                **selection,
             )
         else:
             selected_model = select_model(task_description=task_description, **selection)
