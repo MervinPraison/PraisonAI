@@ -482,7 +482,7 @@ class ChromaMemoryAdapter:
             # The legacy collection can contain per-call overrides or unknown models.
             model_filter = {_CHROMA_RECORD_MODEL: self._embedding_model_for_call(options)}
             where = {"$and": [where, model_filter]} if where else model_filter
-        return self._search_vectors(query, limit, options, where=where)
+        return self._search_vectors(query, limit, options, where=where, use_cache=False)
 
     _QUERY_EMBEDDING_CACHE_MAXSIZE = 64
 
@@ -505,7 +505,8 @@ class ChromaMemoryAdapter:
         from praisonaiagents.embedding import embedding
 
         result = embedding(query, model=embedding_model)
-        query_embedding = result.embeddings[0] if result.embeddings else None
+        raw_embedding = result.embeddings[0] if result.embeddings else None
+        query_embedding = raw_embedding if raw_embedding else None
         if query_embedding is not None and cache_key is not None:
             stored = list(query_embedding)
             with lock:
@@ -516,9 +517,16 @@ class ChromaMemoryAdapter:
             return list(stored)
         return query_embedding
 
-    def _search_vectors(self, query, limit, options, where=None):
+    def _search_vectors(self, query, limit, options, where=None, *, use_cache: bool = True):
         embedding_model = self._embedding_model_for_call(options)
-        query_embedding = self._get_cached_query_embedding(query, embedding_model)
+        if use_cache:
+            query_embedding = self._get_cached_query_embedding(query, embedding_model)
+        else:
+            from praisonaiagents.embedding import embedding
+
+            result = embedding(query, model=embedding_model)
+            raw_embedding = result.embeddings[0] if result.embeddings else None
+            query_embedding = raw_embedding if raw_embedding else None
         
         if query_embedding is None:
             return []

@@ -709,7 +709,8 @@ class Memory(MemoryCoreMixin):
         try:
             from praisonaiagents.embedding import embedding
             result = embedding(text, model=model)
-            vec = result.embeddings[0] if result.embeddings else None
+            raw_vec = result.embeddings[0] if result.embeddings else None
+            vec = raw_vec if raw_vec else None
             if vec is not None and cache_key is not None:
                 stored = list(vec)
                 with lock:

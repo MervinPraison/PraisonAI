@@ -5,7 +5,6 @@ import asyncio
 import contextvars
 import importlib
 import threading
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,12 +15,22 @@ from praisonaiagents.memory.adapters.factories import ChromaMemoryAdapter
 from praisonaiagents.memory.memory import Memory
 
 
-class _BlockingMemory:
-    """Memory stub whose context lookup blocks like a remote embedding call."""
+@pytest.fixture(autouse=True)
+def _isolate_agent_env(tmp_path, monkeypatch):
+    """Keep Agent tests independent of ambient API keys or user config."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
 
-    def __init__(self, delay: float = 0.18, ctx_var: contextvars.ContextVar | None = None):
-        self.delay = delay
+
+class _GatedBlockingMemory:
+    """Memory stub that blocks on a threading.Event until released by the event loop."""
+
+    def __init__(self, ctx_var: contextvars.ContextVar | None = None):
         self.ctx_var = ctx_var
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.released_cleanly = False
         self.call_threads: list[int] = []
         self.observed_ctx: list[str | None] = []
 
@@ -29,36 +38,32 @@ class _BlockingMemory:
         self.call_threads.append(threading.get_ident())
         if self.ctx_var is not None:
             self.observed_ctx.append(self.ctx_var.get())
-        time.sleep(self.delay)
+        self.entered.set()
+        self.released_cleanly = self.release.wait(timeout=2.0)
         return {"stable_prefix": f"remembered:{task_descr}", "cache_boundary": ""}
 
     def build_context_for_task(self, task_descr: str, **kwargs) -> str:
         return self.build_cache_optimized_context(task_descr, **kwargs)["stable_prefix"]
 
 
-async def _measure_loop_stall(coro):
-    """Run *coro* while a 10ms heartbeat measures the longest event-loop stall."""
-    done = False
-    max_gap = 0.0
-    ticks = 0
+async def _run_with_loop_gate(coro, mem: _GatedBlockingMemory):
+    """Run *coro* and prove a concurrent loop coroutine executes while memory is blocked."""
+    released_by_loop = False
 
-    async def _heartbeat():
-        nonlocal max_gap, ticks
-        last = time.perf_counter()
-        while not done:
-            await asyncio.sleep(0.01)
-            now = time.perf_counter()
-            max_gap = max(max_gap, now - last)
-            last = now
-            ticks += 1
+    async def _unblock_when_entered():
+        nonlocal released_by_loop
+        while not mem.entered.is_set():
+            await asyncio.sleep(0.005)
+        released_by_loop = True
+        mem.release.set()
 
-    hb = asyncio.create_task(_heartbeat())
+    unblocker = asyncio.create_task(_unblock_when_entered())
     try:
         result = await coro
     finally:
-        done = True
-        await hb
-    return result, max_gap, ticks
+        mem.release.set()
+        await unblocker
+    return result, released_by_loop
 
 
 @pytest.mark.asyncio
@@ -66,7 +71,7 @@ async def test_achat_openai_route_offloads_memory_build_messages(monkeypatch):
     """_build_messages runs in a worker thread when memory is enabled on OpenAI route."""
     loop_thread = threading.get_ident()
     ctx_var: contextvars.ContextVar[str | None] = contextvars.ContextVar("req_id", default=None)
-    mem = _BlockingMemory(delay=0.18, ctx_var=ctx_var)
+    mem = _GatedBlockingMemory(ctx_var=ctx_var)
 
     agent = Agent(
         name="async-mem-openai",
@@ -89,7 +94,7 @@ async def test_achat_openai_route_offloads_memory_build_messages(monkeypatch):
 
     token = ctx_var.set("trace-openai-123")
     try:
-        result, max_gap, ticks = await _measure_loop_stall(agent.achat("hello", stream=False))
+        result, released_by_loop = await _run_with_loop_gate(agent.achat("hello", stream=False), mem)
     finally:
         ctx_var.reset(token)
 
@@ -97,8 +102,8 @@ async def test_achat_openai_route_offloads_memory_build_messages(monkeypatch):
     assert len(mem.call_threads) == 1
     assert mem.call_threads[0] != loop_thread
     assert mem.observed_ctx == ["trace-openai-123"]
-    assert ticks >= 3
-    assert max_gap < 0.12, f"event loop stalled for {max_gap:.3f}s"
+    assert released_by_loop is True
+    assert mem.released_cleanly is True
 
 
 @pytest.mark.asyncio
@@ -106,7 +111,7 @@ async def test_achat_custom_llm_route_offloads_memory_system_prompt(monkeypatch)
     """_build_system_prompt runs in a worker thread when memory is enabled on custom LLM route."""
     loop_thread = threading.get_ident()
     ctx_var: contextvars.ContextVar[str | None] = contextvars.ContextVar("req_id", default=None)
-    mem = _BlockingMemory(delay=0.18, ctx_var=ctx_var)
+    mem = _GatedBlockingMemory(ctx_var=ctx_var)
 
     agent = Agent(
         name="async-mem-custom",
@@ -126,7 +131,7 @@ async def test_achat_custom_llm_route_offloads_memory_system_prompt(monkeypatch)
 
     token = ctx_var.set("trace-custom-456")
     try:
-        result, max_gap, ticks = await _measure_loop_stall(agent.achat("hello"))
+        result, released_by_loop = await _run_with_loop_gate(agent.achat("hello"), mem)
     finally:
         ctx_var.reset(token)
 
@@ -134,8 +139,8 @@ async def test_achat_custom_llm_route_offloads_memory_system_prompt(monkeypatch)
     assert len(mem.call_threads) == 1
     assert mem.call_threads[0] != loop_thread
     assert mem.observed_ctx == ["trace-custom-456"]
-    assert ticks >= 3
-    assert max_gap < 0.12, f"event loop stalled for {max_gap:.3f}s"
+    assert released_by_loop is True
+    assert mem.released_cleanly is True
 
 
 @pytest.mark.asyncio
@@ -222,17 +227,18 @@ def test_chroma_adapter_reuses_query_embedding_across_context_searches_and_turns
     assert len(embed_calls) == 2
 
 
-def test_legacy_rag_chroma_reuses_query_embedding_and_does_not_cache_failures(monkeypatch):
-    """Legacy use_rag chroma_col path also deduplicates query embeddings and retries failures."""
+def test_legacy_rag_chroma_reuses_query_embedding_and_does_not_cache_failures_or_empty_vectors(monkeypatch):
+    """Legacy use_rag chroma_col path deduplicates query embeddings and never caches [] or None."""
     embed_calls: list[tuple[str, str | None]] = []
-    fail_once = {"flag": True}
+    responses = [
+        SimpleNamespace(embeddings=[]),
+        SimpleNamespace(embeddings=[[]]),
+        SimpleNamespace(embeddings=[[0.5, 0.5]]),
+    ]
 
     def _fake_embedding(text, model=None, **kwargs):
         embed_calls.append((text, model))
-        if fail_once["flag"]:
-            fail_once["flag"] = False
-            return SimpleNamespace(embeddings=[])
-        return SimpleNamespace(embeddings=[[0.5, 0.5]])
+        return responses.pop(0) if responses else SimpleNamespace(embeddings=[[0.5, 0.5]])
 
     emb_mod = importlib.import_module("praisonaiagents.embedding")
     monkeypatch.setattr(emb_mod, "embedding", _fake_embedding, raising=False)
@@ -250,21 +256,27 @@ def test_legacy_rag_chroma_reuses_query_embedding_and_does_not_cache_failures(mo
     mem._uses_configured_chroma = lambda: True
     mem._emit_memory_event = lambda *a, **k: None
 
-    # First call fails (empty embeddings) -> must NOT be cached; subsequent calls succeed once and reuse.
+    # Empty outer list and zero-length inner vector must NOT be cached.
     assert mem.search_short_term("goal text") == []
-    assert len(embed_calls) == 1
-
-    ctx = mem.build_context_for_task("goal text")
-    assert "stored fact" in ctx
+    assert mem.search_short_term("goal text") == []
     assert len(embed_calls) == 2
 
+    # First valid embedding is cached across all 3 searches in build_context_for_task.
+    ctx = mem.build_context_for_task("goal text")
+    assert "stored fact" in ctx
+    assert len(embed_calls) == 3
 
-def test_query_embedding_cache_isolates_models_and_evicts_lru(monkeypatch):
-    """Cache keys include model name and evict oldest entries past maxsize."""
+
+def test_chroma_adapter_does_not_cache_empty_vector_and_evicts_lru(monkeypatch):
+    """ChromaMemoryAdapter skips zero-length vectors, isolates models, and evicts LRU."""
     embed_calls: list[tuple[str, str | None]] = []
+    empty_once = {"flag": True}
 
     def _fake_embedding(text, model=None, **kwargs):
         embed_calls.append((text, model))
+        if empty_once["flag"]:
+            empty_once["flag"] = False
+            return SimpleNamespace(embeddings=[[]])
         return SimpleNamespace(embeddings=[[1.0, 2.0] if model == "m1" else [3.0, 4.0]])
 
     emb_mod = importlib.import_module("praisonaiagents.embedding")
@@ -275,21 +287,25 @@ def test_query_embedding_cache_isolates_models_and_evicts_lru(monkeypatch):
     adapter.configured_embedding_model = None
     adapter._QUERY_EMBEDDING_CACHE_MAXSIZE = 2
 
-    # Same text under two models -> two separate cache entries.
+    # Zero-length vector returns None and is NOT cached.
+    assert adapter._get_cached_query_embedding("same", "m1") is None
+    assert len(embed_calls) == 1
+
+    # Next call retries and caches properly under two distinct model keys.
     v1 = adapter._get_cached_query_embedding("same", "m1")
     v2 = adapter._get_cached_query_embedding("same", "m2")
     assert v1 == [1.0, 2.0] and v2 == [3.0, 4.0]
-    assert len(embed_calls) == 2
+    assert len(embed_calls) == 3
 
     # Returning a copy prevents callers from mutating cached entries.
     v1.append(999.0)
     assert adapter._get_cached_query_embedding("same", "m1") == [1.0, 2.0]
-    assert len(embed_calls) == 2
+    assert len(embed_calls) == 3
 
     # Inserting a third entry evicts the least-recently-used ("same", "m2").
     adapter._get_cached_query_embedding("other", "m1")
-    assert len(embed_calls) == 3
-    adapter._get_cached_query_embedding("same", "m1")  # still cached
-    assert len(embed_calls) == 3
-    adapter._get_cached_query_embedding("same", "m2")  # evicted -> re-embedded
     assert len(embed_calls) == 4
+    adapter._get_cached_query_embedding("same", "m1")  # still cached
+    assert len(embed_calls) == 4
+    adapter._get_cached_query_embedding("same", "m2")  # evicted -> re-embedded
+    assert len(embed_calls) == 5
