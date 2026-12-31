@@ -66,3 +66,5 @@ def test_a_map_stays_open_where_asked():
     given = Counts.model_json_schema()
     assert strict_schema(given)["properties"]["by_name"]["additionalProperties"] is False
     assert strict_schema(given, close_maps=False)["properties"]["by_name"]["additionalProperties"] == {"type": "integer"}
+    anything = {"type": "object", "additionalProperties": {}}
+    assert strict_schema(anything, close_maps=False)["additionalProperties"] == {}

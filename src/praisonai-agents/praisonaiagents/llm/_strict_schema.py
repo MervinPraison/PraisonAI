@@ -18,7 +18,7 @@ def _close_objects(schema: Any, close_maps: bool) -> None:
     if not isinstance(schema, dict):
         return
     if schema.get("type") == "object":
-        if close_maps or not schema.get("additionalProperties"):
+        if close_maps or schema.get("additionalProperties") in (None, False):
             schema["additionalProperties"] = False
         if "properties" in schema:
             schema["required"] = list(schema["properties"])

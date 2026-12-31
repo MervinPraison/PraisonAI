@@ -58,7 +58,7 @@ ANSWER = [_chunk("It "), _chunk("is "), _chunk("done.", finish="stop")]
 def test_every_round_is_streamed_with_the_schema(monkeypatch):
     pieces, requests, ran, error = _run(monkeypatch, CALL_1, CALL_2, ANSWER, output_pydantic=Out)
     assert error is None
-    assert pieces == ["Let me check. ", "It ", "is ", "done."]
+    assert pieces == ["It is done."]  # a typed answer is the last reply alone
     assert ran == [{"n": 1}, {"n": 2}]
     assert [r["stream"] for r in requests] == [True, True, True]
     assert all(r["response_format"]["json_schema"]["name"] == "Out" for r in requests)
@@ -212,3 +212,12 @@ def test_a_truncated_streamed_follow_up_continues_as_prose(monkeypatch):
     assert ran == [{"n": 1}]
     assert pieces == ["first ", "second"]
     assert len(requests) == 3
+
+
+def test_a_typed_stream_does_not_yield_the_draft_beside_a_tool_call(monkeypatch):
+    """Seen with gpt-6-luna: the reply that calls the tool holds a first guess at the JSON."""
+    draft = [_chunk('{"answer":"?"}'), _chunk(call=1)]
+    final = [_chunk('{"answer":'), _chunk('"17"}', finish="stop")]
+    pieces, _, ran, error = _run(monkeypatch, draft, draft, final, output_pydantic=Out)
+    assert error is None and len(ran) == 2
+    assert "".join(pieces) == '{"answer":"17"}'

@@ -89,3 +89,25 @@ def test_iter_stream_sends_the_schema(agent, monkeypatch, schema):
     requests.clear()
     assert "".join(agent.iter_stream("Where?"))
     assert all("response_format" not in r for r in requests)
+
+
+def test_a_typed_stream_yields_only_the_answer_after_the_tools(agent, monkeypatch):
+    """gpt-6-luna writes a first guess at the JSON beside its tool call: two JSON texts in one answer are invalid."""
+    from types import SimpleNamespace as NS
+
+    def chunk(content=None, call=False, finish=None):
+        calls = [NS(index=0, id="c1", type="function", function=NS(name="lookup", arguments="{}"))] if call else None
+        return NS(choices=[NS(delta=NS(content=content, tool_calls=calls), finish_reason=finish)], usage=None)
+
+    draft = [chunk('{"city": "?"}'), chunk(call=True), chunk(finish="tool_calls")]
+    replies = [draft, draft, [chunk('{"city": '), chunk('"Rome"}'), chunk(finish="stop")]]
+    monkeypatch.setattr(agent._openai_client.sync_client.chat.completions, "create", lambda **p: iter(replies.pop(0)))
+
+    def lookup() -> str:
+        """Look it up."""
+        return "Rome"
+
+    agent.tools = [lookup]
+    assert "".join(agent.iter_stream("Where?", output_pydantic=Out)) == '{"city": "Rome"}'
+    replies[:] = [draft, [chunk("Rome"), chunk(finish="stop")]]
+    assert "".join(agent.iter_stream("Where?")) == '{"city": "?"}Rome'  # untyped text still streams as it comes
