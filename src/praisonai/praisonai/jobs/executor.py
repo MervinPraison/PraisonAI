@@ -331,6 +331,10 @@ class JobExecutor:
                 await self.store.save(job)
                 await self._notify_progress(job)
                 logger.warning(f"Job timed out: {job.id}")
+
+                # A timed-out job has failed: send its webhook as for any failure
+                if job.webhook_url:
+                    await self._send_webhook(job)
                 
             except asyncio.CancelledError:
                 if job.status != JobStatus.CANCELLED:
