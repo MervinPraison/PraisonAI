@@ -77,9 +77,12 @@ def test_late_tool_result_goes_to_the_copy(make_agent):
     agent = make_agent("litellm")
     agent.chat("first")
     clone = copy.deepcopy(agent)
-    clone._llm_instance._agent_history_append({"role": "user", "content": "late"})
+    for who in (agent, clone):
+        who.chat_history.append({"role": "tool", "tool_call_id": "c1", "content": "pending"})
+    clone._llm_instance._agent_history_append(
+        {"role": "tool", "tool_call_id": "c1", "content": "late"}, "pending")
     assert clone.chat_history[-1]["content"] == "late"
-    assert agent.chat_history[-1]["content"] != "late"
+    assert agent.chat_history[-1]["content"] == "pending"
 
 
 @pytest.mark.parametrize("route", ["openai", "litellm"])
