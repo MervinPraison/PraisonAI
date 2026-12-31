@@ -47,7 +47,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 ### `Agent.__init__`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:702`
-- TypeScript: `src/praisonai-ts/src/agent/options.ts:39` (ctor `src/praisonai-ts/src/agent/simple.ts:708`)
+- TypeScript: `src/praisonai-ts/src/agent/options.ts:39` (ctor `src/praisonai-ts/src/agent/simple.ts:709`)
 - Counts: 42 python params: 30 exact, 8 camelCase, 2 alias, 2 flattened, 0 missing; 7 mismatches; 7 waived; 20 TS-only of 69
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -210,7 +210,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 ### `Agent.start`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1299`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:1849`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:1850`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 23 TS-only of 24
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -222,7 +222,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 ### `Agent.chat`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5823`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2837`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2846`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 22
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -337,7 +337,7 @@ TS-only members: `config`?, `id`?, `parent`?, `db`?, `ttl`?
 ### `tool()`
 
 - Python: `src/praisonai-agents/praisonaiagents/tools/decorator.py:274`
-- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:64` (ctor `src/praisonai-ts/src/tools/decorator.ts:272`)
+- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:64` (ctor `src/praisonai-ts/src/tools/decorator.ts:277`)
 - Counts: 13 python params: 5 exact, 7 camelCase, 1 alias, 0 flattened, 0 missing; 3 mismatches; 3 waived; 4 TS-only of 17
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
