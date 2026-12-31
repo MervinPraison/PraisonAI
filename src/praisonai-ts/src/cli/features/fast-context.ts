@@ -163,7 +163,9 @@ export interface CacheEntry {
 export class FastContext {
   private config: FastContextConfig;
   private cache: Map<string, CacheEntry> = new Map();
+  private cacheVersion = 0;
   private sources: Map<string, ContextSource[]> = new Map();
+  private embeddings: WeakMap<ContextSource, number[]> = new WeakMap();
 
   constructor(config: FastContextConfig = {}) {
     this.config = {
@@ -190,6 +192,7 @@ export class FastContext {
       metadata
     }));
     this.sources.set(id, sources);
+    this.clearCache();
   }
 
   /**
@@ -204,6 +207,7 @@ export class FastContext {
       metadata: entry.metadata
     }));
     this.sources.set('memory', sources);
+    this.clearCache();
   }
 
   /**
@@ -214,6 +218,7 @@ export class FastContext {
   ): void {
     // Store reference for dynamic retrieval
     (this as any)._knowledgeBase = knowledge;
+    this.clearCache();
   }
 
   /**
@@ -223,9 +228,8 @@ export class FastContext {
     const startTime = Date.now();
 
     // Check cache
-    const cacheKey = this.getCacheKey(query);
     if (this.config.cacheEnabled) {
-      const cached = this.getFromCache(cacheKey);
+      const cached = this.getFromCache(query);
       if (cached) {
         return {
           ...cached.result,
@@ -236,6 +240,7 @@ export class FastContext {
     }
 
     // Gather relevant sources
+    const cacheVersion = this.cacheVersion;
     const relevantSources = await this.gatherRelevantSources(query);
 
     // Build context within token limit
@@ -249,9 +254,9 @@ export class FastContext {
       latencyMs: Date.now() - startTime
     };
 
-    // Cache result
-    if (this.config.cacheEnabled) {
-      this.addToCache(cacheKey, result);
+    // Cache result, unless the sources changed while it was built
+    if (this.config.cacheEnabled && cacheVersion === this.cacheVersion) {
+      this.addToCache(query, result);
     }
 
     return result;
@@ -286,44 +291,47 @@ export class FastContext {
       }
     }
 
-    // Score relevance if embedding provider available
-    if (this.config.embeddingProvider) {
-      await this.scoreRelevance(allSources, query);
-    } else {
-      // Simple text matching fallback
-      this.scoreRelevanceSimple(allSources, query);
-    }
+    // Score copies: a score belongs to this query, the registered sources to all
+    const scored = this.config.embeddingProvider
+      ? await this.scoreRelevance(allSources, query)
+      : this.scoreRelevanceSimple(allSources, query);
 
     // Sort by relevance
-    allSources.sort((a, b) => (b.relevance || 0) - (a.relevance || 0));
-
-    return allSources;
+    return scored.sort((a, b) => (b.relevance || 0) - (a.relevance || 0));
   }
 
   /**
    * Score relevance using embeddings
    */
-  private async scoreRelevance(sources: ContextSource[], query: string): Promise<void> {
-    if (!this.config.embeddingProvider) return;
-
-    const queryEmbedding = await this.config.embeddingProvider.embed(query);
+  private async scoreRelevance(sources: ContextSource[], query: string): Promise<ContextSource[]> {
+    const provider = this.config.embeddingProvider!;
+    const queryEmbedding = await provider.embed(query);
+    const scored: ContextSource[] = [];
 
     for (const source of sources) {
-      if (source.relevance !== undefined) continue; // Already scored
-
-      const sourceEmbedding = await this.config.embeddingProvider.embed(source.content);
-      source.relevance = cosineSimilarity(queryEmbedding, sourceEmbedding);
+      let relevance = source.relevance;
+      if (relevance === undefined) {
+        let embedding = this.embeddings.get(source);
+        if (!embedding) {
+          embedding = await provider.embed(source.content);
+          this.embeddings.set(source, embedding);
+        }
+        relevance = cosineSimilarity(queryEmbedding, embedding);
+      }
+      scored.push({ ...source, relevance });
     }
+
+    return scored;
   }
 
   /**
    * Simple text-based relevance scoring
    */
-  private scoreRelevanceSimple(sources: ContextSource[], query: string): void {
+  private scoreRelevanceSimple(sources: ContextSource[], query: string): ContextSource[] {
     const queryWords = query.toLowerCase().split(/\s+/);
 
-    for (const source of sources) {
-      if (source.relevance !== undefined) continue;
+    return sources.map((source) => {
+      if (source.relevance !== undefined) return { ...source };
 
       const contentLower = source.content.toLowerCase();
       let score = 0;
@@ -339,8 +347,8 @@ export class FastContext {
         score += 0.5;
       }
 
-      source.relevance = Math.min(score, 1);
-    }
+      return { ...source, relevance: Math.min(score, 1) };
+    });
   }
 
   /**
@@ -387,20 +395,6 @@ export class FastContext {
   }
 
   /**
-   * Get cache key for query
-   */
-  private getCacheKey(query: string): string {
-    // Simple hash
-    let hash = 0;
-    for (let i = 0; i < query.length; i++) {
-      const char = query.charCodeAt(i);
-      hash = ((hash << 5) - hash) + char;
-      hash = hash & hash;
-    }
-    return `ctx_${hash}`;
-  }
-
-  /**
    * Get from cache
    */
   private getFromCache(key: string): CacheEntry | null {
@@ -441,6 +435,7 @@ export class FastContext {
    * Clear cache
    */
   clearCache(): void {
+    this.cacheVersion++;
     this.cache.clear();
   }
 
@@ -468,6 +463,7 @@ export class FastContext {
   clearSources(): void {
     this.sources.clear();
     (this as any)._knowledgeBase = undefined;
+    this.clearCache();
   }
 }
 

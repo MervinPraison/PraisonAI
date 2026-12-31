@@ -2,6 +2,12 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+- `FastContext` scores its sources for every question. The scores of the first question were kept, so each later one
+  got the text that matched the first. Two different questions can no longer share a cached answer, and
+  registering or clearing sources drops the cached ones.
+
 ## 1.16.0 (December 2026)
 
 - Task board: a task that an agent creates while a server runs it (AgentOS, the gateway, a bot, A2A, AG-UI,
