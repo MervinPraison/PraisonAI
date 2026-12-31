@@ -5,8 +5,7 @@ Similar to search_web, this tool auto-detects available providers and uses the b
 Provider priority:
 1. Tavily Extract (TAVILY_API_KEY) - highest quality
 2. Crawl4AI (no API key needed, but requires crawl4ai package)
-3. Spider (SPIDER_API_KEY)
-4. Basic HTTP fetch (fallback, no dependencies)
+3. Basic HTTP fetch (fallback, no dependencies)
 
 Usage:
     from praisonaiagents.tools import web_crawl, crawl_web
@@ -24,40 +23,37 @@ from typing import Any, Dict, List, Optional, Union
 
 logger = get_logger(__name__)
 
+_CRAWL_PROVIDERS = ("tavily", "crawl4ai", "httpx")
+
+
+def _check_crawl_provider(name: str, *, log_refusal: bool = True) -> tuple[bool, Optional[str]]:
+    """Return ``(available, reason)`` for one known crawl provider."""
+    from importlib import util
+
+    if name == "tavily":
+        if not os.environ.get("TAVILY_API_KEY"):
+            return False, "TAVILY_API_KEY not set"
+        if util.find_spec("tavily") is None:
+            return False, "tavily-python package not installed"
+        from .web_search import _provider_refusal
+        refusal = _provider_refusal("tavily")
+        if refusal:
+            if log_refusal:
+                logger.warning(refusal)
+            return False, refusal
+        return True, None
+    if name == "crawl4ai":
+        if util.find_spec("crawl4ai") is None:
+            return False, "crawl4ai package not installed"
+        return True, None
+    if name == "httpx":
+        return True, None
+    return False, f"unknown provider {name!r}"
+
+
 def _get_available_crawl_providers() -> List[str]:
     """Get list of available crawl providers based on installed packages and API keys."""
-    providers = []
-    
-    # Check Tavily
-    if os.environ.get("TAVILY_API_KEY"):
-        try:
-            from importlib import util
-            if util.find_spec("tavily") is not None:
-                from .web_search import _provider_refusal
-                refusal = _provider_refusal("tavily")
-                if refusal:
-                    logger.warning(refusal)
-                else:
-                    providers.append("tavily")
-        except ImportError:
-            pass
-    
-    # Check Crawl4AI (no API key needed)
-    try:
-        from importlib import util
-        if util.find_spec("crawl4ai") is not None:
-            providers.append("crawl4ai")
-    except ImportError:
-        pass
-    
-    # Check Spider
-    if os.environ.get("SPIDER_API_KEY"):
-        providers.append("spider")
-    
-    # Basic HTTP fetch is always available
-    providers.append("httpx")
-    
-    return providers
+    return [name for name in _CRAWL_PROVIDERS if _check_crawl_provider(name)[0]]
 
 def _crawl_with_tavily(urls: List[str]) -> List[Dict[str, Any]]:
     """Crawl URLs using Tavily Extract."""
@@ -573,14 +569,25 @@ def web_crawl(
     
     # Get available providers
     available = _get_available_crawl_providers()
-    
-    if not available:
-        return {"error": "No crawl providers available"}
-    
-    # Use specified provider or first available
-    if provider and provider in available:
-        selected = provider
+
+    # Honor an explicitly requested provider instead of silently falling back
+    if provider is not None and str(provider).strip():
+        requested = str(provider).strip().lower()
+        if requested not in _CRAWL_PROVIDERS:
+            return {
+                "error": (
+                    f"Unknown crawl provider: {provider!r}. "
+                    f"Valid providers: {', '.join(_CRAWL_PROVIDERS)}"
+                )
+            }
+        if requested not in available:
+            _, reason = _check_crawl_provider(requested, log_refusal=False)
+            detail = f": {reason}" if reason else ""
+            return {"error": f"Crawl provider {requested!r} is not available{detail}"}
+        selected = requested
     else:
+        if not available:
+            return {"error": "No crawl providers available"}
         selected = available[0]
     
     logger.debug(f"Using crawl provider: {selected} (available: {available})")

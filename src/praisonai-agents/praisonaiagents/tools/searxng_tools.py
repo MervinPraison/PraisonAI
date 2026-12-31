@@ -11,9 +11,17 @@ results = searxng("AI news")
 
 from typing import List, Dict, Optional
 import logging
+import os
 from importlib import util
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_SEARXNG_URL = "http://localhost:32768/search"
+
+
+def _resolve_searxng_url(searxng_url: Optional[str] = None) -> str:
+    """Return explicit SearxNG URL, ``SEARXNG_URL`` env var, or the default."""
+    return (searxng_url or "").strip() or os.environ.get("SEARXNG_URL", "").strip() or DEFAULT_SEARXNG_URL
 
 def _searxng_request(url: str, query: str, max_results: int) -> List[Dict]:
     """Send one search to a URL that passed ``validate_searxng_url``."""
@@ -49,7 +57,7 @@ def searxng_search(
     Args:
         query: Search query string
         max_results: Maximum number of results to return
-        searxng_url: SearxNG instance URL (defaults to localhost:32768)
+        searxng_url: SearxNG instance URL (defaults to SEARXNG_URL env var or localhost:32768)
         
     Returns:
         List[Dict]: Search results with title, url, and snippet keys
@@ -65,8 +73,7 @@ def searxng_search(
         import httpx
         from praisonaiagents.tools.url_safety import validate_searxng_url
         
-        # Default URL for local SearxNG instance
-        url = searxng_url or "http://localhost:32768/search"
+        url = _resolve_searxng_url(searxng_url)
         if validate_searxng_url(url) is None:
             error_msg = "SearxNG URL blocked by SSRF policy"
             logger.error(error_msg)

@@ -169,5 +169,5 @@ def test_searxng_request_and_results(monkeypatch):
         "timeout": 10,
         "allowlist": url_safety.searxng_allowlist(),
     }
-    # Only web_search reads SEARXNG_URL.
-    assert seen == [("http://localhost:32768/search", request), ("http://127.0.0.1:9/search", request)]
+    # Both searxng_search and web_search honor SEARXNG_URL.
+    assert seen == [("http://127.0.0.1:9/search", request), ("http://127.0.0.1:9/search", request)]
