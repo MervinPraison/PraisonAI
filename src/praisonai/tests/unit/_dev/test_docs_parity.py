@@ -247,6 +247,114 @@ class TestMissingAndEmptyDocsRefused:
 
         _assert_sentinels_untouched(sentinels)
 
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="root bypasses chmod 000 permission checks",
+    )
+    def test_unreadable_mdx_file_raises_and_preserves_existing_outputs(self, tmp_path):
+        from praisonai._dev.parity.docs_generator import generate_docs_parity
+
+        repo = _make_parity_repo(tmp_path / "repo")
+        sentinels = _seed_existing_outputs(repo)
+        docs = _make_valid_docs(tmp_path / "docs")
+        unreadable_py = docs / "features" / "agent.mdx"
+        unreadable_ts = docs / "js" / "agent.mdx"
+
+        os.chmod(unreadable_py, 0o000)
+        try:
+            with pytest.raises(PermissionError):
+                generate_docs_parity(
+                    docs_root=docs, repo_root=repo, target="python", include_json=True
+                )
+        finally:
+            os.chmod(unreadable_py, 0o644)
+
+        os.chmod(unreadable_ts, 0o000)
+        try:
+            with pytest.raises(PermissionError):
+                generate_docs_parity(
+                    docs_root=docs, repo_root=repo, target="ts", include_json=True
+                )
+        finally:
+            os.chmod(unreadable_ts, 0o644)
+
+        _assert_sentinels_untouched(sentinels)
+
+    @pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="root bypasses chmod 000 permission checks",
+    )
+    def test_unreadable_subdir_raises_and_preserves_existing_outputs(self, tmp_path):
+        from praisonai._dev.parity.docs_generator import generate_docs_parity
+
+        repo = _make_parity_repo(tmp_path / "repo")
+        sentinels = _seed_existing_outputs(repo)
+        docs = _make_valid_docs(tmp_path / "docs")
+        (docs / "index.mdx").write_text(_substantial_mdx("Index"), encoding="utf-8")
+        nested_dir = docs / "features" / "nested"
+        nested_dir.mkdir(parents=True)
+        (nested_dir / "deep.mdx").write_text(_substantial_mdx("Deep"), encoding="utf-8")
+
+        # Unreadable nested subdirectory during os.walk traversal
+        os.chmod(nested_dir, 0o000)
+        try:
+            with pytest.raises(PermissionError):
+                generate_docs_parity(
+                    docs_root=docs, repo_root=repo, target="python", include_json=True
+                )
+        finally:
+            os.chmod(nested_dir, 0o755)
+
+        # Unreadable top-level PYTHON_DOC_DIRECTORIES entry with a readable root .mdx
+        features_dir = docs / "features"
+        os.chmod(features_dir, 0o000)
+        try:
+            with pytest.raises(PermissionError):
+                generate_docs_parity(
+                    docs_root=docs, repo_root=repo, target="python", include_json=True
+                )
+        finally:
+            os.chmod(features_dir, 0o755)
+
+        _assert_sentinels_untouched(sentinels)
+
+    def test_lone_root_mdx_with_missing_python_subdirs_raises_and_preserves_outputs(
+        self, tmp_path
+    ):
+        from praisonai._dev.parity.docs_generator import generate_docs_parity
+
+        repo = _make_parity_repo(tmp_path / "repo")
+        sentinels = _seed_existing_outputs(repo)
+        docs = tmp_path / "root-only-docs"
+        docs.mkdir()
+        (docs / "index.mdx").write_text(_substantial_mdx("Index"), encoding="utf-8")
+
+        with pytest.raises(RuntimeError, match="0 documentation topics"):
+            generate_docs_parity(
+                docs_root=docs, repo_root=repo, target="python", include_json=True
+            )
+
+        _assert_sentinels_untouched(sentinels)
+
+    def test_lone_root_mdx_with_empty_python_subdirs_raises_and_preserves_outputs(
+        self, tmp_path
+    ):
+        from praisonai._dev.parity.docs_generator import generate_docs_parity
+
+        repo = _make_parity_repo(tmp_path / "repo")
+        sentinels = _seed_existing_outputs(repo)
+        docs = tmp_path / "empty-subdirs-docs"
+        (docs / "features").mkdir(parents=True)
+        (docs / "concepts").mkdir(parents=True)
+        (docs / "index.mdx").write_text(_substantial_mdx("Index"), encoding="utf-8")
+
+        with pytest.raises(RuntimeError, match="0 documentation topics"):
+            generate_docs_parity(
+                docs_root=docs, repo_root=repo, target="python", include_json=True
+            )
+
+        _assert_sentinels_untouched(sentinels)
+
     def test_check_mode_fails_on_missing_and_empty_docs(self, tmp_path):
         from praisonai._dev.parity.docs_generator import generate_docs_parity
 

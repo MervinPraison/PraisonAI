@@ -4,6 +4,7 @@ Documentation Extractor Base Classes for PraisonAI SDK.
 Extracts documented topics from MDX files for parity tracking.
 """
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -133,11 +134,14 @@ class BaseDocsExtractor:
         Parse YAML frontmatter from an MDX file.
         
         Returns dict with title, sidebarTitle, description, icon.
+
+        Raises:
+            OSError: If ``file_path`` cannot be read.
         """
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
                 content = f.read()
-        except (IOError, UnicodeDecodeError):
+        except UnicodeDecodeError:
             return {}
         
         # Match YAML frontmatter between --- markers
@@ -193,12 +197,12 @@ class BaseDocsExtractor:
         normalized_name = self._normalize_topic_name(raw_name)
         
         # Count lines in the file
-        line_count = 0
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
                 line_count = sum(1 for _ in f)
-        except (IOError, UnicodeDecodeError):
-            pass
+        except UnicodeDecodeError:
+            with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
+                line_count = sum(1 for _ in f)
         
         return DocsTopic(
             name=normalized_name,
@@ -220,15 +224,26 @@ class BaseDocsExtractor:
             
         Returns:
             List of DocsTopic objects
+
+        Raises:
+            OSError: If ``directory`` or any subdirectory/file cannot be read.
         """
         topics = []
         
         if not directory.exists():
             return topics
-        
-        for mdx_file in directory.rglob("*.mdx"):
-            topic = self._extract_topic_from_path(mdx_file, base_path)
-            if topic:
-                topics.append(topic)
+
+        def _raise_walk_error(error: OSError) -> None:
+            raise error
+
+        for root, dirnames, filenames in os.walk(directory, onerror=_raise_walk_error):
+            dirnames.sort()
+            root_path = Path(root)
+            for filename in sorted(filenames):
+                if not filename.endswith(".mdx"):
+                    continue
+                topic = self._extract_topic_from_path(root_path / filename, base_path)
+                if topic:
+                    topics.append(topic)
         
         return topics

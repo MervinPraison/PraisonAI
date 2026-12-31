@@ -1038,7 +1038,7 @@ def main():
             copy_docs=args.copy_docs,
             update_nav=args.update_nav,
         )
-    except (FileNotFoundError, NotADirectoryError, PermissionError, RuntimeError) as exc:
+    except (OSError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
 
