@@ -5948,6 +5948,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 self.execution.resume_run_id = None
             return result
         except ToolExecutionError as exc:
+            self._record_raised_turn()
             if durable_context is not None and not exc.is_retryable:
                 durable_context.finalize("failed")
                 self.execution.resume_run_id = None
@@ -5959,6 +5960,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 self.execution.resume_run_id = None
             raise
         except Exception as exc:
+            self._record_raised_turn()
             self._call_on_error(exc)  # raised to the caller instead of returning None
             raise
         finally:
@@ -5982,6 +5984,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 if _cancel is not None:
                     _note_stopped_turn(self, _cancel)
                     _cancel.close()
+
+    def _record_raised_turn(self):
+        """A turn that ends by raising stopped with an error, unless something else already stopped it."""
+        if getattr(self, "_last_stop_reason", "completed") == "completed":
+            self._last_stop_reason = "error"
 
     def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None, turn_context=None):
         """Internal chat implementation (extracted for trace wrapping)."""
@@ -6721,6 +6728,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self.execution.resume_run_id = None
             return result
         except ToolExecutionError as exc:
+            self._record_raised_turn()
             if durable_context is not None and not exc.is_retryable:
                 await durable_context.afinalize("failed")
                 self.execution.resume_run_id = None
@@ -6732,6 +6740,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self.execution.resume_run_id = None
             raise
         except Exception as exc:
+            self._record_raised_turn()
             self._call_on_error(exc)  # raised to the caller instead of returning None
             raise
         finally:
@@ -7994,6 +8003,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 status = yield from stream
             except Exception as exc:
                 # The fallback request is a chat() turn, which has told on_error itself.
+                self._record_raised_turn()
                 if not getattr(exc, "_praisonai_stream_fallback_exhausted", False):
                     self._call_on_error(exc)
                 raise

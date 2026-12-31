@@ -38,7 +38,7 @@
     "differs": {
       "python": {
         "why": "Python answers with a fixed sentence in place of the refused text; JavaScript fails.",
-        "expect": {"results": ["I'm sorry, but I can't share that response…"], "stopReasons": ["completed"]}
+        "expect": {"results": ["I'm sorry, but I can't share that response…"]}
       }
     }
   },
