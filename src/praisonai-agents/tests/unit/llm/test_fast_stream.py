@@ -109,6 +109,8 @@ ARGS = {"model": "m", "messages": [{"role": "user", "content": "x"}], "stream": 
 
 def _outcome(chunks, error=None):
     cause = getattr(error, "__cause__", None)
+    if type(error).__module__.startswith("httpx"):  # an old SDK does not wrap it: the text is the http library's
+        return [c.model_dump() for c in chunks], (type(error).__name__,)
     return ([chunk.model_dump() for chunk in chunks],
             error and (type(error).__name__, str(error), type(cause).__name__ if cause else None))
 
