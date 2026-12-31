@@ -11,6 +11,9 @@ on:
   pull_request:
     paths:
       - '.github/workflows/openai-compat.yml'
+      - 'src/praisonai-agents/pyproject.toml'  # the oldest openai allowed
+      - 'src/praisonai-agents/praisonaiagents/llm/_fast_*.py'
+      - 'src/praisonai-agents/praisonaiagents/llm/openai_client.py'
 
 permissions:
   contents: read
@@ -67,7 +70,7 @@ jobs:
           set -euo pipefail
           python -m pytest tests/unit/llm/test_fast_llm_path.py tests/unit/llm/test_fast_responses_path.py \
             tests/unit/llm/test_fast_transport.py tests/unit/llm/test_openai_client_lifecycle.py \
-            -q --timeout=60 -rfE | tee "$RUNNER_TEMP/tests.txt"
+            -q --timeout=60 -rfEs | tee "$RUNNER_TEMP/tests.txt"
       - name: Report a failure as an issue
         if: failure() && github.event_name == 'schedule' && matrix.openai == 'newest'
         env:

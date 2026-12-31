@@ -152,6 +152,21 @@ def test_the_continue_command_names_the_skipped_packages(release):
     assert "--skip-train" in command and "--train-version" not in command
 
 
+def test_the_continue_command_names_the_packages_that_detection_skipped(release):
+    _git(release.root, "tag", "base")
+    (release.root / "src/praisonai-code/praisonai_code/new.py").write_text("x = 1\n")
+    _git(release.root, "add", ".")
+    _git(release.root, "commit", "-q", "-m", "change code")
+    _git(release.root, "push", "-q", "origin", "main")
+    hook = release.origin / "hooks/pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    code, out = release("--since", "base", "--skip-wrapper")
+    assert code == 1, out
+    command = re.search(r"continue with:\n  python scripts/publish_all.py (.*)", out)[1].split()
+    assert "--skip-train" in command and "--train-version" not in command
+
+
 def test_a_wait_that_times_out_leaves_a_clean_tree_and_the_named_command_finishes(release, scripts, monkeypatch):
     _, publish_all = scripts
 
