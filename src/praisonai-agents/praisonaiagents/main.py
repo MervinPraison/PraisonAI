@@ -418,10 +418,12 @@ def _render_interaction(
     # Task is inline (less visual weight), Response keeps panel (it's the main content)
     task_prefix = "[bold #FF9B9B]📝[/]"
     if markdown:
-        _safe_console_print(console, f"{task_prefix} {message}\n")
+        if not _answer_follows:
+            _safe_console_print(console, f"{task_prefix} {message}\n")
         _safe_console_print(console, Panel.fit(Markdown(response_content), title=response_title, border_style=PRAISON_COLORS["response"]))
     else:
-        _safe_console_print(console, f"{task_prefix} [bold {PRAISON_COLORS['task_text']}]{message}[/]\n")
+        if not _answer_follows:
+            _safe_console_print(console, f"{task_prefix} [bold {PRAISON_COLORS['task_text']}]{message}[/]\n")
         _safe_console_print(console, Panel.fit(Text(response_content, style=f"bold {PRAISON_COLORS['response_text']}"), title=response_title, border_style=PRAISON_COLORS["response"]))
 
 

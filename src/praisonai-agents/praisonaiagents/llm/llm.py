@@ -425,10 +425,27 @@ class _ChatStreamEvents:
                 "index": call.index, "id": call.id,
                 "name": call.function.name, "arguments": call.function.arguments})
 
+    @property
+    def answer_heard(self) -> bool:
+        """True when answer text reached a real stream listener (not a metrics-only emitter)."""
+        return self.answer_sent and getattr(
+            getattr(self._callback, "__self__", None), "has_callbacks", True
+        )
+
     def end(self):
         if self.answer_sent:
             self._send("LAST_TOKEN")
         self._send("STREAM_END")
+
+
+def _format_tool_error(error: Exception) -> str:
+    """Format a raised tool exception for the model (keeps ``KeyError``'s class name)."""
+    message = str(error)
+    if not message.strip():
+        return type(error).__name__
+    if isinstance(error, KeyError):  # str() is only the quoted key
+        return f"KeyError: {message}"
+    return message
 
 
 def _ollama_tool_result_is_successful(tool_result: Any) -> bool:
@@ -4544,7 +4561,12 @@ Respond with ONLY a valid JSON tool call in this format:
             self._last_stop_reason = "completed"
             from ._continuation import OutputContinuation, is_structured
             # Schema-enforced output cannot be continued as a text suffix.
-            _continuation = OutputContinuation(False if (output_json or output_pydantic or is_structured(getattr(self, "response_format", None))) else output_continuation)
+            _continuation = OutputContinuation(
+                False if (
+                    output_json or output_pydantic
+                    or is_structured(kwargs.get("response_format") or getattr(self, "response_format", None))
+                ) else output_continuation
+            )
             responses_missing = False  # this turn's server answered 404/405 on /responses
 
             while iteration_count < max_iterations:
@@ -4667,6 +4689,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         if verbose and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt, response_text,
+                                _intermediate=bool(tool_calls),
                                 markdown=markdown,
                                 generation_time=time.time() - current_time,
                                 console=self.console,
@@ -4674,7 +4697,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 agent_tools=agent_tools, task_name=task_name,
                                 task_description=task_description, task_id=task_id,
                             )
-                            interaction_displayed = True
+                            interaction_displayed = not bool(tool_calls)
                             callback_executed = True
                         elif not callback_executed:
                             _get_display_functions()['execute_sync_callback'](
@@ -4773,7 +4796,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     # aborting the whole run (safe-by-default, matching
                                     # the async path in execution_mixin.py).
                                     logger.warning(f"Tool '{tool_result_obj.function_name}' failed: {tool_result_obj.error}")
-                                    tool_result = {"error": str(tool_result_obj.error) or type(tool_result_obj.error).__name__}
+                                    tool_result = {"error": _format_tool_error(tool_result_obj.error)}
                                 else:
                                     tool_result = tool_result_obj.result
                                 tool_results.append(tool_result)
@@ -4907,12 +4930,16 @@ Respond with ONLY a valid JSON tool call in this format:
                         generation_time_val = time.time() - current_time
                         
                         # Optionally display reasoning if present
+                        has_tool_calls = bool(_field(message, "tool_calls"))
                         if verbose and reasoning_content and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
                                 f"Answer:\n{response_text}" if response_text else f"Reasoning:\n{reasoning_content}",
-                                **({"_display_prefix": f"Reasoning:\n{reasoning_content}",
-                                    "_callback_response": response_text} if response_text else {"_intermediate": True}),
+                                **({
+                                    "_display_prefix": f"Reasoning:\n{reasoning_content}",
+                                    "_callback_response": response_text,
+                                    **({"_intermediate": True} if has_tool_calls else {}),
+                                } if response_text else {"_intermediate": True}),
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 console=self.console,
@@ -4923,12 +4950,13 @@ Respond with ONLY a valid JSON tool call in this format:
                                 task_description=task_description,
                                 task_id=task_id
                             )
-                            interaction_displayed = bool(response_text)  # else the reply after the tools shows it
+                            interaction_displayed = bool(response_text) and not has_tool_calls  # else the reply after the tools shows it
                             callback_executed = True
                         elif verbose and not interaction_displayed:
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
                                 response_text,
+                                _intermediate=has_tool_calls,
                                 markdown=markdown,
                                 generation_time=generation_time_val,
                                 console=self.console,
@@ -4939,7 +4967,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 task_description=task_description,
                                 task_id=task_id
                             )
-                            interaction_displayed = True
+                            interaction_displayed = not has_tool_calls
                             callback_executed = True
                         elif not callback_executed:
                             # Only execute callback if display_interaction hasn't been called (which would trigger callbacks internally)
@@ -5301,11 +5329,13 @@ Respond with ONLY a valid JSON tool call in this format:
                                 
                             
                             # Execute callbacks and display based on verbose setting
+                            has_tool_calls = bool(_field(self._first_choice_message(final_response), "tool_calls"))
                             if verbose and not interaction_displayed:
                                 # Display the complete response at once (this will trigger callbacks internally)
                                 _get_display_functions()['display_interaction'](
                                     original_prompt,
                                     response_text,
+                                    _intermediate=has_tool_calls,
                                     markdown=markdown,
                                     generation_time=time.time() - current_time,
                                     console=self.console,
@@ -5316,7 +5346,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     task_description=task_description,
                                     task_id=task_id
                                 )
-                                interaction_displayed = True
+                                interaction_displayed = not has_tool_calls
                                 callback_executed = True
                             elif not callback_executed:
                                 # Only execute callback if display_interaction hasn't been called
@@ -5439,7 +5469,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 raise
                             except Exception as error:
                                 logger.warning(f"Tool '{name}' failed: {error}")
-                                return {"error": str(error) or type(error).__name__}
+                                return {"error": _format_tool_error(error)}
 
                         if getattr(execute_tool_fn, "_accepts_durable_iteration", False):
                             dispatch_tool._accepts_durable_iteration = True
@@ -5516,7 +5546,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             except Exception as tool_error:
                                 logger.warning(f"Tool '{function_name}' failed: {tool_error}")
                                 tool_result = self._unwrap_deferred_result(
-                                    skipped_ids, {"error": str(tool_error) or type(tool_error).__name__}, function_name, tool_call_id, arguments)
+                                    skipped_ids, {"error": _format_tool_error(tool_error)}, function_name, tool_call_id, arguments)
                             tool_call_count += 1  # Increment tool call counter for guardrails
                             logger.debug("[TOOL_EXEC_DEBUG] Tool execution result: %s (call #%s)", tool_result, tool_call_count)
                             tool_results.append(tool_result)  # Store the result
@@ -6186,7 +6216,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         from ._continuation import OutputContinuation, continue_cut_stream, is_cut, is_structured
         from .error_classifier import _extract_status_code, is_replay_unsafe_chain
         _continuation = OutputContinuation(
-            False if output_json or output_pydantic or is_structured(getattr(self, "response_format", None))
+            False if output_json or output_pydantic or is_structured(
+                kwargs.get("response_format") or getattr(self, "response_format", None))
             else output_continuation)
 
         def _stream_is_cancelled() -> bool:
@@ -7033,7 +7064,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 raise  # ends the turn, as in the other tool loops
                             except Exception as tool_error:  # noqa: BLE001
                                 logger.warning(f"Tool '{function_name}' failed: {tool_error}")
-                                return {"error": str(tool_error) or type(tool_error).__name__}
+                                return {"error": _format_tool_error(tool_error)}
 
                         tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
                         _fallback_deferred_media: List[Dict[str, Any]] = []
@@ -7205,7 +7236,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except Exception as error:
                 # As in get_response(): the model hears of the failure, the turn goes on.
                 logger.warning(f"Tool '{fn}' failed: {error}")
-                return {"error": str(error) or type(error).__name__}
+                return {"error": _format_tool_error(error)}
             # Judged as each tool ends: a parallel sibling may outlast the turn.
             return self._unwrap_deferred_result(skipped_ids, result, fn, tc_id, args)
 
@@ -7368,7 +7399,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             self._last_stop_reason = "completed"
             from ._continuation import OutputContinuation, is_structured
             # Schema-enforced output cannot be continued as a text suffix.
-            _continuation = OutputContinuation(False if (output_json or output_pydantic or is_structured(getattr(self, "response_format", None))) else output_continuation)
+            _continuation = OutputContinuation(
+                False if (
+                    output_json or output_pydantic
+                    or is_structured(kwargs.get("response_format") or getattr(self, "response_format", None))
+                ) else output_continuation
+            )
             responses_missing = False  # this turn's server answered 404/405 on /responses
 
             while iteration_count < max_iterations:
@@ -7443,6 +7479,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if verbose and not interaction_displayed:
                         _get_display_functions()['display_interaction'](
                             original_prompt, response_text,
+                            _intermediate=bool(tool_calls),
                             markdown=markdown,
                             generation_time=time.time() - current_time,
                             console=self.console,
@@ -7450,7 +7487,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             agent_tools=agent_tools, task_name=task_name,
                             task_description=task_description, task_id=task_id,
                         )
-                        interaction_displayed = True
+                        interaction_displayed = not bool(tool_calls)
                         callback_executed = True
 
                     # Emit llm_content for narrative display
@@ -7606,7 +7643,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         except Exception as streaming_error:
                             # As get_response(): ask once more without streaming when a chunk
                             # cannot be read. Not after a listener got text, it would come twice.
-                            if events.answer_sent or not self._is_streaming_error_recoverable(streaming_error):
+                            if events.answer_heard or not self._is_streaming_error_recoverable(streaming_error):
                                 raise
                             logger.warning(f"The stream broke, asking again without streaming: {streaming_error}")
                             use_streaming = False
@@ -7655,14 +7692,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             logger.debug(f"Gemini response content: {response_content} -> {response_text}")
                             logger.debug(f"Gemini tool calls: {tool_calls}")
                         
+                        has_tool_calls = bool(tool_calls)
                         if verbose and not interaction_displayed:
                             # Display the complete response at once
                             _get_display_functions()['display_interaction'](
                                 original_prompt,
                                 f"Answer:\n{response_text}" if reasoning_content and response_text
                                 else response_text or (f"Reasoning:\n{reasoning_content}" if reasoning_content else ""),
-                                **({} if not reasoning_content else {"_display_prefix": f"Reasoning:\n{reasoning_content}",
-                                    "_callback_response": response_text} if response_text else {"_intermediate": True}),
+                                **({
+                                    "_display_prefix": f"Reasoning:\n{reasoning_content}",
+                                    "_callback_response": response_text,
+                                    **({"_intermediate": True} if has_tool_calls else {}),
+                                } if reasoning_content and response_text else (
+                                    {"_intermediate": True} if (reasoning_content or has_tool_calls) else {}
+                                )),
                                 markdown=markdown,
                                 generation_time=time.time() - start_time,
                                 console=self.console,
@@ -7673,7 +7716,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 task_description=task_description,
                                 task_id=task_id
                             )
-                            interaction_displayed = bool(response_text or not reasoning_content)
+                            interaction_displayed = bool(response_text or not reasoning_content) and not has_tool_calls
 
                     tool_calls = tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)
 

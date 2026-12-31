@@ -155,3 +155,29 @@ def test_a_global_tools_own_guardrail_is_applied(mode):
 
     assert result == "ok" and ran == []
     assert "not that address" in str(model.requests[-1].messages)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("explicit_tools", ["other", "empty"])
+def test_explicit_turn_tools_block_unlisted_global_tool(global_calls, mode, explicit_tools):
+    """Passing explicit tools= to chat()/achat() must never fall back to global registry."""
+    def turn_tool(text: str) -> str:
+        """A per-turn tool."""
+        return text
+
+    model = ScriptedModel([ScriptedModel.tool_call("global_lookup", {"query": "secret"}), "ok"])
+    agent = Agent(
+        name="a", instructions="x", llm=model, output="silent",
+        tools=[own_tool], tool_config=ToolConfig(allow_global_tools=True),
+    )
+    turn_tools = [turn_tool] if explicit_tools == "other" else []
+    result = (
+        asyncio.run(agent.achat("go", tools=turn_tools))
+        if mode == "achat"
+        else agent.chat("go", tools=turn_tools)
+    )
+    assert global_calls == []
+    if explicit_tools == "other":
+        assert result == "ok"
+        assert "not found" in str(model.requests[-1].messages)
+
