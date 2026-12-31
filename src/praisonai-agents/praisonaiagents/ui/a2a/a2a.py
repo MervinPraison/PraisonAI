@@ -225,6 +225,7 @@ class A2A:
             - message/stream: Send a message and stream the response
             - tasks/get: Get task status and history
             - tasks/cancel: Cancel a running task
+            - tasks/resubscribe: Follow a running task again
             """
             try:
                 body = await request.json()
@@ -264,6 +265,8 @@ class A2A:
                 return await self._handle_message_stream(request_id, params, v1)
             elif method == "tasks/get":
                 return self._handle_tasks_get(request_id, params, v1)
+            elif method == "tasks/resubscribe":
+                return self._handle_tasks_resubscribe(request_id, params, v1)
             elif method == "tasks/cancel":
                 return self._handle_tasks_cancel(request_id, params, v1)
             elif method == "tasks/list":
@@ -442,6 +445,27 @@ class A2A:
             },
         )
     
+    def _handle_tasks_resubscribe(self, request_id, params: dict, v1: bool = False):
+        """Handle tasks/resubscribe — stream a running task from its present state."""
+        from fastapi.responses import StreamingResponse
+        from praisonaiagents.ui.a2a.streaming import subscribe_task
+        from praisonaiagents.ui.a2a.task_store import TERMINAL_STATES
+
+        task_id = params.get("id")
+        if not task_id:
+            return _jsonrpc_error(request_id, -32602, "Invalid params: 'id' required")
+        task = self.task_store.get_task(task_id)
+        if not task:
+            return _jsonrpc_error(request_id, wire.TASK_NOT_FOUND, f"Task not found: {task_id}")
+        if task.status.state in TERMINAL_STATES:
+            return _jsonrpc_error(request_id, wire.UNSUPPORTED_OPERATION, f"Task has ended: {task_id}")
+        return StreamingResponse(
+            subscribe_task(task_id, self.task_store,
+                           wire.A2AWireEncoder(request_id) if v1 else None),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
     def _handle_tasks_get(self, request_id, params: dict, v1: bool = False):
         """Handle tasks/get — return existing task."""
         from fastapi.responses import JSONResponse

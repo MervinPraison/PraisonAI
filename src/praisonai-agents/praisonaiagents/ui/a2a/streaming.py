@@ -25,6 +25,9 @@ logger = get_logger(__name__)
 
 TASK_FAILED = "The agent could not finish this task."
 
+# How often a subscriber looks at the task it follows, in seconds.
+_SUBSCRIBE_POLL = 0.1
+
 
 class A2AEventEncoder:
     """Encode A2A events for SSE streaming."""
@@ -281,6 +284,46 @@ async def stream_agent_response(
             task_store._pinned.discard(task_id)
     
     # Emit done
+    done = encoder.encode_done()
+    if done:
+        yield done
+
+
+async def subscribe_task(task_id: str, task_store, encoder=None) -> AsyncIterator[str]:
+    """
+    Follow a task that is running: its present state, then what changes, until it ends.
+
+    Args:
+        task_id: Id of a task that has not ended
+        task_store: The store that the run of the task writes to
+        encoder: Optional encoder of the events (default: A2AEventEncoder)
+
+    Yields:
+        SSE-formatted event strings
+    """
+    from praisonaiagents.ui.a2a.task_store import TERMINAL_STATES
+
+    encoder = encoder or A2AEventEncoder()
+    task = task_store.get_task(task_id)
+    state, sent = task.status.state, len(task.artifacts or [])
+    yield encoder.encode_task(task)
+    while state not in TERMINAL_STATES:
+        await asyncio.sleep(_SUBSCRIBE_POLL)
+        task = task_store.get_task(task_id)
+        if task is None:  # evicted
+            break
+        for artifact in (task.artifacts or [])[sent:]:
+            yield encoder.encode_task_artifact(TaskArtifactUpdateEvent(
+                task_id=task_id, context_id=task.context_id, artifact=artifact,
+                append=False, last_chunk=True,
+            ))
+        sent = len(task.artifacts or [])
+        if task.status.state != state:
+            state = task.status.state
+            yield encoder.encode_task_status(create_status_event(
+                task_id=task_id, state=state, context_id=task.context_id,
+                final=state in TERMINAL_STATES, message=task.status.message,
+            ))
     done = encoder.encode_done()
     if done:
         yield done

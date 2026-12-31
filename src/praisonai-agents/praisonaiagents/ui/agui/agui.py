@@ -19,6 +19,8 @@ from praisonaiagents.ui.agui.conversion import (
     agui_messages_to_praisonai,
     validate_state,
     extract_user_input,
+    earlier_messages,
+    with_context,
 )
 from praisonaiagents.ui.agui.streaming import (
     _run_failed_event,
@@ -195,8 +197,8 @@ class AGUI:
             # Convert messages
             messages = run_input.messages or []
             
-            # Extract user input
-            user_input = extract_user_input(messages)
+            # The last user message, after the context entries of the request
+            user_input = with_context(extract_user_input(messages), run_input.context)
             
             # Validate state
             session_state = validate_state(run_input.state, thread_id)
@@ -210,6 +212,11 @@ class AGUI:
             if self.agent or self.agents:
                 entity = await asyncio.to_thread(self._conversations.get, thread_id)
             if self.agent:
+                # A client that sends the whole conversation decides what was
+                # said; one that sends only the new message keeps our history.
+                history = earlier_messages(messages)
+                if history and entity is not self.agent and hasattr(entity, "_replace_chat_history"):
+                    entity._replace_chat_history(history)
                 async for event in async_stream_agent_response(
                     agent=entity,
                     user_input=user_input,
@@ -217,6 +224,7 @@ class AGUI:
                     run_id=run_id,
                     session_state=session_state,
                     messages=agui_messages_to_praisonai(messages),
+                    forwarded_props=run_input.forwarded_props,
                 ):
                     yield event
             
@@ -227,6 +235,7 @@ class AGUI:
                     thread_id=thread_id,
                     run_id=run_id,
                     session_state=session_state,
+                    forwarded_props=run_input.forwarded_props,
                 ):
                     yield event
             
