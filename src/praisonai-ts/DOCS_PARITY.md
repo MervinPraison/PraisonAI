@@ -32,7 +32,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Caching | 2 | 1 | 108 |
 | ✅ Callbacks | 3 | 1 | 205 |
 | ✅ Chat | 9 | 1 | 245 |
-| ✅ Chunking | 3 | 2 | 322 |
+| ✅ Chunking | 3 | 2 | 324 |
 | ✅ Citations | 3 | 1 | 197 |
 | ✅ Code Execution | 11 | 4 | 704 |
 | ✅ Conditions | 1 | 1 | 244 |
@@ -42,7 +42,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Database | 18 | 2 | 343 |
 | ✅ Display | 22 | 1 | 243 |
 | ✅ Embeddings | 14 | 3 | 657 |
-| ✅ Evaluation | 11 | 4 | 836 |
+| ✅ Evaluation | 11 | 4 | 838 |
 | ✅ Events | 4 | 1 | 171 |
 | ✅ Execution | 6 | 1 | 203 |
 | ✅ Failover | 5 | 1 | 143 |
@@ -61,7 +61,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Memory | 24 | 4 | 890 |
 | ✅ Middleware | 2 | 1 | 254 |
 | ✅ OCR | 7 | 1 | 199 |
-| ✅ Observability | 12 | 28 | 3529 |
+| ✅ Observability | 12 | 28 | 3530 |
 | ✅ Optimizer | 2 | 1 | 146 |
 | ✅ Output | 4 | 1 | 243 |
 | ✅ Parallel Execution | 12 | 2 | 223 |
@@ -77,7 +77,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Retrieval | 5 | 1 | 213 |
 | ✅ Routing | 1 | 1 | 306 |
 | ✅ Sandbox | 8 | 2 | 353 |
-| ✅ Scheduler | 2 | 2 | 432 |
+| ✅ Scheduler | 2 | 2 | 434 |
 | ✅ Security | 2 | 1 | 206 |
 | ✅ Sessions | 22 | 2 | 334 |
 | ✅ Skills | 10 | 2 | 332 |
@@ -87,7 +87,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Telemetry | 7 | 2 | 322 |
 | ✅ Templates | 1 | 2 | 279 |
 | ✅ Token Management | 1 | 1 | 165 |
-| ✅ Tools | 60 | 19 | 3416 |
+| ✅ Tools | 60 | 19 | 3419 |
 | ✅ Tracing | 12 | 3 | 428 |
 | ✅ Vector Store | 10 | 2 | 558 |
 | ✅ Video | 4 | 1 | 246 |

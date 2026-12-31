@@ -41,7 +41,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Evaluation | 5 | 1 | 178 |
 | ✅ Events | 3 | 1 | 163 |
 | ✅ Execution | 3 | 1 | 103 |
-| ✅ Failover | 4 | 1 | 272 |
+| ✅ Failover | 4 | 1 | 414 |
 | ✅ Files | 3 | 1 | 187 |
 | ✅ Flow | 2 | 1 | 118 |
 | ✅ Gateway | 8 | 1 | 128 |
