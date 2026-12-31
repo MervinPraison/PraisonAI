@@ -624,107 +624,29 @@ Return empty arrays if nothing is found for a category."""
     async def aprocess_conversation(
         self,
         messages: List[Dict[str, Any]],
-        llm: Optional[str] = None,
+        llm: Union[str, Callable[[str], str], None] = None,
+        extract_only: bool = False,
     ) -> Dict[str, Any]:
         """
         Async version of process_conversation.
-        
+
+        Delegates to :meth:`process_conversation` in a worker thread via
+        ``asyncio.to_thread`` so blocking LLM and store I/O do not block
+        the event loop while preserving caller context variables.
+
         Args:
             messages: Conversation messages
-            llm: Optional LLM model
-            
+            llm: Optional LLM model or callable taking a prompt and returning text
+            extract_only: If True, extract learnings without storing them
+
         Returns:
             Dictionary with extracted learnings
         """
-        if not messages:
-            return {"persona": [], "insights": [], "patterns": [], "improvements": [], "stored": {}}
-        
-        # Build conversation text
-        conversation_text = "\n".join([
-            f"{msg.get('role', 'unknown')}: {msg.get('content', '')}"
-            for msg in messages
-        ])
-        
-        extraction_prompt = f"""Analyze this conversation and extract learnings.
+        import asyncio
 
-CONVERSATION:
-{conversation_text}
-
-Extract the following (if present):
-1. USER PREFERENCES: Things the user likes, dislikes, prefers, or their style
-2. INSIGHTS: Observations about the user's domain, work, or context
-3. PATTERNS: Recurring behaviors or request patterns
-4. IMPROVEMENTS: Concrete proposals to improve future responses
-
-Return JSON:
-{{
-    "persona": ["preference 1", "preference 2"],
-    "insights": ["insight 1", "insight 2"],
-    "patterns": ["pattern 1", "pattern 2"],
-    "improvements": ["improvement 1", "improvement 2"]
-}}
-
-Only include items that are clearly evident from the conversation.
-Return empty arrays if nothing is found for a category."""
-
-        try:
-            # Lazy import to avoid circular dependency
-            from ...llm import LLM
-            import json
-            import asyncio
-            
-            model = default_auxiliary_model(llm)
-            llm_instance = LLM(model=model)
-            
-            # Run sync LLM call in executor for async compatibility
-            loop = asyncio.get_running_loop()
-            response = await loop.run_in_executor(
-                None,
-                lambda: llm_instance.get_response(
-                    prompt=extraction_prompt,
-                    output_json=True,
-                    verbose=False,
-                )
-            )
-            
-            # Parse response - handle both string and dict responses
-            if isinstance(response, str):
-                extracted = json.loads(response)
-            elif isinstance(response, dict):
-                extracted = response
-            else:
-                extracted = {"persona": [], "insights": [], "patterns": [], "improvements": []}
-            
-            stored = {"persona": 0, "insights": 0, "patterns": 0, "improvements": 0}
-            
-            for preference in extracted.get("persona", []):
-                if preference and "persona" in self._stores:
-                    self.capture_persona(preference)
-                    stored["persona"] += 1
-            
-            for insight in extracted.get("insights", []):
-                if insight and "insights" in self._stores:
-                    self.capture_insight(insight, source="auto_extraction")
-                    stored["insights"] += 1
-            
-            for pattern in extracted.get("patterns", []):
-                if pattern and "patterns" in self._stores:
-                    self.capture_pattern(pattern, pattern_type="auto_extracted")
-                    stored["patterns"] += 1
-            
-            for improvement in extracted.get("improvements", []):
-                if improvement and "improvements" in self._stores:
-                    self.capture_improvement(improvement, area="auto_extraction")
-                    stored["improvements"] += 1
-            
-            return {
-                "persona": extracted.get("persona", []),
-                "insights": extracted.get("insights", []),
-                "patterns": extracted.get("patterns", []),
-                "improvements": extracted.get("improvements", []),
-                "stored": stored,
-            }
-            
-        except Exception as e:
-            logger.warning(f"Failed to extract learnings: {e}")
-            return {"persona": [], "insights": [], "patterns": [], "improvements": [], "stored": {}, "error": str(e)}
+        return await asyncio.to_thread(
+            self.process_conversation,
+            messages,
+            llm=llm,
+            extract_only=extract_only,
+        )
