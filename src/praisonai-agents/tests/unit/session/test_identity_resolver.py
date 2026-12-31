@@ -149,6 +149,64 @@ class TestFileIdentityResolver:
         r = FileIdentityResolver(path=tmp_path / "identity.json")
         assert isinstance(r, IdentityResolverProtocol)
 
+    def test_separator_in_platform_round_trips(self, tmp_path):
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        FileIdentityResolver(path=path).link("a::b", "c", "alice")
+
+        r2 = FileIdentityResolver(path=path)
+        assert r2.resolve("a::b", "c") == "alice"
+        links = r2.links_for("alice")
+        assert [(link.platform, link.platform_user_id) for link in links] == [
+            ("a::b", "c")
+        ]
+
+    def test_separator_in_user_id_round_trips(self, tmp_path):
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        FileIdentityResolver(path=path).link("telegram", "x::y", "alice")
+
+        r2 = FileIdentityResolver(path=path)
+        assert r2.resolve("telegram", "x::y") == "alice"
+
+    def test_separator_collision_pair_both_survive(self, tmp_path):
+        """("a::b", "c") and ("a", "b::c") are distinct links."""
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        r1 = FileIdentityResolver(path=path)
+        r1.link("a::b", "c", "alice")
+        r1.link("a", "b::c", "carol")
+
+        r2 = FileIdentityResolver(path=path)
+        assert r2.resolve("a::b", "c") == "alice"
+        assert r2.resolve("a", "b::c") == "carol"
+
+    def test_legacy_separator_format_file_loads(self, tmp_path):
+        """Files written with "{platform}::{user}" keys still load."""
+        import json
+
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        path.write_text(
+            json.dumps(
+                {"links": {"telegram::12345": "alice", "discord::snowflake-1": "alice"}}
+            ),
+            encoding="utf-8",
+        )
+        r = FileIdentityResolver(path=path)
+        assert r.resolve("telegram", "12345") == "alice"
+        assert r.resolve("discord", "snowflake-1") == "alice"
+
+        # A later mutation rewrites the file; legacy links must survive it.
+        r.link("a::b", "c", "alice")
+        r2 = FileIdentityResolver(path=path)
+        assert r2.resolve("telegram", "12345") == "alice"
+        assert r2.resolve("a::b", "c") == "alice"
+
     def test_file_permissions_restricted(self, tmp_path):
         import sys
         if sys.platform.startswith("win"):

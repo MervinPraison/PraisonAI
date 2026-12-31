@@ -134,10 +134,16 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
         {
           "links": {
-            "telegram::12345": "alice",
-            "discord::snowflake-1": "alice"
+            "[\\"telegram\\",\\"12345\\"]": "alice",
+            "[\\"discord\\",\\"snowflake-1\\"]": "alice"
           }
         }
+
+    Keys are the JSON encoding of ``[platform, platform_user_id]`` so
+    either field may contain any characters (including ``::``) without
+    ambiguity or collisions. Files written by older versions, whose
+    keys were ``"{platform}::{platform_user_id}"``, still load; they
+    are rewritten in the new format on the next mutation.
     """
 
     def __init__(self, path: Optional[Path | str] = None) -> None:
@@ -151,10 +157,26 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
     @staticmethod
     def _encode_key(platform: str, platform_user_id: str) -> str:
-        return f"{platform}::{platform_user_id}"
+        # JSON list, not a separator join: a platform or user ID that
+        # itself contains "::" would otherwise decode to the wrong
+        # pair, and ("a::b", "c") would collide with ("a", "b::c").
+        return json.dumps(
+            [platform, platform_user_id], ensure_ascii=False, separators=(",", ":")
+        )
 
     @staticmethod
     def _decode_key(encoded: str) -> tuple[str, str]:
+        try:
+            parsed = json.loads(encoded)
+        except json.JSONDecodeError:
+            parsed = None
+        if (
+            isinstance(parsed, list)
+            and len(parsed) == 2
+            and all(isinstance(part, str) for part in parsed)
+        ):
+            return parsed[0], parsed[1]
+        # Legacy format "{platform}::{platform_user_id}".
         platform, _, user = encoded.partition("::")
         return platform, user
 
