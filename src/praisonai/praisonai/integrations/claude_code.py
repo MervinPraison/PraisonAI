@@ -288,6 +288,10 @@ class ClaudeCodeIntegration(BaseCLIIntegration):
         if self.disallowed_tools:
             sdk_options.disallowed_tools = self.disallowed_tools
 
+        # Same model as the CLI's --model.
+        if self.model:
+            sdk_options.model = self.model
+
         if self.skip_permissions:
             sdk_options.permission_mode = 'acceptEdits'
         
