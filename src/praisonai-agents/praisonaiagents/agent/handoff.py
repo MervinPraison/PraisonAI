@@ -894,13 +894,21 @@ class Handoff:
         chat call are serialized per target agent via a ``DualLock`` so each
         seeded turn stays atomic. This is the synchronous variant.
         """
+        from .async_safety import _LockAcquireTimeout
+        from .turn_lock import holding_turn
+
         lock = _get_handoff_seed_lock(self.agent)
+        deadline = None if lock_timeout is None else time.monotonic() + lock_timeout
         with lock.sync(timeout=lock_timeout):
-            seeded, original = self._apply_seed(prior_messages)
-            try:
-                yield
-            finally:
-                self._restore_seed(seeded, original)
+            # The target's own turn first: a chat() that is running keeps its history.
+            with holding_turn(self.agent, _remaining(deadline)) as held:
+                if not held:
+                    raise _LockAcquireTimeout("The target's turn did not end in time")
+                seeded, original = self._apply_seed(prior_messages)
+                try:
+                    yield
+                finally:
+                    self._restore_seed(seeded, original)
 
     @asynccontextmanager
     async def _seed_target_history_async(self, prior_messages: Optional[List[Any]]):
@@ -918,14 +926,17 @@ class Handoff:
         nested ``sync()`` is treated as re-entrant on the same thread instead of
         self-deadlocking against the mutex the async side already holds.
         """
+        from .turn_lock import holding_aturn
+
         lock = _get_handoff_seed_lock(self.agent)
         async with lock.async_lock():
             with lock.sync():
-                seeded, original = self._apply_seed(prior_messages)
-                try:
-                    yield
-                finally:
-                    self._restore_seed(seeded, original)
+                async with holding_aturn(self.agent):
+                    seeded, original = self._apply_seed(prior_messages)
+                    try:
+                        yield
+                    finally:
+                        self._restore_seed(seeded, original)
 
     def _execute_with_runtime_resolution(
         self, 
