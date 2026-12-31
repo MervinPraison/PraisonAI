@@ -157,7 +157,6 @@ export class FileMemory {
       for (const old of evicted) {
         if (this.saveEvictions) old.deleted = true;
         else this.entries.delete(old.id); // Only hidden: it stays in the file
-        this.updating.delete(old.id); // No read of it waits for an update()
       }
       return entry;
     });

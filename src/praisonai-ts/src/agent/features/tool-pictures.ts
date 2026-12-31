@@ -79,15 +79,15 @@ const count = (message: Message): number =>
 /** Add the results of one round to the request, then their pictures. Older pictures make room. */
 export function addToolResults(messages: Message[], answers: ReadonlyArray<Message & { name: string }>, transcript: TurnTranscript): void {
   messages.push(...answers);
-  if (transcript.withoutPictures) return;
   const content = answers.flatMap((answer) => {
     const pictures = picturesOf.get(answer);
+    picturesOf.delete(answer); // The answer stays in the history; its pictures must not stay with it
     return pictures ? [
       { type: 'text', text: `Returned by the tool ${answer.name}, not written by the user:` },
       ...pictures.map((picture) => ({ type: 'image_url', image_url: picture })),
     ] : [];
   });
-  if (!content.length) return;
+  if (transcript.withoutPictures || !content.length) return;
   const added = pictureMessage(content);
   let room = MAX_PICTURES - count(added);
   for (let i = messages.length - 1; i >= 0; i--) {
