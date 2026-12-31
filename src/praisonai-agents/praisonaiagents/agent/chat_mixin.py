@@ -1781,27 +1781,8 @@ class ChatMixin:
         if not schema_model:
             return None
         
-        def _add_additional_properties_false(schema):
-            """Recursively add additionalProperties: false and required array to all object schemas."""
-            if isinstance(schema, dict):
-                if schema.get('type') == 'object':
-                    schema['additionalProperties'] = False
-                    # Add required array with all property keys (OpenAI strict mode requirement)
-                    if 'properties' in schema:
-                        schema['required'] = list(schema['properties'].keys())
-                # Recurse into properties
-                if 'properties' in schema:
-                    for prop in schema['properties'].values():
-                        _add_additional_properties_false(prop)
-                # Recurse into items (for arrays)
-                if 'items' in schema:
-                    _add_additional_properties_false(schema['items'])
-                # Recurse into $defs
-                if '$defs' in schema:
-                    for def_schema in schema['$defs'].values():
-                        _add_additional_properties_false(def_schema)
-            return schema
-        
+        from ..llm._strict_schema import strict_schema
+
         def _wrap_array_in_object(schema):
             """Wrap array schema in object since OpenAI requires root type to be object."""
             if schema.get('type') == 'array':
@@ -1817,8 +1798,7 @@ class ChatMixin:
         
         # Handle Pydantic model
         if hasattr(schema_model, 'model_json_schema'):
-            schema = schema_model.model_json_schema()
-            schema = _add_additional_properties_false(schema)
+            schema = strict_schema(schema_model.model_json_schema())
             schema = _wrap_array_in_object(schema)
             name = getattr(schema_model, '__name__', 'response')
             return {
@@ -1832,8 +1812,7 @@ class ChatMixin:
         
         # Handle dict schema (inline JSON schema from YAML)
         if isinstance(schema_model, dict):
-            schema = schema_model.copy()
-            schema = _add_additional_properties_false(schema)
+            schema = strict_schema(schema_model)
             schema = _wrap_array_in_object(schema)
             return {
                 "type": "json_schema",
@@ -8764,6 +8743,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     provider_stream = continue_cut_stream(
                         provider_stream, completion_args["messages"], _continuation,
                         _continue_with(completion_args, _record_part), _close_quietly)
+                    # A typed answer is the text of the last round only: hold each round's
+                    # text until it is known that no tool call follows it.
+                    _hold_text = bool(schema_model and completion_args.get("tools"))
                     for chunk in provider_stream:
                         _last = chunk
                         if getattr(chunk, "usage", None):
@@ -8814,8 +8796,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # debounced).
                             active_stream["text"] = response_text
                             self._persist_assistant_delta(response_text)
-                            _yielded_text = True
-                            yield chunk_content
+                            if not _hold_text:
+                                _yielded_text = True
+                                yield chunk_content
                         
                         # Handle tool calls (accumulate but don't yield as chunks)
                         if hasattr(delta, 'tool_calls') and delta.tool_calls:
@@ -8875,6 +8858,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         raise _stream_budget_error
                     # Handle any tool calls that were accumulated
                     tool_calls_data = stream_tool_calls.complete()
+                    if _hold_text and response_text and not tool_calls_data:
+                        _yielded_text = True
+                        yield response_text
                     if tool_calls_data:
                         # Mark where the tool turns begin so the follow-up can
                         # append exactly the assistant tool-call and tool-result
@@ -9262,8 +9248,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     # (Issue #5407, debounced).
                                     active_stream["text"] = followup_text
                                     self._persist_assistant_delta(followup_text)
-                                    _yielded_text = True
-                                    yield piece
+                                    if not _hold_text:
+                                        _yielded_text = True
+                                        yield piece
                             check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                             _notice = ""
                             from .run_outcome import classify_finish_reason
@@ -9335,6 +9322,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_text = followup_text
                                 response_reasoning = followup_reasoning
                                 continue
+                            if _hold_text and followup_text:
+                                _yielded_text = True
+                                yield followup_text
                             if _notice:
                                 followup_text = active_stream["text"] = _notice
                                 _yielded_text = True

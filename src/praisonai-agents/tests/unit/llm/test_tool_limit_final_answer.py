@@ -89,7 +89,7 @@ def test_final_call_keeps_chat_completion_schema(monkeypatch):
     schema = {"type": "object", "properties": {}}
     llm._answer_after_tool_limit([{"role": "tool", "content": "x"}], 10, ["x"], None, None,
                                  {"output_pydantic": schema})
-    assert seen["response_format"]["json_schema"]["schema"] == schema
+    assert seen["response_format"]["json_schema"]["schema"] == {**schema, "additionalProperties": False, "required": []}
 
 
 def _run(mode):

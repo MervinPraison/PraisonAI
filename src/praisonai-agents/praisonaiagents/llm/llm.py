@@ -5999,13 +5999,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """The prompt a streamed turn sends; called once, when the stream is first read. A subclass may add to it."""
         return prompt
 
-    def _stream_reply(self, stream, formatted_tools, on_text, on_finish, verbose=False, hide_calls=None):
+    def _stream_reply(self, stream, formatted_tools, on_text, on_finish, verbose=False, hide_calls=None, typed=False):
         """Yield the text of one streamed reply as it arrives; return ``(text, tool_calls)``.
 
         ``on_text()`` is called before each piece of text goes out: after it, a failure must not
         lead to a second request. ``on_finish(chunk)`` gets each chunk that carries a finish reason.
         ``hide_calls(text)`` tells where a tool call written as text may start: the rest waits for
-        the end, and the call itself is not yielded.
+        the end, and the call itself is not yielded. With ``typed`` the whole text waits, and is
+        not yielded when the reply calls a tool: only the last reply is the typed answer.
         """
         response_text, tool_calls, consecutive_errors, max_errors = "", [], 0, 3
         waiting = ""
@@ -6020,7 +6021,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             delta, response_text, tool_calls, formatted_tools)
                         if delta.content:
                             waiting += delta.content
-                            ready = len(waiting) if hide_calls is None else hide_calls(waiting)
+                            ready = (0 if typed else len(waiting) if hide_calls is None
+                                     else hide_calls(waiting))
                             if ready:
                                 on_text()
                                 text, waiting = waiting[:ready], waiting[ready:]
@@ -6049,6 +6051,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             raise
         finally:
             self._close_sync_stream(stream)
+        if typed and (tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)):
+            waiting = ""
         if waiting:
             if not tool_calls and self._recover_text_tool_calls(response_text, formatted_tools):
                 from .adapters import _text_without_tool_calls
@@ -6290,6 +6294,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         nonlocal _finish_chunk
                         _finish_chunk = chunk
 
+                    _typed = bool((output_json or output_pydantic) and formatted_tools and execute_tool_fn)
+
                     def _calls_in_text(text):
                         return execute_tool_fn and self._recover_text_tool_calls(text, formatted_tools)
 
@@ -6299,7 +6305,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _calls_in_text)
 
                     response_text, tool_calls = yield from self._stream_reply(
-                        stream_iterator, formatted_tools, _commit_stream, _note_finish, verbose)
+                        stream_iterator, formatted_tools, _commit_stream, _note_finish, verbose, typed=_typed)
                     if not tool_calls:  # a tool round is not the end of the turn
                         self._record_stream_finish(_finish_chunk)
 
@@ -6550,7 +6556,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             _open_stream(messages), messages, _continuation, _continue_stream,
                                             self._close_sync_stream, _calls_in_text),
                                         formatted_tools, lambda: follow_sent.append(True), _note_finish, verbose,
-                                        hide_calls=_hide_calls)
+                                        hide_calls=_hide_calls, typed=_typed)
                                 except (BudgetExceededError, _AgentRequestCancelled):
                                     raise
                                 except Exception as stream_error:
@@ -6577,8 +6583,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         prose = follow_content
                                         if not follow_tool_calls and self._recover_text_tool_calls(
                                                 follow_content, formatted_tools):
-                                            prose = _text_without_tool_calls(follow_content)
-                                        if prose:
+                                            prose = "" if _typed else _text_without_tool_calls(follow_content)
+                                        if prose and not (_typed and follow_tool_calls):
                                             yield prose
                                 if execute_tool_fn and not follow_tool_calls:
                                     follow_tool_calls = self._recover_text_tool_calls(follow_content, formatted_tools)
@@ -8823,9 +8829,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         logger.debug(f"Using Gemini native structured output with schema: {json.dumps(schema, indent=2)}")
                 else:
                     # OpenAI and other models use response_format
+                    from ._strict_schema import strict_schema
                     # Handle Pydantic model
                     if schema_model and hasattr(schema_model, 'model_json_schema'):
-                        schema = schema_model.model_json_schema()
+                        schema = strict_schema(schema_model.model_json_schema(), close_maps=False)
                         # Use json_schema format for strict validation
                         params['response_format'] = {
                             "type": "json_schema",
@@ -8843,7 +8850,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             "type": "json_schema",
                             "json_schema": {
                                 "name": "structured_output",
-                                "schema": schema_model,
+                                "schema": strict_schema(schema_model, close_maps=False),
                                 "strict": True
                             }
                         }
@@ -9287,11 +9294,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if supports_structured_outputs(request_model):
                 schema = schema_model.model_json_schema() if hasattr(schema_model, 'model_json_schema') else schema_model
                 if isinstance(schema, dict):
+                    from ._strict_schema import strict_schema
                     params['text'] = {
                         "format": {
                             "type": "json_schema",
                             "name": getattr(schema_model, '__name__', 'structured_output' if isinstance(schema_model, dict) else 'response'),
-                            "schema": schema,
+                            "schema": strict_schema(schema, close_maps=False),
                             "strict": True,
                         }
                     }
