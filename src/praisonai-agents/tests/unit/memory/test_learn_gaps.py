@@ -185,6 +185,160 @@ class TestProcessConversation:
         assert "messages" in params
         assert "llm" in params
 
+    def test_aprocess_conversation_delegates_to_process_conversation_in_worker_thread(self, tmp_path, monkeypatch):
+        """aprocess_conversation should delegate to process_conversation in a worker thread without blocking the event loop."""
+        import asyncio
+        import threading
+        from praisonaiagents.memory.learn import LearnManager
+
+        manager = LearnManager(store_path=str(tmp_path))
+        main_thread = threading.get_ident()
+        entered = threading.Event()
+        release = threading.Event()
+        recorded = {}
+        expected = {
+            "persona": ["concise"],
+            "insights": [],
+            "patterns": [],
+            "improvements": [],
+            "stored": {"persona": 0, "insights": 0, "patterns": 0, "improvements": 0},
+        }
+
+        def spy_process_conversation(messages, llm=None, extract_only=False):
+            recorded["thread"] = threading.get_ident()
+            recorded["messages"] = messages
+            recorded["llm"] = llm
+            recorded["extract_only"] = extract_only
+            entered.set()
+            assert release.wait(timeout=2.0), "event loop was blocked while waiting for release"
+            return expected
+
+        monkeypatch.setattr(manager, "process_conversation", spy_process_conversation)
+        messages = [{"role": "user", "content": "I prefer concise answers."}]
+        loop_progressed = []
+
+        async def runner():
+            async def ticker():
+                for _ in range(200):
+                    if entered.is_set():
+                        loop_progressed.append(True)
+                        release.set()
+                        return
+                    await asyncio.sleep(0.005)
+
+            tick_task = asyncio.create_task(ticker())
+            try:
+                return await manager.aprocess_conversation(
+                    messages, llm="custom-model", extract_only=True
+                )
+            finally:
+                release.set()
+                await tick_task
+
+        result = asyncio.run(runner())
+
+        assert result == expected
+        assert recorded["messages"] == messages
+        assert recorded["llm"] == "custom-model"
+        assert recorded["extract_only"] is True
+        assert recorded["thread"] != main_thread
+        assert loop_progressed == [True]
+
+    def test_aprocess_conversation_non_blocking_store_write_and_callable_llm(self, tmp_path, monkeypatch):
+        """aprocess_conversation runs both callable LLM and store I/O off the event loop thread."""
+        import asyncio
+        import json
+        import threading
+        from praisonaiagents.memory.learn import LearnManager
+
+        manager = LearnManager(store_path=str(tmp_path))
+        main_thread = threading.get_ident()
+        entered = threading.Event()
+        release = threading.Event()
+        store_thread = []
+        original_capture = manager.capture_persona
+
+        def blocking_capture(content, category="general"):
+            store_thread.append(threading.get_ident())
+            entered.set()
+            assert release.wait(timeout=2.0), "event loop blocked during store write"
+            return original_capture(content, category)
+
+        monkeypatch.setattr(manager, "capture_persona", blocking_capture)
+        messages = [{"role": "user", "content": "I like dark mode."}]
+        payload = json.dumps({"persona": ["prefers dark mode"], "insights": [], "patterns": [], "improvements": []})
+        loop_progressed = []
+
+        async def runner():
+            async def ticker():
+                for _ in range(200):
+                    if entered.is_set():
+                        loop_progressed.append(True)
+                        release.set()
+                        return
+                    await asyncio.sleep(0.005)
+
+            tick_task = asyncio.create_task(ticker())
+            try:
+                return await manager.aprocess_conversation(messages, llm=lambda _prompt: payload)
+            finally:
+                release.set()
+                await tick_task
+
+        result = asyncio.run(runner())
+
+        assert result["persona"] == ["prefers dark mode"]
+        assert result["stored"]["persona"] == 1
+        assert store_thread and store_thread[0] != main_thread
+        assert loop_progressed == [True]
+        assert manager.get_persona_context() == ["prefers dark mode"]
+
+    def test_aprocess_conversation_contextvars_empty_and_error_parity(self, tmp_path):
+        """aprocess_conversation preserves ContextVars, empty handling, and error reporting."""
+        import asyncio
+        import json
+        from contextvars import ContextVar
+        from praisonaiagents.memory.learn import LearnManager
+
+        marker: ContextVar[str] = ContextVar("learn_test_marker", default="unset")
+        manager = LearnManager(store_path=str(tmp_path))
+        seen = []
+
+        async def runner():
+            empty = await manager.aprocess_conversation([])
+            token = marker.set("active-context")
+            try:
+                def fake_llm(_prompt):
+                    seen.append(marker.get())
+                    return json.dumps({"persona": ["likes tea"], "insights": [], "patterns": [], "improvements": []})
+
+                ok = await manager.aprocess_conversation(
+                    [{"role": "user", "content": "I like tea"}],
+                    llm=fake_llm,
+                    extract_only=True,
+                )
+
+                def failing_llm(_prompt):
+                    raise RuntimeError("boom")
+
+                err = await manager.aprocess_conversation(
+                    [{"role": "user", "content": "I like tea"}],
+                    llm=failing_llm,
+                )
+            finally:
+                marker.reset(token)
+            return empty, ok, err
+
+        empty, ok, err = asyncio.run(runner())
+
+        assert empty == {"persona": [], "insights": [], "patterns": [], "improvements": [], "stored": {}}
+        assert seen == ["active-context"]
+        assert ok["persona"] == ["likes tea"]
+        assert ok["stored"]["persona"] == 0
+        assert manager.get_persona_context() == []
+        assert err["error"] == "boom"
+        assert err["stored"] == {}
+
 
 class TestLearnConfigToDict:
     """Test LearnConfig.to_dict() includes new fields."""
