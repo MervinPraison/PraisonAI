@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Any, Union
 from .agent import Agent
 from .turn_lock import serial_aturn, serial_turn
 from .turn_model import TurnModelMixin, names_model
-from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
+from ..llm.model_providers import DEFAULT_MODEL, own_provider_model_name, resolve_provider
 from ..llm.model_router import ModelRouter
 from ..llm import LLM
 from ..trace.protocol import get_default_emitter
@@ -356,11 +356,14 @@ class RouterAgent(Agent):
         if self.routing_strategy == "manual":
             # Use the configured primary model
             llm_model = self._base_llm
-            if hasattr(llm_model, 'model'):
-                return llm_model.model
-            elif isinstance(llm_model, str) and llm_model:
-                return llm_model
-            return self.fallback_model
+            name = getattr(llm_model, 'model', llm_model)
+            if not isinstance(name, str) or not name:
+                return self.fallback_model
+            # Agent() may have added the provider to a bare name from models=,
+            # whose entry and its settings are kept under the name as given.
+            return next((configured for configured in self.available_models
+                         if configured != name and own_provider_model_name(configured) == name
+                         and name not in self.available_models), name)
 
         # Determine required capabilities
         required_capabilities = []
