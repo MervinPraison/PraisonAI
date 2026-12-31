@@ -210,6 +210,10 @@ class IgnoreMatcher:
         """
         Check if path should be ignored.
         
+        Follows gitignore semantics: ancestor directories are checked top-down
+        (once a parent directory is ignored, nothing inside it can be
+        re-included), and the last matching rule for each path decides.
+        
         Args:
             path: Path to check (relative or absolute)
             is_folder: The path names a folder, so a rule such as "build/" matches it
@@ -217,39 +221,44 @@ class IgnoreMatcher:
         Returns:
             True if path should be ignored
         """
+        if not self._rules:
+            return False
         # Normalize path
         path = path.replace("\\", "/")
-        folder = path.rsplit("/", 1)[0] if "/" in path else ""
-        
-        # The last rule that matches decides, as in gitignore.
-        # A rule that keeps a folder undoes the rules that ignore that folder, not
-        # those that ignore the file itself.
-        folder_kept = False
+        while path.startswith("./"):
+            path = path[2:]
+        if path.endswith("/") and len(path) > 1:
+            path = path.rstrip("/")
+            is_folder = True
+        if not path or path == "/":
+            return False
+
+        # As in git, once any parent directory is ignored, nothing inside it can
+        # be re-included by a later negation rule.
+        idx = path.find("/")
+        while idx != -1:
+            ancestor = path[:idx]
+            if ancestor and not ancestor.endswith("/") and not (len(ancestor) == 2 and ancestor[1] == ":"):
+                if self._matches_rules(ancestor, is_folder=True):
+                    return True
+            idx = path.find("/", idx + 1)
+
+        return self._matches_rules(path, is_folder=is_folder)
+
+    def _matches_rules(self, path: str, is_folder: bool) -> bool:
+        """Whether the last rule directly matching ``path`` ignores it."""
         for rule in reversed(self._rules):
             keeps, pattern = rule.startswith("!"), rule.removeprefix("!")
-            if not self._matches(path, pattern, is_folder):
-                continue
-            # "!*/" brings back folders only: it says nothing about the files in them.
-            if keeps and pattern.endswith("/") and not is_folder and any(mark in pattern for mark in "*?["):
-                continue
-            through_folder = (
-                "/" in pattern and not pattern.startswith("/") and not pattern.endswith("/")
-                and "**" not in pattern and bool(folder) and self._matches(folder, pattern, True)
-            )
-            if through_folder and (keeps or folder_kept):
-                folder_kept = True
-                continue
-            return not keeps
+            if self._matches(path, pattern, is_folder):
+                return not keeps
         return False
-    
+
     def can_skip_folder(self, folder: str) -> bool:
         """Whether nothing in the folder can be wanted, so that it need not be read."""
-        # An exception such as "!out/keep.txt" can still bring back a file in it.
-        return (not any(rule.startswith("!") for rule in self._rules)
-                and self.should_ignore(folder, is_folder=True))
+        return self.should_ignore(folder, is_folder=True)
 
     def _matches(self, path: str, pattern: str, is_folder: bool) -> bool:
-        """Check if the pattern matches the path or one of its folders."""
+        """Check if the pattern directly matches the path."""
         if self._ignore_case:
             path, pattern = path.lower(), pattern.lower()
         if "/" not in pattern[:-1]:
@@ -259,12 +268,14 @@ class IgnoreMatcher:
     
     @staticmethod
     def _matches_recursive(path: str, pattern: str, is_folder: bool = False) -> bool:
-        """Match an anchored pattern against a path or one of its directories."""
+        """Match an anchored pattern directly against a path (not its descendants)."""
         while path.startswith("./"):
             path = path[2:]
         pattern = pattern[1:] if pattern.startswith("/") else pattern
         directory_only = pattern.endswith("/")
         if directory_only:
+            if not is_folder:
+                return False
             pattern = pattern[:-1]
 
         tokens = []
@@ -299,11 +310,11 @@ class IgnoreMatcher:
             tokens.append((kind, char))
             i += 1
 
-        # A row records which path suffixes match the remaining tokens. An
-        # ignored directory also ignores its descendants, so either a slash
-        # or (for a non-directory pattern) the end of the path can end a match.
+        # A row records which path suffixes match the remaining tokens. Only the
+        # end of the path can complete a direct match; ancestor directories are
+        # checked separately by should_ignore().
         size = len(path)
-        reachable = [char == "/" for char in path] + [is_folder or not directory_only]
+        reachable = [False] * size + [True]
         for kind, value in reversed(tokens):
             row = [False] * (size + 1)
             if kind == "directories":
