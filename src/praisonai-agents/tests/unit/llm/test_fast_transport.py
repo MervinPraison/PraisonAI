@@ -503,6 +503,46 @@ def test_a_proxy_changed_mid_process_is_seen_whatever_its_case(clean_proxy_env, 
     assert t._route(url) is None
 
 
+def test_env_reason_tracks_mid_process_openai_and_sdk_only_env_changes(clean_proxy_env, monkeypatch):
+    """Caching the environment key snapshot must stay exact on add/remove and transport differences."""
+    import logging
+    import os
+    from praisonaiagents.llm import _fast_client
+
+    for name in [k for k in os.environ if k.upper().startswith("OPENAI_") and k.upper() not in _fast_client._OPENAI_ENV]:
+        monkeypatch.delenv(name, raising=False)
+    for i in range(150):
+        monkeypatch.setenv(f"EXTRA_ENV_CACHE_TEST_{i}", "v")
+
+    loggers = [logging.getLogger(name) for name in ("openai", "httpx", "httpx2")]
+    prev_levels = [lg.level for lg in loggers]
+    for lg in loggers:
+        lg.setLevel(logging.WARNING)
+    try:
+        t_with = FastTransport()
+        t_without = object()
+        assert _fast_client._env_reason(t_with) is None
+        assert _fast_client._env_reason(t_without) is None
+
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        assert _fast_client._env_reason(t_with) is None
+        assert _fast_client._env_reason(t_without) == "HTTP_PROXY"
+
+        monkeypatch.setenv("OPENAI_CUSTOM_UNKNOWN_FLAG", "1")
+        assert _fast_client._env_reason(t_with) == "OPENAI_CUSTOM_UNKNOWN_FLAG"
+        assert _fast_client._env_reason(t_without) in ("HTTP_PROXY", "OPENAI_CUSTOM_UNKNOWN_FLAG")
+
+        monkeypatch.delenv("OPENAI_CUSTOM_UNKNOWN_FLAG")
+        assert _fast_client._env_reason(t_with) is None
+        assert _fast_client._env_reason(t_without) == "HTTP_PROXY"
+
+        monkeypatch.delenv("HTTP_PROXY")
+        assert _fast_client._env_reason(t_without) is None
+    finally:
+        for lg, level in zip(loggers, prev_levels):
+            lg.setLevel(level)
+
+
 def test_async_session_keeps_no_cookies(server):
     srv = server(lambda r: ok(extra=b"set-cookie: sid=abc; Path=/\r\n"))
     t = FastTransport()
