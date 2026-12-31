@@ -616,7 +616,6 @@ Be strict but fair. A score of 7+ means the response adequately meets the rubric
         # Only a standalone field outside a Markdown code block is a verdict.
         fields = []
         fence = None
-        response = response.strip()  # an answer keeps the spaces around it
         for line in response.splitlines():
             marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
             if marker:
