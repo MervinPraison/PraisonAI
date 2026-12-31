@@ -1180,6 +1180,14 @@ class TestExpandLegacyPromptOption(unittest.TestCase):
         argv = ["hi", "-p", "bye"]
         self.assertIs(dispatcher._expand_legacy_prompt_option(argv, self.VALUE_OPTS), argv)
 
+    def test_long_prompt_flag_moves_value(self):
+        self.assertEqual(
+            dispatcher._expand_legacy_prompt_option(
+                ["--prompt", "two words", "-o", "jsonl"], self.VALUE_OPTS
+            ),
+            ["-o", "jsonl", "two words"],
+        )
+
 
 class TestBuildRunArgv(unittest.TestCase):
     """``_build_run_argv`` partitions a bare-prompt argv into a ``run`` call.
