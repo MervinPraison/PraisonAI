@@ -53,7 +53,7 @@ TOOL = [_event({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
 class _Server:
     """Sends ``pieces`` as a chunked event stream; a float is a pause, ``None`` cuts the connection."""
 
-    def __init__(self, pieces, status=200):
+    def __init__(self, pieces, status=200, headers=None):
         self.connections, self.requests = set(), []
         outer = self
 
@@ -66,6 +66,10 @@ class _Server:
                 self.send_response(status)
                 self.send_header("content-type", "text/event-stream")
                 self.send_header("transfer-encoding", "chunked")
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                    if k.lower() == "connection" and v.lower() == "close":
+                        self.close_connection = True
                 self.end_headers()
                 try:
                     for piece in pieces:
@@ -224,8 +228,7 @@ def test_a_blocked_read_can_be_woken_from_another_thread(serve):
     started = time.monotonic()
     with pytest.raises(Exception):  # noqa: B017 - which error is the SDK's choice of wrapping
         list(stream)
-    # Windows does not wake a read when its socket is shut down: it ends with the server's silence.
-    assert time.monotonic() - started < (10 if sys.platform == "win32" else 3)
+    assert time.monotonic() - started < 3
 
 
 def test_a_stopped_turn_does_not_wait_for_the_read(serve):
@@ -241,6 +244,67 @@ def test_a_stopped_turn_does_not_wait_for_the_read(serve):
     with pytest.raises(TimeoutError, match="the turn is over"):
         turn_limit.call(check, list, stream)
     assert time.monotonic() - started < 3
+
+
+def test_interruptible_read_survives_pauses_reuses_connection_and_wakes_without_os_shutdown(serve, monkeypatch):
+    """Exercises the Windows interruptible reader on every OS: multi-poll pause, keep-alive, and wake-only shutdown."""
+    from praisonaiagents.llm import _fast_transport
+    from praisonaiagents.llm._fast_client import _sdk_tools
+
+    tools = _sdk_tools()
+    openai, hx = tools.openai, tools.hx
+
+    monkeypatch.setattr(_fast_transport, "_USE_INTERRUPTIBLE_READ", True)
+    monkeypatch.setattr(_fast_transport, "_WAKE_POLL_SECONDS", 0.02)
+
+    # 1. Chunked pauses longer than _WAKE_POLL_SECONDS must NOT poison the stream, and keep-alive still reuses conn.
+    paused = serve([ANSWER[0], 0.12, ANSWER[1], 0.12, *ANSWER[2:]])
+    client = OpenAIClient(base_url=paused.url).sync_client
+    for _ in range(2):
+        stream = client.chat.completions.create(**ARGS)
+        assert isinstance(stream, FastStream)
+        chunks = list(stream)
+        assert len(chunks) == 4
+    assert len(paused.connections) == 1
+
+    # 2. Even if OS sock.shutdown() is a no-op (simulating Winsock2), the wake event stops a blocked read promptly.
+    stalled = serve(ANSWER[:2] + [5.0])
+    client2 = OpenAIClient(base_url=stalled.url).sync_client
+    stream = client2.chat.completions.create(**ARGS)
+    assert isinstance(stream, FastStream)
+    proxy_sock = stream.response.extensions["network_stream"].get_extra_info("socket")
+    real_sock = proxy_sock._sock
+
+    class _NoopShutdown:
+        def shutdown(self, how):
+            return None
+
+    proxy_sock._sock = _NoopShutdown()
+    next(stream)
+    next(stream)
+    threading.Timer(0.15, proxy_sock.shutdown, (socket.SHUT_RDWR,)).start()
+    started = time.monotonic()
+    with pytest.raises(Exception):  # noqa: B017
+        list(stream)
+    proxy_sock._sock = real_sock
+    assert time.monotonic() - started < 1.5
+
+    # 3. Connection: close responses keep the socket open until the body finishes, then close it.
+    closing = serve(ANSWER, headers={"Connection": "close"})
+    closing_client = OpenAIClient(base_url=closing.url).sync_client
+    closing_stream = closing_client.chat.completions.create(**ARGS)
+    assert isinstance(closing_stream, FastStream)
+    closing_sock = closing_stream._body.sock
+    assert len(list(closing_stream)) == 4
+    assert closing_sock.fileno() == -1
+
+    # 4. True read timeout on the fast stream surfaces as a timeout error.
+    timeout_server = serve(ANSWER[:1] + [2.0])
+    timeout_client = OpenAIClient(base_url=timeout_server.url).sync_client
+    timeout_stream = timeout_client.chat.completions.create(**ARGS, timeout=0.15)
+    assert isinstance(timeout_stream, FastStream)
+    with pytest.raises((openai.APITimeoutError, hx.ReadTimeout)):
+        list(timeout_stream)
 
 
 def test_a_cancelled_async_read_closes_the_connection(serve):

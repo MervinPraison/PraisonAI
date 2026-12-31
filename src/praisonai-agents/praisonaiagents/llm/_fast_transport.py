@@ -15,9 +15,12 @@ supported subset so the caller can use the SDK instead.
 """
 
 import asyncio
+import errno
+import io
 import ipaddress
 import itertools
 import os
+import select
 import socket
 import sys
 import threading
@@ -35,6 +38,8 @@ _MAX_REDIRECTS = 20  # httpx default
 _HAPPY_EYEBALLS_DELAY = 0.25  # seconds before the next address is tried, as in aiohttp and RFC 8305
 _KEEPALIVE_EXPIRY = 5.0  # httpx default, seconds
 _MAX_IDLE = 100  # openai's max_keepalive_connections
+_WAKE_POLL_SECONDS = 0.05  # Windows select slice so stop/shutdown wakes a blocked stream read
+_USE_INTERRUPTIBLE_READ = sys.platform == "win32"
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _USER_AGENT = "praisonaiagents"
 # Sent on every request. Unlike the SDK there are no X-Stainless-* headers and the
@@ -428,9 +433,10 @@ class FastTransport:
                 conn.connect()
                 used = conn.sock
                 used.settimeout(read_timeout)
-            response, _ = self._exchange(conn, method, target, send_headers, body, read_timeout, stream=True)
+            wake = threading.Event() if _USE_INTERRUPTIBLE_READ else None
+            response, _ = self._exchange(conn, method, target, send_headers, body, read_timeout, stream=True, wake=wake)
             response_headers = response.getheaders()
-            return response.status, response_headers, _SyncBody(self, key, conn, conn.sock or used, response)
+            return response.status, response_headers, _SyncBody(self, key, conn, conn.sock or used, response, wake=wake)
         response, data = self._exchange(conn, method, target, send_headers, body, read_timeout)
         if inflight is not None and not inflight.finish():  # cancelled meanwhile: socket was shut down
             conn.close()
@@ -443,7 +449,7 @@ class FastTransport:
         return response.status, response_headers, data
 
     @staticmethod
-    def _exchange(conn, method, target, send_headers, body, read_timeout, stream=False):
+    def _exchange(conn, method, target, send_headers, body, read_timeout, stream=False, wake=None):
         """``(response, body)``; with ``stream`` the body is left unread and is ``None``."""
         import http.client
         try:
@@ -458,7 +464,14 @@ class FastTransport:
                 raise LLMTransportError("write", str(e)) from e
             try:
                 if stream:
-                    return conn.getresponse(), None
+                    if wake is None:
+                        return conn.getresponse(), None
+                    prev_response_class = conn.response_class
+                    conn.response_class = _interruptible_response_class(http.client.HTTPResponse, wake)
+                    try:
+                        return conn.getresponse(), None
+                    finally:
+                        conn.response_class = prev_response_class
                 with conn.getresponse() as response:
                     data = response.read()
             except TimeoutError as e:
@@ -711,11 +724,100 @@ def _inflate(inflater, data):
 _DRAIN_SECONDS = 1.0  # how long to wait for the end of a body after its last event
 
 
+class _InterruptibleRawIO(io.RawIOBase):
+    """Raw socket reader that polls with ``select`` so a wake event unblocks reads on Windows.
+
+    Avoids short socket timeouts on ``socket.SocketIO`` (which permanently poison the stream
+    with ``_timeout_occurred``), owns the original ``makefile`` wrapper so ``Connection: close``
+    keeps the descriptor open until the body closes, and uses non-blocking ``recv_into`` on TLS
+    sockets so a stalled partial TLS record still checks ``_wake``.
+    """
+
+    def __init__(self, sock, wake, poll=_WAKE_POLL_SECONDS, owner=None):
+        self._sock = sock
+        self._wake = wake
+        self._poll = poll
+        self._owner = owner
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        if self._wake.is_set():
+            raise OSError(errno.EBADF, "stream closed")
+        timeout = self._sock.gettimeout()
+        pending = getattr(self._sock, "pending", None)
+        is_tls = pending is not None
+        if timeout == 0 or (is_tls and pending() > 0):
+            return self._sock.recv_into(b)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        want_read = None
+        if is_tls:
+            import ssl
+            want_read = ssl.SSLWantReadError
+        while True:
+            if self._wake.is_set():
+                raise OSError(errno.EBADF, "stream closed")
+            if deadline is None:
+                wait = self._poll
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out")
+                wait = min(self._poll, remaining)
+            try:
+                ready, _, err = select.select([self._sock], [], [self._sock], wait)
+            except (OSError, ValueError):
+                if self._wake.is_set():
+                    raise OSError(errno.EBADF, "stream closed") from None
+                raise
+            if ready or err:
+                if self._wake.is_set():
+                    raise OSError(errno.EBADF, "stream closed")
+                if is_tls:
+                    try:
+                        self._sock.settimeout(0.0)
+                        try:
+                            return self._sock.recv_into(b)
+                        finally:
+                            with suppress(OSError):
+                                self._sock.settimeout(timeout)
+                    except (BlockingIOError, want_read):
+                        continue
+                try:
+                    return self._sock.recv_into(b)
+                except BlockingIOError:
+                    continue
+
+    def close(self):
+        self._wake.set()
+        try:
+            super().close()
+        finally:
+            if self._owner is not None:
+                owner, self._owner = self._owner, None
+                owner.close()
+
+
+def _interruptible_response_class(base_cls, wake):
+    """Return an ``HTTPResponse`` subclass backed by :class:`_InterruptibleRawIO`."""
+
+    class _InterruptibleHTTPResponse(base_cls):
+        def __init__(self, sock, debuglevel=0, method=None, url=None):
+            super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+            self.fp = io.BufferedReader(
+                _InterruptibleRawIO(sock, wake, _WAKE_POLL_SECONDS, owner=self.fp)
+            )
+
+    return _InterruptibleHTTPResponse
+
+
 class _SyncBody:
     """The unread body of a streamed answer; gives its connection back once read to the end."""
 
-    def __init__(self, transport, key, conn, sock, response):
+    def __init__(self, transport, key, conn, sock, response, wake=None):
         self.sock = sock
+        self._wake = wake
         self._transport, self._key, self._conn, self._response = transport, key, conn, response
         self._inflater = _inflater(response.getheaders())
         self._done = False
@@ -780,6 +882,8 @@ class _SyncBody:
         if self._done:
             return
         self._done = True
+        if self._wake is not None:
+            self._wake.set()
         with suppress(OSError):
             self.sock.shutdown(socket.SHUT_RDWR)  # wakes a read in another thread
         self._conn.close()

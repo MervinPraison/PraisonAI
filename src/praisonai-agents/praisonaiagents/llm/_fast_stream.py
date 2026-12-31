@@ -77,11 +77,25 @@ def _chunk(url, text):
     return parse_chunk(data)
 
 
+class _WakeSocket:
+    """Proxy for ``get_extra_info("socket")`` that signals the wake event before ``shutdown``."""
+
+    def __init__(self, sock, wake):
+        self._sock, self._wake = sock, wake
+
+    def shutdown(self, how):
+        self._wake.set()
+        return self._sock.shutdown(how)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
 class _Socket:
     """``response.extensions["network_stream"]``, which ``utils.turn_limit`` uses to wake a blocked read."""
 
-    def __init__(self, sock):
-        self._sock = sock
+    def __init__(self, sock, wake=None):
+        self._sock = _WakeSocket(sock, wake) if wake is not None else sock
 
     def get_extra_info(self, name):
         return self._sock if name == "socket" else None
@@ -96,7 +110,8 @@ class _Response:
         self.status_code = status
         self.headers = {name.lower(): value for name, value in headers}
         sock = getattr(body, "sock", None)
-        self.extensions = {"network_stream": _Socket(sock)} if isinstance(sock, socket.socket) else {}
+        wake = getattr(body, "_wake", None)
+        self.extensions = {"network_stream": _Socket(sock, wake)} if isinstance(sock, socket.socket) else {}
 
 
 class FastStream:
