@@ -318,8 +318,10 @@ def main() -> None:
         # Name the skipped packages too: detection could pick more of them on the next run.
         plan = [arg for k in lib.PACKAGE_KEYS
                 for arg in ([f"--skip-{k}"] if skip[k] else [f"--{k}-version", planned[k]])]
-        print("When that is repaired, commit or restore any release file that is left changed, "
-              f"and continue with:\n  {shlex.join(['python', *sys.argv, *plan])}")
+        # By hand: the rerun only pushes a commit that carries its own message.
+        print("When that is repaired, commit any release file that is left changed and push main "
+              "(restore it only if its version never reached PyPI), then continue with:\n  "
+              f"{shlex.join(['python', *sys.argv, *plan])}")
         sys.exit(1)
 
     print("\n✅ Monorepo publish complete.")
