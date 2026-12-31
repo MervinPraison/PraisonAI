@@ -51,6 +51,17 @@ describe('parseSchedule', () => {
     expect(parse_schedule(text, NY)).toEqual({ ...expected, timezone: NY });
   });
 
+  it('keeps fractional seconds in an at: time', () => {
+    expect(parseSchedule('at:2026-03-01T09:00:00.500Z', NY)).toMatchObject({ at: '2026-03-01T09:00:00.500Z' });
+    expect(parseSchedule('at:2026-03-01T09:00:00.5Z', NY)).toMatchObject({ at: '2026-03-01T09:00:00.500Z' });
+    expect(parseSchedule('at:2026-03-01T09:00:00.999+05:30', NY)).toMatchObject({ at: '2026-03-01T03:30:00.999Z' });
+    // No offset: 09:00 in New York is 14:00 UTC on 1 March, fraction included.
+    expect(parseSchedule('at:2026-03-01T09:00:00.250', NY)).toMatchObject({ at: '2026-03-01T14:00:00.250Z' });
+    // More than three digits are truncated to milliseconds, not rounded.
+    expect(parseSchedule('at:2026-03-01T09:00:00.1239Z', NY)).toMatchObject({ at: '2026-03-01T09:00:00.123Z' });
+    expect(parseSchedule('at:2026-03-01T09:00:00Z', NY)).toMatchObject({ at: '2026-03-01T09:00:00.000Z' });
+  });
+
   it('reads clock times and waits from now', () => {
     jest.useFakeTimers({ now: new Date('2026-12-24T23:22:32Z') });
     expect(parseSchedule('at 9am', NY)).toMatchObject({ at: '2026-12-25T14:00:00.000Z' });
