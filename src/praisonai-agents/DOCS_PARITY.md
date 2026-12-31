@@ -81,7 +81,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Video | 2 | 13 | 2054 |
 | ✅ Vision | 2 | 1 | 354 |
 | ✅ Web | 3 | 10 | 2968 |
-| ✅ Workflows | 5 | 22 | 10529 |
+| ✅ Workflows | 5 | 22 | 10530 |
 
 ## Documentation Without Features
 
