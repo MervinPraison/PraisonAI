@@ -10,9 +10,10 @@ import {
   type SpanStatus, type TraceContext, type TraceData,
 } from '../types';
 import { MemoryObservabilityAdapter } from './memory';
-import { openTelemetryTarget } from './opentelemetry';
+import { openTelemetryTarget, type OwnNames } from './opentelemetry';
 import { refusedEndpoint } from '../otlp/endpoint';
 import { OtlpExporter, type OtlpDestination } from '../otlp/exporter';
+import { LANGFUSE_BASE, LANGFUSE_NOT_FOUND, LANGFUSE_TRACES_PATH, langfuseHeaders, langfuseNames } from '../otlp/langfuse';
 import type { TraceTarget } from '../tracer';
 import { setHidden } from '../../utils/hidden';
 
@@ -24,6 +25,12 @@ interface Vendor {
   key: string[];
   baseEnv?: string[];
   format?: 'json';
+  /** Attribute names that only this vendor reads. */
+  names?: OwnNames;
+  /** What a status of 404 means here. */
+  notFound?: string;
+  /** People run it inside their own network, where an address often has no certificate. Warns, and sends. */
+  plainHttp?: boolean;
   /** `project` is `projectId`. A variable that `need` asks for and that is not set keeps the adapter off. */
   connect(settings: {
     key: string; project?: string; base: string; env: (name: string) => string | undefined; need: (what: string, value: string | undefined) => string;
@@ -34,6 +41,12 @@ const bearer = (key: string) => ({ headers: { Authorization: `Bearer ${key}` } }
 
 /** From each vendor's documentation, December 2026. */
 const OTLP_VENDORS = {
+  // https://langfuse.com/integrations/native/opentelemetry (US: https://us.cloud.langfuse.com)
+  langfuse: {
+    base: LANGFUSE_BASE, path: LANGFUSE_TRACES_PATH, key: ['LANGFUSE_SECRET_KEY'], baseEnv: ['LANGFUSE_HOST', 'LANGFUSE_BASE_URL'],
+    names: langfuseNames, notFound: LANGFUSE_NOT_FOUND, plainHttp: true,
+    connect: ({ key, env, need }) => ({ headers: langfuseHeaders(need('LANGFUSE_PUBLIC_KEY', env('LANGFUSE_PUBLIC_KEY')), key) }),
+  },
   // https://langwatch.ai/docs/integration/opentelemetry/guide
   langwatch: { base: 'https://app.langwatch.ai', path: '/api/otel/v1/traces', key: ['LANGWATCH_API_KEY'], connect: ({ key }) => bearer(key) },
   // https://arize.com/docs/ax/integrations/llm-providers/vllm/vllm-tracing (EU: https://otlp.eu-west-1a.arize.com)
@@ -142,11 +155,13 @@ export abstract class OtlpObservabilityAdapter implements ObservabilityAdapter {
     }
     const url = base.endsWith(vendor.path) ? base : base + vendor.path;
     const refused = refusedEndpoint(url);
-    if (refused) {
+    if (refused && vendor.plainHttp && /^http:\/\/[^/]/i.test(url)) {
+      this.warn(`Keys and traces go to ${this.name} at "${base}" without encryption. Use https unless that network is your own.`);
+    } else if (refused) {
       return this.warn(`Refusing the ${this.name} endpoint "${url}": ${refused}. Delivery is disabled; traces are recorded in memory only.`);
     }
     this.exporter = new OtlpExporter({
-      name: this.name, url, format: vendor.format,
+      name: this.name, url, format: vendor.format, notFound: vendor.notFound,
       headers: { ...headers, ...this.config.headers },
       resource: {
         'service.name': env('OTEL_SERVICE_NAME'),
@@ -156,7 +171,7 @@ export abstract class OtlpObservabilityAdapter implements ObservabilityAdapter {
       batchSize: this.config.batchSize,
       flushInterval: this.config.flushInterval,
     });
-    this.target = openTelemetryTarget(this.exporter, undefined, { forVendors: true });
+    this.target = openTelemetryTarget(this.exporter, undefined, { forVendors: true, names: vendor.names });
   }
 
   startTrace(name: string, metadata?: Record<string, unknown>, attribution?: AttributionContext): TraceContext {

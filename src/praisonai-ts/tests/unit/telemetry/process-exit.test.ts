@@ -62,7 +62,8 @@ describe('a finished program ends by itself', () => {
     server = createServer((req, res) => {
       let body = '';
       req.on('data', chunk => { body += chunk; });
-      req.on('end', () => { bodies.push(JSON.parse(body)); res.end('{}'); });
+      const json = req.headers['content-type'] === 'application/json';
+      req.on('end', () => { bodies.push(json ? JSON.parse(body) : { url: req.url, text: body }); res.end('{}'); });
     });
     await new Promise<void>(ready => server.listen(0, '127.0.0.1', ready));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
@@ -102,8 +103,7 @@ describe('a finished program ends by itself', () => {
       provider.endSpan(provider.startSpan('step'));`, { URL: url });
     expect(result).toMatchObject({ code: 0, timers: 0, stderr: '' });
     expect(result.exitMs).toBeLessThan(SOON_MS);
-    expect(bodies.splice(0).flatMap(body => body.batch.map((event: any) => event.type)))
-      .toEqual(['trace-create', 'span-create', 'span-update']);
+    expect(bodies.splice(0)).toEqual([{ url: '/api/public/otel/v1/traces', text: expect.stringContaining('step') }]);
   }, 60_000);
 
   it('and still saves sessions waiting for an autosave', async () => {

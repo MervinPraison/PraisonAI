@@ -16,6 +16,10 @@ import { encodeProtobuf, keyValues, rejectedSpans, traceRequest } from '../../..
 import { OtlpExporter } from '../../../src/observability/otlp/exporter';
 
 const VENDORS: Record<string, { env: Record<string, string>; path: string; headers: Record<string, string>; resource?: Record<string, string> }> = {
+  langfuse: {
+    env: { LANGFUSE_PUBLIC_KEY: 'pk-1', LANGFUSE_SECRET_KEY: 'k1' }, path: '/api/public/otel/v1/traces',
+    headers: { authorization: `Basic ${Buffer.from('pk-1:k1').toString('base64')}`, 'x-langfuse-ingestion-version': '4' },
+  },
   langwatch: { env: { LANGWATCH_API_KEY: 'k1' }, path: '/api/otel/v1/traces', headers: { authorization: 'Bearer k1' } },
   arize: {
     env: { ARIZE_API_KEY: 'k1', ARIZE_SPACE_ID: 'space' }, path: '/v1/traces', headers: { authorization: 'k1', 'arize-space-id': 'space' },
@@ -228,6 +232,85 @@ describe('vendors that take OpenTelemetry traces', () => {
     expect(spans.find((s) => s.name === 'outer')!.attributes).toMatchObject({
       'praisonai.traceName': 'job', 'praisonai.version': 2, 'user.id': 'u1', 'gen_ai.conversation.id': 's1',
     });
+  });
+});
+
+describe('Langfuse', () => {
+  it('gets the kind of each observation, and what belongs to the trace on every one', async () => {
+    const obs = await connect('langfuse');
+    setObservabilityAdapter(obs, { recordInputs: true, recordOutputs: true });
+    const support = agent();
+    await support.chat('hello');
+    await obs.flush();
+    const { spans } = received[0];
+    expect(outline(spans)).toEqual(RUN);
+    expect(spans.map((s) => [s.name, s.attributes['langfuse.observation.type']]).sort()).toEqual([
+      ['Support', 'agent'], ['llm-call', 'generation'], ['llm-call', 'generation'], ['lookup', 'tool'],
+    ]);
+    for (const { attributes } of spans) {
+      expect(attributes).toMatchObject({
+        'langfuse.trace.name': 'agent-run-Support', 'langfuse.session.id': support.getSessionId(), 'langfuse.trace.tags': '["agent:Support"]',
+        'langfuse.trace.metadata.agentName': 'Support', 'langfuse.observation.metadata.agentName': 'Support',
+      });
+    }
+    expect(spans.find((s) => s.name === 'Support')!.attributes['output.value']).toBe('the answer');
+  });
+
+  it('gets the metadata, user, events and errors of spans made by hand', async () => {
+    const obs = await connect('langfuse');
+    const trace = obs.startTrace('job', { version: 2, parts: ['a'] }, { userId: 'u1', sessionId: 's1' });
+    const outer = trace.startSpan('outer', 'custom');
+    const inner = trace.startSpan('inner', 'retrieval', outer.spanId);
+    inner.addEvent('hit', { score: 0.5, id: 7 });
+    inner.recordError!(new TypeError('boom'));
+    inner.end();
+    outer.end('cancelled');
+    trace.end();
+    await obs.flush();
+    const { spans } = received[0];
+    expect(outline(spans)).toEqual(['- > outer', 'inner > hit', 'outer > inner']);
+    const of = (name: string) => spans.find((s) => s.name === name)!.attributes;
+    for (const name of ['outer', 'inner', 'hit']) {
+      expect(of(name)).toMatchObject({
+        'langfuse.trace.name': 'job', 'langfuse.user.id': 'u1', 'langfuse.session.id': 's1',
+        'langfuse.trace.metadata.version': 2, 'langfuse.trace.metadata.parts': '["a"]',
+      });
+      expect(of(name)).not.toHaveProperty('langfuse.trace.metadata.traceName');
+    }
+    expect(of('outer')).toMatchObject({ 'langfuse.observation.type': 'span', 'langfuse.observation.level': 'WARNING' });
+    expect(of('inner')).toMatchObject({
+      'langfuse.observation.type': 'retriever', 'langfuse.observation.level': 'ERROR', 'langfuse.observation.status_message': 'boom',
+    });
+    expect(of('hit')).toMatchObject({ 'langfuse.observation.type': 'event', 'langfuse.observation.metadata.id': 7 });
+  });
+
+  it('reads LANGFUSE_HOST before LANGFUSE_BASE_URL, and says what a server that is too old needs', async () => {
+    process.env.LANGFUSE_HOST = `${address}/`;
+    process.env.LANGFUSE_BASE_URL = 'https://unused.example.com';
+    const obs = await connect('langfuse', { baseUrl: undefined });
+    answer = () => ({ status: 404 });
+    obs.startTrace('t').startSpan('s', 'custom').end();
+    await obs.flush();
+    expect(received[0].url).toBe('/api/public/otel/v1/traces');
+    expect([obs.failedDeliveries, warnings]).toEqual([1, [expect.stringMatching(/1 span.*langfuse.*status 404; .*3\.22\.0/)]]);
+    await obs.shutdown!();
+    expect(obs.isEnabled).toBe(false);
+  });
+
+  it('is sent to over plain http in a network of your own, with a warning', async () => {
+    expect((await connect('langfuse', { baseUrl: 'http://langfuse-web:3000' })).isEnabled).toBe(true);
+    expect(warnings).toEqual([expect.stringContaining('"http://langfuse-web:3000" without encryption')]);
+    expect((await connect('langfuse', { baseUrl: 'ftp://langfuse-web' })).isEnabled).toBe(false);
+  });
+
+  it('is the only one that gets these names', async () => {
+    const obs = await connect('laminar');
+    const span = obs.startTrace('t').startSpan('s', 'custom');
+    span.addEvent('e');
+    span.end();
+    await obs.flush();
+    expect(received[0].spans).toHaveLength(1);
+    expect(received[0].raw).not.toContain('langfuse');
   });
 });
 

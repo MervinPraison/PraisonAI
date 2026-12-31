@@ -228,7 +228,6 @@ export const OBSERVABILITY_TOOLS: Record<ObservabilityToolName, ObservabilityToo
   langfuse: {
     name: 'langfuse',
     package: 'langfuse',
-    needsPackage: true,
     envKey: 'LANGFUSE_SECRET_KEY',
     requiredEnv: ['LANGFUSE_PUBLIC_KEY'],
     description: 'Langfuse observability platform',
