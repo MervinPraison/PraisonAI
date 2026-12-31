@@ -10,6 +10,22 @@ import pytest
 from unittest.mock import Mock, patch, MagicMock
 
 
+@pytest.fixture(autouse=True)
+def _isolated_env(tmp_path, monkeypatch):
+    """Isolate host config, workspace, and approval env flags."""
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("PRAISONAI_HOME", str(home / ".praisonai"))
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE", raising=False)
+    monkeypatch.delenv("PRAISONAI_TOOL_SAFETY", raising=False)
+    monkeypatch.delenv("PRAISONAI_WORKSPACE", raising=False)
+
+
 class TestBotCapabilitiesWiring:
     """Test that bot capabilities are wired to Agent constructor."""
     
