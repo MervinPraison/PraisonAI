@@ -933,9 +933,11 @@ class ExecutionMixin:
         """Plan with the planner's own LLM, through this agent's model hooks."""
         from ..llm._model_middleware import adopt
         llm = planner._get_llm()
+        # The request is planning, not the answer: print it only for a verbose agent.
+        options = {"verbose": self.verbose, "markdown": self.markdown, "stream": False, **request}
         self._check_budget_before_request(self._custom_llm_hook_messages(request), model=planner.llm_model)
         with self._llm_usage_sink(llm), self._bind_model_middleware(), adopt(llm):
-            return llm.get_response(**request)
+            return llm.get_response(**options)
 
     def _planning_model_options(self, model):
         options = dict(self._llm_init_params or {})

@@ -215,7 +215,7 @@ class SuiteExecutor:
                 on_item_end(result, idx, total)
             
             # Check fail-fast
-            if self.fail_fast and result.status == "failed":
+            if self.fail_fast and result.status in ("failed", "timeout"):
                 # Mark remaining as skipped
                 for remaining_item in items[idx:]:
                     results.append(RunResult(

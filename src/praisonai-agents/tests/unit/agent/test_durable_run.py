@@ -1227,3 +1227,70 @@ def test_stream_fallback_restores_committed_tool_result(rewording_model, tmp_pat
 
     monkeypatch.setattr(completions, "create", create)
     assert "checked" in "".join(agent.iter_stream("Tell Ann."))
+
+
+def _booking(ran):
+    def execute(name, _arguments, *, tool_call_id=None, idempotency_key=None):
+        ran.append((name, idempotency_key))
+        return f"{name} {len(ran)}"
+    return execute
+
+
+def _call(context, mode, ran, name, arguments, call_id):
+    if mode == "sync":
+        return context.wrap_sync(_booking(ran))(name, arguments, tool_call_id=call_id)
+    return asyncio.run(context.wrap_async(_booking(ran))(name, arguments, tool_call_id=call_id))
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_a_reused_tool_call_id_runs_the_second_tool(mode):
+    """Some servers call the first tool call of every reply "call_0"."""
+    journal, ran = RunJournal(":memory:"), []
+    journal.open_run("run-1", task="task")
+    context = DurableRunContext(journal, "run-1", replaying=False)
+
+    assert _call(context, mode, ran, "book_flight", {}, "call_0") == "book_flight 1"
+    assert _call(context, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 2"
+    # The same call again asks for a fresh result, as in a run that is not durable.
+    assert _call(context, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 3"
+    assert len({key for _name, key in ran}) == 3
+
+    # A resumed run shows the model all three results, and each belongs to its own call.
+    resumed = DurableRunContext(journal, "run-1", replaying=True)
+    messages = resumed.restore_messages([{"role": "user", "content": "task"}])
+    names = [m["tool_calls"][0]["function"]["name"] for m in messages if m.get("tool_calls")]
+    assert names == ["book_flight", "book_hotel", "book_hotel"]
+    assert [m["content"] for m in messages if m["role"] == "tool"] == [
+        '"book_flight 1"', '"book_hotel 2"', '"book_hotel 3"']
+    ids = [m["tool_calls"][0]["id"] for m in messages if m.get("tool_calls")]
+    assert ids == [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+    assert len(set(ids)) == 3
+
+    # A new tool under a known id runs. The finished call itself is not repeated,
+    # but the journalled result is handed out once: a later poll under that id runs.
+    assert _call(resumed, mode, ran, "pay", {}, "call_0") == "pay 4"
+    assert _call(resumed, mode, ran, "book_flight", {}, "call_0") == "book_flight 1"
+    assert len(ran) == 4
+    assert _call(resumed, mode, ran, "book_flight", {}, "call_0") == "book_flight 5"
+
+    # A later call under the reused id was journalled under another id, and is
+    # still not booked twice.
+    again = DurableRunContext(journal, "run-1", replaying=True)
+    assert _call(again, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 2"
+    assert len(ran) == 5
+    journal.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_a_reused_id_of_a_call_cut_by_a_crash_does_not_block_another_tool(mode):
+    journal, ran = RunJournal(":memory:"), []
+    journal.open_run("run-1", task="task")
+    with pytest.raises(KeyboardInterrupt):
+        DurableRunContext(journal, "run-1", replaying=False).wrap_sync(
+            MagicMock(side_effect=KeyboardInterrupt)
+        )("book_flight", {}, tool_call_id="call_0")
+
+    resumed = DurableRunContext(journal, "run-1", replaying=True)
+    assert _call(resumed, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 1"
+    assert ran == [("book_hotel", "run-1:1:book_hotel")]
+    journal.close()

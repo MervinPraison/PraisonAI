@@ -115,7 +115,11 @@ def _llm_spec_with_max_tokens(
     if not spec.get("model"):
         spec["model"] = llm_spec if isinstance(llm_spec, str) else model
     if not spec.get("model"):
-        return llm_spec
+        if max_tokens == DEFAULT_MAX_TOKENS:
+            return llm_spec  # nobody asked for a limit: the agent picks its own model
+        from praisonaiagents import Agent
+
+        spec["model"] = Agent._get_default_model()
     spec["max_tokens"] = max_tokens
     return spec
 
@@ -3278,9 +3282,11 @@ def _run_prompt(
         # PRAISONAI_APPEND_SYSTEM_PROMPT export, and it reuses a cached agent
         # whose system prompt is already assembled — so attaching would silently
         # drop the requested suffix. The in-process path applies it correctly.
-        stateful_attach = bool(session_id) and not fork
+        # The warm runtime saves each turn of a session, so --no-save with a
+        # session runs here.
+        stateful_attach = bool(session_id) and not fork and not no_save
         runtime_eligible = (
-            (no_save or stateful_attach)
+            ((no_save and not session_id) or stateful_attach)
             and thinking_budget is None
             # The warm runtime API has no per-request output-budget field. A
             # resolved non-default budget must stay in-process so it cannot be
@@ -3383,7 +3389,8 @@ def _run_prompt(
                 approve_all_tools=approve_all_tools,
                 approval_timeout=approval_timeout,
                 permissions_config=permissions_config,
-                session_id=session_id,
+                # An agent with a session in its memory config saves to it.
+                session_id=None if no_save else session_id,
                 auto_save_name=auto_save_name,
                 no_rules=no_rules,
                 instructions=instructions,
@@ -3403,7 +3410,10 @@ def _run_prompt(
             if thinking_budget is not None:
                 agent.thinking_budget = thinking_budget
             if session_id or auto_save_name:
-                apply_cli_session_continuity(agent, session_id or auto_save_name, auto_save=auto_save_name)
+                apply_cli_session_continuity(
+                    agent, session_id or auto_save_name,
+                    auto_save=auto_save_name, persist=not no_save,
+                )
 
             # Bridge per-step agent events into the structured output stream
             # so `--output stream-json` surfaces tool/text events, not just
@@ -3438,6 +3448,7 @@ def _run_prompt(
                 model,
                 output,
                 suppress_info=_json_stdout,
+                agent_saves_totals=not no_save,
             )
 
             # `--output json` is a scripting surface, so *every* terminal outcome
@@ -3511,12 +3522,16 @@ def _run_prompt(
         
         args = Args()
         args.llm = model
-        args.verbose = verbose
+        # Without this the wrapper falls back to its step-by-step editor display.
+        answer_only = output_mode in ("plain", "silent")
+        args.output_format = "silent" if answer_only else None
+        args.verbose = verbose and not answer_only
         args.memory = memory
         args.tools = tools
         args.toolset = toolset
         args.max_tokens = max_tokens
-        args._max_tokens_explicit = max_tokens is not None
+        # An omitted --max-tokens has become the default by now.
+        args._max_tokens_explicit = max_tokens not in (None, DEFAULT_MAX_TOKENS)
         args.web_search = False
         args.web_fetch = False
         args.prompt_caching = False
@@ -3601,21 +3616,22 @@ def _run_prompt(
             data={"result": str(result) if result else None}
         )
 
-        # ``handle_direct_prompt`` owns stdout for normal agent display modes. Vision
-        # returns early without printing; restore stdout for ``--image`` only.
-        if image and succeeded:
+        # ``handle_direct_prompt`` owns stdout for normal agent display modes. It
+        # prints nothing for ``--output plain``/``silent``, and vision returns early
+        # without printing, so print the answer here for those.
+        if succeeded and (answer_only or image):
             try:
                 _wrapper_display = praison._resolve_display_mode()
             except Exception:
                 _wrapper_display = None
             if (
-                _wrapper_display not in ("silent", "json", "jsonl")
+                (answer_only or _wrapper_display not in ("silent", "json", "jsonl"))
                 and not _json_stdout
                 and not getattr(output, "is_json_mode", False)
             ):
-                _vision_text = _wrapper_result_text(result)
-                if _vision_text:
-                    print(_vision_text)
+                _answer = _wrapper_result_text(result)
+                if _answer:
+                    print(_answer)
 
         # Text paths: ``handle_direct_prompt`` already printed (no duplicate echo).
     
@@ -4484,7 +4500,7 @@ def _run_prompt_profiled(
     if session_id or auto_save_name:
         from ..state.project_sessions import build_cli_memory_config, apply_cli_session_continuity
         
-        memory_cfg = build_cli_memory_config(session_id, auto_save_name)
+        memory_cfg = None if no_save else build_cli_memory_config(session_id, auto_save_name)
         if memory_cfg is not None:
             agent_config["memory"] = memory_cfg
     
@@ -4493,7 +4509,10 @@ def _run_prompt_profiled(
     )
     agent = Agent(**agent_config)
     if session_id or auto_save_name:
-        apply_cli_session_continuity(agent, session_id or auto_save_name, auto_save=auto_save_name)
+        apply_cli_session_continuity(
+            agent, session_id or auto_save_name,
+            auto_save=auto_save_name, persist=not no_save,
+        )
     
     profiler.mark_init_end()
     
@@ -4506,7 +4525,9 @@ def _run_prompt_profiled(
         typer.echo(str(cut), err=True)
     profiler.mark_exec_end()
     
-    _record_session_usage(session_id or auto_save_name, model, None)
+    _record_session_usage(
+        session_id or auto_save_name, model, None, agent_saves_totals=not no_save
+    )
     
     profiler.stop()
     

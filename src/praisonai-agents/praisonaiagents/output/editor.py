@@ -156,7 +156,7 @@ class EditorOutput:
         """Display final agent output."""
         if self._use_rich:
             self._console.print()
-            self._console.print(content)
+            self._print_answer(self._safe_markup(content))
             self._console.print()
         else:
             print()
@@ -208,6 +208,10 @@ class EditorOutput:
         stream = getattr(self._console, "file", None)
         return _escape(safe_text(str(text), stream))
 
+    def _print_answer(self, markup: str) -> None:
+        """Print escaped model text; a pipe or file gets its lines unwrapped."""
+        self._console.print(markup, soft_wrap=not self._console.is_terminal)
+
     # ─────────────────────────────────────────────────────────────────────
     # Additional display methods (merged from CLI EditorDisplay)
     # ─────────────────────────────────────────────────────────────────────
@@ -225,7 +229,7 @@ class EditorOutput:
         self._add_block(BlockType.NARRATIVE, text)
         prefix = self._get_prefix(agent_name)
         if self._use_rich:
-            self._console.print(f"{self._safe_markup(prefix)}{self._safe_markup(text)}")
+            self._print_answer(f"{self._safe_markup(prefix)}{self._safe_markup(text)}")
         else:
             print(f"{prefix}{text}")
 

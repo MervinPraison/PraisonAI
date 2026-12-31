@@ -80,3 +80,46 @@ def test_propose_improvements_falls_back_when_core_llm_fails(optimizer, recipe_d
     report = SimpleNamespace(agent_scores=[], recommendations=["Be concise"], overall_score=5.0)
 
     assert optimizer.propose_improvements(report, recipe_dir) == ["Be concise"]
+
+
+@pytest.mark.parametrize(
+    "header, answer_header, expected",
+    [
+        ("", "", {}),
+        ("process: hierarchical\nmanager_llm: groq/x\n", "",
+         {"process": "hierarchical", "manager_llm": "groq/x"}),
+        ("process: hierarchical\nmanager_llm: groq/x\n",
+         "process: hierarchical\nmanager_llm: gpt-6-luna\n",
+         {"process": "hierarchical", "manager_llm": "groq/x"}),
+        ("process: sequential\n", "process: sequential\n", {"process": "sequential"}),
+    ],
+    ids=["none", "both-dropped", "manager-changed", "sequential"],
+)
+def test_apply_improvements_keeps_the_process_of_the_recipe(
+    optimizer, recipe_dir, complete, header, answer_header, expected
+):
+    import yaml
+
+    (recipe_dir / "agents.yaml").write_text(header + AGENTS_YAML)
+    answer = answer_header + AGENTS_YAML.replace("Write a poem", "Write a haiku")
+    complete.return_value = _model_answer(answer)
+
+    assert optimizer.apply_improvements(recipe_dir, ["Use a haiku"]) is True
+
+    data = yaml.safe_load((recipe_dir / "agents.yaml").read_text())
+    assert {k: data[k] for k in ("process", "manager_llm") if k in data} == expected
+    assert data["steps"][0]["action"] == "Write a haiku"
+
+
+def test_prompts_do_not_ask_the_model_to_add_a_manager(optimizer, recipe_dir, complete):
+    complete.return_value = _model_answer(AGENTS_YAML)
+    report = SimpleNamespace(agent_scores=[], recommendations=[], overall_score=5.0)
+
+    optimizer.propose_improvements(report, recipe_dir)
+    optimizer.apply_improvements(recipe_dir, ["Use a haiku"])
+
+    prompts = [str(call) for call in complete.call_args_list]
+    assert len(prompts) == 2
+    for prompt in prompts:
+        assert "manager_llm: gpt-6-luna" not in prompt
+        assert "ADD them after the metadata" not in prompt

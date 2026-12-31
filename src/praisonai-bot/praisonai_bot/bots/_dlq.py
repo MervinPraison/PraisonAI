@@ -42,7 +42,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Generic, List, Optional, Type, TypeVar, Union
@@ -724,6 +724,7 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         send: Callable[[OutboundDLQEntry], Awaitable[Any]],
         *,
         limit: int = 100,
+        prepare: Optional[Callable[[str], str]] = None,
     ) -> int:
         """Boot-time drain of parked replies through ``send`` (Issue #3862).
 
@@ -742,10 +743,14 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         double-park **while** a genuinely-new reply that fails concurrently is
         still persisted.
 
+        ``prepare`` changes the text before it is sent, for example to add a
+        note. Do it here and not in ``send``: a failed send parks the text that
+        it tried, and only a text known here is recognised as the same reply.
+
         Returns the number of successfully redelivered (deleted) entries.
         """
         return await self.replay(
-            lambda entry: self._redeliver_one(send, entry),
+            lambda entry: self._redeliver_one(send, entry, prepare),
             limit=limit,
         )
 
@@ -753,7 +758,10 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         self,
         send: Callable[[OutboundDLQEntry], Awaitable[Any]],
         entry: OutboundDLQEntry,
+        prepare: Optional[Callable[[str], str]] = None,
     ) -> bool:
+        if prepare is not None:
+            entry = replace(entry, reply_text=prepare(entry.reply_text))
         # Scope the nested-park suppression to *this* entry only, so a re-failed
         # redelivery keeps its single row while unrelated concurrent failures
         # are still persisted (Issue #3862).

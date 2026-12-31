@@ -320,9 +320,12 @@ class VideoAgent:
             output: Output preset ("silent", "verbose", etc.)
         """
         from ..utils.model_alias import resolve_model_connection
+        given = llm if llm is not None else model
         llm, base_url, api_key = resolve_model_connection(
-            llm, model, "VideoAgent", base_url, api_key
+            llm, model, "VideoAgent", base_url, api_key, also_reads=("api_version",)
         )
+        if isinstance(given, dict):
+            api_version = api_version or given.get("api_version")
         
         # Store core identity
         self.name = name or "VideoAgent"

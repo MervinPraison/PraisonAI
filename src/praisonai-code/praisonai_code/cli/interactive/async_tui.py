@@ -552,6 +552,16 @@ class AsyncTUI:
             self._checkpoints = None
         return self._checkpoints
 
+    def _replace_history(self, messages: List[dict]) -> None:
+        """Put another conversation in place of the current one (compacted, imported, resumed).
+
+        The list object stays the same, because the checkpoints rewind it. The
+        positions that they noted belong to the old conversation and are dropped.
+        """
+        self._conversation_history[:] = messages
+        if self._checkpoints is not None:
+            self._checkpoints.forget_conversation()
+
     def _checkpoint_turn(self, label: str) -> None:
         """Record a pre-turn checkpoint so the revert timeline exists."""
         ckpt = self._get_checkpoints()
@@ -560,6 +570,11 @@ class AsyncTUI:
                 ckpt.checkpoint_turn(label)
             except Exception:  # pragma: no cover - never break a turn
                 pass
+
+    @staticmethod
+    def _reverted_parts(turn) -> str:
+        """What went back: the conversation stays when it was replaced since that turn."""
+        return "files + conversation" if turn.message_count is not None else "files (not the conversation)"
 
     def _handle_undo(self) -> None:
         """/undo — roll files + conversation back to the previous turn."""
@@ -572,7 +587,7 @@ class AsyncTUI:
         if restored:
             self.messages.append(ChatMessage(
                 role="system",
-                content=f"Undone last turn — files + conversation reverted to {restored.short_id}.",
+                content=f"Undone last turn — {self._reverted_parts(restored)} reverted to {restored.short_id}.",
             ))
         else:
             self.messages.append(ChatMessage(role="system", content="No checkpoint to undo."))
@@ -610,7 +625,7 @@ class AsyncTUI:
         if restored:
             self.messages.append(ChatMessage(
                 role="system",
-                content=f"Reverted {n} turn(s) — files + conversation restored to {restored.short_id}.",
+                content=f"Reverted {n} turn(s) — {self._reverted_parts(restored)} restored to {restored.short_id}.",
             ))
         else:
             self.messages.append(ChatMessage(role="system", content="Failed to revert."))
@@ -1309,7 +1324,7 @@ class AsyncTUI:
                 self.messages.append(ChatMessage(role="system", content="Could not load session."))
                 return False
             self.session_id = session_id
-            self._conversation_history = history
+            self._replace_history(history)
             # Record the resumed id so the lazily-built agent is wired to the
             # same session store and its prior turns (real conversational
             # continuity, not display-only scrollback). See ``_build_agent``.
@@ -1661,7 +1676,7 @@ Tips:
                     
                     # Load messages from file
                     messages = data.get("messages", [])
-                    self._conversation_history = messages
+                    self._replace_history(messages)
                     self.session_id = data.get("session_id", self.session_id)
                     # Reported "Imported N messages" and then answered as though
                     # none of them existed: the pair-stepping loop wrote to the
@@ -2266,7 +2281,7 @@ Example: /handoff code "refactor the auth module" """
             return history, _set, "agent"
 
         def _set_local(messages):
-            self._conversation_history = list(messages)
+            self._replace_history(messages)
 
         return list(self._conversation_history), _set_local, "session"
 
@@ -2313,7 +2328,7 @@ Example: /handoff code "refactor the auth module" """
         set_history(optimized)
         if source == "agent":
             # Keep the transcript pane in step with the model's context.
-            self._conversation_history = list(optimized)
+            self._replace_history(optimized)
 
         strategy_used = getattr(result, "strategy_used", None)
         strategy_label = getattr(strategy_used, "value", strategy_used) or "smart"
@@ -2700,13 +2715,6 @@ Example: /handoff code "refactor the auth module" """
                 else self._process_file_mentions(prompt)
             )
             
-            # Checkpoint files + conversation at the turn boundary before the
-            # agent may mutate the workspace, so /undo and /revert can roll both
-            # back together. Read-only turns (reviews) never mutate files, so
-            # skip them to keep the revert timeline meaningful.
-            if not read_only:
-                self._checkpoint_turn(prompt[:60])
-            
             # Shrink the context *before* the turn if it is near the model's
             # budget, rather than letting the provider reject the request. The
             # pending prompt is included so a large incoming message that tips
@@ -2714,6 +2722,14 @@ Example: /handoff code "refactor the auth module" """
             # of being rejected by the provider.
             self._maybe_auto_compact(pending_prompt=prompt)
 
+            # Checkpoint files + conversation at the turn boundary before the
+            # agent may mutate the workspace, so /undo and /revert can roll both
+            # back together. Read-only turns (reviews) never mutate files, so
+            # skip them to keep the revert timeline meaningful. This comes after
+            # the compaction, which would drop the noted position again.
+            if not read_only:
+                self._checkpoint_turn(prompt[:60])
+            
             # Add to conversation history
             self._conversation_history.append({"role": "user", "content": prompt})
             

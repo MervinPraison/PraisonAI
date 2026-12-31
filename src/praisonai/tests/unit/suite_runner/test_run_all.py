@@ -156,7 +156,7 @@ def test_examples_parallel(examples):
     assert "✅ beta: ✅0 ❌0 ⏭️1 ⏱️0 ⚠️0\n" in result.output
 
 
-def test_group_error_is_reported_and_left_out(examples, monkeypatch):
+def test_group_error_is_reported_and_counted_as_a_failure(examples, monkeypatch):
     from praisonai.suite_runner.executor import SuiteExecutor
 
     run = SuiteExecutor.run
@@ -169,9 +169,10 @@ def test_group_error_is_reported_and_left_out(examples, monkeypatch):
     monkeypatch.setattr(SuiteExecutor, "run", fail_beta)
     result, out = _run(examples, "--quiet", "--ci")
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1  # a group that stops is a failure
     assert "FAIL beta: Error - boom\n" in result.output
-    assert [g["group"] for g in json.loads((out / "final_summary.json").read_text())["groups"]] == ["alpha"]
+    groups = json.loads((out / "final_summary.json").read_text())["groups"]
+    assert sorted((g["group"], g["failed"]) for g in groups) == [("alpha", 0), ("beta", 1)]
 
 
 def test_stats_table(examples):

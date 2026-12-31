@@ -219,6 +219,8 @@ class ScriptRunner:
                         except subprocess.TimeoutExpired:
                             process.kill()
                         status = "timeout"
+                        error_type = "TimeoutError"
+                        error_message = f"Exceeded {timeout}s timeout"
                         break
                     
                     events = sel.select(timeout=min(0.1, remaining))

@@ -12051,6 +12051,16 @@ class WebSocketGateway:
                         "agent '%s' will run non-durably", agent_id,
                     )
 
+            tool_config = None
+            retry = agent_def.get("tool_retry_policy")
+            if retry is not None:
+                from praisonaiagents.tools.retry import retry_policy_from_yaml
+
+                try:
+                    tool_config = {"retry_policy": retry_policy_from_yaml(retry)}
+                except ValueError as exc:
+                    raise ValueError(f"agents.{agent_id}: {exc}") from exc
+
             # Use model= (preferred) instead of deprecated llm=
             agent = Agent(
                 name=agent_id,
@@ -12069,6 +12079,7 @@ class WebSocketGateway:
                 api_key=api_key,
                 guardrails=guardrail_prompt,
                 execution=execution_cfg,
+                tool_config=tool_config,
             )
 
             # No memory configured: bot defaults may inject memory keyed on
@@ -12775,19 +12786,20 @@ class WebSocketGateway:
         limit = getattr(capabilities, "max_message_length", 0)
         unit = getattr(capabilities, "length_unit", "codepoints")
 
+        def _label(text: str) -> str:
+            labelled = text if text.startswith(RECOVERED_NOTE) else RECOVERED_NOTE + text
+            if (
+                not isinstance(limit, int)
+                or limit <= 0
+                or _calculate_length(labelled, unit) <= limit
+            ):
+                return labelled
+            return text
+
         async def _send(entry: Any) -> Any:
-            text = entry.reply_text
-            if not text.startswith(RECOVERED_NOTE):
-                labelled = RECOVERED_NOTE + text
-                if (
-                    not isinstance(limit, int)
-                    or limit <= 0
-                    or _calculate_length(labelled, unit) <= limit
-                ):
-                    text = labelled
             sent = await send_message(
                 entry.channel_id,
-                text,
+                entry.reply_text,
                 reply_to=entry.reply_to or None,
                 thread_id=entry.thread_id or None,
             )
@@ -12798,7 +12810,7 @@ class WebSocketGateway:
             return sent
 
         try:
-            redelivered = await dlq.redeliver(_send)
+            redelivered = await dlq.redeliver(_send, prepare=_label)
         except Exception as exc:  # pragma: no cover — recovery is best-effort
             logger.debug("Outbound crash-replay skipped: %s", exc)
             return
@@ -14994,6 +15006,16 @@ class WebSocketGateway:
                         "Cannot remove gateway.auth.trusted_proxy without gateway.auth_token; "
                         "set one, or restart the gateway"
                     )
+            # Checked here: a selective reload drops the live agents before it
+            # builds the new ones.
+            for agent_id, agent_def in (new_cfg.get("agents") or {}).items():
+                if isinstance(agent_def, dict) and agent_def.get("tool_retry_policy") is not None:
+                    from praisonaiagents.tools.retry import retry_policy_from_yaml
+
+                    try:
+                        retry_policy_from_yaml(agent_def["tool_retry_policy"])
+                    except ValueError as e:
+                        raise ValueError(f"agents.{agent_id}: {e}") from e
         except (FileNotFoundError, ValueError) as e:
             logger.error(f"Reload failed — config invalid: {e}")
             # Issue #3049: record the failure so the operator sees the edit was

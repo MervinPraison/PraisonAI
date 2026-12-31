@@ -319,6 +319,48 @@ def _is_capability_command(argv):
     return found is not None and found[0] not in _get_typer_commands()
 
 
+# Older verbs that print their commands for ``praisonai VERB help``.
+_LEGACY_VERBS_WITH_HELP = frozenset({"thinking", "compaction", "output", "persistence"})
+
+# Words that look like a command group but are none, with the number of words that
+# may follow each action. See ``_not_a_command_hint``.
+_NOT_COMMANDS = {
+    "background": (
+        {"list": 0, "clear": 0, "submit": 0, "status": 1, "cancel": 1},
+        "Background tasks end together with the program that started them, so another\n"
+        "command cannot see them. What you can use instead:\n"
+        "  /tasks inside 'praisonai code'     # tasks of that session\n"
+        "  praisonai run submit \"<prompt>\"   # long jobs, needs 'praisonai serve jobs'\n"
+        "  praisonai schedule                 # regular runs",
+    ),
+    "policy": (
+        {"list": 0, "init": 0, "check": 1},
+        "Policies are set in Python, with praisonaiagents.policy. For the tools of the\n"
+        "command line use:\n"
+        "  praisonai permissions",
+    ),
+}
+
+
+def _not_a_command_hint(argv):
+    """Return a hint when ``argv`` reads like a command of ``_NOT_COMMANDS``.
+
+    Only the exact form counts, so that ``praisonai background music for a cafe``
+    stays a prompt.
+    """
+    words = []
+    for arg in argv:
+        if arg.startswith("-"):
+            break
+        words.append(arg)
+    if not words or words[0] not in _NOT_COMMANDS:
+        return None
+    actions, hint = _NOT_COMMANDS[words[0]]
+    if len(words) == 1:
+        return hint if argv[1:] in ([], ["--help"], ["-h"]) else None
+    return hint if len(words) - 2 <= actions.get(words[1], -1) else None
+
+
 def _iter_argv_tokens(argv, value_opts=None):
     """Classify each ``argv`` token, yielding ``(arg, name, kind)``.
 
@@ -728,12 +770,21 @@ def main():
         print(f"PraisonAI version {__version__}")
         return
 
-    # 2. Help flags → always Typer (global help or command help)
+    hint = _not_a_command_hint(argv)
+    if hint:
+        print(f"Error: 'praisonai {argv[0]}' is not a command.\n{hint}", file=sys.stderr)
+        print('To run it as a prompt instead: praisonai run "..."', file=sys.stderr)
+        sys.exit(2)
+
+    # 2. Help flags → Typer (global help or command help)
     #    ``migrate`` and the capability verbs (``videos``, ``audio`` ...) are not
-    #    Typer commands and print their own help.
+    #    Typer commands and print their own help. A verb that only the legacy
+    #    dispatcher knows must not reach Typer either.
     if "--help" in argv or "-h" in argv:
         if argv[0] == "migrate" or _is_capability_command(argv):
             _run_legacy(argv)
+        elif argv[0] in _LEGACY_VERBS_WITH_HELP and argv[0] not in _get_typer_commands():
+            _run_legacy([argv[0], "help"])
         else:
             _run_typer(argv)
         return

@@ -100,10 +100,12 @@ def test_llm_spec_budget_preserves_existing_options():
     [
         ("provider/model", None, 4096, {"model": "provider/model", "max_tokens": 4096}),
         ("provider/model", None, None, "provider/model"),
-        (None, None, 4096, None),
+        (None, None, 4096, {"model": "gpt-6-luna", "max_tokens": 4096}),
+        (None, None, 16000, None),  # what an omitted --max-tokens resolves to
     ],
 )
-def test_llm_spec_budget_for_string_or_missing_model(spec, model, budget, expected):
+def test_llm_spec_budget_for_string_or_missing_model(monkeypatch, spec, model, budget, expected):
+    monkeypatch.setattr("praisonaiagents.Agent._get_default_model", lambda: "gpt-6-luna")
     assert run_command._llm_spec_with_max_tokens(spec, model, budget) == expected
 
 

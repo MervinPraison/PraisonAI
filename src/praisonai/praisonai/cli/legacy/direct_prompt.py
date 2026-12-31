@@ -672,10 +672,14 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
         else:
             agent_config["tools"] = []  # Explicitly set empty tools
         
-        # Add llm if specified
-        if hasattr(self, 'args') and self.args.llm:
+        # Add llm if specified. A limit that the user typed needs a model to go with.
+        max_tokens_typed = hasattr(self, 'args') and getattr(self.args, '_max_tokens_explicit', False)
+        temperature = getattr(self.args, 'temperature', None) if hasattr(self, 'args') else None
+        if hasattr(self, 'args') and (self.args.llm or max_tokens_typed or temperature is not None):
             # Build LLM config dict
-            llm_config = {"model": self.args.llm}
+            llm_config = {"model": self.args.llm or PraisonAgent._get_default_model()}
+            if temperature is not None:
+                llm_config["temperature"] = temperature
             
             # Add max_tokens if specified
             max_tokens = getattr(self.args, 'max_tokens', 16000)
@@ -695,11 +699,16 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
 
         # Add feature flags if enabled
         if hasattr(self, 'args'):
-            if getattr(self.args, 'web_search', False) or getattr(self.args, 'web_fetch', False):
-                from praisonaiagents.config.web_config import WebConfig
-                agent_config["web"] = WebConfig(
-                    search=getattr(self.args, 'web_search', False),
-                    fetch=getattr(self.args, 'web_fetch', False),
+            rpm = getattr(self.args, 'rpm', None)
+            tpm = getattr(self.args, 'tpm', None)
+            if rpm is not None or tpm is not None:
+                if min(n for n in (rpm, tpm) if n is not None) <= 0:
+                    print("[red]ERROR: --rpm and --tpm must be positive numbers.[/red]", file=sys.stderr)
+                    sys.exit(2)
+                from praisonaiagents import ExecutionConfig
+                from praisonaiagents.llm.rate_limiter import RateLimiter
+                agent_config["execution"] = ExecutionConfig(
+                    rate_limiter=RateLimiter(requests_per_minute=rpm, tokens_per_minute=tpm)
                 )
             if getattr(self.args, 'prompt_caching', False):
                 from praisonaiagents import CachingConfig
@@ -817,9 +826,7 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
                     agent_config["memory"] = True
                 if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
                     print("[bold cyan]Memory enabled - agent will remember context across sessions[/bold cyan]")
-            elif getattr(self.args, 'cli_project_sessions', False) and (
-                getattr(self.args, 'resume_session', None) or getattr(self.args, 'auto_save', None)
-            ):
+            elif getattr(self.args, 'cli_project_sessions', False) and getattr(self.args, 'auto_save', None):
                 from ..state.project_sessions import build_cli_memory_config
                 agent_config["memory"] = build_cli_memory_config(
                     getattr(self.args, 'resume_session', None),
@@ -843,7 +850,12 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
             # CLI session continuity from `praison run --continue/--session`
             # Only apply for resume sessions, not plain --auto-save
             _resume_id = getattr(self.args, 'resume_session', None)
-            if _resume_id:
+            # `run --session X --no-save`: apply_cli_session_continuity below
+            # loads the history; an agent with a memory config would also save.
+            _read_only = getattr(self.args, 'cli_project_sessions', False) and not getattr(
+                self.args, 'auto_save', None
+            )
+            if _resume_id and not _read_only:
                 _auto_save_id = getattr(self.args, 'auto_save', None)
                 from ..utils.project import build_cli_memory_config
                 _session_cfg = build_cli_memory_config(
@@ -949,6 +961,34 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
                 provider = getattr(self.args, 'router_provider', None)
                 selected_model = router.select_model(prompt, provider)
                 agent_config["llm"] = selected_model
+                if max_tokens_typed:
+                    from praisonai_code.cli.commands.run import _llm_spec_with_max_tokens, _resolve_max_tokens
+                    agent_config["llm"] = _llm_spec_with_max_tokens(
+                        selected_model, None, _resolve_max_tokens(selected_model, self.args.max_tokens))
+                if temperature is not None:
+                    spec = agent_config["llm"]
+                    spec = dict(spec) if isinstance(spec, dict) else {"model": spec}
+                    spec["temperature"] = temperature
+                    agent_config["llm"] = spec
+
+            # --web and --web-search are one option, stored as "web". This stands
+            # behind the router, because web fetch depends on the final model.
+            web_search = bool(getattr(self.args, 'web', False))
+            web_fetch = bool(getattr(self.args, 'web_fetch', False))
+            if web_fetch:
+                from praisonaiagents.llm.model_capabilities import supports_web_fetch
+                llm = agent_config.get("llm") or PraisonAgent._get_default_model()
+                model = llm["model"] if isinstance(llm, dict) else llm
+                if not supports_web_fetch(model):
+                    print(
+                        f"[yellow]Warning: --web-fetch needs a Claude model (--llm anthropic/...), "
+                        f"so it is off for {model}.[/yellow]",
+                        file=sys.stderr,
+                    )
+                    web_fetch = False
+            if web_search or web_fetch:
+                from praisonaiagents import WebConfig
+                agent_config["web"] = WebConfig(search=web_search, fetch=web_fetch)
 
             if getattr(self.args, "server_side_conversation", False):
                 llm = agent_config.get("llm")
@@ -1184,7 +1224,9 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
             auto_save = getattr(self.args, 'auto_save', None)
             if session_id:
                 from ..state.project_sessions import apply_cli_session_continuity
-                apply_cli_session_continuity(agent, session_id, auto_save=auto_save)
+                apply_cli_session_continuity(
+                    agent, session_id, auto_save=auto_save, persist=bool(auto_save)
+                )
         
         # AutoRag - Automatic RAG retrieval decision
         if hasattr(self, 'args') and getattr(self.args, 'auto_rag', False):

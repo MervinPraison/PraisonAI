@@ -437,45 +437,15 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
         """
         retry = details.get('tool_retry_policy')
         if retry is not None:
-            from praisonaiagents.config.feature_configs import ToolConfig
-            from praisonaiagents.tools.retry import RetryPolicy
-            if not isinstance(retry, RetryPolicy):
-                valid = ('max_attempts', 'delay', 'backoff_factor', 'max_delay', 'retry_on')
-                unknown = [key for key in retry if key not in valid] if isinstance(retry, dict) else []
-                if unknown:
-                    logger.warning(
-                        "Agent %r: tool_retry_policy ignores %s. Valid keys: %s "
-                        "(delay and max_delay are in seconds).",
-                        role_name, unknown, ', '.join(valid),
-                    )
-                get = retry.get if isinstance(retry, dict) else (
-                    lambda k, d=None: getattr(retry, k, d)
-                )
-                initial_ms = int(float(get('delay', 1.0) or 0) * 1000)
-                max_delay = get('max_delay', None)
-                max_ms = int(float(60.0 if max_delay is None else max_delay) * 1000)
-                attempts = int(get('max_attempts', None) or 0)
-                execution = agent_kwargs.get('execution')
-                if not attempts and execution is not None:
-                    # A policy that does not name the attempts keeps the agent's
-                    # own limit, which counts retries and not runs.
-                    from praisonaiagents.config.feature_configs import ExecutionConfig
-                    from praisonaiagents.config.param_resolver import resolve_execution
-                    execution = resolve_execution(execution, ExecutionConfig)
-                    attempts = getattr(execution, 'max_retry_limit', 2) + 1
-                attempts = attempts or 3
-                extra = {}
-                if get('retry_on', None) is not None:  # an empty list is a choice too
-                    extra['retry_on'] = set(get('retry_on'))
-                retry = RetryPolicy(
-                    max_attempts=attempts,
-                    initial_delay_ms=initial_ms,
-                    backoff_factor=float(get('backoff_factor', 2.0) or 2.0),
-                    # RetryPolicy requires max >= initial; an omitted or
-                    # smaller cap must not reject a schema-valid delay.
-                    max_delay_ms=max(max_ms, initial_ms),
-                    **extra,
-                )
+            from praisonaiagents.config.feature_configs import ExecutionConfig, ToolConfig
+            from praisonaiagents.config.param_resolver import resolve_execution
+            from praisonaiagents.tools.retry import retry_policy_from_yaml
+            if hasattr(retry, 'model_dump'):
+                retry = retry.model_dump(exclude_unset=True)
+            execution = agent_kwargs.get('execution')
+            if execution is not None:
+                execution = resolve_execution(execution, ExecutionConfig)
+            retry = retry_policy_from_yaml(retry, getattr(execution, 'max_retry_limit', None))
             agent_kwargs['tool_config'] = ToolConfig(retry_policy=retry)
 
         planning_tools = details.get('planning_tools')

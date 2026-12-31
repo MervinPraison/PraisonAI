@@ -47,6 +47,9 @@ def workflow_run(
     from praisonai_code.cli.features._approval_bridge import note_ignored_file_permissions
     note_ignored_file_permissions(file)
 
+    if any(arg == "--tool-timeout" or arg.startswith("--tool-timeout=") for arg in ctx.args):
+        typer.echo("Warning: workflow run does not apply --tool-timeout.", err=True)
+
     argv = ['workflow', 'run', file]
     # Pass through extra args (includes --var arguments and custom flags)
     argv.extend(ctx.args)

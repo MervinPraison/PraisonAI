@@ -225,11 +225,11 @@ def test_stop_reason_crosses_runtime_http_boundary(isolated_project, monkeypatch
             monkeypatch.setattr(runtime_mod, "get_runtime_descriptor", lambda **kwargs: descriptor)
             monkeypatch.setattr(run_cmd, "get_output_controller", OutputController)
             with pytest.raises(typer.Exit) as exc:
-                run_cmd._run_prompt("truncated", output_mode="json", no_save=True, session=session_id)
+                run_cmd._run_prompt("truncated", output_mode="json", no_save=not session_id, session=session_id)
             assert exc.value.exit_code == 2
             assert json.loads(capsys.readouterr().out) == {"result": "truncated", "status": "truncated"}
 
-            run_cmd._run_prompt("answer", output_mode="json", no_save=True, session=session_id)
+            run_cmd._run_prompt("answer", output_mode="json", no_save=not session_id, session=session_id)
             assert json.loads(capsys.readouterr().out) == {"result": "answer", "status": "ok"}
         finally:
             server.shutdown()

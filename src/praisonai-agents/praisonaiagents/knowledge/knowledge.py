@@ -996,6 +996,9 @@ class Knowledge:
         
         start_time = time_module.time()
         
+        if not os.path.exists(path):
+            return IndexResult(success=False, errors=[f"{path}: no such file or directory"])
+
         result = IndexResult()
         
         # Initialize file tracker for incremental indexing

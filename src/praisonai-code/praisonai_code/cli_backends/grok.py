@@ -7,10 +7,11 @@ import copy
 import os
 import subprocess
 import warnings
-from typing import AsyncIterator, List, Optional
+from typing import AsyncIterator, List, Optional, Tuple
 
 from ._errors import called_process_error_message
 from ._process import communicate
+from ._sessions import ToolSessions, json_objects, reported_error, with_option
 
 try:
     from praisonaiagents import (
@@ -50,6 +51,7 @@ class GrokBackend:
                 in the next release too, where the default arguments no longer have it
         """
         self.config = copy.deepcopy(config if config is not None else DEFAULT_CONFIG)
+        self._sessions = ToolSessions()
         self._approve_all = unsafe and os.getenv("PRAISONAI_GROK_BYPASS_PERMISSIONS") == "1"
 
     async def execute(
@@ -71,7 +73,7 @@ class GrokBackend:
         try:
             content = await self._execute_subprocess(cmd)
             return CliBackendResult(
-                content=content.strip(),
+                content=self._sessions.remember(session, self._read_reply(content)),
                 session_id=session.session_id if session else None,
                 metadata={"command": cmd},
             )
@@ -109,14 +111,17 @@ class GrokBackend:
                 "From the next release on, Grok asks before it runs a tool: --always-approve is no longer a default "
                 "argument. To keep it, use GrokBackend(unsafe=True) with PRAISONAI_GROK_BYPASS_PERMISSIONS=1.",
                 FutureWarning, stacklevel=3)
-        cmd = [self.config.command, *self.config.args, "--cwd", kwargs.get("cwd") or os.getcwd()]
+        # Only the JSON output names the session.
+        cmd = [self.config.command, *with_option(self.config.args, "--output-format", "json"),
+               "--cwd", kwargs.get("cwd") or os.getcwd()]
 
         model = kwargs.get("model")
         if model:
             cmd.extend(["--model", str(model)])
 
-        if session and session.session_id and getattr(session, "is_resume", False):
-            cmd.extend(["--resume", session.session_id])
+        tool_id = self._sessions.to_resume(session)
+        if tool_id:
+            cmd.extend(["--resume", tool_id])
 
         if system_prompt:
             cmd.extend(["--system-prompt-override", system_prompt])
@@ -127,6 +132,14 @@ class GrokBackend:
 
         cmd.extend(["-p", prompt])
         return cmd
+
+    @staticmethod
+    def _read_reply(output: str) -> Tuple[str, Optional[str]]:
+        """The answer and the session id of a JSON reply."""
+        for reply in json_objects(output):
+            if "text" in reply or "sessionId" in reply:
+                return reply.get("text") or "", reply.get("sessionId")
+        return output, None  # not the JSON reply: plain text
 
     async def _execute_subprocess(self, cmd: List[str]) -> str:
         process = await asyncio.create_subprocess_exec(
@@ -142,7 +155,8 @@ class GrokBackend:
             raise TimeoutError(f"Grok CLI timed out after {self.config.timeout_ms}ms") from exc
 
         if process.returncode != 0:
-            error_msg = stderr.decode() if stderr else f"Exit code {process.returncode}"
+            error_msg = reported_error(stdout.decode()) or (
+                stderr.decode() if stderr else f"Exit code {process.returncode}")
             raise subprocess.CalledProcessError(process.returncode, cmd, stderr=error_msg)
 
         return stdout.decode()

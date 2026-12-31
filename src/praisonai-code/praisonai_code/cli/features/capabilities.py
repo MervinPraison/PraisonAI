@@ -1475,6 +1475,12 @@ def run_capability(command: str, argv: List[str]) -> int:
     end = argv.index("--") if "--" in argv else len(argv)
     options = [token for token in argv[:end]
                if token not in switches and not re.fullmatch(r"-[vq]{2,}", token)]
+    if command in _SUBCOMMAND_VERBS:
+        while options and options[0] in ("-v", "-q"):  # before the subcommand they are always display switches
+            options.pop(0)
+    if command == "images":  # a -q without a value is --quiet, not --quality
+        options = [token for at, token in enumerate(options)
+                   if token != "-q" or (options[at + 1:] and not options[at + 1].startswith("-"))]
     argv = options + argv[end:]
     wants_help = "--help" in options or "-h" in options
     if command in _SUBCOMMAND_VERBS and argv[:1] in (["--help"], ["-h"]):

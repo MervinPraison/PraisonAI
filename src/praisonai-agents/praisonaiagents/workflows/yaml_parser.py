@@ -504,6 +504,9 @@ class YAMLWorkflowParser:
             if isinstance(role_config.get('execution'), dict):
                 agent['execution'] = role_config['execution']
 
+            if 'tool_retry_policy' in role_config:
+                agent['tool_retry_policy'] = role_config['tool_retry_policy']
+
             for key in ('approval', 'permissions'):
                 if key in role_config:
                     agent[key] = role_config[key]
@@ -647,6 +650,10 @@ class YAMLWorkflowParser:
                 and tool_timeout > 0
             ):
                 agent_kwargs['tool_config'] = {'timeout': tool_timeout}
+            if config.get('tool_retry_policy') is not None:
+                from ..tools.retry import retry_policy_from_yaml
+                agent_kwargs.setdefault('tool_config', {})['retry_policy'] = retry_policy_from_yaml(
+                    config['tool_retry_policy'], _execution.get('max_retry_limit'))
             _reflection: Dict[str, Any] = {}
             if reflect_llm is not None:
                 _reflection['llm'] = reflect_llm

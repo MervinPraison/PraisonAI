@@ -620,60 +620,104 @@ dlq_app = typer.Typer(
 app.add_typer(dlq_app, name="dlq")
 
 
-def _resolve_dlq_path(path: Optional[str]) -> str:
+_DLQ_PATH_HELP = "Path to one DLQ sqlite file. Default: the files of all platforms."
+_DLQ_PLATFORM_HELP = "Only the DLQ of this platform, for example telegram."
+
+
+def _dlq_file(path: Optional[str]) -> Optional[str]:
+    """The one file that the user named, with ``--path`` or in the environment."""
     import os
+
+    return path or os.environ.get("PRAISONAI_DLQ_PATH")
+
+
+def _check_one_selector(path: Optional[str], platform: Optional[str]) -> None:
+    """``--platform`` picks among the per-platform files. It cannot filter a named one."""
+    if platform and _dlq_file(path):
+        typer.echo("--platform cannot be combined with --path or PRAISONAI_DLQ_PATH: "
+                   "one file is used whole.", err=True)
+        raise typer.Exit(2)
+
+
+def _find_dlqs(path: Optional[str], platform: Optional[str]) -> tuple[list, str]:
+    """The stores with entries, and where they were looked for.
+
+    Each bot writes ``<home>/state/<platform>/inbound_dlq.sqlite``. ``dlq.sqlite``
+    in the home folder was the only file that these commands read before, so it
+    may hold the messages of a program that passed that path.
+    """
+    import os
+    from pathlib import Path
+
+    from praisonai_bot.bots import InboundDLQ
+
+    path = _dlq_file(path)
     if path:
-        return os.path.expanduser(path)
-    return os.path.expanduser(
-        os.environ.get("PRAISONAI_DLQ_PATH", "~/.praisonai/dlq.sqlite")
-    )
+        files, place = [Path(path).expanduser()], os.path.expanduser(path)
+    else:
+        home = Path(os.environ.get("PRAISONAI_HOME") or "~/.praisonai").expanduser()
+        files = sorted(home.glob("state/*/inbound_dlq.sqlite"))
+        if platform:
+            files = [f for f in files if f.parent.name == platform]
+        else:
+            files += [home / "state" / "inbound_dlq.sqlite", home / "dlq.sqlite"]
+        place = str(home / "state" / (platform or "*") / "inbound_dlq.sqlite")
+    stores = [InboundDLQ(path=f) for f in files if f.is_file()]
+    return [store for store in stores if store.size()], place
 
 
 @dlq_app.command("list")
 def dlq_list(
-    path: Optional[str] = typer.Option(
-        None, "--path", "-p", help="Path to DLQ sqlite file."
-    ),
-    limit: int = typer.Option(20, "--limit", "-n", help="Max entries to show."),
+    path: Optional[str] = typer.Option(None, "--path", "-p", help=_DLQ_PATH_HELP),
+    limit: int = typer.Option(20, "--limit", "-n", help="Max entries to show for each file."),
+    platform: Optional[str] = typer.Option(None, "--platform", help=_DLQ_PLATFORM_HELP),
 ):
     """List entries in the inbound DLQ (newest first)."""
-    from praisonai_bot.bots import InboundDLQ
-
-    dlq = InboundDLQ(path=_resolve_dlq_path(path))
-    entries = dlq.list(limit=limit)
-    if not entries:
-        typer.echo(f"DLQ empty (path={dlq.path})")
+    _check_one_selector(path, platform)
+    stores, place = _find_dlqs(path, platform)
+    if not stores:
+        typer.echo(f"DLQ empty (path={place})")
         raise typer.Exit(0)
 
-    typer.echo(f"DLQ {dlq.path} — {dlq.size()} entries (showing {len(entries)}):")
-    for e in entries:
-        prompt_preview = (e.prompt[:60] + "…") if len(e.prompt) > 60 else e.prompt
-        typer.echo(
-            f"  [{e.id:>5}] {e.platform:<10} user={e.user_id:<16} "
-            f"attempts={e.attempts}  err={e.error[:50]}  prompt={prompt_preview!r}"
-        )
+    for dlq in stores:
+        entries = dlq.list(limit=limit)
+        typer.echo(f"DLQ {dlq.path} — {dlq.size()} entries (showing {len(entries)}):")
+        for e in entries:
+            prompt_preview = (e.prompt[:60] + "…") if len(e.prompt) > 60 else e.prompt
+            typer.echo(
+                f"  [{e.id:>5}] {e.platform:<10} user={e.user_id:<16} "
+                f"attempts={e.attempts}  err={e.error[:50]}  prompt={prompt_preview!r}"
+            )
 
 
 @dlq_app.command("purge")
 def dlq_purge(
-    path: Optional[str] = typer.Option(None, "--path", "-p"),
+    path: Optional[str] = typer.Option(None, "--path", "-p", help=_DLQ_PATH_HELP),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation."),
+    platform: Optional[str] = typer.Option(None, "--platform", help=_DLQ_PLATFORM_HELP),
 ):
     """Delete all entries from the DLQ."""
-    from praisonai_bot.bots import InboundDLQ
-
-    dlq = InboundDLQ(path=_resolve_dlq_path(path))
-    n = dlq.size()
-    if n == 0:
+    _check_one_selector(path, platform)
+    stores, _ = _find_dlqs(path, platform)
+    if not stores:
         typer.echo("DLQ already empty.")
         raise typer.Exit(0)
+    if yes and len(stores) > 1 and not platform:
+        # Without the question nobody sees which files would be emptied.
+        typer.echo("Several files hold failed messages. Choose one with --platform or --path, "
+                   "or leave out --yes:")
+        for store in stores:
+            typer.echo(f"  {store.path}")
+        raise typer.Exit(2)
 
     if not yes:
-        confirm = typer.confirm(f"Delete all {n} entries from {dlq.path}?")
+        n = sum(dlq.size() for dlq in stores)
+        files = ", ".join(str(dlq.path) for dlq in stores)
+        confirm = typer.confirm(f"Delete all {n} entries from {files}?")
         if not confirm:
             raise typer.Exit(0)
 
-    removed = dlq.purge()
+    removed = sum(dlq.purge() for dlq in stores)
     typer.echo(f"Purged {removed} entries.")
 
 
@@ -683,17 +727,21 @@ def dlq_replay(
         ..., "--config", "-c",
         help="Path to bot YAML config (provides agent + platform).",
     ),
-    path: Optional[str] = typer.Option(None, "--path", "-p"),
+    path: Optional[str] = typer.Option(None, "--path", "-p", help=_DLQ_PATH_HELP),
     limit: int = typer.Option(50, "--limit", "-n"),
+    platform: Optional[str] = typer.Option(None, "--platform", help=_DLQ_PLATFORM_HELP),
 ):
     """Replay DLQ entries through the configured agent.
 
     Loads the bot YAML, instantiates the agent, and re-runs each entry
     through ``BotSessionManager.chat()``. Successful entries are removed;
-    failed entries are kept for the next attempt, unless a tool had run.
+    failed entries are kept for the next attempt, unless a tool had run. Only
+    the messages of one platform are replayed: ``--platform``, or ``platform``
+    in the YAML.
     """
+    _check_one_selector(path, platform)
     import asyncio
-    from praisonai_bot.bots import InboundDLQ, BotSessionManager
+    from praisonai_bot.bots import BotSessionManager
     from praisonai_bot.bots._config_compose import load_config_to_run
     from praisonai_bot.bots._turn_outcome import may_repeat
     from praisonai_bot.cli.features.bots_cli import _AGENT_FILE_KEYS, BotHandler, _fill_env
@@ -708,12 +756,26 @@ def dlq_replay(
     # A bot file without an agent block runs the default assistant, as `bot start` does.
     agent_file = None if "platform" in cfg and not any(k in cfg for k in ("agents", *_AGENT_FILE_KEYS)) else config
     agent = BotHandler()._load_agent(agent_file, agent_config_dict=agent_config_dict)
-    platform = cfg.get("platform", "")
+    platform = platform or cfg.get("platform", "")
 
-    dlq = InboundDLQ(path=_resolve_dlq_path(path))
-    if dlq.size() == 0:
+    stores, _ = _find_dlqs(path, platform)
+    if not stores:
         typer.echo("DLQ empty — nothing to replay.")
+        if not _dlq_file(path):
+            # Files that no platform owns: `dlq list` shows them, so say how to replay them.
+            for store in _find_dlqs(None, None)[0]:
+                if store.path.name == "dlq.sqlite" or store.path.parent.name == "state":
+                    typer.echo(f"{store.size()} entries are in {store.path}; replay them with --path.")
         raise typer.Exit(0)
+    if len(stores) > 1:
+        # One agent must not answer the messages of another bot.
+        typer.echo("Several platforms have failed messages. Choose one with --platform or --path:")
+        for store in stores:
+            typer.echo(f"  {store.path}")
+        raise typer.Exit(2)
+    dlq = stores[0]
+    if not platform and not _dlq_file(path) and dlq.path.parent.name != "state" and dlq.path.name == "inbound_dlq.sqlite":
+        platform = dlq.path.parent.name  # the only file with entries names its bot
 
     mgr = BotSessionManager(platform=platform)
     removed = []

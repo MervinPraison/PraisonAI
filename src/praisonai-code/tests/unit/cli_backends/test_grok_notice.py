@@ -27,7 +27,7 @@ def test_both_switches_keep_it_without_a_notice(monkeypatch, unsafe, variable, q
     assert "--always-approve" in command and (not notices) is quiet
 
 
-@pytest.mark.parametrize("args", [["--output-format", "plain"], ["--always-approve"]])
+@pytest.mark.parametrize("args", [["--max-turns", "3"], ["--always-approve"]])
 def test_own_arguments_are_a_choice(args):
     backend = GrokBackend()
     backend.config.args = args

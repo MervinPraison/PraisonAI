@@ -635,3 +635,28 @@ def test_a_cancel_during_a_voice_post_keeps_that_turn():
     assert [m["content"] for m in room.chat_history] == [
         "find flats", "lead: lead here @writer", "writer: writer here",
     ]
+
+
+def test_gateway_agent_gets_its_tool_retry_policy():
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._create_agents_from_config({"a": {"model": "gpt-4o-mini", "tool_retry_policy": {"max_attempts": 5}}})
+    assert gateway.get_agent("a")._tool_retry_policy.max_attempts == 5
+    with pytest.raises(ValueError, match="agents.b"):
+        gateway._create_agents_from_config({"b": {"model": "gpt-4o-mini", "tool_retry_policy": "fast"}})
+
+
+def test_a_bad_tool_retry_policy_rejects_the_reload_and_keeps_the_agents(tmp_path):
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._create_agents_from_config({"a": {"model": "gpt-4o-mini"}})
+    path = tmp_path / "gateway.yaml"
+    path.write_text("agents:\n  a:\n    model: gpt-4o-mini\n    tool_retry_policy: fast\n"
+                    "channels:\n  telegram:\n    token: t\n")
+
+    asyncio.run(gateway._reload_config_locked(str(path)))
+
+    assert gateway.get_agent("a") is not None
+    assert "tool_retry_policy" in gateway._reload_status.error

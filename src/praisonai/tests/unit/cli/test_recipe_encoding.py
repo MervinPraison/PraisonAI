@@ -138,8 +138,6 @@ READERS = {
     "doctor": (CODE + "features.doctor.checks.config_checks", lambda m, p: m._validate_yaml_syntax(p)),
     "doctor runtime": (CODE + "features.doctor.checks.runtime_checks",
                        lambda m, p: m.RuntimeCompatibilityChecker._parse_yaml_config(SELF, p)),
-    "doctor fix": (CODE + "features.doctor.handler", lambda m, p: m.DoctorHandler()._run_fix_mode(
-        SimpleNamespace(quiet=True, config_file=p, execute=False))),
     "agents.yaml": (CODE + "state.yaml_run_session", lambda m, p: m._load_yaml_mapping(p)),
     "mcp recipe": ("praisonai_mcp.mcp_server.recipe_adapter", lambda m, p: m.RecipeMCPAdapter._load_yaml_file(SELF, p)),
     "mcp validate": ("praisonai_mcp.mcp_server.adapters.cli_tools",

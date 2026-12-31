@@ -65,12 +65,12 @@ def test_called_process_error_message_bytes():
 def test_codex_resume_order():
     backend = CodexBackend()
     session = CliSessionBinding(session_id="sess-1", is_resume=True)
+    backend._sessions.remember(session, ("", "thread-1"))  # the id that Codex gave
     cmd = backend._build_command("do it", session=session)
-    exec_idx = cmd.index("exec")
-    assert cmd[exec_idx + 1] == "resume"
-    assert cmd[exec_idx + 2] == "sess-1"
-    # exec's own flags come after the resume subcommand
-    assert cmd.index("--skip-git-repo-check") > exec_idx + 2
+    resume_idx = cmd.index("resume")
+    assert cmd[resume_idx + 1] == "thread-1"
+    # exec's own flags come before the resume subcommand
+    assert cmd.index("exec") < cmd.index("--skip-git-repo-check") < cmd.index("-C") < resume_idx
 
 
 def test_codex_instructions_escaped():

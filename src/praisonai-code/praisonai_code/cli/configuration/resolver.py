@@ -374,8 +374,6 @@ class ResolvedConfig:
     
     # Permission policy declared in project config (single source of truth)
     permissions: Dict[str, Any] = field(default_factory=dict)
-    # Whether they are a managed policy, which command-line flags do not replace
-    permissions_enforced: bool = False
     
     # Model allow-list (enforceable policy key; may be set by a managed source)
     model_allowlist: List[str] = field(default_factory=list)
@@ -390,6 +388,10 @@ class ResolvedConfig:
     
     # Extra settings for extensibility
     extra: Dict[str, Any] = field(default_factory=dict)
+    
+    # Whether ``permissions`` is a managed policy, which command-line flags do not replace.
+    # Kept last: callers that pass the older fields by position still work.
+    permissions_enforced: bool = False
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""
