@@ -344,6 +344,87 @@ def _safe_console_print(console, *renderables, **kwargs):
             # redirected file), not the process-wide sys.stdout.
             print(plain, file=stream if stream is not None else None)
 
+def _prepare_interaction(
+    message, response, markdown, generation_time, agent_name, agent_role,
+    agent_tools, task_name, task_description, task_id, metrics,
+    _callback_response, _display_prefix, _intermediate,
+):
+    if isinstance(message, list):
+        message = next((item["text"] for item in message if item["type"] == "text"), "")
+    message = _clean_display_content(str(message))
+    if _display_prefix and _callback_response is None:
+        _callback_response = _clean_display_content(f"{_display_prefix}\n\n{response}")
+    response = _clean_display_content(str(response))
+    # Skip display if response is empty (common with Gemini tool calls)
+    if not response or not response.strip():
+        return None
+    cb_kwargs = {
+        "message": message,
+        "response": response if _callback_response is None else _callback_response,
+        "markdown": markdown,
+        "generation_time": generation_time,
+        "agent_name": agent_name,
+        "agent_role": agent_role,
+        "agent_tools": agent_tools,
+        "task_name": task_name,
+        "task_description": task_description,
+        "task_id": task_id,
+        "metrics": metrics,
+    }
+    if _intermediate:
+        cb_kwargs["_intermediate"] = True
+    return message, response, cb_kwargs
+
+
+def _render_interaction(
+    message, response, markdown, generation_time, console, task_description,
+    metrics, _display_prefix, _intermediate, _answer_follows,
+):
+    Console, Panel, Text, Markdown = _rich()
+    if console is None:
+        console = Console()
+
+    if _answer_follows and not _intermediate:
+        reasoning = _display_prefix and _clean_display_content(str(_display_prefix))
+        if not reasoning:
+            head, found, _ = response.partition("\n\nAnswer:\n")
+            if found and head.startswith("Reasoning:\n"):
+                reasoning = head.removeprefix("Reasoning:\n")
+        if reasoning:
+            _safe_console_print(console, Panel.fit(Text(reasoning), title="Reasoning", border_style="dim"))
+        return
+
+    response_title = f"Response ({generation_time:.1f}s)" if generation_time else "Response"
+
+    response_content = response
+    if metrics and isinstance(metrics, dict):
+        tokens_in = metrics.get('tokens_in', 0)
+        tokens_out = metrics.get('tokens_out', 0)
+        cost = metrics.get('cost', 0)
+        model = metrics.get('model', '')
+        metrics_line = f"\n\n─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─\n📊 {tokens_in} tokens in · {tokens_out} out"
+        if cost > 0:
+            metrics_line += f" · ${cost:.4f}"
+        if model:
+            metrics_line += f" · {model}"
+        response_content = response + metrics_line
+
+    # Limit reasoning separately so it cannot use the answer's display budget.
+    if _display_prefix:
+        prefix = _clean_display_content(str(_display_prefix))
+        response_content = f"{prefix}\n\n{response_content}"
+
+    message = _shown_task(task_description, message)
+    # Task is inline (less visual weight), Response keeps panel (it's the main content)
+    task_prefix = "[bold #FF9B9B]📝[/]"
+    if markdown:
+        _safe_console_print(console, f"{task_prefix} {message}\n")
+        _safe_console_print(console, Panel.fit(Markdown(response_content), title=response_title, border_style=PRAISON_COLORS["response"]))
+    else:
+        _safe_console_print(console, f"{task_prefix} [bold {PRAISON_COLORS['task_text']}]{message}[/]\n")
+        _safe_console_print(console, Panel.fit(Text(response_content, style=f"bold {PRAISON_COLORS['response_text']}"), title=response_title, border_style=PRAISON_COLORS["response"]))
+
+
 def display_interaction(
     message, response, markdown=True, generation_time=None, console=None,
     agent_name=None, agent_role=None, agent_tools=None, task_name=None,
@@ -360,112 +441,41 @@ def display_interaction(
         _answer_follows: The caller shows the task and the answer itself. Run the
             callbacks and show only a reasoning that stands before the answer
     """
-    Console, Panel, Text, Markdown = _rich()
-    if console is None:
-        console = Console()
-
-    if isinstance(message, list):
-        text_content = next((item["text"] for item in message if item["type"] == "text"), "")
-        message = text_content
-
-    message = _clean_display_content(str(message))
-    if _display_prefix and _callback_response is None:
-        _callback_response = _clean_display_content(f"{_display_prefix}\n\n{response}")
-    response = _clean_display_content(str(response))
-
-    # Skip display if response is empty (common with Gemini tool calls)
-    if not response or not response.strip():
+    prepared = _prepare_interaction(
+        message, response, markdown, generation_time, agent_name, agent_role,
+        agent_tools, task_name, task_description, task_id, metrics,
+        _callback_response, _display_prefix, _intermediate,
+    )
+    if prepared is None:
         return
-
+    message, response, cb_kwargs = prepared
     # Status output can skip intermediate panels without hiding them from callbacks.
-    execute_sync_callback(
-        'interaction',
-        message=message,
-        response=response if _callback_response is None else _callback_response,
-        markdown=markdown,
-        generation_time=generation_time,
-        agent_name=agent_name,
-        agent_role=agent_role,
-        agent_tools=agent_tools,
-        task_name=task_name,
-        task_description=task_description,
-        task_id=task_id,
-        metrics=metrics,
-        **({"_intermediate": True} if _intermediate else {}),
+    execute_sync_callback('interaction', **cb_kwargs)
+    _render_interaction(
+        message, response, markdown, generation_time, console, task_description,
+        metrics, _display_prefix, _intermediate, _answer_follows,
     )
 
-    if _answer_follows and not _intermediate:
-        reasoning = _display_prefix and _clean_display_content(str(_display_prefix))
-        if not reasoning:
-            head, found, _ = response.partition("\n\nAnswer:\n")
-            if found and head.startswith("Reasoning:\n"):
-                reasoning = head.removeprefix("Reasoning:\n")
-        if reasoning:
-            _safe_console_print(console, Panel.fit(Text(reasoning), title="Reasoning", border_style="dim"))
-        return
 
-    # Build response title with time
-    response_title = "Response"
-    if generation_time:
-        response_title = f"Response ({generation_time:.1f}s)"
+def _render_self_reflection(message: str, console=None):
+    Console, Panel, Text, _Md = _rich()
+    if console is None:
+        console = Console()
+    _safe_console_print(console, Panel.fit(Text(message, style="bold yellow"), title="Self Reflection", border_style="magenta"))
 
-    # Build response content with optional metrics footer
-    response_content = response
-    if metrics and isinstance(metrics, dict):
-        # Add dashed separator and compact metrics line
-        tokens_in = metrics.get('tokens_in', 0)
-        tokens_out = metrics.get('tokens_out', 0)
-        cost = metrics.get('cost', 0)
-        model = metrics.get('model', '')
-
-        metrics_line = f"\n\n─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─\n📊 {tokens_in} tokens in · {tokens_out} out"
-        if cost > 0:
-            metrics_line += f" · ${cost:.4f}"
-        if model:
-            metrics_line += f" · {model}"
-        response_content = response + metrics_line
-
-    # Limit reasoning separately so it cannot use the answer's display budget.
-    if _display_prefix:
-        prefix = _clean_display_content(str(_display_prefix))
-        response_content = f"{prefix}\n\n{response_content}"
-
-    message = _shown_task(task_description, message)
-    # Task is inline (less visual weight), Response keeps panel (it's the main content)
-    # Format: 📝 Task message
-    task_prefix = "[bold #FF9B9B]📝[/]"
-    if markdown:
-        _safe_console_print(console, f"{task_prefix} {message}\n")
-        _safe_console_print(console, Panel.fit(Markdown(response_content), title=response_title, border_style=PRAISON_COLORS["response"]))
-    else:
-        _safe_console_print(console, f"{task_prefix} [bold {PRAISON_COLORS['task_text']}]{message}[/]\n")
-        _safe_console_print(console, Panel.fit(Text(response_content, style=f"bold {PRAISON_COLORS['response_text']}"), title=response_title, border_style=PRAISON_COLORS["response"]))
 
 def display_self_reflection(message: str, console=None):
     if not message or not message.strip():
         return
-    Console, Panel, Text, _Md = _rich()
-    if console is None:
-        console = Console()
     message = _clean_display_content(str(message))
-
-    # Execute synchronous callbacks
     execute_sync_callback('self_reflection', message=message)
+    _render_self_reflection(message, console)
 
-    _safe_console_print(console, Panel.fit(Text(message, style="bold yellow"), title="Self Reflection", border_style="magenta"))
 
-def display_instruction(message: str, console=None, agent_name: str = None, agent_role: str = None, agent_tools: List[str] = None):
-    if not message or not message.strip():
-        return
+def _render_instruction(message: str, console=None, agent_name: str = None, agent_role: str = None, agent_tools: List[str] = None):
     Console, Panel, Text, _Md = _rich()
     if console is None:
         console = Console()
-    message = _clean_display_content(str(message))
-
-    # Execute synchronous callbacks
-    execute_sync_callback('instruction', message=message, agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools)
-
-    # Display agent info if available
     if agent_name:
         agent_info = f"[bold #FF9B9B]👤 Agent:[/] [#FFE5E5]{agent_name}[/]"
         if agent_role:
@@ -474,10 +484,46 @@ def display_instruction(message: str, console=None, agent_name: str = None, agen
             tools_str = ", ".join(f"[italic #B4D4FF]{tool}[/]" for tool in agent_tools)
             agent_info += f"\n[bold #86A789]Tools:[/] {tools_str}"
         _safe_console_print(console, Panel(agent_info, border_style="#D2E3C8", title="[bold]Agent Info[/]", title_align="left", padding=(1, 2)))
-
-    # Only print if log level is DEBUG
     if get_logger().getEffectiveLevel() == logging.DEBUG:
         _safe_console_print(console, Panel.fit(Text(message, style="bold blue"), title="Instruction", border_style="cyan"))
+
+
+def display_instruction(message: str, console=None, agent_name: str = None, agent_role: str = None, agent_tools: List[str] = None):
+    if not message or not message.strip():
+        return
+    message = _clean_display_content(str(message))
+    execute_sync_callback('instruction', message=message, agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools)
+    _render_instruction(message, console, agent_name, agent_role, agent_tools)
+
+
+def _render_tool_call(message: str, console, tool_name, tool_input, tool_output, elapsed_time, success):
+    # Only print if console is provided (verbose mode)
+    if console is None:
+        return
+    if tool_name:
+        args_str = ""
+        if tool_input:
+            args_parts = []
+            for k, v in tool_input.items():
+                v_str = str(v)
+                if len(v_str) > 50:
+                    v_str = v_str[:47] + "..."
+                args_parts.append(f"{k}={repr(v_str) if isinstance(v, str) else v_str}")
+            args_str = ", ".join(args_parts)
+
+        status_icon = "[green]✓[/]" if success else "[red]✗[/]"
+        time_str = f"[dim][{elapsed_time:.1f}s][/]" if elapsed_time else ""
+        tool_line = f"[bold #86A789]▸[/] [#B4D4FF]{tool_name}[/]({args_str})"
+        if tool_output:
+            output_str = str(tool_output)
+            if len(output_str) > 80:
+                output_str = output_str[:77] + "..."
+            tool_line += f" [dim]→[/] [italic]{output_str}[/]"
+        tool_line += f" {time_str} {status_icon}"
+        _safe_console_print(console, tool_line)
+    else:
+        _safe_console_print(console, f"[bold #86A789]▸[/] {message}")
+
 
 def display_tool_call(message: str, console=None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, elapsed_time: float = None, success: bool = True, notify: bool = True, agent_name: str = None):
     """Display tool call information in PraisonAI's unique timeline format.
@@ -496,114 +542,75 @@ def display_tool_call(message: str, console=None, tool_name: str = None, tool_in
         notify: False when the caller fires the ``tool_call`` callback itself
         agent_name: The agent that ran the tool, for the callback
     """
-    logger.debug(f"display_tool_call called with message: {repr(message)}")
     if not message or not message.strip():
         logger.debug("Empty message in display_tool_call, returning early")
         return
     message = _clean_display_content(str(message))
-    logger.debug(f"Cleaned message in display_tool_call: {repr(message)}")
-    
-    # Execute synchronous callbacks (always, even when console is None)
     if notify:
         execute_sync_callback(
-            'tool_call',
-            message=message,
-            tool_name=tool_name,
-            tool_input=tool_input,
-            tool_output=tool_output,
-            elapsed_time=elapsed_time,
-            success=success,
-            agent_name=agent_name,
+            'tool_call', message=message, tool_name=tool_name, tool_input=tool_input,
+            tool_output=tool_output, elapsed_time=elapsed_time, success=success, agent_name=agent_name,
         )
-    
-    # Only print if console is provided (verbose mode)
-    if console is not None:
-        # Build clean inline format - no panels, just prefixed lines
-        if tool_name:
-            # Format: ▸ tool_name(args) → result [X.Xs] ✓
-            args_str = ""
-            if tool_input:
-                # Truncate long values for display
-                args_parts = []
-                for k, v in tool_input.items():
-                    v_str = str(v)
-                    if len(v_str) > 50:
-                        v_str = v_str[:47] + "..."
-                    args_parts.append(f"{k}={repr(v_str) if isinstance(v, str) else v_str}")
-                args_str = ", ".join(args_parts)
-            
-            # Build the inline entry
-            status_icon = "[green]✓[/]" if success else "[red]✗[/]"
-            time_str = f"[dim][{elapsed_time:.1f}s][/]" if elapsed_time else ""
-            
-            # Base tool call line
-            tool_line = f"[bold #86A789]▸[/] [#B4D4FF]{tool_name}[/]({args_str})"
-            
-            # Add output inline with arrow if available
-            if tool_output:
-                output_str = str(tool_output)
-                if len(output_str) > 80:
-                    output_str = output_str[:77] + "..."
-                tool_line += f" [dim]→[/] [italic]{output_str}[/]"
-            
-            tool_line += f" {time_str} {status_icon}"
-            _safe_console_print(console, tool_line)
-        else:
-            # Legacy format - simple inline
-            _safe_console_print(console, f"[bold #86A789]▸[/] {message}")
+    _render_tool_call(message, console, tool_name, tool_input, tool_output, elapsed_time, success)
 
-def display_error(message: str, console=None):
+
+def _prepare_error(message: str) -> Optional[str]:
     if not message or not message.strip():
-        return
+        return None
     from .llm.error_classifier import is_shutdown_error
     if is_shutdown_error(message):  # a call cut off by Ctrl-C/exit is not an error to show
         logger.debug("not shown during shutdown: %s", message)
-        return
+        return None
     from .secrets import redact_outbound
     # Provider errors can echo the API key (e.g. a 401 body); never render it.
     # Mask before cleaning, which can cut a long message inside the key.
-    message = _clean_display_content(redact_outbound(str(message)))
+    return _clean_display_content(redact_outbound(str(message)))
 
+
+def _render_error(message: str, console=None):
     if _suppress_display_errors.get():
         logger.error("%s", message)
-        execute_sync_callback('error', message=message)
-        with _error_logs_lock:
-            error_logs.append(message)
-        return
-
-    Console, Panel, Text, _Md = _rich()
-    if console is None:
-        console = Console()
-
-    # Execute synchronous callbacks
-    execute_sync_callback('error', message=message)
-
-    # Use semantic error color
-    _safe_console_print(console, Panel.fit(
-        Text(message, style=f"bold {PRAISON_COLORS['error_text']}"),
-        title="⚠ Error",
-        border_style=PRAISON_COLORS["error"]
-    ))
+    else:
+        Console, Panel, Text, _Md = _rich()
+        if console is None:
+            console = Console()
+        _safe_console_print(console, Panel.fit(
+            Text(message, style=f"bold {PRAISON_COLORS['error_text']}"),
+            title="⚠ Error",
+            border_style=PRAISON_COLORS["error"]
+        ))
     with _error_logs_lock:
         error_logs.append(message)
 
-def display_generating(content: str = "", start_time: Optional[float] = None):
+
+def display_error(message: str, console=None):
+    message = _prepare_error(message)
+    if message is None:
+        return
+    execute_sync_callback('error', message=message)
+    _render_error(message, console)
+
+
+def _prepare_generating(content: str, start_time: Optional[float]):
     if not content or not str(content).strip():
-        logger.debug("Empty content in display_generating, returning early")
         return None
+    elapsed_str = f" {time.time() - start_time:.1f}s" if start_time is not None else ""
+    return _clean_display_content(str(content)), elapsed_str
 
-    elapsed_str = ""
-    if start_time is not None:
-        elapsed = time.time() - start_time
-        elapsed_str = f" {elapsed:.1f}s"
 
-    content = _clean_display_content(str(content))
-
-    # Execute synchronous callbacks
-    execute_sync_callback('generating', content=content, elapsed_time=elapsed_str.strip() if elapsed_str else None)
-
+def _render_generating(content: str, elapsed_str: str):
     _Console, Panel, _Text, Markdown = _rich()
     return Panel(Markdown(content), title=f"Generating...{elapsed_str}", border_style=PRAISON_COLORS["response"])
+
+
+def display_generating(content: str = "", start_time: Optional[float] = None):
+    prepared = _prepare_generating(content, start_time)
+    if prepared is None:
+        logger.debug("Empty content in display_generating, returning early")
+        return None
+    content, elapsed_str = prepared
+    execute_sync_callback('generating', content=content, elapsed_time=elapsed_str.strip() if elapsed_str else None)
+    return _render_generating(content, elapsed_str)
 
 def display_reasoning_steps(steps: List[str], console=None):
     """Display reasoning steps with unique numbered circles.
@@ -673,146 +680,78 @@ def display_working_status(phase: int = 0, status_text: str = None, console=None
     )
 
 # Async versions with 'a' prefix
-async def adisplay_interaction(message, response, markdown=True, generation_time=None, console=None, agent_name=None, agent_role=None, agent_tools=None, task_name=None, task_description=None, task_id=None):
+async def adisplay_interaction(
+    message, response, markdown=True, generation_time=None, console=None,
+    agent_name=None, agent_role=None, agent_tools=None, task_name=None,
+    task_description=None, task_id=None, metrics=None, *, _callback_response=None,
+    _display_prefix=None, _intermediate=False, _answer_follows=False,
+):
     """Async version of display_interaction."""
-    Console, Panel, Text, Markdown = _rich()
-    if console is None:
-        console = Console()
-    
-    if isinstance(message, list):
-        text_content = next((item["text"] for item in message if item["type"] == "text"), "")
-        message = text_content
-
-    message = _clean_display_content(str(message))
-    response = _clean_display_content(str(response))
-
-    # Execute callbacks
-    await execute_callback(
-        'interaction',
-        message=message,
-        response=response,
-        markdown=markdown,
-        generation_time=generation_time,
-        agent_name=agent_name,
-        agent_role=agent_role,
-        agent_tools=agent_tools,
-        task_name=task_name,
-        task_description=task_description,
-        task_id=task_id
+    prepared = _prepare_interaction(
+        message, response, markdown, generation_time, agent_name, agent_role,
+        agent_tools, task_name, task_description, task_id, metrics,
+        _callback_response, _display_prefix, _intermediate,
     )
-    message = _shown_task(task_description, message)
+    if prepared is None:
+        return
+    message, response, cb_kwargs = prepared
+    await execute_callback('interaction', **cb_kwargs)
+    _render_interaction(
+        message, response, markdown, generation_time, console, task_description,
+        metrics, _display_prefix, _intermediate, _answer_follows,
+    )
 
-    # Rest of the display logic...
-    if generation_time:
-        _safe_console_print(console, Text(f"Response generated in {generation_time:.1f}s", style="dim"))
-
-    if markdown:
-        _safe_console_print(console, Panel.fit(Markdown(message), title="Task", border_style="cyan"))
-        _safe_console_print(console, Panel.fit(Markdown(response), title="Response", border_style="cyan"))
-    else:
-        _safe_console_print(console, Panel.fit(Text(message, style="bold green"), title="Task", border_style="cyan"))
-        _safe_console_print(console, Panel.fit(Text(response, style="bold blue"), title="Response", border_style="cyan"))
 
 async def adisplay_self_reflection(message: str, console=None):
     """Async version of display_self_reflection."""
     if not message or not message.strip():
         return
-    Console, Panel, Text, _Md = _rich()
-    if console is None:
-        console = Console()
     message = _clean_display_content(str(message))
-    
-    # Execute callbacks
     await execute_callback('self_reflection', message=message)
-    
-    _safe_console_print(console, Panel.fit(Text(message, style="bold yellow"), title="Self Reflection", border_style="magenta"))
+    _render_self_reflection(message, console)
+
 
 async def adisplay_instruction(message: str, console=None, agent_name: str = None, agent_role: str = None, agent_tools: List[str] = None):
     """Async version of display_instruction."""
     if not message or not message.strip():
         return
-    Console, Panel, Text, _Md = _rich()
-    if console is None:
-        console = Console()
     message = _clean_display_content(str(message))
-    
-    # Execute callbacks
     await execute_callback('instruction', message=message, agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools)
-    
-    # Display agent info if available
-    if agent_name:
-        agent_info = f"[bold #FF9B9B]👤 Agent:[/] [#FFE5E5]{agent_name}[/]"
-        if agent_role:
-            agent_info += f"\n[bold #B4B4B3]Role:[/] [#FFE5E5]{agent_role}[/]"
-        if agent_tools:
-            tools_str = ", ".join(f"[italic #B4D4FF]{tool}[/]" for tool in agent_tools)
-            agent_info += f"\n[bold #86A789]Tools:[/] {tools_str}"
-        _safe_console_print(console, Panel(agent_info, border_style="#D2E3C8", title="[bold]Agent Info[/]", title_align="left", padding=(1, 2)))
-    
-    # Only print if log level is DEBUG
-    if get_logger().getEffectiveLevel() == logging.DEBUG:
-        _safe_console_print(console, Panel.fit(Text(message, style="bold blue"), title="Instruction", border_style="cyan"))
+    _render_instruction(message, console, agent_name, agent_role, agent_tools)
 
-async def adisplay_tool_call(message: str, console=None):
+
+async def adisplay_tool_call(message: str, console=None, tool_name: str = None, tool_input: dict = None, tool_output: str = None, elapsed_time: float = None, success: bool = True, notify: bool = True, agent_name: str = None):
     """Async version of display_tool_call."""
-    logger.debug(f"adisplay_tool_call called with message: {repr(message)}")
     if not message or not message.strip():
         logger.debug("Empty message in adisplay_tool_call, returning early")
         return
-    Console, Panel, Text, _Md = _rich()
-    if console is None:
-        console = Console()
     message = _clean_display_content(str(message))
-    logger.debug(f"Cleaned message in adisplay_tool_call: {repr(message)}")
-    
-    # Execute callbacks
-    await execute_callback('tool_call', message=message)
-    
-    _safe_console_print(console, Panel.fit(Text(message, style="bold cyan"), title="Tool Call", border_style="green"))
+    if notify:
+        await execute_callback(
+            'tool_call', message=message, tool_name=tool_name, tool_input=tool_input,
+            tool_output=tool_output, elapsed_time=elapsed_time, success=success, agent_name=agent_name,
+        )
+    _render_tool_call(message, console, tool_name, tool_input, tool_output, elapsed_time, success)
+
 
 async def adisplay_error(message: str, console=None):
     """Async version of display_error."""
-    if not message or not message.strip():
+    message = _prepare_error(message)
+    if message is None:
         return
-    from .secrets import redact_outbound
-    message = _clean_display_content(redact_outbound(str(message)))  # as display_error
-
-    if _suppress_display_errors.get():
-        logger.error("%s", message)
-        await execute_callback('error', message=message)
-        with _error_logs_lock:
-            error_logs.append(message)
-        return
-
-    Console, Panel, Text, _Md = _rich()
-    if console is None:
-        console = Console()
-    
-    # Execute callbacks
     await execute_callback('error', message=message)
-    
-    _safe_console_print(console, Panel.fit(Text(message, style="bold red"), title="Error", border_style="red"))
-    with _error_logs_lock:
-        error_logs.append(message)
+    _render_error(message, console)
+
 
 async def adisplay_generating(content: str = "", start_time: Optional[float] = None):
     """Async version of display_generating."""
-    if not content or not str(content).strip():
+    prepared = _prepare_generating(content, start_time)
+    if prepared is None:
         logger.debug("Empty content in adisplay_generating, returning early")
         return None
-
-    elapsed_str = ""
-    if start_time is not None:
-        elapsed = time.time() - start_time
-        elapsed_str = f" {elapsed:.1f}s"
-
-    content = _clean_display_content(str(content))
-
-    # Execute callbacks
+    content, elapsed_str = prepared
     await execute_callback('generating', content=content, elapsed_time=elapsed_str.strip() if elapsed_str else None)
-
-    _Console, Panel, _Text, Markdown = _rich()
-    return Panel(Markdown(content), title=f"Generating...{elapsed_str}", border_style="green")
+    return _render_generating(content, elapsed_str)
 
 def clean_triple_backticks(text: str) -> str:
     """Remove triple backticks and surrounding json fences from a string."""
