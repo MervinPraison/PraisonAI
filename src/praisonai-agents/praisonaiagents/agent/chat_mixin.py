@@ -981,6 +981,10 @@ class ChatMixin:
         ``run_autonomous`` timeout become the token's deadline.
         """
         limit = getattr(self, "max_execution_time", None)
+        if limit and getattr(self, "_using_custom_llm", False):
+            # Loading LiteLLM takes seconds the first time: it is not the turn's time.
+            with contextlib.suppress(Exception):  # the turn itself reports what is wrong
+                self.llm_instance
         deadline = time.monotonic() + limit if limit else None
         outer = _run_deadline.get()
         if outer is not None:

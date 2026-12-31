@@ -115,3 +115,14 @@ def test_the_git_root_rules_reach_a_nested_workspace(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path / "a" / "b")
     rules = RulesManager(workspace_path=str(tmp_path / "a" / "b"))._rules
     assert rules["gitroot:root"].priority < rules["workspace:style"].priority
+
+
+def test_the_model_is_loaded_before_the_turn_clock_starts():
+    pytest.importorskip("litellm")
+    from praisonaiagents import Agent, ExecutionConfig
+
+    agent = Agent(instructions="x", llm="ollama/llama3", output="silent",
+                  execution=ExecutionConfig(max_execution_time=1))
+    assert agent._llm_instance is None
+    agent._turn_cancel_token(None, explicit=False)
+    assert agent._llm_instance is not None
