@@ -5876,13 +5876,21 @@ Your Role: {self.role}
                             if hasattr(rag_config_obj, key):
                                 setattr(rag_config_obj, key, value)
                     
-                    # rerank=True without rerank_model has no backend reranker,
-                    # so use the zero-dependency keyword reranker; with
-                    # rerank_model the vector store already reranks.
+                    # A store that runs rerank_model itself (mem0) needs no second
+                    # reranker. Everywhere else use the zero-dependency keyword one.
                     reranker = None
-                    if rag_config_obj.rerank and not getattr(self._retrieval_config, "rerank_model", None):
+                    if rag_config_obj.rerank:
+                        from praisonaiagents.rag.pipeline import store_reranks
                         from praisonaiagents.rag.retriever import SimpleReranker
-                        reranker = SimpleReranker()
+                        rerank_model = getattr(self._retrieval_config, "rerank_model", None)
+                        if not rerank_model or not store_reranks(self.knowledge):
+                            reranker = SimpleReranker()
+                            if rerank_model:
+                                logger.warning(
+                                    "rerank_model=%r is not used: only a mem0 store that is configured "
+                                    "with it can run it. Results are reranked by keywords instead.",
+                                    rerank_model,
+                                )
 
                     self._rag_instance = RAG(
                         knowledge=self.knowledge,

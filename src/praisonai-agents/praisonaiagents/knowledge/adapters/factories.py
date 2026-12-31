@@ -144,6 +144,8 @@ class ChromaKnowledgeAdapter:
     
     This adapter replaces the hardcoded chromadb import in knowledge.py (lines 77-78).
     """
+
+    reranks = False  # search() ignores a configured reranker
     
     def __init__(self, chromadb, markitdown, **kwargs):
         """Initialize ChromaDB knowledge adapter."""
@@ -516,6 +518,8 @@ class SQLiteKnowledgeAdapter:
     
     This provides a core adapter that doesn't require heavy dependencies.
     """
+
+    reranks = False  # search() ignores a configured reranker
     
     def __init__(self, **kwargs):
         """Initialize SQLite knowledge adapter."""
