@@ -235,6 +235,27 @@ def test_auto_save_stores_each_message_once(stub, mode, route, when):  # noqa: F
         assert str(stored).count(RESULT) == 1
 
 
+@pytest.mark.parametrize("when", WHEN)
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("mode", MODES)
+def test_a_new_process_sees_the_result(stub, mode, route, when):  # noqa: F811
+    """The session is saved without ``auto_save``, and no further turn follows before the restart."""
+    from praisonaiagents.session import get_default_session_store
+
+    handle = session = f"restart-{mode}-{route}-{when}"
+    agent = _deferring_agent(route, stub, handle, when, memory=MemoryConfig(session_id=session))
+    assert _turn(agent, mode) == "hello"
+    if when == "after_the_turn":
+        assert get_deferred_resolver().resolve(handle, "ready")
+    stored = get_default_session_store().get_chat_history(session)
+    assert str(stored).count(RESULT) == 1
+    assert _order_error({"messages": stored}) is None
+    STATE["tool_rounds"] = 0
+    REQUESTS.clear()
+    assert _turn(_agent(route, stub, memory=MemoryConfig(session_id=session)), mode, "next") == "hello"
+    assert RESULT in str(REQUESTS[0][1])
+
+
 @pytest.mark.parametrize("when", ["next_round", "in_the_block", "after_the_block"])
 @pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize("mode", [*MODES, "filtered"])

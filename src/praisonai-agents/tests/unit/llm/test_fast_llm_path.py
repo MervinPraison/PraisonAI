@@ -2443,7 +2443,7 @@ def test_connect_on_loop_closes_a_socket_that_connects_as_it_is_cancelled():
             for _ in range(10):
                 asyncio.run(one())
             gc.collect()
-        assert not [str(w.message) for w in seen if issubclass(w.category, ResourceWarning)]
+        assert not [str(w.message) for w in seen if f"{port})" in str(w.message)]  # not what another test left open
     finally:
         native.close()
         server.close()

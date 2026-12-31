@@ -226,7 +226,7 @@ def test_notify_tool_call_reports_error_result_as_failure(tool_call_events):
 # --- custom-LLM streaming path (LLM.get_response_stream) ---------------------
 
 def _custom_llm_with_tool_round():
-    """Bare ``LLM`` whose stream requests tool ``f`` then answers non-streamed."""
+    """Bare ``LLM`` whose stream requests tool ``f`` and then streams its answer."""
     from praisonaiagents.llm.llm import LLM
 
     llm = LLM.__new__(LLM)
@@ -249,14 +249,13 @@ def _custom_llm_with_tool_round():
 
     def completion(**kwargs):
         completion_calls.append(kwargs)
-        if kwargs["stream"]:
+        if len(completion_calls) == 1:
             return iter([
                 _chunk(tool_calls=[_tool_call_delta(0, "call_1", "f", "")]),
                 _chunk(tool_calls=[_tool_call_delta(0, None, None, '{"x": 21}')]),
                 _chunk(finish_reason="tool_calls"),
             ])
-        message = types.SimpleNamespace(content="final answer", tool_calls=None)
-        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message, finish_reason="stop")])
+        return iter([_chunk(content="final "), _chunk(content="answer"), _chunk(finish_reason="stop")])
 
     llm._completion_with_retry = completion
 
@@ -281,9 +280,9 @@ def test_get_response_stream_fires_tool_call_callback(tool_call_events):
 
     assert executed == [("f", {"x": 21})]
     assert "".join(chunks) == "final answer"
-    # Streamed tool round, then the non-streaming follow-up that carries the
+    # Streamed tool round, then the streamed follow-up that carries the
     # tool result -- not the "streaming failed" fallback, which carries none.
-    assert [c["stream"] for c in completion_calls] == [True, False]
+    assert [c["stream"] for c in completion_calls] == [True, True]
     assert completion_calls[1]["messages"][-1] == {
         "role": "tool", "tool_call_id": "call_1", "content": "42",
     }
@@ -322,7 +321,7 @@ def test_get_response_stream_survives_a_raising_tool_call_callback():
     assert executed == [("f", {"x": 21})]
     assert "".join(chunks) == "final answer"
     # The follow-up (not the fallback) ran: its last message is the tool result.
-    assert [c["stream"] for c in completion_calls] == [True, False]
+    assert [c["stream"] for c in completion_calls] == [True, True]
     assert completion_calls[1]["messages"][-1] == {
         "role": "tool", "tool_call_id": "call_1", "content": "42",
     }

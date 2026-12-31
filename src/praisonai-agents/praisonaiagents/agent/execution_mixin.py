@@ -2058,9 +2058,12 @@ Write the complete compiled report:"""
         return None, blocked_result
 
     async def _after_tool_async(
-        self, function_name, arguments, result, duration_ms, *, loop_blocked=False
+        self, function_name, arguments, result, duration_ms, *, loop_blocked=False, show=None
     ):
-        """AFTER_TOOL hook and outcome recording for a finished async tool call."""
+        """AFTER_TOOL hook and outcome recording for a finished async tool call.
+
+        ``await show(result)`` runs once, with the result as the hook leaves it.
+        """
 
         def _record_async_loop_outcome(_result):
             # Back-fill the result hash so the result-aware detector can tell a
@@ -2114,14 +2117,18 @@ Write the complete compiled report:"""
                     reason = hook_runner.get_blocking_reason(after_results)
                     logger.warning(f"Tool {function_name} result blocked by AFTER_TOOL hook")
                     (_model_facing_holder.get() or {}).clear()  # the block wins over the view
-                    return _record_async_loop_outcome(
-                        reason or f"Result of {function_name} was blocked by security policy."
-                    )
+                    reason = reason or f"Result of {function_name} was blocked by security policy."
+                    if show is not None:
+                        await show(reason)
+                    return _record_async_loop_outcome(reason)
                 # Read back any rewritten/redacted tool_output so a plugin can
                 # scrub secrets before the result reaches the model.
                 if getattr(after_tool_input, "tool_output", result) is not result:
                     result = after_tool_input.tool_output
                     (_model_facing_holder.get() or {}).clear()  # made from the output the hook replaced
+                if show is not None:
+                    await show(result)
+                    show = None
                 extra_context = hook_runner.aggregate_context(after_results)
                 if extra_context:
                     from .tool_execution import _with_additional_context
@@ -2129,6 +2136,8 @@ Write the complete compiled report:"""
                     _holder = _model_facing_holder.get()
                     if _holder is not None:
                         _holder.setdefault("annotations", []).insert(0, extra_context)  # sync order: hook context first
+        if show is not None:
+            await show(result)
         return _record_async_loop_outcome(result)
 
     async def _execute_tool_async_dispatch(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
@@ -2264,6 +2273,21 @@ Write the complete compiled report:"""
         _stream_emitter = _get_stream_emitter() if _get_stream_emitter else None
         _stream_active = _stream_emitter is not None and _stream_emitter.has_callbacks
         _tool_start_time = time.time()
+        _trace_open = True
+        _end_event = None
+
+        async def _show(shown):
+            nonlocal _end_event
+            if _stream_active:
+                result_event = self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_RESULT, function_name, arguments, tool_call_id, shown, _duration_ms,
+                )
+                # Build the end event before the hook's note can mutate the result.
+                _end_event = self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, shown, _duration_ms,
+                )
+                await _stream_emitter.emit_async(result_event)
+
         try:
             if _stream_active:
                 await _stream_emitter.emit_async(self._tool_stream_event(
@@ -2279,13 +2303,26 @@ Write the complete compiled report:"""
             # The loop detector (a gate) and the loop guard (in the retry loop) both set it.
             loop_blocked = isinstance(result, dict) and result.get("loop_blocked") is True
             _duration_ms = (time.time() - _tool_start_time) * 1000
-            if _stream_active:
-                await _stream_emitter.emit_async(self._tool_stream_event(
-                    StreamEventType.TOOL_CALL_RESULT, function_name, arguments, tool_call_id, result, _duration_ms,
-                ))
+            _trace_open = False
+            if _trace_emitter.enabled:
+                # A tool that failed gives an error dict, not an exception.
+                _failure = result.get("error") if isinstance(result, dict) else None
+                _trace_emitter.tool_call_end(
+                    self.name, function_name, str(result) if result is not None else None, _duration_ms,
+                    str(_failure) if _failure else None,
+                )
+            if refusal is not None:
+                await _show(result)
+            elif not (work_clock.get() or {}).get("abandoned"):
+                # The stream gets the result after the hook, which may block or redact it.
+                with work_clock_paused():
+                    result = await self._after_tool_async(
+                        function_name, arguments, result, _duration_ms, loop_blocked=loop_blocked, show=_show
+                    )
         except BaseException as e:  # cancellation and other escapes still close the trace
             _duration_ms = (time.time() - _tool_start_time) * 1000
-            _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e) or type(e).__name__)
+            if _trace_open:
+                _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e) or type(e).__name__)
             if _stream_active:
                 try:
                     await _stream_emitter.emit_async(self._tool_stream_event(
@@ -2296,23 +2333,16 @@ Write the complete compiled report:"""
                     # A second cancellation during notification must not replace the original.
                     logger.debug("Tool stream end delivery was cancelled")
             raise
-        if _trace_emitter.enabled:
-            # A tool that failed gives an error dict, not an exception.
-            _failure = result.get("error") if isinstance(result, dict) else None
-            _trace_emitter.tool_call_end(
-                self.name, function_name, str(result) if result is not None else None, _duration_ms,
-                str(_failure) if _failure else None,
-            )
         if _stream_active:
-            await _stream_emitter.emit_async(self._tool_stream_event(
-                StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, result, _duration_ms,
-            ))
-        if refusal is not None or (work_clock.get() or {}).get("abandoned"):
-            return result
-        with work_clock_paused():
-            return await self._after_tool_async(
-                function_name, arguments, result, _duration_ms, loop_blocked=loop_blocked
-            )
+            if _end_event is None:
+                _end_event = self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
+                    duration_ms=_duration_ms, error="Tool execution failed",
+                )
+            else:
+                _end_event.timestamp = time.perf_counter()
+            await _stream_emitter.emit_async(_end_event)
+        return result
 
     async def _execute_tool_async_retry_loop(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:
         """Async tool execution with retry policy (middleware-agnostic core)."""

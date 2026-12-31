@@ -84,7 +84,7 @@ jobs:
         OPENAI_API_KEY: sk-not-a-real-key
       run: |
         python -m pip install pytest-timeout
-        python -m pytest tests/unit/llm/test_fast_llm_path.py tests/unit/llm/test_fast_responses_path.py tests/unit/llm/test_fast_transport.py tests/unit/llm/test_openai_client_lifecycle.py -q -rs -p no:cacheprovider --timeout=60
+        python -m pytest tests/unit/llm/test_fast_llm_path.py tests/unit/llm/test_fast_responses_path.py tests/unit/llm/test_fast_transport.py tests/unit/llm/test_fast_stream.py tests/unit/llm/test_openai_client_lifecycle.py -q -rs -p no:cacheprovider --timeout=60
 
     - name: Test remote skill cache on Windows
       working-directory: src/praisonai-agents

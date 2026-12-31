@@ -142,8 +142,7 @@ MODES_OF_CHAT = ["chat", "chat_stream", "achat", "achat_stream"]
 COUNTS = {
     ("native_chat", "first"): dict.fromkeys(MODES_OF_CHAT, OPENAI) | {"stream": (9, 8, 1)},
     ("native_chat", "after_tool"): dict.fromkeys(MODES_OF_CHAT, OPENAI) | {"stream": (3, 3, 1)},
-    ("native_responses", "first"): dict.fromkeys(MODES_OF_CHAT, BOTH_ENDPOINTS) | {
-        "achat_stream": TOOL_LOOP, "stream": (15, 13, 1)},
+    ("native_responses", "first"): dict.fromkeys(MODES_OF_CHAT, BOTH_ENDPOINTS) | {"stream": (15, 13, 1)},
     ("native_responses", "after_tool"): dict.fromkeys(MODES_OF_CHAT, TOOL_LOOP) | {"stream": (3, 3, 1)},
     ("litellm_chat", "first"): dict.fromkeys(MODES_OF_CHAT, LITELLM) | {"stream": (7, 4, 1)},
     ("litellm_chat", "after_tool"): dict.fromkeys([*MODES_OF_CHAT, "stream"], LITELLM),

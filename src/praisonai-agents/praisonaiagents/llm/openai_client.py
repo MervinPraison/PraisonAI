@@ -2335,6 +2335,8 @@ class OpenAIClient:
         Returns:
             ChatCompletion object or None if error
         """
+        # The agent retries and falls back itself: it needs the error, not None.
+        raise_errors = kwargs.pop("_raise_errors", False)
         before_request = kwargs.pop("_before_request", None)
         in_turn = kwargs.pop("_in_turn", lambda create: create)
         wrap_create = kwargs.pop("_wrap_create", lambda create, responses=None: in_turn(create))
@@ -2599,7 +2601,7 @@ class OpenAIClient:
         except Exception as e:
             from .error_classifier import _is_billing_error, _is_fatal_model_error
             from .llm import LLMResponseError
-            if (isinstance(e, LLMResponseError) or response_failed(raw)
+            if (raise_errors or isinstance(e, LLMResponseError) or response_failed(raw)
                     or _is_fatal_model_error(e) or _is_billing_error(e)):
                 raise
             self.logger.error(f"Error in async stream processing: {redact_outbound(str(e))}")
@@ -2975,10 +2977,6 @@ class OpenAIClient:
                 return _async_single_chunk(result) if stream else result
             return send
 
-        if followup_backoff and stream:
-            # A stream that cannot be opened ends the turn here, so the agent's retries belong here too.
-            kwargs["_wrap_create"] = _wrap_followup
-
         # The verbose display streams even when the caller requested a regular
         # response. Keep its options out of the non-streaming fallback.
         if not stream:
@@ -3132,6 +3130,7 @@ class OpenAIClient:
                     reasoning_steps=reasoning_steps,
                     stream_callback=stream_callback,
                     emit_events=emit_events,
+                    **({"_raise_errors": True} if followup_backoff else {}),
                     **kwargs
                 )
             else:
@@ -3475,6 +3474,9 @@ class OpenAIClient:
                 _choice = final_response.choices[0]
                 _truncated = classify_finish_reason(getattr(_choice, "finish_reason", None)) == "length_truncated"
                 if _continuation.take(messages, _choice.message.content, _truncated):
+                    kwargs.pop("_single_try", None)
+                    if followup_backoff:  # as after a tool: the agent cannot start the turn again
+                        kwargs["_wrap_create"] = _wrap_followup
                     continue
                 if _continuation.text:
                     _choice.message.content = _continuation.stitch(_choice.message.content)

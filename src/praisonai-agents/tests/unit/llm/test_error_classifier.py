@@ -923,3 +923,19 @@ class TestModelUnavailableWrappedCause:
                 result = classify_llm_error(error, provider="openai", model="gpt-4o-mini")
         assert result.error_category == "model_error"
         assert not result.should_fallback_model
+
+
+@pytest.mark.parametrize("body, category", [
+    ({"message": "The server had an error", "type": "server_error", "code": None}, ErrorCategory.TRANSIENT),
+    ({"message": "Overloaded", "type": "overloaded_error"}, ErrorCategory.TRANSIENT),
+    ({"message": "Slow down", "type": "tokens", "code": "rate_limit_exceeded"}, ErrorCategory.RATE_LIMIT),
+    ({"message": "You have no credit", "type": "insufficient_quota", "code": "insufficient_quota"},
+     ErrorCategory.PERMANENT),
+    ({"message": "Something else", "type": "other"}, ErrorCategory.PERMANENT),
+])
+def test_an_error_inside_a_stream_is_classified_by_the_providers_code(body, category):
+    """It has no HTTP status, because the stream itself was answered with 200."""
+    httpx = pytest.importorskip("httpx")
+    openai = pytest.importorskip("openai")
+    error = openai.APIError(body["message"], request=httpx.Request("POST", "http://x"), body=body)
+    assert classify_error(error) is category

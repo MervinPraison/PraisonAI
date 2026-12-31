@@ -2361,12 +2361,15 @@ class ToolExecutionMixin:
                 _event.agent_id = self.name
                 _stream_emitter.emit(_event)
         
-        _stream_closed = False
+        _stream_closed, _duration_ms = False, None
 
         def _emit_end(_result):
-            """Close the trace span and the stream lifecycle, also for a refused call."""
-            nonlocal _stream_closed
-            _stream_closed = True
+            """Close the trace span and the stream lifecycle of a call without an AFTER_TOOL step."""
+            _end_trace(_result)
+            _end_stream(_result)
+
+        def _end_trace(_result):
+            nonlocal _duration_ms
             # Stringify only when tracing is on: the default emitter is a NoOp.
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             if _trace_emitter.enabled:
@@ -2376,6 +2379,10 @@ class ToolExecutionMixin:
                     self.name, function_name, str(_result) if _result is not None else None, _duration_ms,
                     str(_failure) if _failure else None,
                 )
+
+        def _end_stream(_result):
+            nonlocal _stream_closed
+            _stream_closed = True
             # A time limit or an open breaker ends the call as an error, for progress consumers too.
             _error = (_result.get("error") if isinstance(_result, dict)
                       and (_result.get("timeout") or _result.get("circuit_open")) else None)
@@ -2828,9 +2835,9 @@ class ToolExecutionMixin:
             if result and not _is_multimodal_result:
                 result = self._truncate_tool_result(ran_name, result, tool_call_id)
             
-            _emit_end(result)
+            _end_trace(result)
 
-            # Trigger AFTER_TOOL hook
+            # Trigger AFTER_TOOL hook. The stream gets the result after it: a hook may block or redact it.
             from ..hooks import HookEvent, AfterToolInput
             
             # The failure an AFTER_TOOL hook is told about, as in execute_tool_async()
@@ -2871,7 +2878,9 @@ class ToolExecutionMixin:
                 if self._hook_runner.is_blocked(after_tool_results):
                     reason = self._hook_runner.get_blocking_reason(after_tool_results)
                     logger.warning(f"Tool {function_name} result blocked by AFTER_TOOL hook")
-                    return reason or f"Result of {function_name} was blocked by security policy."
+                    reason = reason or f"Result of {function_name} was blocked by security policy."
+                    _end_stream(reason)
+                    return reason
 
                 # Read back any rewritten/redacted tool_output so a plugin can
                 # scrub secrets before the result reaches the model. The bridge
@@ -2879,6 +2888,7 @@ class ToolExecutionMixin:
                 if getattr(after_tool_input, "tool_output", result) is not result:
                     result = after_tool_input.tool_output
                     _model_facing_override = None  # made from the output the hook replaced
+                _end_stream(result)
 
                 # Surface any additional_context returned by AFTER_TOOL hooks
                 # back to the model by appending it to the tool result (mirrors
@@ -2890,6 +2900,8 @@ class ToolExecutionMixin:
                     # Mirror any model-facing annotation onto the compact view so
                     # it survives the context-economy swap at the end.
                     _model_facing_annotations.append(extra_context)
+            else:
+                _end_stream(result)
             
             # Back-fill the result hash so the result-aware detector can tell a
             # genuine stall (identical output) from legitimate polling (changing

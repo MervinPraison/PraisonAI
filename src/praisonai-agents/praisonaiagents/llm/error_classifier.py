@@ -29,6 +29,7 @@ __all__ = [
     "is_replay_unsafe",
     "is_replay_unsafe_chain",
     "is_unverified_stream_error",
+    "stream_request_is_final",
     "get_retry_delay",
     "extract_retry_after",
     "get_error_context",
@@ -180,6 +181,31 @@ def _refuses_to_stream(exc: BaseException, params: Dict) -> bool:
     status = _extract_status_code(exc)
     return bool(params.get("stream")) and (status in (405, 406, 415, 501) or (
         status in (400, 422) and re.search(r"\bstream", str(exc), re.IGNORECASE) is not None))
+
+
+def stream_request_is_final(error: BaseException, *, other_endpoint: bool = False) -> bool:
+    """True when a further request without streaming would only fail as the last request did.
+
+    ``_praisonai_request_failed`` tells which request got no answer: a stream (``"stream"``)
+    or one without (``"plain"``). A refused key, account or model has nothing to do with
+    streaming, so it is final at once. After any other refusal a stream is asked once more
+    without streaming, and that answer is final. Failures that may pass are not judged here.
+    ``other_endpoint``: the next request goes to another endpoint, which may take what this
+    one refused.
+    """
+    chain = []
+    while error is not None and error not in chain:
+        chain.append(error)
+        error = error.__cause__
+    failed = next((e for e in chain if getattr(e, "_praisonai_request_failed", None)), None)
+    if failed is None or getattr(failed, "_praisonai_retries_spent", False):
+        return False
+    status = _extract_status_code(failed)
+    if other_endpoint and (status in (400, 404, 422) or _is_missing_scope_error(failed)):
+        return False
+    if status in (401, 402, 403, 404):
+        return re.search(r"\bstream", str(failed), re.IGNORECASE) is None
+    return failed._praisonai_request_failed == "plain" and status in (400, 422)
 
 
 def _unverified_stream_fallback_params(exc: BaseException, log, model: str, owner: object, params: Dict) -> Optional[Dict]:
@@ -580,6 +606,15 @@ _EXCEPTION_NAME_CATEGORIES: Dict[str, ErrorCategory] = {
 }
 
 
+# An error that arrives inside a stream has no HTTP status, only the provider's own code.
+_PROVIDER_CODE_CATEGORIES: Dict[str, ErrorCategory] = {
+    "server_error": ErrorCategory.TRANSIENT,
+    "overloaded_error": ErrorCategory.TRANSIENT,
+    "rate_limit_exceeded": ErrorCategory.RATE_LIMIT,
+    "rate_limit_error": ErrorCategory.RATE_LIMIT,
+}
+
+
 def _extract_status_code(error: Exception) -> Optional[int]:
     """Extract an HTTP status code from a provider exception, if present.
 
@@ -708,6 +743,11 @@ def _classify_by_type_and_code(error: Exception) -> Optional[ErrorCategory]:
         name = cls.__name__.lower()
         if name in _EXCEPTION_NAME_CATEGORIES:
             return _EXCEPTION_NAME_CATEGORIES[name]
+
+    # 3. The provider's code of an error without a status.
+    for value in (getattr(error, "code", None), getattr(error, "type", None)):
+        if isinstance(value, str) and value.lower() in _PROVIDER_CODE_CATEGORIES:
+            return _PROVIDER_CODE_CATEGORIES[value.lower()]
 
     return None
 
