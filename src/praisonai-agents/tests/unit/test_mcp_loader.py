@@ -130,7 +130,7 @@ class _FakeMCP:
         return self
 
     def _apply_tool_filters(self, tools):
-        if self.allowed_tools:
+        if self.allowed_tools is not None:
             allowed = set(self.allowed_tools)
             return [t for t in tools if t.__name__ in allowed]
         if self.disabled_tools:
@@ -144,7 +144,7 @@ class _FakeMCP:
             self.allowed_tools = allowed_tools
         if disabled_tools is not None:
             self.disabled_tools = disabled_tools
-        if self.allowed_tools or self.disabled_tools:
+        if self.allowed_tools is not None or self.disabled_tools:
             self._tools = self._apply_tool_filters(self._tools)
         return self
 

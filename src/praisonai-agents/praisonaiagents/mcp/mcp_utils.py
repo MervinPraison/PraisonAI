@@ -17,7 +17,7 @@ Usage:
 import inspect
 import types
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
-from typing import Any, Callable, Dict, List, TypeVar, Union, get_type_hints, get_origin, get_args
+from typing import Any, Callable, Dict, List, Optional, TypeVar, Union, get_type_hints, get_origin, get_args
 
 from ..errors import PraisonAIError
 
@@ -314,19 +314,19 @@ def filter_disabled_tools(
 
 def filter_tools_by_allowlist(
     tools: List[Dict[str, Any]], 
-    allowed_tools: List[str]
+    allowed_tools: Optional[List[str]]
 ) -> List[Dict[str, Any]]:
     """
     Filter tools to only include those in allowlist.
     
     Args:
         tools: List of tool definitions (dicts with 'name' key)
-        allowed_tools: List of tool names to allow (empty = allow all)
+        allowed_tools: List of tool names to allow (None = allow all, empty = allow none)
         
     Returns:
         Filtered list of tools
     """
-    if not allowed_tools:
+    if allowed_tools is None:
         return tools
         
     allowed_set = set(allowed_tools)
