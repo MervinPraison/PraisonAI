@@ -18,6 +18,7 @@ _STOP_LABELS = frozenset({"openship-stop", "steward-stop"})
 _SELF_CHECK_NAMES = frozenset({"openship/approvals", "openship/review"})
 _SELF_CHECK_PREFIX = "OpenShip ("
 _BOT_LOGINS = frozenset({"github-actions", "github-actions[bot]", "openship[bot]"})
+DEFAULT_ALLOWED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 _ATTEMPT_RE = re.compile(
     r"Steward (?:pushed `[^`]+` \([^,)]+, |attempted \()(?P<key>(?:conflict|check:[^)]+|thread:[^)]+|directive:[^)]+))\)"
 )
@@ -25,12 +26,12 @@ _MENTION_RE = re.compile(r"(?:^|\s)@praisonai\b(.*)$", re.IGNORECASE | re.DOTALL
 _THREADS_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name)"
     "{pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved isOutdated path line "
-    "comments(last:1){nodes{author{login} body}}}}}}}"
+    "comments(last:1){nodes{author{login} authorAssociation body}}}}}}}"
 )
 _THREADS_QUERY_NO_VIEWER = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)"
     "{pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved isOutdated path line "
-    "comments(last:1){nodes{author{login} body}}}}}}}"
+    "comments(last:1){nodes{author{login} authorAssociation body}}}}}}}"
 )
 
 
@@ -91,15 +92,42 @@ def _normalize_allowed_authors(values: Optional[Iterable[str]]) -> Optional[froz
     return frozenset(login for value in values for part in value.split(",") if (login := _login(part)))
 
 
+def _normalize_allowed_associations(values: Optional[Iterable[str]]) -> frozenset[str]:
+    if values is None:
+        return DEFAULT_ALLOWED_ASSOCIATIONS
+    if isinstance(values, str):
+        values = (values,)
+    return frozenset(assoc for value in values for part in value.split(",") if (assoc := part.strip().upper()))
+
+
 def _comment_author(item: dict) -> str:
     author = item.get("author")
     return _login(author.get("login") or "") if isinstance(author, dict) else ""
+
+
+def _comment_association(item: dict) -> str:
+    raw = item.get("authorAssociation")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = item.get("author_association")
+    return raw.strip().upper() if isinstance(raw, str) else ""
+
+
+def _author_allowed(
+    item: dict,
+    author: str,
+    allowed_authors: Optional[frozenset[str]],
+    allowed_associations: frozenset[str],
+) -> bool:
+    if allowed_authors is not None:
+        return author in allowed_authors
+    return _comment_association(item) in allowed_associations
 
 
 def _parse_pr_comments(
     comments: list,
     allowed_authors: Optional[frozenset[str]],
     attempt_authors: frozenset[str],
+    allowed_associations: frozenset[str] = DEFAULT_ALLOWED_ASSOCIATIONS,
 ) -> Tuple[bool, str, Dict[str, int], List[Tuple[str, str]]]:
     """Extract stop state, stateless CI attempt counts, and pending @praisonai directives."""
     stopped, stop_reason = False, ""
@@ -121,7 +149,7 @@ def _parse_pr_comments(
         mention = _MENTION_RE.search(body)
         if not mention:
             continue
-        if allowed_authors is not None and author not in allowed_authors:
+        if not _author_allowed(item, author, allowed_authors, allowed_associations):
             continue
         cmd = mention.group(1).strip()
         first = (cmd.split(None, 1)[0].lower() if cmd else "")
@@ -144,9 +172,11 @@ def read_pr_state(
     pr: Optional[str] = None,
     run: Callable = subprocess.run,
     allowed_authors: Optional[Iterable[str]] = None,
+    allowed_associations: Optional[Iterable[str]] = None,
 ) -> PRState:
     """Read the PR (the current branch's when ``pr`` is None) with ``gh``. Never writes."""
     allowed = _normalize_allowed_authors(allowed_authors)
+    associations = _normalize_allowed_associations(allowed_associations)
     view = _gh(
         run,
         "pr",
@@ -186,7 +216,7 @@ def read_pr_state(
     skip_authors = {viewer_login} if viewer_login else _BOT_LOGINS
     attempt_authors = _BOT_LOGINS | ({viewer_login} if viewer_login else set())
     stopped, stop_reason, prior_attempts, directives = _parse_pr_comments(
-        view.get("comments") or [], allowed, attempt_authors,
+        view.get("comments") or [], allowed, attempt_authors, associations,
     )
     if hit := labels & _STOP_LABELS:
         stopped = True
@@ -200,7 +230,7 @@ def read_pr_state(
         author = (last.get("author") or {}).get("login", "")
         last_body = (last.get("body") or "").strip()
         login = _login(author)
-        if allowed is not None and login not in allowed:
+        if not _author_allowed(last, login, allowed, associations):
             continue
         if not node["isResolved"] and not node["isOutdated"] and login not in skip_authors and not last_body.startswith("Steward "):
             threads.append(Thread(node["id"], node["path"], node.get("line"), author, last.get("body", "")))
