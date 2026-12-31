@@ -494,9 +494,10 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             return conn.execute(
                 """SELECT 1 FROM outbound_entries
                    WHERE account IN ('', ?) AND platform = ? AND channel_id = ?
-                     AND reply_text = ? AND thread_id = ? AND reply_to = ? AND ts > ?
+                     AND reply_text = ? AND COALESCE(thread_id, '') = ? AND COALESCE(reply_to, '') = ?
+                     AND ts > ?
                    LIMIT 1""",
-                (self.account, platform, channel_id, reply_text, thread_id, reply_to,
+                (self.account, platform, channel_id, reply_text, thread_id or '', reply_to or '',
                  time.time() - self.ttl_seconds),
             ).fetchone() is not None
 

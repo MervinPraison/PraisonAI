@@ -296,3 +296,13 @@ def test_a_lost_message_out_of_attempts_is_quarantined_not_reported(tmp_path):
     assert journal.lost() == []
     with sqlite3.connect(journal.path) as db:
         assert db.execute("SELECT status FROM ingress_journal").fetchall() == [("quarantined",)]
+
+
+def test_a_parked_notice_to_an_unthreaded_chat_is_found(tmp_path):
+    from praisonai_bot.bots._dlq import OutboundDLQ
+
+    dlq = OutboundDLQ(path=tmp_path / "out.sqlite")
+    asyncio.run(dlq.begin_outbound(
+        platform="telegram", channel_id="42", reply_text="n", thread_id=None, reply_to="17"))
+
+    assert dlq._has_parked("telegram", "42", "n", "", "17")
