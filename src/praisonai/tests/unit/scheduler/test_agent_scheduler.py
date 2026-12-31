@@ -10,9 +10,13 @@ Tests for:
 - Statistics
 """
 
+import asyncio
+import gc
+import logging
 import pytest
 import time
 import threading
+import warnings
 from unittest.mock import Mock, patch, call
 from praisonai.scheduler.agent_scheduler import AgentScheduler, create_agent_scheduler
 
@@ -303,6 +307,203 @@ class TestAgentSchedulerCallbacks:
         # Should not raise exception even though callback fails
         result = scheduler.execute_once()
         assert result == "Success"
+
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("method", ["execute_once", "_execute_with_retry"])
+    def test_on_success_sync_and_async_callbacks_run_without_warning(
+        self, is_async, method
+    ):
+        """Sync and async on_success callbacks both run cleanly without RuntimeWarning."""
+        received = []
+
+        if is_async:
+            async def on_success(res):
+                await asyncio.sleep(0)
+                received.append(res)
+        else:
+            def on_success(res):
+                received.append(res)
+
+        scheduler = AgentScheduler(Mock(), "Test task", on_success=on_success)
+        _stub_execute(scheduler, return_value="Success result")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if method == "execute_once":
+                assert scheduler.execute_once() == "Success result"
+            else:
+                scheduler._execute_with_retry(max_retries=1)
+            gc.collect()
+
+        assert received == ["Success result"]
+        runtime_warnings = [
+            w for w in caught if issubclass(w.category, RuntimeWarning)
+        ]
+        assert runtime_warnings == []
+
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    def test_on_failure_execution_error_sync_and_async_without_warning(self, is_async):
+        """Sync and async on_failure callbacks run cleanly on execution failure."""
+        received = []
+
+        if is_async:
+            async def on_failure(err):
+                await asyncio.sleep(0)
+                received.append(err)
+        else:
+            def on_failure(err):
+                received.append(err)
+
+        scheduler = AgentScheduler(Mock(), "Test task", on_failure=on_failure)
+        _stub_execute(scheduler, side_effect=RuntimeError("boom"))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            scheduler._execute_with_retry(max_retries=1)
+            gc.collect()
+
+        assert received == ["Failed after 1 attempts: boom"]
+        runtime_warnings = [
+            w for w in caught if issubclass(w.category, RuntimeWarning)
+        ]
+        assert runtime_warnings == []
+
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("method", ["execute_once", "_execute_with_retry"])
+    def test_on_failure_undelivered_sync_and_async_without_warning(
+        self, is_async, method
+    ):
+        """Sync and async on_failure callbacks run cleanly when delivery fails."""
+        successes, failures = [], []
+
+        if is_async:
+            async def on_success(res):
+                await asyncio.sleep(0)
+                successes.append(res)
+
+            async def on_failure(err):
+                await asyncio.sleep(0)
+                failures.append(err)
+        else:
+            def on_success(res):
+                successes.append(res)
+
+            def on_failure(err):
+                failures.append(err)
+
+        scheduler = AgentScheduler(
+            Mock(),
+            "Test task",
+            deliver="telegram:123",
+            on_success=on_success,
+            on_failure=on_failure,
+        )
+        scheduler._delivery = Mock()
+        scheduler._delivery.deliver = Mock(return_value=False)
+        _stub_execute(scheduler, return_value="Daily summary")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            if method == "execute_once":
+                assert scheduler.execute_once() == "Daily summary"
+            else:
+                scheduler._execute_with_retry(max_retries=1)
+            gc.collect()
+
+        assert successes == []
+        assert failures == ["scheduled result could not be delivered"]
+        runtime_warnings = [
+            w for w in caught if issubclass(w.category, RuntimeWarning)
+        ]
+        assert runtime_warnings == []
+
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            "execute_once_success",
+            "retry_success",
+            "execute_once_undelivered",
+            "retry_undelivered",
+            "retry_failure",
+        ],
+    )
+    def test_callback_errors_are_isolated_and_logged(
+        self, is_async, scenario, caplog
+    ):
+        """Raising sync or async callbacks never propagate and log their error."""
+        if is_async:
+            async def bad_cb(_arg):
+                await asyncio.sleep(0)
+                raise ValueError("callback exploded")
+        else:
+            def bad_cb(_arg):
+                raise ValueError("callback exploded")
+
+        deliver = "telegram:123" if "undelivered" in scenario else ""
+        scheduler = AgentScheduler(
+            Mock(),
+            "Test task",
+            deliver=deliver,
+            on_success=bad_cb,
+            on_failure=bad_cb,
+        )
+        if deliver:
+            scheduler._delivery = Mock()
+            scheduler._delivery.deliver = Mock(return_value=False)
+
+        if scenario == "retry_failure":
+            _stub_execute(scheduler, side_effect=RuntimeError("agent failed"))
+        else:
+            _stub_execute(scheduler, return_value="ok")
+
+        with caplog.at_level(logging.ERROR, logger="praisonai.scheduler"), warnings.catch_warnings(
+            record=True
+        ) as caught:
+            warnings.simplefilter("always")
+            if scenario.startswith("execute_once"):
+                assert scheduler.execute_once() == "ok"
+            else:
+                scheduler._execute_with_retry(max_retries=1)
+            gc.collect()
+
+        assert any("callback exploded" in rec.getMessage() for rec in caplog.records)
+        runtime_warnings = [
+            w for w in caught if issubclass(w.category, RuntimeWarning)
+        ]
+        assert runtime_warnings == []
+
+    def test_async_callback_runs_when_called_inside_running_event_loop(self):
+        """When invoked inside a running event loop, async callbacks are scheduled cleanly."""
+        from praisonai.scheduler import shared
+
+        received = []
+
+        async def on_success(res):
+            await asyncio.sleep(0)
+            received.append(res)
+
+        scheduler = AgentScheduler(Mock(), "Test task", on_success=on_success)
+        _stub_execute(scheduler, return_value="loop-result")
+
+        async def runner():
+            assert scheduler.execute_once() == "loop-result"
+            for _ in range(100):
+                if received and not shared._PENDING_CALLBACK_TASKS:
+                    break
+                await asyncio.sleep(0.01)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            asyncio.run(runner())
+            gc.collect()
+
+        assert received == ["loop-result"]
+        assert not shared._PENDING_CALLBACK_TASKS
+        runtime_warnings = [
+            w for w in caught if issubclass(w.category, RuntimeWarning)
+        ]
+        assert runtime_warnings == []
 
 
 class TestAgentSchedulerThreading:
