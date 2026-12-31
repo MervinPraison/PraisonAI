@@ -300,7 +300,7 @@ def build_context(
     context = ""
     used_results: List[ResultItem] = []
     
-    for i, result in enumerate(results):
+    for result in results:
         # Skip None results
         if result is None:
             continue
@@ -320,7 +320,8 @@ def build_context(
             
             source = _extract_metadata_value(result, metadata, "source", "")
             filename = _extract_metadata_value(result, metadata, "filename", "")
-            source_label = filename or source or f"Source {i + 1}"
+            # Citations are numbered from retained passages, excluding empty hits.
+            source_label = filename or source or f"Source {len(used_results) + 1}"
             label = f"[{source_label}]\n"
         chunk_text = f"{label}{text}"
 
