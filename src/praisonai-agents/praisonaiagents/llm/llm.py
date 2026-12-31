@@ -6371,6 +6371,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         
                         # Execute tool calls using ToolCallExecutor (Gap 2: parallel or sequential)
                         is_ollama = self._is_ollama_provider()
+                        last_tool_call_fingerprint = self._tool_call_fingerprint(tool_calls, is_ollama)
+                        last_prose = response_text
+                        last_round_invalid_tool = self._has_invalid_stream_tool_call(
+                            tool_calls, formatted_tools, is_ollama
+                        )
                         tool_calls_batch = []
                         parse_error_messages = []
                         
@@ -6413,7 +6418,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # here; use a distinct alias.
                         from time import perf_counter as _perf_counter
                         _batch_started = _perf_counter()
-                        if tool_calls_batch:
+                        if tool_calls_batch or parse_error_messages:
                             _commit_stream()
                         if is_ollama and not parallel_tool_calls:
                             # Ollama models commonly emit a later call whose
@@ -6560,7 +6565,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 if _stream_is_cancelled():
                                     yield f"Task interrupted: {_stream_cancel_reason()}"
                                     return
-                                inject_steering(messages, steering_drain)
+                                if inject_steering(messages, steering_drain):
+                                    last_tool_call_fingerprint = last_prose = None
                                 # The streamed request already ran one round.
                                 if follow_up_iterations >= max_iterations:
                                     logger.warning(
@@ -6585,10 +6591,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 except Exception as stream_error:
                                     # A reply lost before any of its text went out is asked for once
                                     # more, without streaming. A failed request has had its retries, but
-                                    # after a 400 or 422 the server may only refuse the stream.
+                                    # after a 400 or 422 the server may only refuse the stream -- except
+                                    # when the preceding round had an undeclared/invalid tool call, where
+                                    # replaying the same history without streaming sends an extra wasted
+                                    # request that fails the same way.
                                     if (follow_sent or is_hook_failure(stream_error)
                                             or (getattr(stream_error, "_praisonai_request_failed", None)
-                                                and not (stream_error._praisonai_request_failed == "stream"
+                                                and not (not last_round_invalid_tool
+                                                         and stream_error._praisonai_request_failed == "stream"
                                                          and _extract_status_code(stream_error) in (400, 422)))
                                             or is_replay_unsafe_chain(stream_error)):
                                         raise
@@ -6622,6 +6632,33 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     self._record_stream_finish(_finish_chunk)
                                     break
 
+                                follow_invalid_tool = self._has_invalid_stream_tool_call(
+                                    follow_tool_calls, formatted_tools, is_ollama
+                                )
+                                fingerprint = self._tool_call_fingerprint(follow_tool_calls, is_ollama)
+                                if (follow_invalid_tool
+                                        and (not follow_content or follow_content == last_prose)
+                                        and fingerprint == last_tool_call_fingerprint):
+                                    logger.warning(
+                                        "Provider repeated the same invalid tool call with no answer at "
+                                        f"streaming follow-up iteration {follow_up_iterations}; finalising "
+                                        "with tools disabled.")
+                                    final_text = self._finalise_on_limit(
+                                        messages, "", temperature=temperature,
+                                        wrap_up_prompt=self.TOOL_LOOP_STALL_PROMPT, agent_name=agent_name,
+                                        output_json=output_json, output_pydantic=output_pydantic,
+                                        **kwargs)
+                                    if (final_text and final_text.strip()
+                                            and final_text != self.STEP_LIMIT_FALLBACK_MESSAGE):
+                                        yield final_text
+                                    else:
+                                        raise LLMResponseError(
+                                            f"Provider produced no answer after {total_tool_calls_executed} "
+                                            "tool call(s) on the streaming path (repeated tool call).")
+                                    break
+                                last_tool_call_fingerprint = fingerprint
+                                last_prose = follow_content
+
                                 if total_tool_calls_executed >= max_tool_calls_per_turn:
                                     logger.warning(
                                         f"Tool call limit reached ({max_tool_calls_per_turn}). "
@@ -6629,8 +6666,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     yield _answer_at_cap([result.result for result in tool_results])
                                     break
                                 reasoning = _reasoning_key(self.model, follow_message, follow_tool_calls)
-                                follow_tool_calls, _ = split_at_tool_limit(
+                                follow_tool_calls, dropped_tool_calls = split_at_tool_limit(
                                     follow_tool_calls, max_tool_calls_per_turn, total_tool_calls_executed)
+                                last_round_invalid_tool = (
+                                    self._has_invalid_stream_tool_call(
+                                        follow_tool_calls, formatted_tools, is_ollama
+                                    )
+                                    if dropped_tool_calls else follow_invalid_tool
+                                )
                                 total_tool_calls_executed += len(follow_tool_calls)
 
                                 # Record the assistant turn, then execute the new
@@ -6770,6 +6813,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Raise, as documented and as the native stream does:
                             # error text would pass for the model's answer.
                             _commit_stream()  # a tool turn is never replayed
+                            try:
+                                e._praisonai_tools_ran = True
+                            except (AttributeError, TypeError):
+                                logger.debug("Could not mark follow-up error as post-tool", exc_info=True)
                             logger.error(
                                 "Follow-up response failed after retries (model=%s): %s",
                                 getattr(self, 'model', 'unknown'), e
@@ -10086,12 +10133,53 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         for tool_call in tool_calls:
             function_name, arguments, _ = self._extract_tool_call_info(
                 tool_call, is_ollama)
-            try:
-                rendered = json.dumps(arguments, sort_keys=True, default=str)
-            except (TypeError, ValueError):
-                rendered = str(arguments)
+            if self._tool_arguments_parse_failed(arguments):
+                if isinstance(tool_call, dict):
+                    fn = tool_call.get("function")
+                    if isinstance(fn, dict) and "arguments" in fn:
+                        raw_args = fn.get("arguments")
+                    else:
+                        raw_args = tool_call.get("arguments")
+                else:
+                    raw_args = getattr(
+                        getattr(tool_call, "function", None), "arguments", None
+                    )
+                rendered = (
+                    _TOOL_ARGUMENTS_PARSE_FAILED,
+                    raw_args if isinstance(raw_args, str) else repr(raw_args),
+                )
+            else:
+                try:
+                    rendered = json.dumps(arguments, sort_keys=True, default=str)
+                except (TypeError, ValueError):
+                    rendered = str(arguments)
             fingerprint.append((function_name, rendered))
         return tuple(fingerprint)
+
+    def _has_invalid_stream_tool_call(
+        self,
+        tool_calls: Optional[List],
+        formatted_tools: Optional[List],
+        is_ollama: bool = False,
+    ) -> bool:
+        """True when any call names a tool not declared in ``formatted_tools`` or has unparseable args."""
+        if not tool_calls:
+            return False
+        declared = {
+            tool["function"]["name"]
+            for tool in (formatted_tools or ())
+            if isinstance(tool, dict)
+            and isinstance(tool.get("function"), dict)
+            and tool["function"].get("name")
+        }
+        has_named_declarations = bool(declared) or not formatted_tools
+        for tool_call in tool_calls:
+            function_name, arguments, _ = self._extract_tool_call_info(tool_call, is_ollama)
+            if self._tool_arguments_parse_failed(arguments):
+                return True
+            if has_named_declarations and function_name not in declared:
+                return True
+        return False
 
     def _extract_tool_call_info(self, tool_call, is_ollama: bool = False) -> tuple:
         """Extract function name, arguments, and tool_call_id from a tool call.

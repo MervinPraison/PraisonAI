@@ -9456,7 +9456,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except Exception as e:
             self.verbose = original_verbose
             e._praisonai_tools_ran = _tools_ran or getattr(e, "_praisonai_tools_ran", False)
-            if _tools_ran or _yielded_text:
+            if e._praisonai_tools_ran or _yielded_text:
                 # Preserve the provider exception after a committed stream.
                 hint = self._endpoint_not_found_hint(e)
                 if hint:
