@@ -564,6 +564,17 @@ class ConfigResolver:
                 config = self._merge_configs(config, global_config)
                 config.sources.append(f"global:{global_config['_source']}")
 
+            # Servers saved by `praisonai mcp add`. An entry of the same name in
+            # the user's YAML wins; one in the managed defaults does not.
+            declared = (global_config or {}).get("mcp")
+            saved = None if "global" in self._skip else self._load_saved_mcp_servers(
+                declared.get("servers") if isinstance(declared, dict) else None)
+            if saved:
+                servers = config.mcp.get("servers")
+                servers = servers if isinstance(servers, dict) else {}
+                config.mcp = {**config.mcp, "servers": {**servers, **saved["mcp"]["servers"]}}
+                config.sources.append(f"global:{saved['_source']}")
+
             # Layer 4: Project config (with walk-up discovery)
             project_config = None if "project" in self._skip else self._load_project_config()
             if project_config:
@@ -730,6 +741,34 @@ class ConfigResolver:
         
         return configs[0] if configs else None
     
+    def _load_saved_mcp_servers(self, declared: Any) -> Optional[Dict[str, Any]]:
+        """Load the servers that ``praisonai mcp add`` / ``mcp import`` saved.
+
+        They live in the user's ``config.toml``. ``declared`` holds the servers
+        of the user's YAML file: an entry of the same name replaces the saved one,
+        and an entry with only ``enabled`` switches the saved one on or off.
+        A project ``config.toml`` is not read here.
+        """
+        from .loader import _load_toml
+        from .paths import get_user_config_path
+
+        path = get_user_config_path()
+        try:
+            saved = _load_toml(path)["mcp"]["servers"] if path.is_file() else {}
+            saved = interpolate(dict(saved), base_dir=path.parent)
+        except (KeyError, TypeError):
+            return None  # no servers saved
+        except (OSError, ValueError) as exc:
+            warnings.warn(f"Ignoring MCP servers in {path}: {exc}", UserWarning, stacklevel=2)
+            return None
+        declared = declared if isinstance(declared, dict) else {}
+        servers = {}
+        for name, entry in saved.items():
+            current = declared.get(name, {})
+            if isinstance(entry, dict) and isinstance(current, dict) and set(current) <= {"enabled"}:
+                servers[name] = {**entry, **current}
+        return {"mcp": {"servers": servers}, "_source": str(path)} if servers else None
+
     def _load_project_config(self) -> Optional[Dict[str, Any]]:
         """Load project configuration with walk-up discovery.
 
@@ -1048,8 +1087,13 @@ class ConfigResolver:
                 {k: v for k, v in env_user_config.items() if k != "_source"},
             )
         else:
-            # Layer 3: global user config.
+            # Layer 3: global user config, over the servers of `praisonai mcp add`.
             global_config = self._load_global_config()
+            declared = (global_config or {}).get("mcp")
+            saved = None if "global" in self._skip else self._load_saved_mcp_servers(
+                declared.get("servers") if isinstance(declared, dict) else None)
+            if saved:
+                _record("global", saved["_source"], {"mcp": saved["mcp"]})
             if global_config:
                 source = global_config.get("_source")
                 _record("global", source, {k: v for k, v in global_config.items() if k != "_source"})

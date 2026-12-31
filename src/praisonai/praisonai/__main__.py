@@ -59,7 +59,7 @@ _LEGACY_OPTS_WITH_FILE = frozenset({"--framework", "--resume", "--quiet", "-q"})
 # The options of the modern engine that legacy knows too. It ignores any other one.
 _COMMON_OPTS = _LEGACY_OPTS_WITH_FILE | {
     "--approval", "--approval-timeout", "--approve-all-tools", "--file", "-f", "--image",
-    "--max-tokens", "--memory", "--model", "--no-rules", "--output", "--profile",
+    "--max-tokens", "--mcp", "--mcp-env", "--memory", "--model", "--no-rules", "--output", "--profile",
     "--profile-deep", "--stream", "--tools", "-t", "--toolset", "--verbose", "-v",
 }
 

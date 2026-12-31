@@ -584,11 +584,6 @@ def _wire_run_agent_config(
         # sets MemoryConfig for it).
         agent_config["memory"] = True
 
-    if mcp or mcp_servers:
-        mcp_tools = _build_mcp_tools(mcp, mcp_env, mcp_servers, verbose=verbose)
-        if mcp_tools:
-            agent_config["tools"] = list(agent_config.get("tools", [])) + mcp_tools
-
     selected_tools = _resolve_tools_arg(tools, verbose=verbose)
     if toolset:
         from praisonai_code.tool_resolver import resolve_toolsets as _resolve_toolsets
@@ -600,6 +595,15 @@ def _wire_run_agent_config(
     )
     if selected_tools:
         agent_config["tools"] = list(agent_config.get("tools", [])) + selected_tools
+
+    # Last, so that an MCP tool never takes the name of another tool.
+    if mcp or mcp_servers:
+        existing_tools = list(agent_config.get("tools", []))
+        mcp_tools = _build_mcp_tools(
+            mcp, mcp_env, mcp_servers, verbose=verbose, existing_tools=existing_tools
+        )
+        if mcp_tools:
+            agent_config["tools"] = existing_tools + mcp_tools
 
     _wire_subtree_context_hook(
         agent_config, no_rules=no_rules, instructions=instructions
@@ -808,17 +812,69 @@ def _collect_mcp_servers_from_config(config) -> List[dict]:
     return collected
 
 
+def _tool_name(tool) -> Optional[str]:
+    """The name under which the model calls *tool*."""
+    if getattr(tool, "__original_name__", None):
+        return tool.__name__  # an MCP tool that was renamed; ``name`` is the one its server knows
+    return getattr(tool, "name", None) or getattr(tool, "__name__", None)
+
+
+def _rename_mcp_tool(tool, server: str, taken: set):
+    """Offer *tool* under the free name ``<server>_<tool>``, as ``MCP`` does for a tool prefix.
+
+    The server is still asked for the tool's own name, and what restricts that
+    name restricts the tool. If it needs approval, the tool still needs it.
+    """
+    from praisonaiagents import MCP
+    from praisonaiagents.approval import get_approval_registry
+
+    limit = 64  # what providers accept in a tool name
+    original = _tool_name(tool)
+    prefix = (MCP._sanitize_prefix(server) or "mcp")[:max(1, limit - 4 - len(original))]
+    base = f"{prefix}_{original}"
+    name, number = base[:limit], 2
+    while name in taken:
+        end = f"_{number}"
+        name, number = base[:limit - len(end)] + end, number + 1
+
+    tool.__original_name__ = getattr(tool, "__original_name__", None) or original
+    tool.__name__ = tool.__qualname__ = name
+    if (getattr(tool, "_approval_risk_level", None) is None
+            and getattr(tool, "_mcp_approval_mode", None) != "never"):
+        tool._approval_risk_level = get_approval_registry().get_risk_level(original)
+    return tool
+
+
+def _rename_clashing_mcp_tools(tools: list) -> None:
+    """Rename, in place, each MCP tool in *tools* whose name a tool that is not from MCP has.
+
+    ``_build_mcp_tools`` does this for the tools it is given. This is for tools added after it ran.
+    """
+    taken = {_tool_name(tool) for tool in tools if not hasattr(tool, "_offered_by_server")}
+    for index, tool in enumerate(tools):
+        server = getattr(tool, "_offered_by_server", None)
+        if server is None:
+            continue
+        if _tool_name(tool) in taken:
+            tools[index] = tool = _rename_mcp_tool(tool, server, taken)
+        taken.add(_tool_name(tool))
+
+
 def _build_mcp_tools(
     mcp: Optional[str],
     mcp_env: Optional[str],
     mcp_servers: Optional[List[dict]],
     verbose: bool = False,
+    existing_tools: Optional[list] = None,
 ) -> list:
     """Build aggregated MCP tools from a command string and/or structured list.
 
     Both the single ``--mcp`` command string (ad-hoc) and every enabled server
     from project config (local stdio *and* remote/URL) are wired, so the run
     path exposes all configured MCP servers to the agent — not just the first.
+
+    A tool whose name is already used, by ``existing_tools`` or by an earlier
+    server, is offered as ``<server>_<tool>``. Every other name stays as it is.
 
     Returns:
         A flat list of MCP tool callables (possibly empty).
@@ -830,16 +886,29 @@ def _build_mcp_tools(
         return tools
 
     handler = MCPHandler(verbose=verbose)
+    taken = {_tool_name(tool) for tool in existing_tools or []}
+
+    def _add(mcp_instance, server_name: str) -> None:
+        for tool in list(mcp_instance or []):
+            name = _tool_name(tool)
+            if name in taken:
+                tool = _rename_mcp_tool(tool, server_name, taken)
+                typer.echo(  # stderr: stdout may be JSON or piped
+                    f"MCP tool {name} of server {server_name} is offered as {tool.__name__}, "
+                    "because the name is in use", err=True
+                )
+            try:
+                tool._offered_by_server = server_name  # for _rename_clashing_mcp_tools
+            except AttributeError:
+                pass
+            taken.add(_tool_name(tool))
+            tools.append(tool)
 
     if mcp:
-        mcp_instance = handler.create_mcp_tools(mcp, mcp_env)
-        if mcp_instance:
-            tools.extend(list(mcp_instance))
+        _add(handler.create_mcp_tools(mcp, mcp_env), "mcp")
 
     for server in mcp_servers or []:
-        mcp_instance = handler.create_mcp_from_server(server)
-        if mcp_instance:
-            tools.extend(list(mcp_instance))
+        _add(handler.create_mcp_from_server(server), str(server.get("name") or "mcp"))
 
     return tools
 
@@ -1816,6 +1885,8 @@ def run_main(
     tools: Optional[str] = typer.Option(None, "--tools", "-t", help="Comma-separated tool names (e.g. web_search,github) or a tools.py file path"),
     toolset: Optional[str] = typer.Option(None, "--toolset", help="Named toolset groups (comma-separated, e.g., web,files)"),
     allow_local_tools: bool = typer.Option(False, "--allow-local-tools", help="Load project-local .praisonai/tools/*.py (equivalent to PRAISONAI_ALLOW_LOCAL_TOOLS=true)"),
+    mcp: Optional[str] = typer.Option(None, "--mcp", help="Command of one more MCP server for this prompt (e.g. \"npx -y @playwright/mcp\")"),
+    mcp_env: Optional[str] = typer.Option(None, "--mcp-env", help="Environment variables for the --mcp server (KEY=value,KEY2=value2)"),
     max_tokens: Optional[int] = typer.Option(None, "--max-tokens", help="Maximum output tokens (defaults to the known model limit; 16000 when unknown)"),
     profile: bool = typer.Option(False, "--profile", help="Enable CLI profiling (timing breakdown)"),
     profile_deep: bool = typer.Option(False, "--profile-deep", help="Enable deep profiling (cProfile stats, higher overhead)"),
@@ -1903,7 +1974,7 @@ def run_main(
         _print_effective_config(
             output, output_mode, target, model=model, tools=tools, toolset=toolset,
             approval="plan" if plan else approval, allow=allow, deny=deny,
-            permissions=permissions, permission_default=permission_default,
+            permissions=permissions, permission_default=permission_default, mcp=mcp,
         )
         return
 
@@ -2127,6 +2198,16 @@ def run_main(
                 "--plan works with a prompt or --agent, not with a YAML file"
             )
         approval = "plan"
+
+    if mcp_env and not mcp:
+        raise typer.BadParameter("--mcp-env sets the environment of the --mcp server; give --mcp too")
+    if mcp and (profile or profile_deep):
+        raise typer.BadParameter("--mcp cannot be combined with --profile or --profile-deep")
+    if mcp and (agent or (not command and (not target or _is_yaml_file(target)))):
+        raise typer.BadParameter(
+            "--mcp works with a direct prompt only. Declare the server in the file, "
+            "or save it with 'praisonai mcp add'."
+        )
 
     _require_wrapper_for_default_run(
         target, agent=agent, command=command, output_mode=output_mode, image=image
@@ -2468,7 +2549,7 @@ def run_main(
         
         # Run the interpolated command as a prompt
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-            None, None, flag_rules
+            mcp, mcp_env, flag_rules
         )
         _run_prompt(
             prompt,
@@ -2684,7 +2765,7 @@ def run_main(
             resolved_append_prompt = workspace_prompt()
         # Run as prompt
         mcp_command, mcp_env, permissions_config, mcp_servers = _apply_config_defaults(
-            None, None, flag_rules
+            mcp, mcp_env, flag_rules
         )
         _run_prompt(
             target,

@@ -188,6 +188,14 @@ def _server_names(agent, function_name, remote=False) -> tuple:
     return ()
 
 
+def _suffix_may_be_cut(function_name) -> bool:
+    """Whether *function_name* may not end with the own name of the tool it stands for.
+
+    A number can follow the own name, and the length limit of a tool name can cut it.
+    """
+    return len(function_name) >= 64 or function_name.rpartition("_")[2].isdigit()
+
+
 def _goes_by_another_name(tool, name) -> bool:
     """Whether *name* is only the MCP server's own name of *tool*, which is offered with a prefix."""
     return getattr(tool, "__original_name__", None) == name != getattr(tool, "__name__", name)
@@ -231,7 +239,8 @@ def _server_name_risk(agent, tool_name):
     from ..approval.registry import DEFAULT_DANGEROUS_TOOLS
     registry, name = get_approval_registry(), getattr(agent, "name", None)
     parts = tool_name.split("_")  # ``srv_pay``: most calls end here, without a look at every tool
-    if not any(registry.is_required("_".join(parts[i:]), name) for i in range(1, len(parts))):
+    if not _suffix_may_be_cut(tool_name) and not any(
+            registry.is_required("_".join(parts[i:]), name) for i in range(1, len(parts))):
         return None
     for own in _server_names(agent, tool_name):
         # The built-in names count for remote servers only, as they always did.
@@ -3676,7 +3685,8 @@ class ToolExecutionMixin:
         if not self._perm_deny:
             return False
         names = [tool_name] if tool_name in self._perm_deny else []
-        if any(tool_name.endswith(f"_{n}") for n in self._perm_deny):  # cheap: this runs for every tool
+        if _suffix_may_be_cut(tool_name) or any(  # cheap: this runs for every tool
+                tool_name.endswith(f"_{n}") for n in self._perm_deny):
             names += [n for n in _server_names(self, tool_name) if n in self._perm_deny]
         if not names:
             return False

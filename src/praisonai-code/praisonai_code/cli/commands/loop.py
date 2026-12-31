@@ -54,6 +54,10 @@ def loop_main(
     if ctx.invoked_subcommand is not None:
         return
     
+    if prompt is not None and prompt.strip().lower() == "help":
+        loop_help()
+        return
+
     if not prompt:
         typer.echo(ctx.get_help())
         return
