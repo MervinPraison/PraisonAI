@@ -1246,3 +1246,53 @@ def test_a_stream_closed_as_a_turn_starts_to_wait_leaves_that_wait_known():
             return turn.wants is b._turn_lock
 
     assert a.chat(waits_for_b)
+
+
+def test_awaited_tool_dispatch_does_not_scan_loop_timers(monkeypatch):
+    """Plain tools dispatched via awaited() must not scan loop._scheduled unless a nested turn waits."""
+    scans = []
+    original = turn_lock._has_time_limit
+    monkeypatch.setattr(turn_lock, "_has_time_limit", lambda *a, **k: scans.append(1) or original(*a, **k))
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        timers = [loop.call_later(60, lambda x=i: x) for i in range(500)]
+        try:
+            a = Bot("a")
+
+            async def plain_async_tool():
+                await asyncio.sleep(0)
+                return "ok-async"
+
+            async def run_tools():
+                r1 = await asyncio.to_thread(
+                    contextvars.copy_context().run, turn_lock.awaited(lambda: "ok-sync"),
+                )
+                r2 = await asyncio.gather(*(turn_lock.awaited(plain_async_tool(), batch=True) for _ in range(3)))
+                return r1, r2
+
+            assert await a.achat(run_tools) == ("ok-sync", ["ok-async"] * 3)
+            assert scans == []
+        finally:
+            for tm in timers:
+                tm.cancel()
+
+    asyncio.run(main())
+
+
+def test_has_time_limit_detects_matching_timer_among_many_unrelated_timers():
+    async def main():
+        loop, task = asyncio.get_running_loop(), asyncio.current_task()
+        unrelated = [loop.call_later(60, lambda x=i: x) for i in range(1000)]
+        try:
+            assert not turn_lock._has_time_limit(task, loop._scheduled)
+            target = loop.call_later(60, task.cancel)
+            try:
+                assert turn_lock._has_time_limit(task, loop._scheduled)
+            finally:
+                target.cancel()
+        finally:
+            for tm in unrelated:
+                tm.cancel()
+
+    asyncio.run(main())
