@@ -7401,7 +7401,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if new_response:
                                         new_response_text = self._extract_llm_response_content(new_response)
                                         if isinstance(new_response_text, str):
-                                            response_text = new_response_text
+                                            response_text = new_response_text if new_response_text.strip() else ""
                                         # The next round reflects on the new response
                                         reflection_messages = regenerate_messages + answer_to_reflect_on()
                                     

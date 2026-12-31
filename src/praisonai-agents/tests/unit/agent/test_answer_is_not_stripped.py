@@ -5,6 +5,8 @@ import os
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.config.feature_configs import ReflectionConfig
+from praisonaiagents.rag.models import ContextPack
 from tests.shared_cases.model_server import ModelServer
 
 ANSWER = "  - one\n  - two\n"
@@ -44,3 +46,29 @@ def test_an_answer_of_only_spaces_is_empty(mode, model):
     if "/" in model:
         pytest.importorskip("litellm")
     assert ask(mode, model, "  \n ") == ""
+
+
+def test_a_reflection_that_regenerates_only_spaces_gives_an_empty_answer():
+    verdict = '{"reflection": "no", "satisfactory": "no"}'
+    server = ModelServer([{"text": "first"}, {"text": verdict}, {"text": "  \n "}, {"text": verdict}],
+                         lambda body: None)
+    try:
+        os.environ["OPENAI_BASE_URL"] = server.url
+        agent = Agent(llm="gpt-4o-mini", output="silent",
+                      reflection=ReflectionConfig(min_iterations=1, max_iterations=2))
+        assert asyncio.run(agent.achat("a list")) == ""
+        assert len(server.bodies) >= 3  # the answer was regenerated
+    finally:
+        server.close()
+
+
+def test_an_answer_from_given_context_completes():
+    server = ModelServer([{"text": "from the context"}], lambda body: None)
+    try:
+        os.environ["OPENAI_BASE_URL"] = server.url
+        agent = Agent(llm="gpt-4o-mini", output="silent")
+        pack = ContextPack(context="the sky is blue", citations=[], query="colour?")
+        assert agent.chat_with_context("colour?", pack) == "from the context"
+        assert agent.last_stop_reason == "completed"
+    finally:
+        server.close()
