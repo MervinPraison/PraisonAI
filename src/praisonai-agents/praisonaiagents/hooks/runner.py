@@ -628,6 +628,11 @@ class HookRunner:
                 # Handle double-encoded JSON
                 if isinstance(data, str):
                     data = json.loads(data)
+
+                # Only a JSON object is a verdict. A bare number, boolean, null
+                # or list is plain output, handled by the exit code below.
+                if not isinstance(data, dict):
+                    raise json.JSONDecodeError("not a JSON object", stdout, 0)
                 
                 decision = data.get("decision", "allow")
                 # Fail closed: valid JSON with an ``allow`` decision must not
