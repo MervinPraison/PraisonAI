@@ -83,3 +83,11 @@ async def test_docker_gets_the_arguments_as_separate_items(tmp_path, name, inter
     assert argv[-5].startswith("/sandbox/code_")
     assert argv[-6] == interpreter
     assert argv[-4:] == ARGS
+
+
+@pytest.mark.asyncio
+async def test_a_path_object_is_accepted(tmp_path):
+    from pathlib import Path
+
+    result = await _run(Path(_write(tmp_path, "a.py", "print('ok')")))
+    assert result.status == SandboxStatus.COMPLETED, result.error

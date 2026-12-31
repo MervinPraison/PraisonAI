@@ -493,7 +493,7 @@ class SubprocessSandbox:
         with open(file_path, "r") as f:
             code = f.read()
         
-        language = "bash" if file_path.endswith((".sh", ".bash")) else "python"
+        language = "bash" if os.fspath(file_path).endswith((".sh", ".bash")) else "python"
         return await self._run_script(
             code, language, [str(arg) for arg in args or ()], limits, env
         )
