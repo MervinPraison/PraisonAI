@@ -40,7 +40,7 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -103,9 +103,9 @@ pub struct AuthProfile {
     pub model: Option<String>,
     /// Priority for failover (lower = higher priority)
     pub priority: i32,
-    /// Requests per minute limit. For your own use: failover does not enforce it.
+    /// Requests per minute limit enforced over a 60-second sliding window.
     pub rate_limit_rpm: Option<u32>,
-    /// Tokens per minute limit. For your own use: failover does not enforce it.
+    /// Tokens per minute limit enforced over a 60-second sliding window.
     pub rate_limit_tpm: Option<u32>,
     /// Current status
     pub status: ProviderStatus,
@@ -210,13 +210,13 @@ impl AuthProfile {
         self
     }
 
-    /// Note a limit of requests per minute. Failover does not enforce it.
+    /// Set a limit of requests per minute (enforced over a 60-second sliding window).
     pub fn rate_limit_rpm(mut self, rpm: u32) -> Self {
         self.rate_limit_rpm = Some(rpm);
         self
     }
 
-    /// Note a limit of tokens per minute. Failover does not enforce it.
+    /// Set a limit of tokens per minute (enforced over a 60-second sliding window).
     pub fn rate_limit_tpm(mut self, tpm: u32) -> Self {
         self.rate_limit_tpm = Some(tpm);
         self
@@ -417,6 +417,116 @@ pub type FailoverCallback = Box<dyn Fn(&AuthProfile, &AuthProfile) + Send + Sync
 
 type SharedCallback = Arc<dyn Fn(&AuthProfile, &AuthProfile) + Send + Sync>;
 
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+#[derive(Debug, Default)]
+struct ProfileUsage {
+    requests: VecDeque<Instant>,
+    tokens: VecDeque<(Instant, u64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LimitState {
+    Allowed,
+    Wait(Duration),
+    Blocked,
+}
+
+impl LimitState {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Blocked, _) | (_, Self::Blocked) => Self::Blocked,
+            (Self::Wait(a), Self::Wait(b)) => Self::Wait(a.max(b)),
+            (Self::Wait(w), Self::Allowed) | (Self::Allowed, Self::Wait(w)) => Self::Wait(w),
+            (Self::Allowed, Self::Allowed) => Self::Allowed,
+        }
+    }
+}
+
+impl ProfileUsage {
+    fn prune(&mut self, now: Instant) {
+        while self
+            .requests
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) >= RATE_LIMIT_WINDOW)
+        {
+            self.requests.pop_front();
+        }
+        while self
+            .tokens
+            .front()
+            .is_some_and(|&(ts, _)| now.saturating_duration_since(ts) >= RATE_LIMIT_WINDOW)
+        {
+            self.tokens.pop_front();
+        }
+    }
+
+    fn record_request(&mut self, now: Instant) {
+        self.prune(now);
+        self.requests.push_back(now);
+    }
+
+    fn record_tokens(&mut self, now: Instant, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        self.prune(now);
+        self.tokens.push_back((now, tokens));
+    }
+
+    fn rpm_state(&self, now: Instant, limit: u32) -> LimitState {
+        if limit == 0 {
+            return LimitState::Blocked;
+        }
+        let active: Vec<Instant> = self
+            .requests
+            .iter()
+            .copied()
+            .filter(|&ts| now.saturating_duration_since(ts) < RATE_LIMIT_WINDOW)
+            .collect();
+        let cap = limit as usize;
+        if active.len() < cap {
+            return LimitState::Allowed;
+        }
+        let freeing = active[active.len() - cap];
+        let wait = RATE_LIMIT_WINDOW.saturating_sub(now.saturating_duration_since(freeing));
+        LimitState::Wait(wait)
+    }
+
+    fn tpm_state(&self, now: Instant, limit: u32) -> LimitState {
+        if limit == 0 {
+            return LimitState::Blocked;
+        }
+        let cap = u128::from(limit);
+        let active: Vec<(Instant, u64)> = self
+            .tokens
+            .iter()
+            .copied()
+            .filter(|&(ts, _)| now.saturating_duration_since(ts) < RATE_LIMIT_WINDOW)
+            .collect();
+        let mut total: u128 = active.iter().map(|&(_, tok)| u128::from(tok)).sum();
+        if total < cap {
+            return LimitState::Allowed;
+        }
+        for (ts, tok) in active {
+            total -= u128::from(tok);
+            if total < cap {
+                let wait = RATE_LIMIT_WINDOW.saturating_sub(now.saturating_duration_since(ts));
+                return LimitState::Wait(wait);
+            }
+        }
+        LimitState::Blocked
+    }
+}
+
+pub(super) enum PickResult<'a> {
+    Profile(&'a AuthProfile),
+    RateLimited(Option<Duration>),
+    None,
+}
+
 /// Manages failover between multiple LLM auth profiles.
 ///
 /// Provides automatic failover when rate limits or errors occur,
@@ -430,6 +540,10 @@ pub struct FailoverManager {
     current_index: usize,
     /// Failover callbacks. Shared, so that they can be called without a lock.
     callbacks: Vec<SharedCallback>,
+    /// Sliding-window RPM/TPM usage per profile name.
+    usage: HashMap<String, ProfileUsage>,
+    /// Monotonic clock source (overridable in tests).
+    clock: Clock,
 }
 
 impl FailoverManager {
@@ -440,7 +554,19 @@ impl FailoverManager {
             profiles: Vec::new(),
             current_index: 0,
             callbacks: Vec::new(),
+            usage: HashMap::new(),
+            clock: Arc::new(Instant::now),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub(super) fn now(&self) -> Instant {
+        (self.clock)()
     }
 
     /// Create with default config.
@@ -458,12 +584,98 @@ impl FailoverManager {
 
     /// Remove a profile by name.
     pub fn remove_profile(&mut self, name: &str) -> bool {
+        self.usage.remove(name);
         if let Some(pos) = self.profiles.iter().position(|p| p.name == name) {
             self.profiles.remove(pos);
             true
         } else {
             false
         }
+    }
+
+    /// Record a request against a profile's RPM sliding window.
+    ///
+    /// [`get_next_profile`](Self::get_next_profile) does not record usage on its own;
+    /// callers using [`FailoverManager`] directly should call this when dispatching a
+    /// request. Unknown profile names are ignored.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use praisonai::{AuthProfile, FailoverManager};
+    ///
+    /// let mut manager = FailoverManager::default();
+    /// manager.add_profile(AuthProfile::new("main", "openai", "sk-...").rate_limit_rpm(1));
+    /// manager.add_profile(AuthProfile::new("spare", "openai", "sk-...").priority(1));
+    ///
+    /// let name = manager.get_next_profile().unwrap().name.clone();
+    /// manager.record_request(&name);
+    /// assert_eq!(manager.get_next_profile().unwrap().name, "spare");
+    /// ```
+    pub fn record_request(&mut self, profile_name: &str) {
+        if !self.profiles.iter().any(|p| p.name == profile_name) {
+            return;
+        }
+        let now = self.now();
+        self.usage
+            .entry(profile_name.to_string())
+            .or_default()
+            .record_request(now);
+    }
+
+    /// Record consumed tokens against a profile's TPM sliding window.
+    ///
+    /// [`get_next_profile`](Self::get_next_profile) does not record usage on its own;
+    /// callers using [`FailoverManager`] directly should call this after a response
+    /// reports token usage. Zero-token calls and unknown profile names are ignored.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use praisonai::{AuthProfile, FailoverManager};
+    ///
+    /// let mut manager = FailoverManager::default();
+    /// manager.add_profile(AuthProfile::new("main", "openai", "sk-...").rate_limit_tpm(100));
+    /// manager.add_profile(AuthProfile::new("spare", "openai", "sk-...").priority(1));
+    ///
+    /// let name = manager.get_next_profile().unwrap().name.clone();
+    /// manager.record_tokens(&name, 100);
+    /// assert_eq!(manager.get_next_profile().unwrap().name, "spare");
+    /// ```
+    pub fn record_tokens(&mut self, profile_name: &str, tokens: u64) {
+        if tokens == 0 || !self.profiles.iter().any(|p| p.name == profile_name) {
+            return;
+        }
+        let now = self.now();
+        self.usage
+            .entry(profile_name.to_string())
+            .or_default()
+            .record_tokens(now, tokens);
+    }
+
+    pub(super) fn local_limit_state_for(&self, name: &str) -> LimitState {
+        let now = self.now();
+        match self.get_profile(name) {
+            Some(profile) if profile.status != ProviderStatus::Disabled => {
+                self.local_limit_state(profile, now)
+            }
+            _ => LimitState::Blocked,
+        }
+    }
+
+    fn local_limit_state(&self, profile: &AuthProfile, now: Instant) -> LimitState {
+        let usage = self.usage.get(&profile.name);
+        let rpm = match profile.rate_limit_rpm {
+            Some(0) => LimitState::Blocked,
+            Some(limit) => usage.map_or(LimitState::Allowed, |u| u.rpm_state(now, limit)),
+            None => LimitState::Allowed,
+        };
+        let tpm = match profile.rate_limit_tpm {
+            Some(0) => LimitState::Blocked,
+            Some(limit) => usage.map_or(LimitState::Allowed, |u| u.tpm_state(now, limit)),
+            None => LimitState::Allowed,
+        };
+        rpm.combine(tpm)
     }
 
     /// Get a profile by name.
@@ -483,9 +695,12 @@ impl FailoverManager {
 
     /// Get the next available profile.
     ///
-    /// Returns profiles in priority order, skipping those that are
-    /// rate limited or in cooldown. If all are, it returns the one whose
-    /// cooldown ends first; `None` means that there is no enabled profile.
+    /// Returns profiles in priority order, skipping those that are disabled,
+    /// over their local RPM/TPM limits, or in cooldown. If all remaining
+    /// profiles are in server cooldown, it returns the one whose cooldown ends
+    /// first; `None` means no enabled profile is within its local rate limits.
+    /// This method does not record usage; call [`record_request`](Self::record_request)
+    /// and [`record_tokens`](Self::record_tokens) when using the manager directly.
     pub fn get_next_profile(&mut self) -> Option<&AuthProfile> {
         self.next_profile_except(self.current_index, |_| false)
     }
@@ -497,30 +712,71 @@ impl FailoverManager {
         turn: usize,
         skip: impl Fn(&str) -> bool,
     ) -> Option<&AuthProfile> {
-        let now = Instant::now();
+        match self.pick_profile_except(turn, skip) {
+            PickResult::Profile(profile) => Some(profile),
+            PickResult::RateLimited(_) | PickResult::None => None,
+        }
+    }
+
+    /// Select the next eligible profile or report why none can be sent to right now.
+    pub(super) fn pick_profile_except(
+        &mut self,
+        turn: usize,
+        skip: impl Fn(&str) -> bool,
+    ) -> PickResult<'_> {
+        let now = self.now();
         for profile in &mut self.profiles {
             if profile.cooldown_until.is_some_and(|until| now >= until) {
                 profile.recover();
             }
         }
+        for usage in self.usage.values_mut() {
+            usage.prune(now);
+        }
 
-        let mut enabled: Vec<&AuthProfile> = self
-            .profiles
-            .iter()
-            .filter(|p| p.status != ProviderStatus::Disabled && !skip(&p.name))
-            .collect();
+        let mut eligible: Vec<&AuthProfile> = Vec::new();
+        let mut saw_rate_limited = false;
+        let mut soonest_wait: Option<Duration> = None;
+
+        for profile in &self.profiles {
+            if profile.status == ProviderStatus::Disabled || skip(&profile.name) {
+                continue;
+            }
+            match self.local_limit_state(profile, now) {
+                LimitState::Allowed => eligible.push(profile),
+                LimitState::Wait(wait) => {
+                    saw_rate_limited = true;
+                    soonest_wait = Some(soonest_wait.map_or(wait, |prev| prev.min(wait)));
+                }
+                LimitState::Blocked => {
+                    saw_rate_limited = true;
+                }
+            }
+        }
+
+        if eligible.is_empty() {
+            return if saw_rate_limited {
+                PickResult::RateLimited(soonest_wait)
+            } else {
+                PickResult::None
+            };
+        }
+
         // No cooldown sorts first. The priority may have been changed through
         // `get_profile_mut` since the profile was added.
-        enabled.sort_by_key(|p| (p.cooldown_until, p.priority));
-        let first = *enabled.first()?;
+        eligible.sort_by_key(|p| (p.cooldown_until, p.priority));
+        let first = eligible[0];
         if !self.config.rotate_on_success || first.cooldown_until.is_some() {
-            return Some(first);
+            return PickResult::Profile(first);
         }
-        let equals = enabled
+        let equals = eligible
             .iter()
             .take_while(|p| p.cooldown_until.is_none() && p.priority == first.priority)
             .count();
-        enabled.get(turn % equals.max(1)).copied()
+        match eligible.get(turn % equals.max(1)).copied() {
+            Some(profile) => PickResult::Profile(profile),
+            None => PickResult::None,
+        }
     }
 
     /// Mark a profile as failed.
@@ -595,7 +851,16 @@ impl FailoverManager {
 
     /// Get failover manager status.
     pub fn status(&self) -> FailoverStatus {
-        let available = self.profiles.iter().filter(|p| p.is_available()).count();
+        let now = self.now();
+        let available = self
+            .profiles
+            .iter()
+            .filter(|p| {
+                p.status != ProviderStatus::Disabled
+                    && p.cooldown_until.is_none_or(|until| now >= until)
+                    && self.local_limit_state(p, now) == LimitState::Allowed
+            })
+            .count();
         FailoverStatus {
             total_profiles: self.profiles.len(),
             available_profiles: available,
@@ -604,8 +869,9 @@ impl FailoverManager {
         }
     }
 
-    /// Reset all profiles to available status.
+    /// Reset all profiles to available status and clear local rate-limit windows.
     pub fn reset_all(&mut self) {
+        self.usage.clear();
         for profile in &mut self.profiles {
             profile.reset();
         }
@@ -1021,5 +1287,107 @@ mod tests {
         let masked = |key: &str| AuthProfile::new("a", "o", key).to_dict()["api_key"].clone();
         assert_eq!(masked("ключ-ключ-€€"), "***ч-€€");
         assert_eq!(masked("12345"), "****");
+    }
+
+    fn fake_clock() -> (Clock, Arc<std::sync::Mutex<Instant>>) {
+        let now = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let handle = now.clone();
+        let clock: Clock = Arc::new(move || *handle.lock().unwrap());
+        (clock, now)
+    }
+
+    #[test]
+    fn rpm_limit_skips_capped_profile_and_recovers_after_window() {
+        let (clock, now) = fake_clock();
+        let mut manager = FailoverManager::default().with_clock(clock);
+        manager.add_profile(
+            AuthProfile::new("primary", "openai", "k1")
+                .priority(0)
+                .rate_limit_rpm(2),
+        );
+        manager.add_profile(AuthProfile::new("backup", "openai", "k2").priority(1));
+
+        assert_eq!(manager.get_next_profile().unwrap().name, "primary");
+        manager.record_request("primary");
+        assert_eq!(manager.get_next_profile().unwrap().name, "primary");
+        manager.record_request("primary");
+
+        // Primary hit 2 RPM: backup is chosen and available_profiles reflects it.
+        assert_eq!(manager.status().available_profiles, 1);
+        assert_eq!(manager.get_next_profile().unwrap().name, "backup");
+
+        // Advancing 59s is still within the 60s window.
+        *now.lock().unwrap() += Duration::from_secs(59);
+        assert_eq!(manager.get_next_profile().unwrap().name, "backup");
+
+        // Advancing 1 more second expires the oldest slot and restores primary.
+        *now.lock().unwrap() += Duration::from_secs(1);
+        assert_eq!(manager.status().available_profiles, 2);
+        assert_eq!(manager.get_next_profile().unwrap().name, "primary");
+    }
+
+    #[test]
+    fn tpm_limit_skips_capped_profile_and_resets_cleanly() {
+        let (clock, now) = fake_clock();
+        let mut manager = FailoverManager::default().with_clock(clock);
+        manager.add_profile(
+            AuthProfile::new("primary", "openai", "k1")
+                .priority(0)
+                .rate_limit_tpm(100),
+        );
+        manager.add_profile(AuthProfile::new("backup", "openai", "k2").priority(1));
+
+        manager.record_tokens("primary", 60);
+        assert_eq!(manager.get_next_profile().unwrap().name, "primary");
+        manager.record_tokens("primary", 40);
+        assert_eq!(manager.status().available_profiles, 1);
+        assert_eq!(manager.get_next_profile().unwrap().name, "backup");
+
+        // reset_all clears local usage windows.
+        manager.reset_all();
+        assert_eq!(manager.status().available_profiles, 2);
+        assert_eq!(manager.get_next_profile().unwrap().name, "primary");
+
+        // Zero limit blocks indefinitely.
+        manager.add_profile(
+            AuthProfile::new("zero", "openai", "k3")
+                .priority(-1)
+                .rate_limit_rpm(0),
+        );
+        assert_eq!(manager.get_next_profile().unwrap().name, "primary");
+        *now.lock().unwrap() += Duration::from_secs(120);
+        assert_eq!(manager.get_next_profile().unwrap().name, "primary");
+    }
+
+    #[test]
+    fn tpm_state_does_not_distort_wait_on_u64_overflow() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(10);
+        let now = t0 + Duration::from_secs(20);
+
+        let mut usage = ProfileUsage::default();
+        usage.record_tokens(t0, u64::MAX);
+        usage.record_tokens(t1, 200);
+
+        // Even after t0 expires, 200 tokens from t1 still exceed limit=100,
+        // so recovery must wait for t1 (60s - 10s = 50s), not t0 (60s - 20s = 40s).
+        assert_eq!(
+            usage.tpm_state(now, 100),
+            LimitState::Wait(Duration::from_secs(50))
+        );
+    }
+
+    #[test]
+    fn unknown_profile_usage_recordings_are_ignored() {
+        let mut manager = FailoverManager::default();
+        manager.add_profile(AuthProfile::new("known", "openai", "k1").rate_limit_rpm(5));
+
+        manager.record_request("typo");
+        manager.record_tokens("typo", 500);
+        assert!(manager.usage.is_empty());
+
+        manager.record_request("known");
+        assert!(manager.usage.contains_key("known"));
+        assert!(!manager.usage.contains_key("typo"));
     }
 }
