@@ -1887,7 +1887,9 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
 
         # Store fallback models for resilience (defensive copy to avoid external mutations)
         self.fallback_models = list(fallback_models) if fallback_models else []
-        if not base_url:
+        # An endpoint or sign-in of the agent's own serves bare names as they are.
+        own_route = getattr(self, "_llm_init_params", None) or {}
+        if not (base_url or auth or own_route.get("base_url") or own_route.get("auth")):
             self.fallback_models = [own_provider_model_name(m) for m in self.fallback_models]
         
         # tools= / toolsets= -> the tool list (names resolved, toolsets merged).

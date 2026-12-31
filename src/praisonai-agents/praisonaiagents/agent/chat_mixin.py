@@ -8561,9 +8561,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _check_chat_cancelled(_stream_cancel_token)  # a hook may cancel the turn
 
                     from .run_outcome import classify_finish_reason
-                    from ..llm._continuation import OutputContinuation, continue_cut_stream
+                    from ..llm._continuation import OutputContinuation, continue_cut_stream, is_structured
                     _continuation = OutputContinuation(
                         False if kwargs.get('output_json') or kwargs.get('output_pydantic')
+                        or is_structured(completion_args.get('response_format'))
                         else getattr(getattr(self, "execution", None), "output_continuation", True))
 
                     def _close_quietly(stream):
@@ -8575,7 +8576,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     def _continue_with(sent_args, record_usage):
                         """Return the function that asks for the rest of a cut answer."""
                         def send(stream_messages):
-                            record_usage()  # the part that ended is billed on its own
+                            if record_usage() is False:  # billed on its own; False: over budget
+                                return None
                             _check_chat_cancelled(_stream_cancel_token)
                             more_messages, blocked = self._before_llm_gate(
                                 stream_messages, sent_args.get('temperature'))
@@ -8586,9 +8588,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 more_args = _model_middleware.prepare(more_args)
                             _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
                             client = self._openai_client.sync_client
-                            more = _send_natively(
-                                client, client.chat.completions.create, _stream_cancel_token,
-                                _normalize_chat_params(more_args))
+                            try:
+                                more = _send_natively(
+                                    client, client.chat.completions.create, _stream_cancel_token,
+                                    _normalize_chat_params(more_args))
+                            except Exception as error:  # noqa: BLE001
+                                _check_chat_cancelled(_stream_cancel_token)
+                                # What was shown stays, reported as cut at the length limit.
+                                logger.warning("Could not continue the cut answer: %s", error)
+                                return None
                             return more if _model_middleware is None else _model_middleware.tee(more)
                         return send
 
@@ -8654,15 +8662,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # answer costs memory and garbage collections.
                     _finish = _last = None
                     _part_usage = [0, 0, 0.0]  # tokens and cost of the parts before the last one
+                    _part_budget_error = None
 
                     def _record_part():
-                        nonlocal _stream_usage
+                        nonlocal _stream_usage, _part_budget_error
                         if _stream_usage is None:
                             return
                         used, _stream_usage = self._extract_llm_usage(_stream_usage), None
                         for position, amount in enumerate(used):
                             _part_usage[position] += amount or 0
-                        self._record_model_llm_usage(*used, model=self.llm)
+                        try:
+                            self._record_model_llm_usage(*used, model=self.llm)
+                        except BudgetExceededError as exc:
+                            _part_budget_error = exc  # raised after the end events
+                            return False
 
                     provider_stream = continue_cut_stream(
                         provider_stream, completion_args["messages"], _continuation,
@@ -8728,7 +8741,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                     _stream_prompt_tokens = _stream_completion_tokens = 0
                     _stream_cost = None
-                    _stream_budget_error = None
+                    _stream_budget_error = _part_budget_error
                     if _stream_usage is not None:  # one billed call (F-08)
                         _stream_prompt_tokens, _stream_completion_tokens, _stream_cost = (
                             self._extract_llm_usage(_stream_usage)

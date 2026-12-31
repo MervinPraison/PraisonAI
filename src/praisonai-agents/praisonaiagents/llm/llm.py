@@ -654,7 +654,7 @@ def _display_interaction(message, response, *, console=None, **options):
     asked_by = _agent_request_limiter.get()
     # A tool can use an LLM object of its own inside the agent's request. That one still shows its answers.
     by_agent = asked_by is not None and getattr(asked_by[0], "console", None) is console
-    display_interaction(message, response, console=console, answer_follows=by_agent, **options)
+    display_interaction(message, response, console=console, _answer_follows=by_agent, **options)
 
 
 class _AnyToken:
@@ -6867,7 +6867,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 return execute_tool_fn(
                                     function_name, arguments,
                                     **({"tool_call_id": None if durable else call_id} if takes_call_id else {}))
-                            except ToolExecutionError:
+                            except (ToolExecutionError, BudgetExceededError, InterruptedError):
                                 raise  # ends the turn, as in the other tool loops
                             except Exception as tool_error:  # noqa: BLE001
                                 logger.warning(f"Tool '{function_name}' failed: {tool_error}")

@@ -118,3 +118,11 @@ def test_the_request_reaches_the_claude_api(monkeypatch, way):
         server.server_close()
     assert answer == "hello from Claude"
     assert seen == [("/v1/messages", "claude-sonnet-4-5", "claude-key")]
+
+
+def test_an_endpoint_inside_the_model_settings_gets_the_bare_names():
+    agent = Agent(instructions="x", llm={"model": "gpt-4o-mini", "base_url": "http://127.0.0.1:9/v1"},
+                  fallback_models=["claude-haiku-4-5"], api_key="k")
+    assert agent.fallback_models == ["claude-haiku-4-5"]
+    agent.switch_model("claude-sonnet-4-5")
+    assert agent.llm == "claude-sonnet-4-5"

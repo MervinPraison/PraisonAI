@@ -284,6 +284,8 @@ def test_faulty_tool_hook_reaches_the_model_and_the_turn_goes_on(stub, mode, rou
         calls.append(query)
         return "found it"
 
+    if kind == "after_tool" and fault == "returns_none":
+        told = "found it"  # a hook that only looks leaves the result as it is
     agent = _agent(route, stub, tools=[lookup], hooks=[_hook(kind, fault, is_async)])
     assert _turn(agent, mode) == "hello"
     assert len(calls) == (kind == "after_tool")

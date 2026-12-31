@@ -14,8 +14,10 @@ Commands:
 import argparse
 import json
 import logging
+import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import List
 
@@ -40,7 +42,18 @@ def write_client_config(path: str, config: dict) -> None:
         # "server" describes one server, the other sections hold one entry per server.
         settings[section] = servers if section == "server" else {**settings.get(section, {}), **servers}
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(settings, indent=2, ensure_ascii=False), encoding="utf-8")
+    # Written beside the file and moved over it, so a failed write keeps the old settings.
+    target = Path(os.path.realpath(target))  # a linked settings file stays a link
+    mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+    handle, temporary = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(json.dumps(settings, indent=2, ensure_ascii=False))
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
 
 
 class RecipeMCPCLI:

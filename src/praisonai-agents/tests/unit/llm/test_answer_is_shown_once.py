@@ -58,7 +58,7 @@ def test_an_llm_object_shows_its_own_answers(capsys):
 
 
 def test_reasoning_stays_on_the_screen(capsys):
-    display_interaction("the question", "Reasoning:\nbecause\n\nAnswer:\nthe answer", answer_follows=True)
+    display_interaction("the question", "Reasoning:\nbecause\n\nAnswer:\nthe answer", _answer_follows=True)
     out = capsys.readouterr().out
     assert "because" in out and "the answer" not in out and "the question" not in out
 
@@ -70,7 +70,7 @@ def test_callbacks_still_run(capsys):
     before = sync_display_callbacks.get("interaction")
     register_display_callback("interaction", lambda response=None, **_: seen.append(response))
     try:
-        display_interaction("the question", "the answer", answer_follows=True)
+        display_interaction("the question", "the answer", _answer_follows=True)
     finally:
         sync_display_callbacks.pop("interaction")
         if before is not None:

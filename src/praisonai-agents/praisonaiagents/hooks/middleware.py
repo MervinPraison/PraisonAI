@@ -668,7 +668,9 @@ class MiddlewareManager:
     def run_after_tool(self, response: ToolResponse) -> ToolResponse:
         """Run all after_tool hooks (in reverse order)."""
         for hook in reversed(self._categorized['after_tool']):
-            response = _require(hook, _resolve(hook(response)))
+            result = _resolve(hook(response))
+            # The tool has run: a hook that only looks leaves its result as it is.
+            response = response if result is None else result
         return response
     
     def execute_model_call(

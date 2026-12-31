@@ -348,7 +348,7 @@ def display_interaction(
     message, response, markdown=True, generation_time=None, console=None,
     agent_name=None, agent_role=None, agent_tools=None, task_name=None,
     task_description=None, task_id=None, metrics=None, *, _callback_response=None,
-    _display_prefix=None, _intermediate=False, answer_follows=False,
+    _display_prefix=None, _intermediate=False, _answer_follows=False,
 ):
     """Synchronous version of display_interaction.
     
@@ -357,7 +357,7 @@ def display_interaction(
     
     Args:
         metrics: Optional dict with token_in, token_out, cost, model for footer display
-        answer_follows: The caller shows the task and the answer itself. Run the
+        _answer_follows: The caller shows the task and the answer itself. Run the
             callbacks and show only a reasoning that stands before the answer
     """
     Console, Panel, Text, Markdown = _rich()
@@ -394,7 +394,7 @@ def display_interaction(
         **({"_intermediate": True} if _intermediate else {}),
     )
 
-    if answer_follows and not _intermediate:
+    if _answer_follows and not _intermediate:
         reasoning = _display_prefix and _clean_display_content(str(_display_prefix))
         if not reasoning:
             head, found, _ = response.partition("\n\nAnswer:\n")

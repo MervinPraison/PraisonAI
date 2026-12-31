@@ -160,3 +160,19 @@ def test_a_cut_tool_call_is_not_continued_and_streams_are_closed():
     assert [c.choices[0].delta.content for c in chunks] == ["a", None, "b", None]
     assert [m["role"] for m in sent[0]] == ["user", "assistant", "user"] and len(messages) == 1
     assert closed[1:] == [first, second]
+
+
+def test_a_continuation_that_fails_keeps_what_was_shown(stub, parts, monkeypatch):
+    parts[:] = ["one, ", "two."]
+    agent = _agent("openai_client", stub)
+    completions = agent._openai_client.sync_client.chat.completions
+    create = completions.create
+
+    def down_after_the_first(*args, **kwargs):
+        if REQUESTS:
+            raise RuntimeError("server down")
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(completions, "create", down_after_the_first)
+    assert _turn(agent, "stream") == "one, "
+    assert agent.last_stop_reason == "length_truncated"

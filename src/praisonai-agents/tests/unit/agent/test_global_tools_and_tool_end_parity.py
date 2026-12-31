@@ -4,6 +4,7 @@ import asyncio
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.model_harness import ScriptedModel
 from praisonaiagents.config.feature_configs import ToolConfig
 from praisonaiagents.errors import ToolExecutionError
 from praisonaiagents.escalation.loop_guard import GuardAction
@@ -98,3 +99,30 @@ def test_a_tool_that_raises_ends_its_events_once(watched, mode):
 
     assert _run(watched(broken), mode, "broken")["error"] == "bad"
     assert [kind for kind, _ in watched.events] == ["tool_call_start", "tool_call_result", "tool_call_end"]
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_an_urgent_note_stops_the_next_tool(mode):
+    ran = []
+
+    def first(text: str) -> str:
+        """Do the first step."""
+        ran.append("first")
+        agent.steer("stop here", priority=20)
+        return "done"
+
+    def second(text: str) -> str:
+        """Do the second step."""
+        ran.append("second")
+        return "done"
+
+    model = ScriptedModel([
+        ScriptedModel.tool_calls({"name": "first", "arguments": {"text": "a"}},
+                                 {"name": "second", "arguments": {"text": "b"}}), "ok"])
+    agent = Agent(name="a", instructions="x", llm=model, tools=[first, second],
+                  message_steering=True, output="silent")
+
+    result = asyncio.run(agent.achat("go")) if mode == "achat" else agent.chat("go")
+
+    assert result == "ok" and ran == ["first"]
+    assert "stop here" in str(model.requests[-1].messages)
