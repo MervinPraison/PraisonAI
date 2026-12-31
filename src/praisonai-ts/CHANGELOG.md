@@ -4,6 +4,9 @@ What changed in each release of the `praisonai` npm package.
 
 ## Unreleased
 
+- Task board: a task that an agent creates while a server runs it (AgentOS, the gateway, a bot, A2A, AG-UI,
+  the MCP server, `createRouteHandler()`) is recorded as made for others, as in Python. `madeForOthers()`
+  no longer answers `true` for every task with Node's built-in SQLite.
 - A tool can return a picture, as `{ type: 'image', data, mimeType }`, alone or in a list with text parts,
   and the model sees it; put words about the picture in a text part. A tool can also call
   `context.addPicture()`. `computer_screenshot` and the tools of MCP servers do, so their hooks get the

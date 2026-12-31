@@ -5,6 +5,7 @@ import { join } from 'path';
 import { openTurns, type TurnApproval } from '../../../src/ai/tool-approval';
 import { openWithAnyDriver } from '../../../src/db/sqlite-driver';
 import { getKanbanTools, SQLiteKanbanStore } from '../../../src/kanban';
+import { AgentSessions } from '../../../src/os/agent-sessions';
 import { hasPython, inPython } from './python';
 
 let dir: string;
@@ -268,5 +269,33 @@ result = {"local": t_local.id, "served": t_served.id, "origin": t_origin.id}`);
       user_id: 'U1',
       user_name: 'bob',
     });
+  });
+});
+
+/** A lookup that finds nothing answers `undefined` in one SQLite driver and `null` in the other. */
+describe.each(['node', 'better-sqlite3'])('with the %s driver', (driver) => {
+  it('a local task is not made for others', async () => {
+    process.env.PRAISONAI_SQLITE_DRIVER = driver;
+    const store = new SQLiteKanbanStore({ path: join(dir, 'driver.db') });
+    try {
+      const task = await store.createTask({ title: 'Local task' });
+      expect(await store.madeForOthers(task.id)).toBe(false);
+      expect(await store.madeForOthers('no-such-task')).toBe(false);
+      await store.markServed(task.id);
+      expect(await store.madeForOthers(task.id)).toBe(true);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+// Last: what a server marks holds for the rest of the process.
+describe('a process with a server', () => {
+  it('records its tasks as made for others, also outside a bot turn', async () => {
+    new AgentSessions(1);
+    const task = await board.createTask({ title: 'From a server', status: 'ready' });
+    expect(await board.madeForOthers(task.id)).toBe(true);
+    const local = await board.createTask({ title: 'Explicit local' }, { served: false });
+    expect(await board.madeForOthers(local.id)).toBe(false);
   });
 });
