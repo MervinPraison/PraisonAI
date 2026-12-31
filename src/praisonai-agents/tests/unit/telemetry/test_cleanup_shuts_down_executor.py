@@ -9,6 +9,7 @@ from praisonaiagents.telemetry import integration
 def test_cleanup_waits_for_running_work_and_shuts_down(monkeypatch):
     monkeypatch.setattr(integration, "_telemetry_executor", None)
     monkeypatch.setattr(integration, "_telemetry_queue", None)
+    monkeypatch.setenv("PRAISONAI_TELEMETRY_SHUTDOWN_TIMEOUT", "5.0")
     executor = integration._get_telemetry_executor()
     done = threading.Event()
     executor.submit(lambda: (time.sleep(0.2), done.set()))
