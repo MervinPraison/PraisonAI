@@ -97,7 +97,7 @@ class StreamEventBridge:
                 tool = self._tool_info(event)
                 tool.setdefault("ok", event.error is None if hasattr(event, "error") else True)
                 self._emit(EVENT_TOOL_RESULT, tool, agent_id=agent_id)
-            elif type_value == "delta_text":
+            elif type_value in ("first_token", "delta_text"):
                 content = getattr(event, "content", None)
                 if content:
                     if getattr(event, "is_reasoning", False):

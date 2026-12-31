@@ -1015,7 +1015,9 @@ def test_custom_usage_uses_known_prices_or_the_configured_model(routed, reported
         }
 
 
-def test_manual_routing_keeps_the_configured_name_of_a_bare_model(monkeypatch):
+def test_manual_routing_keeps_the_configured_name_of_a_bare_model(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     for variable in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
         monkeypatch.delenv(variable, raising=False)
     name = "claude-sonnet-4-5"

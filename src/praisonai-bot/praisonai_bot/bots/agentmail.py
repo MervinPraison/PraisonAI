@@ -542,16 +542,17 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
                 return
             self._processed_ids.add(msg_id)
             
-            sender_raw = data.get("from", data.get("from_", ""))
+            sender_raw = data.get("from") or data.get("from_") or ""
             sender_email = extract_email_address(sender_raw)
             
-            headers = data.get("headers", {})
+            # A field that is present can still be null.
+            headers = data.get("headers") or {}
             if is_auto_reply(headers):
                 return
             if is_blocked_sender(sender_email):
                 return
             
-            body_text = data.get("extracted_text", "") or data.get("text", "")
+            body_text = data.get("extracted_text") or data.get("text") or ""
             
             message = BotMessage(
                 message_id=msg_id,
@@ -670,9 +671,9 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
             return
         
         # Check command prefix in subject
-        subject = message.metadata.get("subject", "")
+        subject = message.metadata.get("subject") or ""
         if subject.startswith(self.config.command_prefix):
-            command = subject[len(self.config.command_prefix):].split()[0].lower()
+            command = "".join(subject[len(self.config.command_prefix):].split()[:1]).lower()
             if command in self._command_handlers:
                 try:
                     if denial := self.command_denial(sender, command):

@@ -345,10 +345,10 @@ class SchedulerDelivery:
         which is empty after a restart — so a job re-fired across a crash could
         double-post (or, post-send/pre-record, drop). Injecting the same durable
         :class:`~praisonai_bot.bots._idempotency.SqliteIdempotencyStore` the
-        gateway uses gives every path one restart-safe, effectively-once
-        guarantee. The store lives under the same ``<home>/state`` path the
-        gateway uses so gateway, lightweight and standalone ticks on one home
-        converge on one dedup ledger. The home honours ``$PRAISONAI_HOME``
+        gateway uses gives this path the same restart-safe, effectively-once
+        guarantee. The file ``<home>/state/delivery.db`` belongs to this path
+        alone: the gateway keeps its own records, so a job that both of them
+        run is delivered by both. The home honours ``$PRAISONAI_HOME``
         (falling back to ``~/.praisonai``) so two isolated deployments under one
         OS account keep separate ledgers rather than cross-suppressing each
         other's deterministic delivery keys.

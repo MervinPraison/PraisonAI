@@ -97,3 +97,18 @@ def test_cancelled_async_tool_still_emits_end(monkeypatch):
                    if e.event_type in (ContextEventType.TOOL_CALL_START, ContextEventType.TOOL_CALL_END)]
     assert [e.event_type for e in tool_events] == [ContextEventType.TOOL_CALL_START, ContextEventType.TOOL_CALL_END]
     assert "CancelledError" in str(tool_events[1].data)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_a_failed_tool_call_ends_with_its_error(stub, mode):
+    """The agent turns a tool's exception into an error dict; the trace must still call it an error."""
+    def broken() -> str:
+        """Look something up."""
+        raise ValueError("station offline")
+
+    sink = ContextListSink()
+    agent = Agent(name="t", instructions="hi", llm="gpt-4o-mini", tools=[broken], output="silent")
+    with trace_context(ContextTraceEmitter(sink=sink, session_id="s", enabled=True)):
+        agent.chat("go") if mode == "sync" else asyncio.run(agent.achat("go"))
+    [end] = [e for e in sink.get_events() if e.event_type == ContextEventType.TOOL_CALL_END]
+    assert "station offline" in end.data["error"]

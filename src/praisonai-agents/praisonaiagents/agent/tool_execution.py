@@ -2104,7 +2104,7 @@ class ToolExecutionMixin:
             note = f"{start}{self._truncate_tool_result(function_name, text, tool_call_id)}{end}"
             return result if note == result.note else dataclasses.replace(result, note=note)
         try:
-            result_str = str(result)
+            full_str = result_str = str(result)
             error = result.get("error") if isinstance(result, dict) else None
 
             # Get configured limit
@@ -2154,8 +2154,8 @@ class ToolExecutionMixin:
                         )
                         
                         # Store the full output
-                        artifact_ref = self._artifact_store.store(result_str, metadata)
-                        logger.debug(f"Stored {function_name} output ({len(result_str)} bytes) as artifact {artifact_ref.artifact_id}")
+                        artifact_ref = self._artifact_store.store(full_str, metadata)  # with the flags beside an error
+                        logger.debug(f"Stored {function_name} output ({len(full_str)} bytes) as artifact {artifact_ref.artifact_id}")
                         
                         # Register artifact retrieval tools if not already registered
                         if not hasattr(self, '_artifact_tools_registered'):
@@ -2294,7 +2294,12 @@ class ToolExecutionMixin:
             # Stringify only when tracing is on: the default emitter is a NoOp.
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             if _trace_emitter.enabled:
-                _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result is not None else None, _duration_ms)
+                # A tool that failed gives an error dict, not an exception.
+                _failure = _result.get("error") if isinstance(_result, dict) else None
+                _trace_emitter.tool_call_end(
+                    self.name, function_name, str(_result) if _result is not None else None, _duration_ms,
+                    str(_failure) if _failure else None,
+                )
             # A time limit or an open breaker ends the call as an error, for progress consumers too.
             _error = (_result.get("error") if isinstance(_result, dict)
                       and (_result.get("timeout") or _result.get("circuit_open")) else None)

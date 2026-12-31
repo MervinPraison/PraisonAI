@@ -361,7 +361,7 @@ echo .
     const folders = new Map<string, boolean>([['.', false]]);
     const hidden = (relative: string): boolean => {
       let known = folders.get(relative);
-      if (known === undefined) folders.set(relative, known = hidden(posix.dirname(relative)) || skip(relative));
+      if (known === undefined) folders.set(relative, known = hidden(posix.dirname(relative)) || skip(relative, true));
       return known;
     };
     const files = found.map((file) => ({ ...file, relative: posix.relative(start, file.path) }))

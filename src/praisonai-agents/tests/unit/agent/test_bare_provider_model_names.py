@@ -16,7 +16,9 @@ BARE = [("claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"), ("gemini-3.8-flash
 
 
 @pytest.fixture(autouse=True)
-def _openai_endpoint(monkeypatch):
+def _openai_endpoint(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_MODEL_NAME", "PRAISONAI_MODEL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "test")

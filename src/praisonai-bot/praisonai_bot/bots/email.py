@@ -454,7 +454,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                     await self.send_message(
                         channel_id=message.sender.user_id,
                         content={
-                            "subject": f"Re: {message.metadata.get('subject', '')}",
+                            "subject": f"Re: {subject}" if subject else "Re: Your message",
                             "body": response,
                         },
                         reply_to=message.message_id,

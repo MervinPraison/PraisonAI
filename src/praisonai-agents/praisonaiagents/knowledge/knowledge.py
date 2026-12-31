@@ -1025,8 +1025,11 @@ class Knowledge:
             files_to_index = [path]
         else:
             for root, dirs, files in os.walk(path):
-                # Skip hidden directories
-                dirs[:] = [d for d in dirs if not d.startswith('.')]
+                # Skip hidden and ignored directories
+                dirs[:] = [
+                    d for d in dirs if not d.startswith('.')
+                    and not ignore_matcher.can_skip_folder(os.path.relpath(os.path.join(root, d), path))
+                ]
                 
                 for filename in files:
                     filepath = os.path.join(root, filename)

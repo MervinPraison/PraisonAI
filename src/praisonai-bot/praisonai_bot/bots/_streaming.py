@@ -630,8 +630,11 @@ class DraftStreamer:
         # Import here to avoid circular imports
         from praisonaiagents.streaming.events import StreamEventType
         
+        # The first piece of an answer comes as FIRST_TOKEN, the others as DELTA_TEXT.
+        is_text = event.type in (StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT)
+
         # Reasoning deltas are not answer text: never post them to the chat.
-        if event.type == StreamEventType.DELTA_TEXT and getattr(event, "is_reasoning", False):
+        if is_text and getattr(event, "is_reasoning", False):
             return
 
         if event.type == StreamEventType.TODO_UPDATED:
@@ -668,7 +671,7 @@ class DraftStreamer:
                 self._todo_dirty = True
                 await self._schedule_update()
 
-        elif event.type == StreamEventType.DELTA_TEXT and event.content:
+        elif is_text and event.content:
             self._content_buffer += event.content
             await self._schedule_update()
             

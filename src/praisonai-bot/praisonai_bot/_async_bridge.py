@@ -9,6 +9,7 @@ import asyncio
 import atexit
 import contextlib
 import contextvars
+import logging
 import os
 import threading
 import concurrent.futures
@@ -17,7 +18,19 @@ from typing import Awaitable, Iterator, Optional, TypeVar
 
 T = TypeVar("T")
 
-_DEFAULT_TIMEOUT = float(os.environ.get("PRAISONAI_RUN_SYNC_TIMEOUT", "300"))
+logger = logging.getLogger(__name__)
+
+
+def _default_timeout() -> float:
+    raw = os.environ.get("PRAISONAI_RUN_SYNC_TIMEOUT", "300")
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("PRAISONAI_RUN_SYNC_TIMEOUT=%r is not a number of seconds; using 300", raw)
+        return 300.0
+
+
+_DEFAULT_TIMEOUT = _default_timeout()
 
 class AsyncBridge:
     """Per-instance async runner. The module-level `run_sync()` keeps the

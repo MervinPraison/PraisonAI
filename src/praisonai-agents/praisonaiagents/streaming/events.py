@@ -296,10 +296,12 @@ def create_text_printer_callback(flush: bool = True) -> StreamCallback:
         flush: Whether to flush stdout after each print (default True)
     
     Returns:
-        A StreamCallback that prints DELTA_TEXT content
+        A StreamCallback that prints the text of FIRST_TOKEN and DELTA_TEXT events
     """
+    text_types = (StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT)
+
     def printer(event: StreamEvent) -> None:
-        if event.type == StreamEventType.DELTA_TEXT and event.content and not event.is_reasoning:
+        if event.type in text_types and event.content and not event.is_reasoning:
             print(event.content, end="", flush=flush)
         elif event.type == StreamEventType.STREAM_END:
             print()  # Newline at end

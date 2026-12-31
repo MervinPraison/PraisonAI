@@ -251,3 +251,43 @@ def test_a_budget_stop_before_a_continuation_still_ends_the_stream(stub, parts, 
         _turn(agent, "stream")
     assert len(REQUESTS) == last_request
     assert ended and ended[-1]
+
+
+def test_a_continuation_after_a_tool_reports_the_usage_of_every_part(stub, parts, monkeypatch):
+    parts[:] = ["one, ", "two."]
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = _agent("openai_client", stub, tools=[lookup])
+    reported = []
+    notify = agent._notify_llm
+
+    def record(event, **details):
+        if event == "llm_end":
+            reported.append((details["tokens_in"], details["tokens_out"]))
+        return notify(event, **details)
+
+    monkeypatch.setattr(agent, "_notify_llm", record)
+    assert _turn(agent, "stream") == "one, two."
+    assert reported[-1] == (2 * USAGE_IN, 2 * USAGE_OUT)
+
+
+def test_a_responses_continuation_lost_midway_is_raised(stub, parts, monkeypatch):
+    from praisonaiagents.llm.llm import LLM
+
+    parts[:] = ["one, ", "two."]
+    stream = LLM._stream_responses_api_events
+
+    def lost_after_the_first(llm, params, **kwargs):
+        if not REQUESTS:
+            return (yield from stream(llm, params, **kwargs))
+        kwargs["on_text_delta"]()
+        yield "tw"
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(LLM, "_stream_responses_api_events", lost_after_the_first)
+    agent = _agent("litellm_responses", stub)
+    with pytest.raises(Exception, match="connection lost"):
+        _turn(agent, "stream")

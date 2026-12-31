@@ -317,7 +317,7 @@ class TestHelperFunctions:
         """Text printer callback should print content."""
         callback = create_text_printer_callback(flush=True)
         
-        callback(StreamEvent(type=StreamEventType.DELTA_TEXT, content="Hello"))
+        callback(StreamEvent(type=StreamEventType.FIRST_TOKEN, content="Hello"))
         callback(StreamEvent(type=StreamEventType.DELTA_TEXT, content=" World"))
         callback(StreamEvent(type=StreamEventType.STREAM_END))
         

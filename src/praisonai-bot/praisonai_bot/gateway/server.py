@@ -7110,7 +7110,11 @@ class WebSocketGateway:
                 # WS UI can render live progress (thinking, tool progress) and
                 # streamed failures without sniffing message text. Unmapped
                 # events are dropped.
-                if event_type == StreamEventType.DELTA_TEXT:
+                if event_type in (StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT):
+                    # The first piece of an answer comes as FIRST_TOKEN. Some
+                    # senders use it without content, as a mere time mark.
+                    if event_type == StreamEventType.FIRST_TOKEN and not event.content:
+                        return
                     # A reasoning/thinking delta is surfaced under its own event
                     # so clients can show "thinking…" separately from the answer.
                     if getattr(event, 'is_reasoning', False):

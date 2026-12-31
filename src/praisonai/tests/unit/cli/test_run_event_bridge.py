@@ -206,3 +206,13 @@ def test_detach_removes_callback(capsys):
     agent.stream_emitter.emit(_FakeStreamEvent(
         "tool_call_start", tool_call={"name": "x"}))
     assert capsys.readouterr().out.strip() == ""
+
+
+def test_the_first_piece_of_text_is_reported(capsys):
+    output = OutputController(mode=OutputMode.STREAM_JSON)
+    agent = _FakeAgent()
+    attach_bridge(agent, output)
+    for event in (_FakeStreamEvent("first_token"), _FakeStreamEvent("first_token", content="The answer "),
+                  _FakeStreamEvent("delta_text", content="is forty-two")):
+        agent.stream_emitter.emit(event)
+    assert [event["data"]["text"] for event in _capture(capsys)] == ["The answer ", "is forty-two"]
