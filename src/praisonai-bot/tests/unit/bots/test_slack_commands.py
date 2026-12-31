@@ -117,7 +117,7 @@ def test_command_argument_in_a_mention(monkeypatch):
     seen = []
     monkeypatch.setattr(
         "praisonai_bot.bots.slack.handle_queue_command",
-        lambda session, user, text: seen.append((user, text)) or "queued",
+        lambda session, user, text, **_kw: seen.append((user, text)) or "queued",
     )
     assert _send(listeners, _event("<@UBOT> /queue call Ada"), "app_mention") == ["queued"]
     assert seen == [("U1", "call Ada")]

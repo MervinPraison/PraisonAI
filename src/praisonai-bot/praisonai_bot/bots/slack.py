@@ -74,7 +74,7 @@ from ._commands import (
     get_last_user_message,
     build_command_access_policy,
 )
-from ._session import BotSessionManager
+from ._session import RESTART_NOTICE, BotSessionManager
 from ._streaming import (
     StreamingConfig,
     StreamingMode,
@@ -1592,7 +1592,15 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         elif name == "compress":
             reply = handle_compress_command(self._session, user_id, self._agent)
         elif name == "queue":
-            reply = handle_queue_command(self._session, user_id, argument)
+            reply = handle_queue_command(
+                self._session,
+                user_id,
+                argument,
+                chat_id=route["chat_id"],
+                thread_id=route["thread_id"],
+                account=route["account"],
+                message_id=str(event.get("ts", "") or ""),
+            )
         elif name == "learn":
             reply = handle_learn_command(self._agent, argument)
         elif name == "undo":
@@ -1608,6 +1616,9 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         else:  # retry
             last_user_msg = get_last_user_message(self._session, user_id, **route)
             if last_user_msg:
+                if getattr(self._session, "_draining", False):
+                    await say(text=RESTART_NOTICE, thread_ts=thread_ts)
+                    return True
                 await say(text="🔁 Retrying your last message…", thread_ts=thread_ts)
                 try:
                     response = await self._session.chat(

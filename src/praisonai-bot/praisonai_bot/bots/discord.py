@@ -51,7 +51,7 @@ from ._debounce import ArrivalOrders
 from ._media import sticker_label_part
 from ._group_policy import decide_group_admission, record_passive_group_message
 from praisonaiagents.bots.admission import MentionFacts
-from ._session import BotSessionManager
+from ._session import RESTART_NOTICE, BotSessionManager
 from ._streaming import (
     StreamingConfig,
     StreamingMode,
@@ -404,7 +404,15 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                     # Extract message text from command
                     parts = bot_message.text.split(maxsplit=1)
                     message_text = parts[1] if len(parts) > 1 else None
-                    response = handle_queue_command(self._session, user_id, message_text)
+                    response = handle_queue_command(
+                        self._session,
+                        user_id,
+                        message_text,
+                        chat_id=str(message.channel.id),
+                        thread_id=getattr(bot_message, "thread_id", None) or "",
+                        account=getattr(self.config, "account", "default"),
+                        message_id=str(message.id),
+                    )
                     await message.reply(response)
                     return
                 elif command == "learn":
@@ -443,6 +451,9 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                         await message.reply(
                             "ℹ️ Nothing to retry — no previous message found."
                         )
+                        return
+                    if getattr(self._session, "_draining", False):
+                        await message.reply(RESTART_NOTICE)
                         return
                     await message.reply("🔁 Retrying your last message…")
                     try:

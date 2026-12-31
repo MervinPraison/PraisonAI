@@ -779,8 +779,9 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 nonlocal bursts
                 bursts += 1
                 with order.join() as place:
-                    await place.reached()
+                    self._track_unanswered(update)
                     try:
+                        await place.reached()
                         await handler(update, context)
                     finally:
                         self._unanswered.pop(id(update), None)
@@ -1473,7 +1474,15 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             # Extract message text from command
             parts = update.message.text.split(maxsplit=1)
             message_text = parts[1] if len(parts) > 1 else None
-            response = handle_queue_command(self._session, user_id, message_text)
+            response = handle_queue_command(
+                self._session,
+                user_id,
+                message_text,
+                chat_id=str(update.message.chat_id or ""),
+                thread_id=getattr(message, "thread_id", None) or "",
+                account=getattr(self.config, "account", "default"),
+                message_id=str(update.message.message_id),
+            )
             await update.message.reply_text(response)
 
         async def handle_learn(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1556,10 +1565,14 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             user_name = (
                 update.message.from_user.username or update.message.from_user.first_name or ""
             ) if update.message.from_user else ""
+            if getattr(self._session, "_draining", False):
+                await update.message.reply_text(RESTART_NOTICE)
+                return
             await update.message.reply_text("🔁 Retrying your last message…")
             if run_prompt is not None:
                 await run_prompt(update, message, last_user_msg, replay=True)
                 return
+            self._unanswered[id(update)] = update.message
             try:
                 response = await self._session.chat(
                     self._agent, user_id, last_user_msg,
@@ -1572,6 +1585,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     route["chat_id"], str(response), reply_to=str(update.message.message_id),
                 )
                 if send_result["cancel"]:
+                    self._unanswered.pop(id(update), None)
                     return
                 retry_thread_id = (
                     int(message.thread_id)
@@ -1584,10 +1598,13 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     reply_to=update.message.message_id,
                     message_thread_id=retry_thread_id,
                 )
+                self._unanswered.pop(id(update), None)
                 await self.afire_message_sent(route["chat_id"], send_result["content"])
             except Exception as e:  # noqa: BLE001 - surface a friendly message
                 logger.warning("retry failed: %s", e)
                 await update.message.reply_text(failure_reply_text(e))
+            finally:
+                self._unanswered.pop(id(update), None)
 
         async def handle_reasoning(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not update.message:
@@ -1859,6 +1876,38 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     f"Telegram reported: {poll_conflict}"
                 )
     
+    def _track_unanswered(self, update: Any) -> bool:
+        """Register an admitted command update so ``drain()`` notifies it if cut."""
+        inbound = getattr(update, "message", None)
+        if inbound is None:
+            return False
+        from_user = getattr(inbound, "from_user", None)
+        if from_user is None:
+            return False
+        if getattr(from_user, "is_bot", False) and not getattr(self.config, "allow_bots", False):
+            return False
+        user_id = str(getattr(from_user, "id", "") or "")
+        username = getattr(from_user, "username", None)
+        chat = getattr(inbound, "chat", None)
+        chat_id = str(getattr(inbound, "chat_id", "") or (getattr(chat, "id", "") if chat is not None else ""))
+        if not is_sender_allowed(self, user_id, chat_id, username):
+            return False
+        chat_type = str(getattr(chat, "type", "") or "").lower()
+        if chat_type not in ("", "private", "dm"):
+            bot_username = self._bot_user.username.lower() if self._bot_user and self._bot_user.username else ""
+            mention_handle = f"@{bot_username}" if bot_username else ""
+            text = getattr(inbound, "text", None) or getattr(inbound, "caption", None) or ""
+            mention = MentionFacts(
+                explicit=bool(mention_handle and mention_handle in text.lower()),
+                reply_to_bot=_is_reply_to_bot(update, self),
+            )
+            if not decide_group_admission(
+                self.config, chat_type="group", mention=mention, is_command=True,
+            ).admit:
+                return False
+        self._unanswered[id(update)] = inbound
+        return True
+
     async def stop_fetching(self) -> None:
         """Take no more messages. Telegram keeps them for the next start."""
         updater = getattr(self._application, "updater", None)
@@ -2986,12 +3035,20 @@ async def process_inbound_telegram_message(
 
     # Fire message received event (inbound gate: may drop or redact)
     user, chat = message.sender, message.channel
-    if user and chat.channel_type == "dm" and is_sender_allowed(bot, user.user_id, chat.channel_id, user.username):
+    added_unanswered = False
+    if (
+        id(update) not in bot._unanswered
+        and user
+        and chat.channel_type == "dm"
+        and is_sender_allowed(bot, user.user_id, chat.channel_id, user.username)
+    ):
         bot._unanswered[id(update)] = update.message  # told if a shutdown cuts a slow hook
+        added_unanswered = True
     try:
         decision = await bot.afire_message_received(message)
     finally:
-        bot._unanswered.pop(id(update), None)
+        if added_unanswered:
+            bot._unanswered.pop(id(update), None)
     if decision.get("drop"):
         logger.debug("Message dropped by MESSAGE_RECEIVED hook")
         return None
