@@ -53,6 +53,25 @@ export interface NewKanbanTask {
   tenant?: string;
 }
 
+/** Chat origin metadata stored in `task_origins` (kept out of `tasks`). */
+export interface KanbanTaskOrigin {
+  channel: string;
+  channel_id: string;
+  thread_id?: string | null;
+  account?: string | null;
+  user_id?: string | null;
+  user_name?: string | null;
+}
+
+/** Options for `createTask()`. */
+export interface CreateKanbanTaskOptions {
+  idempotencyKey?: string;
+  /** Mark the task as created for a remote caller (bot, gateway, or server). */
+  served?: boolean;
+  /** Chat origin metadata recorded in `task_origins` (kept out of `tasks`). */
+  origin?: KanbanTaskOrigin;
+}
+
 /** What `updateTask()` changes. */
 export type KanbanTaskChanges = Partial<Pick<KanbanTask,
   'title' | 'body' | 'status' | 'assignee' | 'priority' | 'claim_lock' | 'branch' | 'worktree_path' | 'workspace_kind'>>
@@ -90,7 +109,7 @@ export interface KanbanStoreProtocol {
   getTask(id: string): Promise<KanbanTask | undefined>;
   listTasks(filter?: KanbanTaskFilter): Promise<KanbanTask[]>;
   /** With an `idempotencyKey` that the board knows, the task that was made with it, unchanged. */
-  createTask(task: NewKanbanTask, options?: { idempotencyKey?: string }): Promise<KanbanTask>;
+  createTask(task: NewKanbanTask, options?: CreateKanbanTaskOptions): Promise<KanbanTask>;
   updateTask(id: string, changes: KanbanTaskChanges): Promise<KanbanTask>;
   /** With `workerId` only while that worker has the task; else it throws. */
   moveTask(id: string, status: KanbanStatus, options?: { workerId?: string }): Promise<KanbanTask>;
