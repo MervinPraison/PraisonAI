@@ -520,8 +520,8 @@ class Knowledge:
         )
 
     def delete(self, memory_id):
-        """Delete a memory."""
-        self.memory.delete(memory_id)
+        """Delete a memory. False when the store did not delete it."""
+        return self.memory.delete(memory_id)
 
     def delete_all(self, user_id=None, agent_id=None, run_id=None):
         """Delete all memories."""
@@ -904,13 +904,56 @@ class Knowledge:
     def _delete_stale_chunks(self, ids, filepath):
         """Delete ``ids``; returns those that failed, to be tried again next time."""
         failed = []
+        # KnowledgeStoreExistsProtocol, looked up on the class: exists() raises
+        # when the store cannot be asked, unlike get().
+        exists = getattr(type(self.memory), "exists", None)
         for old_id in ids:
             try:
-                self.delete(old_id)
+                try:
+                    # MongoDB also answers False for a chunk that is already gone
+                    if self.delete(old_id) is False:
+                        if exists(self.memory, old_id) if exists else self.memory.get(old_id) is not None:
+                            raise RuntimeError("the store kept it")
+                except Exception:
+                    if not exists or exists(self.memory, old_id):
+                        raise
             except Exception as e:
                 failed.append(old_id)
                 logger.warning(f"Failed to delete stale chunk {old_id} for {filepath}: {e}")
         return failed
+
+    def _unshared_chunks(self, tracker, filepath, ids):
+        """``ids`` without those another file's record holds too, as a merging store can give."""
+        if not ids or not getattr(self.memory, "merges_entries", False):
+            return ids
+        shared = tracker._other_memory_ids(filepath)
+        return [i for i in ids if i not in shared]
+
+    def _remove_gone_files(self, tracker, folder, ignore_matcher):
+        """Delete the chunks of files that were deleted from ``folder`` or are ignored now.
+
+        Returns a message for each file whose chunks could not all be deleted.
+        """
+        errors = []
+        for filepath in tracker.files():
+            try:
+                os.lstat(filepath)
+                gone = ignore_matcher.should_ignore(os.path.relpath(filepath, folder))
+            except (FileNotFoundError, NotADirectoryError):
+                gone = True
+            except OSError:
+                gone = False  # not readable at the moment
+            if not gone:
+                continue
+            stale = self._unshared_chunks(tracker, filepath, tracker.get_memory_ids(filepath))
+            kept = self._delete_stale_chunks(stale, filepath)
+            if kept:
+                tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=kept)
+                errors.append(f"{filepath}: {len(kept)} chunk(s) of the removed file could not be deleted")
+            else:
+                tracker.forget(filepath)
+                logger.info("Removed %s from the knowledge store: it is deleted or ignored now", filepath)
+        return errors
 
     def index(
         self,
@@ -926,7 +969,10 @@ class Knowledge:
         """
         Index a directory or file for knowledge retrieval.
         
-        Supports incremental indexing - only changed files are re-indexed.
+        Supports incremental indexing - only changed files are re-indexed. A run over
+        a whole folder also removes the chunks of files that were deleted from it or
+        that its ignore files name now. The record of what is indexed is kept for
+        each store and scope.
         
         Args:
             path: Directory or file path to index
@@ -1009,9 +1055,18 @@ class Knowledge:
                     
                     files_to_index.append(filepath)
         
+        # Only a run over the whole folder can tell which files are gone.
+        if os.path.isdir(path) and not include_glob and not exclude_glob:
+            result.errors.extend(self._remove_gone_files(tracker, path, ignore_matcher))
+
         # Index files
         total_chunks = 0
+        saved = time_module.monotonic()
         for filepath in files_to_index:
+            # A run that is killed keeps its record, except for the last second.
+            if time_module.monotonic() - saved > 1:
+                tracker.save()
+                saved = time_module.monotonic()
             try:
                 # Check if file has changed (for incremental indexing)
                 if incremental and not force and not tracker.has_changed(filepath):
@@ -1027,7 +1082,8 @@ class Knowledge:
                 complete_ids = [i for i in old_ids if i not in partial_ids]
                 delete_first = bool(old_ids) and getattr(self.memory, "merges_entries", False)
                 if delete_first:
-                    old_ids = self._delete_stale_chunks(old_ids, filepath)
+                    stale = self._unshared_chunks(tracker, filepath, old_ids)
+                    old_ids = self._delete_stale_chunks(stale, filepath)
                     tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=old_ids)
 
                 # Index the file
@@ -1072,7 +1128,7 @@ class Knowledge:
                 if not delete_first:
                     # An incomplete run replaces only what an incomplete one left.
                     stale = [i for i in old_ids if not failed_chunks or i in partial_ids]
-                    failed = self._delete_stale_chunks(stale, filepath)
+                    failed = self._delete_stale_chunks(self._unshared_chunks(tracker, filepath, stale), filepath)
                     old_ids = [i for i in old_ids if i not in stale or i in failed]
 
                 # Mark as indexed (with memory IDs for future stale-chunk
@@ -1087,8 +1143,17 @@ class Knowledge:
                 
                 result.files_indexed += 1
                 
+            except EmptySourceError as e:
+                # The file no longer has any text, so its old chunks are outdated.
+                stale = self._unshared_chunks(tracker, filepath, tracker.get_memory_ids(filepath))
+                kept = self._delete_stale_chunks(stale, filepath)
+                tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=kept)
+                result.errors.append(f"{filepath}: {str(e)}")
             except Exception as e:
                 result.errors.append(f"{filepath}: {str(e)}")
+            except BaseException:  # Ctrl+C
+                tracker.save()
+                raise
         
         # Save tracker state
         tracker.save()

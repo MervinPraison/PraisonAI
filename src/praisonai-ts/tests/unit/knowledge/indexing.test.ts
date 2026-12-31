@@ -348,6 +348,30 @@ describe('FileTracker', () => {
     expect(() => new FileTracker().getFileInfo(path.join(tmpDir, 'missing'))).toThrow();
   });
 
+  it('names files from its root, so the records still count after the folder moved', () => {
+    const before = path.join(tmpDir, 'before');
+    const after = path.join(tmpDir, 'after');
+    fs.mkdirSync(before);
+    fs.writeFileSync(path.join(before, 'a.txt'), 'hello', 'utf-8');
+    const state = path.join(before, 'state.json');
+    const first = new FileTracker(state, before);
+    const file = path.join(before, 'a.txt');
+    first.markIndexed(file, first.getFileInfo(file), ['m1']);
+    first.save();
+    expect(Object.keys(JSON.parse(fs.readFileSync(state, 'utf-8')))).toEqual(['a.txt']);
+
+    fs.renameSync(before, after);
+    const second = new FileTracker(path.join(after, 'state.json'), after);
+    second.load();
+    const moved = path.join(after, 'a.txt');
+    expect(second.files()).toEqual([moved]);
+    expect(second.trackedPaths()).toEqual([moved]);
+    expect(second.hasChanged(moved)).toBe(false);
+    expect(second.getMemoryIds(moved)).toEqual(['m1']);
+    second.forget(moved);
+    expect(second.hasChanged(moved)).toBe(true);
+  });
+
   it('detects new, changed, unchanged and deleted files across two runs with persisted state', () => {
     const stateFile = path.join(tmpDir, '.praisonai', '.index_state.json');
     const unchanged = write('unchanged.txt', 'same');
@@ -431,5 +455,17 @@ describe('FileTracker', () => {
     expect(t.trackedPaths()).toEqual([]);
     expect(fs.existsSync(stateFile)).toBe(false);
     expect(t.hasChanged(f)).toBe(true);
+  });
+
+  it('keeps a record for a file named __proto__', () => {
+    const stateFile = path.join(tmpDir, 'state.json');
+    const f = write('__proto__', 'x');
+    const t = new FileTracker(stateFile, tmpDir);
+    t.markIndexed(f, t.getFileInfo(f), ['1']);
+    t.save();
+    const again = new FileTracker(stateFile, tmpDir);
+    again.load();
+    expect(again.files()).toEqual([f]);
+    expect(again.getMemoryIds(f)).toEqual(['1']);
   });
 });

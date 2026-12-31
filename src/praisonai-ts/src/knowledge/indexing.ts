@@ -617,15 +617,24 @@ const HASH_SIZE_LIMIT = 1024 * 1024; // 1MB
  */
 export class FileTracker {
   private readonly stateFile: string | null;
-  private tracked: Record<string, FileInfo> = {};
+  private readonly root: string | null;
+  // Without a prototype, so a file named `__proto__` is a record like any other.
+  private tracked: Record<string, FileInfo> = Object.create(null);
 
   /**
    * Initialize tracker. indexing.py:333-341
    *
    * @param stateFile - Path to state file for persistence (default None)
+   * @param root - Folder that the records name their files from, so that they still count after
+   *   a move or when the path is written differently. Without it a file is known by its path as given.
    */
-  constructor(stateFile: string | null = null) {
+  constructor(stateFile: string | null = null, root: string | null = null) {
     this.stateFile = stateFile;
+    this.root = root;
+  }
+
+  private key(filepath: string): string {
+    return this.root ? path.relative(this.root, filepath) || '.' : filepath;
   }
 
   /**
@@ -668,12 +677,12 @@ export class FileTracker {
     if (memoryIds !== null && memoryIds !== undefined) {
       record.memory_ids = [...memoryIds];
     }
-    this.tracked[filepath] = record;
+    this.tracked[this.key(filepath)] = record;
   }
 
   /** Return the memory IDs previously stored for a file (empty if none). indexing.py:385-390 */
   getMemoryIds(filepath: string): string[] {
-    const tracked = this.tracked[filepath];
+    const tracked = this.tracked[this.key(filepath)];
     if (!tracked) {
       return [];
     }
@@ -687,13 +696,13 @@ export class FileTracker {
    * @returns True if file is new, changed, or no longer readable
    */
   hasChanged(filepath: string): boolean {
-    if (!(filepath in this.tracked)) {
+    if (!(this.key(filepath) in this.tracked)) {
       return true;
     }
 
     try {
       const current = this.getFileInfo(filepath);
-      const tracked = this.tracked[filepath];
+      const tracked = this.tracked[this.key(filepath)];
 
       // Compare hash
       if (current.hash !== tracked.hash) {
@@ -711,14 +720,20 @@ export class FileTracker {
     }
   }
 
-  /** Paths currently tracked (helper; not in the Python class). */
-  trackedPaths(): string[] {
-    return Object.keys(this.tracked);
+  /** The path of every file that has a record. Port of `files`. */
+  files(): string[] {
+    const root = this.root;
+    return Object.keys(this.tracked).map((key) => (root ? path.join(root, key) : key));
   }
 
-  /** Stop tracking a file (helper; not in the Python class). */
+  /** The same as `files()`. */
+  trackedPaths(): string[] {
+    return this.files();
+  }
+
+  /** Stop tracking a file. Port of `forget`. */
   forget(filepath: string): void {
-    delete this.tracked[filepath];
+    delete this.tracked[this.key(filepath)];
   }
 
   /**
@@ -752,15 +767,18 @@ export class FileTracker {
 
     try {
       const parsed = JSON.parse(fs.readFileSync(this.stateFile, 'utf-8'));
-      this.tracked = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      this.tracked = Object.assign(
+        Object.create(null),
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {},
+      );
     } catch {
-      this.tracked = {};
+      this.tracked = Object.create(null);
     }
   }
 
   /** Clear all tracked files and remove the state file. Port of `clear` (indexing.py:444-451). */
   clear(): void {
-    this.tracked = {};
+    this.tracked = Object.create(null);
     if (this.stateFile && fs.existsSync(this.stateFile)) {
       try {
         fs.unlinkSync(this.stateFile);
