@@ -32,8 +32,12 @@ export async function openConversation(options: { session?: unknown; db?: unknow
     history,
     save: (question, answer) => add([{ role: 'user', content: question }, { role: 'assistant', content: answer }]),
     replace: async (turns) => {
+      const branchRows = (await store.getMessages(id)).filter((m) => m.metadata?.branch);
       await store.deleteSession(id);
       await add(turns);
+      for (const row of branchRows) {
+        await store.saveMessage({ ...row, id: row.id || randomUUID(), sessionId: id });
+      }
     },
   };
 }

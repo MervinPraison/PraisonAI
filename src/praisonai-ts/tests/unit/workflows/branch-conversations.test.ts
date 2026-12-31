@@ -236,4 +236,60 @@ describe('restoring an agent chat after parallel branches (JS-16)', () => {
       { role: 'assistant', content: 're hello' },
     ]);
   });
+
+  it('CLI conversation.replace (/undo and /clear) updates active turns while preserving branch audit rows', async () => {
+    const dbPath = join(folder, 'cli-undo.db');
+    const db = new SqliteDbAdapter(dbPath);
+    const a = agent('A', { db, sessionId: 'cli-undo' });
+    await a.chat('first');
+    await new AgentFlow('par').addStep(new Parallel([a, a], 1)).run('branch-audit');
+    await a.chat('second');
+    const beforeBranchRows = (await db.getMessages('cli-undo')).filter((r) => r.metadata?.branch);
+    expect(beforeBranchRows.map((r) => r.content)).toEqual([
+      'branch-audit', 're branch-audit', 'branch-audit', 're branch-audit',
+    ]);
+    await db.disconnect();
+
+    const conversation = await openConversation({ session: 'cli-undo', db: `sqlite:${dbPath}` });
+    expect(conversation.history).toEqual([
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: 're first' },
+      { role: 'user', content: 'second' },
+      { role: 'assistant', content: 're second' },
+    ]);
+
+    // Simulate /undo: drop the second turn while keeping the first.
+    await conversation.replace(conversation.history.slice(0, 2));
+
+    const reopened = await openConversation({ session: 'cli-undo', db: `sqlite:${dbPath}` });
+    expect(reopened.history).toEqual([
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: 're first' },
+    ]);
+
+    const verifyDb = new SqliteDbAdapter(dbPath);
+    try {
+      const afterRows = await verifyDb.getMessages('cli-undo');
+      const afterNormal = afterRows.filter((r) => !r.metadata?.branch);
+      const afterBranch = afterRows.filter((r) => r.metadata?.branch);
+      expect(afterNormal.map((r) => ({ role: r.role, content: r.content }))).toEqual([
+        { role: 'user', content: 'first' },
+        { role: 'assistant', content: 're first' },
+      ]);
+      expect(afterBranch.map(({ role, content, createdAt, metadata }) => ({ role, content, createdAt, metadata }))).toEqual(
+        beforeBranchRows.map(({ role, content, createdAt, metadata }) => ({ role, content, createdAt, metadata })),
+      );
+
+      // Simulate /clear: drop all active turns, branch audit rows still remain intact.
+      await reopened.replace([]);
+      const cleared = await openConversation({ session: 'cli-undo', db: `sqlite:${dbPath}` });
+      expect(cleared.history).toEqual([]);
+      const clearedBranch = (await verifyDb.getMessages('cli-undo')).filter((r) => r.metadata?.branch);
+      expect(clearedBranch.map(({ role, content, createdAt, metadata }) => ({ role, content, createdAt, metadata }))).toEqual(
+        beforeBranchRows.map(({ role, content, createdAt, metadata }) => ({ role, content, createdAt, metadata })),
+      );
+    } finally {
+      await verifyDb.disconnect();
+    }
+  });
 });
