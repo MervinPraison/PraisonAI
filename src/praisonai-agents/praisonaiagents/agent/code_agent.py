@@ -7,6 +7,13 @@ import logging
 from praisonaiagents._logging import get_logger
 from ..llm.model_providers import DEFAULT_MODEL
 
+_GENERATE_SYSTEM_PROMPT = (
+    "You are an expert {language} programmer.\n"
+    "Generate clean, well-documented, production-ready code.\n"
+    "Only output the code, no explanations unless asked.\n"
+    "Follow best practices and coding standards."
+)
+
 @dataclass
 class CodeConfig:
     """Configuration for CodeAgent.
@@ -147,6 +154,44 @@ class CodeAgent:
             **{k: v for k, v in kwargs.items() if k != "model"},
         }
         return _normalize_litellm_params(params)
+
+    def _ask(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        start_log: Optional[str] = None,
+        done_log: Optional[str] = None,
+        include_instructions: bool = False,
+        is_async: bool = False,
+        kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        """Send a prompt to the LLM and return the response content (sync or async)."""
+        if start_log:
+            self._log(start_log, "cyan")
+        if include_instructions and self.instructions:
+            system_prompt = f"{system_prompt}\n\nAdditional instructions: {self.instructions}"
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        params = self._prepare_completion_params(messages, kwargs or {})
+
+        def _extract(response: Any) -> str:
+            if not response.choices or response.choices[0].message is None:
+                raise ValueError("LLM returned empty or filtered response")
+            content = response.choices[0].message.content
+            if done_log:
+                self._log(done_log, "green")
+            return content
+
+        if is_async:
+            async def _run() -> str:
+                return _extract(await self.litellm.acompletion(**params))
+
+            return _run()
+
+        return _extract(self.litellm.completion(**params))
     
     # =========================================================================
     # Code Generation Methods
@@ -163,29 +208,14 @@ class CodeAgent:
         Returns:
             Generated code as string
         """
-        self._log(f"Generating {language} code...", "cyan")
-        
-        system_prompt = f"""You are an expert {language} programmer.
-Generate clean, well-documented, production-ready code.
-Only output the code, no explanations unless asked.
-Follow best practices and coding standards."""
-        
-        if self.instructions:
-            system_prompt += f"\n\nAdditional instructions: {self.instructions}"
-        
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt}
-        ]
-        
-        response = self.litellm.completion(
-            **self._prepare_completion_params(messages, kwargs)
+        return self._ask(
+            _GENERATE_SYSTEM_PROMPT.format(language=language),
+            prompt,
+            start_log=f"Generating {language} code...",
+            done_log="Code generated successfully",
+            include_instructions=True,
+            kwargs=kwargs,
         )
-        if not response.choices or response.choices[0].message is None:
-            raise ValueError("LLM returned empty or filtered response")
-        code = response.choices[0].message.content
-        self._log("Code generated successfully", "green")
-        return code
     
     def generate_code(self, prompt: str, language: str = "python", **kwargs) -> str:
         """Alias for generate() method."""
@@ -202,29 +232,15 @@ Follow best practices and coding standards."""
         Returns:
             Generated code as string
         """
-        self._log(f"Generating {language} code (async)...", "cyan")
-        
-        system_prompt = f"""You are an expert {language} programmer.
-Generate clean, well-documented, production-ready code.
-Only output the code, no explanations unless asked.
-Follow best practices and coding standards."""
-        
-        if self.instructions:
-            system_prompt += f"\n\nAdditional instructions: {self.instructions}"
-        
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt}
-        ]
-        
-        response = await self.litellm.acompletion(
-            **self._prepare_completion_params(messages, kwargs)
+        return await self._ask(
+            _GENERATE_SYSTEM_PROMPT.format(language=language),
+            prompt,
+            start_log=f"Generating {language} code (async)...",
+            done_log="Code generated successfully",
+            include_instructions=True,
+            is_async=True,
+            kwargs=kwargs,
         )
-        if not response.choices or response.choices[0].message is None:
-            raise ValueError("LLM returned empty or filtered response")
-        code = response.choices[0].message.content
-        self._log("Code generated successfully", "green")
-        return code
     
     # =========================================================================
     # Code Execution Methods
@@ -320,8 +336,6 @@ Follow best practices and coding standards."""
         Returns:
             Review feedback as string
         """
-        self._log("Reviewing code...", "cyan")
-        
         system_prompt = f"""You are an expert {language} code reviewer.
 Analyze the code for:
 1. Bugs and potential issues
@@ -331,21 +345,13 @@ Analyze the code for:
 5. Suggestions for improvement
 
 Provide clear, actionable feedback."""
-        
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Review this {language} code:\n\n```{language}\n{code}\n```"}
-        ]
-        
-        response = self.litellm.completion(
-            **self._prepare_completion_params(messages, kwargs)
+        return self._ask(
+            system_prompt,
+            f"Review this {language} code:\n\n```{language}\n{code}\n```",
+            start_log="Reviewing code...",
+            done_log="Review completed",
+            kwargs=kwargs,
         )
-        
-        if not response.choices or response.choices[0].message is None:
-            raise ValueError("LLM returned empty or filtered response")
-        review = response.choices[0].message.content
-        self._log("Review completed", "green")
-        return review
     
     # =========================================================================
     # Code Explanation Methods
@@ -362,8 +368,6 @@ Provide clear, actionable feedback."""
         Returns:
             Explanation as string
         """
-        self._log("Explaining code...", "cyan")
-        
         system_prompt = f"""You are an expert {language} programmer and teacher.
 Explain the code in clear, simple terms that anyone can understand.
 Include:
@@ -371,21 +375,13 @@ Include:
 2. Key components and their purpose
 3. How data flows through the code
 4. Any important patterns or techniques used"""
-        
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Explain this {language} code:\n\n```{language}\n{code}\n```"}
-        ]
-        
-        response = self.litellm.completion(
-            **self._prepare_completion_params(messages, kwargs)
+        return self._ask(
+            system_prompt,
+            f"Explain this {language} code:\n\n```{language}\n{code}\n```",
+            start_log="Explaining code...",
+            done_log="Explanation completed",
+            kwargs=kwargs,
         )
-        
-        if not response.choices or response.choices[0].message is None:
-            raise ValueError("LLM returned empty or filtered response")
-        explanation = response.choices[0].message.content
-        self._log("Explanation completed", "green")
-        return explanation
     
     # =========================================================================
     # Code Refactoring Methods
@@ -403,8 +399,6 @@ Include:
         Returns:
             Refactored code as string
         """
-        self._log("Refactoring code...", "cyan")
-        
         system_prompt = f"""You are an expert {language} programmer.
 Refactor the code to improve:
 1. Readability and maintainability
@@ -413,25 +407,16 @@ Refactor the code to improve:
 4. Following best practices
 
 Only output the refactored code."""
-        
         user_prompt = f"Refactor this {language} code:\n\n```{language}\n{code}\n```"
         if instructions:
             user_prompt += f"\n\nSpecific instructions: {instructions}"
-        
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-        
-        response = self.litellm.completion(
-            **self._prepare_completion_params(messages, kwargs)
+        return self._ask(
+            system_prompt,
+            user_prompt,
+            start_log="Refactoring code...",
+            done_log="Refactoring completed",
+            kwargs=kwargs,
         )
-        
-        if not response.choices or response.choices[0].message is None:
-            raise ValueError("LLM returned empty or filtered response")
-        refactored = response.choices[0].message.content
-        self._log("Refactoring completed", "green")
-        return refactored
     
     # =========================================================================
     # Bug Fixing Methods
@@ -449,30 +434,19 @@ Only output the refactored code."""
         Returns:
             Fixed code as string
         """
-        self._log("Fixing code...", "cyan")
-        
         system_prompt = f"""You are an expert {language} debugger.
 Fix the bugs in the code. Only output the fixed code.
 Ensure the fix:
 1. Addresses the root cause
 2. Doesn't introduce new bugs
 3. Maintains existing functionality"""
-        
         user_prompt = f"Fix this {language} code:\n\n```{language}\n{code}\n```"
         if error:
             user_prompt += f"\n\nError/Bug description: {error}"
-        
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-        
-        response = self.litellm.completion(
-            **self._prepare_completion_params(messages, kwargs)
+        return self._ask(
+            system_prompt,
+            user_prompt,
+            start_log="Fixing code...",
+            done_log="Fix completed",
+            kwargs=kwargs,
         )
-        
-        if not response.choices or response.choices[0].message is None:
-            raise ValueError("LLM returned empty or filtered response")
-        fixed = response.choices[0].message.content
-        self._log("Fix completed", "green")
-        return fixed
