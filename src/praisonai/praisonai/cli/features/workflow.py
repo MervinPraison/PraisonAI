@@ -322,8 +322,8 @@ Example:
                 return arg
         return None
 
-    _CHECKPOINT_FLAGS = {"--resume", "--rebase-checkpoint"}
-    _CHECKPOINT_VALUE_FLAGS = {"--checkpoint", "--var", "--model", "-m"}
+    _CHECKPOINT_FLAGS = {"--resume", "--rebase-checkpoint", "--plan"}
+    _CHECKPOINT_VALUE_FLAGS = {"--checkpoint", "--var", "--model", "-m", "--approval"}
 
     def _get_markdown_target_from_args(self, args: List[str]) -> Optional[str]:
         """Return the first positional token (a .md file or a workflow name).
@@ -450,12 +450,19 @@ Example:
                         return None
                     
                     if workflow_type == "job":
-                        from .job_workflow import JobWorkflowExecutor
-                        executor = JobWorkflowExecutor(raw_data, file_path)
+                        from .job_workflow import JobWorkflowExecutor, _extract_approval_from_args
+                        approval = kwargs.get("approval")
+                        if approval is None:
+                            approval = _extract_approval_from_args(args)
+                        executor = JobWorkflowExecutor(raw_data, file_path, approval=approval)
                         return executor.run(args)
                     elif workflow_type == "hybrid":
                         from .hybrid_workflow import HybridWorkflowExecutor
-                        executor = HybridWorkflowExecutor(raw_data, file_path)
+                        from .job_workflow import _extract_approval_from_args
+                        approval = kwargs.get("approval")
+                        if approval is None:
+                            approval = _extract_approval_from_args(args)
+                        executor = HybridWorkflowExecutor(raw_data, file_path, approval=approval)
                         return executor.run(args)
         except Exception as e:
             if workflow_type in ("job", "hybrid"):

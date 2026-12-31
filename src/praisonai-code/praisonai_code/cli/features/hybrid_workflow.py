@@ -39,7 +39,7 @@ class HybridWorkflowExecutor:
             parallel: Execute multiple steps in parallel
     """
 
-    def __init__(self, data: Dict[str, Any], file_path: str):
+    def __init__(self, data: Dict[str, Any], file_path: str, approval: Any = None):
         self._data = data
         self._file_path = file_path
         self._name = data.get("name", Path(file_path).stem)
@@ -49,6 +49,7 @@ class HybridWorkflowExecutor:
         self._vars = data.get("vars", {})
         self._flag_defs = data.get("flags", {})
         self._cwd = str(Path(file_path).parent.resolve())
+        self._approval = approval
         
         # Lazy-loaded executors
         self._job_executor = None
@@ -56,7 +57,11 @@ class HybridWorkflowExecutor:
     def _get_job_executor(self):
         """Lazy-load JobWorkflowExecutor for deterministic/agent-centric steps."""
         if self._job_executor is None:
-            self._job_executor = JobWorkflowExecutor(self._data, self._file_path)
+            self._job_executor = JobWorkflowExecutor(
+                self._data, self._file_path, approval=self._approval
+            )
+        else:
+            self._job_executor._approval = self._approval
         return self._job_executor
 
     def run(self, args: List[str]) -> Optional[Dict[str, Any]]:
@@ -69,6 +74,22 @@ class HybridWorkflowExecutor:
         Returns:
             Result dict with status and step outcomes.
         """
+        from .job_workflow import _extract_approval_from_args
+
+        cli_approval = _extract_approval_from_args(args)
+        prev_approval = self._approval
+        if cli_approval is not None:
+            self._approval = cli_approval
+            if self._job_executor is not None:
+                self._job_executor._approval = self._approval
+        try:
+            return self._run_impl(args)
+        finally:
+            self._approval = prev_approval
+            if self._job_executor is not None:
+                self._job_executor._approval = prev_approval
+
+    def _run_impl(self, args: List[str]) -> Optional[Dict[str, Any]]:
         from rich.console import Console
         from rich.panel import Panel
 
@@ -266,13 +287,21 @@ class HybridWorkflowExecutor:
         try:
             workflow_config, agent_ref, agent_config = self._resolve_workflow_agent(step)
             from praisonaiagents import Agent
-            
-            agent = Agent(
-                name=agent_config.get("name", agent_ref),
-                role=agent_config.get("role", "Assistant"),
-                instructions=agent_config.get("instructions", ""),
-                llm=agent_config.get("model", "gpt-6-luna"),
+            from .job_workflow import _resolve_step_approval
+
+            agent_kwargs: Dict[str, Any] = {
+                "name": agent_config.get("name", agent_ref),
+                "role": agent_config.get("role", "Assistant"),
+                "instructions": agent_config.get("instructions", ""),
+                "llm": agent_config.get("model", "gpt-6-luna"),
+            }
+            step_approval = (
+                self._approval if self._approval is not None else agent_config.get("approval")
             )
+            resolved_approval = _resolve_step_approval(step_approval)
+            if resolved_approval is not None:
+                agent_kwargs["approval"] = resolved_approval
+            agent = Agent(**agent_kwargs)
             from ._approval_bridge import attach_file_permissions
             attach_file_permissions(agent, agent_config, self._data)
             
