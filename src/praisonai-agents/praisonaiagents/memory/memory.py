@@ -708,12 +708,48 @@ class Memory(MemoryCoreMixin):
             self.use_rag = False
 
 
+    _QUERY_EMBEDDING_CACHE_MAXSIZE = 64
+
     def _get_embedding(self, text: str) -> List[float]:
-        """Get embedding for text using the unified embedding module."""
+        """Get embedding for text using the unified embedding module.
+
+        Reuses a small per-instance thread-safe LRU cache keyed by
+        ``(self.embedding_model, text)`` so back-to-back searches in
+        ``build_context_for_task`` (short-term, long-term, entity) and
+        repeated turns with the same goal avoid redundant embedding calls.
+        """
+        from collections import OrderedDict
+
+        model = getattr(self, "embedding_model", None)
+        cache_key = (
+            (model, text)
+            if isinstance(text, str) and (model is None or isinstance(model, str))
+            else None
+        )
+        lock = self.__dict__.setdefault("_embedding_cache_lock", threading.Lock())
+        cache = self.__dict__.setdefault("_embedding_cache", OrderedDict())
+
+        if cache_key is not None:
+            with lock:
+                cached = cache.get(cache_key)
+                if cached is not None:
+                    cache.move_to_end(cache_key)
+                    return list(cached)
+
         try:
             from praisonaiagents.embedding import embedding
-            result = embedding(text, model=self.embedding_model)
-            return result.embeddings[0] if result.embeddings else None
+            result = embedding(text, model=model)
+            raw_vec = result.embeddings[0] if result.embeddings else None
+            vec = raw_vec if raw_vec else None
+            if vec is not None and cache_key is not None:
+                stored = list(vec)
+                with lock:
+                    cache[cache_key] = stored
+                    cache.move_to_end(cache_key)
+                    while len(cache) > self._QUERY_EMBEDDING_CACHE_MAXSIZE:
+                        cache.popitem(last=False)
+                return list(stored)
+            return vec
         except Exception as e:
             self._log_verbose(f"Error getting embedding: {e}", logging.ERROR)
             return None
@@ -897,6 +933,7 @@ class Memory(MemoryCoreMixin):
         return metadata
 
     owner_id = None  # the named user of a session, who wins over the one in cfg
+    owner_session_id = None  # the session whose store this is; its writes name it
 
     @property
     def _default_user_id(self) -> Optional[str]:
@@ -911,11 +948,10 @@ class Memory(MemoryCoreMixin):
         User-scoped search post-filters on ``metadata.user_id``; without the
         stamp, facts saved via ``agent.store_memory()`` were invisible to the
         same user's recall (#6040). An explicit metadata user_id still wins.
+        A session's store also names the session, for ``Session.clear_memory()``.
         """
-        user_id = self._default_user_id
-        if not user_id:
-            return metadata or {}
-        return {"user_id": user_id, **(metadata or {})}
+        owner = {"user_id": self._default_user_id, "session_id": self.owner_session_id}
+        return {**{key: value for key, value in owner.items() if value}, **(metadata or {})}
 
     # The mixin's writers reach the adapter directly, so they are stamped here.
     def store_short_term_structured(self, content: str, metadata: Optional[Dict] = None,
@@ -1066,9 +1102,7 @@ class Memory(MemoryCoreMixin):
             
         elif self.use_rag and hasattr(self, "chroma_col"):
             try:
-                from praisonaiagents.embedding import embedding
-                result = embedding(query, model=self.embedding_model)
-                query_embedding = result.embeddings[0] if result.embeddings else None
+                query_embedding = self._get_embedding(query)
                 
                 if query_embedding is None:
                     self._log_verbose("Failed to get embedding for query", logging.WARNING)
@@ -1439,9 +1473,7 @@ class Memory(MemoryCoreMixin):
 
         if not found and self.use_rag and hasattr(self, "chroma_col"):
             try:
-                from praisonaiagents.embedding import embedding as get_embedding
-                result = get_embedding(query, model=self.embedding_model)
-                query_embedding = result.embeddings[0] if result.embeddings else None
+                query_embedding = self._get_embedding(query)
                 
                 if query_embedding is None:
                     self._log_verbose("Failed to get embedding for query", logging.WARNING)
@@ -1875,7 +1907,32 @@ class Memory(MemoryCoreMixin):
             if self.delete_memory(memory_id):
                 count += 1
         return count
-    
+
+    def delete_session_memories(self, session_id: str, tier: str) -> int:
+        """Delete the ``tier`` ("short" or "long") memories that name ``session_id``; return how many.
+
+        Raises:
+            NotImplementedError: The store cannot delete by session. Nothing was deleted.
+        """
+        if tier not in ("short", "long"):
+            raise ValueError(f'tier must be "short" or "long", not {tier!r}')
+        if getattr(self, "use_rag", False) and hasattr(self, "chroma_col"):
+            rows = self.chroma_col.get(where={"session_id": session_id}, include=["metadatas"])
+            ids = [
+                memory_id for memory_id, metadata in zip(rows["ids"], rows["metadatas"])
+                if metadata.get(_CHROMA_MEMORY_TIER, "long") == tier  # older records name no tier
+            ]
+            if ids:
+                self.chroma_col.delete(ids=ids)
+            return len(ids)
+        if not hasattr(self.memory_adapter, "delete_session_memories"):
+            raise NotImplementedError(
+                f"{type(self.memory_adapter).__name__} cannot delete the memories of one session, "
+                "so nothing was deleted. Implement SessionDeletableMemoryProtocol in the adapter, or "
+                "delete single records with delete_memory()."
+            )
+        return self.memory_adapter.delete_session_memories(session_id, tier)
+
     def delete_memories_matching(
         self, 
         query: str, 

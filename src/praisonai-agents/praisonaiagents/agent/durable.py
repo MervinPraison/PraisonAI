@@ -646,7 +646,7 @@ class DurableRunContext:
                     )
                 raise
             except Exception as exc:
-                result = {"error": str(exc)}
+                result = {"error": str(exc) or type(exc).__name__}
             finally:
                 _active_idempotency_key.reset(token)
             return self._record_result(seq, call_id, result, iteration_index)
@@ -696,7 +696,7 @@ class DurableRunContext:
                     )
                 raise
             except Exception as exc:
-                result = {"error": str(exc)}
+                result = {"error": str(exc) or type(exc).__name__}
             finally:
                 _active_idempotency_key.reset(token)
             return await asyncio.to_thread(

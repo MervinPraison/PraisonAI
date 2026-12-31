@@ -42,7 +42,10 @@ def test_openship_stop_label_halts_steward():
 def test_at_praisonai_stop_and_resume_comments():
     stopped_state = read_pr_state(
         "42",
-        run=_fake_gh(comments=[{"id": "1", "body": "@praisonai stop"}], failing_checks=["CI/test"]),
+        run=_fake_gh(
+            comments=[{"id": "1", "authorAssociation": "OWNER", "body": "@praisonai stop"}],
+            failing_checks=["CI/test"],
+        ),
     )
     assert stopped_state.stopped
     assert next_action(stopped_state, {}).kind == "stop"
@@ -50,7 +53,10 @@ def test_at_praisonai_stop_and_resume_comments():
     resumed_state = read_pr_state(
         "42",
         run=_fake_gh(
-            comments=[{"id": "1", "body": "@praisonai stop"}, {"id": "2", "body": "@praisonai resume"}],
+            comments=[
+                {"id": "1", "authorAssociation": "OWNER", "body": "@praisonai stop"},
+                {"id": "2", "authorAssociation": "OWNER", "body": "@praisonai resume"},
+            ],
             failing_checks=["CI/test"],
         ),
     )
@@ -60,7 +66,10 @@ def test_at_praisonai_stop_and_resume_comments():
     steward_trigger = read_pr_state(
         "42",
         run=_fake_gh(
-            comments=[{"id": "1", "body": "@praisonai stop"}, {"id": "2", "body": "@praisonai steward"}],
+            comments=[
+                {"id": "1", "authorAssociation": "OWNER", "body": "@praisonai stop"},
+                {"id": "2", "authorAssociation": "OWNER", "body": "@praisonai steward"},
+            ],
             failing_checks=["CI/test"],
         ),
     )
@@ -96,7 +105,7 @@ def test_stateless_ci_circuit_breaker_hydrates_attempts_from_pr_comments():
 
 
 def test_directive_comment_triggers_answer_directive_and_records_attempt_in_once_mode():
-    comments = [{"id": "d1", "body": "@praisonai please rename foo to bar"}]
+    comments = [{"id": "d1", "authorAssociation": "OWNER", "body": "@praisonai please rename foo to bar"}]
     posted = []
 
     def runner(cmd, **kw):
@@ -153,7 +162,7 @@ def test_github_token_graphql_fallback_without_viewer_and_ignores_self_checks():
                                 "isOutdated": False,
                                 "path": "a.py",
                                 "line": 4,
-                                "comments": {"nodes": [{"author": {"login": "alice"}, "body": "please fix"}]},
+                                "comments": {"nodes": [{"author": {"login": "alice"}, "authorAssociation": "COLLABORATOR", "body": "please fix"}]},
                             },
                             {
                                 "id": "T_steward_replied",
@@ -161,7 +170,7 @@ def test_github_token_graphql_fallback_without_viewer_and_ignores_self_checks():
                                 "isOutdated": False,
                                 "path": "a.py",
                                 "line": 8,
-                                "comments": {"nodes": [{"author": {"login": "alice"}, "body": "Steward replied (thread:T_steward_replied):\n\nDone."}]},
+                                "comments": {"nodes": [{"author": {"login": "alice"}, "authorAssociation": "COLLABORATOR", "body": "Steward replied (thread:T_steward_replied):\n\nDone."}]},
                             },
                         ]
                     }

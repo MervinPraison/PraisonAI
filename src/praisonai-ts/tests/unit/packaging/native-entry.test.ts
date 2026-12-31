@@ -87,17 +87,43 @@ class OldAbortController {
 }
 
 it('streams with the AbortController of React Native 0.79', async () => {
-  const { Agent } = load({}, { AbortController: OldAbortController, fetch: (url: string, { signal, ...init }: RequestInit) => nativeFetch(url, init) });
+  let gate: Promise<void> | undefined;
+  let release: (() => void) | undefined;
+  const rnFetch = async (url: string, { signal, ...init }: RequestInit) => {
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      if (gate) {
+        await new Promise<void>((resolve, reject) => {
+          const abort = () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          if (signal?.aborted) return abort();
+          signal?.addEventListener('abort', abort, { once: true });
+          gate!.then(() => { signal?.removeEventListener('abort', abort); resolve(); });
+        });
+      }
+      return await nativeFetch(url, { ...init, signal: controller.signal });
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+  };
+  const { Agent } = load({}, { AbortController: OldAbortController, fetch: rnFetch });
   const agent = (options = {}) => new Agent({ instructions: 'x', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: model.url, ...options });
   let text = '';
   for await (const part of agent().stream('hi')) text += part;
   expect(text).toBe('one two');
   for await (const event of agent().streamEvents('hi')) if (event) break;
-  await expect(agent({ maxExecutionTime: 0.001 }).chat('hi')).rejects.toMatchObject({ code: 'TIME_LIMIT' });
-  const caller = new OldAbortController();
-  const run = agent().chat('hi', { signal: caller.signal });
-  caller.abort();
-  await expect(run).rejects.toMatchObject({ name: 'AbortError' });
+  gate = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    await expect(agent({ maxExecutionTime: 0.001 }).chat('hi')).rejects.toMatchObject({ code: 'TIME_LIMIT' });
+    const caller = new OldAbortController();
+    const run = agent().chat('hi', { signal: caller.signal });
+    caller.abort();
+    await expect(run).rejects.toMatchObject({ name: 'AbortError' });
+  } finally {
+    release?.();
+  }
 });
 
 it('answers from a text in React Native, and leaves out a file', async () => {

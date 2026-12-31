@@ -95,6 +95,9 @@ def _responses_error_should_fallback(error: Exception) -> bool:
     )
 
 
+# Models that OpenAI serves on the Responses API alone: the "pro" and codex ones.
+_RESPONSES_ONLY_MODEL = re.compile(r"(?:^|/)(?:o\d+-pro|gpt-[\d.]+-pro|[\w.-]*codex)(?![a-z])")
+
 # Graceful "wrap-up" instruction injected when the step budget is nearly
 # exhausted, so the model produces a coherent final answer instead of being
 # hard-cut. Shared by both tool-execution loops for consistent behaviour.
@@ -1499,10 +1502,11 @@ class OpenAIClient:
         Returns True if Responses API should be used for this call.
         Only returns True when:
         1. The model supports Responses API (OpenAI model)
-        2. No custom base_url is set (not a local server)
+        2. The server is OpenAI's own, or the model answers on no other API
+           (a custom server without /responses is then asked on Chat Completions)
         3. The openai SDK has the 'responses' attribute
         """
-        if self.base_url:
+        if not _is_openai_url(self.base_url) and not _RESPONSES_ONLY_MODEL.search(str(model).lower()):
             return False
         if not self._supports_responses_api(model):
             return False
@@ -1554,7 +1558,7 @@ class OpenAIClient:
                 if role == "assistant" and msg.get("tool_calls"):
                     content = msg.get("content")
                     if isinstance(content, list):
-                        converted = self._build_responses_content(content)
+                        converted = self._build_responses_content(content, role="assistant")
                         if converted:
                             input_items.append({"role": "assistant", "content": converted})
                     elif content and content.strip():
@@ -1592,7 +1596,7 @@ class OpenAIClient:
                     # Responses message items accept role/content, not that record.
                     item = {"role": role}
                     item["content"] = self._build_responses_content(
-                        msg.get("content", "")
+                        msg.get("content", ""), role=role
                     )
                     input_items.append(item)
 
@@ -1745,10 +1749,16 @@ class OpenAIClient:
         )
 
     @classmethod
-    def _build_responses_content(cls, content: Any) -> Any:
-        """Translate Chat Completions content parts to Responses API parts."""
+    def _build_responses_content(cls, content: Any, role: str = "user") -> Any:
+        """Translate Chat Completions content parts to Responses API parts.
+
+        Text in an assistant message is ``output_text``; the Responses API
+        rejects ``input_text`` there.
+        """
         if not isinstance(content, list):
             return content
+
+        text_type = "output_text" if role == "assistant" else "input_text"
 
         responses_content: List[Any] = []
         for part in content:
@@ -1758,7 +1768,7 @@ class OpenAIClient:
             part_type = part.get("type")
             if part_type == "text":
                 responses_content.append({
-                    "type": "input_text",
+                    "type": text_type,
                     "text": part.get("text", ""),
                 })
             elif part_type == "image_url":
@@ -3318,7 +3328,7 @@ class OpenAIClient:
                         raise
                     except Exception as tool_error:
                         logger.warning(f"Tool '{name}' failed: {tool_error}")
-                        return {"error": str(tool_error)}, time.perf_counter() - _t0, False
+                        return {"error": str(tool_error) or type(tool_error).__name__}, time.perf_counter() - _t0, False
 
                 if _native_batch_parallel_ok(parallel_tool_calls, _specs):
                     _sem = asyncio.Semaphore(_NATIVE_PARALLEL_TOOL_WORKERS)
@@ -3669,7 +3679,7 @@ class OpenAIClient:
                             raise
                         except Exception as e:
                             _tool_success = False
-                            tool_result = {"error": str(e)}
+                            tool_result = {"error": str(e) or type(e).__name__}
                             if verbose:
                                 yield f"\n[Function error: {str(e)}]"
                         _tool_elapsed = time.perf_counter() - _tool_t0

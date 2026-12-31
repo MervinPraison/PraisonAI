@@ -36,6 +36,42 @@ it('ModelRouter chooses by difficulty, needs, price and size', () => {
   expect(router.estimateCost('openai/gpt-4o', 2000)).toBeCloseTo(0.0125);
 });
 
+it('never auto-selects retiring gpt-4o or gpt-4o-mini, while still allowing them when explicitly named', async () => {
+  const tasks = [
+    'What is 2+2?',
+    'Summarize this article',
+    'Implement and debug a parser',
+    'Deep dive research and system design',
+  ];
+  for (const preferredProviders of [undefined, ['openai']]) {
+    const router = new ModelRouter({ preferredProviders });
+    for (const task of tasks) {
+      for (const budgetConscious of [true, false]) {
+        const chosen = router.selectModel(task, { budgetConscious });
+        expect(['gpt-4o', 'gpt-4o-mini']).not.toContain(chosen);
+      }
+    }
+  }
+  // Even if a pool contains only retiring profiles with autoSelect: false, auto-selection falls back instead of picking them.
+  const retiringOnly = new ModelRouter({
+    models: new ModelRouter().models.filter(({ name }) => name === 'gpt-4o' || name === 'gpt-4o-mini'),
+    defaultModel: 'gpt-6-luna',
+  });
+  expect(retiringOnly.selectModel('What is 2+2?')).toBe('gpt-6-luna');
+  expect(retiringOnly.selectModel('Refactor this code')).toBe('gpt-6-luna');
+  // Explicit naming still resolves and selects them.
+  expect(retiringOnly.selectModel('What is 2+2?', { allowedModels: ['gpt-4o-mini'] })).toBe('gpt-4o-mini');
+  expect(retiringOnly.selectModel('Refactor this code', { allowedModels: ['gpt-4o'] })).toBe('gpt-4o');
+  // RouterAgent without an explicit `models` list never auto-selects retiring models either.
+  process.env.OPENAI_API_KEY = 'k';
+  for (const routingStrategy of ['auto', 'cost-optimized', 'performance-optimized'] as const) {
+    const agent = new RouterAgent({ routingStrategy });
+    for (const task of tasks) {
+      expect(['gpt-4o', 'gpt-4o-mini']).not.toContain(await agent.selectModel(task));
+    }
+  }
+});
+
 it('answers easy questions with the cheap model and hard ones with the strong one', async () => {
   const router = new RouterAgent({ name: 'R', instructions: 'Be brief', models: ['gpt-6-luna', 'claude-opus-5-5'], apiKey: 'k', baseURL: server.url });
   expect(await router.chat('What is 2+2?')).toBe('ok');

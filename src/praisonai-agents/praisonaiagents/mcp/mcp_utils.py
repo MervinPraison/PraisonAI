@@ -15,6 +15,7 @@ Usage:
 """
 
 import inspect
+import types
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from typing import Any, Callable, Dict, List, TypeVar, Union, get_type_hints, get_origin, get_args
 
@@ -116,16 +117,16 @@ def python_type_to_json_schema(python_type: Any) -> Dict[str, Any]:
     if origin is dict:
         return {"type": "object"}
     
-    # Handle Optional[T] (Union[T, None])
-    if origin is Union:
+    # Handle Optional[T] (Union[T, None]), also written T | None
+    if origin is Union or origin is types.UnionType:
         # Filter out None type
         non_none_args = [arg for arg in args if arg is not type(None)]
         if len(non_none_args) == 1:
             # Optional[T] case
             return python_type_to_json_schema(non_none_args[0])
         elif len(non_none_args) > 1:
-            # Union of multiple types
-            return {"oneOf": [python_type_to_json_schema(arg) for arg in non_none_args]}
+            # Union of multiple types; anyOf, since a value may match more than one
+            return {"anyOf": [python_type_to_json_schema(arg) for arg in non_none_args]}
         return {}
     
     # Handle tuple
@@ -259,7 +260,7 @@ def function_to_mcp_schema(func: Callable) -> Dict[str, Any]:
             origin = get_origin(param_type) if param_type is not inspect.Parameter.empty else None
             args = get_args(param_type) if param_type is not inspect.Parameter.empty else ()
             
-            is_optional = origin is Union and type(None) in args
+            is_optional = (origin is Union or origin is types.UnionType) and type(None) in args
             
             if not is_optional:
                 required.append(param_name)

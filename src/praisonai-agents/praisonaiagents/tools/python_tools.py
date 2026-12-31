@@ -792,7 +792,7 @@ class PythonTools:
                     module = node.module or ''
                     for name in node.names:
                         analysis['imports'].append(f"{module}.{name.name}")
-                elif isinstance(node, ast.FunctionDef):
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     analysis['functions'].append({
                         'name': node.name,
                         'args': [
@@ -818,7 +818,7 @@ class PythonTools:
                     for target in node.targets:
                         if isinstance(target, ast.Name):
                             analysis['variables'].append(target.id)
-                elif isinstance(node, (ast.If, ast.While, ast.For)):
+                elif isinstance(node, (ast.If, ast.While, ast.For, ast.AsyncFor)):
                     analysis['complexity']['branches'] += 1
 
             return analysis

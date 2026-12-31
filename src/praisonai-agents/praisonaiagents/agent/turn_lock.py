@@ -16,7 +16,7 @@ import contextvars
 import functools
 import threading
 import weakref
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from uuid import uuid4
 
 from ..errors import PraisonAIError
@@ -294,6 +294,50 @@ def _loop_lock(agent, attribute="_turn_loop_locks") -> asyncio.Lock:
         if loop not in locks:
             locks[loop] = asyncio.Lock()
         return locks[loop]
+
+
+@contextmanager
+def holding_turn(agent, timeout=None):
+    """Hold ``agent``'s turn around steps of which a ``chat()`` is one, such as a swap
+    of its history. Yields False, holding nothing, if ``timeout`` seconds pass first."""
+    held = _held.get()
+    if held.get(id(agent)) or not hasattr(agent, "__dict__"):  # slotted: it can keep no lock
+        yield True
+        return
+    lock = _thread_lock(agent)
+    with _waiting(agent, lock) as waiter, _queued(agent) as begun:
+        if not lock.acquire(timeout=-1 if timeout is None else timeout):
+            yield False
+            return
+        try:
+            with _running(lock, waiter), _bind_turn_id(agent):
+                begun()
+                token = _held.set({**held, id(agent): True})
+                try:
+                    yield True
+                finally:
+                    _held.reset(token)
+        finally:
+            lock.release()
+
+
+@asynccontextmanager
+async def holding_aturn(agent):
+    """:func:`holding_turn` for steps of which an ``achat()`` is one."""
+    held = _held.get()
+    if held.get(id(agent)) or not hasattr(agent, "__dict__"):
+        yield
+        return
+    lock = _loop_lock(agent)
+    with _waiting(agent, lock), _queued(agent) as begun:
+        async with lock:
+            begun()
+            token = _held.set({**held, id(agent): True})
+            try:
+                with _running(lock), _bind_turn_id(agent):
+                    yield
+            finally:
+                _held.reset(token)
 
 
 def serial_turn(method):

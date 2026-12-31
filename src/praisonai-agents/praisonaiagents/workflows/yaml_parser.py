@@ -79,6 +79,7 @@ class YAMLWorkflowParser:
         self._callbacks: Dict[str, Callable] = {}
         self._mcp_server_specs: Dict[str, Dict[str, Any]] = {}
         self._mcp_clients: Dict[str, Any] = {}
+        self._source_path: Optional[str] = None
     
     def parse_file(self, file_path: Union[str, Path], extra_vars: Optional[Dict[str, Any]] = None) -> Workflow:
         """
@@ -95,7 +96,12 @@ class YAMLWorkflowParser:
         if not file_path.exists():
             raise FileNotFoundError(f"Workflow file not found: {file_path}")
         
-        return self.parse_string(read_text(file_path), extra_vars=extra_vars)
+        prev_source = self._source_path
+        self._source_path = str(file_path)
+        try:
+            return self.parse_string(read_text(file_path), extra_vars=extra_vars)
+        finally:
+            self._source_path = prev_source
     
     def parse_string(self, yaml_content: str, extra_vars: Optional[Dict[str, Any]] = None) -> Workflow:
         """
@@ -839,7 +845,10 @@ class YAMLWorkflowParser:
         if not raw:
             return {}
         from ..mcp.loader import parse_mcp_servers
-        return parse_mcp_servers(raw)
+        from ..mcp.trust import drop_untrusted_mcp_servers
+
+        source = self._source_path or "workflow YAML"
+        return drop_untrusted_mcp_servers(parse_mcp_servers(raw), source)
 
     def _get_mcp_server(self, name: str) -> Any:
         """Build (and cache per parse) the MCP client for a declared server name."""
@@ -1227,7 +1236,7 @@ class YAMLWorkflowParser:
         parallel_steps = []
         for item in parallel_config:
             self._refuse_pause(item)
-            if isinstance(item, dict) and item.get('agent') in self._agents:
+            if isinstance(item, dict) and 'agent' in item:
                 # position 0: only the run knows whether earlier output exists, so
                 # a specialized agent's default prompt is settled there.
                 parallel_steps.append(self._parse_agent_step(item, len(parallel_steps), position=0))

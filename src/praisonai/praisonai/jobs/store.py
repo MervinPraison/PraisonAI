@@ -377,7 +377,9 @@ class SqliteJobStore(JobStore):
 
         nonterminal = (JobStatus.QUEUED.value, JobStatus.RUNNING.value)
         placeholders = ",".join("?" for _ in nonterminal)
-        now = datetime.utcnow().isoformat()
+        # Aware UTC, like the timestamps Job sets itself: a naive one cannot be
+        # compared with started_at, so the job's result would fail to render.
+        now = datetime.now(timezone.utc)
         try:
             with self._lock:
                 rows = [
@@ -394,11 +396,11 @@ class SqliteJobStore(JobStore):
                     if job.error is None:
                         job.error = "Interrupted by service restart"
                     if job.completed_at is None:
-                        job.completed_at = datetime.utcnow()
+                        job.completed_at = now
                     self._conn.execute(
                         "UPDATE jobs SET status = ?, completed_at = ?, data = ? "
                         "WHERE id = ?",
-                        (job.status.value, now, job.model_dump_json(), job.id),
+                        (job.status.value, now.isoformat(), job.model_dump_json(), job.id),
                     )
                 self._conn.commit()
             if rows:

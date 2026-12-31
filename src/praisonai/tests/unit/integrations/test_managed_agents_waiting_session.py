@@ -124,3 +124,39 @@ def test_an_async_confirmation_function_does_not_run_the_tool(how, caplog):
     ], on_tool_confirmation=confirm)
     assert [event["result"] for event in sent] == ["deny"]
     assert "must be a plain function" in caplog.text
+
+
+@both
+def test_async_custom_tool_is_awaited(how):
+    async def tool(name, tool_input):
+        await asyncio.sleep(0)
+        return f"{name} {tool_input['to']} ok"
+
+    _, sent = _run(how, [
+        _tool("agent.custom_tool_use"), _idle("requires_action", "tool_1"), _idle("end_turn"),
+    ], on_custom_tool=tool)
+    assert sent[0]["content"] == [{"type": "text", "text": "deploy prod ok"}]
+
+
+@both
+def test_error_of_an_async_custom_tool_reaches_the_model(how):
+    async def tool(name, tool_input):
+        raise RuntimeError("boom")
+
+    _, sent = _run(how, [
+        _tool("agent.custom_tool_use"), _idle("requires_action", "tool_1"), _idle("end_turn"),
+    ], on_custom_tool=tool)
+    assert sent[0]["content"] == [{"type": "text", "text": "Error: boom"}]
+
+
+def test_async_custom_tool_from_a_running_loop():
+    async def tool(name, tool_input):
+        return "ok"
+
+    async def main():
+        return _run("execute", [
+            _tool("agent.custom_tool_use"), _idle("requires_action", "tool_1"), _idle("end_turn"),
+        ], on_custom_tool=tool)
+
+    _, sent = asyncio.run(main())
+    assert sent[0]["content"] == [{"type": "text", "text": "ok"}]

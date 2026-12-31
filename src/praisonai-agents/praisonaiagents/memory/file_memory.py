@@ -1795,6 +1795,9 @@ Context to summarize:
 
 Summary:"""
                 summary = llm_func(prompt)
+                # A persisted "[Session Summary]" prefix alone cannot replace the source records.
+                if not isinstance(summary, str) or not summary.strip():
+                    return ""
             else:
                 # Simple concatenation if no LLM
                 summary = "Compressed context: " + " | ".join(content_list) + "..."

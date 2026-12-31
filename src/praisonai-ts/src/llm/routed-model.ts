@@ -80,7 +80,8 @@ export class RoutedModel {
 
   /** Models of the table whose vendor has a key here; all of them when there is none. */
   private usable(): string[] {
-    const all = this.router.models;
+    const auto = this.router.models.filter((model) => model.autoSelect !== false);
+    const all = auto.length > 0 ? auto : this.router.models;
     if (this.config.modelRouter || this.config.baseUrl) return all.map(({ name }) => name);
     const hasKey = (vendor: string) => vendor === 'deepseek'
       ? Boolean(getEnv('DEEPSEEK_API_KEY'))

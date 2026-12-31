@@ -254,6 +254,32 @@ def _step_agents(
     return [a for child in children or [] for a in _step_agents(child, seen, include_composed=include_composed)]
 
 
+class _LoopTurns:
+    """The turns that loop items add to the agents of a Session.
+
+    Each item of a loop runs on a private history, so that it is not sent the
+    other items' text. A Session saves its agents' history, so theirs is put
+    back afterwards, in item order.
+    """
+
+    def __init__(self, agents):
+        self.agents = list({id(a): a for a in agents
+                            if getattr(a, "_owner_session_id", None) is not None}.values())
+        # The enclosing branch's clone, when this loop runs inside one.
+        self._known = {id(a): {id(m) for m in _branch_agent(a).chat_history} for a in self.agents}
+
+    def of_item(self) -> list:
+        """The current item's new messages; call this before its private history is left."""
+        return [(a, [m for m in _branch_agent(a).chat_history if id(m) not in self._known[id(a)]])
+                for a in self.agents]
+
+    @staticmethod
+    def keep(items) -> None:
+        for turns in items:
+            for agent, messages in turns:
+                _branch_agent(agent)._append_to_chat_history(*messages)
+
+
 def _enter_branch(shared_agents) -> "contextvars.Token":
     """Mark ``shared_agents`` for per-branch cloning in the current context."""
     clones = dict(_BRANCH_AGENTS.get() or {})
@@ -558,6 +584,32 @@ def _produced_nothing(step: Any, output: Any) -> bool:
         and not getattr(step, "handler", None)
         and (getattr(step, "agent", None) is not None or bool(getattr(step, "action", None)))
     )
+
+
+def _require_reply(turns: Any, agent: Any, reply: Any) -> Any:
+    """Return ``reply``, or raise why ``agent``'s turn has none, for ``WorkflowManager``.
+
+    The step is not run again: the agent did its own retries, and its tools may have run.
+    """
+    from ..agent.chat_mixin import _raise_if_failed
+    try:
+        if _raise_if_failed(turns, agent, reply) is not None:
+            return reply
+        error = RuntimeError(_NO_OUTPUT_ERROR)
+    except InterruptedError:
+        raise
+    except Exception as e:
+        error = RuntimeError(redact_outbound(str(e)) or type(e).__name__)
+        error.__cause__ = e
+    error.is_retryable = False
+    raise error
+
+
+def _manager_step_chat(agent: Any, prompt: Any, _method: str = "chat") -> Any:
+    """``agent.chat(...)`` for a ``WorkflowManager`` step; a turn without a reply raises."""
+    from ..agent.chat_mixin import _record_turns
+    with _record_turns() as turns:
+        return _require_reply(turns, agent, getattr(agent, _method)(prompt))
 
 
 # Agents run through their own method (speech, generate, extract, research), not
@@ -2022,7 +2074,13 @@ class AgentFlow:
         try:
             from ..trace.context_events import _workflow_scope
             _process = "hierarchical" if self.process == "hierarchical" else "flow"
-            with _workflow_scope("flow", self.name, _process, graph_fn=self._replay_graph) as _run:
+            from ..agent.agent import _run_histories
+            histories = self.__dict__.setdefault("_histories_of_last_run", {})
+
+            def find_agents():
+                return [] if histories is None else _step_agents(self.steps, include_composed=True)
+            with _workflow_scope("flow", self.name, _process, graph_fn=self._replay_graph) as _run, \
+                    _run_histories(find_agents, histories):
                 if self.tools_run_on is None:
                     result = self._run_impl(input, llm, verbose, stream)
                 else:
@@ -4935,6 +4993,8 @@ CONCISE SUMMARY:"""
             from ..trace.context_events import copy_context_to_callable, get_context_emitter
             
             failed_before = self._has_failed(all_variables)
+            loop_turns = _LoopTurns(_step_agents(steps_to_run))
+            item_turns: Dict[int, list] = {}
 
             def execute_item(idx_item_tuple, opt_prev=optimized_previous):
                 """Execute step(s) for a single item in thread."""
@@ -5008,6 +5068,7 @@ CONCISE SUMMARY:"""
                     }
                     return idx, final_result
                 finally:
+                    item_turns[idx] = loop_turns.of_item()
                     _BRANCH_AGENTS.reset(token)
                     emitter.clear_branch()
             
@@ -5039,6 +5100,7 @@ CONCISE SUMMARY:"""
                 
                 # Sort by index to maintain order
                 indexed_results.sort(key=lambda x: x[0])
+                loop_turns.keep(item_turns[idx] for idx in sorted(item_turns))
                 
                 stop_causes = []  # per stopped item: was it only a missing output?
                 iteration_deltas = []  # [(iteration_idx, {var: value}), ...] in item order
@@ -5098,6 +5160,8 @@ CONCISE SUMMARY:"""
                 from ..agent.agent import _agents_with_private_history, _isolate_agent_histories
 
                 loop_agents = _agents_with_private_history(loop_agents)
+            loop_turns = _LoopTurns(loop_agents)
+            item_turns = []
             try:
                 for idx, item in enumerate(items):
                     # Add current item (and loop_index / item.<key>) to variables
@@ -5129,22 +5193,25 @@ CONCISE SUMMARY:"""
                         if loop_agents else nullcontext()
                     )
                     with history_scope:
-                        for step_idx, step in enumerate(steps_to_run):
-                            step_result = self._execute_single_step_internal(
-                                step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
-                            )
-                            iteration_output = step_result.get("output")
-                            # The step writes into the dict it receives. Guard against self-update.
-                            step_vars = step_result.get("variables")
-                            if step_vars and step_vars is not all_variables:
-                                all_variables.update(step_vars)
-                            if step_result.get("failed"):
-                                loop_failed = True
-                                iteration_failure = step_result
-                            if step_result.get("stop"):
-                                iteration_stopped = True
-                                iteration_no_output = step_result.get("no_output_stop", False)
-                                break
+                        try:
+                            for step_idx, step in enumerate(steps_to_run):
+                                step_result = self._execute_single_step_internal(
+                                    step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
+                                )
+                                iteration_output = step_result.get("output")
+                                # The step writes into the dict it receives. Guard against self-update.
+                                step_vars = step_result.get("variables")
+                                if step_vars and step_vars is not all_variables:
+                                    all_variables.update(step_vars)
+                                if step_result.get("failed"):
+                                    loop_failed = True
+                                    iteration_failure = step_result
+                                if step_result.get("stop"):
+                                    iteration_stopped = True
+                                    iteration_no_output = step_result.get("no_output_stop", False)
+                                    break
+                        finally:
+                            item_turns.append(loop_turns.of_item())
                     results.append(_nested_record(f"loop_{idx}", iteration_output, iteration_failure))
                     outputs.append(iteration_output)
                     previous_output = iteration_output
@@ -5156,6 +5223,7 @@ CONCISE SUMMARY:"""
                         no_output_stop = iteration_no_output
                         break
             finally:
+                loop_turns.keep(item_turns)
                 self._restore_loop_scope(
                     all_variables, control_saved, control_introduced, preexisting_writes
                 )
@@ -5830,6 +5898,7 @@ CONCISE SUMMARY:"""
         }
         run_copy._parent_missing_outputs = self._missing_outputs(all_variables)
         run_copy._parent_failed_outputs = self._failed_outputs()
+        run_copy._histories_of_last_run = None  # Its agents are part of this run
         result = run_copy.run(
             input=recipe_input or "", llm=model, verbose=verbose, stream=stream
         )
@@ -6776,12 +6845,14 @@ class WorkflowManager:
                     **(checkpoint_data.get("variables") or {}),
                     **(variables or {}),
                 }
-                start_step = checkpoint_data.get("completed_steps", 0)
-                # Checkpoints written by older versions counted a failed
-                # on_error="stop" step as completed. Rewind so it is re-run and
-                # drop its stale failure from the restored results.
+                next_step = checkpoint_data.get("next_step")
+                start_step = checkpoint_data.get("completed_steps", 0) if next_step is None else next_step
+                # Checkpoints written by older versions name no next step, and
+                # counted a failed on_error="stop" step as completed. Rewind so it
+                # is re-run and drop its stale failure from the restored results.
                 if (
-                    results
+                    next_step is None
+                    and results
                     and 0 < start_step <= len(workflow.steps)
                     and results[-1].get("status") == "failed"
                 ):
@@ -6817,6 +6888,8 @@ class WorkflowManager:
             "results": state["results"],
             "variables": state["all_variables"],
         }
+        if state.get("error"):
+            result["error"] = state["error"]
         # Surface resume provenance so a resumed run is visible after the fact.
         if state.get("resumed_from_step") is not None:
             result["resumed_from_step"] = state["resumed_from_step"]
@@ -6853,6 +6926,22 @@ class WorkflowManager:
         current_step_idx = state["start_step"]
         max_iterations = len(workflow.steps) * 10  # Prevent infinite loops
         iteration = 0
+
+        def save(next_step: int, done: bool = True) -> None:
+            """Checkpoint after step ``i``, once it is known which step runs next.
+
+            A step that is not ``done`` runs again on resume, so its result is left out.
+            """
+            if checkpoint:
+                self._save_checkpoint(
+                    name=checkpoint,
+                    workflow_name=workflow_name,
+                    completed_steps=i + 1 if done else i,
+                    results=results if done else results[:-1],
+                    variables=all_variables,
+                    definition_fingerprint=state.get("definition_fingerprint"),
+                    next_step=next_step,
+                )
 
         while current_step_idx < len(workflow.steps) and iteration < max_iterations:
             iteration += 1
@@ -6897,6 +6986,7 @@ class WorkflowManager:
 
                         if not step_result["success"] and step.on_error == "stop":
                             state["success"] = False
+                            state["error"] = step_result.get("error") or f"step '{step.name}' failed"
                             loop_stopped = True
                             break
 
@@ -6917,21 +7007,13 @@ class WorkflowManager:
                 # A stop-on-error inside the loop aborts the whole workflow,
                 # not just the inner item iteration.
                 if loop_stopped:
+                    save(i, done=False)
                     break
 
                 # Persist checkpoint after a completed loop step so resume does
                 # not re-run every loop item (parity with single-step saves).
-                if checkpoint:
-                    self._save_checkpoint(
-                        name=checkpoint,
-                        workflow_name=workflow_name,
-                        completed_steps=i + 1,
-                        results=results,
-                        variables=all_variables,
-                        definition_fingerprint=state.get("definition_fingerprint")
-                    )
-
                 current_step_idx += 1
+                save(current_step_idx)
                 continue
 
             # Callback before step
@@ -6963,25 +7045,17 @@ class WorkflowManager:
                 self._log(f"Workflow stopped early at step '{step.name}'")
                 break
 
-            if checkpoint:
-                # Save even on the first failure so resume can retry it.
-                retry_step = not step_result["success"] and step.on_error == "stop"
-                self._save_checkpoint(
-                    name=checkpoint,
-                    workflow_name=workflow_name,
-                    completed_steps=i if retry_step else i + 1,
-                    results=results[:-1] if retry_step else results,
-                    variables=all_variables,
-                    definition_fingerprint=state.get("definition_fingerprint")
-                )
-
             # Handle failure
             if not step_result["success"]:
                 if step.on_error == "stop":
                     state["success"] = False
+                    state["error"] = step_result.get("error") or f"step '{step.name}' failed"
+                    # Save even on the first failure so resume can retry it.
+                    save(i, done=False)
                     break
                 elif step.on_error == "continue":
                     current_step_idx += 1
+                    save(current_step_idx)
                     continue
 
             # Handle branching
@@ -6998,6 +7072,7 @@ class WorkflowManager:
                 target = step.get_next_task(when_context)
                 if target and target in step_lookup:
                     current_step_idx, _ = step_lookup[target]
+                    save(current_step_idx)
                     continue
 
             if branch_condition and step_result["output"]:
@@ -7018,6 +7093,11 @@ class WorkflowManager:
                 current_step_idx = next_step_idx
             else:
                 current_step_idx += 1
+            save(current_step_idx)
+        else:  # not reached by a break
+            if current_step_idx < len(workflow.steps):
+                state["success"] = False
+                state["error"] = f"stopped after {max_iterations} steps without reaching the end"
 
     def _prepare_step_context(
         self,
@@ -7227,13 +7307,13 @@ class WorkflowManager:
             if step_agent:
                 if planning and hasattr(step_agent, 'start'):
                     def agent_executor(prompt, agent=step_agent):
-                        return _step_chat(agent, prompt, _method="start")
+                        return _manager_step_chat(agent, prompt, _method="start")
                     step_executor = agent_executor
                 else:
                     def agent_executor(prompt, agent=step_agent):
-                        return _step_chat(agent, prompt)
+                        return _manager_step_chat(agent, prompt)
                     step_executor = agent_executor
-        
+
         if step_executor is None:
             return {
                 "success": False,
@@ -7263,10 +7343,12 @@ class WorkflowManager:
                 break
             except Exception as e:
                 error = str(e)
+                if not getattr(e, "is_retryable", True):  # as in AgentFlow
+                    break
                 retries += 1
                 if retries <= step.max_retries:
                     self._log(f"Step '{step.name}' failed, retrying ({retries}/{step.max_retries})")
-        
+
         # Shared finalize: variable propagation + on_result callback + return dict
         return self._finalize_step_result(
             step, output, step_success, error, all_variables, results, on_result
@@ -7432,18 +7514,19 @@ class WorkflowManager:
             if step_agent:
                 # Prefer a genuinely async chat method when available
                 if hasattr(step_agent, 'achat') and asyncio.iscoroutinefunction(getattr(step_agent, 'achat', None)):
-                    from ..agent.chat_mixin import _achat_or_raise_if_cut
+                    from ..agent.chat_mixin import _record_turns
 
                     async def async_agent_executor(prompt, agent=step_agent):
-                        return await _achat_or_raise_if_cut(agent, prompt)
+                        with _record_turns() as turns:
+                            return _require_reply(turns, agent, await agent.achat(prompt))
                     step_executor = async_agent_executor
                 elif planning and hasattr(step_agent, 'start'):
                     def agent_executor(prompt, agent=step_agent):
-                        return _step_chat(agent, prompt, _method="start")
+                        return _manager_step_chat(agent, prompt, _method="start")
                     step_executor = agent_executor
                 else:
                     def agent_executor(prompt, agent=step_agent):
-                        return _step_chat(agent, prompt)
+                        return _manager_step_chat(agent, prompt)
                     step_executor = agent_executor
 
         if step_executor is None:
@@ -7482,6 +7565,8 @@ class WorkflowManager:
                 break
             except Exception as e:
                 error = str(e)
+                if not getattr(e, "is_retryable", True):  # as in AgentFlow
+                    break
                 retries += 1
                 if retries <= step.max_retries:
                     self._log(f"Step '{step.name}' failed, retrying ({retries}/{step.max_retries})")
@@ -7678,7 +7763,8 @@ class WorkflowManager:
         completed_steps: int,
         results: List[Dict[str, Any]],
         variables: Dict[str, Any],
-        definition_fingerprint: Optional[str] = None
+        definition_fingerprint: Optional[str] = None,
+        next_step: Optional[int] = None
     ) -> str:
         """
         Save workflow checkpoint for later resumption.
@@ -7691,7 +7777,9 @@ class WorkflowManager:
             variables: Current variable state
             definition_fingerprint: Stable hash of the workflow definition,
                 compared on resume to refuse a stale step index after edits
-            
+            next_step: Index of the step that a resumed run starts at, which a
+                branch can set. Default: the one after the completed steps
+
         Returns:
             Path to checkpoint file
         """
@@ -7704,6 +7792,7 @@ class WorkflowManager:
             "name": name,
             "workflow_name": workflow_name,
             "completed_steps": completed_steps,
+            "next_step": next_step,
             "results": results,
             "variables": variables,
             "definition_fingerprint": definition_fingerprint,

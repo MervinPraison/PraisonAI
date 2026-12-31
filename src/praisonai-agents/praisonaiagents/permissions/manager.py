@@ -679,7 +679,7 @@ class PermissionManager:
             with open(path, "r") as f:
                 data = json.load(f)
             self._validate_rule_payload(data)
-            self._rules = [PermissionRule.from_dict(r) for r in data]
+            self._rules = sorted((PermissionRule.from_dict(r) for r in data), key=lambda r: r.priority, reverse=True)
             self._loaded_order = {r.id: i for i, r in enumerate(self._rules)}
             self._rules_unavailable = False
         except FileNotFoundError:
@@ -2576,7 +2576,7 @@ class PermissionManager:
             except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as e:
                 logger.error("Refusing to import invalid permission rules: %s", e)
                 return
-            self._rules = imported
+            self._rules = sorted(imported, key=lambda r: r.priority, reverse=True)
             self._replaced_rules.clear()
             self._approvals = [PersistentApproval.from_dict(a) for a in data.get("approvals", [])]
             self._rules_unavailable = unavailable

@@ -803,6 +803,7 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
             tool_config_kwargs["retry_policy"] = RetryPolicy(
                 max_attempts=max(1, retry_attempts),
                 initial_delay_ms=retry_delay,
+                max_delay_ms=max(30000, retry_delay),  # a delay above the default limit is asked for
                 backoff_factor=retry_backoff,
                 retry_on=retry_on
             )

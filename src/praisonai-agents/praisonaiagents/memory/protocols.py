@@ -266,6 +266,15 @@ class DeletableMemoryProtocol(MemoryProtocol, Protocol):
 
 
 @runtime_checkable
+class SessionDeletableMemoryProtocol(Protocol):
+    """Optional: a store that sessions share and that can delete those of one session."""
+
+    def delete_session_memories(self, session_id: str, tier: str) -> int:
+        """Delete the ``tier`` ("short" or "long") records whose metadata names ``session_id``; return how many."""
+        ...
+
+
+@runtime_checkable
 class AsyncDeletableMemoryProtocol(Protocol):
     """
     Async Protocol for memory deletion operations.
@@ -655,6 +664,7 @@ __all__ = [
     'MemoryProtocol',
     'ResettableMemoryProtocol',
     'DeletableMemoryProtocol',
+    'SessionDeletableMemoryProtocol',
     'AsyncDeletableMemoryProtocol',
     'AsyncMemoryProtocol',
     'EntityMemoryProtocol',

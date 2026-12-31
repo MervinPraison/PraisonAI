@@ -56,11 +56,12 @@ class FlowDisplay:
                     agent = kwargs.get('agent_name', 'Unknown')
                     self._add_agent(agent)
                     
-            def on_tool_call(message=None, tool_name=None, **kwargs):
+            def on_tool_call(message=None, tool_name=None, success=True, **kwargs):
                 if not tool_name and "called function '" in (message or ""):
                     tool_name = message.split("'")[1]  # a caller that sends only the text
                 if self.tracking and tool_name:
-                    self._add_tool(kwargs.get('agent_name') or 'Unknown', tool_name)
+                    self._add_tool(kwargs.get('agent_name') or 'Unknown',
+                                   tool_name if success else f"{tool_name} (failed)")
                         
             register_display_callback('interaction', on_interaction)
             register_display_callback('tool_call', on_tool_call)

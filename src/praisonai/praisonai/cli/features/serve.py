@@ -201,9 +201,34 @@ def _install_api_key_middleware(
 
     from praisonai._api_auth import build_api_key_middleware
 
-    public = public_paths or {"/health", "/", "/.well-known/agent.json"}
+    public = public_paths or {"/health", "/", "/.well-known/agent.json", "/.well-known/agent-card.json"}
 
     app.add_middleware(build_api_key_middleware(api_key, public))
+
+
+def _a2a_card(request: Any, config: Dict[str, Any], port: int, api_key: Optional[str],
+              name: str, description: str) -> Dict[str, Any]:
+    """The A2A agent card of a server whose ``POST /a2a`` does not stream."""
+    from praisonaiagents.ui.a2a.types import (
+        AgentCapabilities, AgentCard, HTTPAuthSecurityScheme, SecurityScheme,
+    )
+    from praisonaiagents.ui.a2a.wire import card_to_wire
+
+    host = config.get("host", "localhost")
+    if host in ("0.0.0.0", "::"):  # listens everywhere: name the address the client used
+        url = f"{str(request.base_url).rstrip('/')}/a2a"
+    else:
+        url = f"http://{host}:{config.get('port', port)}/a2a"
+    return card_to_wire(AgentCard(
+        name=name,
+        description=description,
+        version="1.0.0",
+        url=url,
+        capabilities=AgentCapabilities(),
+        security_schemes={"bearer": SecurityScheme(http=HTTPAuthSecurityScheme(scheme="bearer"))}
+        if api_key else None,
+        security=[{"bearer": []}] if api_key else None,
+    ))
 
 
 def _require_key(host: str, api_key: Optional[str], command: str, setting: str) -> None:
@@ -996,7 +1021,7 @@ Launch PraisonAI servers with unified discovery support.
 
     def _create_a2a_app(self, config: Dict[str, Any]) -> Any:
         """Create FastAPI app for A2A server."""
-        from fastapi import FastAPI
+        from fastapi import FastAPI, Request
 
         from praisonai.endpoints.discovery import (
             create_discovery_document,
@@ -1027,23 +1052,10 @@ Launch PraisonAI servers with unified discovery support.
         # Agent card
         @app.get("/.well-known/agent-card.json")
         @app.get("/.well-known/agent.json")
-        async def agent_card():
+        async def agent_card(request: Request):
             """Return agent card for A2A discovery."""
-            from praisonaiagents.ui.a2a.types import (
-                AgentCapabilities, AgentCard, HTTPAuthSecurityScheme, SecurityScheme,
-            )
-            from praisonaiagents.ui.a2a.wire import card_to_wire
-
-            return card_to_wire(AgentCard(
-                name="PraisonAI Agent",
-                description="PraisonAI Agent via A2A protocol",
-                version="1.0.0",
-                url=f"http://{config.get('host', 'localhost')}:{config.get('port', 8082)}/a2a",
-                capabilities=AgentCapabilities(),  # POST /a2a does not stream
-                security_schemes={"bearer": SecurityScheme(http=HTTPAuthSecurityScheme(scheme="bearer"))}
-                if api_key else None,
-                security=[{"bearer": []}] if api_key else None,
-            ))
+            return _a2a_card(request, config, 8082, api_key, "PraisonAI Agent",
+                             "PraisonAI Agent via A2A protocol")
         
         @app.get("/status")
         async def status():
@@ -1322,19 +1334,17 @@ Launch PraisonAI servers with unified discovery support.
                 "discovery": "/__praisonai__/discovery",
             }
 
+        @app.get("/.well-known/agent-card.json")
         @app.get("/.well-known/agent.json")
-        async def agent_card():
-            card = {
+        async def agent_card(request: Request):
+            if "a2a" in providers:
+                return _a2a_card(request, config, self.DEFAULT_PORT, config.get("api_key"),
+                                 "PraisonAI Unified", "PraisonAI Unified Server")
+            return {
                 "name": "PraisonAI Unified",
                 "description": "PraisonAI Unified Server",
                 "version": "1.0.0",
             }
-            if "a2a" in providers:
-                card["url"] = (
-                    f"http://{config.get('host', 'localhost')}:"
-                    f"{config.get('port', self.DEFAULT_PORT)}/a2a"
-                )
-            return card
 
         _install_api_key_middleware(app, config.get("api_key"))
         

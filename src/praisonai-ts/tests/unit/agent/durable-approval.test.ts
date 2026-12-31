@@ -478,7 +478,10 @@ describe('an agent of another agent', () => {
     // The first agent does not live to hear of it.
     const write = jest.spyOn(RunJournal.prototype, 'append');
     write.mockImplementation(async function (this: RunJournal, events, added) {
-      if (JSON.stringify(events).includes('503')) throw new Error('killed');
+      const list = Array.isArray(events) ? events : [events];
+      if (list.some((event) => event.kind === 'tool_result' && event.payload.ok === false && String(event.payload.result ?? '').includes('503'))) {
+        throw new Error('killed');
+      }
       return original.call(this, events, added);
     });
     const agent = boss([call('b1', 'payer', { input: 'Pay it' })], child);

@@ -10,7 +10,8 @@ Adapted to Python with PraisonAI's protocol-driven, zero-dep philosophy.
 Zero Performance Impact:
 - Disabled by default (enabled=False)
 - Uses stdlib only: hashlib, json
-- History is per turn or autonomous run, per agent outside a turn (no global mutable state)
+- History is per turn or autonomous run; outside a turn it is per agent
+  and clear_history() resets it (no global mutable state)
 
 Usage:
     from praisonaiagents.agent.loop_detection import (
@@ -314,7 +315,9 @@ def detect_tool_loop(
         args: Arguments for this call
         config: Loop detection configuration
         call_recorded: Whether this call is already the last entry in history.
-            Pass False when detecting before record_tool_call.
+            Pass False when detecting before record_tool_call; the verdict is
+            then computed on the window recording would leave, evictions
+            included, without mutating history.
 
     Returns:
         LoopDetectionResult with stuck=False (safe) or stuck=True (warning/critical)
@@ -323,6 +326,19 @@ def detect_tool_loop(
         return _NOT_STUCK
 
     args_hash = hash_tool_call(tool_name, args)
+    if not call_recorded:
+        # Detect on the window as recording would leave it (the plugin
+        # detects before recording; the agent paths detect after): the
+        # current call appended, oldest entries evicted past history_size.
+        # Every detector then sees exactly what the record-then-detect
+        # paths see, instead of counting an entry recording would evict
+        # from a full window. The caller's history is left untouched.
+        history = [
+            *history,
+            ToolCallRecord(tool_name=tool_name, args_hash=args_hash),
+        ]
+        if len(history) > config.history_size:
+            del history[: len(history) - config.history_size]
     detectors = config.detectors or {}
     warn = config.warn_threshold
     critical = config.critical_threshold
@@ -363,10 +379,7 @@ def detect_tool_loop(
 
     # --- ping_pong detector ---
     if detectors.get("ping_pong", True):
-        pp_history = history if call_recorded else [
-            *history, ToolCallRecord(tool_name=tool_name, args_hash=args_hash)
-        ]
-        pp_count = _ping_pong_streak(pp_history, args_hash)
+        pp_count = _ping_pong_streak(history, args_hash)
         if pp_count >= critical:
             msg = (
                 f"CRITICAL: Ping-pong loop detected ({pp_count} alternating calls). "

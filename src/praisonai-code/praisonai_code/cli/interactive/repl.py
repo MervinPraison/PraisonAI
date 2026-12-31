@@ -510,7 +510,8 @@ class InteractiveREPL:
             })
             
             # Execute
-            response = agent.start(prompt)
+            from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+            response = chat_or_raise_if_cut(agent, prompt, _method="start")
 
             # Model call succeeded: the attached context has been consumed.
             if attached_context:
@@ -617,10 +618,12 @@ class InteractiveREPL:
             # Force non-streaming: in a TTY ``start()`` auto-streams and returns
             # a generator, which would otherwise be str()'d into a repr rather
             # than the answer. Fall back for agents that take no kwargs.
+            from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+
             try:
-                response = agent.start(prompt, stream=False)
+                response = chat_or_raise_if_cut(agent, prompt, _method="start", stream=False)
             except TypeError:
-                response = agent.start(prompt)
+                response = chat_or_raise_if_cut(agent, prompt, _method="start")
             # Defensively materialize any generator that still slips through.
             if hasattr(response, "__iter__") and not isinstance(response, (str, bytes)):
                 response = "".join(str(chunk) for chunk in response)

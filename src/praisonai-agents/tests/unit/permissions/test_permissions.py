@@ -953,6 +953,31 @@ class TestPermissionManagerRulesUnavailable:
         assert manager.to_dict() == before
 
 
+class TestRulePriorityOrder:
+    """Saved and imported rules follow their priority, as rules added in code do."""
+
+    RULES = [
+        {"id": "low", "pattern": "bash:*", "action": "allow", "priority": 1},
+        {"id": "first", "pattern": "bash:rm *", "action": "deny", "priority": 10},
+        {"id": "second", "pattern": "bash:*", "action": "ask", "priority": 10},
+    ]
+
+    def _check(self, manager):
+        # The higher priority comes first, and equal ones keep their order.
+        assert [r.id for r in manager.get_rules()] == ["first", "second", "low"]
+        assert manager.check("bash:rm x").action == PermissionAction.DENY
+        assert manager.check("bash:ls").action == PermissionAction.ASK
+
+    def test_rules_file(self, tmp_path):
+        (tmp_path / "rules.json").write_text(json.dumps(self.RULES))
+        self._check(PermissionManager(storage_dir=str(tmp_path)))
+
+    def test_from_dict(self, tmp_path):
+        manager = PermissionManager(storage_dir=str(tmp_path))
+        manager.from_dict({"rules": self.RULES})
+        self._check(manager)
+
+
 class TestShellCwdWorkspaceBoundary:
     """Regression tests for #7943: execute_command cwd cannot escape workspace."""
 

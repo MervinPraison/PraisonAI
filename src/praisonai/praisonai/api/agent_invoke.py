@@ -858,7 +858,11 @@ if FASTAPI_AVAILABLE and APIRouter is not None:
             else:
                 info["instructions"] = instructions
         if hasattr(agent, 'tools') and agent.tools:
-            info["tools"] = [getattr(tool, 'name', str(tool)) for tool in agent.tools[:5]]  # First 5 tools
+            # A plain function tool has __name__, not name.
+            info["tools"] = [
+                getattr(tool, 'name', None) or getattr(tool, '__name__', None) or str(tool)
+                for tool in agent.tools[:5]
+            ]  # First 5 tools
             if len(agent.tools) > 5:
                 info["tools"].append(f"... and {len(agent.tools) - 5} more")
         

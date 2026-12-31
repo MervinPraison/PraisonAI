@@ -24,6 +24,8 @@ export interface ModelProfile {
   contextWindow: number;
   /** Default: true */
   supportsTools?: boolean;
+  /** False keeps a retiring model known (cost, profile, explicit `allowedModels`) without auto-selecting it. Default: true */
+  autoSelect?: boolean;
 }
 
 export interface ModelRouterOptions {
@@ -56,13 +58,13 @@ const VISION = ['text', 'vision', 'function-calling'];
 /** Prices and limits of December 2026. Pass your own `models` for others. */
 export const DEFAULT_MODEL_PROFILES: readonly ModelProfile[] = [
   { name: 'gpt-6-luna', provider: 'openai', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.0003, strengths: ['speed', 'cost-effective', 'multimodal', 'basic-reasoning'], capabilities: VISION, contextWindow: 1000000 },
-  { name: 'gpt-4o-mini', provider: 'openai', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.000375, strengths: ['speed', 'cost-effective', 'basic-reasoning'], capabilities: TOOLS, contextWindow: 128000 },
+  // OpenAI switches off gpt-4o and gpt-4o-mini on 14 January 2027.
+  { name: 'gpt-4o-mini', provider: 'openai', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.000375, strengths: ['speed', 'cost-effective', 'basic-reasoning'], capabilities: TOOLS, contextWindow: 128000, autoSelect: false },
   { name: 'gemini/gemini-3.5-flash-lite', provider: 'google', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.0014, strengths: ['speed', 'cost-effective', 'multimodal'], capabilities: VISION, contextWindow: 1048576 },
   { name: 'claude-haiku-4-5-20251001', provider: 'anthropic', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.003, strengths: ['speed', 'instruction-following'], capabilities: TOOLS, contextWindow: 200000 },
   { name: 'gpt-6.2-sol', provider: 'openai', complexityRange: [MODERATE, COMPLEX], costPer1kTokens: 0.006, strengths: ['reasoning', 'code-generation', 'general-purpose'], capabilities: VISION, contextWindow: 1050000 },
   { name: 'gpt-6-sol', provider: 'openai', complexityRange: [MODERATE, COMPLEX], costPer1kTokens: 0.006, strengths: ['reasoning', 'code-generation', 'general-purpose'], capabilities: VISION, contextWindow: 1050000 },
-  // OpenAI switches off gpt-4o and gpt-4o-mini on 14 January 2027.
-  { name: 'gpt-4o', provider: 'openai', complexityRange: [MODERATE, COMPLEX], costPer1kTokens: 0.00625, strengths: ['reasoning', 'code-generation', 'general-purpose'], capabilities: VISION, contextWindow: 128000 },
+  { name: 'gpt-4o', provider: 'openai', complexityRange: [MODERATE, COMPLEX], costPer1kTokens: 0.00625, strengths: ['reasoning', 'code-generation', 'general-purpose'], capabilities: VISION, contextWindow: 128000, autoSelect: false },
   { name: 'claude-sonnet-5-5', provider: 'anthropic', complexityRange: [MODERATE, VERY_COMPLEX], costPer1kTokens: 0.006, strengths: ['reasoning', 'code-generation', 'analysis', 'writing'], capabilities: VISION, contextWindow: 1000000 },
   { name: 'gemini/gemini-3.8-flash', provider: 'google', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.00225, strengths: ['reasoning', 'long-context', 'multimodal'], capabilities: VISION, contextWindow: 1048576 },
   { name: 'claude-opus-5-5', provider: 'anthropic', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.012, strengths: ['deep-reasoning', 'complex-analysis', 'creative-writing'], capabilities: VISION, contextWindow: 1000000 },
@@ -110,7 +112,7 @@ export class ModelRouter {
     const complexity = this.analyzeTaskComplexity(task, toolsRequired, contextSize);
     const pool = allowedModels
       ? [...new Set(allowedModels)].map((name) => this.getModelInfo(name)).filter((each) => each !== undefined)
-      : [...this.models];
+      : this.models.filter((model) => model.autoSelect !== false);
     const able = pool.filter((model) =>
       requiredCapabilities.every((each) => model.capabilities.includes(each)) &&
       (toolsRequired.length === 0 || model.supportsTools !== false) &&

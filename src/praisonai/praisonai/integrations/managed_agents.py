@@ -854,13 +854,32 @@ class AnthropicManagedAgent(ManagedBackendBase):
             or getattr(event, "needs_confirmation", None) is True
         ):
             confirm = self.on_tool_confirmation
-            answer = confirm and confirm({"name": name, "input": tool_input, "tool_use_id": tool_use_id})
-            if inspect.isawaitable(answer):
-                logger.warning("[managed] on_tool_confirmation must be a plain function, not async; denied %r", name)
-                if inspect.iscoroutine(answer):
-                    answer.close()
-                answer = False
-            approved = bool(answer)
+            approved = False
+            if confirm:
+                try:
+                    answer = confirm({"name": name, "input": tool_input, "tool_use_id": tool_use_id})
+                except Exception as exc:
+                    logger.warning(
+                        "[managed] Denied the tool %r: on_tool_confirmation failed: %s",
+                        name, exc,
+                    )
+                    answer = False
+                else:
+                    if inspect.isawaitable(answer):
+                        logger.warning(
+                            "[managed] on_tool_confirmation must be a plain function, not async; denied %r",
+                            name,
+                        )
+                        if inspect.iscoroutine(answer):
+                            answer.close()
+                        answer = False
+                    elif not isinstance(answer, bool):
+                        logger.warning(
+                            "[managed] Denied the tool %r: on_tool_confirmation must return "
+                            "True or False, not %s",
+                            name, type(answer).__name__,
+                        )
+                approved = answer is True
             reply = {
                 "type": "user.tool_confirmation",
                 "tool_use_id": tool_use_id,
@@ -879,6 +898,9 @@ class AnthropicManagedAgent(ManagedBackendBase):
             if self.on_custom_tool:
                 try:
                     result = self.on_custom_tool(name, tool_input)
+                    if inspect.iscoroutine(result):
+                        from praisonaiagents.utils.async_bridge import run_coroutine_from_any_context
+                        result = run_coroutine_from_any_context(result, timeout=None)
                 except Exception as exc:
                     result = f"Error: {exc}"
                     logger.warning("[managed] custom tool error: %s", exc)
@@ -891,7 +913,7 @@ class AnthropicManagedAgent(ManagedBackendBase):
         if not replies:
             return set()
         client.beta.sessions.events.send(session_id, events=replies)
-        return {tool_use_id}
+        return {tool_use_id} if tool_use_id else set()
 
     @staticmethod
     def _turn_is_over(event, answered: Set[str]) -> bool:
@@ -968,7 +990,8 @@ class AnthropicManagedAgent(ManagedBackendBase):
                     emitter.tool_call_start(agent_name, name, tool_input)
                     tool_start_times[tool_id] = time.time()
 
-                answered |= self._answer_tool_event(client, session_id, event)
+                if not tool_id or tool_id not in answered:
+                    answered |= self._answer_tool_event(client, session_id, event)
 
                 # Emit synthetic tool_call_end since Anthropic doesn't provide a direct end event
                 # We emit this immediately after the tool_use event for now
@@ -979,8 +1002,10 @@ class AnthropicManagedAgent(ManagedBackendBase):
                     del tool_start_times[tool_id]
 
             elif etype == "agent.custom_tool_use":
+                tool_id = getattr(event, "id", "")
                 logger.debug("[managed] custom_tool_use: %s", getattr(event, "name", "custom_tool"))
-                answered |= self._answer_tool_event(client, session_id, event)
+                if not tool_id or tool_id not in answered:
+                    answered |= self._answer_tool_event(client, session_id, event)
 
             elif self._turn_is_over(event, answered):
                 break
@@ -1100,7 +1125,9 @@ class AnthropicManagedAgent(ManagedBackendBase):
                         if text:
                             yield text
                 elif etype in ("agent.tool_use", "agent.mcp_tool_use", "agent.custom_tool_use"):
-                    answered |= self._answer_tool_event(client, session_id, event)
+                    tool_id = getattr(event, "id", "")
+                    if not tool_id or tool_id not in answered:
+                        answered |= self._answer_tool_event(client, session_id, event)
                 elif self._turn_is_over(event, answered):
                     return
 

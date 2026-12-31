@@ -28,12 +28,13 @@ def register_agent_tools() -> None:
         """
         try:
             from praisonaiagents import Agent
+            from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
             
             agent = Agent(
                 instructions="You are a helpful assistant.",
                 llm=model,
             )
-            result = agent.chat(message)
+            result = chat_or_raise_if_cut(agent, message)
             return str(result)
         except ImportError:
             return "Error: praisonaiagents not installed"
@@ -48,12 +49,13 @@ def register_agent_tools() -> None:
         """Run a task with a PraisonAI assistant (server-owned persona)."""
         try:
             from praisonaiagents import Agent
+            from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
             
             agent = Agent(
                 instructions="You are a helpful assistant.",
                 llm=model,
             )
-            result = agent.start(task)
+            result = chat_or_raise_if_cut(agent, task, _method="start")
             return str(result)
         except ImportError:
             return "Error: praisonaiagents not installed"
@@ -118,6 +120,7 @@ def register_agent_tools() -> None:
         """Run deep research on a topic."""
         try:
             from praisonaiagents import Agent
+            from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
             
             instructions = f"""You are a research agent. Conduct thorough research on the given topic.
             Research depth: {depth}
@@ -127,7 +130,8 @@ def register_agent_tools() -> None:
                 instructions=instructions,
                 llm="gpt-6-luna",
             )
-            result = agent.start(f"Research the following topic thoroughly: {topic}")
+            result = chat_or_raise_if_cut(
+                agent, f"Research the following topic thoroughly: {topic}", _method="start")
             return str(result)
         except ImportError:
             return "Error: praisonaiagents not installed"

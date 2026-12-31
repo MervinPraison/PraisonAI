@@ -31,7 +31,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Protocol, runtime_checkable
 
+from ..errors import PraisonAIError
+
 logger = logging.getLogger(__name__)
+
+
+class UnsupportedIdentityFormatError(ValueError, PraisonAIError):
+    """Raised when an identity file uses an unrecognised format version."""
 
 
 @dataclass(frozen=True)
@@ -130,19 +136,41 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
     Default path: ``$PRAISONAI_IDENTITY_PATH`` or ``~/.praisonai/identity.json``.
 
-    Storage format::
+    Storage format (version 2)::
 
         {
+          "version": 2,
           "links": {
-            "telegram::12345": "alice",
-            "discord::snowflake-1": "alice"
+            "[\\"telegram\\",\\"12345\\"]": "alice",
+            "[\\"discord\\",\\"snowflake-1\\"]": "alice"
           }
         }
+
+    Keys are the JSON encoding of ``[platform, platform_user_id]`` so
+    either field may contain any characters (including ``::``) without
+    ambiguity or collisions. The file-level ``version`` decides how
+    keys decode: a legacy key can itself be a valid two-string JSON
+    array, so key shape alone cannot distinguish the formats. Files
+    written by older versions have no ``version`` and keys of the form
+    ``"{platform}::{platform_user_id}"``; they still load as legacy
+    and are rewritten as version 2 on the next mutation. Only an
+    absent ``version`` means legacy: a file whose ``version`` is
+    present but unrecognised (including ``null``) is neither decoded
+    nor overwritten, and mutations on it raise
+    ``UnsupportedIdentityFormatError`` rather
+    than reporting success for a change that cannot persist.
     """
+
+    _FORMAT_VERSION = 2
 
     def __init__(self, path: Optional[Path | str] = None) -> None:
         super().__init__()
         self._path: Path = Path(path) if path else _DEFAULT_IDENTITY_PATH
+        self._unsupported_version = False
+        self._unsupported_version_value: object = None
+        # Last state known to be on disk, restored if a mutation is
+        # rejected so in-memory links never diverge from the file.
+        self._persisted_links: dict[tuple[str, str], str] = {}
         # Serialises concurrent disk writes so that two simultaneous
         # link()/unlink() calls cannot interleave their os.replace() and
         # lose the second writer's data.
@@ -151,29 +179,89 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
     @staticmethod
     def _encode_key(platform: str, platform_user_id: str) -> str:
-        return f"{platform}::{platform_user_id}"
+        # JSON list, not a separator join: a platform or user ID that
+        # itself contains "::" would otherwise decode to the wrong
+        # pair, and ("a::b", "c") would collide with ("a", "b::c").
+        return json.dumps(
+            [platform, platform_user_id], ensure_ascii=False, separators=(",", ":")
+        )
 
     @staticmethod
-    def _decode_key(encoded: str) -> tuple[str, str]:
-        platform, _, user = encoded.partition("::")
-        return platform, user
+    def _decode_key(encoded: str, *, versioned: bool) -> Optional[tuple[str, str]]:
+        if not versioned:
+            # Legacy format "{platform}::{platform_user_id}", split on the
+            # first separator exactly as the old resolver decoded it. A
+            # legacy key may also parse as a JSON array; it must not be
+            # reinterpreted as the versioned encoding.
+            platform, _, user = encoded.partition("::")
+            return platform, user
+        try:
+            parsed = json.loads(encoded)
+        except json.JSONDecodeError:
+            return None
+        if (
+            isinstance(parsed, list)
+            and len(parsed) == 2
+            and all(isinstance(part, str) for part in parsed)
+        ):
+            return parsed[0], parsed[1]
+        return None
 
     def _load(self) -> None:
         try:
             if not self._path.exists():
                 return
             data = json.loads(self._path.read_text(encoding="utf-8"))
-            links = data.get("links", {}) if isinstance(data, dict) else {}
+            if not isinstance(data, dict):
+                return
+            # Only an absent version field means legacy; a present one
+            # (null included) must be exactly the supported version.
+            versioned = "version" in data
+            version = data.get("version")
+            if versioned and not (
+                type(version) is int and version == self._FORMAT_VERSION
+            ):
+                # Written by a format this build does not understand:
+                # do not guess at its keys, and do not overwrite it.
+                self._unsupported_version = True
+                self._unsupported_version_value = version
+                logger.warning(
+                    "FileIdentityResolver: unsupported format version %r in %s",
+                    version,
+                    self._path,
+                )
+                return
+            links = data.get("links", {})
+            if not isinstance(links, dict):
+                return
+            decoded = {}
+            for key, value in links.items():
+                if not isinstance(value, str):
+                    continue
+                pair = self._decode_key(key, versioned=versioned)
+                if pair is not None:
+                    decoded[pair] = value
             with self._lock:
-                self._links = {
-                    self._decode_key(k): v
-                    for k, v in links.items()
-                    if isinstance(v, str)
-                }
+                self._links = decoded
+                self._persisted_links = dict(decoded)
         except (OSError, json.JSONDecodeError) as e:
             logger.warning("FileIdentityResolver: failed to load %s: %s", self._path, e)
 
+    def _raise_if_unsupported(self) -> None:
+        if self._unsupported_version:
+            # Roll back any in-memory change made before this guard ran
+            # (e.g. a subclass materialising links then flushing) so a
+            # rejected mutation leaves no active-but-unpersisted link.
+            with self._lock:
+                self._links = dict(self._persisted_links)
+            raise UnsupportedIdentityFormatError(
+                f"unsupported identity file format version "
+                f"{self._unsupported_version_value!r} in {self._path}; "
+                f"refusing to modify it"
+            )
+
     def _flush(self) -> None:
+        self._raise_if_unsupported()
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             # Hold _flush_lock for the entire write (snapshot + disk I/O) so
@@ -182,6 +270,7 @@ class FileIdentityResolver(InMemoryIdentityResolver):
             with self._flush_lock:
                 with self._lock:
                     payload = {
+                        "version": self._FORMAT_VERSION,
                         "links": {
                             self._encode_key(p, u): uid
                             for (p, u), uid in self._links.items()
@@ -199,6 +288,7 @@ class FileIdentityResolver(InMemoryIdentityResolver):
                             f.flush()
                             os.fsync(f.fileno())
                         os.replace(tmp, self._path)
+                        self._persisted_links = dict(self._links)
                         try:
                             os.chmod(self._path, 0o600)
                         except OSError:
@@ -215,15 +305,20 @@ class FileIdentityResolver(InMemoryIdentityResolver):
     def link(
         self, platform: str, platform_user_id: str, unified_user_id: str
     ) -> None:
+        # Reject before touching memory so a failed mutation leaves
+        # no in-memory change that a fresh resolver would lose.
+        self._raise_if_unsupported()
         super().link(platform, platform_user_id, unified_user_id)
         self._flush()
 
     def unlink(self, platform: str, platform_user_id: str) -> None:
+        self._raise_if_unsupported()
         super().unlink(platform, platform_user_id)
         self._flush()
 
 
 __all__ = [
+    "UnsupportedIdentityFormatError",
     "IdentityLink",
     "IdentityResolverProtocol",
     "InMemoryIdentityResolver",

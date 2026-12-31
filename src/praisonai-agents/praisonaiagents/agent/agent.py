@@ -116,6 +116,60 @@ class _AgentAnswerModel:
         return self._agent._extract_llm_response_content(response) or ""
 
 
+@contextlib.contextmanager
+def _run_histories(find_agents, runs, fresh=True):
+    """Start a run of a team or workflow without the messages of its earlier runs.
+
+    ``runs`` belongs to the team or workflow. It holds, for each agent, the messages
+    that its runs added, so they stay readable until the next run. Only those are
+    removed then: a message that anything else put in the history stays.
+    With ``fresh=False`` (a resumed run) the agents still see them. An agent with a
+    session, a database or a memory keeps its history.
+    """
+    lasting = ("_session_id", "_owner_session_id", "_db", "auto_save", "_memory_instance")
+
+    def agents():
+        return {id(agent): agent for agent in find_agents()
+                if isinstance(agent, Agent) and isinstance(agent.chat_history, list)
+                and all(getattr(agent, name, None) in (None, False) for name in lasting)}
+
+    before = {}
+    for key, agent in agents().items():
+        owner, added = runs.get(key, (None, []))
+        if owner is not agent:
+            added = []
+        own = {id(message) for message in added}
+        state = agent._history_lock
+        with state.lock():
+            history = state.value
+            added = [message for message in history if id(message) in own]
+            if fresh and added:
+                state.value = history = [message for message in history if id(message) not in own]
+                added = []
+            before[key] = (added, list(history))  # the list keeps these ids in use
+    try:
+        yield
+    finally:
+        # Look again: the run may have created the agent of a task.
+        for key, agent in agents().items():
+            # A history of an inner scope ends with that scope.
+            if agent._history_lock is not agent._history_state_for(None):
+                continue
+            if key in before:
+                added, known = before[key]
+            elif getattr(agent, "_made_by_team", False):  # created by this run
+                added, known = [], []
+            else:  # given to a task during the run: what it already had stays
+                continue
+            history, known_ids = agent.chat_history, {id(message) for message in known}
+            # What compaction wrote in place of older messages stands before the last
+            # of them that is still there. Only what follows that one is the run's own.
+            start = max((i + 1 for i, m in enumerate(history) if id(m) in known_ids), default=0)
+            if known and not start:
+                start = len(history)
+            runs[key] = (agent, added + [m for m in history[start:] if id(m) not in known_ids])
+
+
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
 
@@ -2635,6 +2689,8 @@ Your Role: {self.role}
                 fresh = type(mem_inst)(cfg)
                 if getattr(mem_inst, "owner_id", None):
                     fresh.owner_id = mem_inst.owner_id  # set on the instance, not in cfg
+                if getattr(mem_inst, "owner_session_id", None):
+                    fresh.owner_session_id = mem_inst.owner_session_id
                 return fresh
         except Exception:
             logger.debug("Could not build a fresh %s for the clone", type(mem_inst).__name__, exc_info=True)

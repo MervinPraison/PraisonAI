@@ -255,6 +255,15 @@ class Task:
             )
         # guardrails takes precedence over guardrail
         self.guardrail = guardrails if guardrails is not None else guardrail
+        from ..config.feature_configs import GuardrailConfig
+        if isinstance(self.guardrail, GuardrailConfig):  # as Agent accepts it
+            on_fail = getattr(self.guardrail.on_fail, "value", self.guardrail.on_fail)
+            if on_fail != "retry" or self.guardrail.policy is not None or self.guardrail.policies:
+                raise ValueError("GuardrailConfig supports only on_fail='retry', and no policy or "
+                                 "policies; Agent refuses the same settings.")
+            if max_retries is None:
+                max_retries = self.guardrail.max_retries
+            self.guardrail = self.guardrail.validator or self.guardrail.llm_validator
         self.max_retries = max_retries
         self.retry_count = retry_count
         self._guardrail_fn = None

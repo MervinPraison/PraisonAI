@@ -102,30 +102,6 @@ def parse_response(data):
     return build_sdk_object(data, Response)
 
 
-class _Tree:
-    """What a completion's views (and their shallow copies) share: the lists handed out."""
-
-    __slots__ = ("lists",)
-
-    def __init__(self):
-        self.lists = []  # (JSON parent, name, list handed out)
-
-    def flush(self):
-        """Write in-place edits of handed-out lists back to the JSON."""
-        for parent, name, items in self.lists:
-            old = parent.get(name)
-            if not isinstance(old, list) or len(old) != len(items) \
-                    or any(a is not (b._raw if isinstance(b, FastView) else b) for a, b in zip(old, items)):
-                parent[name] = [v._raw if isinstance(v, FastView) else v for v in items]
-
-    def forget(self, parent, name):
-        """``parent[name]`` was assigned: the list handed out for it no longer counts."""
-        self.lists = [e for e in self.lists if not (e[0] is parent and e[1] == name)]
-
-    def __reduce__(self):  # copies and pickles start a fresh tree (FastView.__reduce__ flushed it)
-        return _Tree, ()
-
-
 def _models(annotation):
     """The pydantic model classes named anywhere in a field's type."""
     import typing
@@ -186,30 +162,55 @@ class FastView:
     Each view builds its own SDK object from its own JSON when one is needed
     (``str``, ``model_dump``, ...), so edits anywhere in the tree, list edits
     included, show up wherever the SDK object would show them.
+
+    Views never point back up to their parent, so an answer holds no reference
+    cycle and is freed as soon as it is dropped, without the garbage collector.
     """
 
     # _request_id is set on an answer only, as by the SDK; it is no field, so dumps leave it out
-    __slots__ = ("_raw", "_kind", "_tree", "_origin", "_kids", "_request_id")
+    # _origin is (parent's _origin, parent's JSON, parent's kind, field name); _lists holds
+    # the lists handed out, so that in-place edits of them can be written back to _raw
+    __slots__ = ("_raw", "_kind", "_origin", "_kids", "_lists", "_request_id")
 
     __hash__ = None  # unhashable, like the SDK's models
 
-    def __init__(self, raw, kind="ChatCompletion", tree=None, origin=None):
-        for name, value in (("_raw", raw), ("_kind", kind), ("_tree", tree or _Tree()),
-                            ("_origin", origin), ("_kids", {})):
+    def __init__(self, raw, kind="ChatCompletion", origin=None):
+        for name, value in (("_raw", raw), ("_kind", kind), ("_origin", origin), ("_kids", {}), ("_lists", None)):
             object.__setattr__(self, name, value)
 
     def _wrap(self, name, value):
         kind = _CHILD.get((self._kind, name))
         if kind is None:
             return value  # extras and non-model fields stay plain JSON, as on the SDK object
-        origin = (self, name)
+        origin = (self._origin, self._raw, self._kind, name)
         if isinstance(value, dict):
-            return type(self)(value, kind, self._tree, origin)
+            return type(self)(value, kind, origin)
         if isinstance(value, list):
-            items = [type(self)(v, kind, self._tree, origin) if isinstance(v, dict) else v for v in value]
-            self._tree.lists.append((self._raw, name, items))  # in-place edits reach model_dump()
+            items = [type(self)(v, kind, origin) if isinstance(v, dict) else v for v in value]
+            self._hand_out(name, items)  # in-place edits reach model_dump()
             return items
         return value
+
+    def _hand_out(self, name, items):
+        if self._lists is None:
+            object.__setattr__(self, "_lists", {})
+        self._lists[name] = items
+
+    def _flush(self):
+        """Write in-place edits of handed-out lists, here and below, back to the JSON."""
+        if self._lists is not None:
+            for name, items in self._lists.items():
+                old = self._raw.get(name)
+                if not isinstance(old, list) or len(old) != len(items) \
+                        or any(a is not (b._raw if isinstance(b, FastView) else b) for a, b in zip(old, items)):
+                    self._raw[name] = [v._raw if isinstance(v, FastView) else v for v in items]
+        for value in self._kids.values():
+            if isinstance(value, FastView):
+                value._flush()
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, FastView):
+                        item._flush()
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -231,38 +232,42 @@ class FastView:
         raise AttributeError(f"{type(self).__name__!s} object has no attribute {name!r}")
 
     def __setattr__(self, name, value):
-        if name == "_request_id":
+        if name in ("_request_id", "_kids", "_lists"):  # the last two: restored by copy and pickle
             return object.__setattr__(self, name, value)
         if name.startswith("_"):
             raise AttributeError(name)
-        self._tree.forget(self._raw, name)
+        if self._lists is not None:
+            self._lists.pop(name, None)  # the list handed out for it no longer counts
         self._raw[name] = value
         self._kids[name] = value  # read back as assigned, as on the SDK object
 
     def __reduce__(self):
-        self._tree.flush()
-        state = (None, {"_request_id": self._request_id}) if hasattr(self, "_request_id") else None
-        return type(self), (self._raw, self._kind, self._tree, self._origin), state
+        self._flush()
+        # the child views go along, so that views copied or pickled together still share them
+        state = {"_kids": self._kids, "_lists": self._lists}
+        if hasattr(self, "_request_id"):
+            state["_request_id"] = self._request_id
+        return type(self), (self._raw, self._kind, self._origin), (None, state)
 
     def __copy__(self):
         """Shallow, like the SDK model's: own top-level fields, nested objects shared."""
         for name in self._raw:  # wrap nested objects now, so the copy shares them rather than re-wrapping
             if _CHILD.get((self._kind, name)) and name not in self._kids:
                 getattr(self, name)
-        self._tree.flush()
-        new = type(self)(dict(self._raw), self._kind, self._tree, self._origin)  # same tree: shared edits count
+        self._flush()
+        new = type(self)(dict(self._raw), self._kind, self._origin)  # same children: shared edits count
         object.__setattr__(new, "_kids", dict(self._kids))
         if hasattr(self, "_request_id"):
             new._request_id = self._request_id
         for name, value in new._kids.items():
             if isinstance(value, list) and _CHILD.get((self._kind, name)):
-                self._tree.lists.append((new._raw, name, value))
+                new._hand_out(name, value)
         return new
 
     def __eq__(self, other):
-        self._tree.flush()
+        self._flush()
         if isinstance(other, FastView):
-            other._tree.flush()
+            other._flush()
             return self._kind == other._kind and self._raw == other._raw
         if type(other).__module__.startswith("openai."):
             return self._sdk_object() == other
@@ -275,24 +280,27 @@ class FastView:
         """
         if kwargs:
             return self._sdk_object().model_dump(**kwargs)
-        self._tree.flush()
+        self._flush()
         out = _native_dump(self)
         return self._sdk_object().model_dump() if out is _NO_NATIVE else out
 
     def _sdk_class(self):
         if self._origin is None:
             return None  # ChatCompletion
-        parent, name = self._origin
-        parent_cls = parent._sdk_class()
-        if parent_cls is None:
-            from openai.types.chat import ChatCompletion
-            parent_cls = ChatCompletion
-        return _child_class(parent_cls, name)
+        names, origin = [], self._origin
+        while origin is not None:
+            origin, _, _, name = origin
+            names.append(name)
+        from openai.types.chat import ChatCompletion
+        cls = ChatCompletion
+        for name in reversed(names):
+            cls = _child_class(cls, name)
+        return cls
 
     def _sdk_object(self):
         # Built afresh each time: a list assigned to a field can be edited in place with no
         # signal back to the view, so a cached object could show stale fields.
-        self._tree.flush()
+        self._flush()
         built = build_sdk_object(to_sdk(self._raw), self._sdk_class())  # assigned views become SDK objects
         if hasattr(self, "_request_id"):
             built._request_id = self._request_id
@@ -343,13 +351,18 @@ class ResponseView(FastView):
     __hash__ = None
 
     def _sdk_class(self):
-        if self._origin is None:
-            from openai.types.responses import Response
-            return Response
-        parent, name = self._origin
-        # not from the parent's SDK object: building that builds this one, if it was assigned to the parent
-        annotation = _model_for(parent._sdk_class(), parent._raw).model_fields[name].annotation
-        return _item_type(annotation) if (parent._kind, name) in _LISTS else annotation
+        return _response_class(self._origin)
+
+
+def _response_class(origin):
+    """The SDK class of the Responses API node found at ``origin``."""
+    if origin is None:
+        from openai.types.responses import Response
+        return Response
+    above, parent_raw, parent_kind, name = origin
+    # not from the parent's SDK object: building that builds this one, if it was assigned to the parent
+    annotation = _model_for(_response_class(above), parent_raw).model_fields[name].annotation
+    return _item_type(annotation) if (parent_kind, name) in _LISTS else annotation
 
 
 _NO_NATIVE = object()

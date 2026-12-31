@@ -347,7 +347,8 @@ class InteractiveCore:
             context = f"Previous conversation:\n{context}\n\n"
         
         # Execute
-        response = agent.chat(context + message)
+        from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+        response = chat_or_raise_if_cut(agent, context + message)
         
         # Store in session
         session = self.session_store.load(session_id)

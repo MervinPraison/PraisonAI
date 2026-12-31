@@ -102,3 +102,48 @@ def test_truncate_to_tokens_empty_and_zero_budget():
 
     assert aggregator._truncate_to_tokens("", 100) == ""
     assert aggregator._truncate_to_tokens("hello", 0) == ""
+
+
+def test_aggregate_sdk_sources_uses_only_prompt_text(tmp_path):
+    from types import SimpleNamespace
+
+    from praisonaiagents.context.aggregator import create_aggregator_from_config
+    from praisonaiagents.knowledge.models import SearchResult, SearchResultItem
+    from praisonaiagents.memory.file_memory import FileMemory
+    from praisonaiagents.rag.pipeline import RAG
+
+    memory = FileMemory(user_id="aggregator", base_path=tmp_path)
+    memory.add_short_term("Order A1")
+    hit = SearchResultItem(text="Order paid", metadata={"internal": "exclude"})
+    knowledge = SimpleNamespace(search=lambda query: SearchResult(results=[hit]))
+    store = SimpleNamespace(search=lambda **kwargs: [{"text": "Order shipped", "filename": "log"}])
+    aggregator = create_aggregator_from_config(memory=memory, knowledge=knowledge, rag=RAG(knowledge=store))
+    result = _run(aggregator.aggregate("Order"))
+
+    assert result.sources_used == ["memory", "knowledge", "rag"]
+    assert result.context == (
+        "**memory**:\nOrder A1\n\n---\n\n**knowledge**:\nOrder paid\n\n---\n\n**rag**:\n[log]\nOrder shipped"
+    )
+    assert result.tokens_used == aggregator._estimate_tokens(result.context)
+
+
+def test_aggregate_empty_sdk_results_do_not_consume_context():
+    from praisonaiagents.knowledge.models import SearchResult
+    from praisonaiagents.rag.models import ContextPack
+
+    aggregator = ContextAggregator()
+    aggregator.register_source("knowledge", lambda query: SearchResult(query=query))
+    aggregator.register_source("rag", lambda query: ContextPack(context="", query=query))
+    result = aggregator.aggregate_sync("Order")
+    assert result.sources_used == []
+    assert result.context == ""
+    assert result.tokens_used == 0
+
+
+def test_aggregate_sdk_legacy_envelope_preserves_flat_hits():
+    aggregator = ContextAggregator(include_source_labels=False)
+    aggregator.register_source("knowledge", lambda q: {
+        "results": [{"memory": "A"}, {"text": "B"}, {"content": "C"}, "D"],
+        "metadata": {"internal": "exclude"},
+    })
+    assert aggregator.aggregate_sync("query").context == "A\nB\nC\nD"

@@ -2468,3 +2468,49 @@ def test_sync_bridge_stays_on_aiohttp_on_windows(monkeypatch):
     monkeypatch.setattr(native, "_asend_threaded_once", threaded_route)
     assert asyncio.run(native.asend("POST", "http://127.0.0.1:9/v1", {}, b"{}", (5, 5)))[0] == 200
     assert len(calls) == 1
+
+
+def test_an_answer_is_freed_without_the_garbage_collector():
+    """Views must not point back to their parent: a cycle per answer made many agents collect far more often."""
+    import gc
+
+    from praisonaiagents.llm._fast_views import parse_completion
+
+    data = {"id": "x", "object": "chat.completion", "created": 1, "model": "m",
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None,
+                "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}}]}
+    gc.collect()
+    was_enabled, flags, kept = gc.isenabled(), gc.get_debug(), len(gc.garbage)
+    gc.disable()
+    try:
+        answer = parse_completion(data)
+        call = answer.choices[0].message.tool_calls[0]
+        assert call.function.name == "f" and answer.usage.total_tokens == 2
+        call.model_dump()
+        del answer, call
+        gc.set_debug(gc.DEBUG_SAVEALL)  # keep what the collector had to free, to look at it
+        gc.collect()
+        # only the views: other threads of the test process may leave their own cycles
+        assert [o for o in gc.garbage[kept:] if type(o).__module__ == parse_completion.__module__] == []
+    finally:
+        gc.set_debug(flags)
+        del gc.garbage[kept:]
+        if was_enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("restore", [
+    __import__("copy").deepcopy, lambda views: __import__("pickle").loads(__import__("pickle").dumps(views)),
+], ids=["deepcopy", "pickle"])
+def test_views_restored_together_still_see_each_others_list_edits(restore):
+    from praisonaiagents.llm._fast_views import parse_completion
+
+    answer = parse_completion({"id": "x", "object": "chat.completion", "created": 1, "model": "m", "choices": [
+        {"index": 0, "finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}}]})
+    answer, message = restore([answer, answer.choices[0].message])
+    message.tool_calls.clear()
+    assert answer.model_dump()["choices"][0]["message"]["tool_calls"] == []
