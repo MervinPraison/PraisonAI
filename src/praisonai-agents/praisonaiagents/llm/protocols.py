@@ -285,6 +285,13 @@ class LLMTransportProtocol(Protocol):
     SDK instead, or ``None``. Without it, any of those variables means the SDK.
     An :class:`LLMTransportError` whose ``retryable`` attribute is ``False`` is
     raised to the caller at once instead of being retried.
+
+    Streaming is optional: a transport that also has ``open_stream`` and
+    ``aopen_stream`` (the arguments of ``send``) serves chat completion streams.
+    Both return ``(status, headers, body)`` with the body unread: ``read_chunk()``
+    gives its bytes as they arrive and ``b""`` at the end, ``close()`` drops it,
+    ``drain()`` reads the rest, and ``sock`` (sync only, optional) is the socket.
+    Without them streams use the SDK.
     """
 
     def send(self, method: str, url: str, headers: Dict[str, str], json_body: bytes,

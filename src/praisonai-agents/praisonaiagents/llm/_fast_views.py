@@ -24,12 +24,21 @@ _FIELDS = {
     "CompletionTokensDetails": ("accepted_prediction_tokens", "audio_tokens", "reasoning_tokens",
                                 "rejected_prediction_tokens"),
     "PromptTokensDetails": ("audio_tokens", "cached_tokens"),
+    # one chunk of a streamed chat completion
+    "ChatCompletionChunk": ("id", "choices", "created", "model", "object", "service_tier", "system_fingerprint",
+                            "usage"),
+    "ChunkChoice": ("delta", "finish_reason", "index", "logprobs"),
+    "Delta": ("content", "function_call", "refusal", "role", "tool_calls"),
+    "DeltaToolCall": ("index", "id", "function", "type"),
+    "DeltaFunction": ("arguments", "name"),
 }
 # Fields only newer SDKs declare: a missing one is read from the SDK object (None or AttributeError).
 _LATER = {
     "ChatCompletion": ("metadata", "moderation"),
     "CompletionTokensDetails": ("text_tokens",),
     "PromptTokensDetails": ("cache_write_tokens", "image_tokens", "text_tokens"),
+    "ChatCompletionChunk": ("moderation", "obfuscation"),
+    "Delta": ("audio",),
 }
 _CHILD = {
     ("ChatCompletion", "choices"): "Choice", ("ChatCompletion", "usage"): "Usage",
@@ -42,12 +51,17 @@ _CHILD = {
     ("ResponseUsage", "input_tokens_details"): "InputTokensDetails",
     ("ResponseUsage", "output_tokens_details"): "OutputTokensDetails",
     ("OutputItem", "content"): "OutputPart",
+    ("ChatCompletionChunk", "choices"): "ChunkChoice", ("ChatCompletionChunk", "usage"): "Usage",
+    ("ChunkChoice", "delta"): "Delta", ("Delta", "tool_calls"): "DeltaToolCall",
+    ("Delta", "function_call"): "DeltaFunction", ("DeltaToolCall", "function"): "DeltaFunction",
 }
 _LISTS = frozenset((("ChatCompletion", "choices"), ("Message", "tool_calls"),
-                    ("Response", "output"), ("OutputItem", "content")))
+                    ("Response", "output"), ("OutputItem", "content"),
+                    ("ChatCompletionChunk", "choices"), ("Delta", "tool_calls")))
 # Declared fields whose SDK type has no view here: a response with a value in one is
 # returned as the SDK object.
-_SDK_ONLY = {"ChatCompletion": ("moderation",), "Choice": ("logprobs",), "Message": ("annotations", "audio")}
+_SDK_ONLY = {"ChatCompletion": ("moderation",), "Choice": ("logprobs",), "Message": ("annotations", "audio"),
+             "ChatCompletionChunk": ("moderation",), "ChunkChoice": ("logprobs",), "Delta": ("audio",)}
 # Response fields read from the JSON, whose value there is what the SDK object holds. Any other
 # field (tools, reasoning, annotations, created_at, output_text, ...) is read from the SDK object.
 _RESPONSE_FIELDS = {
@@ -92,6 +106,14 @@ def _viewable(node, kind):
 def parse_completion(data):
     """What the SDK returns for a chat completion's decoded JSON: a view when one fits."""
     return FastView(data) if _viewable(data, "ChatCompletion") else build_sdk_object(data)
+
+
+def parse_chunk(data):
+    """What the SDK yields for one event of a chat completion stream: a view when one fits."""
+    if _viewable(data, "ChatCompletionChunk"):
+        return FastView(data, "ChatCompletionChunk")
+    from openai.types.chat import ChatCompletionChunk
+    return build_sdk_object(data, ChatCompletionChunk)
 
 
 def parse_response(data):
@@ -285,14 +307,14 @@ class FastView:
         return self._sdk_object().model_dump() if out is _NO_NATIVE else out
 
     def _sdk_class(self):
-        if self._origin is None:
+        if self._origin is None and self._kind != "ChatCompletionChunk":
             return None  # ChatCompletion
-        names, origin = [], self._origin
+        names, origin, root = [], self._origin, self._kind
         while origin is not None:
-            origin, _, _, name = origin
+            origin, _, root, name = origin
             names.append(name)
-        from openai.types.chat import ChatCompletion
-        cls = ChatCompletion
+        from openai.types import chat
+        cls = getattr(chat, root)  # "ChatCompletion" or "ChatCompletionChunk"
         for name in reversed(names):
             cls = _child_class(cls, name)
         return cls

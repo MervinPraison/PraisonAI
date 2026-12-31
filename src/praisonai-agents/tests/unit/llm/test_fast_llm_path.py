@@ -376,7 +376,7 @@ def test_agent_does_not_retry_a_refused_connection(monkeypatch, transport, reque
 # -- fallback to the SDK ------------------------------------------------------
 
 @pytest.mark.parametrize("extra", [
-    {"stream": True}, {"extra_headers": {"X-A": "1"}}, {"extra_body": {"a": 1}}, {"extra_query": {"a": "1"}},
+    {"extra_headers": {"X-A": "1"}}, {"extra_body": {"a": 1}}, {"extra_query": {"a": "1"}},
     {"prompt_cache_key": "k"}, {"metadata": {"d": object()}}, {"temperature": float("nan")},
 ])
 def test_ineligible_calls_go_to_the_sdk(monkeypatch, transport, extra):
@@ -646,7 +646,7 @@ def _model_types(annotation):
 def test_tables_match_the_installed_sdk():
     import inspect
     from openai.resources.chat.completions import Completions
-    from openai.types.chat import ChatCompletion
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
     from praisonaiagents.llm._fast_views import _CHILD, _FIELDS, _LATER, _LISTS, _SDK_ONLY
 
     assert _fast_client._CHAT_FIELDS <= set(inspect.signature(Completions.create).parameters)
@@ -667,6 +667,7 @@ def test_tables_match_the_installed_sdk():
                 walk(_CHILD[kind, name], model)
 
     walk("ChatCompletion", ChatCompletion)
+    walk("ChatCompletionChunk", ChatCompletionChunk)
     assert checked == set(_FIELDS)
     from praisonaiagents.llm._fast_views import _NATIVE_DUMP
     for kind in _NATIVE_DUMP:  # dumps built without the SDK need every version's fields, in its order

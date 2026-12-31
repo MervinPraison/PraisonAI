@@ -382,8 +382,21 @@ class FastTransport:
             conn._create_connection = dial  # a later reconnect dials normally
         return conn
 
+    def open_stream(self, method, url, headers, json_body, timeout):
+        """Like :meth:`send`, but return ``(status, headers, body)`` with the body still on the wire."""
+        body = json_body
+        headers = {**headers, "Accept-Encoding": "identity"}  # a compressed stream arrives in bursts
+        for _ in range(_MAX_REDIRECTS + 1):
+            status, response_headers, stream = self._send_once(method, url, headers, body, timeout, stream=True)
+            nxt = _redirect(method, url, headers, body, status, response_headers)
+            if nxt is None:
+                return status, response_headers, stream
+            stream.close()
+            method, url, headers, body = nxt
+        raise LLMTransportError("protocol", "Exceeded maximum allowed redirects.")
+
     def _send_once(self, method, url, headers, body, timeout, key=None, inflight=None, conn=None, sock=None,
-                   deadline=None):
+                   deadline=None, stream=False):
         parts = urlsplit(url)
         if key is None:
             key = self._route_key(parts)
@@ -405,6 +418,15 @@ class FastTransport:
             target = url.split("#")[0]
             if proxy[2]:
                 send_headers["Proxy-Authorization"] = proxy[2]
+        if stream:
+            used = conn.sock  # http.client forgets it when the server will close the connection
+            if used is None:
+                conn.connect()
+                used = conn.sock
+                used.settimeout(read_timeout)
+            response, _ = self._exchange(conn, method, target, send_headers, body, read_timeout, stream=True)
+            response_headers = response.getheaders()
+            return response.status, response_headers, _SyncBody(self, key, conn, conn.sock or used, response)
         response, data = self._exchange(conn, method, target, send_headers, body, read_timeout)
         if inflight is not None and not inflight.finish():  # cancelled meanwhile: socket was shut down
             conn.close()
@@ -417,7 +439,8 @@ class FastTransport:
         return response.status, response_headers, data
 
     @staticmethod
-    def _exchange(conn, method, target, send_headers, body, read_timeout):
+    def _exchange(conn, method, target, send_headers, body, read_timeout, stream=False):
+        """``(response, body)``; with ``stream`` the body is left unread and is ``None``."""
         import http.client
         try:
             conn.sock.settimeout(read_timeout)
@@ -430,6 +453,8 @@ class FastTransport:
             except OSError as e:
                 raise LLMTransportError("write", str(e)) from e
             try:
+                if stream:
+                    return conn.getresponse(), None
                 with conn.getresponse() as response:
                     data = response.read()
             except TimeoutError as e:
@@ -602,6 +627,35 @@ class FastTransport:
             method, url, headers, body = nxt
         raise LLMTransportError("protocol", "Exceeded maximum allowed redirects.")
 
+    async def aopen_stream(self, method, url, headers, json_body, timeout):
+        """Async twin of :meth:`open_stream`."""
+        import aiohttp
+        session = await self._session(aiohttp)
+        connect_timeout, read_timeout = timeout
+        client_timeout = aiohttp.ClientTimeout(total=None, connect=connect_timeout, sock_connect=connect_timeout,
+                                               sock_read=read_timeout)
+        body = json_body
+        headers = {**headers, "Accept-Encoding": "identity"}
+        for _ in range(_MAX_REDIRECTS + 1):
+            kwargs = {"ssl": self._ssl_context()} if url.startswith("https:") else {}
+            proxy = self._proxy_for(urlsplit(url))
+            if proxy is not None:
+                kwargs["proxy"] = proxy[3]
+            try:
+                response = await session.request(method, url, data=body, headers=headers, allow_redirects=False,
+                                                 timeout=client_timeout, **kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - mapped to a kind, or re-raised
+                raise _aiohttp_error(aiohttp, e) from e
+            status, response_headers = response.status, list(response.headers.items())
+            nxt = _redirect(method, url, headers, body, status, response_headers)
+            if nxt is None:
+                return status, response_headers, _AsyncBody(aiohttp, response, response_headers)
+            response.close()
+            method, url, headers, body = nxt
+        raise LLMTransportError("protocol", "Exceeded maximum allowed redirects.")
+
     async def _session(self, aiohttp):
         """This event loop's session; closed when ``asyncio.run`` shuts the loop down."""
         loop = asyncio.get_running_loop()
@@ -625,6 +679,139 @@ class FastTransport:
                 return session
         await closer.aclose()  # another first call on this loop stored its session meanwhile
         return entry[0]
+
+
+def _inflater(headers):
+    """Undoes a compressed stream that the server sent although it was asked not to."""
+    encoding = (_header(headers, "content-encoding") or "").strip().lower()
+    if encoding not in ("gzip", "x-gzip", "deflate"):
+        return None
+    import zlib
+    return zlib.decompressobj(zlib.MAX_WBITS | 32)  # gzip or zlib, by the header of the data
+
+
+def _inflate(inflater, data):
+    if inflater is None:
+        return data
+    import zlib
+    try:
+        return inflater.decompress(data)
+    except zlib.error as e:
+        raise LLMTransportError("protocol", f"Error decoding the stream: {e}") from e
+
+
+_DRAIN_SECONDS = 1.0  # how long to wait for the end of a body after its last event
+
+
+class _SyncBody:
+    """The unread body of a streamed answer; gives its connection back once read to the end."""
+
+    def __init__(self, transport, key, conn, sock, response):
+        self.sock = sock
+        self._transport, self._key, self._conn, self._response = transport, key, conn, response
+        self._inflater = _inflater(response.getheaders())
+        self._done = False
+
+    def read_chunk(self):
+        """The next bytes as they arrive; ``b""`` at the end."""
+        import http.client
+        while not self._done:
+            try:
+                data = self._response.read1(65536)
+                if not data and self._response.length:  # read1() does not report a short body
+                    raise LLMTransportError("protocol", "The server closed the connection before the body ended")
+            except TimeoutError as e:
+                self.close()
+                raise LLMTransportError("read_timeout", str(e) or "timed out") from e
+            except http.client.HTTPException as e:
+                self.close()
+                raise LLMTransportError("protocol", str(e) or type(e).__name__) from e
+            except (OSError, ValueError, AttributeError) as e:  # the last two: closed while reading
+                self.close()
+                raise LLMTransportError("read", str(e)) from e
+            except LLMTransportError:
+                self.close()
+                raise
+            if not data:
+                self._release()
+                break
+            data = _inflate(self._inflater, data)
+            if data:
+                return data
+        return b""
+
+    def drain(self):
+        """Read what follows the last event, so that the connection can be used again."""
+        if self._done:
+            return
+        try:
+            self.sock.settimeout(_DRAIN_SECONDS)
+            while self.read_chunk():
+                pass
+        except (LLMTransportError, OSError):
+            logger.debug("A finished stream's connection is not reused", exc_info=True)
+        self.close()
+
+    def _release(self):
+        self._done = True
+        response, conn = self._response, self._conn
+        if response.will_close or not response.isclosed():
+            response.close()
+            conn.close()
+        else:
+            self._transport._checkin(self._key, conn)
+
+    def close(self):
+        """Drop the connection; does nothing once the body was read to the end."""
+        if self._done:
+            return
+        self._done = True
+        with suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)  # wakes a read in another thread
+        self._conn.close()
+        if self._key[0] == "https":
+            _clear_tls_errors()
+
+
+class _AsyncBody:
+    """Async twin of :class:`_SyncBody`, over an aiohttp response."""
+
+    def __init__(self, aiohttp, response, headers):
+        self._aiohttp, self._response = aiohttp, response
+        self._inflater = _inflater(headers)
+
+    async def read_chunk(self):
+        while True:
+            try:
+                data = await self._response.content.readany()
+            except asyncio.CancelledError:
+                self.close()
+                raise
+            except Exception as e:  # noqa: BLE001 - mapped to a kind
+                self.close()
+                raise _aiohttp_error(self._aiohttp, e) from e
+            if not data:
+                self._response.release()
+                return b""
+            data = _inflate(self._inflater, data)
+            if data:
+                return data
+
+    async def drain(self):
+        async def rest():
+            while await self.read_chunk():
+                pass
+        try:
+            await asyncio.wait_for(rest(), _DRAIN_SECONDS)
+        except (LLMTransportError, asyncio.TimeoutError):
+            logger.debug("A finished stream's connection is not reused", exc_info=True)
+        self.close()
+
+    def close(self):
+        if self._response.content.at_eof():
+            self._response.release()
+        else:
+            self._response.close()
 
 
 class _Inflight:
