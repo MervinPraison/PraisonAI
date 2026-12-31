@@ -492,7 +492,7 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
         inst = self._llm_instance
         if inst is not None:
             try:
-                inst._agent_history_append = self._append_to_chat_history
+                inst._agent_history_append = self._append_deferred_tool_message
             except Exception:
                 logger.debug("Could not wire deferred history callback onto %s", type(inst).__name__, exc_info=True)
 
@@ -1946,6 +1946,8 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
         # one Agent could otherwise read the same last-saved index in separate
         # worker threads and each persist the same turns, duplicating history.
         self._auto_save_lock = threading.Lock()
+        # Deferred results that _auto_save_last_index counts but no save has written yet.
+        self._late_results = []
         self.cache = cache
         self.system_template = system_template
         self.prompt_template = prompt_template

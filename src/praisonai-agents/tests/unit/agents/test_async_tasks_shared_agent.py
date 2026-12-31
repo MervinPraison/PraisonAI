@@ -161,5 +161,6 @@ def test_what_a_fork_leaves_behind_belongs_to_the_agent(monkeypatch):
     assert agent.last_stop_reason == "max_steps"
     assert {fork.agent_id for fork in forks} == {agent.agent_id}
     late = {"role": "tool", "tool_call_id": "c1", "content": "[deferred:job] done"}
-    forks[0]._append_deferred_tool_message(late)  # a background job ends after the batch
+    agent.chat_history.append(dict(late, content="started"))  # the note that answered the call
+    forks[0]._append_deferred_tool_message(late, "started")  # a background job ends after the batch
     assert agent.chat_history == [late]

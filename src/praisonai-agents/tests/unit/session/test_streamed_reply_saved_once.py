@@ -138,7 +138,7 @@ def test_late_result_of_a_deferred_tool_is_stored(bodies, tmp_path):
 
     session = tmp_path.name
     list(_agent(session, tools=[lookup]).iter_stream("one"))
-    assert _stored(session) == ["one", "", '"wait"', "re: one", "[deferred:lookup] found"]
+    assert _stored(session) == ["one", "", "[deferred:lookup] found", "re: one"]
 
 
 @pytest.mark.parametrize("llm", ["gpt-4o-mini", "openai/gpt-4o-mini"])

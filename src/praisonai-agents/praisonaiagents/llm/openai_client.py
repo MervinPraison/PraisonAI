@@ -110,7 +110,7 @@ def _handle_native_deferred_result(
     messages: List[Dict],
     tool_call_id: Optional[str],
     function_name: str,
-    history_sink: Optional[Union[List[Dict], Callable[[Dict], None]]] = None,
+    history_sink: Optional[Union[List[Dict], Callable[[Dict, str], None]]] = None,
 ) -> Any:
     """Register a directly-returned ``DeferredToolResult`` on the native path.
 
@@ -119,36 +119,54 @@ def _handle_native_deferred_result(
     On the native OpenAI-SDK loop the value was previously stringified and the
     handle lost, so the eventual background result was never re-injected. Here
     we register the handle on the shared resolver so a later
-    ``resolve_deferred(handle_id, value)`` appends a follow-up tool message that
-    a subsequent turn will replay, and surface the ``note`` to the model now.
+    ``resolve_deferred(handle_id, value)`` delivers the result, and surface the
+    ``note`` to the model now.
 
-    The history sink can append to the caller's transcript or stage a result
-    until the caller commits the turn. When unset, the loop's messages list
-    receives the result if the handle resolves before that list is discarded.
+    The result takes the place of the note in the loop's ``messages``, so later
+    requests of this turn carry it. The history sink also gets it, for the
+    caller's transcript. Without a sink, ``messages`` gets a tool message when
+    it holds no note for the call.
 
     Returns the value to record for this turn (the deferred ``note`` string when
-    deferred, otherwise the unchanged ``tool_result``). Never raises.
+    deferred, or the result if it is there already, otherwise the unchanged
+    ``tool_result``). Never raises.
     """
     from ..tools.call_executor import DeferredToolResult
     if not isinstance(tool_result, DeferredToolResult):
         return tool_result
+    # The result is found by its note, so a tool that gives None gets the default text.
+    note = DeferredToolResult.note if tool_result.note is None else tool_result.note
     try:
         from ..tools.call_executor import get_deferred_resolver
+        from ._helpers import _put_deferred_result
         resolver = get_deferred_resolver()
-        sink = history_sink if history_sink is not None else messages
-        append = sink if callable(sink) else sink.append
+        early, registered, lock = [], False, threading.Lock()
 
         def _reinject(handle_id: str, value: Any, session_id: Optional[str]) -> None:
-            append({
+            message = {
                 "role": "tool",
                 "tool_call_id": tool_call_id,
                 "content": tool_result.late_message(function_name, value),
-            })
+            }
+            if callable(history_sink):
+                history_sink(message, note)
+            elif history_sink is not None:
+                history_sink.append(message)
+            with lock:
+                if not registered:
+                    early.append(message["content"])
+                    return
+            if not _put_deferred_result(messages, message, note) and history_sink is None:
+                messages.append(message)
 
         resolver.register_if_absent(tool_result.handle_id, _reinject)
+        with lock:
+            registered = True
+        if early:
+            return early[0]
     except Exception as e:  # noqa: BLE001 — registration must never break the turn
         logger.debug("Native deferred registration skipped (non-fatal): %s", e)
-    return tool_result.note
+    return note
 
 _BOTH_BASE_URLS_WARNED = False
 

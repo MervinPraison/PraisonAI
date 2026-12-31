@@ -1,5 +1,6 @@
 """Edges of the tool gates that must hold on execute_tool and execute_tool_async."""
 import asyncio
+import copy
 import time
 from types import SimpleNamespace
 
@@ -117,6 +118,26 @@ def test_after_tool_context_reaches_a_result_that_is_sent_as_text(mode):
     _on(agent, HookEvent.AFTER_TOOL, lambda data: HookResult(additional_context="note"))
     assert str(_call(agent, mode)) == "report\n\nnote"
     assert value.output == "report"
+
+
+@both
+@pytest.mark.parametrize("value", [DeferredToolResult(handle_id="h1"), "text", {"a": 1}, [1]],
+                         ids=["deferred", "text", "dict", "list"])
+def test_the_loop_guard_notice_fits_the_type_of_the_result(mode, value):
+    def lookup():
+        """Look something up."""
+        return copy.copy(value)
+
+    agent = _agent(lookup)
+    assert [_call(agent, mode) for _ in range(2)] == [value, value]
+    result = _call(agent, mode)  # the guard warns from the third call on
+    if isinstance(value, DeferredToolResult):
+        assert result.handle_id == "h1" and result.note.startswith(f"{value.note}\n\n[loop-guard] ")
+    elif isinstance(value, str):
+        assert result.startswith("text\n\n[loop-guard] ")
+    else:
+        assert result.pop("_loop_guard")["action"] == "warn"
+        assert result == (value if isinstance(value, dict) else {"value": value})
 
 
 def test_a_call_that_the_loop_guard_blocks_is_not_counted_as_executed(monkeypatch):

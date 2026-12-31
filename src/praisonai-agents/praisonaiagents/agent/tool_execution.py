@@ -939,6 +939,18 @@ def _with_additional_context(result: Any, context: str) -> Any:
     return {"value": result, "_additional_context": context}
 
 
+def _with_loop_guard_notice(result: Any, decision: Any) -> Any:
+    """Add the loop guard's notice to a tool result. A deferred handle keeps its type, so it is still registered."""
+    from ..tools.call_executor import DeferredToolResult
+    if isinstance(result, (str, DeferredToolResult)):
+        return _with_additional_context(result, f"[loop-guard] {decision.message}")
+    notice = {"message": decision.message, "action": decision.action.value}
+    if isinstance(result, dict):
+        result["_loop_guard"] = notice
+        return result
+    return {"value": result, "_loop_guard": notice}
+
+
 class _TruncatedToolError(dict):
     """A bounded error dict whose preview is separate from its retry decision."""
 
@@ -2826,17 +2838,7 @@ class ToolExecutionMixin:
                 # signal reaches the model immediately without raising mid-turn.
                 decision = loop_guard.check(function_name, arguments, is_pre_execution=False)
                 if decision.action.value in ("warn", "block", "halt"):
-                    if isinstance(result, str):
-                        result = f"{result}\n\n[loop-guard] {decision.message}"
-                    elif isinstance(result, dict):
-                        # Inject warning into dict results
-                        result["_loop_guard"] = {"message": decision.message, "action": decision.action.value}
-                    elif isinstance(result, list):
-                        # Inject warning into list results  
-                        result = {"value": result, "_loop_guard": {"message": decision.message, "action": decision.action.value}}
-                    else:
-                        # Wrap non-string/dict/list results to preserve original data plus warning
-                        result = {"value": result, "_loop_guard": {"message": decision.message, "action": decision.action.value}}
+                    result = _with_loop_guard_notice(result, decision)
                     # Ensure the loop-guard notice also reaches the model when a
                     # compact model-facing view replaces ``result`` below.
                     _model_facing_annotations.append(f"[loop-guard] {decision.message}")

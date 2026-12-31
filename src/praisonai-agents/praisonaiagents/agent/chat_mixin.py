@@ -22,7 +22,7 @@ from ..errors import BudgetExceededError, ToolExecutionError, is_hook_failure, m
 from ..llm._helpers import (
     inject_steering, notify_tool_call, release_tool_choice, split_at_tool_limit, tool_limit_message, usage_value,
     _DeferredResults, _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
-    _tool_turns_for_response,
+    _put_deferred_result, _tool_turns_for_response,
 )
 from ..llm.model_providers import DEFAULT_MODEL, is_hosted_only_model, resolve_provider
 from ..utils.turn_limit import (
@@ -1924,17 +1924,17 @@ class ChatMixin:
             self._persist_message("assistant", text)
 
     async def _acommit_assistant_messages(self, reply, persist, tool_turns=(), deferred=None):
-        for turn in tool_turns:
-            normalized = self._normalize_tool_turn(turn)
-            self._append_to_chat_history(normalized)
-            await self._apersist_message(
-                normalized["role"],
-                normalized.get("content") or "",
-                tool_calls=normalized.get("tool_calls"),
-                tool_call_id=normalized.get("tool_call_id"),
-            )
+        turns = [self._normalize_tool_turn(turn) for turn in tool_turns]
+        self._append_to_chat_history(*turns)  # at once: a deferred result must not come between them
         if deferred is not None:
             deferred.release()
+        for turn in turns:
+            await self._apersist_message(
+                turn["role"],
+                turn.get("content") or "",
+                tool_calls=turn.get("tool_calls"),
+                tool_call_id=turn.get("tool_call_id"),
+            )
         if reply is _STOPPED_TURN:
             return
         text = self._assistant_reply_text(reply)
@@ -5126,20 +5126,39 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             return {}
         return {'reasoning_effort': native['reasoning_effort']}
 
-    def _tool_call_is_stored(self, call_id):
-        """Whether the history holds this call. A turn that was cut short stores neither its calls nor their results."""
-        calls = (call for m in list(self.chat_history) for call in m.get("tool_calls") or ())
-        return any((call.get("id") if isinstance(call, dict) else getattr(call, "id", None)) == call_id for call in calls)
+    def _append_deferred_tool_message(self, message, note, call=None):
+        """Put the result in the place of the ``note`` that answered its call, where a model API expects it.
 
-    def _add_deferred_result(self, add, message):
-        """``add`` a late result if its call is stored; the history can't be cleared in between."""
+        A turn that was cut short stores neither its calls nor their results. A LiteLLM turn
+        stores no call whose result is still to come, so that route also hands over the ``call``.
+        """
+        if call is None:
+            with self._history_lock:
+                replaced = _put_deferred_result(self.chat_history, message, note)
+            if replaced:  # the turn may be in the session file already, with its note
+                self._store_deferred_result(message, note)
+            else:
+                logger.debug("No note left for the deferred result of call %s", message["tool_call_id"])
+            return
         with self._history_lock:
-            if self._tool_call_is_stored(message["tool_call_id"]):
-                add(message)
+            self._append_to_chat_history(call, message)
+            if (self._db is None and self._session_store is not None
+                    and self.auto_save and self.auto_save == self._session_id):
+                # The turns of this session move the auto-save position by the messages they store.
+                self._late_results = [*getattr(self, "_late_results", ()), call, message]
+                self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + 2
 
-    def _append_deferred_tool_message(self, message):
-        """Append the result to the history that owns the tool call."""
-        self._append_to_chat_history(message)
+    def _store_deferred_result(self, message, note):
+        """Give a saved session the result where it holds the note. A store without this keeps the note."""
+        replace = getattr(self._session_store, "_replace_deferred_result", None)
+        if replace is None or self._db is not None:
+            return
+        for session_id in {self._session_id, self.auto_save}:
+            if isinstance(session_id, str) and session_id:
+                try:
+                    replace(session_id, message, note)
+                except Exception as e:  # noqa: BLE001 — the history holds the result
+                    logger.warning("Failed to save a deferred tool result: %s", e)
 
     def _execute_unified_chat_completion(
         self, 
@@ -6320,7 +6339,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             _turn_token = self._begin_turn_tracking()
             # The turn's tool calls are stored with its reply; their deferred results come after them.
             _add_result = self._deferred_result_sink()
-            _deferred = _DeferredResults(partial(self._add_deferred_result, _add_result))
+            _deferred = _DeferredResults(_add_result)
             _deferred.hold()
             _deferred_token = _turn_deferred.set((self, _deferred))
 
@@ -7135,7 +7154,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             self._begin_turn_tracking()
             # As in chat(): late results come after the calls that this turn stores with its reply.
             _add_result = self._deferred_result_sink()
-            _deferred = _DeferredResults(partial(self._add_deferred_result, _add_result))
+            _deferred = _DeferredResults(_add_result)
             _deferred.hold()
             _deferred_token = _turn_deferred.set((self, _deferred))
 
@@ -8360,18 +8379,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # The history entries of this stream alone: another turn may add its own meanwhile.
                 _own_messages = [m for m in (_own_prompt, *_steering_notes) if m is not None]
 
-                def _record_own(message, append=self._append_to_chat_history):
-                    append(message)
+                def _record_own(message):
+                    self._append_to_chat_history(message)
                     _own_messages.append(message)
 
-                _add_result = self._deferred_result_sink()
-
-                def _add_deferred(message):
-                    with self._history_lock:  # a cut turn removes its messages before this or after it
-                        if self._tool_call_is_stored(message["tool_call_id"]):
-                            _record_own(message, append=_add_result)
-
-                _deferred = _DeferredResults(_add_deferred)
+                _deferred = _DeferredResults(self._deferred_result_sink())
 
                 # (emitter, start) of an llm_request with no llm_response yet,
                 # so a failed stream still closes its trace pair (F-11).
@@ -8627,7 +8639,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             _add_to_round = _round_messages.append
 
                             def _store_round(held):
-                                _round_messages.extend(held)
+                                for _m, _note in held:
+                                    _put_deferred_result(_round_messages, _m, _note)
                                 _own_messages.extend(_round_messages)
                                 self._append_to_chat_history(*_round_messages)
                             # Drop any partial record for this turn before writing
@@ -8753,7 +8766,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         # non-streaming path (F-13).
                                         from ..llm.openai_client import _handle_native_deferred_result
                                         tool_result = _handle_native_deferred_result(
-                                            tool_result, self.chat_history, tool_call.get('id'),
+                                            tool_result, _round_messages, tool_call.get('id'),
                                             tool_call['function']['name'],
                                             history_sink=_deferred,
                                         )
