@@ -221,7 +221,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5823`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5842`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:2846`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 22
 
