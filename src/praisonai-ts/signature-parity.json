@@ -3544,13 +3544,13 @@
       "counts": {
         "alias": 0,
         "camelCase": 1,
-        "exact": 0,
+        "exact": 1,
         "flattened": 0,
         "mismatches": 0,
         "missing": 0,
-        "params": 1,
+        "params": 2,
         "ts_only": 0,
-        "ts_total": 1,
+        "ts_total": 2,
         "waived": 0
       },
       "params": [
@@ -3579,16 +3579,42 @@
           "type_text": "Optional[str]",
           "waived": null,
           "warnings": []
+        },
+        {
+          "canonical": "root",
+          "default": null,
+          "default_kind": "literal",
+          "gap": null,
+          "kind": "positional",
+          "match": "exact",
+          "name": "root",
+          "required": false,
+          "ts": {
+            "canonical": "root",
+            "default": null,
+            "default_kind": "literal",
+            "kind": "positional",
+            "name": "root",
+            "required": false,
+            "type_class": "string",
+            "type_text": "string | null"
+          },
+          "ts_members": null,
+          "ts_name": "root",
+          "type_class": "string",
+          "type_text": "Optional[str]",
+          "waived": null,
+          "warnings": []
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:383",
+        "location": "src/praisonai-agents/praisonaiagents/knowledge/indexing.py:384",
         "resolved_class": "FileTracker"
       },
       "ts_only": [],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/knowledge/indexing.ts:627",
+        "location": "src/praisonai-ts/src/knowledge/indexing.ts:631",
         "resolved_class": "FileTracker"
       }
     },
@@ -7755,14 +7781,14 @@
   "totals": {
     "alias": 8,
     "camelCase": 94,
-    "exact": 124,
+    "exact": 125,
     "flattened": 2,
     "mismatches": 28,
     "missing": 1,
-    "params": 229,
+    "params": 230,
     "surfaces": 17,
     "ts_only": 109,
-    "ts_total": 346,
+    "ts_total": 347,
     "waived": 29
   },
   "waivers": [

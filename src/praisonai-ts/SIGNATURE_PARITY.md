@@ -38,9 +38,9 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 | `EscalationPipeline.__init__` | 5 | 3 | 2 | 0 | 0 | 0 | 0 | 0 | 5 / 10 |
 | `ToolsetRegistry.register_toolset` | 5 | 5 | 0 | 0 | 0 | 0 | 0 | 0 | 0 / 5 |
 | `PraisonAIError.__init__` | 6 | 2 | 4 | 0 | 0 | 0 | 1 | 1 | 1 / 7 |
-| `FileTracker.__init__` | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 / 1 |
+| `FileTracker.__init__` | 2 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 / 2 |
 | `Knowledge.__init__` | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 / 2 |
-| **Total (17 surfaces)** | 229 | 124 | 94 | 8 | 2 | 1 | 28 | 29 | 109 / 346 |
+| **Total (17 surfaces)** | 230 | 125 | 94 | 8 | 2 | 1 | 28 | 29 | 109 / 347 |
 
 ## Surfaces
 
@@ -438,13 +438,14 @@ TS-only members: `options`?
 
 ### `FileTracker.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:383`
-- TypeScript: `src/praisonai-ts/src/knowledge/indexing.ts:627`
-- Counts: 1 python params: 0 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 1
+- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:384`
+- TypeScript: `src/praisonai-ts/src/knowledge/indexing.ts:631`
+- Counts: 2 python params: 1 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 2
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
 |---|---|---|---|---|---|---|---|---|
 | `state_file` | positional | null | `Optional[str]` | camelCase | `stateFile` | null | `string \| null` | ok |
+| `root` | positional | null | `Optional[str]` | exact | `root` | null | `string \| null` | ok |
 
 TS-only members: none
 
