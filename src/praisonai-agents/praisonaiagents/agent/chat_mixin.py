@@ -5224,13 +5224,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             else:
                 logger.debug("No note left for the deferred result of call %s", message["tool_call_id"])
             return
+        auto_saved = self.auto_save and self.auto_save == self._session_id
         with self._history_lock:
             self._append_to_chat_history(call, message)
-            if (self._db is None and self._session_store is not None
-                    and self.auto_save and self.auto_save == self._session_id):
+            if self._db is None and self._session_store is not None and auto_saved:
                 # The turns of this session move the auto-save position by the messages they store.
                 self._late_results = [*getattr(self, "_late_results", ()), call, message]
                 self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + 2
+        if self._db is None and not auto_saved:
+            self._store_messages([call, message])  # no later turn saves them
 
     def _store_deferred_result(self, message, note):
         """Give a saved session the result where it holds the note. A store without this keeps the note."""
@@ -8883,7 +8885,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                             def _store_round(held):
                                 for _m, _note in held:
-                                    _put_deferred_result(_round_messages, _m, _note)
+                                    if _put_deferred_result(_round_messages, _m, _note) and not self._is_ephemeral():
+                                        self._store_deferred_result(_m, _note)  # the session has the note
                                 _own_messages.extend(_round_messages)
                                 self._append_to_chat_history(*_round_messages)
                             # Drop any partial record for this turn before writing
