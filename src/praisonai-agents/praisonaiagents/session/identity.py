@@ -130,9 +130,10 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
     Default path: ``$PRAISONAI_IDENTITY_PATH`` or ``~/.praisonai/identity.json``.
 
-    Storage format::
+    Storage format (version 2)::
 
         {
+          "version": 2,
           "links": {
             "[\\"telegram\\",\\"12345\\"]": "alice",
             "[\\"discord\\",\\"snowflake-1\\"]": "alice"
@@ -141,14 +142,21 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
     Keys are the JSON encoding of ``[platform, platform_user_id]`` so
     either field may contain any characters (including ``::``) without
-    ambiguity or collisions. Files written by older versions, whose
-    keys were ``"{platform}::{platform_user_id}"``, still load; they
-    are rewritten in the new format on the next mutation.
+    ambiguity or collisions. The file-level ``version`` decides how
+    keys decode: a legacy key can itself be a valid two-string JSON
+    array, so key shape alone cannot distinguish the formats. Files
+    written by older versions have no ``version`` and keys of the form
+    ``"{platform}::{platform_user_id}"``; they still load as legacy
+    and are rewritten as version 2 on the next mutation. A file with
+    an unrecognised ``version`` is neither decoded nor overwritten.
     """
+
+    _FORMAT_VERSION = 2
 
     def __init__(self, path: Optional[Path | str] = None) -> None:
         super().__init__()
         self._path: Path = Path(path) if path else _DEFAULT_IDENTITY_PATH
+        self._unsupported_version = False
         # Serialises concurrent disk writes so that two simultaneous
         # link()/unlink() calls cannot interleave their os.replace() and
         # lose the second writer's data.
@@ -165,37 +173,69 @@ class FileIdentityResolver(InMemoryIdentityResolver):
         )
 
     @staticmethod
-    def _decode_key(encoded: str) -> tuple[str, str]:
+    def _decode_key(encoded: str, *, versioned: bool) -> Optional[tuple[str, str]]:
+        if not versioned:
+            # Legacy format "{platform}::{platform_user_id}", split on the
+            # first separator exactly as the old resolver decoded it. A
+            # legacy key may also parse as a JSON array; it must not be
+            # reinterpreted as the versioned encoding.
+            platform, _, user = encoded.partition("::")
+            return platform, user
         try:
             parsed = json.loads(encoded)
         except json.JSONDecodeError:
-            parsed = None
+            return None
         if (
             isinstance(parsed, list)
             and len(parsed) == 2
             and all(isinstance(part, str) for part in parsed)
         ):
             return parsed[0], parsed[1]
-        # Legacy format "{platform}::{platform_user_id}".
-        platform, _, user = encoded.partition("::")
-        return platform, user
+        return None
 
     def _load(self) -> None:
         try:
             if not self._path.exists():
                 return
             data = json.loads(self._path.read_text(encoding="utf-8"))
-            links = data.get("links", {}) if isinstance(data, dict) else {}
+            if not isinstance(data, dict):
+                return
+            version = data.get("version")
+            if version is not None and not (
+                type(version) is int and version == self._FORMAT_VERSION
+            ):
+                # Written by a format this build does not understand:
+                # do not guess at its keys, and do not overwrite it.
+                self._unsupported_version = True
+                logger.warning(
+                    "FileIdentityResolver: unsupported format version %r in %s",
+                    version,
+                    self._path,
+                )
+                return
+            links = data.get("links", {})
+            if not isinstance(links, dict):
+                return
+            decoded = {}
+            for key, value in links.items():
+                if not isinstance(value, str):
+                    continue
+                pair = self._decode_key(key, versioned=version is not None)
+                if pair is not None:
+                    decoded[pair] = value
             with self._lock:
-                self._links = {
-                    self._decode_key(k): v
-                    for k, v in links.items()
-                    if isinstance(v, str)
-                }
+                self._links = decoded
         except (OSError, json.JSONDecodeError) as e:
             logger.warning("FileIdentityResolver: failed to load %s: %s", self._path, e)
 
     def _flush(self) -> None:
+        if self._unsupported_version:
+            logger.warning(
+                "FileIdentityResolver: not overwriting %s (unsupported "
+                "format version); changes are kept in memory only",
+                self._path,
+            )
+            return
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             # Hold _flush_lock for the entire write (snapshot + disk I/O) so
@@ -204,6 +244,7 @@ class FileIdentityResolver(InMemoryIdentityResolver):
             with self._flush_lock:
                 with self._lock:
                     payload = {
+                        "version": self._FORMAT_VERSION,
                         "links": {
                             self._encode_key(p, u): uid
                             for (p, u), uid in self._links.items()

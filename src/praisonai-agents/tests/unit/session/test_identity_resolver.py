@@ -207,6 +207,124 @@ class TestFileIdentityResolver:
         assert r2.resolve("telegram", "12345") == "alice"
         assert r2.resolve("a::b", "c") == "alice"
 
+    def test_legacy_key_that_is_valid_json_array_loads_as_legacy(self, tmp_path):
+        """Unversioned files are legacy even when a key parses as JSON.
+
+        The old resolver stored platform='["telegram","' and
+        platform_user_id='"]' under the key '["telegram","::"]', which is
+        also the JSON encoding of ("telegram", "::"). The file-level
+        version, not the key shape, must decide how it decodes.
+        """
+        import json
+
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        path.write_text(
+            json.dumps({"links": {'["telegram","::"]': "alice"}}),
+            encoding="utf-8",
+        )
+        r = FileIdentityResolver(path=path)
+        assert r.resolve('["telegram","', '"]') == "alice"
+        assert r.resolve("telegram", "::") == "telegram:::"
+
+        # Migration on the next mutation preserves the original pair and
+        # stamps the new format version.
+        r.link("discord", "snowflake-1", "alice")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["version"] == 2
+        r2 = FileIdentityResolver(path=path)
+        assert r2.resolve('["telegram","', '"]') == "alice"
+        assert r2.resolve("telegram", "::") == "telegram:::"
+        assert r2.resolve("discord", "snowflake-1") == "alice"
+
+    def test_versioned_key_decodes_as_json_not_legacy(self, tmp_path):
+        """The same key string means the JSON pair in a versioned file."""
+        import json
+
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        path.write_text(
+            json.dumps({"version": 2, "links": {'["telegram","::"]': "alice"}}),
+            encoding="utf-8",
+        )
+        r = FileIdentityResolver(path=path)
+        assert r.resolve("telegram", "::") == "alice"
+        assert r.resolve('["telegram","', '"]') == '["telegram",":"]'
+
+    def test_written_file_is_versioned(self, tmp_path):
+        import json
+
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        FileIdentityResolver(path=path).link("telegram", "12345", "alice")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data == {"version": 2, "links": {'["telegram","12345"]': "alice"}}
+
+    def test_legacy_user_id_with_separator_migrates(self, tmp_path):
+        """Legacy keys split on the first "::", as the old resolver did."""
+        import json
+
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        path.write_text(
+            json.dumps({"links": {"telegram::x::y": "alice"}}), encoding="utf-8"
+        )
+        r = FileIdentityResolver(path=path)
+        assert r.resolve("telegram", "x::y") == "alice"
+        r.link("discord", "snowflake-1", "alice")
+        assert FileIdentityResolver(path=path).resolve("telegram", "x::y") == "alice"
+
+    def test_versioned_malformed_keys_skipped_valid_kept(self, tmp_path):
+        import json
+
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "links": {
+                        '["telegram","12345"]': "alice",
+                        "discord::snowflake-1": "bob",
+                        '["only-one"]': "carol",
+                        "[1,2]": "dave",
+                        '["slack","U1"]': 42,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        r = FileIdentityResolver(path=path)
+        assert r.resolve("telegram", "12345") == "alice"
+        assert r.resolve("discord", "snowflake-1") == "discord:snowflake-1"
+        assert r.resolve("slack", "U1") == "slack:U1"
+        assert r.links_for("bob") == []
+        assert r.links_for("carol") == []
+        assert r.links_for("dave") == []
+
+    @pytest.mark.parametrize("version", [1, 3, "2", True])
+    def test_unknown_version_not_decoded_or_overwritten(self, tmp_path, version):
+        """A format this build does not understand is left untouched."""
+        import json
+
+        from praisonaiagents.session.identity import FileIdentityResolver
+
+        path = tmp_path / "identity.json"
+        original = json.dumps(
+            {"version": version, "links": {'["telegram","12345"]': "alice"}}
+        )
+        path.write_text(original, encoding="utf-8")
+        r = FileIdentityResolver(path=path)
+        assert r.resolve("telegram", "12345") == "telegram:12345"
+
+        r.link("discord", "snowflake-1", "alice")
+        assert path.read_text(encoding="utf-8") == original
+
     def test_file_permissions_restricted(self, tmp_path):
         import sys
         if sys.platform.startswith("win"):
