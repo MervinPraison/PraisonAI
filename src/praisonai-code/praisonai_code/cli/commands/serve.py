@@ -524,7 +524,7 @@ def serve_ui_gateway(
 def serve_rag(
     host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to"),
     port: int = typer.Option(9000, "--port", "-p", help="Port to bind to"),
-    collection: str = typer.Option("default", "--collection", "-c", help="Collection name"),
+    collection: Optional[str] = typer.Option(None, "--collection", "-c", help="Collection name (env: PRAISONAI_COLLECTION)"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path, also for the user, agent or run to search"),
 ):
     """Start RAG query server.
