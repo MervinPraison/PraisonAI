@@ -39,6 +39,24 @@ def _strict_validation_enabled() -> bool:
     return os.getenv("PRAISONAI_VALIDATE_STRICT", "false").lower() == "true"
 
 
+def _unique_key(key: str, existing: dict, index: int) -> str:
+    """``key`` itself when free, else the first unused ``key__dup_<n>``.
+
+    ``n`` starts at the entry's position, so an ordinary duplicate keeps the
+    name it has always had. It only moves past that when an earlier entry
+    already used that suffixed name itself (``a``, ``a__dup_2``, ``a``),
+    which a single suffix would silently overwrite.
+    """
+    if key not in existing:
+        return key
+    suffix = index
+    candidate = f"{key}__dup_{suffix}"
+    while candidate in existing:
+        suffix += 1
+        candidate = f"{key}__dup_{suffix}"
+    return candidate
+
+
 def _list_to_dict(entries: list, prefix: str, kind: str, strict: bool | None = None) -> dict:
     """Convert a list of named entries to a dict, preserving duplicates.
 
@@ -60,7 +78,7 @@ def _list_to_dict(entries: list, prefix: str, kind: str, strict: bool | None = N
         key = entry.get("name") or f"{prefix}_{i}"
         if key in normalized:
             duplicates.append(key)
-            key = f"{key}__dup_{i}"
+            key = _unique_key(key, normalized, i)
         normalized[key] = entry
     if duplicates:
         msg = f"Duplicate {kind} name(s) in YAML: {sorted(set(duplicates))}"
@@ -149,7 +167,7 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
                 if strict:
                     raise ValueError(dup_msg)
                 logger.warning("%s — kept both by suffixing keys; rename to silence.", dup_msg)
-                task_name = f"{task_name}__dup_{i}"
+                task_name = _unique_key(task_name, entry, i)
             entry[task_name] = {
                 k: v for k, v in task.items() if k != "agent"
             }
