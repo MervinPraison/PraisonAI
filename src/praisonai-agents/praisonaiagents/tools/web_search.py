@@ -80,8 +80,8 @@ def _check_brave() -> tuple[bool, Optional[str]]:
 
 def _check_searxng() -> tuple[bool, Optional[str]]:
     """Check if SearxNG is available."""
-    if util.find_spec("requests") is None:
-        return False, "requests package not installed"
+    if util.find_spec("httpx") is None:
+        return False, "httpx package not installed"
     return True, None
 
 def _check_parallel() -> tuple[bool, Optional[str]]:
@@ -205,8 +205,11 @@ def _search_exa(query: str, max_results: int = 5, full_text: bool = True) -> Lis
         full_text: True for full page text (more tokens), False for highlights only.
     """
     from exa_py import Exa
-    
-    client = Exa(os.environ.get("EXA_API_KEY"))
+    from .exa_tools import _resolve_exa_base_url
+
+    api_key = os.environ.get("EXA_API_KEY")
+    base_url = _resolve_exa_base_url()
+    client = Exa(api_key, base_url=base_url) if base_url else Exa(api_key)
     # Exa.search() takes no text= option, so ask for the page contents through
     # search_and_contents(), as ExaTools does. Highlights are only returned when
     # requested, and text has to be turned off explicitly or the SDK adds its
@@ -328,9 +331,9 @@ def _search_duckduckgo(query: str, max_results: int = 5) -> List[Dict[str, Any]]
 def _search_searxng(query: str, max_results: int = 5, searxng_url: Optional[str] = None) -> List[Dict[str, Any]]:
     """Search using SearxNG."""
     from praisonaiagents.tools.url_safety import validate_searxng_url
-    from .searxng_tools import _searxng_request
+    from .searxng_tools import _resolve_searxng_url, _searxng_request
     
-    url = searxng_url or os.environ.get("SEARXNG_URL", DEFAULT_SEARXNG_URL)
+    url = _resolve_searxng_url(searxng_url)
     if validate_searxng_url(url) is None:
         raise ValueError("SearxNG URL blocked by SSRF policy")
     
@@ -360,7 +363,11 @@ _PROVIDER_HOSTS = {
     "parallel": "search.parallel.ai",
 }
 
-def _check_provider_egress(provider_name: str, searxng_url: Optional[str] = None) -> None:
+def _check_provider_egress(
+    provider_name: str,
+    searxng_url: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> None:
     """Raise ``EgressBlockedError`` if the active egress policy refuses the provider."""
     from urllib.parse import urlsplit
     from .url_safety import EgressBlockedError, check_egress_host, egress_policy_active
@@ -370,9 +377,12 @@ def _check_provider_egress(provider_name: str, searxng_url: Optional[str] = None
     host = _PROVIDER_HOSTS.get(provider_name)
     try:
         if provider_name == "searxng":
-            host = urlsplit(searxng_url or os.environ.get("SEARXNG_URL", DEFAULT_SEARXNG_URL)).hostname
-        elif provider_name == "exa" and os.environ.get("EXA_BASE_URL", "").strip():
-            host = urlsplit(os.environ["EXA_BASE_URL"].strip()).hostname
+            from .searxng_tools import _resolve_searxng_url
+            host = urlsplit(_resolve_searxng_url(searxng_url)).hostname
+        elif provider_name == "exa":
+            exa_url = (base_url if base_url is not None else os.environ.get("EXA_BASE_URL", "")).strip()
+            if exa_url:
+                host = urlsplit(exa_url).hostname
     except (AttributeError, TypeError, ValueError):  # malformed URL: refuse it, so the next provider runs
         host = None
     if not host:
@@ -442,7 +452,7 @@ def search_web(
     
     # Check for WEB_SEARCH_PROVIDER env var (set by CLI --web-provider flag)
     if providers is None:
-        env_provider = os.environ.get("WEB_SEARCH_PROVIDER")
+        env_provider = os.environ.get("WEB_SEARCH_PROVIDER", "").strip()
         if env_provider:
             providers = env_provider
             logger.debug(f"Using provider from WEB_SEARCH_PROVIDER env var: {env_provider}")
@@ -451,25 +461,36 @@ def search_web(
     if providers:
         # Handle string input (LLM might pass "provider1, provider2" instead of list)
         if isinstance(providers, str):
-            providers = [p.strip() for p in providers.split(",")]
+            requested = [p.strip() for p in providers.split(",") if p.strip()]
+        else:
+            requested = [str(p).strip() for p in providers if str(p).strip()]
         
-        # Filter to only valid provider names
-        provider_order = []
-        for name in providers:
-            name_lower = name.lower().strip()
-            matched = False
-            for pname, check_fn, search_fn in SELECTABLE_SEARCH_PROVIDERS:
-                if pname == name_lower:
-                    provider_order.append((pname, check_fn, search_fn))
-                    matched = True
-                    break
-            if not matched:
-                logger.warning(f"Invalid provider '{name}'. Valid providers: {valid_provider_names}")
-        
-        # If no valid providers specified, fall back to default order
-        if not provider_order:
-            logger.warning(f"No valid providers in {providers}. Using default order: {valid_provider_names}")
+        if not requested:
             provider_order = SEARCH_PROVIDERS
+        else:
+            # Filter to only valid provider names
+            provider_order = []
+            invalid = []
+            for name in requested:
+                name_lower = name.lower()
+                matched = False
+                for pname, check_fn, search_fn in SELECTABLE_SEARCH_PROVIDERS:
+                    if pname == name_lower:
+                        provider_order.append((pname, check_fn, search_fn))
+                        matched = True
+                        break
+                if not matched:
+                    invalid.append(name)
+                    logger.warning(f"Invalid provider '{name}'. Valid providers: {valid_provider_names}")
+            
+            # Never silently fall back to default providers when caller explicitly requested provider(s)
+            if not provider_order:
+                error_msg = (
+                    f"Unknown search provider(s): {', '.join(invalid)}. "
+                    f"Valid providers: {', '.join(valid_provider_names)}"
+                )
+                logger.error(f"search_web: {error_msg}")
+                return [{"error": error_msg}]
     else:
         provider_order = SEARCH_PROVIDERS
     

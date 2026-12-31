@@ -60,6 +60,11 @@ def _result(r, *contents: str) -> Dict[str, Any]:
         **_given(**{name: getattr(r, name, None) for name in contents})
     }
 
+def _resolve_exa_base_url(base_url: Optional[str] = None) -> Optional[str]:
+    """Return explicit Exa base URL or ``EXA_BASE_URL`` env var, if set."""
+    return (base_url or "").strip() or os.environ.get("EXA_BASE_URL", "").strip() or None
+
+
 class ExaTools:
     """Exa search and research tools.
     
@@ -77,28 +82,33 @@ class ExaTools:
         results = exa.search("AI startups", num_results=5)
     """
     
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None):
         """Initialize ExaTools.
         
         Args:
             api_key: Exa API key. If not provided, uses EXA_API_KEY env var.
+            base_url: Optional Exa API base URL. If not provided, uses EXA_BASE_URL env var.
         """
         self.api_key = api_key or os.environ.get("EXA_API_KEY")
+        self.base_url = (base_url or "").strip() or None
         self._client = None
+        self._client_base_url: Optional[str] = None
         self.logger = get_logger(__name__)
     
     def _get_client(self):
         """Get or create Exa client."""
         from .web_search import _check_provider_egress
 
-        _check_provider_egress("exa")
+        base_url = self._client_base_url if self._client is not None else _resolve_exa_base_url(self.base_url)
+        _check_provider_egress("exa", base_url=base_url)
         if self._client is None:
             is_available, error = _check_exa_available(self.api_key)
             if not is_available:
                 raise ImportError(error)
             
             from exa_py import Exa
-            self._client = Exa(self.api_key)
+            self._client = Exa(self.api_key, base_url=base_url) if base_url else Exa(self.api_key)
+            self._client_base_url = base_url or ""
         return self._client
     
     def search(
