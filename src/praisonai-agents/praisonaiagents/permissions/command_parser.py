@@ -71,12 +71,23 @@ _POSIX_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
 # as valueless, which over-approximates safely (the next token is re-parsed as
 # a command and still checked against deny rules).
 _WRAPPER_VALUE_FLAGS = {
-    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-r", "-t", "-U", "-R", "-T"}),
+    "sudo": frozenset(
+        {
+            "-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt",
+            "-C", "--close-from", "-r", "--role", "-t", "--type",
+            "-U", "--other-user", "-R", "--chroot", "-T", "--command-timeout",
+            "-D", "--chdir",
+        }
+    ),
     "doas": frozenset({"-u", "-C"}),
-    "nice": frozenset({"-n"}),
-    "ionice": frozenset({"-c", "-n", "-p"}),
-    "env": frozenset({"-u", "-C", "-S"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "--pid"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "stdbuf": frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}),
 }
+
+_POSIX_SHELL_VALUE_LONG_FLAGS = frozenset({"--rcfile", "--init-file"})
 
 # Shell *parameter* expansion that bash resolves at runtime, invisibly to the
 # static tokenizer. ``rm${IFS}-rf${IFS}/`` tokenizes as one opaque token here
@@ -667,44 +678,133 @@ def _is_standard_bin_path(executable: str) -> bool:
     return False
 
 
+def _split_env_string(value: str) -> List[str]:
+    """Split an ``env -S`` / ``--split-string`` argument into argv tokens."""
+    try:
+        return shlex.split(value, comments=False, posix=True)
+    except ValueError:
+        return value.split()
+
+
+def _consumes_next_token(flag: str, value_flags: frozenset) -> bool:
+    """Return ``True`` when *flag* takes its value from the next argv token."""
+    if "=" in flag:
+        return False
+    if flag in value_flags:
+        return True
+    if flag.startswith("-") and not flag.startswith("--") and len(flag) > 2:
+        for idx, ch in enumerate(flag[1:]):
+            if f"-{ch}" in value_flags:
+                return idx == len(flag) - 2
+    return False
+
+
+def _extract_posix_shell_command(args: List[str]) -> Optional[str]:
+    """Return the command string passed to a POSIX shell's ``-c`` flag, if any.
+
+    Recognises clustered short options (``-lc``, ``-ec``, ``-xc``), options
+    following ``-c`` (``-c -l``, ``-c --``, ``-c -o pipefail``), and long
+    options preceding ``-c``.
+    """
+    i = 0
+    n = len(args)
+    has_c = False
+    while i < n:
+        tok = args[i]
+        if tok in ("--", "-"):
+            i += 1
+            break
+        if tok.startswith("--"):
+            i += 1
+            if "=" not in tok and tok in _POSIX_SHELL_VALUE_LONG_FLAGS and i < n:
+                i += 1
+            continue
+        if len(tok) >= 2 and tok[0] in ("-", "+"):
+            prefix = tok[0]
+            i += 1
+            for idx, ch in enumerate(tok[1:]):
+                if ch == "c" and prefix == "-":
+                    has_c = True
+                elif ch in ("o", "O"):
+                    if idx == len(tok) - 2 and i < n:
+                        i += 1
+                    break
+            continue
+        break
+    if has_c and i < n:
+        return args[i]
+    return None
+
+
 def _skip_wrapper_operands(name: str, rest: List[str]) -> List[str]:
     """Drop a wrapper's own flags/operands, returning the inner argv.
 
-    ``rest`` is the argument list following the wrapper executable. Leading
-    ``VAR=val`` assignments (``env FOO=bar cmd``) and option flags are dropped.
-    ``timeout``/``nice``/``ionice`` take a leading non-flag operand (a duration
-    or priority value) before the real command, which is also skipped.
+    ``rest`` is the argument list following the wrapper executable. Leading and
+    post-flag ``VAR=val`` assignments (``env FOO=bar cmd``, ``env -i FOO=bar cmd``)
+    and option flags are dropped. ``env -S`` / ``--split-string`` splits its
+    argument and continues parsing the expanded tokens. ``timeout``/``nice``/``ionice``
+    take a leading non-flag operand (a duration or priority value) before the
+    real command, which is also skipped.
     """
+    args = list(rest)
     i = 0
-    n = len(rest)
-    # ``env``/``command`` leading ``VAR=val`` assignments precede the command.
-    while i < n and "=" in rest[i] and not rest[i].startswith("-") \
-            and rest[i].split("=", 1)[0].isidentifier():
-        i += 1
-    # Skip wrapper option flags (``sudo -u root``, ``env -i``). Flags that take
-    # a separate value token (``sudo -u <user>``) consume the following token so
-    # the real command is not mistaken for the value.
     value_flags = _WRAPPER_VALUE_FLAGS.get(name, frozenset())
-    while i < n and rest[i].startswith("-"):
-        # ``--`` ends option parsing: everything after is the command.
-        if rest[i] == "--":
+    splits = 0
+    # Leading ``VAR=val`` assignments precede the command.
+    while i < len(args) and not args[i].startswith("-") and _is_assignment(args[i]):
+        i += 1
+    # Skip wrapper option flags (``sudo -u root``, ``env -i``, ``timeout -s KILL``).
+    while i < len(args) and args[i].startswith("-"):
+        flag = args[i]
+        # ``--`` ends option parsing: everything after is the command (or env VAR=val).
+        if flag == "--":
             i += 1
             break
-        flag = rest[i]
         i += 1
-        # ``-u=root`` carries its value inline; ``-u root`` consumes the next
-        # token. Unknown flags are treated as valueless (safe over-approx).
-        if "=" not in flag and flag in value_flags and i < n:
+        # ``env -S "..."`` / ``env --split-string="..."`` expands the string
+        # into leading argv words for ``env`` to continue parsing.
+        if name == "env" and splits < 8:
+            split_val: Optional[str] = None
+            if flag == "--split-string" and i < len(args):
+                split_val = args[i]
+                i += 1
+            elif flag.startswith("--split-string="):
+                split_val = flag.split("=", 1)[1]
+            elif not flag.startswith("--") and len(flag) >= 2:
+                for idx, ch in enumerate(flag[1:]):
+                    if ch in ("u", "C"):
+                        if idx == len(flag) - 2 and i < len(args):
+                            i += 1
+                        break
+                    if ch == "S":
+                        rest_chars = flag[idx + 2:]
+                        if rest_chars:
+                            split_val = rest_chars
+                        elif i < len(args):
+                            split_val = args[i]
+                            i += 1
+                        break
+                if split_val is None:
+                    continue
+            if split_val is not None:
+                splits += 1
+                args = _split_env_string(split_val) + args[i:]
+                i = 0
+                while i < len(args) and not args[i].startswith("-") and _is_assignment(args[i]):
+                    i += 1
+                continue
+        if _consumes_next_token(flag, value_flags) and i < len(args):
+            i += 1
+    # Post-flag ``VAR=val`` assignments (``env -i FOO=bar cmd``, ``sudo -u root FOO=bar cmd``).
+    if name in ("env", "sudo"):
+        while i < len(args) and not args[i].startswith("-") and _is_assignment(args[i]):
             i += 1
     # ``timeout 5 cmd`` / ``timeout 5s cmd`` / ``nice -n 5 cmd``: skip a single
-    # leading duration/priority operand. ``timeout`` durations may carry a unit
-    # suffix (``s``/``m``/``h``/``d``), so ``5s`` must still be recognised as the
-    # operand rather than mistaken for the command (which would let a broad allow
-    # match while the specific ``rm`` deny never fires).
-    if name in ("timeout", "nice", "ionice") and i < n:
-        if _is_duration_operand(rest[i], allow_unit=(name == "timeout")):
+    # leading duration/priority operand.
+    if name in ("timeout", "nice", "ionice") and i < len(args):
+        if _is_duration_operand(args[i], allow_unit=(name == "timeout")):
             i += 1
-    return rest[i:]
+    return args[i:]
 
 
 def _is_duration_operand(token: str, *, allow_unit: bool) -> bool:
@@ -758,18 +858,20 @@ def _normalize_posix_argv(tokens: List[str]) -> List["ShellOp"]:
     while argv and guard < 32:
         guard += 1
         name = _basename(argv[0])
-        is_shell = name in _POSIX_SHELLS and "-c" in argv[1:]
+        shell_script = (
+            _extract_posix_shell_command(argv[1:])
+            if name in _POSIX_SHELLS
+            else None
+        )
+        is_shell = shell_script is not None
         is_wrapper = name in _POSIX_PREFIX_WRAPPERS
         if (is_shell or is_wrapper) and _is_external_path(argv[0]):
             # The wrapper/shell binary itself lives outside the trusted bindirs;
             # keep it as a path-shaped op so the workspace gate still prompts.
             guard_ops.append(ShellOp(executable=argv[0]))
         if is_shell:
-            idx = argv.index("-c", 1)
-            if idx + 1 < len(argv):
-                inner_ops = list(parse_command(argv[idx + 1]))
-                return guard_ops + inner_ops
-            return guard_ops + [ShellOp(executable=argv[0], args=list(argv[1:]))]
+            inner_ops = list(parse_command(shell_script))
+            return guard_ops + inner_ops
         if is_wrapper:
             inner = _skip_wrapper_operands(name, argv[1:])
             if not inner:
@@ -975,13 +1077,18 @@ def variable_settings(cmd: str) -> List[str]:
             elif _is_assignment(words[0]):
                 found.append(segment)
                 break
-            elif name in _POSIX_SHELLS and "-c" in words[1:-1]:
-                found += variable_settings(words[words.index("-c", 1) + 1])
+            elif name in _POSIX_SHELLS:
+                script = _extract_posix_shell_command(words[1:])
+                if script is not None:
+                    found += variable_settings(script)
                 break
             elif name in _POSIX_PREFIX_WRAPPERS:
                 rest = _skip_wrapper_operands(name, words[1:])
-                skipped = words[1:len(words) - len(rest)]
-                if any(name == "env" or _is_assignment(w) for w in skipped):
+                if name == "env" and words[1:] != rest:
+                    found.append(segment)
+                    break
+                skipped = words[1:max(1, len(words) - len(rest))]
+                if any(_is_assignment(w) for w in skipped):
                     found.append(segment)
                     break
                 words = rest
