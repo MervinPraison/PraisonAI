@@ -10,7 +10,7 @@ import json
 import logging
 from collections import OrderedDict
 from contextvars import ContextVar
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from .registry import (
     get_tool_registry,
@@ -47,6 +47,9 @@ MAX_RUNNING_TASKS = 100
 
 # MCP session of the message being handled; tasks belong to one session.
 _session_id: ContextVar[Optional[str]] = ContextVar("mcp_session_id", default=None)
+
+# Authenticated caller identity of the message being handled, if any.
+_caller_id: ContextVar[Optional[str]] = ContextVar("mcp_caller_id", default=None)
 
 # True inside the background call of a task, False for every other call.
 _in_task: ContextVar[bool] = ContextVar("mcp_in_task", default=False)
@@ -155,12 +158,13 @@ class MCPServer:
         self._client_info: Optional[Dict[str, Any]] = None
         self._protocol_version: str = PROTOCOL_VERSION
         
-        # Cancellation support
-        self._active_requests: Dict[str, asyncio.Task] = {}
-        # Ordered so overflow eviction drops the *oldest* id (FIFO), never the
-        # id that was just added (a plain set.pop() removes an arbitrary element
+        # Cancellation support, keyed by ((session_id, caller_id), request_id)
+        self._active_requests: Dict[Tuple[Tuple[Optional[str], Optional[str]], str], asyncio.Task] = {}
+        self._active_request_methods: Dict[Tuple[Tuple[Optional[str], Optional[str]], str], str] = {}
+        # Ordered so overflow eviction drops the *oldest* key (FIFO), never the
+        # key that was just added (a plain set.pop() removes an arbitrary element
         # and could silently forget a cancellation that had just arrived).
-        self._cancelled_requests: "OrderedDict[str, None]" = OrderedDict()
+        self._cancelled_requests: "OrderedDict[Tuple[Tuple[Optional[str], Optional[str]], str], None]" = OrderedDict()
         self._max_cancelled_requests = 10000
         
         # Progress notification callback
@@ -229,9 +233,26 @@ class MCPServer:
                 notification["params"]["total"] = total
             await self._progress_callback(notification)
     
-    def is_cancelled(self, request_id: str) -> bool:
-        """Check if a request has been cancelled."""
-        return request_id in self._cancelled_requests
+    @staticmethod
+    def _request_key(
+        request_id: Any,
+        session_id: Optional[str] = None,
+        caller_id: Optional[str] = None,
+    ) -> Tuple[Tuple[Optional[str], Optional[str]], str]:
+        """Build a caller-scoped key ``((session_id, caller_id), request_id)``."""
+        return ((session_id, caller_id), str(request_id))
+
+    def is_cancelled(
+        self,
+        request_id: str,
+        session_id: Optional[str] = None,
+        caller_id: Optional[str] = None,
+    ) -> bool:
+        """Check if a request has been cancelled within the caller's scope."""
+        effective_session = _session_id.get() if session_id is None else session_id
+        effective_caller = _caller_id.get() if caller_id is None else caller_id
+        rkey = self._request_key(request_id, effective_session, effective_caller)
+        return rkey in self._cancelled_requests
     
     def _enforce_scopes(
         self,
@@ -262,11 +283,17 @@ class MCPServer:
 
         requirement = get_operation_scopes(method)
         if requirement is None:
-            if method in ("initialize", "ping") or str(method).startswith("notifications/"):
+            if method in ("initialize", "ping") or (
+                str(method).startswith("notifications/")
+                and method != "notifications/cancelled"
+            ):
                 return None
-            from .auth.scopes import ScopeRequirement
+            from .auth.scopes import MCP_SCOPES, ScopeRequirement
 
-            requirement = ScopeRequirement(["admin"])  # unmapped methods fail closed
+            if method == "notifications/cancelled":
+                requirement = ScopeRequirement(list(MCP_SCOPES.keys()), any_of=True)
+            else:
+                requirement = ScopeRequirement(["admin"])  # unmapped methods fail closed
 
         if self._scope_manager is None:
             self._scope_manager = ScopeManager()
@@ -284,6 +311,7 @@ class MCPServer:
         message: Dict[str, Any],
         granted_scopes: Optional[list] = SCOPE_ENFORCEMENT_DISABLED,
         session_id: Optional[str] = None,
+        caller_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Handle an incoming JSON-RPC message.
@@ -295,7 +323,9 @@ class MCPServer:
                 (possibly empty) enables per-method enforcement via
                 ``OPERATION_SCOPES``.
             session_id: MCP session of the caller, if the transport has one. A
-                task can only be used from the session that created it.
+                task or in-flight request can only be used from the session that
+                created it.
+            caller_id: Authenticated caller identity, if the transport has one.
 
         Returns:
             Response message or None for notifications
@@ -319,21 +349,41 @@ class MCPServer:
         
         # Handle cancellation notification
         if method == "notifications/cancelled":
-            request_id = params.get("requestId")
-            if request_id:
-                rid = str(request_id)
-                self._cancelled_requests[rid] = None
-                while len(self._cancelled_requests) > self._max_cancelled_requests:
-                    self._cancelled_requests.popitem(last=False)  # drop oldest
-                # Cancel the in-flight task if one is registered. Once we have
-                # acted on the cancellation we drop the marker so a later request
-                # that reuses the same JSON-RPC id is not spuriously cancelled by
-                # this stale entry.
-                task = self._active_requests.get(rid)
+            scope_error = self._enforce_scopes(method, granted_scopes)
+            if scope_error is not None:
+                if is_notification:
+                    return None
+                return self._error_response(
+                    msg_id, scope_error["code"], scope_error["message"], data=scope_error["data"]
+                )
+            request_id = params.get("requestId") if isinstance(params, dict) else None
+            if request_id is not None and request_id != "":
+                rkey = self._request_key(
+                    request_id, session_id=session_id, caller_id=caller_id
+                )
+                task = self._active_requests.get(rkey)
                 if task is not None:
+                    target_method = self._active_request_methods.get(rkey)
+                    if target_method is not None:
+                        target_scope_error = self._enforce_scopes(
+                            target_method, granted_scopes
+                        )
+                        if target_scope_error is not None:
+                            if is_notification:
+                                return None
+                            return self._error_response(
+                                msg_id,
+                                target_scope_error["code"],
+                                target_scope_error["message"],
+                                data=target_scope_error["data"],
+                            )
                     task.cancel()
-                    self._cancelled_requests.pop(rid, None)
+                    self._cancelled_requests.pop(rkey, None)
                     logger.debug(f"Cancelled request: {request_id}")
+                else:
+                    self._cancelled_requests[rkey] = None
+                    while len(self._cancelled_requests) > self._max_cancelled_requests:
+                        self._cancelled_requests.popitem(last=False)  # drop oldest
             return None
         
         # Check if method exists
@@ -357,26 +407,31 @@ class MCPServer:
         # incoming ``notifications/cancelled`` can actually cancel the in-flight
         # work (a plain ``await handler(...)`` leaves nothing to cancel).
         session_token = _session_id.set(session_id)
+        caller_token = _caller_id.set(caller_id)
         try:
             if not is_notification:
-                rid = str(msg_id)
+                rkey = self._request_key(
+                    msg_id, session_id=session_id, caller_id=caller_id
+                )
                 task = asyncio.ensure_future(handler(params))
-                self._active_requests[rid] = task
+                self._active_requests[rkey] = task
+                self._active_request_methods[rkey] = method
                 try:
                     # Honour a cancellation that arrived before we registered,
                     # then consume the marker so it cannot cancel a *future*
                     # request that reuses this id. (Stored values are ``None``,
                     # so test membership rather than the popped value.)
-                    if rid in self._cancelled_requests:
-                        self._cancelled_requests.pop(rid, None)
+                    if rkey in self._cancelled_requests:
+                        self._cancelled_requests.pop(rkey, None)
                         task.cancel()
                     result = await task
                 finally:
-                    # Only remove *our* registration: a concurrent client that
-                    # reused this id may have already replaced the entry with its
+                    # Only remove *our* registration: a concurrent request that
+                    # reused this key may have already replaced the entry with its
                     # own task, which must not be evicted by our cleanup.
-                    if self._active_requests.get(rid) is task:
-                        self._active_requests.pop(rid, None)
+                    if self._active_requests.get(rkey) is task:
+                        self._active_requests.pop(rkey, None)
+                        self._active_request_methods.pop(rkey, None)
                 return self._success_response(msg_id, result)
             await handler(params)
             return None
@@ -395,6 +450,7 @@ class MCPServer:
                 return None
             return self._error_response(msg_id, INTERNAL_ERROR, str(e))
         finally:
+            _caller_id.reset(caller_token)
             _session_id.reset(session_token)
 
     async def _handle_initialize(self, params: Dict[str, Any]) -> Dict[str, Any]:
