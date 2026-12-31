@@ -1099,9 +1099,8 @@ class Knowledge:
                 delete_first = bool(old_ids) and getattr(self.memory, "merges_entries", False)
                 if delete_first:
                     stale = self._unshared_chunks(tracker, filepath, old_ids)
-                    had = len(old_ids)
                     old_ids = self._delete_stale_chunks(stale, filepath)
-                    removed = len(old_ids) < had
+                    removed = len(old_ids) < len(stale)
                     tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=old_ids)
 
                 # Index the file
@@ -1115,6 +1114,7 @@ class Knowledge:
                 
                 # Count chunks and collect the new memory IDs for this file
                 new_memory_ids = []
+                named_ids = []  # every entry the store named, changed ones too
                 failed_chunks = 0
                 if add_result and isinstance(add_result, dict):
                     results_list = add_result.get('results', [])
@@ -1123,6 +1123,7 @@ class Knowledge:
                     total_chunks += stored or len(results_list)
                     for entry in results_list:
                         if isinstance(entry, dict) and entry.get('id') is not None:
+                            named_ids.append(entry['id'])
                             # mem0 also names entries it only changed: maybe another file's.
                             if entry.get('event', 'ADD') == 'ADD':
                                 new_memory_ids.append(entry['id'])
@@ -1153,7 +1154,10 @@ class Knowledge:
                 # cleanup). Any old IDs that failed to delete are retained so the
                 # next run retries them rather than leaving orphaned chunks.
                 file_info = tracker.get_file_info(filepath)
-                if not delete_first and failed:
+                if delete_first:
+                    # One the store just changed holds new text now: keep it.
+                    failed = [i for i in old_ids if i not in named_ids]
+                if failed:
                     file_info["stale_ids"] = failed
                 if failed_chunks:
                     file_info["hash"] = None  # incomplete: index it again next time

@@ -37,3 +37,29 @@ def test_the_old_chunk_goes_on_the_next_run_of_an_unchanged_folder(knowledge, do
     assert texts(knowledge) == ["Refunds take 30 days.", "Shipping takes 3 days."]
     knowledge.index("docs", user_id="alice")
     assert len(calls) == 2  # a chunk that is gone is not tried again
+
+
+def test_a_merging_store_also_tries_the_old_chunk_again(knowledge, docs):  # noqa: F811
+    knowledge.memory.merges_entries = True
+    knowledge.index("docs", user_id="alice")
+    (docs / "a.md").write_text("Refunds take 30 days.\n")
+    _fail_once(knowledge, "False")
+    knowledge.index("docs", user_id="alice")
+    assert "Refunds take 14 days." in texts(knowledge)
+
+    assert knowledge.index("docs", user_id="alice").files_skipped == 2
+    assert texts(knowledge) == ["Refunds take 30 days.", "Shipping takes 3 days."]
+
+
+def test_shared_chunks_that_stay_are_not_reported_as_removed(knowledge, docs):  # noqa: F811
+    knowledge.memory.merges_entries = True
+    knowledge.index("docs", user_id="alice")
+    (docs / "a.md").write_text("Refunds take 30 days.\n")
+    knowledge._unshared_chunks = lambda tracker, filepath, ids: []  # another file has them too
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("store is down")
+
+    knowledge.add = refuse
+    errors = knowledge.index("docs", user_id="alice").errors
+    assert errors and not any("already removed" in error for error in errors)
