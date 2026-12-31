@@ -1821,6 +1821,21 @@ class ToolExecutionMixin:
                 return asked, content
         return asked, None
 
+    def _is_auto_history_session_id(self, session_id: Any) -> bool:
+        """Return True when *session_id* is an auto-generated ``history_...`` id."""
+        if not isinstance(session_id, str) or not session_id.startswith('history_'):
+            return False
+        if not getattr(self, '_history_enabled', False):
+            return False
+        if getattr(self, '_history_session_id', None) != session_id:
+            return False
+        memory_cfg = getattr(self, '_memory_config', None)
+        if getattr(memory_cfg, 'session_id', None):
+            return False
+        if getattr(self, 'auto_save', None):
+            return False
+        return True
+
     def _build_agent_state(self, retry_key=None):
         """Construct the AgentState injected into tools for the current call.
 
@@ -1845,13 +1860,19 @@ class ToolExecutionMixin:
             idempotency_key = None
         run_id = run_id or _current_turn_id(self)
         asked, answered = self._last_messages()
+        own_session_id = getattr(self, '_session_id', None)
+        owner_session_id = getattr(self, '_owner_session_id', None)
+        conversation_id = current_conversation_id()
+        # Explicit agent/owner sessions take precedence; an auto-generated
+        # history_<hash> id yields to an active per-request conversation context.
+        if own_session_id and self._is_auto_history_session_id(own_session_id):
+            resolved_session_id = conversation_id or owner_session_id or own_session_id
+        else:
+            resolved_session_id = own_session_id or owner_session_id or conversation_id or 'default'
         return AgentState(
             agent_id=self.name,
             run_id=run_id or getattr(self, '_current_run_id', 'unknown'),
-            # An agent without its own session still runs in one: its Session()
-            # object's, the chat a bot is answering, or that of the agent that called it.
-            session_id=(getattr(self, '_session_id', None) or getattr(self, '_owner_session_id', None)
-                        or current_conversation_id() or 'default'),
+            session_id=resolved_session_id,
             last_user_message=asked,
             last_agent_message=answered,
             previous_tool_results=list(_turn_results(self) or ()),
