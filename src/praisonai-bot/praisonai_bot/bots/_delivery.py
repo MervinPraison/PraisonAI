@@ -19,6 +19,9 @@ from ._rate_limit import RateLimiter
 from ._resilience import (
     BackoffPolicy,
     DeliveryOutcome,
+    UNCERTAIN_ERROR_PREFIX,
+    _UncertainDeliveryError,
+    _outbox_managed_send,
     classify_send_outcome,
     compute_backoff,
     is_recoverable_error,
@@ -30,9 +33,6 @@ logger = logging.getLogger(__name__)
 
 # Constant for permanent error detection
 PERMANENT_ERROR_PREFIX = "Permanent error:"
-# Prefix for a send that may already have been delivered; callers must not
-# blindly re-send it without reconciliation.
-UNCERTAIN_ERROR_PREFIX = "Delivery uncertain:"
 
 # Prefix prepended to a crash-recovered outbound message that is re-sent without
 # positive reconciliation. Such a re-send may be a duplicate, so the copy the
@@ -341,6 +341,7 @@ async def deliver_with_retry(
     platform: str = "",
     rate_limiter: Optional[RateLimiter] = None,
     _claim_deadline: Optional[float] = None,
+    _managed_by_outbox: bool = False,
     **send_kwargs
 ) -> tuple[bool, Optional[str]]:
     """Attempt delivery with bounded exponential backoff retry.
@@ -368,8 +369,12 @@ async def deliver_with_retry(
     
     for attempt in range(1, max_attempts + 1):
         try:
-            # Attempt delivery
-            await adapter.send_message(channel_id, content, **send_kwargs)
+            token = _outbox_managed_send.set(True) if _managed_by_outbox else None
+            try:
+                await adapter.send_message(channel_id, content, **send_kwargs)
+            finally:
+                if token is not None:
+                    _outbox_managed_send.reset(token)
             
             # Success!
             if attempt > 1:
@@ -396,6 +401,8 @@ async def deliver_with_retry(
                     "delivered): %s; not re-sending to avoid duplicate",
                     platform, channel_id, e,
                 )
+                if isinstance(e, _UncertainDeliveryError):
+                    return False, last_error
                 return False, f"{UNCERTAIN_ERROR_PREFIX} {last_error}"
             
             # Extract the platform hint before the final-attempt exit. A durable
@@ -623,6 +630,7 @@ class DurableDelivery:
             max_attempts=self.max_attempts,
             platform=self.platform,
             _claim_deadline=deadline if uses_sqlite_claim else None,
+            _managed_by_outbox=True,
             **first_send_kwargs,
         )
         if uses_sqlite_claim:
@@ -796,6 +804,7 @@ class DurableDelivery:
                 backoff=self.backoff,
                 max_attempts=1,  # Single attempt per drain cycle
                 platform=self.platform,
+                _managed_by_outbox=True,
                 **send_kwargs
             )
             

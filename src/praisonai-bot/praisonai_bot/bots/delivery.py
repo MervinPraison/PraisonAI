@@ -1214,10 +1214,11 @@ class DeliveryRouter:
         except Exception as e:
             logger.error(f"DeliveryRouter: delivery failed for '{target}': {e}")
             if _outbox_progress is not None:
-                from ._resilience import server_retry_after
+                from ._resilience import _UncertainDeliveryError, server_retry_after
 
-                if server_retry_after(e) is not None:
-                    raise  # the outbox waits as long as the platform asked
+                # Keep the terminal outcome or server delay for the outbox.
+                if isinstance(e, _UncertainDeliveryError) or server_retry_after(e) is not None:
+                    raise
             return False
 
     async def _notify_undelivered(

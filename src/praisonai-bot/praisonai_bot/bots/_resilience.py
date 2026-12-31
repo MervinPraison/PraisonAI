@@ -472,6 +472,15 @@ class DeliveryOutcome(Enum):
     UNCERTAIN = "uncertain"    # Platform may already have accepted the message.
 
 
+UNCERTAIN_ERROR_PREFIX = "Delivery uncertain:"
+
+
+class _UncertainDeliveryError(RuntimeError):
+    """A managed send failed after the platform may have accepted it."""
+
+    _no_retry = True
+
+
 # Errors that establish the request never reached the platform's accept
 # boundary, so retrying cannot produce a duplicate delivered message.
 _NEVER_SENT_PATTERNS: Set[str] = {
@@ -516,6 +525,8 @@ def classify_send_outcome(err: BaseException, platform: str = "") -> DeliveryOut
     the request never left the client (DNS, connection refused, 429 throttling)
     remain safe to retry, and confirmed permanent errors fail immediately.
     """
+    if isinstance(err, _UncertainDeliveryError):
+        return DeliveryOutcome.UNCERTAIN
     if is_credential_error(err, platform) or is_permanent_target_failure(err, platform):
         return DeliveryOutcome.FAILED
 
@@ -736,7 +747,8 @@ async def deliver_with_retry(
         Result from successful send_func execution
         
     Raises:
-        The original exception if non-recoverable or max attempts exceeded
+        The original exception if non-recoverable or max attempts exceeded,
+        or a terminal uncertainty error when the outbox owns the delivery.
     """
     if _sending_preview.get():
         parked_store = None
@@ -746,7 +758,8 @@ async def deliver_with_retry(
     if is_recoverable is None:
         is_recoverable = lambda e: is_recoverable_error(e, platform)
     
-    if _outbox_managed_send.get():
+    outbox_managed = _outbox_managed_send.get()
+    if outbox_managed:
         parked_store = None
     if reply_data is None:
         parked_store = None
@@ -786,6 +799,9 @@ async def deliver_with_retry(
                 await park(asyncio.CancelledError("stopped during the send"))
             raise
         except Exception as e:
+            if outbox_managed and classify_send_outcome(e, platform) is DeliveryOutcome.UNCERTAIN:
+                raise _UncertainDeliveryError(f"{UNCERTAIN_ERROR_PREFIX} {e}") from e
+
             # Not worth a retry, or no attempts left: keep it for later replay.
             if not is_recoverable(e) or 0 < policy.max_attempts <= attempt:
                 await park(e)
@@ -793,7 +809,7 @@ async def deliver_with_retry(
             
             # Honour a server-mandated wait if present, else generic backoff.
             mandated = server_retry_after(e)
-            if mandated is not None and mandated > _MAX_OUTBOX_WAIT and _outbox_managed_send.get():
+            if mandated is not None and mandated > _MAX_OUTBOX_WAIT and outbox_managed:
                 raise  # the outbox keeps the message and the wait, and frees this task
             delay = mandated if mandated is not None else compute_backoff(policy, attempt)
             attempts_display = f"{attempt}/{policy.max_attempts}" if policy.max_attempts > 0 else f"{attempt}/∞"
