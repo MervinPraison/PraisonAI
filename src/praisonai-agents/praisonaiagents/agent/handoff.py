@@ -219,6 +219,12 @@ _handoff_targets_var: "contextvars.ContextVar[Dict[int, Optional[float]]]" = con
     "handoff_targets", default={}
 )
 
+# Targets (by id) whose handoff waits for the code that runs in this context. The value is a
+# list that is emptied when the handoff ends, because a copied context may outlive it.
+_handoff_waiting_var: "contextvars.ContextVar[Dict[int, List[bool]]]" = contextvars.ContextVar(
+    "handoff_waiting", default={}
+)
+
 def _get_handoff_chain() -> List[str]:
     """Get current handoff chain for this task/thread."""
     chain = _handoff_chain_var.get()
@@ -838,6 +844,34 @@ class Handoff:
         if seeded:
             self.agent.chat_history = original
 
+    def _refuse_waiting_target(self, source_agent: 'Agent') -> None:
+        """Raise if the target waits for this handoff, which could then never start.
+
+        This is no choice, unlike ``detect_cycles``: the target's history is locked until its
+        own handoff ends.
+        """
+        if _handoff_waiting_var.get().get(id(self.agent)):
+            source_name = getattr(source_agent, "name", "unknown")
+            raise HandoffCycleError(
+                f"{self.agent.name} is waiting for this handoff, so it cannot take it. "
+                "Continue without it.",
+                source_agent=source_name,
+                target_agent=self.agent.name,
+                agent_id=source_name,
+                cycle_path=_get_handoff_chain() + [self.agent.name],
+            )
+
+    @contextmanager
+    def _mark_waiting(self):
+        """Around the target's turn: a handoff back to it from in here is refused."""
+        mark = [True]
+        token = _handoff_waiting_var.set({**_handoff_waiting_var.get(), id(self.agent): mark})
+        try:
+            yield
+        finally:
+            mark.clear()
+            _handoff_waiting_var.reset(token)
+
     @contextmanager
     def _seed_target_history(
         self, prior_messages: Optional[List[Any]], *, lock_timeout: Optional[float] = None
@@ -946,7 +980,7 @@ class Handoff:
                     )
                 except _LockAcquireTimeout as exc:
                     raise expired() from exc
-                with reports_begin(started, self.agent):
+                with reports_begin(started, self.agent), self._mark_waiting():
                     # Look after the report: a caller that leaves now sees one or the other.
                     if _remaining(deadline) == 0.0 or abandoned():
                         started.clear()
@@ -997,6 +1031,7 @@ class Handoff:
             with self._seed_target_history(prior_messages):
                 return call()
 
+        self._refuse_waiting_target(source_agent)
         semaphore = self._sync_semaphore
         # Reject expired waits before allocating a worker thread.
         if semaphore is not None and not semaphore.acquire(timeout=_remaining(deadline)):
@@ -1081,12 +1116,13 @@ class Handoff:
         from .chat_mixin import _achat_or_raise_if_cut
         from .turn_lock import reports_begin
 
+        self._refuse_waiting_target(source_agent)
         started = started or threading.Event()
         async_chat = getattr(self.agent, 'achat', None)
         if not (callable(async_chat) and inspect.iscoroutinefunction(async_chat)):
             return await self._run_chat_on_thread(prompt, effective_tools, prior_messages, started)
         async with self._seed_target_history_async(prior_messages):
-            with reports_begin(started, self.agent):
+            with reports_begin(started, self.agent), self._mark_waiting():
                 response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
             return self._raise_if_target_failed(response)
 
