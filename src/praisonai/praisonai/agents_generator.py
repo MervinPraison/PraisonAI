@@ -94,13 +94,16 @@ def _agent_with_defaults(agent_name: str, agent_config: Optional[dict]) -> dict:
     Used by the run and by ``praisonai validate``, so that both accept the same files.
     """
     filled = dict(agent_config) if agent_config else {}
-    if 'instructions' in filled and 'backstory' not in filled:
+    # An empty value (``backstory:`` with nothing under it loads as None)
+    # counts as missing, so it cannot block the instructions alias or the
+    # defaults below and leave a None goal/backstory behind.
+    if filled.get('instructions') and not filled.get('backstory'):
         filled['backstory'] = filled['instructions']
-    if 'role' not in filled:
+    if not filled.get('role'):
         filled['role'] = str(agent_name).replace('_', ' ').title()
-    if 'goal' not in filled:
-        filled['goal'] = filled.get('backstory', 'Complete the assigned task')
-    if 'backstory' not in filled:
+    if not filled.get('goal'):
+        filled['goal'] = filled.get('backstory') or 'Complete the assigned task'
+    if not filled.get('backstory'):
         filled['backstory'] = f'You are a {filled["role"]}'
     return filled
 
@@ -132,7 +135,7 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
         bucket = config.get(bucket_key)
         if isinstance(bucket, dict):
             for agent_config in bucket.values():
-                if isinstance(agent_config, dict) and "instructions" in agent_config and "backstory" not in agent_config:
+                if isinstance(agent_config, dict) and agent_config.get("instructions") and not agent_config.get("backstory"):
                     agent_config["backstory"] = agent_config["instructions"]
 
     tasks = config.get("tasks")
@@ -149,7 +152,13 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
             if not isinstance(task, dict):
                 continue
             agent_key = task.get("agent")
-            if not agent_key or agent_key not in bucket or not isinstance(bucket[agent_key], dict):
+            # An agent with an empty body (``writer:`` loads as None) is a
+            # defined agent the defaults fill in later, not an unknown one.
+            if (
+                not agent_key
+                or agent_key not in bucket
+                or not (bucket[agent_key] is None or isinstance(bucket[agent_key], dict))
+            ):
                 msg = (
                     f"Task {task.get('name', f'task_{i}')!r} references "
                     f"unknown agent {agent_key!r}; skipping."
@@ -158,8 +167,14 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
                     raise ValueError(msg)
                 logger.warning(msg)
                 continue
-            entry = bucket[agent_key].setdefault("tasks", {})
-            task_name = task.get("name", f"task_{i}")
+            if bucket[agent_key] is None:
+                bucket[agent_key] = {}
+            # An empty ``tasks:`` section loads as None; read it as empty
+            # instead of crashing on ``task_name in None``.
+            entry = bucket[agent_key].get("tasks")
+            if entry is None:
+                entry = bucket[agent_key]["tasks"] = {}
+            task_name = task.get("name") or f"task_{i}"
             if task_name in entry:
                 dup_msg = (
                     f"Duplicate task name {task_name!r} for agent {agent_key!r} in YAML"

@@ -63,3 +63,95 @@ def test_plain_duplicate_name_keeps_its_existing_suffix():
     ]}
     agents = _normalize_yaml_config(config, strict=False)["agents"]
     assert list(agents) == ["writer", "writer__dup_1"]
+
+
+@pytest.mark.parametrize("bucket", ["agents", "roles"])
+def test_top_level_task_reaches_an_agent_with_an_empty_body(bucket):
+    # ``writer:`` with nothing under it loads as None. The validator fills
+    # in defaults for that shape, so the task must not be dropped as
+    # referencing an unknown agent.
+    config = {
+        bucket: {"writer": None},
+        "tasks": [{"name": "draft", "agent": "writer", "description": "Write."}],
+    }
+    tasks = _normalize_yaml_config(config, strict=False)["roles"]["writer"]["tasks"]
+    assert tasks["draft"]["description"] == "Write."
+
+
+@pytest.mark.parametrize("bucket", ["agents", "roles"])
+def test_top_level_task_reaches_an_agent_with_an_empty_tasks_section(bucket):
+    # An empty ``tasks:`` section loads as None, which the schema accepts
+    # (``tasks`` is optional); grafting a top-level task onto it must not
+    # raise TypeError.
+    config = {
+        bucket: {"writer": {"role": "Writer", "tasks": None}},
+        "tasks": [{"name": "draft", "agent": "writer", "description": "Write."}],
+    }
+    tasks = _normalize_yaml_config(config, strict=False)["roles"]["writer"]["tasks"]
+    assert tasks["draft"]["description"] == "Write."
+
+
+@pytest.mark.parametrize("empty", [None, ""])
+def test_empty_backstory_falls_back_to_instructions(empty):
+    config = {"agents": {"writer": {"instructions": "Write well.", "backstory": empty}}}
+    normalized = _normalize_yaml_config(config, strict=False)
+    assert normalized["agents"]["writer"]["backstory"] == "Write well."
+
+
+def test_empty_backstory_does_not_leave_a_none_goal_in_defaults():
+    from praisonai.agents_generator import _agent_with_defaults
+
+    filled = _agent_with_defaults("writer", {"instructions": "Write well.", "backstory": None})
+    assert filled["backstory"] == "Write well."
+    assert filled["goal"] == "Write well."
+
+
+def test_empty_instructions_do_not_block_the_default_backstory():
+    from praisonai.agents_generator import _agent_with_defaults
+
+    config = {"agents": {"writer": {"instructions": None}}}
+    normalized = _normalize_yaml_config(config, strict=False)
+    assert normalized["agents"]["writer"].get("backstory") is None
+    filled = _agent_with_defaults("writer", normalized["agents"]["writer"])
+    assert filled["backstory"] == "You are a Writer"
+    assert filled["goal"] == "Complete the assigned task"
+
+
+def test_existing_agent_tasks_are_kept_when_grafting_top_level_tasks():
+    config = {
+        "roles": {"writer": {"role": "Writer", "tasks": {"outline": {"description": "First."}}}},
+        "tasks": [{"name": "draft", "agent": "writer", "description": "Second."}],
+    }
+    tasks = _normalize_yaml_config(config, strict=False)["roles"]["writer"]["tasks"]
+    assert tasks["outline"]["description"] == "First."
+    assert tasks["draft"]["description"] == "Second."
+
+
+def test_task_for_a_truly_unknown_agent_is_still_skipped():
+    config = {
+        "agents": {"writer": {"role": "Writer"}},
+        "tasks": [{"name": "draft", "agent": "editor", "description": "Write."}],
+    }
+    normalized = _normalize_yaml_config(config, strict=False)
+    assert "tasks" not in normalized["roles"]["writer"]
+    with pytest.raises(ValueError, match="unknown agent"):
+        _normalize_yaml_config(
+            {
+                "agents": {"writer": {"role": "Writer"}},
+                "tasks": [{"name": "draft", "agent": "editor", "description": "Write."}],
+            },
+            strict=True,
+        )
+
+
+@pytest.mark.parametrize("empty", [None, ""])
+def test_empty_task_name_falls_back_to_its_position(empty):
+    # Like an unnamed agent, a task whose ``name:`` is empty gets the
+    # positional name instead of a None/"" key.
+    config = {
+        "agents": {"writer": {"role": "Writer"}},
+        "tasks": [{"name": empty, "agent": "writer", "description": "Write."}],
+    }
+    tasks = _normalize_yaml_config(config, strict=False)["roles"]["writer"]["tasks"]
+    assert list(tasks) == ["task_0"]
+    assert tasks["task_0"]["description"] == "Write."
