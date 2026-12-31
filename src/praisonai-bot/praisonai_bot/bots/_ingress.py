@@ -375,6 +375,16 @@ class InboundJournal:
                 WHERE id = ?
             """, (time.time(), entry_id))
     
+    def complete_lost(self, entry: JournalEntry) -> bool:
+        """Settle a lost claim only while its original owner and timestamp still match."""
+        with self._lock, self._connect() as conn:
+            updated = conn.execute(
+                """UPDATE ingress_journal SET status = 'completed', completed_at = ?
+                   WHERE id = ? AND status = 'claimed' AND owner = ? AND claimed_at IS ?""",
+                (time.time(), entry.id, entry.owner, entry.claimed_at),
+            )
+            return updated.rowcount == 1
+
     def disown(self, key: str) -> None:
         """Keep a claim whose turn was cancelled on purpose out of :meth:`lost`."""
         with self._lock, self._connect() as conn:

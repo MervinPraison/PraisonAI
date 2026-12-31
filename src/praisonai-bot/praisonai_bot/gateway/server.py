@@ -12752,28 +12752,35 @@ class WebSocketGateway:
         send_message = getattr(bot, "send_message", None)
         if not callable(getattr(session, "lost_messages", None)) or not callable(send_message):
             return 0
-        dlq = getattr(bot, "_outbound_dlq", None)
+        has_parked = getattr(getattr(bot, "_outbound_dlq", None), "_has_parked", None)
+        notice = "I was restarted before I could answer your message. Please send it again."
         told = 0
         for key, entries in session.lost_messages().items():
             chat_id, thread_id, _user = key
-            # Sending takes time; a redelivery may have taken the message over meanwhile.
-            if key not in session.lost_messages():
+            # A redelivery may have taken one entry without clearing the group.
+            current = set(session.lost_messages().get(key, ()))
+            entries = [entry for entry in entries if entry in current]
+            if not entries:
                 continue
-            parked = dlq.size() if dlq is not None else 0
+            last = entries[-1]
             try:
-                await send_message(
-                    chat_id,
-                    "I was restarted before I could answer your message. Please send it again.",
-                    reply_to=entries[-1].message_id,
-                    thread_id=thread_id or None,
-                )
+                sent = await send_message(chat_id, notice, reply_to=last.message_id, thread_id=thread_id or None)
+                metadata = getattr(sent, "metadata", None)
+                if isinstance(metadata, dict) and "error" in metadata:
+                    raise RuntimeError(metadata["error"] or "the adapter could not send it")
             except Exception as exc:  # noqa: BLE001 — one chat must not stop the others
                 logger.warning("Lost-message notice to %s failed: %s", chat_id, exc)
-                if dlq is None or dlq.size() <= parked:
+                try:
+                    if not callable(has_parked) or not await asyncio.to_thread(
+                        has_parked, last.platform, chat_id, notice, thread_id, last.message_id,
+                    ):
+                        continue
+                except Exception as probe_error:  # noqa: BLE001 — retry when the queue is available
+                    logger.warning("Could not verify the parked notice to %s: %s", chat_id, probe_error)
                     continue
-            for entry in entries:
-                session._ingress_journal.complete(str(entry.id))
-            told += 1
+            settled = sum(session._ingress_journal.complete_lost(entry) for entry in entries)
+            if settled:
+                told += 1
         if told:
             logger.info("Told %d chat(s) that a message was lost in a restart", told)
         return told

@@ -5,11 +5,13 @@ import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 from praisonaiagents.bots import BotConfig
 
 from praisonai_bot.bots import _ingress
+from praisonai_bot.bots._dlq import OutboundDLQ
 from praisonai_bot.bots._ingress import InboundJournal
 from praisonai_bot.bots._session import build_session_manager
 from praisonai_bot.gateway.server import WebSocketGateway
@@ -138,6 +140,77 @@ def test_a_message_that_the_platform_repeats_is_answered_and_not_reported():
         Agent(), "7", "hello", chat_id="42", message_id="17", thread_id="3"))
     assert answer == "answer to hello"
     assert start_gateway_with(bot) == 0
+
+
+
+def _lost_claim(bot, message_id):
+    session = bot._session
+    journal = session._ingress_journal
+    key = journal.receive("telegram", f"default:{session._bot_key}", "42", message_id, {"thread_id": "3"})
+    journal._claim_entry(key)
+    previous = f"{_ingress.socket.gethostname()}|{os.getpid()}|earlier"
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE ingress_journal SET owner = ? WHERE message_id = ?", (previous, message_id))
+    return key
+
+
+@pytest.mark.parametrize("during_send", [False, True])
+def test_reclaimed_message_keeps_its_active_claim(monkeypatch, during_send):
+    bot = Bot()
+    _lost_claim(bot, "17")
+    reclaimed = _lost_claim(bot, "18")
+    journal = bot._session._ingress_journal
+
+    if during_send:
+        original_send = bot.send_message
+
+        async def send(*args, **kwargs):
+            journal._claim_entry(reclaimed)
+            await original_send(*args, **kwargs)
+
+        monkeypatch.setattr(bot, "send_message", send)
+    else:
+        original_lost = bot._session.lost_messages
+
+        def initial_lost_then_reclaim():
+            snapshot = original_lost()
+            journal._claim_entry(reclaimed)
+            return snapshot
+
+        monkeypatch.setattr(bot._session, "lost_messages", initial_lost_then_reclaim)
+
+    assert asyncio.run(WebSocketGateway._report_lost_messages(bot)) == 1
+    if not during_send:
+        assert bot.sent[0][2] == "17"
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT status FROM ingress_journal ORDER BY id").fetchall() == [
+            ("completed",), ("claimed",),
+        ]
+
+
+@pytest.mark.parametrize("outcome", ["adapter_error", "unrelated_parked", "matching_parked"])
+def test_only_a_durably_accepted_notice_settles_the_message(home, monkeypatch, outcome):
+    bot = Bot()
+    _lost_claim(bot, "17")
+    bot._outbound_dlq = OutboundDLQ(home / "outbound.sqlite")
+
+    async def send(channel_id, content, reply_to=None, thread_id=None):
+        if outcome == "adapter_error":
+            return SimpleNamespace(metadata={"error": "send failed"})
+        await bot._outbound_dlq.enqueue_outbound(
+            platform="telegram",
+            channel_id=channel_id if outcome == "matching_parked" else "99",
+            reply_text=content,
+            thread_id=thread_id,
+            reply_to=reply_to,
+            error="send failed",
+        )
+        raise RuntimeError("send failed")
+
+    monkeypatch.setattr(bot, "send_message", send)
+    accepted = outcome == "matching_parked"
+    assert asyncio.run(WebSocketGateway._report_lost_messages(bot)) == int(accepted)
+    assert len(bot._session._ingress_journal.lost()) == int(not accepted)
 
 
 def lost_after(journal, owner):
