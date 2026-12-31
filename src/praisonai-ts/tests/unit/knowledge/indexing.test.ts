@@ -219,7 +219,7 @@ describe('IgnoreMatcher', () => {
     expect(m.shouldIgnore('app.log')).toBe(true);
     expect(m.shouldIgnore('logs/deep/app.log')).toBe(true);
     // directory pattern (trailing slash) matches the dir and anything under it
-    expect(m.shouldIgnore('node_modules')).toBe(true);
+    expect(m.shouldIgnore('node_modules', true)).toBe(true);
     expect(m.shouldIgnore('node_modules/pkg/index.js')).toBe(true);
     expect(m.shouldIgnore('src/node_modules/pkg/index.js')).toBe(true);
     // ** recursive

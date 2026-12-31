@@ -78,7 +78,7 @@ export function globMatcher(pattern: string): (relative: string) => boolean {
 }
 
 /** `.gitignore` of the folder itself. `/dist` there means only the one at the top. */
-function ignored(root: string): (relative: string) => boolean {
+function ignored(root: string): (relative: string, isFolder?: boolean) => boolean {
   try {
     return ignoredBy(fs.readFileSync(path.join(root, '.gitignore'), 'utf8'));
   } catch {
@@ -87,10 +87,9 @@ function ignored(root: string): (relative: string) => boolean {
 }
 
 /** What the text of a `.gitignore` leaves out. */
-export function ignoredBy(text: string): (relative: string) => boolean {
-  const lines = text.split(/\r?\n/);
-  const matcher = new IgnoreMatcher(lines.map((line) => line.replace(/^\/(.*?)\/?$/, '$1/**')));
-  return (relative) => matcher.shouldIgnore(relative);
+export function ignoredBy(text: string): (relative: string, isFolder?: boolean) => boolean {
+  const matcher = new IgnoreMatcher(text.split(/\r?\n/));
+  return (relative, isFolder) => matcher.shouldIgnore(relative, isFolder);
 }
 
 export interface FoundFile {
@@ -116,7 +115,7 @@ export async function* walk(root: string, context?: ToolContext): AsyncGenerator
     for (const entry of entries) {
       const relative = folder ? `${folder}/${entry.name}` : entry.name;
       if (entry.isDirectory() ? SKIPPED.has(entry.name) : !entry.isFile()) continue;
-      if (skip(relative)) continue;
+      if (skip(relative, entry.isDirectory())) continue;
       if (entry.isDirectory()) below.push(relative);
       else yield { full: path.join(root, relative), relative };
     }

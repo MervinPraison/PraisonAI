@@ -122,11 +122,6 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&');
 }
 
-/** `os.path.basename` for an already `/`-normalised path (empty for `a/b/`). */
-function posixBasename(p: string): string {
-  return p.slice(p.lastIndexOf('/') + 1);
-}
-
 // ---------------------------------------------------------------------------
 // CorpusStats
 // ---------------------------------------------------------------------------
@@ -365,8 +360,11 @@ export class IndexResult {
  * Matcher for .praisonignore patterns.
  *
  * Supports gitignore-style patterns:
- * - `*` matches any sequence of characters
+ * - `*` matches any sequence of characters except `/`
  * - `**` matches any path segments
+ * - `/` at the start or in the middle ties a pattern to the root folder
+ * - a pattern that matches a folder covers everything in it
+ * - `\` makes the next character plain
  * - `!` negates a pattern
  * - `#` starts a comment
  *
@@ -384,8 +382,12 @@ export class IgnoreMatcher {
   constructor(patterns: string[] | null = null) {
     if (patterns) {
       for (const raw of patterns) {
-        const pattern = raw.trim();
-        if (!pattern || pattern.startsWith('#')) {
+        let pattern = raw.trim();
+        // Spaces at the end do not count, except one after a backslash
+        if (/(?:^|[^\\])(?:\\\\)*\\$/.test(pattern) && raw.trimStart().startsWith(`${pattern} `)) {
+          pattern += ' ';
+        }
+        if (pattern.startsWith('#') || ['', '!', '/', '!/'].includes(pattern)) {
           continue;
         }
         if (pattern.startsWith('!')) {
@@ -401,17 +403,17 @@ export class IgnoreMatcher {
    * Check if path should be ignored. Port of `should_ignore` (indexing.py:210-237).
    *
    * @param filePath - Path to check (relative or absolute)
+   * @param isFolder - The path names a folder, so a rule such as `build/` matches it
    * @returns True if path should be ignored
    */
-  shouldIgnore(filePath: string): boolean {
+  shouldIgnore(filePath: string, isFolder = false): boolean {
     // Normalize path
     const normalized = filePath.replace(/\\/g, '/');
-    const basename = posixBasename(normalized);
 
     // Check exclude patterns
     let ignored = false;
     for (const pattern of this.excludePatterns) {
-      if (this.matches(normalized, pattern) || this.matches(basename, pattern)) {
+      if (this.matches(normalized, pattern, isFolder)) {
         ignored = true;
         break;
       }
@@ -420,7 +422,7 @@ export class IgnoreMatcher {
     // Check include patterns (negation)
     if (ignored) {
       for (const pattern of this.includePatterns) {
-        if (this.matches(normalized, pattern) || this.matches(basename, pattern)) {
+        if (this.matches(normalized, pattern, isFolder)) {
           return false;
         }
       }
@@ -429,39 +431,14 @@ export class IgnoreMatcher {
     return ignored;
   }
 
-  /** Check if path matches pattern. Port of `_matches` (indexing.py:239-269). */
-  private matches(filePath: string, pattern: string): boolean {
-    if (pattern.includes('**')) {
-      return this.matchesRecursive(filePath, pattern);
-    }
-
-    // Handle trailing slash for directories
-    if (pattern.endsWith('/')) {
-      const dir = pattern.slice(0, -1);
-      return (
-        filePath === dir ||
-        filePath.startsWith(dir + '/') ||
-        ('/' + filePath + '/').includes('/' + dir + '/')
-      );
-    }
-
-    // Standard fnmatch - check full path and basename
-    if (fnmatch(filePath, pattern)) {
-      return true;
-    }
-    if (fnmatch(posixBasename(filePath), pattern)) {
-      return true;
-    }
-    // Also check if pattern matches any path segment
-    for (const segment of filePath.split('/')) {
-      if (fnmatch(segment, pattern)) {
-        return true;
-      }
-    }
-    return false;
+  /** Check if the pattern matches the path or one of its folders. */
+  private matches(filePath: string, pattern: string, isFolder: boolean): boolean {
+    // As in git, only a pattern without a slash matches at every depth.
+    const anchored = pattern.slice(0, -1).includes('/') ? pattern : `**/${pattern}`;
+    return this.matchesRecursive(filePath, anchored, isFolder);
   }
 
-  private matchesRecursive(filePath: string, pattern: string): boolean {
+  private matchesRecursive(filePath: string, pattern: string, isFolder: boolean): boolean {
     while (filePath.startsWith('./')) filePath = filePath.slice(2);
     if (pattern.startsWith('/')) pattern = pattern.slice(1);
     const directoryOnly = pattern.endsWith('/');
@@ -474,6 +451,14 @@ export class IgnoreMatcher {
     const tokens: Token[] = [];
     let i = 0;
     while (i < pattern.length) {
+      if (pattern[i] === '\\') {
+        // No path holds a backslash, so one at the very end matches nothing.
+        const next = pattern.codePointAt(i + 1);
+        const value = next === undefined ? '\\' : String.fromCodePoint(next);
+        tokens.push({ kind: 'literal', value });
+        i += 1 + value.length;
+        continue;
+      }
       if (pattern.startsWith('**', i)) {
         if ((i === 0 || pattern[i - 1] === '/') && pattern.startsWith('**/', i)) {
           tokens.push({ kind: 'directories' });
@@ -512,7 +497,7 @@ export class IgnoreMatcher {
     const path = Array.from(filePath);
     const size = path.length;
     let reachable = path.map(char => char === '/');
-    reachable.push(!directoryOnly);
+    reachable.push(isFolder || !directoryOnly);
     for (let t = tokens.length - 1; t >= 0; t--) {
       const token = tokens[t];
       const row = new Array<boolean>(size + 1).fill(false);
