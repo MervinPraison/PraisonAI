@@ -220,6 +220,11 @@ const SETTINGS = [
   { key: "check_now", section: "about", label: "Check for updates",
     control: { kind: "action", verb: "Check" }, action: "update" },
 
+  { key: "engine_update", section: "about", label: "Update engine",
+    description: "Upgrades the installed PraisonAI engine packages in the current Python environment.",
+    keywords: ["upgrade", "packages", "pip", "uv", "version"],
+    control: { kind: "action", verb: "Update" }, action: "engine_update" },
+
   // ---- Integrations -------------------------------------------------------
   { key: "mcp_servers", section: "integrations", label: "MCP servers",
     description: "Chat can use the tools of enabled remote connectors. Local servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",

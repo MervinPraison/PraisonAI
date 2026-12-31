@@ -1421,6 +1421,11 @@ const SETTINGS = [
   { key: "check_now", section: "about", label: "Check for updates",
     control: { kind: "action", verb: "Check" }, action: "update" },
 
+  { key: "engine_update", section: "about", label: "Update engine",
+    description: "Upgrades the installed PraisonAI engine packages in the current Python environment.",
+    keywords: ["upgrade", "packages", "pip", "uv", "version"],
+    control: { kind: "action", verb: "Update" }, action: "engine_update" },
+
   // ---- Integrations -------------------------------------------------------
   { key: "mcp_servers", section: "integrations", label: "MCP servers",
     description: "Chat can use the tools of enabled remote connectors. Local servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
@@ -3482,7 +3487,7 @@ function control(def, onChange){
   } else if (c.kind === 'action'){
     const b=document.createElement('button');
     b.type='button'; b.className='ghost'+(c.danger?' srow-danger':''); b.textContent=c.verb;
-    b.onclick=()=>runAction(def);
+    b.onclick=()=>runAction(def, b);
     wrap.appendChild(b);
   } else if (c.kind === 'readout'){
     const t=document.createElement('span');
@@ -3498,15 +3503,32 @@ function control(def, onChange){
   return wrap;
 }
 
-async function runAction(def){
+async function runAction(def, btn){
   if(def.confirm && !await askConfirm(def.confirm.message,{ok:'Continue'})) return;
   // A failed export that says nothing is worse than no export: the user pastes
   // a stale clipboard into a file and believes they have a backup. Every branch
   // is a bare fetch that rejects when the engine is unreachable, so report it.
-  try{ await runActionInner(def); }
+  try{ await runActionInner(def, btn); }
   catch(e){ toast('That did not run: '+(e && e.message ? e.message : e)); }
 }
-async function runActionInner(def){
+async function restartEngine(){
+  closeOverlay();
+  status.textContent='restarting engine…'; status.className='s-boot';
+  try{
+    const st=await invoke('restart_engine');
+    engineBlocked=st.state!=='ready';
+    if(st.state==='ready'){
+      PORT=st.port; if(st.token) ENGINE_TOKEN=st.token; status.textContent=`engine :${PORT}`; status.className='s-ready';
+      try{
+        const health=await (await engineFetch('http://127.0.0.1:'+PORT+'/health')).json();
+        if(health && health.agents_version) globalThis.__PRAISONAI_AGENTS_VERSION__=health.agents_version;
+      }catch{}
+      toast('Engine restarted');
+    }else if(needsSetup(st)){ firstRun(st); }
+    else{ failWithSetup(st); }
+  }catch(e){ toast('Could not restart engine'); }
+}
+async function runActionInner(def, btn){
   if(def.action==='export'){
     const cr=await engineFetch('http://127.0.0.1:'+PORT+'/chats');
     if(!cr.ok) throw new Error('Could not read conversations ('+cr.status+')');
@@ -3717,17 +3739,69 @@ async function runActionInner(def){
   } else if(def.action==='logs'){
     closeOverlay(); document.getElementById('logsBtn').click();
   } else if(def.action==='engine_restart'){
-    closeOverlay();
-    status.textContent='restarting engine…'; status.className='s-boot';
+    await restartEngine();
+  } else if(def.action==='engine_update'){
+    if(btn && btn.disabled) return;
+    const row=document.getElementById('setting-engine_update');
+    const note=row&&row.querySelector('.warn');
+    const origText=btn?btn.textContent:'Update';
+    if(btn){ btn.disabled=true; btn.textContent='Updating…'; }
+    if(note){ note.textContent=''; note.style.display='none'; }
+    let r, res;
     try{
-      const st=await invoke('restart_engine');
-      engineBlocked=st.state!=='ready';
-      if(st.state==='ready'){
-        PORT=st.port; if(st.token) ENGINE_TOKEN=st.token; status.textContent=`engine :${PORT}`; status.className='s-ready';
-        toast('Engine restarted');
-      }else if(needsSetup(st)){ firstRun(st); }
-      else{ failWithSetup(st); }
-    }catch(e){ toast('Could not restart engine'); }
+      r=await engineFetch('http://127.0.0.1:'+PORT+'/update',{
+        method:'POST',
+        headers:{'content-type':'application/json'},
+        body:'{}',
+      });
+      res=await r.json().catch(()=>({}));
+    }catch(err){
+      const msg='Engine update failed: '+(err&&err.message?err.message:err);
+      if(note){ note.textContent=msg; note.style.display=''; }
+      toast(msg);
+      return;
+    }finally{
+      if(btn){ btn.disabled=false; btn.textContent=origText; }
+    }
+    if(!r.ok || !res.ok){
+      const msg=(res&&(res.error||res.message))||('Engine update failed ('+r.status+')');
+      if(note){ note.textContent=msg; note.style.display=''; }
+      toast(msg);
+      return;
+    }
+    if(res.updated_version && res.updated_version!=='unknown'){
+      globalThis.__PRAISONAI_AGENTS_VERSION__=res.updated_version;
+    }
+    const bar=document.getElementById('updbar');
+    if(bar && res.changed) bar.remove();
+    const msg=res.message||'Engine packages updated.';
+    const showRowStatus=text=>{
+      if(!overlay.classList.contains('open')) return;
+      renderSettings();
+      const updatedRow=document.getElementById('setting-engine_update');
+      if(!updatedRow) return;
+      let info=updatedRow.querySelector('.restart');
+      if(!info){
+        info=document.createElement('div');
+        info.className='restart';
+        info.setAttribute('role','status');
+        updatedRow.appendChild(info);
+      }
+      info.textContent=text;
+    };
+    if(res.restart_required){
+      const promptMsg=res.updated_version && res.updated_version!=='unknown'
+        ? `Engine packages updated (praisonaiagents ${res.updated_version}). Restart the engine now to load the new version?`
+        : msg;
+      if(await askConfirm(promptMsg,{danger:false,ok:'Restart now',cancel:'Later'})){
+        await restartEngine();
+        return;
+      }
+      showRowStatus(msg);
+    }else{
+      showRowStatus(msg);
+    }
+    toast(msg);
   }
 }
 
