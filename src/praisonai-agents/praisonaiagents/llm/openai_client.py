@@ -95,6 +95,9 @@ def _responses_error_should_fallback(error: Exception) -> bool:
     )
 
 
+# Models that OpenAI serves on the Responses API alone: the "pro" and codex ones.
+_RESPONSES_ONLY_MODEL = re.compile(r"(?:^|/)(?:o\d+-pro|gpt-[\d.]+-pro|[\w.-]*codex)(?![a-z])")
+
 # Graceful "wrap-up" instruction injected when the step budget is nearly
 # exhausted, so the model produces a coherent final answer instead of being
 # hard-cut. Shared by both tool-execution loops for consistent behaviour.
@@ -1499,10 +1502,11 @@ class OpenAIClient:
         Returns True if Responses API should be used for this call.
         Only returns True when:
         1. The model supports Responses API (OpenAI model)
-        2. No custom base_url is set (not a local server)
+        2. The server is OpenAI's own, or the model answers on no other API
+           (a custom server without /responses is then asked on Chat Completions)
         3. The openai SDK has the 'responses' attribute
         """
-        if self.base_url:
+        if not _is_openai_url(self.base_url) and not _RESPONSES_ONLY_MODEL.search(str(model).lower()):
             return False
         if not self._supports_responses_api(model):
             return False
