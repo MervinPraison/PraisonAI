@@ -375,7 +375,9 @@ class LocalManagedAgent(ManagedBackendBase):
         # Provider-specific prefixes for litellm routing
         if self.provider == "ollama" and "/" not in model:
             model = f"ollama/{model}"
-        elif self.provider == "gemini" and not model.startswith("gemini"):
+        elif self.provider == "gemini" and "/" not in model:
+            # Bare "gemini-2.0-flash" needs the prefix too: without it the
+            # inner Agent sends it to the OpenAI client instead of Gemini.
             model = f"gemini/{model}"
 
         return model
