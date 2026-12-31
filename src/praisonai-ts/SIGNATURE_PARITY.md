@@ -209,7 +209,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1324`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1326`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:1850`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 23 TS-only of 24
 
@@ -263,7 +263,7 @@ TS-only members: `options`?, `returnResult`?, `signal`?, `rerun`?, `resumeRunId`
 
 ### `Handoff.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:636`
+- Python: `src/praisonai-agents/praisonaiagents/agent/handoff.py:642`
 - TypeScript: `src/praisonai-ts/src/agent/handoff.ts:525` (ctor `src/praisonai-ts/src/agent/handoff.ts:770`)
 - Counts: 7 python params: 2 exact, 2 camelCase, 3 alias, 0 flattened, 0 missing; 2 mismatches; 2 waived; 14 TS-only of 22
 
