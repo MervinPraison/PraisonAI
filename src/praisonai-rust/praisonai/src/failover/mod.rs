@@ -428,7 +428,7 @@ struct ProfileUsage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LimitState {
+pub(super) enum LimitState {
     Allowed,
     Wait(Duration),
     Blocked,
@@ -499,19 +499,19 @@ impl ProfileUsage {
         if limit == 0 {
             return LimitState::Blocked;
         }
-        let cap = u64::from(limit);
+        let cap = u128::from(limit);
         let active: Vec<(Instant, u64)> = self
             .tokens
             .iter()
             .copied()
             .filter(|&(ts, _)| now.saturating_duration_since(ts) < RATE_LIMIT_WINDOW)
             .collect();
-        let mut total: u64 = active.iter().map(|&(_, tok)| tok).fold(0u64, u64::saturating_add);
+        let mut total: u128 = active.iter().map(|&(_, tok)| u128::from(tok)).sum();
         if total < cap {
             return LimitState::Allowed;
         }
         for (ts, tok) in active {
-            total = total.saturating_sub(tok);
+            total -= u128::from(tok);
             if total < cap {
                 let wait = RATE_LIMIT_WINDOW.saturating_sub(now.saturating_duration_since(ts));
                 return LimitState::Wait(wait);
@@ -594,7 +594,28 @@ impl FailoverManager {
     }
 
     /// Record a request against a profile's RPM sliding window.
+    ///
+    /// [`get_next_profile`](Self::get_next_profile) does not record usage on its own;
+    /// callers using [`FailoverManager`] directly should call this when dispatching a
+    /// request. Unknown profile names are ignored.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use praisonai::{AuthProfile, FailoverManager};
+    ///
+    /// let mut manager = FailoverManager::default();
+    /// manager.add_profile(AuthProfile::new("main", "openai", "sk-...").rate_limit_rpm(1));
+    /// manager.add_profile(AuthProfile::new("spare", "openai", "sk-...").priority(1));
+    ///
+    /// let name = manager.get_next_profile().unwrap().name.clone();
+    /// manager.record_request(&name);
+    /// assert_eq!(manager.get_next_profile().unwrap().name, "spare");
+    /// ```
     pub fn record_request(&mut self, profile_name: &str) {
+        if !self.profiles.iter().any(|p| p.name == profile_name) {
+            return;
+        }
         let now = self.now();
         self.usage
             .entry(profile_name.to_string())
@@ -603,8 +624,26 @@ impl FailoverManager {
     }
 
     /// Record consumed tokens against a profile's TPM sliding window.
+    ///
+    /// [`get_next_profile`](Self::get_next_profile) does not record usage on its own;
+    /// callers using [`FailoverManager`] directly should call this after a response
+    /// reports token usage. Zero-token calls and unknown profile names are ignored.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use praisonai::{AuthProfile, FailoverManager};
+    ///
+    /// let mut manager = FailoverManager::default();
+    /// manager.add_profile(AuthProfile::new("main", "openai", "sk-...").rate_limit_tpm(100));
+    /// manager.add_profile(AuthProfile::new("spare", "openai", "sk-...").priority(1));
+    ///
+    /// let name = manager.get_next_profile().unwrap().name.clone();
+    /// manager.record_tokens(&name, 100);
+    /// assert_eq!(manager.get_next_profile().unwrap().name, "spare");
+    /// ```
     pub fn record_tokens(&mut self, profile_name: &str, tokens: u64) {
-        if tokens == 0 {
+        if tokens == 0 || !self.profiles.iter().any(|p| p.name == profile_name) {
             return;
         }
         let now = self.now();
@@ -612,6 +651,16 @@ impl FailoverManager {
             .entry(profile_name.to_string())
             .or_default()
             .record_tokens(now, tokens);
+    }
+
+    pub(super) fn local_limit_state_for(&self, name: &str) -> LimitState {
+        let now = self.now();
+        match self.get_profile(name) {
+            Some(profile) if profile.status != ProviderStatus::Disabled => {
+                self.local_limit_state(profile, now)
+            }
+            _ => LimitState::Blocked,
+        }
     }
 
     fn local_limit_state(&self, profile: &AuthProfile, now: Instant) -> LimitState {
@@ -650,6 +699,8 @@ impl FailoverManager {
     /// over their local RPM/TPM limits, or in cooldown. If all remaining
     /// profiles are in server cooldown, it returns the one whose cooldown ends
     /// first; `None` means no enabled profile is within its local rate limits.
+    /// This method does not record usage; call [`record_request`](Self::record_request)
+    /// and [`record_tokens`](Self::record_tokens) when using the manager directly.
     pub fn get_next_profile(&mut self) -> Option<&AuthProfile> {
         self.next_profile_except(self.current_index, |_| false)
     }
@@ -1306,5 +1357,37 @@ mod tests {
         assert_eq!(manager.get_next_profile().unwrap().name, "primary");
         *now.lock().unwrap() += Duration::from_secs(120);
         assert_eq!(manager.get_next_profile().unwrap().name, "primary");
+    }
+
+    #[test]
+    fn tpm_state_does_not_distort_wait_on_u64_overflow() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(10);
+        let now = t0 + Duration::from_secs(20);
+
+        let mut usage = ProfileUsage::default();
+        usage.record_tokens(t0, u64::MAX);
+        usage.record_tokens(t1, 200);
+
+        // Even after t0 expires, 200 tokens from t1 still exceed limit=100,
+        // so recovery must wait for t1 (60s - 10s = 50s), not t0 (60s - 20s = 40s).
+        assert_eq!(
+            usage.tpm_state(now, 100),
+            LimitState::Wait(Duration::from_secs(50))
+        );
+    }
+
+    #[test]
+    fn unknown_profile_usage_recordings_are_ignored() {
+        let mut manager = FailoverManager::default();
+        manager.add_profile(AuthProfile::new("known", "openai", "k1").rate_limit_rpm(5));
+
+        manager.record_request("typo");
+        manager.record_tokens("typo", 500);
+        assert!(manager.usage.is_empty());
+
+        manager.record_request("known");
+        assert!(manager.usage.contains_key("known"));
+        assert!(!manager.usage.contains_key("typo"));
     }
 }
