@@ -110,15 +110,31 @@ class MxcWrapper(SandboxWrapper):
 
     given_paths: Sequence[str] = ()  # the writable paths before links are followed
 
+    def wrap(self, argv: Sequence[str]) -> List[str]:
+        raise SandboxUnavailable(
+            "MxcWrapper takes the command via request() and MXC_CONFIG_BASE64, not wrap()"
+        )
+
     def request(self, command: str, cwd: str, env: Dict[str, str]) -> Dict[str, str]:
         """The variable that makes ``wxc-exec`` run *command* in ``cmd.exe`` with *env*."""
-        # A rule follows the path, so a folder above it must not be renamable.
+        # A rule follows the path, so a folder above it must not be renamable,
+        # and a writable folder must not equal or sit inside a hidden folder.
         hidden = _secret_dirs()
-        for path in (self.argv_prefix[0], *map(os.path.dirname, hidden)):
-            if any(_inside(path, w) for w in self.writable_paths):
+        for w in self.writable_paths:
+            if _inside(self.argv_prefix[0], w):
                 raise SandboxUnavailable(
-                    f"MXC cannot protect {path} inside a writable folder. Set "
+                    f"MXC cannot protect {self.argv_prefix[0]} inside a writable folder. Set "
                     f"PRAISONAI_WORKSPACE to a project folder that does not contain it.")
+            for h in hidden:
+                if _inside(w, h):
+                    raise SandboxUnavailable(
+                        f"MXC cannot protect {h} inside a writable folder. Set "
+                        f"PRAISONAI_WORKSPACE to a project folder that does not contain it.")
+                parent = os.path.dirname(h)
+                if os.path.normcase(parent) != os.path.normcase(w) and _inside(parent, w):
+                    raise SandboxUnavailable(
+                        f"MXC cannot protect {parent} inside a writable folder. Set "
+                        f"PRAISONAI_WORKSPACE to a project folder that does not contain it.")
         for path in self.given_paths:
             if _through_a_link_in(path, self.writable_paths):
                 raise SandboxUnavailable(
@@ -127,13 +143,19 @@ class MxcWrapper(SandboxWrapper):
         cmd = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "cmd.exe")
         access = "allow" if self.network else "deny"
         drives = [f"{letter}:\\" for letter in string.ascii_uppercase]
+        writable_norm = {os.path.normcase(p).lower() for p in self.writable_paths}
         value = base64.b64encode(json.dumps({
             "version": "1.0.0",
             "containment": "processcontainer",
             "process": {"commandLine": f'{cmd} /d /s /c "{command}"', "cwd": _resolve(cwd),
                         "env": [f"{k}={v}" for k, v in env.items()]},
-            "filesystem": {"readwritePaths": self.writable_paths, "deniedPaths": hidden,
-                           "readonlyPaths": [d for d in drives if d not in self.writable_paths]},
+            "filesystem": {
+                "readwritePaths": self.writable_paths,
+                "deniedPaths": hidden,
+                "readonlyPaths": [
+                    d for d in drives if os.path.normcase(d).lower() not in writable_norm
+                ],
+            },
             "network": {"egress": {"default": access},
                         "ingress": {"default": access, "hostLoopback": access}},
             # PowerShell and Python do not start with the UI disabled.
@@ -145,7 +167,9 @@ class MxcWrapper(SandboxWrapper):
 
 
 def _inside(path: str, folder: str) -> bool:
-    return os.path.normcase(path).startswith(os.path.normcase(os.path.join(folder, "")))
+    p = os.path.normcase(path)
+    f = os.path.normcase(folder)
+    return p == f or p.startswith(os.path.normcase(os.path.join(folder, "")))
 
 
 def _through_a_link_in(path: str, folders: Sequence[str]) -> bool:
@@ -213,6 +237,9 @@ def _mxc_problem() -> Optional[str]:
     if exe is None:
         return ("wxc-exec.exe was not found: install https://github.com/microsoft/mxc and set "
                 "MXC_BIN_DIR to the folder that holds x64\\wxc-exec.exe")
+    problem = launcher_problem([os.environ.get("PRAISONAI_WORKSPACE") or os.getcwd()])
+    if problem:
+        return problem
     try:
         from praisonaiagents.tools.shell_tools import build_subprocess_env
 
@@ -408,13 +435,14 @@ def probe_enforcement() -> tuple:
         )
         try:
             with wrapper:
-                argv, env = wrapper.wrap(["/bin/sh", "-c", script]), None
                 if backend == "mxc":
                     from praisonaiagents.tools.shell_tools import build_subprocess_env
 
                     script = f'(echo canary)>"{canary}" & (echo escaped)>"{target}"'
                     argv, env = wrapper.argv_prefix, build_subprocess_env()
                     env.update(wrapper.request(script, workdir, env))
+                else:
+                    argv, env = wrapper.wrap(["/bin/sh", "-c", script]), None
                 subprocess.run(
                     argv, cwd=workdir, env=env, capture_output=True, timeout=20, text=True
                 )

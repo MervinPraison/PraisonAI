@@ -146,7 +146,16 @@ def test_the_request_holds_the_rules(windows, box, network, access):
 
 
 def test_a_writable_drive_is_not_also_read_only(windows):
-    request = _request(os_sandbox.MxcWrapper("mxc", ["wxc-exec.exe"], ["D:\\"]), cwd=".")
+    for drive in ("D:\\", "d:\\"):
+        request = _request(os_sandbox.MxcWrapper("mxc", ["wxc-exec.exe"], [drive]), cwd=".")
+        assert "D:\\" not in request["filesystem"]["readonlyPaths"]
+
+
+def test_a_writable_drive_normalized_with_normcase_is_excluded(windows, monkeypatch):
+    import ntpath
+
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    request = _request(os_sandbox.MxcWrapper("mxc", ["wxc-exec.exe"], ["d:/"]), cwd=".")
     assert "D:\\" not in request["filesystem"]["readonlyPaths"]
 
 
@@ -159,9 +168,77 @@ def test_what_mxc_cannot_protect_is_refused(windows, box):
 
     assert "wxc-exec.exe" in refused(box / "mxc")
     assert "too large" in refused(box / "workspace", env={"BIG": "x" * 32_000})
+    # Exact match or subfolder of a hidden credential dir must not overlap deniedPaths.
+    assert ".aws" in refused(box / "home/.aws")
+    (box / "home/.aws/sub").mkdir()
+    assert ".aws" in refused(box / "home/.aws/sub")
     # Renaming .config would take the hidden folder out of its rule.
     (box / "home/.config/gcloud").mkdir(parents=True)
     assert ".config" in refused(box / "home")
+
+
+def test_inside_matches_exact_equality():
+    assert os_sandbox._inside("/tmp/secret", "/tmp/secret")
+    assert os_sandbox._inside("/tmp/secret/sub", "/tmp/secret")
+    assert not os_sandbox._inside("/tmp/secret-other", "/tmp/secret")
+
+
+@pytest.mark.parametrize("place", ["workspace", "tmp"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_direct_probe_enforcement_never_starts_an_untrusted_launcher(windows, box, monkeypatch, place, linked):
+    # The windows fixture fails the test if subprocess.run is invoked at all.
+    if linked:
+        _link(box / place / "mxc", box / "mxc")
+    else:
+        (box / "mxc").rename(box / place / "mxc")
+    monkeypatch.setenv("MXC_BIN_DIR", str(box / place / "mxc"))
+    enforcing, backend, detail = os_sandbox.probe_enforcement()
+    assert enforcing is False
+    assert backend == "mxc"
+    assert "commands could replace" in detail
+
+
+def test_direct_probe_enforcement_checks_cwd_when_workspace_unset(windows, box, monkeypatch):
+    monkeypatch.delenv("PRAISONAI_WORKSPACE", raising=False)
+    (box / "mxc").rename(box / "workspace" / "mxc")
+    monkeypatch.chdir(box / "workspace")
+    monkeypatch.setenv("MXC_BIN_DIR", str(box / "workspace" / "mxc"))
+    enforcing, backend, detail = os_sandbox.probe_enforcement()
+    assert enforcing is False
+    assert backend == "mxc"
+    assert "commands could replace" in detail
+
+
+def test_mxc_wrapper_wrap_fails_closed(windows, box):
+    wrapper = os_sandbox.build_wrapper([str(box / "workspace")])
+    with pytest.raises(os_sandbox.SandboxUnavailable, match="MXC_CONFIG_BASE64"):
+        wrapper.wrap(["cmd.exe", "/c", "echo hi"])
+
+
+def test_env_security_blocks_praisonai_allow_mxc():
+    from praisonai_code.cli.legacy import env_security
+
+    assert "PRAISONAI_ALLOW_MXC" in env_security._BLOCKED_ENV_KEYS
+    for key in ("PRAISONAI_ALLOW_MXC", "praisonai_allow_mxc"):
+        with pytest.raises(ValueError, match="not allowed"):
+            env_security._validate_env_key(key)
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, False), ("", False), ("0", False), ("false", False), ("no", False),
+    ("1", True), ("true", True), ("YES", True), (" True ", True),
+])
+def test_cli_init_checks_allow_mxc_boolean_not_truthiness(monkeypatch, value, expected):
+    import importlib
+    import praisonai_code.cli as cli_pkg
+
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.delenv("PRAISONAI_ALLOW_MXC", raising=False)
+    if value is not None:
+        monkeypatch.setenv("PRAISONAI_ALLOW_MXC", value)
+    monkeypatch.setattr(os, "name", "nt")
+    importlib.reload(cli_pkg)
+    assert ("NoDefaultCurrentDirectoryInExePath" in os.environ) is expected
 
 
 def _link(path, target):

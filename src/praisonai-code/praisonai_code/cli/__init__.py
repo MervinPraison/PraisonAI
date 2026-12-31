@@ -13,7 +13,10 @@ from ._forward_shim import install as _install_forward_shim
 
 _install_forward_shim()
 
-if os.name == "nt" and os.environ.get("PRAISONAI_ALLOW_MXC"):
+if (
+    os.name == "nt"
+    and os.environ.get("PRAISONAI_ALLOW_MXC", "").strip().lower() in ("1", "true", "yes")
+):
     # Windows looks for programs in the current folder first. A sandboxed command
     # could leave a git.exe there, which would then run outside the sandbox.
     os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")

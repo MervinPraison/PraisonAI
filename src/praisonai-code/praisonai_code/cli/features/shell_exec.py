@@ -280,8 +280,9 @@ def _run_real_shell(
         wrapper = build_wrapper(writable_paths=paths, network=network)
         if wrapper is None:  # pragma: no cover - guarded by caller
             return _refusal(command, "", "No OS sandbox backend available")
-        argv = wrapper.wrap(argv)
         backend = wrapper.backend
+        if backend != "mxc":
+            argv = wrapper.wrap(argv)
 
     # The model chose this command: it gets the allowlisted environment (plus
     # PRAISONAI_SHELL_ENV_ALLOWLIST names and the caller's env), never the
