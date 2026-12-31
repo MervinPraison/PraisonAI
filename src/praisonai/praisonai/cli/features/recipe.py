@@ -111,6 +111,7 @@ class RecipeHandler:
             "validate": self.cmd_validate,
             "run": self.cmd_run,
             "init": self.cmd_init,
+            "install": self.cmd_install,
             "test": self.cmd_test,
             "pack": self.cmd_pack,
             "unpack": self.cmd_unpack,
@@ -156,6 +157,7 @@ class RecipeHandler:
   validate <recipe> Validate a recipe
   run <recipe>      Run a recipe
   init <name>       Initialize a new recipe project
+  install <source>  Install a recipe from a bundle, folder, or URL
   test <recipe>     Run recipe tests
   pack <recipe>     Create a recipe bundle (.praison)
   unpack <bundle>   Extract a recipe bundle
@@ -635,7 +637,7 @@ class RecipeHandler:
             "recipe": {"positional": True, "default": ""},
             "positional_input": {"positional": True, "default": None},
             "input": {"short": "-i", "default": None},
-            "model": {"default": None},
+            "model": {"short": "-m", "default": None},
             "config": {"short": "-c", "default": None},
             "session": {"short": "-s", "default": None},
             "var": {"multi": True},  # --var key=value, can be used multiple times
@@ -698,6 +700,27 @@ class RecipeHandler:
                 self._print_error("Invalid JSON config")
                 return self.EXIT_VALIDATION_ERROR
         
+        # Reject incompatible --background + --explain/--dry-run combination
+        if parsed["background"] and (parsed["dry_run"] or parsed["explain"]):
+            msg = "--background cannot be combined with --dry-run or --explain"
+            if parsed["json"]:
+                self._print_json({"ok": False, "error": msg})
+            else:
+                self._print_error(msg)
+            return self.EXIT_VALIDATION_ERROR
+
+        try:
+            timeout_sec = int(parsed["timeout"])
+            if timeout_sec < 1:
+                raise ValueError("timeout must be >= 1")
+        except ValueError:
+            msg = f"Invalid --timeout value: {parsed['timeout']!r} (must be a positive integer)"
+            if parsed["json"]:
+                self._print_json({"ok": False, "error": msg})
+            else:
+                self._print_error(msg)
+            return self.EXIT_VALIDATION_ERROR
+
         # Build options
         # Map --verbose to --output verbose for backward compatibility
         output_mode = parsed.get("output")
@@ -708,7 +731,8 @@ class RecipeHandler:
             "dry_run": parsed["dry_run"] or parsed["explain"],
             "verbose": parsed["verbose"],
             "output": output_mode,
-            "timeout_sec": int(parsed["timeout"]),
+            "timeout_sec": timeout_sec,
+            "non_interactive": parsed["non_interactive"],
             "mode": parsed["mode"],
             "policy": parsed.get("policy"),
             "offline": parsed["offline"],
@@ -799,14 +823,20 @@ class RecipeHandler:
     ) -> int:
         """Run recipe as a background task."""
         try:
+            from praisonai.recipe.core import _load_runtime_policy
+            from praisonai.recipe.exceptions import RecipePolicyError
             from praisonai.recipe.operations import run_background
-            
+
+            # Fail closed on unreadable/invalid --policy or --mode before spawning background work.
+            _load_runtime_policy(options, name=recipe_name)
+
             task = run_background(
                 recipe_name,
                 input=input_data or None,
                 config=config or None,
                 session_id=session_id,
                 timeout_sec=options.get('timeout_sec', 300),
+                options=options,
             )
             
             if json_output:
@@ -824,7 +854,13 @@ class RecipeHandler:
                 print(f"\nCheck status with: praisonai background status {task.task_id}")
             
             return self.EXIT_SUCCESS
-            
+
+        except RecipePolicyError as e:
+            if json_output:
+                self._print_json({"ok": False, "error": str(e)})
+            else:
+                self._print_error(str(e))
+            return self.EXIT_POLICY_DENIED
         except Exception as e:
             if json_output:
                 self._print_json({"ok": False, "error": str(e)})
@@ -948,6 +984,27 @@ class RecipeHandler:
             if existing:
                 self._print_error(f"{output_dir} already has {', '.join(existing)}. Choose another name or --output.")
                 return self.EXIT_VALIDATION_ERROR
+            if parsed["template"]:
+                template_dir = self._resolve_recipe_dir(parsed["template"])
+                if template_dir is None:
+                    self._print_error(f"Template not found: {parsed['template']}")
+                    return self.EXIT_NOT_FOUND
+                try:
+                    self._copy_recipe_files(template_dir, output_dir)
+                except ValueError as e:
+                    self._print_error(str(e))
+                    return self.EXIT_VALIDATION_ERROR
+                agents_path = output_dir / "agents.yaml"
+                if agents_path.exists():
+                    self._update_recipe_metadata_name(agents_path, parsed["name"])
+                self._print_success(f"Recipe '{parsed['name']}' initialized from '{parsed['template']}' at {output_dir}")
+                print("\nNext steps:")
+                folder = output_dir if output_dir.is_absolute() else f"./{output_dir}"
+                print(f"  1. Edit agents.yaml and tools.py in {folder}")
+                print(f"  2. praisonai recipe validate {folder}")
+                print(f"  3. praisonai recipe run {folder} --input 'test'")
+                return self.EXIT_SUCCESS
+
             output_dir.mkdir(parents=True, exist_ok=True)
             
             # Create agents.yaml with metadata block (simplified 2-file structure)
@@ -1161,6 +1218,210 @@ OPENAI_API_KEY=your-api-key
             self._print_error(str(e))
             return self.EXIT_GENERAL_ERROR
     
+    def _resolve_recipe_dir(self, ref: str) -> Optional[Path]:
+        """Resolve a recipe directory from a local path or installed recipe name."""
+        candidate = Path(ref).expanduser()
+        if candidate.is_dir() and (
+            (candidate / "agents.yaml").exists() or (candidate / "TEMPLATE.yaml").exists()
+        ):
+            return candidate
+        info = self.recipe.describe(ref)
+        if info and info.path:
+            info_path = Path(info.path)
+            if info_path.is_dir():
+                return info_path
+        return None
+
+    def _copy_recipe_files(self, src_dir: Path, dst_dir: Path) -> None:
+        """Copy non-hidden, non-generated files from ``src_dir`` into ``dst_dir``."""
+        import shutil
+
+        src_resolved = src_dir.resolve()
+        dst_resolved = dst_dir.resolve()
+        if src_resolved == dst_resolved:
+            return
+        if dst_resolved.is_relative_to(src_resolved):
+            raise ValueError(
+                f"Destination directory '{dst_dir}' cannot be inside source directory '{src_dir}'"
+            )
+        files = list(_bundle_files(src_dir))
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for file_path in files:
+            rel = file_path.relative_to(src_dir)
+            target = dst_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(file_path, target)
+
+    def _resolve_template_name(self, recipe_dir: Path, source: str, cached: Any = None) -> str:
+        """Derive a recipe's logical name from its template metadata rather than cache ref dir."""
+        import yaml
+        from praisonaiagents.utils.text_file import open_text
+
+        for filename in ("TEMPLATE.yaml", "agents.yaml"):
+            meta_file = recipe_dir / filename
+            if meta_file.is_file():
+                try:
+                    with open_text(meta_file) as f:
+                        data = yaml.safe_load(f)
+                except (OSError, yaml.YAMLError):
+                    data = None
+                if isinstance(data, dict):
+                    meta = data.get("metadata")
+                    if isinstance(meta, dict) and isinstance(meta.get("name"), str) and meta["name"].strip():
+                        return meta["name"].strip()
+                    if isinstance(data.get("name"), str) and data["name"].strip():
+                        return data["name"].strip()
+
+        cached_cfg = getattr(cached, "config", None)
+        if isinstance(cached_cfg, dict):
+            cfg_name = cached_cfg.get("name")
+            if isinstance(cfg_name, str) and cfg_name.strip():
+                return cfg_name.strip()
+
+        try:
+            from praisonai.templates.resolver import TemplateResolver
+
+            resolved = TemplateResolver.resolve(source)
+            if resolved.path:
+                seg = Path(resolved.path.rstrip("/")).name
+                if seg.endswith((".yaml", ".yml")):
+                    seg = Path(seg).stem
+                if seg:
+                    return seg
+        except (ImportError, ValueError, TypeError, AttributeError):
+            return recipe_dir.name
+
+        return recipe_dir.name
+
+    def _update_recipe_metadata_name(self, agents_path: Path, new_name: str) -> None:
+        """Update ``metadata.name`` in an initialized ``agents.yaml`` when present."""
+        import yaml
+        from praisonaiagents.utils.text_file import open_text
+
+        try:
+            with open_text(agents_path) as f:
+                data = yaml.safe_load(f)
+        except Exception:
+            return
+        if isinstance(data, dict) and isinstance(data.get("metadata"), dict):
+            data["metadata"]["name"] = new_name
+            agents_path.write_text(
+                yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+                encoding="utf-8",
+            )
+
+    def _extract_bundle(self, bundle_path: Path, output_dir: Path):
+        """Extract a ``.praison`` / tar bundle safely into ``output_dir/<name>``.
+
+        Returns ``(recipe_name, recipe_dir, error_message)``.
+        """
+        import tarfile
+        from praisonai.recipe.registry import _safe_extractall
+
+        with tarfile.open(bundle_path, "r:*") as tar:
+            try:
+                manifest_file = tar.extractfile("manifest.json")
+                if manifest_file:
+                    manifest = json.load(manifest_file)
+                    recipe_name = manifest.get("name", "recipe")
+                else:
+                    recipe_name = bundle_path.stem.split("-")[0]
+            except Exception:
+                recipe_name = bundle_path.stem.split("-")[0]
+
+            if not _is_folder_name(recipe_name):
+                return (
+                    None,
+                    None,
+                    f"Invalid recipe name in bundle: {recipe_name!r}. "
+                    "It must be the name of one folder that is not hidden.",
+                )
+
+            recipe_dir = output_dir / recipe_name
+            recipe_dir.mkdir(parents=True, exist_ok=True)
+            _safe_extractall(tar, recipe_dir)
+            return recipe_name, recipe_dir, None
+
+    def cmd_install(self, args: List[str]) -> int:
+        """Install a recipe from a local bundle, directory, or remote URI."""
+        spec = {
+            "source": {"positional": True, "default": ""},
+            "output": {"short": "-o", "default": None},
+            "offline": {"flag": True, "default": False},
+            "json": {"flag": True, "default": False},
+        }
+        parsed = self._parse_args(args, spec)
+
+        source = parsed["source"]
+        if not source:
+            self._print_error("Recipe source required")
+            return self.EXIT_VALIDATION_ERROR
+
+        try:
+            import tarfile
+
+            source_path = Path(source).expanduser()
+            default_recipes_dir = Path.home() / ".praison" / "recipes"
+            dest_root = Path(parsed["output"]).expanduser() if parsed["output"] else default_recipes_dir
+
+            if source_path.is_file() and tarfile.is_tarfile(source_path):
+                recipe_name, recipe_dir, err = self._extract_bundle(source_path, dest_root)
+                if err:
+                    self._print_error(err)
+                    return self.EXIT_VALIDATION_ERROR
+            elif source_path.is_dir():
+                if not (
+                    (source_path / "agents.yaml").exists()
+                    or (source_path / "TEMPLATE.yaml").exists()
+                ):
+                    self._print_error(
+                        f"Not a valid recipe directory (missing agents.yaml or TEMPLATE.yaml): {source}"
+                    )
+                    return self.EXIT_VALIDATION_ERROR
+                recipe_name = source_path.resolve().name
+                if not _is_folder_name(recipe_name):
+                    self._print_error(
+                        f"Invalid recipe directory name: {recipe_name!r}. "
+                        "It must be the name of one folder that is not hidden."
+                    )
+                    return self.EXIT_VALIDATION_ERROR
+                recipe_dir = dest_root / recipe_name
+                self._copy_recipe_files(source_path, recipe_dir)
+            else:
+                from praisonai.templates import install_template
+
+                cached = install_template(source, offline=parsed["offline"])
+                recipe_dir = Path(cached.path)
+                recipe_name = self._resolve_template_name(recipe_dir, source, cached=cached)
+                if parsed["output"]:
+                    if not _is_folder_name(recipe_name):
+                        self._print_error(
+                            f"Invalid recipe name: {recipe_name!r}. "
+                            "It must be the name of one folder that is not hidden."
+                        )
+                        return self.EXIT_VALIDATION_ERROR
+                    target_dir = dest_root / recipe_name
+                    self._copy_recipe_files(recipe_dir, target_dir)
+                    recipe_dir = target_dir
+
+            if parsed["json"]:
+                self._print_json({
+                    "ok": True,
+                    "recipe": recipe_name,
+                    "path": str(recipe_dir),
+                })
+            else:
+                self._print_success(f"Recipe '{recipe_name}' installed to {recipe_dir}")
+
+            return self.EXIT_SUCCESS
+
+        except ValueError as e:
+            self._print_error(str(e))
+            return self.EXIT_NOT_FOUND if "not found" in str(e).lower() else self.EXIT_VALIDATION_ERROR
+        except Exception as e:
+            self._print_error(str(e))
+            return self.EXIT_GENERAL_ERROR
+
     def cmd_unpack(self, args: List[str]) -> int:
         """Extract a recipe bundle."""
         spec = {
@@ -1175,42 +1436,16 @@ OPENAI_API_KEY=your-api-key
             return self.EXIT_VALIDATION_ERROR
         
         try:
-            import tarfile
-            
             bundle_path = Path(parsed["bundle"])
             if not bundle_path.exists():
                 self._print_error(f"Bundle not found: {parsed['bundle']}")
                 return self.EXIT_NOT_FOUND
             
             output_dir = Path(parsed["output"])
-            
-            from praisonai.recipe.registry import _safe_extractall
-            
-            with tarfile.open(bundle_path, "r:gz") as tar:
-                # Read manifest
-                try:
-                    manifest_file = tar.extractfile("manifest.json")
-                    if manifest_file:
-                        manifest = json.load(manifest_file)
-                        recipe_name = manifest.get("name", "recipe")
-                    else:
-                        recipe_name = bundle_path.stem.split("-")[0]
-                except Exception:
-                    recipe_name = bundle_path.stem.split("-")[0]
-                
-                # The name becomes a folder below the output directory.
-                if not _is_folder_name(recipe_name):
-                    self._print_error(
-                        f"Invalid recipe name in bundle: {recipe_name!r}. "
-                        "It must be the name of one folder that is not hidden."
-                    )
-                    return self.EXIT_VALIDATION_ERROR
-                
-                # Extract to recipe directory
-                recipe_dir = output_dir / recipe_name
-                recipe_dir.mkdir(parents=True, exist_ok=True)
-                
-                _safe_extractall(tar, recipe_dir)
+            recipe_name, recipe_dir, err = self._extract_bundle(bundle_path, output_dir)
+            if err:
+                self._print_error(err)
+                return self.EXIT_VALIDATION_ERROR
             
             if parsed["json"]:
                 self._print_json({
@@ -1331,17 +1566,21 @@ OPENAI_API_KEY=your-api-key
     def cmd_serve(self, args: List[str]) -> int:
         """Start HTTP recipe runner."""
         spec = {
-            "port": {"default": "8765"},
-            "host": {"default": "127.0.0.1"},
+            "recipe": {"positional": True, "default": None},
+            "port": {"short": "-p", "default": "8765"},
+            "host": {"short": "-h", "default": "127.0.0.1"},
             "auth": {"default": "none"},
-            "reload": {"flag": True, "default": False},
+            "reload": {"short": "-r", "flag": True, "default": False},
             "preload": {"flag": True, "default": False},
             "recipes": {"default": None},
-            "config": {"default": None},
+            "config": {"short": "-c", "default": None},
             "api_key": {"default": None},
-            "workers": {"default": "1"},
+            "cors": {"default": None},
+            "workers": {"short": "-w", "default": "1"},
             "rate_limit": {"default": None},
             "max_request_size": {"default": None},
+            "metrics": {"flag": True, "default": False},
+            "admin": {"flag": True, "default": False},
             "enable_metrics": {"flag": True, "default": False},
             "enable_admin": {"flag": True, "default": False},
             "trace_exporter": {"default": "none"},
@@ -1368,18 +1607,34 @@ OPENAI_API_KEY=your-api-key
         config["auth"] = auth
         if parsed["api_key"]:
             config["api_key"] = parsed["api_key"]
-        if parsed["recipes"]:
-            config["recipes"] = parsed["recipes"].split(",")
-        if parsed["rate_limit"]:
+            if parsed["auth"] == "none" and config.get("auth", "none") == "none":
+                config["auth"] = "api-key"
+                auth = "api-key"
+        if parsed["cors"] or "cors_origins" not in config:
+            if parsed["cors"]:
+                config["cors_origins"] = parsed["cors"]
+        if parsed["recipes"] is not None:
+            recipe_list = [r.strip() for r in parsed["recipes"].split(",") if r.strip()]
+            if not recipe_list:
+                self._print_error("--recipes must specify at least one recipe name")
+                return self.EXIT_VALIDATION_ERROR
+            if parsed["recipe"] and parsed["recipe"] not in recipe_list:
+                recipe_list.insert(0, parsed["recipe"])
+            config["recipes"] = recipe_list
+        elif parsed["recipe"]:
+            config["recipes"] = [parsed["recipe"]]
+        if parsed["rate_limit"] is not None:
             config["rate_limit"] = int(parsed["rate_limit"])
-        if parsed["max_request_size"]:
+        if parsed["max_request_size"] is not None:
             config["max_request_size"] = int(parsed["max_request_size"])
-        if parsed["enable_metrics"]:
+        if parsed["enable_metrics"] or parsed["metrics"]:
             config["enable_metrics"] = True
-        if parsed["enable_admin"]:
+        if parsed["enable_admin"] or parsed["admin"]:
             config["enable_admin"] = True
         if parsed["trace_exporter"] != "none":
             config["trace_exporter"] = parsed["trace_exporter"]
+        if parsed["preload"]:
+            config["preload"] = True
         
         # Safety check: require auth for non-localhost
         if host != "127.0.0.1" and host != "localhost" and auth == "none":
@@ -1564,7 +1819,8 @@ OPENAI_API_KEY=your-api-key
         spec = {
             "action": {"positional": True, "default": "list"},
             "recipe": {"default": None},
-            "session": {"default": None},
+            "status": {"default": None},
+            "session": {"short": "-s", "default": None},
             "limit": {"default": "20"},
             "json": {"flag": True, "default": False},
         }
@@ -1580,6 +1836,7 @@ OPENAI_API_KEY=your-api-key
                 runs = history.list_runs(
                     recipe=parsed["recipe"],
                     session_id=parsed["session"],
+                    status=parsed["status"],
                     limit=int(parsed["limit"]),
                 )
                 
@@ -1599,11 +1856,17 @@ OPENAI_API_KEY=your-api-key
                             print()
             
             elif action == "stats":
-                stats = history.get_stats()
+                stats = (
+                    history.get_stats(recipe=parsed["recipe"])
+                    if parsed["recipe"]
+                    else history.get_stats()
+                )
                 if parsed["json"]:
                     self._print_json(stats)
                 else:
                     print("Run History Stats:")
+                    if stats.get("recipe"):
+                        print(f"  Recipe: {stats['recipe']}")
                     print(f"  Total runs: {stats['total_runs']}")
                     print(f"  Storage size: {stats['total_size_bytes'] / 1024:.1f} KB")
                     print(f"  Path: {stats['storage_path']}")
@@ -1897,15 +2160,27 @@ OPENAI_API_KEY=your-api-key
             --context             Evaluate context flow between agents (default)
             --memory              Evaluate memory utilization (store/search effectiveness)
             --knowledge           Evaluate knowledge retrieval effectiveness
+            --goal, -g <goal>     Override recipe goal for evaluation
+            --chunked             Use chunked evaluation for large outputs
+            --no-auto-chunk       Disable automatic chunking
+            --chunk-size <n>      Max characters per chunk (default: 8000)
+            --max-chunks <n>      Max chunks per agent (default: 5)
+            --aggregation <mode>  Score aggregation: weighted_average, average, min, max
         """
         spec = {
             "trace_id": {"positional": True},
-            "yaml": {"short": "-y"},
-            "output": {"short": "-o"},
-            "dry_run": {"flag": True},
-            "context": {"flag": True},
-            "memory": {"flag": True},
-            "knowledge": {"flag": True},
+            "yaml": {"short": "-y", "default": None},
+            "output": {"short": "-o", "default": None},
+            "dry_run": {"flag": True, "default": False},
+            "context": {"flag": True, "default": False},
+            "memory": {"flag": True, "default": False},
+            "knowledge": {"flag": True, "default": False},
+            "goal": {"short": "-g", "default": None},
+            "chunked": {"flag": True, "default": False},
+            "no_auto_chunk": {"flag": True, "default": False},
+            "chunk_size": {"default": "8000"},
+            "max_chunks": {"default": "5"},
+            "aggregation": {"default": "weighted_average"},
         }
         parsed = self._parse_args(args, spec)
         
@@ -1919,10 +2194,25 @@ OPENAI_API_KEY=your-api-key
             print("  praisonai recipe judge run-abc123 --yaml agents.yaml --output plan.yaml")
             return self.EXIT_VALIDATION_ERROR
         
+        try:
+            chunk_size = int(parsed["chunk_size"])
+            max_chunks = int(parsed["max_chunks"])
+        except (TypeError, ValueError):
+            self._print_error("chunk-size and max-chunks must be integers")
+            return self.EXIT_VALIDATION_ERROR
+
+        if chunk_size < 1:
+            self._print_error("chunk-size must be >= 1")
+            return self.EXIT_VALIDATION_ERROR
+
         trace_id = parsed["trace_id"]
         yaml_file = parsed.get("yaml")
         output_file = parsed.get("output")
         dry_run = parsed.get("dry_run", False)
+        goal = parsed.get("goal")
+        chunked = parsed.get("chunked", False)
+        auto_chunk = not parsed.get("no_auto_chunk", False)
+        aggregation = parsed.get("aggregation", "weighted_average")
         
         # Determine evaluation mode (default to context)
         mode = "context"
@@ -1932,14 +2222,13 @@ OPENAI_API_KEY=your-api-key
             mode = "knowledge"
         
         mode_emoji = {"context": "🔄", "memory": "🧠", "knowledge": "📚"}
-        print(f"{mode_emoji.get(mode, '🔍')} Judging trace: {trace_id} (mode: {mode})")
+        chunked_indicator = " [chunked]" if chunked else (" [auto-chunk]" if auto_chunk else "")
+        print(f"{mode_emoji.get(mode, '🔍')} Judging trace: {trace_id} (mode: {mode}){chunked_indicator}")
         
         try:
             from praisonai.replay import (
                 ContextTraceReader,
                 ContextEffectivenessJudge,
-            )
-            from praisonai.replay.judge import (
                 generate_plan_from_report,
                 format_judge_report,
             )
@@ -1952,17 +2241,33 @@ OPENAI_API_KEY=your-api-key
                 return self.EXIT_NOT_FOUND
             
             print(f"  📊 Found {len(events)} events")
+            if chunked:
+                print(f"  📦 Chunked evaluation: {chunk_size} chars/chunk, max {max_chunks} chunks, {aggregation} aggregation")
+            elif auto_chunk:
+                print("  🔄 Auto-chunk: will chunk if content exceeds model context window")
             
             # Run judge with mode-specific evaluation
-            judge = ContextEffectivenessJudge(mode=mode)
-            report = judge.judge_trace(events, session_id=trace_id, yaml_file=yaml_file)
+            judge = ContextEffectivenessJudge(
+                mode=mode,
+                chunked=chunked,
+                auto_chunk=auto_chunk,
+                chunk_size=chunk_size,
+                max_chunks=max_chunks,
+                aggregation_strategy=aggregation,
+            )
+            report = judge.judge_trace(
+                events,
+                session_id=trace_id,
+                yaml_file=yaml_file,
+                recipe_goal=goal,
+            )
             
             # Display report
             print(format_judge_report(report))
             
             # Generate plan if yaml_file provided
             if yaml_file:
-                plan = generate_plan_from_report(report, yaml_file=yaml_file)
+                plan = generate_plan_from_report(report, yaml_file=yaml_file, goal=goal)
                 print(plan.format_summary())
                 
                 if not dry_run:
@@ -1988,15 +2293,17 @@ OPENAI_API_KEY=your-api-key
             praisonai recipe apply <plan_file> [options]
         
         Options:
-            --confirm             Apply without confirmation prompts
+            --confirm, -c         Apply without confirmation prompts
             --fix-ids <ids>       Apply only specific fixes (comma-separated)
+            --no-backup           Skip creating backup
             --dry-run             Show changes without applying
         """
         spec = {
-            "plan_file": {"type": "positional", "required": True},
-            "confirm": {"type": "flag"},
-            "fix_ids": {"type": "option", "name": "fix-ids"},
-            "dry_run": {"type": "flag", "name": "dry-run"},
+            "plan_file": {"positional": True, "default": ""},
+            "confirm": {"short": "-c", "flag": True, "default": False},
+            "fix_ids": {"default": None},
+            "no_backup": {"flag": True, "default": False},
+            "dry_run": {"flag": True, "default": False},
         }
         parsed = self._parse_args(args, spec)
         
@@ -2008,30 +2315,59 @@ OPENAI_API_KEY=your-api-key
         plan_file = parsed["plan_file"]
         confirm = parsed.get("confirm", False)
         fix_ids_str = parsed.get("fix_ids")
+        no_backup = parsed.get("no_backup", False)
         dry_run = parsed.get("dry_run", False)
         
         fix_ids = None
-        if fix_ids_str:
-            fix_ids = [f.strip() for f in fix_ids_str.split(",")]
+        if fix_ids_str is not None:
+            fix_ids = [f.strip() for f in fix_ids_str.split(",") if f.strip()]
+            if not fix_ids:
+                self._print_error("Invalid --fix-ids: must provide at least one non-empty fix ID")
+                return self.EXIT_VALIDATION_ERROR
+        
+        print(f"📋 Loading plan: {plan_file}")
         
         try:
-            from praisonai.replay.judge import JudgePlan
+            if not Path(plan_file).exists():
+                self._print_error(f"Plan file not found: {plan_file}")
+                return self.EXIT_NOT_FOUND
+
+            from praisonai.replay import JudgePlan, PlanApplier
             
             plan = JudgePlan.load(plan_file)
-            print(f"📋 Loaded plan: {plan_file}")
-            print(f"   Fixes: {len(plan.fixes)}")
+            applier = PlanApplier(plan)
+            print(applier.preview())
             
             if dry_run:
-                print("\n[DRY RUN] Would apply the following fixes:")
-                for fix in plan.fixes:
-                    if fix_ids and fix.fix_id not in fix_ids:
-                        continue
-                    print(f"  - {fix.fix_id}: {fix.description}")
+                print("\n🔍 Dry run - no changes applied")
                 return self.EXIT_SUCCESS
             
-            # Apply fixes
-            applied = plan.apply(fix_ids=fix_ids, confirm=confirm)
-            self._print_success(f"Applied {applied} fixes")
+            if not confirm:
+                try:
+                    import typer
+                    response = typer.prompt("Apply these fixes? [y/N]", default="n")
+                except Exception:
+                    response = input("Apply these fixes? [y/N] ").strip() or "n"
+                if response.lower() != "y":
+                    print("❌ Aborted")
+                    return self.EXIT_SUCCESS
+            
+            result = applier.apply(backup=not no_backup, fix_ids=fix_ids)
+            failed_fixes = result.get("failed") if isinstance(result, dict) else None
+            valid = applier.validate()
+            if valid:
+                self._print_success("YAML validation passed")
+            else:
+                print("⚠️  YAML validation failed - consider rolling back")
+                if isinstance(result, dict) and result.get("backup_path"):
+                    print(f"   Backup available at: {result['backup_path']}")
+            
+            if failed_fixes or not valid:
+                if failed_fixes:
+                    self._print_error(
+                        f"Failed to apply fixes: {', '.join(str(f) for f in failed_fixes)}"
+                    )
+                return self.EXIT_RUNTIME_ERROR
             
             return self.EXIT_SUCCESS
             
@@ -2146,16 +2482,20 @@ OPENAI_API_KEY=your-api-key
             praisonai recipe optimize <NAME> [WHAT] [options]
         
         Options:
-            --iterations <n>      Optimization iterations (default: 3)
-            --threshold <n>       Score threshold to stop (default: 8.0)
+            --iterations, -i <n>  Optimization iterations (default: 3)
+            --threshold, -t <n>   Score threshold to stop (default: 8.0)
             --input <text>        Input data for recipe runs
+            --criteria, -c <text> Custom evaluation criteria
+            --verbose, -v         Verbose output
         """
         spec = {
             "name": {"positional": True},
             "target": {"positional": True, "default": ""},
-            "iterations": {"default": "3"},
-            "threshold": {"default": "8.0"},
-            "input": {"short": "-i", "default": ""},
+            "iterations": {"short": "-i", "default": "3"},
+            "threshold": {"short": "-t", "default": "8.0"},
+            "input": {"default": ""},
+            "criteria": {"short": "-c", "default": None},
+            "verbose": {"short": "-v", "flag": True, "default": False},
         }
         parsed = self._parse_args(args, spec)
         
@@ -2172,6 +2512,12 @@ OPENAI_API_KEY=your-api-key
         iterations = int(parsed.get("iterations", 3))
         threshold = float(parsed.get("threshold", 8.0))
         input_data = parsed.get("input", "")
+        criteria = parsed.get("criteria")
+        verbose = parsed.get("verbose", False)
+
+        if verbose:
+            import logging
+            logging.getLogger("praisonai.cli.features.recipe_optimizer").setLevel(logging.INFO)
         
         # Find recipe path
         recipe_path = Path(name)
@@ -2179,26 +2525,37 @@ OPENAI_API_KEY=your-api-key
             # Try as recipe name in current directory
             recipe_path = Path.cwd() / name
         if not recipe_path.exists():
-            # Try in recipes directory
-            try:
-                recipe_path = self.recipe.get_recipe_path(name)
-            except Exception:
-                pass
+            info = self.recipe.describe(name)
+            if info and info.path:
+                recipe_path = Path(info.path)
         
         if not recipe_path.exists():
             self._print_error(f"Recipe not found: {name}")
             return self.EXIT_NOT_FOUND
         
         print(f"🔄 Optimizing recipe: {recipe_path.name}")
+        print(f"   Max iterations: {iterations}")
+        print(f"   Score threshold: {threshold}")
         if target:
             print(f"   Target: {target}")
         
         try:
             from .recipe_optimizer import RecipeOptimizer
             
+            custom_judge = None
+            if criteria:
+                try:
+                    from praisonaiagents.eval import Judge
+                    custom_judge = Judge(criteria=criteria)
+                    print(f"   Custom criteria: {criteria[:50]}{'...' if len(criteria) > 50 else ''}")
+                except ImportError:
+                    print("   ⚠️ Custom criteria requires praisonaiagents. Using default judge.")
+            
             optimizer = RecipeOptimizer(
                 max_iterations=iterations,
                 score_threshold=threshold,
+                judge=custom_judge,
+                criteria=criteria,
             )
             
             final_report = optimizer.optimize(
@@ -2209,10 +2566,21 @@ OPENAI_API_KEY=your-api-key
             
             if final_report:
                 score = getattr(final_report, 'overall_score', 0)
-                self._print_success(f"Optimization complete! Final score: {score}/10")
+                if score >= threshold:
+                    self._print_success(f"Optimization complete! Final score: {score}/10")
+                else:
+                    print(f"\n📊 Final score: {score}/10")
+                    print("   Threshold not reached. Consider running more iterations.")
+            else:
+                self._print_error("Optimization failed - no report generated")
+                return self.EXIT_RUNTIME_ERROR
             
             return self.EXIT_SUCCESS
             
+        except ImportError as e:
+            self._print_error(f"Missing dependency: {e}")
+            print("   Install with: pip install litellm")
+            return self.EXIT_MISSING_DEPS
         except Exception as e:
             self._print_error(str(e))
             import traceback

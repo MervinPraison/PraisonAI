@@ -186,6 +186,7 @@ async def arun_background(
     timeout_sec: Optional[int] = None,
     max_concurrent: int = 5,
     on_complete: Optional[callable] = None,
+    options: Optional[Dict[str, Any]] = None,
 ) -> BackgroundTaskHandle:
     """
     Run a recipe as a background task from an async context.
@@ -214,12 +215,14 @@ async def arun_background(
     from .bridge import resolve, execute_resolved_recipe
 
     # Resolve the recipe
+    resolved_options = dict(options or {})
+    resolved_options["timeout_sec"] = timeout_sec or resolved_options.get("timeout_sec") or DEFAULT_TIMEOUT_SEC
     resolved = resolve(
         name,
         input_data=input,
         config=config,
         session_id=session_id,
-        options={'timeout_sec': timeout_sec or DEFAULT_TIMEOUT_SEC},
+        options=resolved_options,
     )
 
     # Resolve the process-wide shared runner lazily so tasks submitted here are
@@ -266,6 +269,7 @@ def run_background(
     timeout_sec: Optional[int] = None,
     max_concurrent: int = 5,
     on_complete: Optional[callable] = None,
+    options: Optional[Dict[str, Any]] = None,
 ) -> BackgroundTaskHandle:
     """
     Run a recipe as a background task (synchronous entry point).
@@ -303,6 +307,7 @@ def run_background(
         timeout_sec=timeout_sec,
         max_concurrent=max_concurrent,
         on_complete=on_complete,
+        options=options,
     )
     try:
         return run_sync(coro)

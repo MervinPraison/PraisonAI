@@ -503,25 +503,34 @@ class RunHistory:
         
         return deleted
     
-    def get_stats(self) -> Dict[str, Any]:
-        """Get storage statistics."""
+    def get_stats(self, recipe: Optional[str] = None) -> Dict[str, Any]:
+        """Get storage statistics, optionally filtered by recipe name."""
         index = self._load_index()
+        runs = index["runs"]
+        if recipe is not None:
+            runs = {
+                run_id: info for run_id, info in runs.items()
+                if info.get("recipe") == recipe
+            }
         
-        total_runs = len(index["runs"])
+        total_runs = len(runs)
         total_size = 0
         
-        for run_id in index["runs"]:
+        for run_id in runs:
             run_dir = self.path / run_id
             if run_dir.exists():
                 for f in run_dir.iterdir():
                     if f.is_file():
                         total_size += f.stat().st_size
         
-        return {
+        stats: Dict[str, Any] = {
             "total_runs": total_runs,
             "total_size_bytes": total_size,
             "storage_path": str(self.path),
         }
+        if recipe is not None:
+            stats["recipe"] = recipe
+        return stats
 
 
 # Global instance for convenience
