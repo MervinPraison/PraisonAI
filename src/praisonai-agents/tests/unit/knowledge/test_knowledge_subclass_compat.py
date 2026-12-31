@@ -156,6 +156,7 @@ def test_the_log_names_a_partition_that_keeps_outdated_copies(tmp_path, monkeypa
         raise error("no listing")
 
     monkeypatch.setattr(SQLiteKnowledgeAdapter, "get_all", get_all)
+    monkeypatch.setattr(SQLiteKnowledgeAdapter, "delete", None)
     config = KnowledgeConfig(sources=["The office opens at nine."], agent_id=name, **_config(tmp_path))
     agent = Agent(name="A", instructions="x", knowledge=config, output="silent")
     with caplog.at_level(logging.WARNING):
