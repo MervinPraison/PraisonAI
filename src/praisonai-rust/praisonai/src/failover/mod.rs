@@ -26,7 +26,7 @@
 //!
 //! # The manager alone
 //!
-//! ```rust,ignore
+//! ```rust
 //! use praisonai::{FailoverManager, AuthProfile, FailoverConfig};
 //!
 //! let mut manager = FailoverManager::new(FailoverConfig::default());
@@ -52,22 +52,25 @@ mod provider;
 pub use provider::FailoverProvider;
 
 /// Status of an LLM provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The name in JSON is that of `Display`. The names that 0.5.1 and earlier wrote,
+/// such as `RateLimited`, can still be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderStatus {
     /// Provider is available for use
+    #[default]
+    #[serde(alias = "Available")]
     Available,
     /// Provider is rate limited
+    #[serde(alias = "RateLimited")]
     RateLimited,
     /// Provider encountered an error
+    #[serde(alias = "Error")]
     Error,
     /// Provider is disabled
+    #[serde(alias = "Disabled")]
     Disabled,
-}
-
-impl Default for ProviderStatus {
-    fn default() -> Self {
-        Self::Available
-    }
 }
 
 impl std::fmt::Display for ProviderStatus {
@@ -100,9 +103,9 @@ pub struct AuthProfile {
     pub model: Option<String>,
     /// Priority for failover (lower = higher priority)
     pub priority: i32,
-    /// Requests per minute limit
+    /// Requests per minute limit. For your own use: failover does not enforce it.
     pub rate_limit_rpm: Option<u32>,
-    /// Tokens per minute limit
+    /// Tokens per minute limit. For your own use: failover does not enforce it.
     pub rate_limit_tpm: Option<u32>,
     /// Current status
     pub status: ProviderStatus,
@@ -114,7 +117,7 @@ pub struct AuthProfile {
     /// Cooldown until timestamp
     #[serde(skip)]
     pub cooldown_until: Option<Instant>,
-    /// Additional provider-specific configuration
+    /// For your own use. Failover does not read it
     pub metadata: HashMap<String, String>,
 }
 
@@ -207,19 +210,19 @@ impl AuthProfile {
         self
     }
 
-    /// Set rate limit (requests per minute)
+    /// Note a limit of requests per minute. Failover does not enforce it.
     pub fn rate_limit_rpm(mut self, rpm: u32) -> Self {
         self.rate_limit_rpm = Some(rpm);
         self
     }
 
-    /// Set rate limit (tokens per minute)
+    /// Note a limit of tokens per minute. Failover does not enforce it.
     pub fn rate_limit_tpm(mut self, tpm: u32) -> Self {
         self.rate_limit_tpm = Some(tpm);
         self
     }
 
-    /// Add metadata
+    /// Add metadata for your own use. Failover does not read it.
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
@@ -324,7 +327,7 @@ pub struct FailoverConfig {
     pub cooldown_on_rate_limit: f64,
     /// Cooldown duration for errors (seconds)
     pub cooldown_on_error: f64,
-    /// Whether profiles of equal priority take turns, one success each,
+    /// Whether profiles of equal priority take turns, one request each,
     /// instead of the first taking all requests
     pub rotate_on_success: bool,
 }
@@ -423,7 +426,7 @@ pub struct FailoverManager {
     pub config: FailoverConfig,
     /// Registered profiles
     profiles: Vec<AuthProfile>,
-    /// Successes so far, for taking turns
+    /// Turns so far: calls of `mark_success`, and requests of a [`FailoverProvider`]
     current_index: usize,
     /// Failover callbacks. Shared, so that they can be called without a lock.
     callbacks: Vec<SharedCallback>,
@@ -484,12 +487,16 @@ impl FailoverManager {
     /// rate limited or in cooldown. If all are, it returns the one whose
     /// cooldown ends first; `None` means that there is no enabled profile.
     pub fn get_next_profile(&mut self) -> Option<&AuthProfile> {
-        self.next_profile_except(|_| false)
+        self.next_profile_except(self.current_index, |_| false)
     }
 
     /// [`get_next_profile`](Self::get_next_profile) among the profiles whose
-    /// name is not to be skipped.
-    fn next_profile_except(&mut self, skip: impl Fn(&str) -> bool) -> Option<&AuthProfile> {
+    /// name is not to be skipped, for the given turn.
+    fn next_profile_except(
+        &mut self,
+        turn: usize,
+        skip: impl Fn(&str) -> bool,
+    ) -> Option<&AuthProfile> {
         let now = Instant::now();
         for profile in &mut self.profiles {
             if profile.cooldown_until.is_some_and(|until| now >= until) {
@@ -502,9 +509,9 @@ impl FailoverManager {
             .iter()
             .filter(|p| p.status != ProviderStatus::Disabled && !skip(&p.name))
             .collect();
-        // No cooldown sorts first. The sort is stable, so priority decides
-        // between profiles without one.
-        enabled.sort_by_key(|p| p.cooldown_until);
+        // No cooldown sorts first. The priority may have been changed through
+        // `get_profile_mut` since the profile was added.
+        enabled.sort_by_key(|p| (p.cooldown_until, p.priority));
         let first = *enabled.first()?;
         if !self.config.rotate_on_success || first.cooldown_until.is_some() {
             return Some(first);
@@ -513,7 +520,7 @@ impl FailoverManager {
             .iter()
             .take_while(|p| p.cooldown_until.is_none() && p.priority == first.priority)
             .count();
-        enabled.get(self.current_index % equals.max(1)).copied()
+        enabled.get(turn % equals.max(1)).copied()
     }
 
     /// Mark a profile as failed.
@@ -555,10 +562,18 @@ impl FailoverManager {
 
     /// Mark a profile as successful.
     pub fn mark_success(&mut self, profile_name: &str) {
-        self.current_index = self.current_index.wrapping_add(1);
+        self.take_turn();
         if let Some(profile) = self.get_profile_mut(profile_name) {
             profile.recover();
         }
+    }
+
+    /// The current turn. The next caller gets the one after it, which with
+    /// `rotate_on_success` belongs to the next profile.
+    fn take_turn(&mut self) -> usize {
+        let turn = self.current_index;
+        self.current_index = turn.wrapping_add(1);
+        turn
     }
 
     /// Register a callback for failover events.
@@ -635,6 +650,23 @@ mod tests {
         assert_eq!(ProviderStatus::default(), ProviderStatus::Available);
         assert_eq!(ProviderStatus::Available.to_string(), "available");
         assert_eq!(ProviderStatus::RateLimited.to_string(), "rate_limited");
+    }
+
+    #[test]
+    fn a_status_has_one_name_and_the_old_one_can_be_read() {
+        for (status, name, old) in [
+            (ProviderStatus::Available, "available", "Available"),
+            (ProviderStatus::RateLimited, "rate_limited", "RateLimited"),
+            (ProviderStatus::Error, "error", "Error"),
+            (ProviderStatus::Disabled, "disabled", "Disabled"),
+        ] {
+            assert_eq!(status.to_string(), name);
+            assert_eq!(serde_json::json!(status), name);
+            for written in [name, old] {
+                let read: ProviderStatus = serde_json::from_value(written.into()).unwrap();
+                assert_eq!(read, status, "{written}");
+            }
+        }
     }
 
     #[test]
@@ -923,7 +955,7 @@ mod tests {
         manager.mark_failure("a", "busy", true);
         manager.mark_failure("b", "down", false);
         assert_eq!(manager.get_next_profile().unwrap().name, "b");
-        let next = manager.next_profile_except(|name| name == "b");
+        let next = manager.next_profile_except(0, |name| name == "b");
         assert_eq!(next.unwrap().name, "a");
         assert_eq!(manager.get_profile("a").unwrap().last_error.as_deref(), Some("busy"));
     }
@@ -945,6 +977,15 @@ mod tests {
         assert_eq!(manager.get_next_profile().unwrap().name, "b");
         manager.mark_failure("b", "e", false);
         assert_eq!(manager.get_next_profile().unwrap().name, "backup");
+    }
+
+    #[test]
+    fn a_priority_can_be_changed_later() {
+        let mut manager = FailoverManager::default();
+        manager.add_profile(AuthProfile::new("a", "openai", "k").priority(1));
+        manager.add_profile(AuthProfile::new("b", "openai", "k").priority(2));
+        manager.get_profile_mut("b").unwrap().priority = 0;
+        assert_eq!(manager.get_next_profile().unwrap().name, "b");
     }
 
     #[test]

@@ -9,17 +9,24 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust,no_run
+//! use praisonai::knowledge::Knowledge;
+//! use praisonai::llm::{provider_for, LlmConfig};
 //! use praisonai::rag::RAG;
 //!
-//! // `knowledge` is a `Knowledge` with documents in it.
+//! # async fn demo() -> praisonai::Result<()> {
+//! let mut knowledge = Knowledge::new().build()?;
+//! knowledge.add_file("report.md")?;
+//!
 //! let rag = RAG::new().build()?;
-//! let llm = OpenAiProvider::new(LlmConfig::new(&rag.model));
-//! let result = rag.aquery("What is the main finding?", &knowledge, &llm).await?;
+//! let llm = provider_for(LlmConfig::new(&rag.model));
+//! let result = rag.aquery("What is the main finding?", &knowledge, &*llm).await?;
 //! println!("{}", result.answer);
 //! for citation in &result.citations {
 //!     println!("{} {}", citation.id, citation.source);
 //! }
+//! # Ok(())
+//! # }
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -42,7 +49,7 @@ use crate::llm::{LlmProvider, Message};
 /// A citation referencing a source document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Citation {
-    /// Citation ID (e.g., "[1]")
+    /// Citation ID (e.g., `"[1]"`)
     pub id: String,
     /// Source document or URL
     pub source: String,
@@ -288,7 +295,7 @@ impl RAGConfig {
         self
     }
 
-    /// Enable reranking
+    /// Enable reranking. Has no effect, see [`RAGConfig::rerank`](Self#structfield.rerank).
     pub fn rerank(mut self, enable: bool) -> Self {
         self.rerank = enable;
         self
@@ -305,7 +312,8 @@ impl RAGConfig {
 // RETRIEVAL CONFIG
 // =============================================================================
 
-/// Unified retrieval configuration (Agent-first).
+/// Unified retrieval configuration. For your own use: agents do not read it.
+/// Use [`RAG`] or give the agent a tool that searches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalConfig {
     /// Enable RAG

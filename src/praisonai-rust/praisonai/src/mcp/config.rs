@@ -119,13 +119,13 @@ impl TransportConfig {
         }
     }
 
-    /// Add an environment variable
+    /// Add an environment variable. Only for stdio, which starts a process.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(key.into(), value.into());
         self
     }
 
-    /// Add a header
+    /// Add a header. Only for HTTP.
     pub fn header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(key.into(), value.into());
         self
@@ -135,6 +135,18 @@ impl TransportConfig {
     pub fn timeout(mut self, timeout: u32) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Say which settings belong to the other transport. Values may be secret.
+    pub(super) fn warn_about_ignored_settings(&self) {
+        let (setting, names) = match self.transport_type {
+            TransportType::Stdio => ("headers", &self.headers),
+            _ => ("environment variables", &self.env),
+        };
+        if !names.is_empty() {
+            let names: Vec<_> = names.keys().collect();
+            tracing::warn!(?names, "this MCP transport has no use for {setting}");
+        }
     }
 
     pub(super) fn request_timeout(&self) -> Result<Duration> {
@@ -162,7 +174,7 @@ impl TransportConfig {
 /// A stdio server runs with this user's rights. `allow_fs` and `allow_network`
 /// **cannot restrict it**; run it in a container for that. A configuration that
 /// lists specific paths or hosts for one is refused rather than ignored.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SecurityConfig {
     /// Allow file system access (advisory, see above)
     pub allow_fs: bool,
@@ -174,18 +186,6 @@ pub struct SecurityConfig {
     pub allowed_hosts: Vec<String>,
     /// Allowed paths for file system access
     pub allowed_paths: Vec<String>,
-}
-
-impl Default for SecurityConfig {
-    fn default() -> Self {
-        Self {
-            allow_fs: false,
-            allow_network: false,
-            allow_env: false,
-            allowed_hosts: Vec::new(),
-            allowed_paths: Vec::new(),
-        }
-    }
 }
 
 impl SecurityConfig {
@@ -229,7 +229,8 @@ impl SecurityConfig {
         self
     }
 
-    /// Add allowed path
+    /// Add allowed path. It cannot be enforced: a stdio server with any other than
+    /// `*` is refused, and HTTP does not use it.
     pub fn allowed_path(mut self, path: impl Into<String>) -> Self {
         self.allowed_paths.push(path.into());
         self

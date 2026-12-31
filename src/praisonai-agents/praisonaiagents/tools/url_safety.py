@@ -96,6 +96,8 @@ _ip_blocked = is_blocked_ip  # private alias kept for existing callers and tests
 class EgressBlockedError(UnsafeURLError):
     """An outbound host was refused by the active network egress policy."""
 
+    policy_denied = True  # the agent reports the refusal once and does not retry the tool
+
 
 # Engines in force, outermost first. Each one must allow the host.
 _egress_policies: contextvars.ContextVar = contextvars.ContextVar("praisonai_egress_policies", default=())
@@ -131,12 +133,16 @@ def egress_policy_scope(engine):
     policy but not widen it. Engines without ``net:`` rules leave egress
     unchanged.
 
-    Covers tools that check URLs through this module, and ``search_web``, which
-    checks each provider's API host before it sends the query. Not covered: the
-    direct Tavily, Exa, You.com and DuckDuckGo tools, crawl provider libraries,
-    MCP connections, shell commands and model calls. A redirect that a provider
-    library follows is not checked, and one inside the Crawl4AI browser is
-    checked after the browser followed it.
+    Covers tools that check URLs through this module, ``search_web``, which
+    checks each provider's API host before it sends the query, and calls of
+    remote MCP tools (SSE, Streamable HTTP, WebSocket), which check the server's
+    host. Not covered: the direct Tavily, Exa, You.com and DuckDuckGo tools,
+    crawl provider libraries, shell commands and model calls. For MCP, also not
+    covered: the connection that lists the tools when ``MCP(...)`` is created
+    (no agent exists yet), the OAuth sign-in and token refresh, and local stdio
+    servers. A redirect that a provider library or the MCP library follows is
+    not checked, and one inside the Crawl4AI browser is checked after the
+    browser followed it.
 
     The scope belongs to the current context. A thread that a custom tool starts
     itself does not inherit it; wrap the target in :func:`keep_egress_policy`.
@@ -219,13 +225,25 @@ def _pin(url: str, allowlist: FrozenSet[str], allow_local: Optional[bool]):
     return target, parts.netloc.rpartition("@")[2], host
 
 
+def _same_server(url: str, target: str) -> bool:
+    """Whether a redirect stays on the server of *url*; from http to https on the usual ports it does."""
+    try:
+        (old, old_host, old_port), (new, new_host, new_port) = (
+            (p.scheme, p.hostname, p.port or {"http": 80, "https": 443}.get(p.scheme))
+            for p in map(urllib.parse.urlsplit, (url, target)))
+    except ValueError:  # a port that cannot exist; _pin refuses the URL
+        return False
+    return old_host == new_host and ((old, old_port) == (new, new_port)
+                                     or (old, old_port, new, new_port) == ("http", 80, "https", 443))
+
+
 @contextlib.contextmanager
 def safe_stream(url: str, *, method: str = "GET", headers: Optional[dict] = None, allowlist: FrozenSet[str] = frozenset(),
                 allow_local: Optional[bool] = None, max_redirects: int = 5, **kwargs):
     """Yield a streamed ``httpx.Response`` for an untrusted *url* (SSRF-safe).
 
     Every hop is checked by :func:`_pin` and dialled at the checked IP; GET
-    redirects are re-checked and drop credentials on a host change.
+    redirects are re-checked and keep credentials only on the same server.
     ``ALLOW_LOCAL_CRAWL=true`` lifts the address check for local development.
     """
     import httpx
@@ -246,8 +264,8 @@ def safe_stream(url: str, *, method: str = "GET", headers: Optional[dict] = None
                     return
             finally:
                 response.close()
-        url = urllib.parse.urljoin(url, location)
-        if urllib.parse.urlsplit(url).hostname != host:
+        previous, url = url, urllib.parse.urljoin(url, location)
+        if not _same_server(previous, url):
             headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "cookie")}
     raise UnsafeURLError(f"Too many redirects: {url}")
 

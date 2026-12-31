@@ -22,6 +22,8 @@ Usage:
 """
 
 import asyncio
+import os
+
 from praisonai.bots import TelegramBot
 from praisonaiagents import Agent
 
@@ -29,12 +31,12 @@ from praisonaiagents import Agent
 agent = Agent(
     name="assistant",
     instructions="You are a helpful assistant. Answer questions clearly and concisely.",
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
 )
 
 # Create Telegram bot — commands are built-in automatically
 bot = TelegramBot(
-    token="YOUR_TELEGRAM_BOT_TOKEN",  # Replace or use os.environ
+    token=os.environ["TELEGRAM_BOT_TOKEN"],
     agent=agent,
 )
 

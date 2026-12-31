@@ -7,6 +7,9 @@
  * - Display callback system
  * - Console output helpers
  * - Flow display utilities
+ *
+ * An Agent does not call this module: the `display...()` functions are for your own code.
+ * For what agents do, use the `output` option or `registerDisplayCallback(type, fn)`.
  */
 
 // ============================================================================
@@ -42,8 +45,11 @@ const _syncCallbacks: DisplayCallback[] = [];
 const _asyncCallbacks: AsyncDisplayCallback[] = [];
 
 /**
- * Register a display callback.
- * Python parity: praisonaiagents/display
+ * Register a function that gets every message of the `display...()` functions below, which
+ * your own code calls. With `async` true they do not wait for it, and log its errors.
+ *
+ * The package exports it as `registerDisplay`. `registerDisplayCallback` from `praisonai`
+ * is another function: `(type, fn)`, called by agents.
  */
 export function registerDisplayCallback(
   callback: DisplayCallback | AsyncDisplayCallback,
@@ -72,6 +78,15 @@ export function asyncDisplayCallbacks(): AsyncDisplayCallback[] {
   return [..._asyncCallbacks];
 }
 
+/** Hand a message to every registered function. */
+function notify(message: string, context: DisplayContext): void {
+  for (const callback of _syncCallbacks) callback(message, context);
+  for (const callback of _asyncCallbacks) {
+    void (async () => callback(message, context))()
+      .catch((error) => console.error('[Display] Error in async callback:', error));
+  }
+}
+
 /**
  * Clear all display callbacks.
  */
@@ -95,10 +110,7 @@ export function displayError(message: string, context?: DisplayContext): void {
     timestamp: new Date(),
   };
   
-  // Call sync callbacks
-  for (const callback of _syncCallbacks) {
-    callback(message, ctx);
-  }
+  notify(message, ctx);
   
   // Default console output
   console.error(`[ERROR] ${message}`);
@@ -117,9 +129,7 @@ export function displayGenerating(agentName: string, context?: DisplayContext): 
     timestamp: new Date(),
   };
   
-  for (const callback of _syncCallbacks) {
-    callback(message, ctx);
-  }
+  notify(message, ctx);
 }
 
 /**
@@ -133,9 +143,7 @@ export function displayInstruction(instruction: string, context?: DisplayContext
     timestamp: new Date(),
   };
   
-  for (const callback of _syncCallbacks) {
-    callback(instruction, ctx);
-  }
+  notify(instruction, ctx);
 }
 
 /**
@@ -156,9 +164,7 @@ export function displayInteraction(
     timestamp: new Date(),
   };
   
-  for (const callback of _syncCallbacks) {
-    callback(message, ctx);
-  }
+  notify(message, ctx);
 }
 
 /**
@@ -178,9 +184,7 @@ export function displaySelfReflection(
     timestamp: new Date(),
   };
   
-  for (const callback of _syncCallbacks) {
-    callback(message, ctx);
-  }
+  notify(message, ctx);
 }
 
 /**
@@ -203,9 +207,7 @@ export function displayToolCall(
     timestamp: new Date(),
   };
   
-  for (const callback of _syncCallbacks) {
-    callback(message, ctx);
-  }
+  notify(message, ctx);
 }
 
 // ============================================================================
@@ -224,8 +226,8 @@ export interface FlowDisplayConfig {
 }
 
 /**
- * Flow display class for visualizing agent workflows.
- * Python parity: praisonaiagents/display
+ * A list of steps that you add, as plain text. The package exports it as `DisplayFlow`;
+ * `FlowDisplay` from `praisonai` is another class, which draws a graph of steps.
  */
 export class FlowDisplay {
   private config: FlowDisplayConfig;

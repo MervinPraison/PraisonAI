@@ -1676,7 +1676,8 @@ class SafetyFirewall:
                 risk_level="high",
             )
 
-        # Stage 4: Action-time app_scope (frontmost, window under x,y, and action.app_name)
+        # Stage 4: Action-time app_scope (frontmost, window under x,y, and the named app:
+        # a launch may carry its name in ``text``, as the drivers read it)
         if app_scope is not None:
             if frontmost_app and not _in_app_scope(frontmost_app, app_scope):
                 return SafetyVerdict(
@@ -1690,13 +1691,14 @@ class SafetyFirewall:
                     reason=f"app_scope_violation:target_window={target_window_app}",
                     risk_level="high",
                 )
-            if action.app_name and not _in_app_scope(action.app_name, app_scope):
+            named_app = launch_target or action.app_name
+            if named_app and not _in_app_scope(named_app, app_scope):
                 return SafetyVerdict(
                     decision="deny",
-                    reason=f"app_scope_violation:action_app={action.app_name}",
+                    reason=f"app_scope_violation:action_app={named_app}",
                     risk_level="high",
                 )
-            if not frontmost_app and not target_window_app and not action.app_name:
+            if not frontmost_app and not target_window_app and not named_app:
                 return SafetyVerdict(
                     decision="deny",
                     reason="app_scope_violation:unknown_target",

@@ -46,7 +46,7 @@ agent = RouterAgent(
     name="Smart Assistant",
     role="Adaptive AI Assistant",
     goal="Complete tasks using the most appropriate model",
-    models=["gpt-4o-mini", "gpt-4o-mini", "claude-3-5-sonnet-20241022"],
+    models=["gpt-6-luna", "claude-sonnet-5-5"],
     routing_strategy="auto"  # Automatic model selection
 )
 
@@ -89,9 +89,9 @@ analyzer = RouterAgent(
     role="Data Analyst",
     goal="Analyze data efficiently",
     models={
-        "gemini/gemini-1.5-flash": {},
-        "gpt-4o-mini": {},
-        "claude-3-haiku-20240307": {}
+        "gemini/gemini-3.8-flash": {},
+        "gpt-6-luna": {},
+        "claude-haiku-4-5-20251001": {}
     },
     model_router=router,
     routing_strategy="cost-optimized"
@@ -128,13 +128,13 @@ Uses the specified model without routing:
 
 The system includes pre-configured profiles for popular models:
 
-| Model | Provider | Best For | Cost/1k tokens |
-|-------|----------|----------|----------------|
-| gpt-6-luna | OpenAI | Simple tasks, speed | $0.00075 |
-| gemini-1.5-flash | Google | Cost-effective, multimodal | $0.000125 |
-| claude-3-haiku | Anthropic | Fast responses | $0.0008 |
-| claude-3-5-sonnet-20241022 | Anthropic | Complex reasoning | $0.009 |
-| deepseek-chat | DeepSeek | Code & math | $0.0014 |
+| Model | Provider | Best For |
+|-------|----------|----------|
+| gpt-6-luna | OpenAI | Simple tasks, speed |
+| gemini-3.8-flash | Google | Cost-effective, multimodal |
+| claude-haiku-4-5-20251001 | Anthropic | Fast responses |
+| claude-sonnet-5-5 | Anthropic | Complex reasoning |
+| deepseek-flash | DeepSeek | Code & math |
 
 ## 🔍 Task Complexity Analysis
 
@@ -159,10 +159,10 @@ print(report)
     'agent_name': 'Smart Assistant',
     'routing_strategy': 'auto',
     'model_usage': {
-        'gpt-6-luna': {'calls': 5, 'tokens': 1500, 'cost': 0.0011},
-        'claude-3-5-sonnet-20241022': {'calls': 2, 'tokens': 3000, 'cost': 0.027}
+        'gpt-6-luna': {'calls': 5, 'tokens': 1500, 'cost': ...},
+        'claude-sonnet-5-5': {'calls': 2, 'tokens': 3000, 'cost': ...}
     },
-    'total_cost_estimate': 0.0281,
+    'total_cost_estimate': ...,
     'total_calls': 7
 }
 ```
@@ -206,7 +206,7 @@ for i, agent in enumerate(auto.agents):
         name=agent.name,
         role=agent.role,
         goal=agent.goal,
-        models=["gpt-4o-mini", "gpt-4o-mini", "claude-3-5-sonnet"],
+        models=["gpt-6-luna", "claude-sonnet-5-5"],
         routing_strategy="auto"
     )
 

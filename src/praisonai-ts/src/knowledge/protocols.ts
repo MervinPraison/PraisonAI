@@ -149,6 +149,8 @@ export interface KnowledgeAddOptions extends KnowledgeScope {
 export interface KnowledgeGetAllOptions extends KnowledgeScope {
   /** Maximum number of results (default 100). */
   limit?: number;
+  /** Only entries whose metadata has these values. */
+  filters?: Record<string, any> | null;
   /** Backend-specific options (Python `**kwargs`). */
   [key: string]: any;
 }

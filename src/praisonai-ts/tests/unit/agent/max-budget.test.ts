@@ -3,13 +3,15 @@
  *
  * Runs the real OpenAI SDK against a fake fetch that reports 1,000 input and
  * 1,000 output tokens per call. At `gpt-4o-mini` pricing in MODEL_PRICING
- * ($0.00015 / $0.0006 per 1K) every call costs $0.00075.
+ * ($0.00015 / $0.0006 per 1K) every call costs $0.00075. A turn is expected to
+ * cost its messages and an answer of `maxTokens`, 1024 when unset ($0.0006144).
  */
 process.env.PRAISONAI_PARITY_SILENT = '1';
 
 jest.unmock('openai');
 
 import { Agent } from '../../../src/agent/simple';
+import { guardrail } from '../../../src/guardrails';
 import { BudgetExceededError } from '../../../src/tools/registry/types';
 
 const USAGE = { prompt_tokens: 1000, completion_tokens: 1000, total_tokens: 2000 };
@@ -84,21 +86,46 @@ describe('Agent maxBudget', () => {
     expect(bodies).toHaveLength(2);
   });
 
-  it('stops on the call that reaches the cap and refuses later calls without a request', async () => {
+  it('refuses a turn that would reach the cap before it is paid for', async () => {
     const a = agent({ maxBudget: 0.001 });
     await expect(a.chat('one')).resolves.toBe('ok');
+    const error: BudgetExceededError = await a.chat('two').catch((e: any) => e);
+    expect(error).toBeInstanceOf(BudgetExceededError);
+    expect(error.message).toMatch(/would exceed budget before call: \$0\.0007 \+ est \$0\.0006 >= \$0\.0010/);
+    expect(error).toMatchObject({ budgetType: 'cost', maxBudget: 0.001 });
+    expect(error.totalCost).toBeCloseTo(CALL_COST, 10);
+    expect(bodies).toHaveLength(1);
 
-    const crossing = a.chat('two');
-    await expect(crossing).rejects.toBeInstanceOf(BudgetExceededError);
-    await crossing.catch((e: BudgetExceededError) => {
-      expect(e.budgetType).toBe('cost');
-      expect(e.maxBudget).toBe(0.001);
-      expect(e.totalCost).toBeCloseTo(2 * CALL_COST, 10);
-    });
-    expect(bodies).toHaveLength(2);
+    // The length of the prompt counts, and so does `maxTokens`.
+    const long = 'word '.repeat(4000);
+    await expect(agent({ maxBudget: 0.001 }).chat(long)).rejects.toThrow(/before call/);
+    const model = (maxTokens: number) => ({ llm: { model: 'gpt-4o-mini', maxTokens }, maxBudget: 0.001 });
+    await expect(agent(model(2000)).chat('one')).rejects.toThrow(/before call/);
+    expect(bodies).toHaveLength(1);
+    await expect(agent(model(10)).chat('one')).resolves.toBe('ok');
+  });
 
-    // The exhausted agent sends nothing further.
-    await expect(a.chat('three')).rejects.toBeInstanceOf(BudgetExceededError);
+  it('gives the answer of a call that cost more than expected, and refuses later calls without a request', async () => {
+    const a = agent({ maxBudget: 0.0007 });
+    const error: BudgetExceededError = await a.chat('one').catch((e: any) => e);
+    expect(error).toBeInstanceOf(BudgetExceededError);
+    expect(error.partialText).toBe('ok');
+    expect(error.totalCost).toBeCloseTo(CALL_COST, 10);
+    await expect(a.chat('two')).rejects.toThrow(/exceeded budget/);
+    expect(bodies).toHaveLength(1);
+  });
+
+  it('expects the cost of a turn once: a tool round that is under way may use what is left', async () => {
+    let calls = 0;
+    const toolFetch = (async (_url: any, init: any) => {
+      bodies.push(JSON.parse(init.body));
+      const message = calls++ ? { role: 'assistant', content: 'done' }
+        : { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'look', arguments: '{}' } }] };
+      return new Response(JSON.stringify({ choices: [{ index: 0, message, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 500 } }),
+        { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const a = agent({ maxBudget: 0.0007, tools: [function look() { return 'seen'; }] }, toolFetch);
+    await expect(a.chat('go')).resolves.toBe('done');
     expect(bodies).toHaveLength(2);
   });
 
@@ -118,8 +145,8 @@ describe('Agent maxBudget', () => {
   });
 
   it('meters streamed calls from the final usage chunk', async () => {
-    const a = agent({ maxBudget: 0.0005, stream: true }, sseFetch);
-    await expect(a.chat('one')).rejects.toBeInstanceOf(BudgetExceededError);
+    const a = agent({ maxBudget: 0.0007, stream: true }, sseFetch);
+    await expect(a.chat('one')).rejects.toMatchObject({ name: 'BudgetExceededError', partialText: 'ok' });
     expect(bodies[0].stream_options).toEqual({ include_usage: true });
     await expect(a.chat('two')).rejects.toBeInstanceOf(BudgetExceededError);
     expect(bodies).toHaveLength(1);
@@ -156,7 +183,7 @@ describe('Agent maxBudget', () => {
   it('refuses planning once the budget is spent', async () => {
     const a = agent({ maxBudget: 0.0005, planning: true });
     (a as any)._budget.totalCost = 1;
-    await expect((a as any).applyPlanning('task')).rejects.toBeInstanceOf(BudgetExceededError);
+    await expect(a.chat('task')).rejects.toBeInstanceOf(BudgetExceededError);
     expect(bodies).toHaveLength(0);
   });
 
@@ -212,11 +239,51 @@ describe('maxBudget on an AI SDK provider', () => {
     const stream = await metered.streamText({});
     const chunks: any[] = [];
     await expect((async () => { for await (const c of stream) chunks.push(c); })())
-      .rejects.toBeInstanceOf(BudgetExceededError);
+      .rejects.toMatchObject({ name: 'BudgetExceededError', partialText: 'ok' });
     expect(chunks).toHaveLength(2);
     expect(budget.totalCost).toBeCloseTo(2 * CALL_COST, 10);
 
     await expect(metered.generateText({})).rejects.toBeInstanceOf(BudgetExceededError);
     expect(provider.calls).toBe(2);
+  });
+});
+
+test('a guardrail that cannot be judged because the budget is spent ends the run with that error', async () => {
+  const capped = agent({ maxBudget: 0.0014, guardrails: 'It is polite', maxGuardrailRetries: 0 });
+  await expect(capped.start('hi')).rejects.toBeInstanceOf(BudgetExceededError);
+  expect(bodies).toHaveLength(2);
+
+  // One that only warns still lets the answer through.
+  const spent = async () => { throw new BudgetExceededError('Judge', 1, 1); };
+  const warned = agent({ guardrails: [guardrail({ name: 'mild', check: spent, onFail: 'warn' })] });
+  await expect(warned.start('hi')).resolves.toBe('ok');
+});
+
+describe('the price of a model', () => {
+  const warned = (spy: jest.SpyInstance) => spy.mock.calls.map(([text]) => String(text)).filter((text) => text.includes('no price is known'));
+  let warn: jest.SpyInstance;
+  beforeEach(() => { warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined); });
+  afterEach(() => warn.mockRestore());
+
+  it.each(['gpt-5', 'gpt-5-2025-08-07', 'openai/gpt-5'])('counts %s at its own price', async (llm) => {
+    const a = agent({ llm, maxBudget: 1 });
+    await a.chat('one');
+    expect(a.costSummary.cost).toBeCloseTo(0.01125, 10);
+    expect(warned(warn)).toEqual([]);
+  });
+
+  it('warns once that a price is a guess, and only when there is a budget', async () => {
+    const a = agent({ name: 'x', llm: 'my-model', maxBudget: 1 });
+    for (let i = 0; i < 10; i++) await a.chat(`question ${i}`);
+    expect(warned(warn)).toEqual([expect.stringContaining("Agent 'x': no price is known for 'my-model', so maxBudget counts it at $1 / $2 per million tokens.")]);
+    await agent({ llm: 'my-model' }).chat('one');
+    expect(warned(warn)).toHaveLength(1);
+  });
+
+  it('counts nothing for a model on the own computer', async () => {
+    const a = agent({ llm: 'ollama/llama3.2', maxBudget: 0.0001 });
+    for (let i = 0; i < 3; i++) await a.chat(`question ${i}`);
+    expect(a.costSummary).toMatchObject({ cost: 0, llmCalls: 3, tokensIn: 3000 });
+    expect(warned(warn)).toEqual([]);
   });
 });

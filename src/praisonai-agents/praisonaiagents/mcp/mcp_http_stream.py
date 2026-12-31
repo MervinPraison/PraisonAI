@@ -6,11 +6,9 @@ over HTTP Stream transport, implementing the Streamable HTTP transport protocol.
 
 import asyncio
 import atexit
-from concurrent.futures import CancelledError, Future, TimeoutError as FutureTimeoutError
 import os
 import sys
 from praisonaiagents._logging import get_logger
-import threading
 import json
 import logging
 import time
@@ -39,8 +37,10 @@ logger = get_logger("mcp-http-stream")
 
 # Import shared utilities for thread-safe event loop and schema fixing
 from ..trace.redact import redact_string
-from .mcp_schema_utils import ThreadLocalEventLoop, build_openai_tool_dict, build_tool_signature, get_running_loop_or_none, remote_tool_error, tool_result_output
-from .mcp_utils import list_all_tools, wait_for_mcp_startup
+from .mcp_schema_utils import RemoteMCPTool, ThreadLocalEventLoop, get_running_loop_or_none
+from ._remote_client import LifecycleClient
+from .mcp_session import parse_sse_event
+from .mcp_utils import list_all_tools
 
 # Thread-local event loop for async operations (thread-safe)
 _event_loop_manager = ThreadLocalEventLoop()
@@ -226,63 +226,18 @@ def _build_httpx_oauth(server_url: str, headers: Optional[Dict[str, str]] = None
 
     return _MCPOAuthAuth()
 
-class HTTPStreamMCPTool:
+class HTTPStreamMCPTool(RemoteMCPTool):
     """A wrapper for an MCP tool that can be used with praisonaiagents."""
-    
+
+    _logger = logger
+
     def __init__(self, name: str, description: str, session: ClientSession, input_schema: Optional[Dict[str, Any]] = None, timeout: int = 60, annotations: Optional[Any] = None):
-        """Store the tool metadata, build its call signature, and remember the session's event loop."""
-        self.name = name
-        self.__name__ = name  # Required for Agent to recognize it as a tool
-        self.__qualname__ = name  # Required for Agent to recognize it as a tool
-        self.__doc__ = description  # Required for Agent to recognize it as a tool
-        self.description = description
-        self.session = session
-        self.input_schema = input_schema or {}
-        self.timeout = timeout
+        """Store the tool metadata and the annotations the server gave for it."""
+        super().__init__(name, description, session, input_schema, timeout)
         self.annotations = annotations
-        
-        # Create a signature based on input schema
-        self.__signature__ = build_tool_signature(input_schema)
-        # The client creates this wrapper on the loop that owns ``session``
-        self._loop = get_running_loop_or_none()
-        
-    def __call__(self, **kwargs):
-        """Synchronous wrapper for the async call."""
-        logger.debug(f"Tool {self.name} called with args: {kwargs}")
-        
-        # Run on the session's loop; the caller's thread-local loop is not running
-        loop = self._loop or get_event_loop()
-        
-        # Run the async call in the event loop
-        future = asyncio.run_coroutine_threadsafe(self._async_call(**kwargs), loop)
-        try:
-            # Wait for the result with a timeout
-            return future.result(timeout=self.timeout)
-        except Exception as e:
-            future.cancel()
-            logger.error(f"Error calling tool {self.name}: {e!r}")
-            return remote_tool_error(self.name, e, self.timeout)
-    
-    async def _async_call(self, **kwargs):
-        """Call the tool with the provided arguments."""
-        logger.debug(f"Async calling tool {self.name} with args: {kwargs}")
-        try:
-            from ..streaming.events import mcp_progress_callback
-            progress_callback = mcp_progress_callback(self.name)
-            if progress_callback is None:
-                result = await self.session.call_tool(self.name, kwargs)
-            else:
-                result = await self.session.call_tool(
-                    self.name, kwargs, progress_callback=progress_callback
-                )
-            return tool_result_output(self.name, result)
-        except Exception as e:
-            logger.error(f"Error in _async_call for {self.name}: {e}")
-            raise
-    
-    def to_openai_tool(self):
-        """Convert the tool to OpenAI format."""
-        return build_openai_tool_dict(self.name, self.description, self.input_schema)
+
+    def _fallback_loop(self):
+        return get_event_loop()
 
 class HTTPStreamTransport:
     """
@@ -385,6 +340,22 @@ class HTTPStreamTransport:
             logger.error(f"Error sending request: {e}")
             raise
     
+    def _read_event(self, event_text: str) -> List[Any]:
+        """Remember the event's id and retry delay for resumability; return its message, if any, in a list."""
+        event = parse_sse_event(event_text)
+        if event.get('id'):
+            self.last_event_id = event['id']
+        if 'retry' in event:
+            self._retry_delay_ms = event['retry']
+        data = event.get('data')
+        if not data:
+            return []
+        try:
+            return [json.loads(data)]
+        except json.JSONDecodeError:
+            logger.error(f"Failed to parse SSE event: {data}")
+            return []
+    
     async def _process_sse_response(self, response):
         """Process SSE response stream with resumability support."""
         buffer = ""
@@ -394,48 +365,13 @@ class HTTPStreamTransport:
             # Process complete SSE events
             while "\n\n" in buffer:
                 event, buffer = buffer.split("\n\n", 1)
-                lines = event.strip().split("\n")
-                
-                # Parse SSE event fields per spec
-                event_id = None
-                data_lines = []
-                retry_value = None
-                
-                for line in lines:
-                    if line.startswith("id:"):
-                        # Track event ID for resumability
-                        event_id = line[3:].strip()
-                    elif line.startswith("data:"):
-                        data_lines.append(line[5:].strip())
-                    elif line.startswith("retry:"):
-                        # Handle retry field per SSE spec
-                        try:
-                            retry_value = int(line[6:].strip())
-                        except ValueError:
-                            pass
-                
-                # Update last event ID for resumability
-                if event_id:
-                    self.last_event_id = event_id
-                
-                # Update retry delay if provided
-                if retry_value is not None:
-                    self._retry_delay_ms = retry_value
-                
-                # Process data if present
-                data = '\n'.join(data_lines) if data_lines else None
-                if data:
-                    try:
-                        message = json.loads(data)
-                        # Process the message
-                        if 'id' in message and message['id'] in self._pending_requests:
-                            # This is a response to a pending request
-                            self._pending_requests[message['id']].set_result(message)
-                        else:
-                            # This is a server-initiated message
-                            await self._message_queue.put(message)
-                    except json.JSONDecodeError:
-                        logger.error(f"Failed to parse SSE event: {data}")
+                for message in self._read_event(event):
+                    if 'id' in message and message['id'] in self._pending_requests:
+                        # This is a response to a pending request
+                        self._pending_requests[message['id']].set_result(message)
+                    else:
+                        # This is a server-initiated message
+                        await self._message_queue.put(message)
     
     async def terminate_session(self) -> bool:
         """
@@ -520,40 +456,8 @@ class HTTPStreamTransport:
                         # Process complete SSE events
                         while "\n\n" in buffer:
                             event, buffer = buffer.split("\n\n", 1)
-                            lines = event.strip().split("\n")
-                            
-                            # Parse SSE event fields
-                            event_id = None
-                            data_lines = []
-                            retry_value = None
-                            
-                            for line in lines:
-                                if line.startswith("id:"):
-                                    event_id = line[3:].strip()
-                                elif line.startswith("data:"):
-                                    data_lines.append(line[5:].strip())
-                                elif line.startswith("retry:"):
-                                    try:
-                                        retry_value = int(line[6:].strip())
-                                    except ValueError:
-                                        pass
-                            
-                            # Update last event ID for resumability
-                            if event_id:
-                                self.last_event_id = event_id
-                            
-                            # Update retry delay if provided
-                            if retry_value is not None:
-                                self._retry_delay_ms = retry_value
-                            
-                            # Process data
-                            data = '\n'.join(data_lines) if data_lines else None
-                            if data:
-                                try:
-                                    message = json.loads(data)
-                                    await self._message_queue.put(message)
-                                except json.JSONDecodeError:
-                                    logger.error(f"Failed to parse SSE event: {data}")
+                            for message in self._read_event(event):
+                                await self._message_queue.put(message)
                                 
             except asyncio.CancelledError:
                 # Proper shutdown
@@ -583,9 +487,11 @@ class HTTPStreamTransport:
             return response
         return _write
 
-class HTTPStreamMCPClient:
+class HTTPStreamMCPClient(LifecycleClient):
     """A client for connecting to an MCP server over HTTP Stream transport."""
-    
+
+    _LABEL = "HTTP-stream"
+
     def __init__(self, server_url: str, debug: bool = False, timeout: int = 60, options: Optional[Dict[str, Any]] = None):
         """
         Initialize an HTTP Stream MCP client.
@@ -633,7 +539,7 @@ class HTTPStreamMCPClient:
         self.session = None
         self.tools = []
         self.transport = None
-        self._closed = False
+        self._init_reconnect(server_url)
         
         # Set up logging
         if debug:
@@ -650,56 +556,11 @@ class HTTPStreamMCPClient:
         
     def _initialize(self):
         """Initialize the connection and tools."""
-        loop = get_event_loop()
-        self._loop = loop
+        self._loop = get_event_loop()
         self.loop_thread = None
-        if not loop.is_running():
-            def run_event_loop():
-                asyncio.set_event_loop(loop)
-                loop.run_forever()
+        self.tools = self._start_lifecycle(reconnecting=False)
 
-            self.loop_thread = threading.Thread(target=run_event_loop, daemon=True)
-            self.loop_thread.start()
-
-        ready = Future()
-        self._close_event = asyncio.Event()
-        self._lifecycle = asyncio.run_coroutine_threadsafe(
-            self._run_lifecycle(ready, self._close_event), loop
-        )
-        try:
-            self.tools = wait_for_mcp_startup(ready, self.timeout)
-        except BaseException:
-            if not ready.done() or ready.cancelled():
-                self._lifecycle.cancel()
-            else:
-                self._force_cleanup()
-            raise
-
-    async def _run_lifecycle(self, ready, close_event):
-        """Enter and exit MCP's AnyIO contexts in the same task."""
-        try:
-            tools = await self._async_initialize()
-        except BaseException as error:
-            await self._cleanup_contexts()
-            if ready.set_running_or_notify_cancel():
-                ready.set_exception(error)
-            return
-
-        client_ref = weakref.ref(self)
-        contexts = self._session_context, self._streams_context
-        del self  # The task must not keep the client alive until signalled.
-        try:
-            if ready.set_running_or_notify_cancel():
-                ready.set_result(tools)
-                await close_event.wait()
-        finally:
-            client = client_ref()
-            if client is None:
-                await HTTPStreamMCPClient._exit_contexts(*contexts)
-            else:
-                await client._cleanup_contexts()
-    
-    async def _async_initialize(self):
+    async def _async_initialize(self, *, reconnecting: bool = False):
         """Asynchronously initialize the connection and tools."""
         logger.debug(f"Connecting to MCP server at {redact_string(self.base_url)}")
 
@@ -740,22 +601,16 @@ class HTTPStreamMCPClient:
         logger.debug("Listing tools...")
         tools_data = await list_all_tools(self.session)
         logger.debug(f"Found {len(tools_data)} tools: {[tool.name for tool in tools_data]}")
-        
-        # Create tool wrappers
-        tools = []
-        for tool in tools_data:
-            input_schema = tool.inputSchema if hasattr(tool, 'inputSchema') else None
-            wrapper = HTTPStreamMCPTool(
-                name=tool.name,
-                description=tool.description if hasattr(tool, 'description') else f"Call the {tool.name} tool",
-                session=self.session,
-                input_schema=input_schema,
-                timeout=self.timeout,
-                annotations=getattr(tool, 'annotations', None),
+        if reconnecting:
+            return tools_data
+
+        return [
+            HTTPStreamMCPTool.from_listed(
+                tool, self.session, self.timeout, server_url=self.base_url,
+                client=self, annotations=getattr(tool, 'annotations', None)
             )
-            tools.append(wrapper)
-        
-        return tools
+            for tool in tools_data
+        ]
     
     def __iter__(self):
         """Return an iterator over the tools."""
@@ -773,12 +628,6 @@ class HTTPStreamMCPClient:
         """Async context manager exit."""
         await self.aclose()
     
-    async def _cleanup_contexts(self):
-        """Exit any entered SDK contexts, tolerating partial initialization."""
-        contexts = getattr(self, "_session_context", None), getattr(self, "_streams_context", None)
-        self._session_context = self._streams_context = self.session = None
-        await self._exit_contexts(*contexts)
-
     @staticmethod
     async def _exit_contexts(session_context, streams_context):
         async def exit_context(label, context):
@@ -801,40 +650,6 @@ class HTTPStreamMCPClient:
                 finally:
                     sdk_logger.removeFilter(teardown_filter)
 
-    async def aclose(self):
-        """Async cleanup method to close all resources."""
-        lifecycle = self._signal_close()
-        if lifecycle is not None:
-            await asyncio.shield(asyncio.wrap_future(lifecycle))
-
-    def _signal_close(self):
-        self._closed = True
-        loop = getattr(self, "_loop", None)
-        lifecycle = getattr(self, "_lifecycle", None)
-        if lifecycle is None or lifecycle.done() or loop is None or loop.is_closed() or sys.is_finalizing():
-            return None
-        try:
-            loop.call_soon_threadsafe(self._close_event.set)
-        except RuntimeError:  # Loop closed concurrently.
-            return None
-        return lifecycle
-
-    def close(self):
-        """Signal teardown and wait briefly when called from synchronous code."""
-        lifecycle = self._signal_close()
-        if lifecycle is None or get_running_loop_or_none() is not None or not self._loop.is_running():
-            return
-        try:
-            lifecycle.result(timeout=5)
-        except CancelledError:
-            logger.debug("HTTP-stream MCP: teardown task was cancelled")
-        except FutureTimeoutError:
-            logger.debug("HTTP-stream MCP: teardown continues after close timed out")
-
-    def _force_cleanup(self):
-        """Signal teardown without waiting from finalizers."""
-        self._signal_close()
-    
     def __del__(self):
         """Cleanup when object is garbage collected."""
         try:

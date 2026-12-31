@@ -97,7 +97,9 @@ class _LocalOllamaServer:
         self._generate_calls = 0
         self._lock = threading.Lock()
         self._server = self._build_server()
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
 
     @property
     def base_url(self) -> str:

@@ -30,7 +30,7 @@ db = DB(database_url=MYSQL_URL)
 managed = ManagedAgent(
     provider="local", db=db,
     config=LocalManagedConfig(
-        model="gpt-4o-mini", name="MySQL Memory Agent",
+        model="gpt-6-luna", name="MySQL Memory Agent",
         system="You are a helpful assistant. Remember all facts the user tells you.",
     ),
 )

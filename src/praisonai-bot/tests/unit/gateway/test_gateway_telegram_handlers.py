@@ -88,7 +88,8 @@ def fake_ptb(monkeypatch):
     ext.CallbackQueryHandler = CallbackQueryHandler
     ext.filters = SimpleNamespace(
         TEXT=_Filter(), COMMAND=_Filter(), VOICE=_Filter(), AUDIO=_Filter(),
-        Sticker=SimpleNamespace(ALL=_Filter()),
+        Sticker=SimpleNamespace(ALL=_Filter()), Document=SimpleNamespace(ALL=_Filter()),
+        PHOTO=_Filter(), VIDEO=_Filter(),
     )
     tg.ext = ext
     monkeypatch.setitem(sys.modules, "telegram", tg)
@@ -342,9 +343,11 @@ def test_gateway_telegram_streams_and_sends_final_text_once(fake_ptb, monkeypatc
     assert bot._send_response_with_media.await_args.kwargs["send_text"] is False
 
 
-def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb):
+def test_telegram_stream_sends_all_chunks_to_original_topic(fake_ptb, monkeypatch, tmp_path):
     from functools import partial
     from praisonai_bot.bots._streaming import DraftStreamer, StreamingConfig, StreamingMode
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
 
     async def run():
         bot = TelegramBot(token="123:abc", config=BotConfig(token="123:abc"))
@@ -583,9 +586,9 @@ def test_gateway_message_handlers_do_not_block_approval_taps(fake_ptb):
     turn_handlers = [
         h for h in fake_ptb.handlers
         if isinstance(h, MessageHandler)
-        and h.callback.__name__ in ("handle_message", "handle_voice")
+        and h.callback.__name__ == "handle_message"
     ]
-    assert len(turn_handlers) == 2
+    assert len(turn_handlers) == 3  # text, voice, media
     assert all(h.block is False for h in turn_handlers)
 
 
@@ -618,6 +621,7 @@ def test_gateway_new_resets_per_chat_session(fake_ptb, monkeypatch):
         "777",
         account=getattr(bot.config, "account", "default"),
         chat_id="-100555",
+        thread_id="",
     )
 
 

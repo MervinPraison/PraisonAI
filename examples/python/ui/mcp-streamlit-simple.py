@@ -13,7 +13,7 @@ if "agent" not in st.session_state:
             # Initialize agent only once and store in session state
             st.session_state.agent = Agent(
                 instructions="You help book apartments on Airbnb.",
-                model="gpt-4o-mini",  # ✅ Use standard format instead of "ollama/llama3.2"
+                model="gpt-6-luna",  # ✅ Use standard format instead of "ollama/llama3.2"
                 tools=MCP("npx -y @openbnb/mcp-server-airbnb --ignore-robots-txt"),
                 output="verbose"  # Enable debugging
             )
@@ -44,7 +44,7 @@ with st.expander("🔧 Troubleshooting"):
     **Key differences from problematic code:**
     
     1. **Session State**: Agent is initialized once in `st.session_state.agent`
-    2. **LLM Format**: Using `"gpt-4o-mini"` instead of `"ollama/llama3.2"`
+    2. **LLM Format**: Using `"gpt-6-luna"` instead of `"ollama/llama3.2"`
     3. **Error Handling**: Proper try-catch blocks with user feedback
     4. **Initialization Check**: Agent only created once, not on every interaction
     

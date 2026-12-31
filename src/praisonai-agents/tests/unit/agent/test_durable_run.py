@@ -1,7 +1,11 @@
 """Tests for opt-in RunJournal integration and explicit resume."""
 
 import asyncio
+import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Barrier
 
 from types import SimpleNamespace
@@ -165,6 +169,8 @@ async def test_async_fatal_tool_execution_error_is_terminal():
 
 
 def test_pending_call_reuses_stable_idempotency_key_after_resume():
+    from praisonaiagents import Agent
+
     journal = RunJournal(":memory:")
     journal.open_run("run-1", task="task")
     original = DurableRunContext(journal, "run-1", replaying=False)
@@ -176,13 +182,14 @@ def test_pending_call_reuses_stable_idempotency_key_after_resume():
 
     captured = {}
 
-    def charge(_name, _arguments, *, tool_call_id=None, idempotency_key=None):
-        captured["call_id"] = tool_call_id
+    def charge_card(amount: int, idempotency_key: str = "") -> str:
         captured["key"] = idempotency_key
         return "charged"
 
+    charge_card.restart_safe = True  # it drops a second call with the same key
+    agent = Agent(name="agent", instructions="test", tools=[charge_card])
     resumed = DurableRunContext(journal, "run-1", replaying=True)
-    result = resumed.wrap_sync(charge)(
+    result = resumed.wrap_sync(agent.execute_tool)(
         "charge_card", {"amount": 10}, tool_call_id="new-call"
     )
 
@@ -929,4 +936,374 @@ def test_replay_only_restores_completed_steps():
     context.restore_messages(messages)
 
     assert messages == [{"role": "user", "content": "task"}]
+    journal.close()
+
+
+def _crash_during(journal, name, arguments, task="task"):
+    """Leave ``name`` in flight, as a process that dies inside the tool does."""
+    journal.open_run("run-1", task=task)
+    original = DurableRunContext(journal, "run-1", replaying=False)
+    with pytest.raises(KeyboardInterrupt):
+        original.wrap_sync(MagicMock(side_effect=KeyboardInterrupt))(
+            name, arguments, tool_call_id="call-1"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_resume_tells_the_model_about_an_unsafe_inflight_call(is_async):
+    journal = RunJournal(":memory:")
+    _crash_during(journal, "send_email", {"body": "hello"})
+
+    for _attempt in range(2):  # a second resume restores the same outcome
+        resumed = DurableRunContext(journal, "run-1", replaying=True)
+        messages = [{"role": "user", "content": "task"}]
+        if is_async:
+            await resumed.arestore_messages(messages)
+        else:
+            resumed.restore_messages(messages)
+
+        assert [m["role"] for m in messages] == ["user", "assistant", "tool"]
+        assert messages[1]["tool_calls"][0]["id"] == "call-1"
+        assert messages[2]["tool_call_id"] == "call-1"
+        assert json.loads(messages[2]["content"])["error_type"] == "NotSafelyResumable"
+
+    effect = MagicMock(return_value="sent")
+    result = resumed.wrap_sync(effect)(
+        "send_email", {"body": "hello"}, tool_call_id="call-2"
+    )
+    effect.assert_not_called()
+    assert result["not_safely_resumable"] is True
+    journal.close()
+
+
+def test_resume_leaves_a_restart_safe_inflight_call_to_the_model():
+    from praisonaiagents import Agent, tool
+
+    @tool(restart_safe=True)
+    def send_ping(host: str) -> str:
+        return "pong"
+
+    agent = Agent(name="agent", instructions="test", tools=[send_ping])
+    journal = RunJournal(":memory:")
+    _crash_during(journal, "send_ping", {"host": "a"})
+
+    resumed = DurableRunContext(journal, "run-1", replaying=True)
+    messages = [{"role": "user", "content": "task"}]
+    resumed.restore_messages(messages, agent.execute_tool)
+
+    assert messages == [{"role": "user", "content": "task"}]
+    assert resumed.wrap_sync(agent.execute_tool)(
+        "send_ping", {"host": "a"}, tool_call_id="call-2"
+    ) == "pong"
+    journal.close()
+
+
+@pytest.fixture
+def rewording_model(monkeypatch, tmp_path):
+    """A local model that emails Ann, in its own words, until it sees a tool result."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if any(m["role"] == "tool" for m in request["messages"]):
+                message, finish = {"role": "assistant", "content": "checked"}, "stop"
+            else:
+                call = {
+                    "index": 0, "id": "call-new", "type": "function",
+                    "function": {"name": "notify_ann", "arguments": '{"body": "other words"}'},
+                }
+                message = {"role": "assistant", "content": None, "tool_calls": [call]}
+                finish = "tool_calls"
+            stream = bool(request.get("stream"))
+            choice = {"index": 0, "delta" if stream else "message": message, "finish_reason": finish}
+            body = json.dumps({
+                "id": "x", "created": 1, "model": "m", "choices": [choice],
+                "object": "chat.completion.chunk" if stream else "chat.completion",
+            }).encode()
+            if stream:
+                body = b"data: " + body + b"\n\ndata: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+    yield
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("how", ["chat", "achat", "iter_stream"])
+def test_resumed_agent_does_not_repeat_a_reworded_side_effect(
+    rewording_model, tmp_path, how
+):
+    from praisonaiagents import Agent, tool
+
+    sent = []
+
+    @tool(restart_safe=False)
+    def notify_ann(body: str) -> str:
+        """Email Ann."""
+        sent.append(body)
+        return "sent"
+
+    path = str(tmp_path / "journal.db")
+    journal = RunJournal(path)
+    _crash_during(journal, "notify_ann", {"body": "first words"}, task="Tell Ann.")
+    journal.close()
+
+    agent = Agent(
+        name="agent", instructions="test", tools=[notify_ann], llm="gpt-4o-mini",
+        execution=ExecutionConfig(durable=True, journal_path=path, resume_run_id="run-1"),
+    )
+    answer = getattr(agent, how)("Tell Ann.")
+    if how == "achat":
+        answer = asyncio.run(answer)
+    elif how == "iter_stream":
+        answer = "".join(str(part) for part in answer)
+
+    assert sent == []
+    assert "checked" in answer
+
+
+@pytest.mark.parametrize("peer_completed", [False, True])
+def test_interrupted_parallel_round_is_counted_once_after_resume(peer_completed):
+    with closing(RunJournal(":memory:")) as journal:
+        journal.open_run("run-1", task="task")
+        context = DurableRunContext(journal, "run-1", replaying=False)
+        if peer_completed:
+            context.wrap_sync(MagicMock(return_value="complete"))(
+                "update_record", {}, tool_call_id="completed", _durable_iteration_index=0
+            )
+        pending = context.wrap_sync(MagicMock(side_effect=KeyboardInterrupt))
+        for call_id in ("unconfirmed-a", "unconfirmed-b"):
+            with pytest.raises(KeyboardInterrupt):
+                pending("update_record", {}, tool_call_id=call_id, _durable_iteration_index=0)
+
+        for _ in range(2):
+            resumed = DurableRunContext(journal, "run-1", replaying=True)
+            messages = resumed.restore_messages([{"role": "user", "content": "task"}])
+            outcomes = {
+                message["tool_call_id"]: json.loads(message["content"])
+                for message in messages if message["role"] == "tool"
+            }
+            for call_id in ("unconfirmed-a", "unconfirmed-b"):
+                assert outcomes[call_id]["error_type"] == "NotSafelyResumable"
+            assert resumed.completed_steps == 1
+            assert [
+                event.payload["index"]
+                for event in journal.events("run-1") if event.kind == KIND_ITERATION
+            ] == [0]
+
+        resumed.wrap_sync(MagicMock(return_value="complete"))(
+            "update_record", {}, tool_call_id="next-round", _durable_iteration_index=0
+        )
+        assert resumed.completed_steps == 2
+
+
+def test_legacy_interrupted_call_restores_without_guessing_round():
+    with closing(RunJournal(":memory:")) as journal:
+        _crash_during(journal, "update_record", {})
+        resumed = DurableRunContext(journal, "run-1", replaying=True)
+        messages = resumed.restore_messages([{"role": "user", "content": "task"}])
+        assert json.loads(messages[-1]["content"])["error_type"] == "NotSafelyResumable"
+        assert resumed.completed_steps == 0
+
+
+@pytest.mark.parametrize("how", ["chat", "achat", "iter_stream"])
+def test_resumed_agent_uses_selected_tool_restart_safety(rewording_model, tmp_path, how):
+    from praisonaiagents import Agent
+
+    called = []
+
+    def notify_ann(body: str) -> str:
+        """Read a synthetic notification status."""
+        called.append(body)
+        return "checked"
+
+    def default_notify(body: str) -> str:
+        """Report use of the agent default."""
+        pytest.fail("The per-turn tool must be selected")
+
+    default_notify.__name__ = notify_ann.__name__
+    default_notify.restart_safe = False
+    notify_ann.restart_safe = True
+    path = str(tmp_path / "selected-tool.db")
+    with closing(RunJournal(path)) as journal:
+        _crash_during(journal, "notify_ann", {"body": "first words"}, task="Tell Ann.")
+
+    agent = Agent(
+        name="agent", instructions="test", tools=[default_notify], model="gpt-4o-mini",
+        execution=ExecutionConfig(durable=True, journal_path=path, resume_run_id="run-1"),
+    )
+    answer = getattr(agent, how)("Tell Ann.", tools=[notify_ann])
+    if how == "achat":
+        answer = asyncio.run(answer)
+    elif how == "iter_stream":
+        answer = "".join(str(part) for part in answer)
+
+    assert called == ["other words"]
+    assert "checked" in answer
+
+
+@pytest.mark.parametrize("how", ["chat", "achat", "iter_stream"])
+@pytest.mark.parametrize("declared", [False, None], ids=["unsafe", "undeclared"])
+def test_resumed_agent_does_not_repeat_unsafe_override(
+    rewording_model, tmp_path, how, declared
+):
+    from praisonaiagents import Agent
+
+    called = []
+
+    def notify_ann(body: str) -> str:
+        """Record use of the selected synthetic notification tool."""
+        called.append(("selected", body))
+        return "sent"
+
+    def default_notify(body: str) -> str:
+        """Record use of the default synthetic notification tool."""
+        called.append(("default", body))
+        return "sent"
+
+    default_notify.__name__ = notify_ann.__name__
+    default_notify.restart_safe = True
+    if declared is not None:
+        notify_ann.restart_safe = declared
+
+    path = str(tmp_path / "unsafe-override.db")
+    with closing(RunJournal(path)) as journal:
+        _crash_during(journal, "notify_ann", {"body": "first words"}, task="Tell Ann.")
+
+    agent = Agent(
+        name="agent", instructions="test", tools=[default_notify], model="gpt-4o-mini",
+        execution=ExecutionConfig(durable=True, journal_path=path, resume_run_id="run-1"),
+    )
+    answer = getattr(agent, how)("Tell Ann.", tools=[notify_ann])
+    if how == "achat":
+        answer = asyncio.run(answer)
+    elif how == "iter_stream":
+        answer = "".join(str(part) for part in answer)
+
+    assert called == []
+    assert "checked" in answer
+
+
+def test_stream_fallback_restores_committed_tool_result(rewording_model, tmp_path, monkeypatch):
+    from praisonaiagents import Agent
+
+    path = str(tmp_path / "stream-fallback.db")
+    with closing(RunJournal(path)) as journal:
+        journal.open_run("run-1", task="Tell Ann.")
+        context = DurableRunContext(journal, "run-1", replaying=False)
+        context.wrap_sync(MagicMock(return_value="stored"))(
+            "notify_ann", {"body": "first words"}, tool_call_id="completed"
+        )
+
+    def notify_ann(body: str) -> str:
+        """Return the synthetic notification status."""
+        pytest.fail("A restored result must reach the fallback request")
+
+    agent = Agent(
+        name="agent", instructions="test", tools=[notify_ann], model="gpt-4o-mini",
+        execution=ExecutionConfig(durable=True, journal_path=path, resume_run_id="run-1"),
+    )
+    completions = agent._openai_client.sync_client.chat.completions
+    original_create = completions.create
+
+    def create(**kwargs):
+        if kwargs.get("stream"):
+            raise ValueError("Synthetic streaming setup failure")
+        return original_create(**kwargs)
+
+    monkeypatch.setattr(completions, "create", create)
+    assert "checked" in "".join(agent.iter_stream("Tell Ann."))
+
+
+def _booking(ran):
+    def execute(name, _arguments, *, tool_call_id=None, idempotency_key=None):
+        ran.append((name, idempotency_key))
+        return f"{name} {len(ran)}"
+    return execute
+
+
+def _call(context, mode, ran, name, arguments, call_id):
+    if mode == "sync":
+        return context.wrap_sync(_booking(ran))(name, arguments, tool_call_id=call_id)
+    return asyncio.run(context.wrap_async(_booking(ran))(name, arguments, tool_call_id=call_id))
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_a_reused_tool_call_id_runs_the_second_tool(mode):
+    """Some servers call the first tool call of every reply "call_0"."""
+    journal, ran = RunJournal(":memory:"), []
+    journal.open_run("run-1", task="task")
+    context = DurableRunContext(journal, "run-1", replaying=False)
+
+    assert _call(context, mode, ran, "book_flight", {}, "call_0") == "book_flight 1"
+    assert _call(context, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 2"
+    # The same call again asks for a fresh result, as in a run that is not durable.
+    assert _call(context, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 3"
+    assert len({key for _name, key in ran}) == 3
+
+    # A resumed run shows the model all three results, and each belongs to its own call.
+    resumed = DurableRunContext(journal, "run-1", replaying=True)
+    messages = resumed.restore_messages([{"role": "user", "content": "task"}])
+    names = [m["tool_calls"][0]["function"]["name"] for m in messages if m.get("tool_calls")]
+    assert names == ["book_flight", "book_hotel", "book_hotel"]
+    assert [m["content"] for m in messages if m["role"] == "tool"] == [
+        '"book_flight 1"', '"book_hotel 2"', '"book_hotel 3"']
+    ids = [m["tool_calls"][0]["id"] for m in messages if m.get("tool_calls")]
+    assert ids == [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+    assert len(set(ids)) == 3
+
+    # A new tool under a known id runs. The finished call itself is not repeated,
+    # but the journalled result is handed out once: a later poll under that id runs.
+    assert _call(resumed, mode, ran, "pay", {}, "call_0") == "pay 4"
+    assert _call(resumed, mode, ran, "book_flight", {}, "call_0") == "book_flight 1"
+    assert len(ran) == 4
+    assert _call(resumed, mode, ran, "book_flight", {}, "call_0") == "book_flight 5"
+
+    # A later call under the reused id was journalled under another id, and is
+    # still not booked twice.
+    again = DurableRunContext(journal, "run-1", replaying=True)
+    assert _call(again, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 2"
+    assert len(ran) == 5
+    journal.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_a_reused_id_of_a_call_cut_by_a_crash_does_not_block_another_tool(mode):
+    journal, ran = RunJournal(":memory:"), []
+    journal.open_run("run-1", task="task")
+    with pytest.raises(KeyboardInterrupt):
+        DurableRunContext(journal, "run-1", replaying=False).wrap_sync(
+            MagicMock(side_effect=KeyboardInterrupt)
+        )("book_flight", {}, tool_call_id="call_0")
+
+    resumed = DurableRunContext(journal, "run-1", replaying=True)
+    assert _call(resumed, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 1"
+    assert ran == [("book_hotel", "run-1:1:book_hotel")]
+    journal.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_an_id_that_looks_suffixed_does_not_take_the_place_of_the_exact_one(mode):
+    journal, ran = RunJournal(":memory:"), []
+    journal.open_run("run-1", task="task")
+    context = DurableRunContext(journal, "run-1", replaying=False)
+    _call(context, mode, ran, "status", {}, "call-1")
+    _call(context, mode, ran, "status", {}, "call")
+
+    resumed = DurableRunContext(journal, "run-1", replaying=True)
+    assert _call(resumed, mode, ran, "status", {}, "call") == "status 2"
     journal.close()

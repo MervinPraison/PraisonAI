@@ -274,6 +274,7 @@ def _get_builtin_provider_loaders() -> Dict[str, Callable[[], ProviderType]]:
         def _resolve_model_and_kwargs(self, prompt: str, **kwargs):
             """Helper to resolve model and kwargs for both sync and async methods."""
             try:
+                import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
                 import litellm  # lazy
             except ImportError as err:
                 raise ImportError(
@@ -417,7 +418,7 @@ def parse_model_string(model: str) -> Dict[str, str]:
     
     # Default based on model prefix
     model_lower = model.lower()
-    if model_lower.startswith("gpt-") or model_lower.startswith("o1") or model_lower.startswith("o3"):
+    if model_lower.startswith(("gpt-", "chatgpt-", "o1", "o3", "o4")):
         return {"provider_id": "openai", "model_id": model}
     if model_lower.startswith("claude-"):
         return {"provider_id": "anthropic", "model_id": model}

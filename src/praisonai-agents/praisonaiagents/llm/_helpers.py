@@ -24,15 +24,16 @@ _captured_tool_turns = ContextVar("praisonai_captured_tool_turns", default=None)
 class _CapturedToolTurns(list):
     """``(response, tool turns)`` pairs of one completion."""
 
-    def __init__(self):
+    def __init__(self, replayed=None):
         super().__init__()
+        self.replayed = replayed or ()  # this turn's earlier tool turns, sent again by a guardrail retry
         self.steering = {}  # an agent's drain -> the notes its tool loop took from the queue
 
 
 @contextmanager
-def _capture_tool_turns(enabled=True):
+def _capture_tool_turns(enabled=True, replayed=None):
     """Collect tool turns for one completion without modifying the response."""
-    captured = _CapturedToolTurns()
+    captured = _CapturedToolTurns(replayed)
     token = _captured_tool_turns.set(captured if enabled else None)
     try:
         yield captured
@@ -45,6 +46,52 @@ def _tool_turns_for_response(captured, response):
     return next((turns for result, turns in reversed(captured) if result is response), [])
 
 
+def _answer_open_calls(error, messages, skipped=()):
+    """Give every call of the last tool round a result after ``error`` ended the turn.
+
+    Providers refuse a call without a result. Returns the position of the round in
+    ``messages``, or None when each of its calls has a result already.
+    """
+    start = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("tool_calls")), None)
+    if start is None:
+        return None
+    answered = {m.get("tool_call_id") for m in messages[start + 1:] if m.get("role") == "tool"}
+    ids = [call.get("id") if isinstance(call, dict) else getattr(call, "id", None)
+           for call in messages[start]["tool_calls"]]
+    missing = [call_id for call_id in ids if call_id and call_id not in answered and call_id not in skipped]
+    if not missing:
+        return None
+    text = json.dumps({"error": f"The turn was stopped, so the result of this call is unknown. {error}"})
+    messages.extend({"role": "tool", "tool_call_id": call_id, "content": text} for call_id in missing)
+    return start
+
+
+def _rebind_tool_turns(original, replacement):
+    """Associate a converted answer with the provider response's tool turns."""
+    captured = _captured_tool_turns.get()
+    if captured is not None and original is not replacement:
+        turns = _tool_turns_for_response(captured, original)
+        if turns:
+            captured.append((replacement, turns))
+
+
+def _put_deferred_result(messages, message, note):
+    """Replace the ``note`` that answered a deferred call by its result; False when ``messages`` holds no such note.
+
+    Some servers use a call id again, so a reply with this id counts only when it is the note.
+    A model API takes one reply per call, directly after the call. The message is changed in
+    place, so a turn that takes its messages back takes the result with it.
+    """
+    from ..tools.result_encoding import serialize_tool_result
+    known = [form for text in (note, message["content"]) for form in (text, serialize_tool_result(text))]
+    for reply in reversed(list(messages)):
+        if reply.get("role") == "tool" and reply.get("tool_call_id") == message["tool_call_id"]:
+            if reply.get("content") in known:
+                reply["content"] = message["content"]
+                return True
+    return False
+
+
 class _DeferredResults:
     """Add deferred tool results to a history, but never before the tool round they belong to.
 
@@ -54,16 +101,19 @@ class _DeferredResults:
 
     def __init__(self, append):
         self._append, self._held, self._lock = append, None, threading.Lock()
+        self._calls = None
 
-    def __call__(self, message):
+    def __call__(self, message, note):
         with self._lock:
-            if self._held is None:
-                self._append(message)
+            if self._held is None or (self._calls is not None and message["tool_call_id"] not in self._calls):
+                self._append(message, note)
             else:
-                self._held.append(message)
+                self._held.append((message, note))
 
-    def hold(self):
-        self._held = []
+    def hold(self, calls=None):
+        """Hold results until ``release``: those of the call ids in ``calls``, or all of them."""
+        with self._lock:
+            self._held, self._calls = [], calls
 
     def release(self, store=None):
         """Stop holding; ``store``, or else ``append`` one by one, gets what waited."""
@@ -72,8 +122,8 @@ class _DeferredResults:
             if store is not None:
                 store(held)
             else:
-                for message in held:
-                    self._append(message)
+                for message, note in held:
+                    self._append(message, note)
 
 
 class _StreamToolCalls:
@@ -138,6 +188,48 @@ def inject_steering(msgs: List[Dict[str, Any]], steering_drain: Optional[Callabl
     return msgs[start:]
 
 
+def release_tool_choice(params: Dict[str, Any], default: Any = None) -> None:
+    """After a tool round, let the model answer: a forcing ``tool_choice`` ("required"
+    or a named function) is for the first request only, or the turn never ends. A limit to
+    some tools (``allowed_tools``) stays for the whole turn, then with the mode "auto".
+    ``default`` is the model's own setting, which applies where ``params`` has none."""
+    choice = params.get("tool_choice", default)
+    if isinstance(choice, dict):
+        nested = choice.get("allowed_tools")
+        if (nested or choice).get("mode"):
+            params["tool_choice"] = ({**choice, "allowed_tools": {**nested, "mode": "auto"}} if nested
+                                     else {**choice, "mode": "auto"})
+            return
+        choice = choice.get("type")
+    if choice not in (None, "auto", "none"):
+        params["tool_choice"] = "auto"
+
+
+def responses_tool_choice(choice: Any) -> Any:
+    """``choice`` for the Responses API, which has the fields of a function or a limit one level up."""
+    if not isinstance(choice, dict):
+        return choice
+    if isinstance(choice.get("allowed_tools"), dict):
+        choice = {"type": "allowed_tools", **choice["allowed_tools"]}
+    if choice.get("type") == "allowed_tools":
+        return {**choice, "tools": [responses_tool_choice(tool) for tool in choice.get("tools") or []]}
+    named = choice.get("function")
+    return {"type": "function", "name": named.get("name")} if isinstance(named, dict) else choice
+
+
+def chat_tool_choice(choice: Any) -> Any:
+    """``choice`` for Chat Completions: the reverse of :func:`responses_tool_choice`."""
+    if not isinstance(choice, dict):
+        return choice
+    if choice.get("type") == "allowed_tools":
+        limit = choice.get("allowed_tools") or {k: v for k, v in choice.items() if k != "type"}
+        return {"type": "allowed_tools", "allowed_tools": {
+            **limit, "tools": [chat_tool_choice(tool) for tool in limit.get("tools") or []]}}
+    if choice.get("type") == "function" and "function" not in choice:
+        return {"type": "function", "function": {"name": choice.get("name")}}
+    return choice
+
+
 def split_at_tool_limit(calls: List[Any], limit: Optional[int], used: int) -> tuple:
     """Split one reply's calls into (to run, over ``limit``), after ``used`` calls this turn."""
     if limit is None:
@@ -161,6 +253,7 @@ def notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, succ
     """Fire the ``tool_call`` display callback once a tool has returned.
 
     An ``{"error": ...}`` result is a failure too: a durable run returns a raising tool that way.
+    An empty ``error`` is not: ``download_file`` and other tools return one on success.
     """
     if tool_result is None:
         result_str = "empty"  # no output at all would read as "still running"
@@ -169,7 +262,7 @@ def notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, succ
             result_str = json.dumps(tool_result)
         except (TypeError, ValueError):
             result_str = str(tool_result)
-    if isinstance(tool_result, dict) and tool_result.get("error") is not None:
+    if isinstance(tool_result, dict) and tool_result.get("error"):
         success = False
     from ..main import execute_sync_callback  # logs and ignores a failing callback
     execute_sync_callback(

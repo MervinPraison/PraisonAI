@@ -7,8 +7,9 @@ Provides the core execution logic for running doctor checks.
 import os
 import platform
 import sys
+import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 from typing import Callable, List, Optional
 import time
@@ -96,27 +97,35 @@ class DoctorEngine:
         start_time = time.time()
         
         try:
-            # Run with timeout using ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(implementation, self.config)
+            # A daemon thread: Python joins the threads of a ThreadPoolExecutor
+            # at exit, so a check that timed out would keep the process alive.
+            future: Future = Future()
+
+            def work() -> None:
                 try:
-                    result = future.result(timeout=timeout)
-                    result.duration_ms = (time.time() - start_time) * 1000
-                    return result
-                except FuturesTimeoutError:
-                    return CheckResult(
-                        id=check_id,
-                        title=definition.title if definition else check_id,
-                        category=definition.category if definition else CheckCategory.ENVIRONMENT,
-                        status=CheckStatus.ERROR,
-                        message=f"Check timed out after {timeout}s",
-                        remediation=(
-                            "Re-run the full report with a longer per-check timeout, e.g. "
-                            "'praisonai doctor --timeout 60', or check for hanging operations"
-                        ),
-                        duration_ms=(time.time() - start_time) * 1000,
-                        severity=CheckSeverity.HIGH,
-                    )
+                    future.set_result(implementation(self.config))
+                except BaseException as exc:  # noqa: BLE001 - handed to the caller
+                    future.set_exception(exc)
+
+            threading.Thread(target=work, name=f"doctor-{check_id}", daemon=True).start()
+            try:
+                result = future.result(timeout=timeout)
+                result.duration_ms = (time.time() - start_time) * 1000
+                return result
+            except FuturesTimeoutError:
+                return CheckResult(
+                    id=check_id,
+                    title=definition.title if definition else check_id,
+                    category=definition.category if definition else CheckCategory.ENVIRONMENT,
+                    status=CheckStatus.ERROR,
+                    message=f"Check timed out after {timeout}s",
+                    remediation=(
+                        "Re-run the full report with a longer per-check timeout, e.g. "
+                        "'praisonai doctor --timeout 60', or check for hanging operations"
+                    ),
+                    duration_ms=(time.time() - start_time) * 1000,
+                    severity=CheckSeverity.HIGH,
+                )
         except Exception as e:
             # Capture exception details but redact potential secrets
             tb = traceback.format_exc()

@@ -64,7 +64,7 @@ const answer = async (model: string, content: unknown): Promise<string> => {
 
 const lastContent = (messages: any[]): unknown => messages[messages.length - 1]?.content;
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string) => ({
     model,
     generateText: jest.fn(async (prompt: string) => answer(model, prompt)),
@@ -170,16 +170,29 @@ describe('Task handler', () => {
     expect(results).toEqual(['stopping', '']);
   });
 
-  it('a throwing handler fails its task without failing the run', async () => {
-    const failing = new Task({ name: 'boom', description: 'boom', handler: () => { throw new Error('handler exploded'); } });
-    const team = new AgentTeam({ agents: [member()], tasks: [failing, new Task({ name: 'after', description: 'after' })], ...quiet });
+  describe('that throws', () => {
+    const run = (options: object, process: 'sequential' | 'workflow' | 'parallel' = 'sequential') => {
+      const failing = new Task({ name: 'boom', description: 'boom', handler: () => { throw new Error('handler exploded'); }, nextTasks: ['after'], ...options });
+      const team = new AgentTeam({ agents: [member()], tasks: [failing, new Task({ name: 'after', description: 'after' })], process, ...quiet });
+      return team.start(undefined, { returnResult: true });
+    };
 
-    const results = await team.start();
+    // Python parity: `Agents._enforce_on_error`.
+    it.each(['sequential', 'workflow'] as const)('ends the run (%s)', async (process) => {
+      const result = await run({}, process);
+      expect(result).toMatchObject({ status: 'failed', tasks: [{ status: 'failed', error: 'handler exploded' }, { status: 'not started', result: '' }] });
+      expect(prompts()).toHaveLength(0);
+    });
 
-    expect(failing.status).toBe('failed');
-    expect(results[0]).toBe('');
-    // The unrelated task still ran.
-    expect(prompts()).toHaveLength(1);
+    it.each([{ onError: 'continue' }, { skipOnFailure: true }])('does not end it with %j', async (options) => {
+      const result = await run(options);
+      expect(result.tasks.map(({ status }) => status)).toEqual(['failed', 'completed']);
+      expect(prompts()).toHaveLength(1);
+    });
+
+    it('does not end the tasks that run beside it', async () => {
+      expect((await run({}, 'parallel')).tasks.map(({ status }) => status)).toEqual(['failed', 'completed']);
+    });
   });
 });
 
@@ -593,7 +606,8 @@ describe('Task skipOnFailure', () => {
 describe('Task retryDelay', () => {
   const neverSatisfied = { completionChecker: () => false };
 
-  const elapsedFor = async (retryDelay: number): Promise<number> => {
+  /** The waits that the team asked for, in ms. */
+  const waitsFor = async (retryDelay: number): Promise<number[]> => {
     const team = new AgentTeam({
       agents: [member()],
       tasks: [new Task({ name: 'flaky', description: 'flaky', retryDelay })],
@@ -601,22 +615,25 @@ describe('Task retryDelay', () => {
       execution: { maxRetries: 3 },
       ...quiet,
     });
+    const timers = jest.spyOn(globalThis, 'setTimeout');
     const started = Date.now();
     await team.start();
-    return Date.now() - started;
+    const waits = timers.mock.calls.map(([, ms]) => ms ?? 0).filter((ms) => ms > 0);
+    timers.mockRestore();
+    // Waited for, and not only asked for. A timer may be a little early.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(waits.reduce((sum, ms) => sum + ms, 0) * 0.8);
+    return waits;
   };
 
   it('waits between attempts, doubling the delay each time', async () => {
-    const elapsed = await elapsedFor(0.05);
-    // Three attempts means two waits: 0.05s then 0.10s.
+    // Three attempts means two waits.
+    expect(await waitsFor(0.05)).toEqual([50, 100]);
     expect(mockLlm.calls).toHaveLength(3);
-    expect(elapsed).toBeGreaterThanOrEqual(120);
   });
 
   it('control: the default of 0 retries without waiting', async () => {
-    const elapsed = await elapsedFor(0);
+    expect(await waitsFor(0)).toEqual([]);
     expect(mockLlm.calls).toHaveLength(3);
-    expect(elapsed).toBeLessThan(100);
   });
 });
 

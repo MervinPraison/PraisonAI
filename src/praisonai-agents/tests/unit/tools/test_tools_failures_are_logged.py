@@ -6,16 +6,13 @@ silently stopped working, or artifact metadata that silently went missing, could
 not be diagnosed. Now each one leaves a debug record with the traceback.
 """
 
-import ast
 import logging
-from pathlib import Path
 
 import pytest
 
-import praisonaiagents
 from praisonaiagents.approval import reset_yaml_approved_tools, set_yaml_approved_tools
+from tests.source_scan import silent_handlers
 
-TOOLS_DIR = Path(praisonaiagents.__file__).parent / "tools"
 
 # Files this change covers. Every broad handler in them now logs, so none may
 # be a bare ``pass``.
@@ -23,32 +20,9 @@ GUARDED_FILES = ("artifact_tools.py", "edit_tools.py", "file_tools.py", "lsp_too
 KEPT_SILENT: set = set()
 
 
-def _silent_broad_handlers(path: Path):
-    """Return {(file, function)} for each ``except Exception/BaseException/bare: pass``."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    found = set()
-
-    def visit(node, func):
-        for child in ast.iter_child_nodes(node):
-            name = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else func
-            if (isinstance(child, ast.ExceptHandler) and len(child.body) == 1
-                    and isinstance(child.body[0], ast.Pass)):
-                t = child.type
-                names = ([t.id] if isinstance(t, ast.Name)
-                         else [e.id for e in t.elts if isinstance(e, ast.Name)] if isinstance(t, ast.Tuple)
-                         else [])
-                if t is None or {"Exception", "BaseException"} & set(names):
-                    found.add((path.name, func))
-            visit(child, name)
-
-    visit(tree, "<module>")
-    return found
-
-
 def test_no_new_silent_broad_handlers_in_guarded_tool_files():
-    found = set()
-    for name in GUARDED_FILES:
-        found |= _silent_broad_handlers(TOOLS_DIR / name)
+    found = {(name, function) for name in GUARDED_FILES
+             for _, function, _ in silent_handlers(f"tools/{name}")}
     assert found == KEPT_SILENT, (
         f"Silent 'except Exception: pass' blocks in tools/: {sorted(found - KEPT_SILENT)}. "
         "Log them with logger.debug(..., exc_info=True)."

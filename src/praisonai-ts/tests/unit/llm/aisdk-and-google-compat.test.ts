@@ -94,7 +94,7 @@ describe('AISDKBackend model compatibility', () => {
       expect(streamOpts).not.toHaveProperty('topP');
       expect(streamOpts).not.toHaveProperty('topK');
 
-      await b.generateObject({ messages, schema: { type: 'object' }, temperature: 0.4 } as any);
+      await b.generateObject({ messages, schema: { type: 'object', properties: { ok: { type: 'boolean' } } }, temperature: 0.4 } as any);
       const objOpts = aiCalls.generateObject.at(-1);
       expect(objOpts).not.toHaveProperty('temperature');
       expect(objOpts).not.toHaveProperty('topP');
@@ -113,7 +113,6 @@ describe('AISDKBackend model compatibility', () => {
     // No tools & default/no sampling: strip sampling + penalties, pass forceReasoning
     await luna.generateText({
       messages,
-      temperature: 0.7,
       frequencyPenalty: 0.3,
       presencePenalty: 0.2,
     });
@@ -127,7 +126,6 @@ describe('AISDKBackend model compatibility', () => {
     // With tools: set reasoningEffort: 'none' + forceReasoning: true, drop penalties
     await luna.generateText({
       messages,
-      temperature: 0.7,
       frequencyPenalty: 0.3,
       presencePenalty: 0.2,
       tools: [{ name: 'ping', parameters: { type: 'object', properties: {} } }],
@@ -168,7 +166,7 @@ describe('AISDKBackend model compatibility', () => {
     });
 
     // streamText without tools
-    await drain(await luna.streamText({ messages, temperature: 0.7 }));
+    await drain(await luna.streamText({ messages }));
     expect(aiCalls.streamText.at(-1)).not.toHaveProperty('temperature');
     expect(aiCalls.streamText.at(-1).providerOptions).toEqual({
       openai: { forceReasoning: true },

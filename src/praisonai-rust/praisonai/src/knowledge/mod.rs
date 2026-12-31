@@ -10,9 +10,12 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust,no_run
+//! use praisonai::embedding::EmbeddingAgent;
 //! use praisonai::knowledge::{Knowledge, RetrieverProtocol};
+//! use std::sync::Arc;
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! // Keyword search, no network:
 //! let mut knowledge = Knowledge::new().build()?;
 //! knowledge.add("Some document content", None)?;
@@ -25,6 +28,8 @@
 //! knowledge.add_file("handbook.md")?;
 //! knowledge.index().await?;
 //! let nearest = knowledge.retrieve("How long do refunds take?", 5).await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use async_trait::async_trait;
@@ -169,7 +174,7 @@ impl SearchResultItem {
 }
 
 /// Container for search results.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SearchResult {
     /// List of result items
     pub results: Vec<SearchResultItem>,
@@ -179,17 +184,6 @@ pub struct SearchResult {
     pub query: String,
     /// Total count (may differ from results.len() if paginated)
     pub total_count: Option<usize>,
-}
-
-impl Default for SearchResult {
-    fn default() -> Self {
-        Self {
-            results: Vec::new(),
-            metadata: HashMap::new(),
-            query: String::new(),
-            total_count: None,
-        }
-    }
 }
 
 impl SearchResult {
@@ -470,7 +464,8 @@ pub struct RerankResult {
     pub query: String,
 }
 
-/// Protocol for reranker implementations.
+/// Protocol for reranker implementations. Call them on your search results;
+/// `Knowledge` does not take one.
 #[async_trait]
 pub trait RerankerProtocol: Send + Sync {
     /// Rerank search results
@@ -767,13 +762,13 @@ impl KnowledgeConfig {
         self
     }
 
-    /// Set default limit
+    /// Set default limit, for your own use: each search takes its limit.
     pub fn default_limit(mut self, limit: usize) -> Self {
         self.default_limit = limit;
         self
     }
 
-    /// Enable reranking
+    /// Enable reranking. Has no effect.
     pub fn enable_reranking(mut self, enable: bool) -> Self {
         self.enable_reranking = enable;
         self
@@ -796,7 +791,7 @@ impl KnowledgeConfig {
 // KNOWLEDGE STORE PROTOCOL
 // =============================================================================
 
-/// Protocol for knowledge store backends.
+/// Protocol for knowledge store backends. `Knowledge` does not take one.
 #[async_trait]
 pub trait KnowledgeStoreProtocol: Send + Sync {
     /// Search for relevant content

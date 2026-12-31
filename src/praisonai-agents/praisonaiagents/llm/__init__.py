@@ -13,6 +13,7 @@ os.environ.setdefault("LITELLM_TELEMETRY", "False")
 # (not on `import praisonaiagents`).
 from .._logging import _configure_environment
 _configure_environment()
+from .. import _litellm_env  # noqa: F401  (before litellm loads a .env)
 
 import threading
 

@@ -6,6 +6,7 @@ license.workspace = true
 readme.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "Procedural macros for PraisonAI - #[tool] decorator"
 keywords = ["ai", "agents", "macros", "proc-macro"]
 categories = ["development-tools::procedural-macro-helpers"]

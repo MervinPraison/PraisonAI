@@ -54,9 +54,9 @@ class VisionAgent(_MediaAgentHelpers):
     - Text extraction from images
     
     Supported Providers:
-        - OpenAI: `gpt-4o`, `gpt-4o-mini`, `gpt-4-turbo`
-        - Anthropic: `claude-3-5-sonnet-20241022`, `claude-3-opus-20240229`
-        - Google: `gemini/gemini-1.5-pro`, `gemini/gemini-1.5-flash`
+        - OpenAI: `gpt-6-luna`
+        - Anthropic: `anthropic/claude-sonnet-5-5`
+        - Google: `gemini/gemini-3.8-flash`
     
     Example:
         ```python
@@ -84,7 +84,8 @@ class VisionAgent(_MediaAgentHelpers):
         ```
     """
     
-    DEFAULT_MODEL = "gpt-4o"
+    # The prefix lets LiteLLM releases whose bundled map predates the model route it.
+    DEFAULT_MODEL = "openai/gpt-6-luna"
     
     def __init__(
         self,
@@ -102,7 +103,7 @@ class VisionAgent(_MediaAgentHelpers):
         Args:
             name: Agent name for identification
             instructions: Optional instructions for the agent
-            llm: Model name (e.g., "gpt-4o", "claude-3-5-sonnet-20241022")
+            llm: Model name (e.g., "gpt-6-luna", "anthropic/claude-sonnet-5-5")
             model: Alias for llm= parameter
             base_url: Custom API endpoint URL
             api_key: API key for the provider
@@ -112,8 +113,10 @@ class VisionAgent(_MediaAgentHelpers):
                 - VisionConfig: Full configuration object
             verbose: Verbosity level for output
         """
-        from ..utils.model_alias import resolve_model_name
-        llm = resolve_model_name(llm, model, "VisionAgent")
+        from ..utils.model_alias import resolve_model_connection
+        llm, base_url, api_key = resolve_model_connection(
+            llm, model, "VisionAgent", base_url, api_key
+        )
         
         self.name = name or "VisionAgent"
         self.instructions = instructions
@@ -145,7 +148,6 @@ class VisionAgent(_MediaAgentHelpers):
             try:
                 import litellm
                 litellm.telemetry = False
-                litellm.success_callback = []
                 self._litellm = litellm
             except ImportError:
                 raise ImportError(
@@ -153,6 +155,21 @@ class VisionAgent(_MediaAgentHelpers):
                     "Please install with: pip install litellm"
                 )
         return self._litellm
+    
+    @staticmethod
+    def _fit_params(params: Dict[str, Any]) -> Dict[str, Any]:
+        """Adapt a request to GPT-6 Luna; every other model's request is unchanged.
+
+        Luna reasons by default, which spends the output limit and rejects
+        sampling parameters, so it runs with ``reasoning_effort="none"`` unless
+        the caller asked for another level.
+        """
+        from ..llm.model_capabilities import is_gpt6_luna_model
+        if is_gpt6_luna_model(params["model"]):
+            from ..eval.grader import _normalize_litellm_params
+            params.setdefault("reasoning_effort", "none")
+            _normalize_litellm_params(params)
+        return params
     
     def _build_image_content(self, image: str, detail: Optional[str] = None) -> Dict[str, Any]:
         """Build image content for vision API."""
@@ -229,7 +246,7 @@ class VisionAgent(_MediaAgentHelpers):
         if self.verbose:
             self.console.print(f"[cyan]Analyzing image with {params['model']}...[/cyan]")
         
-        response = self.litellm.completion(**params)
+        response = self.litellm.completion(**self._fit_params(params))
         result = response.choices[0].message.content
         
         if self.verbose:
@@ -319,7 +336,7 @@ class VisionAgent(_MediaAgentHelpers):
         if self.verbose:
             self.console.print(f"[cyan]Comparing {len(images)} images with {params['model']}...[/cyan]")
         
-        response = self.litellm.completion(**params)
+        response = self.litellm.completion(**self._fit_params(params))
         result = response.choices[0].message.content
         
         if self.verbose:
@@ -386,7 +403,7 @@ Return ONLY the extracted text, no additional commentary."""
         params["max_tokens"] = kwargs.pop("max_tokens", self._vision_config.max_tokens)
         params.update(kwargs)
         
-        response = await self.litellm.acompletion(**params)
+        response = await self.litellm.acompletion(**self._fit_params(params))
         return response.choices[0].message.content
     
     async def adescribe(self, image: str, **kwargs) -> str:
@@ -412,7 +429,7 @@ Return ONLY the extracted text, no additional commentary."""
         params["max_tokens"] = kwargs.pop("max_tokens", self._vision_config.max_tokens)
         params.update(kwargs)
         
-        response = await self.litellm.acompletion(**params)
+        response = await self.litellm.acompletion(**self._fit_params(params))
         return response.choices[0].message.content
     
     async def aextract_text(self, image: str, **kwargs) -> str:

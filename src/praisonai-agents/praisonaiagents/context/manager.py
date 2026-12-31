@@ -31,11 +31,70 @@ from .models import (
     ContextLedger, BudgetAllocation, OptimizerStrategy, OptimizationResult,
     ContextConfig as ManagerConfig  # Deprecated alias for backward compatibility
 )
-from .tokens import estimate_tokens_heuristic, estimate_messages_tokens, estimate_message_tokens
+from .tokens import (
+    ASCII_TOKENS_PER_CHAR, MESSAGE_ARRAY_OVERHEAD,
+    estimate_tokens_heuristic, estimate_messages_tokens, estimate_message_tokens,
+)
 from .budgeter import ContextBudgeter
 from .ledger import ContextLedgerManager, MultiAgentLedger
 from .optimizer import get_optimizer, _skip_leading_tool_messages
 from .monitor import ContextMonitor, MultiAgentMonitor
+
+
+def _fit_tool_output(content: str, budget: int, render: Optional[Callable[[str], str]] = None) -> str:
+    """Keep head, truncation marker, and tail within ``budget`` heuristic tokens."""
+    if budget <= 0:
+        return ""
+    full = f"\n...[{len(content):,} chars, showing first/last portions]...\n"
+    for signal in (full, "..."):
+        marker = render(signal) if render else signal
+        if estimate_tokens_heuristic(marker) > budget:
+            continue
+        low, high = 0, len(content) - 1
+        best = marker
+        while low <= high:
+            keep = (low + high) // 2
+            tail = min(1000, max(1, keep // 5)) if keep >= 2 else 0
+            candidate = content[:keep - tail] + marker + (content[-tail:] if tail else "")
+            if estimate_tokens_heuristic(candidate) <= budget:
+                best = candidate
+                low = keep + 1
+            else:
+                high = keep - 1
+        if high >= 2 or signal != full:
+            return best
+    return ""
+
+
+def _fit_user_message(msg: Dict[str, Any], budget: int) -> Optional[Dict[str, Any]]:
+    """Keep both ends of each long text, including the marker and metadata in the estimate."""
+    content = msg["content"]
+
+    def cut(text: str, keep: int) -> str:
+        marker = f"\n...[{len(text):,} chars, showing first/last portions]...\n"
+        if len(text) <= keep + len(marker):
+            return text
+        tail = max(1, min(keep // 10, 100))
+        return text[:keep - tail] + marker + text[-tail:]
+
+    # Grow the head and tail without overlap. Each extra character can only
+    # increase the heuristic cost, even when the prompt mixes scripts.
+    low, high = 2, int(budget / ASCII_TOKENS_PER_CHAR)
+    best = None
+    while low <= high:
+        keep = (low + high) // 2
+        candidate = {**msg, "content": cut(content, keep) if isinstance(content, str) else [
+            {**part, "text": cut(part["text"], keep)}
+            if isinstance(part, dict) and isinstance(part.get("text"), str) else part
+            for part in content
+        ]}
+        if estimate_message_tokens(candidate) <= budget:
+            best = candidate
+            low = keep + 1
+        else:
+            high = keep - 1
+    return best
+
 
 class SessionDeduplicationCache:
     """
@@ -476,7 +535,11 @@ class ContextManager:
         # Add conversation compaction parameters for CONVERSATION strategy
         if self.config.strategy.value == "conversation":
             optimizer_kwargs.update({
-                "llm_analyze_fn": self._llm_summarize_fn if self.config.conversation_compaction else None,
+                # The analyzer sends a complete prompt, not a text to summarize.
+                "llm_analyze_fn": (
+                    getattr(self._llm_summarize_fn, "ask", self._llm_summarize_fn)
+                    if self.config.conversation_compaction else None
+                ),
                 "min_compaction_ratio": self.config.conversation_min_compaction_ratio,
                 "analyzer_strategy": self.config.conversation_analyzer_strategy,
             })
@@ -795,41 +858,41 @@ class ContextManager:
     def truncate_tool_output(self, tool_name: str, output: str, tool_call_id: str = None, run_id: str = None) -> str:
         """Truncate tool output according to its budget."""
         max_tokens = self.get_tool_budget(tool_name)
-        
+
         # Estimate current tokens
         current_tokens, _ = self.estimate_tokens(output)
-        
+
         if current_tokens <= max_tokens:
             return output
-        
-        # Truncate by character ratio (approximate)
-        ratio = max_tokens / current_tokens
-        max_chars = int(len(output) * ratio * 0.9)  # 10% safety margin
-        
-        # Use smart truncation format that judge recognizes as OK
-        tail_size = min(max_chars // 5, 1000)
-        head = output[:max_chars - tail_size]
-        tail = output[-tail_size:] if tail_size > 0 else ""
-        truncated = f"{head}\n...[{len(output):,} chars, showing first/last portions]...\n{tail}"
-        
+
+        truncated = ""
+
         # Store full output for later retrieval
         try:
             from ..runtime.tool_output_store import get_tool_output_store
             store = get_tool_output_store(run_id)
             metadata = store.store(tool_name, output, call_id=tool_call_id)
-            if metadata:
-                truncated = store.format_reference(metadata, truncated)
-                logger.debug(f"Stored full {tool_name} output ({len(output)} bytes) at {metadata.get('path')}")
+            if metadata and max_tokens > 0:
+                # Budget the complete marker, including its retrieval path.
+                # If even the reference cannot fit, keep the marked preview.
+                def render(marker: str) -> str:
+                    return store.format_reference(metadata, marker)
+
+                truncated = _fit_tool_output(output, max_tokens, render)
+                logger.debug(f"Stored full {tool_name} output ({len(output)} chars) at {metadata.get('path')}")
         except Exception as e:
             logger.debug(f"Failed to store tool output: {e}")
-        
+
+        if not truncated:
+            truncated = _fit_tool_output(output, max_tokens)
+
         self._add_history_event(
             OptimizationEventType.CAP_OUTPUTS,
             tokens_before=current_tokens,
-            tokens_after=max_tokens,
+            tokens_after=estimate_tokens_heuristic(truncated),
             details={"tool_name": tool_name, "original_length": len(output)},
         )
-        
+
         return truncated
     
     def _add_history_event(
@@ -913,7 +976,8 @@ class ContextManager:
         
         # Keep system messages (they're usually small)
         result = list(system_msgs)
-        system_tokens = estimate_messages_tokens(system_msgs)
+        # A nonempty list pays the array overhead even without a system prompt.
+        system_tokens = estimate_messages_tokens(system_msgs) if system_msgs else MESSAGE_ARRAY_OVERHEAD
         remaining_budget = target_tokens - system_tokens
         
         if remaining_budget <= 0:
@@ -942,17 +1006,14 @@ class ContextManager:
                 kept_latest_user |= msg is latest_user
             else:
                 # Try to fit a truncated version
-                if msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                if msg.get("role") == "user" and isinstance(msg.get("content"), (str, list)):
                     # Keep user messages but truncate content
                     available = remaining_budget - tokens_used
                     if available > 50:
-                        truncated_msg = msg.copy()
-                        max_chars = available * 4  # ~4 chars per token
-                        content = msg["content"]
-                        tail_size = min(max_chars // 10, 100)
-                        truncated_msg["content"] = f"{content[:max_chars - tail_size]}\n...[{len(content):,} chars, showing first/last portions]...\n{content[-tail_size:] if tail_size > 0 else ''}"
-                        kept_msgs.insert(0, truncated_msg)
-                        kept_latest_user |= msg is latest_user
+                        truncated_msg = _fit_user_message(msg, available)
+                        if truncated_msg is not None:
+                            kept_msgs.insert(0, truncated_msg)
+                            kept_latest_user |= msg is latest_user
                 break
         
         # Keep the current request if the system prompt or a recent tool turn

@@ -11,22 +11,13 @@ This is an internal module — end users import the concrete classes.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from dataclasses import replace
-from typing import Any, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
-try:
-    from praisonaiagents.approval.utils import explicit_approval
-except ImportError:
-    # Core 1.9.12 and older, which the dependency floor admits, lack these
-    # helpers. Same rules as core: only an explicit approval counts.
-    _TRUE_TOKENS = {"true", "yes", "1", "on", "approve", "approved"}
-
-    def explicit_approval(value: Any) -> bool:
-        if isinstance(value, str):
-            return value.strip().lower() in _TRUE_TOKENS
-        return isinstance(value, (int, float)) and value == 1
+from praisonaiagents.approval.utils import explicit_approval
 
 logger = logging.getLogger(__name__)
 
@@ -55,19 +46,32 @@ def classify_keyword(text: str) -> str | None:
 
 def normalize_approvers(
     allowed_approvers: Optional[Union[Iterable[str], str]],
+    env_key: str = "",
 ) -> Optional[Set[str]]:
     """Normalise an allowed-approver allowlist to a ``set`` of ``str`` IDs.
 
-    Returns ``None`` when *allowed_approvers* is ``None`` (no restriction —
-    legacy behaviour). Otherwise returns a set of stringified IDs so
-    cross-platform user IDs (int Telegram ids, str Slack/Discord ids) compare
-    consistently.
+    Without *allowed_approvers* the environment variable *env_key* is read.
+    Returns ``None`` when neither is set (no restriction — legacy behaviour).
+    Otherwise returns a set of stringified IDs so cross-platform user IDs (int
+    Telegram ids, str Slack/Discord ids) compare consistently. A list that is
+    set but names nobody, as from an unset ``${VAR}``, gives an empty set:
+    every approval is refused.
     """
+    if allowed_approvers is None and env_key:
+        allowed_approvers = os.environ.get(env_key)
     if allowed_approvers is None:
         return None
     if isinstance(allowed_approvers, str):
         allowed_approvers = allowed_approvers.split(",")
-    return {str(a).strip() for a in allowed_approvers if str(a).strip()}
+    ids = {str(a).strip() for a in allowed_approvers}
+    ids = {i for i in ids if i and not i.startswith("${")}
+    if not ids:
+        logger.warning(
+            "The list of approvers is set but names nobody (is an environment variable "
+            "unset?), so every approval is refused. List user ids in allowed_approvers%s.",
+            f" or {env_key}" if env_key else "",
+        )
+    return ids
 
 
 def is_authorized_actor(
@@ -138,6 +142,14 @@ def enforce_deny_only(decision: Any, deny_only: bool) -> Any:
     return decision
 
 
+def reply_edits(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The fields of an ``ApprovalDecision`` for the changes that a classified reply asks for."""
+    edits = {"modified_args": result.get("modified_args", {})}
+    if result.get("removed_args"):  # only then: an older praisonaiagents has no such field
+        edits["removed_args"] = result["removed_args"]
+    return edits
+
+
 async def classify_with_llm(
     text: str,
     tool_name: str,
@@ -151,6 +163,8 @@ async def classify_with_llm(
 
     1. Determine intent: ``approved`` (bool).
     2. Extract any **modified arguments** the user specified.
+
+    The LLM gets the names of the arguments, not their values.
 
     Args:
         text:       The raw user reply text.
@@ -171,7 +185,8 @@ async def classify_with_llm(
     import json as _json
     import os as _os
 
-    args_str = _json.dumps(arguments, indent=2, default=str)
+    # Names and kinds only: a value was written by the model and is not part of the answer.
+    args_str = _json.dumps({name: type(value).__name__ for name, value in arguments.items()}, indent=2)
 
     system_prompt = (
         "You are a tool-approval classifier. A human was asked to approve or deny "
@@ -180,20 +195,26 @@ async def classify_with_llm(
         "2. Extract any MODIFIED ARGUMENTS from their reply.\n\n"
         "Respond with ONLY valid JSON (no markdown fences):\n"
         '{"approved": true/false, "reason": "short explanation", '
-        '"modified_args": {"arg_name": "new_value", ...}}\n\n'
+        '"modified_args": {"arg_name": "new_value", ...}, "removed_args": ["arg_name", ...]}\n\n'
         "Rules:\n"
         '- If the reply clearly means yes/approve/go ahead (even with extra context), set approved=true.\n'
         '- If the reply clearly means no/deny/reject, set approved=false.\n'
         "- If the reply contains corrections or new values for any of the original arguments, "
         "include them in modified_args using the EXACT original argument key names.\n"
+        "- You don't see the current values. If the reply changes a value in a way that needs the "
+        "current one ('halve the limit'), or wants another value without naming it, set approved=false "
+        "and say in reason which value to name. Leaving out or switching off needs no value.\n"
         "- modified_args should be empty {} if no modifications were mentioned.\n"
         "- Only include arguments that were actually changed, not unchanged ones.\n"
+        "- If the reply asks to switch something off, set it to false in modified_args.\n"
+        "- If the reply asks to leave out or drop an argument, so that the tool uses its own "
+        "default, name it in removed_args and not in modified_args.\n"
     )
 
     user_prompt = (
         f"Tool: {tool_name}\n"
         f"Risk: {risk_level}\n"
-        f"Original arguments:\n{args_str}\n\n"
+        f"Original arguments (name: type):\n{args_str}\n\n"
         f"Human reply: \"{text}\"\n\n"
         "Classify this reply as JSON:"
     )
@@ -204,32 +225,61 @@ async def classify_with_llm(
         resolve_llm_endpoint = import_code_module("praisonai_code.llm.env").resolve_llm_endpoint
         ep = resolve_llm_endpoint()
         
+        model = _os.environ.get("APPROVAL_LLM_MODEL", ep.model)
+        from praisonaiagents.llm.model_capabilities import is_gpt6_luna_model
+
+        if is_gpt6_luna_model(model):
+            # Luna accepts temperature only without reasoning, and its output
+            # limit has another name.
+            options = {"max_completion_tokens": 300, "reasoning_effort": "none", "temperature": 0}
+        elif model.rsplit("/", 1)[-1].startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
+            # These refuse temperature, and the limit also pays for reasoning.
+            options = {"max_completion_tokens": 4000}
+        else:
+            options = {"max_tokens": 300, "temperature": 0}
+
         client = OpenAI(
             api_key=ep.api_key or "",
             base_url=ep.base_url,
         )
         response = client.chat.completions.create(
-            model=_os.environ.get("APPROVAL_LLM_MODEL", ep.model),
+            model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0,
-            max_tokens=300,
+            **options,
         )
         raw = response.choices[0].message.content.strip()
         # Strip markdown code fences if present
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         result = _json.loads(raw)
+        modified = result.get("modified_args") or {}
+        removed = result.get("removed_args") or []
+        removed = [removed] if isinstance(removed, str) else list(removed)
+        unclear = [name for name in removed if name not in arguments or name in modified]
+        if unclear:
+            return {"approved": False, "reason": f"Unclear what to do with {unclear}: {text}", "modified_args": {}}
         return {
             "approved": explicit_approval(result.get("approved", False)),
             "reason": str(result.get("reason", text)),
-            "modified_args": result.get("modified_args", {}),
+            "modified_args": modified,
+            "removed_args": removed,
         }
     except Exception as e:
         logger.warning(f"LLM approval classification failed: {e}")
         return {"approved": False, "reason": f"Could not classify response: {text}", "modified_args": {}}
+
+
+def decision_status(decision: Any) -> Tuple[str, str]:
+    """The emoji and the words for a decision, for the message that asked."""
+    if decision.approved:
+        return "✅", "Approved"
+    metadata = decision.metadata or {}
+    if metadata.get("timeout"):  # unanswered: make it explicit that nothing ran, not a human denial
+        return "⌛", "Timed out — not run"
+    return ("✏️", "Changed") if metadata.get("changed") else ("❌", "Denied")
 
 
 class DurableApprovalMixin:
@@ -286,6 +336,33 @@ class DurableApprovalMixin:
                 getattr(request, "approval_id", "?"),
                 exc_info=True,
             )
+
+    async def _confirm_edits(self, request: Any, decision: Any, close: Callable[[Any], Awaitable[None]]) -> Any:
+        """Show a call that a free-text reply changed once more, and return the answer to that.
+
+        A reply that is no plain "yes" is read by an LLM, so the person approves the result.
+        *close* writes a decision into the message that was answered, which also takes its buttons away.
+        """
+        if not decision.approved or not (decision.modified_args or getattr(decision, "removed_args", None)):
+            await close(decision)
+            return decision
+        await close(replace(decision, approved=False, metadata={"changed": True},
+                            reason="Your reply changed the call. Please answer the new question."))
+        from praisonaiagents.approval.utils import approved_arguments
+
+        # Without an id, the store keeps the one entry of the original request.
+        shown = replace(request, approval_id=None, context={},
+                        arguments=approved_arguments(decision, request.arguments))
+        answer = await self.request_approval(shown)
+        if not answer.approved:
+            return answer
+        final = approved_arguments(answer, shown.arguments)
+        before = request.arguments
+        return replace(
+            answer,
+            modified_args={k: v for k, v in final.items() if k not in before or before[k] != v},
+            removed_args=[name for name in before if name not in final],
+        )
 
     async def rehydrate(self) -> List[Tuple[str, Any]]:
         """Return still-pending approvals from the durable store on startup.

@@ -11,6 +11,7 @@ Every fixture builds a miniature monorepo in ``tmp_path`` and runs the real
 resolver over it -- no mocks -- so a change to the barrel walk shows up here.
 """
 
+import copy
 from pathlib import Path
 
 import pytest
@@ -268,22 +269,29 @@ class TestTheRealRepository:
     re-point ``surface.yaml`` at whatever keeps the test quiet.
     """
 
-    def findings(self):
+    @pytest.fixture(scope='class')
+    def shared_findings(self):
         cat = C.load_surfaces()
         return {f.surface: f for f in E.check_export_identity(REPO_ROOT, cat)}
 
-    def test_every_curated_surface_is_reported_on(self):
-        cat = C.load_surfaces()
-        assert set(self.findings()) == {s.key for s in cat.surfaces}
+    @pytest.fixture
+    def findings(self, shared_findings):
+        # Reading the repository is slow, so it happens once; each test gets a copy.
+        return copy.deepcopy(shared_findings)
 
-    def test_task_init_validates_a_task_no_caller_can_import(self):
-        finding = self.findings()['Task.__init__']
+    def test_every_curated_surface_is_reported_on(self, findings):
+        cat = C.load_surfaces()
+        assert set(findings) == {s.key for s in cat.surfaces}
+
+    def test_task_init_validates_the_team_task_behind_the_exported_task(self, findings):
+        # The exported Task builds a team task or a flow step, by its config.
+        finding = findings['Task.__init__']
         assert finding.status == E.STATUS_MISMATCH
         assert finding.validated.file.endswith('agent/types.ts')
-        assert finding.exported.file.endswith('workflows/index.ts')
+        assert finding.exported.file.endswith('agent/public-task.ts')
 
-    def test_agent_init_is_the_control_and_matches(self):
-        finding = self.findings()['Agent.__init__']
+    def test_agent_init_is_the_control_and_matches(self, findings):
+        finding = findings['Agent.__init__']
         assert finding.status == E.STATUS_MATCH, finding.detail()
         assert finding.exported.file.endswith('agent/simple.ts')
 
@@ -296,7 +304,7 @@ class TestIdentityCli:
         out = capsys.readouterr().out
         assert code == C.EXIT_PARITY, out
         assert 'Task.__init__' in out
-        assert 'workflows/index.ts' in out
+        assert 'agent/public-task.ts' in out
 
     def test_identity_mode_needs_no_node(self, monkeypatch, capsys):
         """The barrel walk is pure Python; only the method inventory shells out."""

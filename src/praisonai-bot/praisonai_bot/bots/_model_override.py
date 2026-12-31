@@ -12,7 +12,8 @@ tier:
 * :class:`ModelOverride` — model plus the optional non-secret connection
   parts (``provider``, ``base_url``) a switch may change together.
 * :func:`parse_model_override_args` — ``/model <name> [--provider p]
-  [--base-url url]`` parsing shared by every channel adapter.
+  [--base-url url]`` parsing shared by every channel adapter
+  (``_parse_model_args`` also reports ``--once``).
 * :func:`capture_agent_config` / :func:`configured_agent_view` — an unchanged
   snapshot of the agent's configured model/connection settings, so a switch
   built while another turn has temporarily swapped the shared agent still
@@ -108,7 +109,7 @@ class ModelOverride:
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model.strip():
-            raise ModelSwitchError("A model name is required (e.g. /model gpt-4o).")
+            raise ModelSwitchError("A model name is required (e.g. /model gpt-6-luna).")
         if self.provider is not None:
             if not isinstance(self.provider, str):
                 raise ModelSwitchError("The provider must be a string.")
@@ -266,13 +267,20 @@ def parse_model_override_args(raw: Any) -> tuple[str | None, str | None, str | N
     ``--base-url=<url>`` in any position. Returns ``(None, None, None)`` for an
     empty argument (the "report current model" form) and raises
     :class:`ModelSwitchError` for an unknown flag so a typo is visible instead
-    of silently becoming a model name.
+    of silently becoming a model name. ``--once`` is accepted but not reported
+    here; ``/model`` itself reads it through :func:`_parse_model_args`.
     """
+    model, provider, base_url, _once = _parse_model_args(raw)
+    return model, provider, base_url
+
+
+def _parse_model_args(raw: Any) -> tuple[str | None, str | None, str | None, bool]:
+    """Split a ``/model`` argument into ``(model, provider, base_url, once)``."""
     if raw is None:
-        return None, None, None
+        return None, None, None, False
     text = str(raw).strip()
     if not text:
-        return None, None, None
+        return None, None, None, False
     try:
         tokens = shlex.split(text)
     except ValueError as exc:
@@ -281,10 +289,13 @@ def parse_model_override_args(raw: Any) -> tuple[str | None, str | None, str | N
     model = None
     provider = None
     base_url = None
+    once = False
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if token.startswith("--provider="):
+        if token == "--once":
+            once = True
+        elif token.startswith("--provider="):
             provider = token.split("=", 1)[1]
         elif token == "--provider":
             index += 1
@@ -309,8 +320,8 @@ def parse_model_override_args(raw: Any) -> tuple[str | None, str | None, str | N
         index += 1
 
     if model is None:
-        raise ModelSwitchError("A model name is required (e.g. /model gpt-4o).")
-    return model, provider or None, base_url or None
+        raise ModelSwitchError("A model name is required (e.g. /model gpt-6-luna).")
+    return model, provider or None, base_url or None, once
 
 
 # ---------------------------------------------------------------------------

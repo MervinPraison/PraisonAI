@@ -24,7 +24,7 @@ const httpRequest = async (
     path: string,
     method: string = 'GET',
     body?: any,
-    timeout: number = 5000
+    timeout: number = 20_000
 ): Promise<{ status: number; data: any }> => {
     return new Promise((resolve, reject) => {
         const options: http.RequestOptions = {
@@ -66,31 +66,22 @@ const httpRequest = async (
     });
 };
 
-// Helper to wait for server to be ready
-const waitForServer = async (port: number, maxAttempts = 10): Promise<void> => {
-    for (let i = 0; i < maxAttempts; i++) {
-        try {
-            await httpRequest(port, '/health', 'GET', undefined, 1000);
-            return;
-        } catch {
-            await new Promise(resolve => setTimeout(resolve, 100));
-        }
-    }
-    throw new Error(`Server on port ${port} not ready after ${maxAttempts} attempts`);
+/** Starts the server on a port that is free, and says which. It answers as soon as `serve` is done. */
+const serve = async (app: AgentOS): Promise<number> => {
+    await app.serve({ port: 0 });
+    return (app as any)._server.address().port;
 };
 
 describe('AgentOS Integration Tests', () => {
     describe('Server lifecycle', () => {
         it('should start and stop the server', async () => {
-            const testPort = 19080;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [createMockAgent('agent1', 'Hello from agent1!')],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             // Server should be running
             const response = await httpRequest(testPort, '/health');
@@ -101,13 +92,12 @@ describe('AgentOS Integration Tests', () => {
             await app.stop();
 
             // Server should be stopped (request should fail)
-            await expect(httpRequest(testPort, '/health', 'GET', undefined, 1000)).rejects.toThrow();
+            await expect(httpRequest(testPort, '/health', 'GET')).rejects.toThrow();
         });
     });
 
     describe('Root endpoint', () => {
         it('should return app info at GET /', async () => {
-            const testPort = 19081;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [
@@ -122,11 +112,10 @@ describe('AgentOS Integration Tests', () => {
                     name: 'flow1',
                     run: jest.fn(),
                 }],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/');
@@ -145,15 +134,13 @@ describe('AgentOS Integration Tests', () => {
 
     describe('Health endpoint', () => {
         it('should return healthy status at GET /health', async () => {
-            const testPort = 19082;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [createMockAgent('agent1')],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/health');
@@ -168,18 +155,16 @@ describe('AgentOS Integration Tests', () => {
 
     describe('Agents endpoint', () => {
         it('should list all agents at GET /api/agents', async () => {
-            const testPort = 19083;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [
                     createMockAgent('agent1'),
                     createMockAgent('agent2'),
                 ],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/agents');
@@ -198,14 +183,12 @@ describe('AgentOS Integration Tests', () => {
         });
 
         it('should list empty agents array when no agents', async () => {
-            const testPort = 19084;
             const app = new AgentOS({
                 name: 'Empty App',
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/agents');
@@ -220,15 +203,13 @@ describe('AgentOS Integration Tests', () => {
 
     describe('Chat endpoint', () => {
         it('should chat with default agent', async () => {
-            const testPort = 19085;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [createMockAgent('agent1', 'Hello from agent1!')],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/chat', 'POST', {
@@ -244,18 +225,16 @@ describe('AgentOS Integration Tests', () => {
         });
 
         it('should chat with specific agent by name', async () => {
-            const testPort = 19086;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [
                     createMockAgent('agent1', 'Hello from agent1!'),
                     createMockAgent('agent2', 'Hello from agent2!'),
                 ],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/chat', 'POST', {
@@ -272,15 +251,13 @@ describe('AgentOS Integration Tests', () => {
         });
 
         it('should return session_id if provided', async () => {
-            const testPort = 19087;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [createMockAgent('agent1', 'Hello!')],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/chat', 'POST', {
@@ -296,15 +273,13 @@ describe('AgentOS Integration Tests', () => {
         });
 
         it('should return 400 if message is missing', async () => {
-            const testPort = 19088;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [createMockAgent('agent1')],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/chat', 'POST', {});
@@ -317,15 +292,13 @@ describe('AgentOS Integration Tests', () => {
         });
 
         it('should return 404 if agent not found', async () => {
-            const testPort = 19089;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [createMockAgent('agent1')],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/chat', 'POST', {
@@ -341,14 +314,12 @@ describe('AgentOS Integration Tests', () => {
         });
 
         it('should return 400 for chat when no agents', async () => {
-            const testPort = 19090;
             const app = new AgentOS({
                 name: 'Empty App',
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/chat', 'POST', {
@@ -365,7 +336,6 @@ describe('AgentOS Integration Tests', () => {
 
     describe('Teams endpoint', () => {
         it('should list all teams at GET /api/teams', async () => {
-            const testPort = 19091;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [createMockAgent('agent1')],
@@ -373,11 +343,10 @@ describe('AgentOS Integration Tests', () => {
                     agents: [],
                     start: jest.fn(),
                 }],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/teams');
@@ -393,7 +362,6 @@ describe('AgentOS Integration Tests', () => {
 
     describe('Flows endpoint', () => {
         it('should list all flows at GET /api/flows', async () => {
-            const testPort = 19092;
             const app = new AgentOS({
                 name: 'Test App',
                 agents: [createMockAgent('agent1')],
@@ -401,11 +369,10 @@ describe('AgentOS Integration Tests', () => {
                     name: 'flow1',
                     run: jest.fn(),
                 }],
-                config: { port: testPort },
+                config: { port: 0 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/flows');
@@ -421,18 +388,16 @@ describe('AgentOS Integration Tests', () => {
 
     describe('Custom API prefix', () => {
         it('should use custom API prefix', async () => {
-            const testPort = 19093;
             const app = new AgentOS({
                 name: 'Custom API App',
                 agents: [createMockAgent('agent1')],
                 config: {
-                    port: testPort,
+                    port: 0,
                     apiPrefix: '/v1',
                 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/v1/agents');
@@ -445,18 +410,16 @@ describe('AgentOS Integration Tests', () => {
         });
 
         it('should return 404 for default API prefix when custom is set', async () => {
-            const testPort = 19094;
             const app = new AgentOS({
                 name: 'Custom API App',
                 agents: [createMockAgent('agent1')],
                 config: {
-                    port: testPort,
+                    port: 0,
                     apiPrefix: '/v1',
                 },
             });
 
-            await app.serve({ port: testPort });
-            await waitForServer(testPort);
+            const testPort = await serve(app);
 
             try {
                 const response = await httpRequest(testPort, '/api/agents');

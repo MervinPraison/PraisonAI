@@ -12,6 +12,7 @@ import {
   parseA2uiResponse,
   getSchemaManager,
   generateA2uiSystemPrompt,
+  sendA2uiMessages,
   type A2UIAdapter,
 } from '../../../src/ui/a2ui';
 
@@ -49,16 +50,12 @@ describe('A2UI facade', () => {
     expect(A2UI_MIME_TYPE).toBe('application/json+a2ui');
   });
 
-  it('every method throws a clear "no A2UI adapter installed" error without an adapter', () => {
+  it('every method that needs the SDK says so without an adapter', () => {
     expect(A2UI.hasAdapter()).toBe(false);
     const calls: Array<() => unknown> = [
-      () => A2UI.createPart({}),
-      () => A2UI.isPart({}),
       () => A2UI.parseResponse('x'),
       () => A2UI.schemaManager(),
       () => A2UI.systemPrompt('role'),
-      () => createA2uiPart({}),
-      () => isA2uiPart({}),
       () => parseA2uiResponse('x'),
       () => getSchemaManager(),
       () => generateA2uiSystemPrompt('role'),
@@ -67,7 +64,7 @@ describe('A2UI facade', () => {
       expect(call).toThrow(A2UINotInstalledError);
       expect(call).toThrow('no A2UI adapter installed');
     }
-    expect(() => A2UI.createPart({})).toThrow('A2UI.createPart');
+    expect(() => A2UI.systemPrompt('role')).toThrow('npm install @a2ui/agent @a2ui/web_core');
   });
 
   it('delegates to the installed adapter and applies the Python defaults', () => {
@@ -104,6 +101,39 @@ describe('A2UI facade', () => {
   it('control: removing the adapter restores the throwing behaviour', () => {
     A2UI.useAdapter(recordingAdapter().adapter);
     A2UI.useAdapter(null);
-    expect(() => A2UI.isPart({})).toThrow(A2UINotInstalledError);
+    expect(() => A2UI.parseResponse('x')).toThrow(A2UINotInstalledError);
+  });
+
+  it('makes and recognises parts without any package', () => {
+    const part = createA2uiPart({ messages: [] });
+    expect(part).toEqual({ data: { messages: [] }, metadata: { mimeType: A2UI_MIME_TYPE } });
+    expect([isA2uiPart(part), A2UI.isPart({ text: 'x' }), A2UI.isPart(null)]).toEqual([true, false, false]);
+  });
+
+  it('load() names the packages to install, and keeps an adapter that is there', async () => {
+    await expect(A2UI.load()).rejects.toThrow('npm install @a2ui/agent @a2ui/web_core');
+    const { adapter } = recordingAdapter();
+    A2UI.useAdapter(adapter);
+    await A2UI.load();
+    expect(A2UI.systemPrompt('r')).toBe('PROMPT');
+  });
+});
+
+describe('sendA2uiMessages', () => {
+  const messages = [{ version: 'v0.9', createSurface: { surfaceId: 's' } }];
+
+  it.each([
+    ['a list', messages],
+    ['JSON text', JSON.stringify(messages)],
+  ])('takes %s', async (_name, input) => {
+    expect(await sendA2uiMessages.execute({ messages: input })).toEqual({
+      mime_type: A2UI_MIME_TYPE, messages, a2ui_part: { messages },
+    });
+  });
+
+  it('refuses anything else', async () => {
+    for (const input of ['[{', [1], 7]) {
+      await expect((async () => sendA2uiMessages.execute({ messages: input }))()).rejects.toThrow('Invalid arguments');
+    }
   });
 });

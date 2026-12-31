@@ -10,7 +10,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier
+from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -216,6 +216,7 @@ class SingleStoreVectorKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents using vector search."""
+        refuse_filters(filters, "SingleStore", "search")
         validate_identifier(collection, name="collection name")
         self._init_client()
         
@@ -323,18 +324,18 @@ class SingleStoreVectorKnowledgeStore(KnowledgeStore):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
-        """Delete documents."""
+        """Delete documents by IDs. Filter-based deletion is not supported."""
+        refuse_filters(filters, "SingleStore", "delete")
         validate_identifier(collection, name="collection name")
+        if not ids:
+            return 0
         self._init_client()
         
         table_name = f"{self.table_prefix}{collection}"
         
         with self._conn.cursor() as cur:
-            if ids:
-                placeholders = ','.join(['%s'] * len(ids))
-                cur.execute(f"DELETE FROM {table_name} WHERE id IN ({placeholders})", ids)
-            else:
-                cur.execute(f"DELETE FROM {table_name}")
+            placeholders = ','.join(['%s'] * len(ids))
+            cur.execute(f"DELETE FROM {table_name} WHERE id IN ({placeholders})", ids)
             return cur.rowcount
     
     def count(self, collection: str) -> int:

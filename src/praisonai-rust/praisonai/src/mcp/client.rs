@@ -50,6 +50,7 @@ impl fmt::Debug for Link {
 
 impl Link {
     async fn open(config: MCPConfig) -> Result<Self> {
+        config.transport.warn_about_ignored_settings();
         let session = Session::open(&config)
             .await
             .map_err(|e| in_server(&config, e))?;

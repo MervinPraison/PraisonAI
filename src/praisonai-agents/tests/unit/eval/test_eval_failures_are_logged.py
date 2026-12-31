@@ -6,41 +6,18 @@ runs, but it may share history or write to the caller's stores, so the failure
 must be visible at debug level.
 """
 
-import ast
 import logging
-from pathlib import Path
 
-import praisonaiagents
 from praisonaiagents.eval import evalport, trials
+from tests.source_scan import silent_handlers
 
-EVAL_DIR = Path(praisonaiagents.__file__).parent / "eval"
 
 # (file, function) pairs allowed to keep a silent ``except Exception: pass``.
 KEPT_SILENT = set()
 
 
-def _silent_broad_handlers():
-    found = set()
-    for path in sorted(EVAL_DIR.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for func in ast.walk(tree):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for node in ast.walk(func):
-                if not (isinstance(node, ast.ExceptHandler) and len(node.body) == 1
-                        and isinstance(node.body[0], ast.Pass)):
-                    continue
-                t = node.type
-                names = ([t.id] if isinstance(t, ast.Name)
-                         else [e.id for e in t.elts if isinstance(e, ast.Name)]
-                         if isinstance(t, ast.Tuple) else [])
-                if t is None or {"Exception", "BaseException"} & set(names):
-                    found.add((path.relative_to(EVAL_DIR).as_posix(), func.name))
-    return found
-
-
 def test_only_known_silent_handlers_remain():
-    assert _silent_broad_handlers() == KEPT_SILENT
+    assert {(file, function) for file, function, _ in silent_handlers("eval")} == KEPT_SILENT
 
 
 class _LockedAgent:

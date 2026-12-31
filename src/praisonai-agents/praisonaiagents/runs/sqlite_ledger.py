@@ -15,13 +15,13 @@ class only owns durable persistence and orphan reconciliation.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import threading
 import time
 from typing import List, Optional
 
 from .._logging import get_logger
+from ..storage.sqlite import dump_json, open_run_db
 from .protocols import ACTIVE_STATUSES, RunLedgerProtocol, RunRecord, RunStatus
 
 logger = get_logger(__name__)
@@ -53,19 +53,6 @@ _MIGRATIONS = (
 )
 
 
-def _dump_metadata(metadata: object) -> str:
-    """Serialise metadata to JSON, never failing on non-JSON-native values.
-
-    ``RunRecord.metadata`` is typed ``Dict[str, Any]``; callers may attach a
-    ``datetime``, ``set``, ``bytes`` or custom object. Falling back to ``str``
-    keeps the run in the durable ledger instead of raising before insert.
-    """
-    try:
-        return json.dumps(metadata)
-    except (TypeError, ValueError):
-        return json.dumps(metadata, default=str)
-
-
 class SQLiteRunLedger(RunLedgerProtocol):
     """Durable, restart-safe run ledger backed by SQLite.
 
@@ -75,35 +62,9 @@ class SQLiteRunLedger(RunLedgerProtocol):
     """
 
     def __init__(self, db_path: Optional[str] = None) -> None:
-        if db_path is None:
-            from ..paths import get_runs_dir
-
-            runs_dir = get_runs_dir()
-            os.makedirs(runs_dir, exist_ok=True)
-            db_path = str(runs_dir / "ledger.db")
-        elif db_path != ":memory:":
-            parent = os.path.dirname(db_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-
-        self._db_path = db_path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            db_path, check_same_thread=False, isolation_level=None
-        )
-        self._conn.row_factory = sqlite3.Row
+        self._db_path, self._conn = open_run_db(db_path, "ledger.db")
         with self._lock:
-            # Wait (instead of failing fast) when another process/connection
-            # holds a write lock; overlapping gateway processes share one file.
-            self._conn.execute("PRAGMA busy_timeout = 5000")
-            # WAL lets readers and a writer proceed concurrently and improves
-            # crash durability. Skip for in-memory DBs where it is a no-op.
-            if db_path != ":memory:":
-                try:
-                    self._conn.execute("PRAGMA journal_mode = WAL")
-                    self._conn.execute("PRAGMA synchronous = NORMAL")
-                except sqlite3.OperationalError:  # pragma: no cover - defensive
-                    pass
             self._conn.executescript(_SCHEMA)
             # Bring an older ledger.db up to the current schema. Each migration
             # is additive and idempotent: re-adding an existing column raises
@@ -153,7 +114,7 @@ class SQLiteRunLedger(RunLedgerProtocol):
                     data["terminal_outcome"],
                     data["created_at"],
                     data["updated_at"],
-                    _dump_metadata(data["metadata"]),
+                    dump_json(data["metadata"]),
                     1 if data["delivered"] else 0,
                 ),
             )

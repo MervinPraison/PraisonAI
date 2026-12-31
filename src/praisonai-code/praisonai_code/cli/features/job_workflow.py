@@ -26,11 +26,67 @@ import operator
 import os
 import re
 import shlex
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+
+_CONDITION_OPERATORS = {
+    ast.Add: operator.add, ast.Sub: operator.sub,
+    ast.Mult: operator.mul, ast.Div: operator.truediv,
+    ast.Mod: operator.mod, ast.Pow: operator.pow,
+    ast.Eq: operator.eq, ast.NotEq: operator.ne,
+    ast.Lt: operator.lt, ast.LtE: operator.le,
+    ast.Gt: operator.gt, ast.GtE: operator.ge,
+    ast.Is: operator.is_, ast.IsNot: operator.is_not,
+    ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
+    ast.Not: operator.not_,
+}
+_CONDITION_NODES = (
+    ast.Constant, ast.Name, ast.Attribute, ast.BinOp, ast.UnaryOp, ast.Compare,
+    ast.BoolOp, ast.Load, ast.And, ast.Or, *_CONDITION_OPERATORS,
+)
+
+
+def _parse_step_condition(condition: str) -> ast.Expression:
+    condition = condition.strip()
+    if condition.startswith("{{") and condition.endswith("}}"):
+        condition = condition[2:-2].strip()
+    return ast.parse(condition, mode="eval")
+
+
+def _check_auto_approve(target: Any) -> None:
+    """Raise ValueError unless ``auto_approve`` of an approve step is true, false or one variable."""
+    value = target.get("auto_approve") if isinstance(target, dict) else None
+    if value is None or isinstance(value, bool):
+        return
+    if not isinstance(value, str) or not re.fullmatch(
+            r"true|false||\{\{\s*flags\.\w+\s*\}\}|\$\{\{\s*env\.\w+\s*\}\}", value.strip(), re.I):
+        raise ValueError(
+            "auto_approve must be true, false, '{{ flags.NAME }}' or '${{ env.NAME }}'.")
+
+
+def _check_step_condition(step: Dict[str, Any]) -> None:
+    condition = step.get("if")
+    if condition is None or condition == "":
+        return
+    if not isinstance(condition, str):
+        raise ValueError("if condition must be a string.")
+    try:
+        tree = _parse_step_condition(condition)
+    except SyntaxError as exc:
+        raise ValueError("invalid if condition syntax.") from exc
+    for node in ast.walk(tree.body):
+        if not isinstance(node, _CONDITION_NODES):
+            raise ValueError("unsupported if condition expression.")
+        if isinstance(node, ast.Name) and node.id not in ("flags", "env"):
+            raise ValueError(f"unknown if condition name {node.id!r}.")
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith("__"):
+                raise ValueError("unsupported if condition attribute.")
+            if isinstance(node.value, ast.Name) and node.value.id == "env":
+                raise ValueError("use membership to check if an environment variable is set.")
 
 
 class JobWorkflowExecutor:
@@ -95,6 +151,10 @@ class JobWorkflowExecutor:
             ))
             return {"ok": False, "error": "Job workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true or use --dry-run"}
         
+        from .hybrid_workflow import _validate_job_workflow_steps
+
+        _validate_job_workflow_steps(self._data, self._file_path, job=self)
+
         flags = self._parse_flags(args)
 
         # Header
@@ -118,9 +178,17 @@ class JobWorkflowExecutor:
 
             # Conditional: if
             condition = step.get("if")
-            if condition and not self._eval_condition(condition, flags):
-                console.print(f"  [dim]⊘ {step_name} — skipped (condition false)[/dim]")
-                results.append({"name": step_name, "status": "skipped"})
+            try:
+                if condition and not self._eval_condition(condition, flags, strict=True):
+                    console.print(f"  [dim]⊘ {step_name} — skipped (condition false)[/dim]")
+                    results.append({"name": step_name, "status": "skipped"})
+                    continue
+            except ValueError as exc:
+                console.print(f"  [red]✗ {step_name}: {exc}[/red]")
+                results.append({"name": step_name, "status": "error", "error": str(exc)})
+                failed = True
+                if not step.get("continue_on_error", False):
+                    break
                 continue
 
             # Detect step type
@@ -179,12 +247,12 @@ class JobWorkflowExecutor:
             })
 
             # Stop on failure unless continue_on_error
-            if failed and not step.get("continue_on_error", False):
+            if not result["ok"] and not step.get("continue_on_error", False):
                 break
 
         # Summary
         console.print()
-        if dry_run:
+        if dry_run and not failed:
             console.print(f"[yellow]⚡ Dry run complete — {len(results)} steps planned[/yellow]")
         elif failed:
             console.print("[red]✗ Workflow failed[/red]")
@@ -261,15 +329,7 @@ class JobWorkflowExecutor:
                 return {"ok": False, "error": "Empty command after parsing"}
         except ValueError as e:
             return {"ok": False, "error": f"Invalid command syntax: {str(e)}"}
-        result = subprocess.run(
-            args, shell=False, cwd=cwd, env=env,
-            capture_output=True, text=True,
-            timeout=step.get("timeout", 300),
-        )
-        if result.returncode != 0:
-            error = result.stderr.strip() or result.stdout.strip() or f"Exit code {result.returncode}"
-            return {"ok": False, "error": error, "returncode": result.returncode}
-        return {"ok": True, "output": result.stdout.strip()}
+        return self._run_process(args, cwd, env, step)
 
     def _exec_python_script(self, script_path: str, step: Dict) -> Dict:
         """Execute a Python script file."""
@@ -283,11 +343,14 @@ class JobWorkflowExecutor:
         cmd = [sys.executable, str(resolved)] + args_list
 
         env = self._build_env(step)
-        result = subprocess.run(
-            cmd, cwd=self._cwd, env=env,
-            capture_output=True, text=True,
-            timeout=step.get("timeout", 300),
-        )
+        return self._run_process(cmd, self._cwd, env, step)
+
+    @staticmethod
+    def _run_process(args: List[str], cwd: str, env: Dict, step: Dict) -> Dict:
+        """Run a command; past the step's timeout, end it with everything it has started."""
+        from praisonaiagents.utils.process import run_command
+
+        result = run_command(args, cwd=cwd, env=env, timeout=step.get("timeout", 300))
         if result.returncode != 0:
             error = result.stderr.strip() or result.stdout.strip() or f"Exit code {result.returncode}"
             return {"ok": False, "error": error, "returncode": result.returncode}
@@ -560,6 +623,8 @@ class JobWorkflowExecutor:
                 tools=tools,
                 llm=model,
             )
+            from ._approval_bridge import attach_file_permissions
+            attach_file_permissions(agent, agent_config, self._data)
             
             # Get prompt - use prompt field, or instructions, or goal
             prompt = agent_config.get("prompt", agent_config.get("goal", instructions))
@@ -677,7 +742,8 @@ class JobWorkflowExecutor:
         
         description = approve_config.get("description", step.get("name", "Workflow step"))
         risk_level = approve_config.get("risk_level", "medium")
-        auto_approve = approve_config.get("auto_approve", False)
+        # A variable approves only when it is filled in with "true"; otherwise a person is asked.
+        auto_approve = str(self._resolve_vars(approve_config.get("auto_approve"), flags)).strip().lower() == "true"
         
         # Build context from previous step results if available
         context = {
@@ -860,42 +926,19 @@ class JobWorkflowExecutor:
     # Condition evaluation
     # ------------------------------------------------------------------
 
-    def _eval_condition(self, condition: str, flags: Dict) -> bool:
-        """Evaluate a simple condition expression safely using AST evaluation."""
-        # Strip {{ }} if present
-        condition = condition.strip()
-        if condition.startswith("{{") and condition.endswith("}}"):
-            condition = condition[2:-2].strip()
-
-        # Parse and validate AST - only allow safe node types
-        try:
-            tree = ast.parse(condition, mode='eval')
-        except SyntaxError:
-            return False
-
-        # Build evaluation context
+    def _eval_condition(self, condition: str, flags: Dict, *, strict: bool = False) -> bool:
+        """Evaluate the condition with the current flags and environment."""
         context = {"flags": type("Flags", (), flags)(), "env": os.environ}
-        
         try:
+            tree = _parse_step_condition(condition)
             return bool(self._safe_eval_ast(tree.body, context))
-        except Exception:
+        except Exception as exc:
+            if strict:
+                raise ValueError("if condition could not be evaluated.") from exc
             return False
-    
+
     def _safe_eval_ast(self, node, context):
         """Safely evaluate AST node without using eval()."""
-        # Map of safe binary/unary/comparison operations
-        ops = {
-            ast.Add: operator.add, ast.Sub: operator.sub,
-            ast.Mult: operator.mul, ast.Div: operator.truediv,
-            ast.Mod: operator.mod, ast.Pow: operator.pow,
-            ast.Eq: operator.eq, ast.NotEq: operator.ne,
-            ast.Lt: operator.lt, ast.LtE: operator.le,
-            ast.Gt: operator.gt, ast.GtE: operator.ge,
-            ast.Is: operator.is_, ast.IsNot: operator.is_not,
-            ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
-            ast.Not: operator.not_,
-        }
-        
         if isinstance(node, ast.Constant):
             return node.value
         elif isinstance(node, ast.Name):
@@ -910,15 +953,15 @@ class JobWorkflowExecutor:
         elif isinstance(node, ast.BinOp):
             left = self._safe_eval_ast(node.left, context)
             right = self._safe_eval_ast(node.right, context)
-            return ops[type(node.op)](left, right)
+            return _CONDITION_OPERATORS[type(node.op)](left, right)
         elif isinstance(node, ast.UnaryOp):
             operand = self._safe_eval_ast(node.operand, context)
-            return ops[type(node.op)](operand)
+            return _CONDITION_OPERATORS[type(node.op)](operand)
         elif isinstance(node, ast.Compare):
             left = self._safe_eval_ast(node.left, context)
             for op, comparator in zip(node.ops, node.comparators):
                 right = self._safe_eval_ast(comparator, context)
-                if not ops[type(op)](left, right):
+                if not _CONDITION_OPERATORS[type(op)](left, right):
                     return False
                 left = right
             return True

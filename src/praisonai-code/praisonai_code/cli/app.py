@@ -173,6 +173,8 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "checkpoint": (".commands.checkpoint", "app", "File-level checkpoint management (save/restore/diff)"),
     "profile": ("praisonai.cli.commands.profile", "app", "Performance profiling and diagnostics"),
     "benchmark": (".commands.benchmark", "app", "Comprehensive performance benchmarking"),
+    "perf": (".commands.perf", "app", "Check import time and memory of praisonaiagents"),
+    "lite": (".commands.lite", "app", "Small agent without heavy dependencies"),
     "paths": (".commands.paths", "app", "Storage path inspection and migration"),
     
     # Terminal-native commands
@@ -248,6 +250,18 @@ _LAZY_COMMANDS: Dict[str, Tuple[str, str, str]] = {
     "port": (".commands.port", "app", "Manage port usage and resolve conflicts"),
     "up": (".commands.up", "app", "Start unified PraisonAI stack (Langfuse + Langflow)"),
 }
+
+# Commands that never build an agent skip loading the permission rules, which may
+# fetch a managed config. ``run`` loads them itself, with its flags on top.
+_SKIP_PERMISSION_RULES = frozenset({
+    "auth", "backends", "completion", "config", "models", "paths", "port",
+    "run", "traces", "uninstall", "upgrade", "usage", "version",
+})
+
+# Commands that call a model and read the ``.env`` of the working directory before
+# they look for a key (``None``: plain ``praisonai``). Commands left out read it
+# themselves (``run``, after its own flags) or must not: ``gateway`` lets ``~/.praisonai/.env`` win over it.
+_PROJECT_ENV_COMMANDS = frozenset({None, "chat", "code", "loop", "tracker", "eval", "research", "schedule"})
 
 # C9: Bot/channel commands implemented in ``praisonai_bot.cli.commands.*``.
 # Their ``_LAZY_COMMANDS`` entries point there; ``get_command()`` serves them only
@@ -737,7 +751,8 @@ class LazyCommandGroup(TyperGroup):
         import yaml
         
         try:
-            with open(config_path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(config_path) as f:
                 config_data = yaml.safe_load(f)
         except Exception as e:
             console.print(f"[red]Error loading config: {e}[/red]")
@@ -756,6 +771,7 @@ class LazyCommandGroup(TyperGroup):
         if agents_config:
             try:
                 from praisonaiagents import Agent
+                from .features._approval_bridge import attach_file_permissions
                 
                 for agent_data in agents_config:
                     if isinstance(agent_data, dict):
@@ -765,6 +781,7 @@ class LazyCommandGroup(TyperGroup):
                             instructions=agent_data.get('instructions', agent_data.get('goal', '')),
                             llm=agent_data.get('llm'),
                         )
+                        attach_file_permissions(agent, agent_data, config_data)
                         agents.append(agent)
                         console.print(f"[green]✓ Loaded agent: {agent.name}[/green]")
             except Exception as e:
@@ -907,6 +924,15 @@ def main_callback(
                 "Choose one of: langfuse, langextract."
             )
     
+    # Config ``permissions`` hold for every agent this command builds.
+    if ctx.invoked_subcommand not in _SKIP_PERMISSION_RULES:
+        from .features._approval_bridge import apply_user_permissions
+        apply_user_permissions(ctx=ctx)
+
+    if ctx.invoked_subcommand in _PROJECT_ENV_COMMANDS:
+        from .legacy.env_security import load_env_after_rules
+        load_env_after_rules()
+
     # Determine output mode
     if state.quiet:
         mode = OutputMode.QUIET
@@ -951,8 +977,9 @@ def main_callback(
             if hint:
                 typer.echo(hint, err=True)
             # Warm the cache in a detached child for the next invocation. Never
-            # performs network I/O here and never blocks or raises.
-            maybe_schedule_update_check()
+            # performs network I/O here and never blocks or raises. At the end,
+            # because a command may load a .env that sets the opt-out.
+            ctx.call_on_close(maybe_schedule_update_check)
         except Exception:
             pass
 

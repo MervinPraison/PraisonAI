@@ -11,6 +11,8 @@
 
 import { describe, it, expect, jest } from '@jest/globals';
 import { Handoff, ContextPolicy, type HandoffContext } from '../../../src/agent/handoff';
+import { fitToTokenBudget } from '../../../src/agent/handoff-context';
+import { estimateMessagesTokens } from '../../../src/context/policy';
 
 process.env.PRAISONAI_PARITY_SILENT = '1';
 
@@ -199,6 +201,25 @@ describe('Handoff context policy (Python parity)', () => {
         preserveSystem: false,
       }).execute(ctx({ messages }));
       expect(dropped.context.messages.map((m: any) => m.content[0])).toEqual(['b']);
+    });
+
+    it('reads only the messages it keeps, however many are dropped', async () => {
+      let reads = 0;
+      const messages = Array.from({ length: 500 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user',
+        get content() { reads++; return `m${i} ${'x'.repeat(200)}`; },
+      }));
+      const kept = fitToTokenBudget(messages, 1000, true);
+
+      expect(kept.length).toBeGreaterThan(5);
+      expect(kept).toEqual(messages.slice(-kept.length));
+      expect(estimateMessagesTokens(kept)).toBeLessThanOrEqual(1000);
+      expect(estimateMessagesTokens(messages.slice(-kept.length - 1))).toBeGreaterThan(1000);
+
+      reads = 0;
+      fitToTokenBudget(messages, 1000, true);
+      // Estimating the rest again after every drop read them 125,000 times.
+      expect(reads).toBeLessThan(100);
     });
 
     it('is disabled by a non-positive budget', async () => {

@@ -85,7 +85,7 @@ describe('secondary runtime defaults use FALLBACK_DEFAULT_MODEL (gpt-6-luna)', (
     const agents = (parser as any).convertRolesToAgents({
       writer: { role: 'Writer', goal: 'Write', llm: { temperature: 0.2 } },
     });
-    expect(agents.writer.llm).toBe('gpt-6-luna');
+    expect(agents.writer.llm).toEqual({ model: 'gpt-6-luna', temperature: 0.2 });
   });
 
   it('config get_default and getDefaultProvider default to gpt-6-luna', () => {
@@ -106,16 +106,19 @@ describe('secondary runtime defaults use FALLBACK_DEFAULT_MODEL (gpt-6-luna)', (
   });
 });
 
-describe('transcription defaults migrate whisper-1 -> gpt-transcribe while keeping tts-1 and whisper-1 metadata', () => {
+describe('transcription defaults migrate whisper-1 -> gpt-transcribe and tts-1 -> gpt-audio-1.5 while keeping the metadata of the old models', () => {
   const originalFetch = global.fetch;
   const savedApiKey = process.env.OPENAI_API_KEY;
+  const savedBaseURL = process.env.OPENAI_BASE_URL;
 
   beforeEach(() => {
     process.env.OPENAI_API_KEY = 'test-key';
+    delete process.env.OPENAI_BASE_URL;
   });
 
   afterEach(() => {
     global.fetch = originalFetch;
+    if (savedBaseURL !== undefined) process.env.OPENAI_BASE_URL = savedBaseURL;
     if (savedApiKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = savedApiKey;
   });
@@ -145,14 +148,17 @@ describe('transcription defaults migrate whisper-1 -> gpt-transcribe while keepi
     expect(capturedFormData?.get('model')).toBe('gpt-transcribe');
   });
 
-  it('OpenAIVoiceProvider.listen defaults to gpt-transcribe while speak keeps tts-1', async () => {
+  it('OpenAIVoiceProvider.listen defaults to gpt-transcribe and speak to gpt-audio-1.5', async () => {
     const calls: Array<{ url: string; body: any }> = [];
     global.fetch = jest.fn(async (url: any, init?: any) => {
       calls.push({ url: String(url), body: init?.body });
       if (String(url).includes('/audio/transcriptions')) {
         return { ok: true, json: async () => ({ text: 'transcribed' }) } as any;
       }
-      return { ok: true, arrayBuffer: async () => new ArrayBuffer(4) } as any;
+      return {
+        ok: true,
+        json: async () => ({ choices: [{ finish_reason: 'stop', message: { audio: { data: 'AAAA', transcript: 'hello' } } }] }),
+      } as any;
     }) as any;
 
     const voice = new OpenAIVoiceProvider({ apiKey: 'test-key' });
@@ -161,7 +167,8 @@ describe('transcription defaults migrate whisper-1 -> gpt-transcribe while keepi
     expect((calls[0].body as FormData).get('model')).toBe('gpt-transcribe');
 
     await voice.speak('hello');
-    expect(JSON.parse(calls[1].body).model).toBe('tts-1');
+    expect(calls[1].url).toBe('https://api.openai.com/v1/chat/completions');
+    expect(JSON.parse(calls[1].body).model).toBe('gpt-audio-1.5');
   });
 
   it.each([
@@ -184,8 +191,17 @@ describe('transcription defaults migrate whisper-1 -> gpt-transcribe while keepi
     }
   });
 
-  it('AudioAgent preserves tts-1 default for OpenAI speech', () => {
-    const audioAgent = new AudioAgent({ provider: 'openai' });
-    expect((audioAgent as any).config.model).toBe('tts-1');
+  it('AudioAgent defaults to gpt-audio-1.5, and to tts-1 on another server', () => {
+    const saved = process.env.OPENAI_BASE_URL;
+    const model = () => (new AudioAgent({ provider: 'openai' }) as any).config.model;
+    try {
+      delete process.env.OPENAI_BASE_URL;
+      expect(model()).toBe('gpt-audio-1.5');
+      process.env.OPENAI_BASE_URL = 'http://127.0.0.1:8880/v1';
+      expect(model()).toBe('tts-1');
+    } finally {
+      if (saved === undefined) delete process.env.OPENAI_BASE_URL;
+      else process.env.OPENAI_BASE_URL = saved;
+    }
   });
 });

@@ -14,7 +14,10 @@ def get_gateway_base_url() -> str:
     """Get the gateway base URL from environment or default."""
     host = os.environ.get("GATEWAY_HOST", "127.0.0.1")
     port = os.environ.get("GATEWAY_PORT", "8765")
-    return f"http://{host}:{port}"
+    from praisonai_bot.gateway.port_utils import local_endpoint
+
+    scheme, _ = local_endpoint(host, int(port) if port.isdigit() else 0)
+    return f"{scheme}://{host}:{port}"
 
 
 def mint_fresh_link(ttl: int = 600) -> str:

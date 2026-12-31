@@ -48,11 +48,11 @@ export interface ToolLimits {
  * Redaction hooks for sensitive data
  */
 export interface RedactionHooks {
-  /** Redact input before tool execution */
+  /** The tool gets what this returns in place of its input. Without it the input stays as it is. */
   redactInput?: (input: unknown) => unknown;
-  /** Redact output after tool execution */
+  /** Used on the result in place of the patterns */
   redactOutput?: (output: unknown) => unknown;
-  /** Patterns to redact (regex strings) */
+  /** More patterns to redact in the result (regex strings) */
   patterns?: string[];
 }
 
@@ -106,6 +106,8 @@ export interface ToolMetadata {
   requiredEnv: string[];
   /** Optional environment variables */
   optionalEnv: string[];
+  /** Sets of variables that each sign in. One of the sets has to be complete. */
+  loginEnv?: string[][];
   /** Install commands for package managers */
   install: InstallHints;
   /** Documentation slug (relative path in docs) */
@@ -114,8 +116,17 @@ export interface ToolMetadata {
   capabilities: ToolCapabilities;
   /** NPM package name */
   packageName: string;
+  /** `false`: the tool works without `packageName`. */
+  needsPackage?: boolean;
   /** Version constraint (semver) */
   versionConstraint?: string;
+}
+
+/** The variables that a tool still needs. A login that can be done in several ways is one entry with all of them. */
+export function missingEnv({ requiredEnv, loginEnv }: ToolMetadata, env: NodeJS.ProcessEnv = process.env): string[] {
+  const missing = requiredEnv.filter((name) => !env[name]);
+  const signedIn = !loginEnv || loginEnv.some((names) => names.every((name) => env[name]));
+  return signedIn ? missing : [...missing, loginEnv.map((names) => names.join(' + ')).join(' or ')];
 }
 
 /**
@@ -149,8 +160,12 @@ export interface PraisonTool<TInput = unknown, TOutput = unknown> {
   description: string;
   /** JSON Schema for parameters */
   parameters: ToolParameterSchema;
+  /** `false`: an Agent never runs this tool together with another call of the same round. */
+  parallel?: boolean;
   /** Execute the tool */
   execute: (input: TInput, context?: ToolExecutionContext) => Promise<TOutput>;
+  /** End what the tool keeps open between calls, such as a browser. An Agent does not call it, the command line does. */
+  close?: () => Promise<void>;
 }
 
 /**
@@ -180,7 +195,8 @@ export interface ToolParameterProperty {
 export type ToolMiddleware = (
   input: unknown,
   context: ToolExecutionContext,
-  next: () => Promise<unknown>
+  /** Runs the rest of the pipeline and the tool; an argument replaces the input. */
+  next: (input?: unknown) => Promise<unknown>
 ) => Promise<unknown>;
 
 /**
@@ -315,6 +331,8 @@ export class BudgetExceededError extends PraisonAIError {
   readonly totalCost: number | null;
   /** Legacy alias of `limit`. */
   readonly maxBudget: number | null;
+  /** The answer that was paid for with the call that reached the budget, if there was one. */
+  declare readonly partialText?: string;
 
   constructor(message: string, options?: BudgetExceededErrorOptions);
   /** Legacy cost-based form: `(agentName, totalCost, maxBudget)`. */

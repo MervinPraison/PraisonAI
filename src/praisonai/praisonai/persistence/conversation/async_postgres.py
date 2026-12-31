@@ -13,6 +13,8 @@ import time
 from typing import List, Optional
 
 from .base import AsyncConversationStore, ConversationSession, ConversationMessage, validate_identifier
+from ._ops import created_meanwhile
+from ._rows import message_from_row, session_from_row
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
         password: str = "",
         table_prefix: str = "praison_",
         pool_size: int = 10,
+        auto_create_tables: bool = True,
     ):
         """
         Initialize async PostgreSQL store.
@@ -53,6 +56,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
             password: Database password
             table_prefix: Prefix for table names
             pool_size: Connection pool size
+            auto_create_tables: Create tables if they don't exist
         """
         self.url = url
         self.host = host
@@ -63,6 +67,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
         validate_identifier(table_prefix, "table_prefix")
         self.table_prefix = table_prefix
         self.pool_size = pool_size
+        self.auto_create_tables = auto_create_tables
         self._pool = None
         self._initialized = False
         self._init_lock = None
@@ -100,8 +105,19 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                     max_size=self.pool_size
                 )
             
-            await self._create_tables()
+            if self.auto_create_tables:
+                await self._create_tables()
             self._initialized = True
+    
+    @staticmethod
+    async def _create(conn, statement: str) -> None:
+        """Run a ``CREATE ... IF NOT EXISTS``, also when another process does the same."""
+        try:
+            await conn.execute(statement)
+        except Exception as e:
+            if not created_meanwhile(e):
+                raise
+            await conn.execute(statement)
     
     async def _create_tables(self):
         """Create required tables if they don't exist."""
@@ -109,7 +125,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
         messages_table = f"{self.table_prefix}messages"
         
         async with self._pool.acquire() as conn:
-            await conn.execute(f"""
+            await self._create(conn, f"""
                 CREATE TABLE IF NOT EXISTS {sessions_table} (
                     session_id VARCHAR(255) PRIMARY KEY,
                     user_id VARCHAR(255),
@@ -122,7 +138,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 )
             """)
             
-            await conn.execute(f"""
+            await self._create(conn, f"""
                 CREATE TABLE IF NOT EXISTS {messages_table} (
                     id VARCHAR(255) PRIMARY KEY,
                     session_id VARCHAR(255) REFERENCES {sessions_table}(session_id) ON DELETE CASCADE,
@@ -135,10 +151,27 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 )
             """)
             
-            await conn.execute(f"""
+            await self._create(conn, f"""
                 CREATE INDEX IF NOT EXISTS idx_{messages_table}_session 
                 ON {messages_table}(session_id)
             """)
+            
+            # The sync Postgres store already uses idx_..._created for another
+            # column list, so the message order index has its own name.
+            for index, target in (
+                (f"idx_{sessions_table}_user", f"{sessions_table}(user_id)"),
+                (f"idx_{sessions_table}_agent", f"{sessions_table}(agent_id)"),
+                (f"idx_{sessions_table}_updated", f"{sessions_table}(updated_at DESC)"),
+                (f"idx_{messages_table}_session_created", f"{messages_table}(session_id, created_at)"),
+            ):
+                try:
+                    await conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {target}")
+                except Exception as e:
+                    if created_meanwhile(e):
+                        continue
+                    # An index only adds speed, so the store works without it.
+                    logger.warning("Index %s was not created: %s", index, e)
+                    break
     
     async def create_session(self, session: ConversationSession) -> ConversationSession:
         """Create a new session asynchronously."""
@@ -170,16 +203,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
             """, session_id)
         
         if row:
-            return ConversationSession(
-                session_id=row['session_id'],
-                user_id=row['user_id'],
-                agent_id=row['agent_id'],
-                name=row['name'],
-                state=json.loads(row['state']) if row['state'] else None,
-                metadata=json.loads(row['metadata']) if row['metadata'] else None,
-                created_at=row['created_at'],
-                updated_at=row['updated_at']
-            )
+            return session_from_row(row)
         return None
     
     
@@ -194,9 +218,9 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
         async with self._pool.acquire() as conn:
             await conn.execute(f"""
                 UPDATE {table} 
-                SET name = $2, state = $3, metadata = $4, updated_at = $5
+                SET user_id = $2, agent_id = $3, name = $4, state = $5, metadata = $6, updated_at = $7
                 WHERE session_id = $1
-            """, session.session_id, session.name,
+            """, session.session_id, session.user_id, session.agent_id, session.name,
                 json.dumps(session.state) if session.state else None,
                 json.dumps(session.metadata) if session.metadata else None,
                 session.updated_at)
@@ -254,19 +278,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 LIMIT ${param_idx} OFFSET ${param_idx + 1}
             """, *params)
         
-        return [
-            ConversationSession(
-                session_id=row['session_id'],
-                user_id=row['user_id'],
-                agent_id=row['agent_id'],
-                name=row['name'],
-                state=json.loads(row['state']) if row['state'] else None,
-                metadata=json.loads(row['metadata']) if row['metadata'] else None,
-                created_at=row['created_at'],
-                updated_at=row['updated_at']
-            )
-            for row in rows
-        ]
+        return [session_from_row(row) for row in rows]
     
     
     async def add_message(self, session_id: str, message: ConversationMessage) -> ConversationMessage:
@@ -327,19 +339,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 ORDER BY created_at ASC {limit_clause}
             """, *params)
         
-        return [
-            ConversationMessage(
-                id=row['id'],
-                session_id=row['session_id'],
-                role=row['role'],
-                content=row['content'],
-                tool_calls=json.loads(row['tool_calls']) if row['tool_calls'] else None,
-                tool_call_id=row['tool_call_id'],
-                metadata=json.loads(row['metadata']) if row['metadata'] else None,
-                created_at=row['created_at']
-            )
-            for row in rows
-        ]
+        return [message_from_row(row) for row in rows]
     
     
     async def delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:

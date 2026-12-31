@@ -51,9 +51,8 @@ from praisonaiagents.bots.protocols import HealthReason, HealthResult, evaluate_
 from ..gateway.supervisor import ChannelSupervisor
 from ..gateway.health_monitor import ChannelHealthMonitor, HealthMonitorConfig
 from .bot import Bot
-from .delivery import (
-    DeliveryRouter, SessionSource, _redact_outbound_text, detect_chat_type,
-)
+from ._redact import redact_outbound_text
+from .delivery import DeliveryRouter, SessionSource, detect_chat_type
 
 logger = logging.getLogger(__name__)
 _ScheduleFollowup = Callable[[], Awaitable[None]]
@@ -343,11 +342,14 @@ class BotOS:
 
     # ── Bot management ──────────────────────────────────────────────
 
-    def add_bot(self, bot: Bot) -> None:
+    def add_bot(self, bot: Bot, *, account: Optional[str] = None) -> None:
         """Register a Bot for orchestration.
 
         Args:
             bot: A Bot instance.
+            account: Optional account/channel label so multiple bots on the
+                same platform (e.g. ``work-bot``, ``personal-bot``) stay
+                independently addressable as ``<platform>/<account>`` (#7863).
         """
         # W1: propagate the BotOS-level resolver to bots that don't
         # already have one, so cross-platform unification works whether
@@ -357,15 +359,60 @@ class BotOS:
             and getattr(bot, "_identity_resolver", None) is None
         ):
             bot._identity_resolver = self._identity_resolver
-        self._bots[bot.platform] = bot
+        is_wrapper = isinstance(bot, Bot)
+        acct = (
+            account
+            or getattr(bot, "_routing_account", None)
+            or (getattr(bot, "_account", None) if is_wrapper else None)
+            or (getattr(bot, "account", None) if is_wrapper else None)
+        )
+        plat = str(bot.platform).lower()
+        if acct:
+            acct_str = str(acct).strip()
+            bot._routing_account = acct_str
+            if is_wrapper:
+                bot._account = acct_str
+            session = self._find_session_manager(bot)
+            if session is not None and hasattr(session, "_account"):
+                session._account = acct_str
+            self._bots[f"{plat}/{acct_str.lower()}"] = bot
+        else:
+            self._bots[plat] = bot
 
     def list_bots(self) -> List[str]:
-        """List platform names of all registered bots."""
+        """List platform (or platform/account) keys of all registered bots."""
         return list(self._bots.keys())
 
-    def get_bot(self, platform: str) -> Optional[Bot]:
-        """Get a registered bot by platform name."""
-        return self._bots.get(platform.lower())
+    def get_bot(
+        self, platform: str, *, account: Optional[str] = None
+    ) -> Optional[Bot]:
+        """Get a registered bot by platform and optional account name (#7863)."""
+        if "/" in platform and account is None:
+            plat, acct = platform.split("/", 1)
+            return self.get_bot(plat.strip(), account=acct.strip() or None)
+        plat = platform.lower()
+        if account:
+            acct_low = account.strip().lower()
+            bot = self._bots.get(f"{plat}/{acct_low}")
+            if bot is not None:
+                return bot
+            cand = self._bots.get(acct_low)
+            if cand is not None and str(getattr(cand, "platform", "")).lower() == plat:
+                return cand
+            return None
+        # The unnamed registration is the platform's default, so ``telegram:<chat>``
+        # keeps reaching it after a named account is added. Named accounts alone
+        # resolve only when there is exactly one.
+        direct = self._bots.get(plat)
+        if direct is not None:
+            return direct
+        matches = [
+            b for key, b in self._bots.items()
+            if key.startswith(f"{plat}/")
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        return None
 
     def _get_hook_runner(self) -> Any:
         """Resolve a HookRunner from the first registered bot's agent.
@@ -404,6 +451,9 @@ class BotOS:
             return
 
         self._is_running = True
+        from ._defaults import mark_served_to_others
+
+        mark_served_to_others()  # a due job may run before the first bot is up
         logger.info(f"BotOS starting {len(self._bots)} bot(s): {', '.join(self._bots.keys())}")
 
         # Fire GATEWAY_START lifecycle hook (no-op when no hooks registered)
@@ -547,10 +597,7 @@ class BotOS:
         now_wall = time.time()
         now_mono = time.monotonic()
         for bot in self._bots.values():
-            session = getattr(bot, "_session", None)
-            if session is None:
-                adapter = getattr(bot, "_adapter", None)
-                session = getattr(adapter, "_session", None)
+            session = self._find_session_manager(bot)
             if session is None:
                 continue
             active_runs = getattr(session, "_active_runs", None)
@@ -888,7 +935,9 @@ class BotOS:
         # Run the agent (restore any run-scoped model pin afterwards so it never
         # leaks into another, attended turn on the same shared agent instance).
         try:
-            result = await asyncio.to_thread(agent.chat, job.message)
+            from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
+
+            result = await ScheduledAgentExecutor._ask(agent, agent.chat, job.message, {})
         finally:
             if _restore_pin is not None:
                 _restore_pin()
@@ -908,11 +957,17 @@ class BotOS:
                 else:
                     source = delivery
                 if source.channel and source.channel_id:
+                    src_plat, src_parsed_acct = (
+                        source.channel.split("/", 1)
+                        if "/" in source.channel
+                        else (source.channel, None)
+                    )
                     origin = SessionSource(
-                        platform=source.channel,
+                        platform=src_plat.strip(),
                         channel_id=source.channel_id,
                         user_id=getattr(source, "user_id", None),
                         thread_id=getattr(source, "thread_id", None) or None,
+                        account=getattr(source, "account", None) or (src_parsed_acct.strip() if src_parsed_acct else None),
                     )
                     target = "origin"
 
@@ -968,7 +1023,7 @@ class BotOS:
                 key = principal
             else:
                 return  # A channel ID cannot identify the sender of a per-user reply.
-            await session._append_delivered_exchange(key, _redact_outbound_text(prompt, bot), result)
+            await session._append_delivered_exchange(key, redact_outbound_text(prompt, bot), result)
         except Exception:
             logger.warning("BotOS: scheduled delivery history update failed", exc_info=True)
 
@@ -1134,6 +1189,7 @@ class BotOS:
                     platform=platform,
                     channel_id=chat_id,
                     thread_id=origin.get("thread_id") or None,
+                    account=origin.get("account") or None,
                 )
 
             delivered = self._run_coroutine_sync(
@@ -1250,6 +1306,9 @@ class BotOS:
                 session = self._find_session_manager(bot)
                 if session is not None and hasattr(session, "_delivery_router"):
                     session._delivery_router = self._delivery_router
+                acct = getattr(bot, "_routing_account", None)
+                if acct and session is not None and hasattr(session, "_account"):
+                    session._account = acct
             except Exception as e:  # pragma: no cover — defensive
                 logger.debug(
                     "Failed to wire outbound messenger for %s: %s", platform, e
@@ -1558,12 +1617,16 @@ class BotOS:
         user_id = str(getattr(sender, "user_id", "") or "")
         channel_id = str(getattr(channel, "channel_id", "") or "")
         thread_id = getattr(message, "thread_id", None)
+        origin_plat, origin_acct = (
+            platform.split("/", 1) if "/" in platform else (platform, None)
+        )
         origin = SessionSource(
-            platform=platform,
+            platform=origin_plat,
             channel_id=channel_id,
             user_id=user_id or None,
             thread_id=thread_id,
             message_id=getattr(message, "message_id", None),
+            account=origin_acct or None,
         )
         bot = self.get_bot(platform)
         # Check the privileged-command policy here as well as at dispatch.
@@ -1672,6 +1735,23 @@ class BotOS:
         self._accepting = False
         logger.info("BotOS: draining (graceful shutdown, timeout=%.0fs)", timeout)
 
+        async def drained(owner: Any) -> int:
+            drain = getattr(owner, "drain", None)
+            if not asyncio.iscoroutinefunction(drain):
+                return 0
+            try:
+                return int(await asyncio.wait_for(drain(timeout), timeout + 5) or 0)
+            except Exception as e:
+                logger.warning("BotOS: error draining a bot: %r", e)
+                return 0
+
+        # Each bot turns new messages away and sends the replies of its last turns.
+        # An adapter's own ``drain()`` may also tell the senders that it could not answer.
+        replies = asyncio.gather(*[
+            drained(owner) for bot in self._bots.values()
+            for owner in (self._find_session_manager(bot), getattr(bot, "_adapter", None) or bot)
+        ])
+
         from praisonaiagents.gateway.protocols import DrainTimeoutPolicy
 
         policy = DrainTimeoutPolicy(drain_timeout_seconds=timeout)
@@ -1689,6 +1769,9 @@ class BotOS:
                 seconds_elapsed=time.monotonic() - start,
             )
 
+        cut = await replies
+        cut = sum(map(max, cut[::2], cut[1::2]))  # a session and its adapter count the same turns
+
         # Flush any completed-but-undelivered replies before teardown.
         flush = getattr(self._delivery_router, "flush", None)
         if callable(flush):
@@ -1700,14 +1783,13 @@ class BotOS:
                 logger.warning("BotOS: outbox flush during drain failed: %s", e)
 
         running, _ = self._probe_activity()
-        abandoned = max(0, running)
+        abandoned = self._running_schedules + max(0, running - self._running_schedules, cut)
         if abandoned:
             logger.warning(
-                "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d): %s",
+                "BotOS: drain timeout — %d turn(s) abandoned (agent_turns=%d, scheduled_runs=%d)",
                 abandoned,
                 abandoned - self._running_schedules,
                 self._running_schedules,
-                decision.reason,
             )
         else:
             logger.info("BotOS: drain complete — no turns in flight")
@@ -1837,15 +1919,16 @@ class BotOS:
             Configured BotOS instance.
 
         Raises:
-            ValueError: If the file uses gateway-only sections.
+            ValueError: If the file uses gateway-only sections, or asks for
+                something that the user's own config does not list.
         """
         import os
         import re
 
-        from ._config_compose import load_composed_yaml
+        from ._config_compose import load_config_to_run
 
         try:
-            raw = load_composed_yaml(path)
+            raw = load_config_to_run(path)
         except ImportError as exc:
             if exc.name != "yaml":
                 raise
@@ -1980,7 +2063,7 @@ class BotOS:
                 agent_kwargs["knowledge"] = agent_cfg["knowledge"]
 
             if "guardrail" in agent_cfg:
-                agent_kwargs["guardrail"] = agent_cfg["guardrail"]
+                agent_kwargs["guardrails"] = agent_cfg["guardrail"]
 
             agent = Agent(**agent_kwargs)
 

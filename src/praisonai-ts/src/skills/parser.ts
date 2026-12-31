@@ -38,44 +38,49 @@ export function findSkillMd(skillDir: string): string | undefined {
   return undefined;
 }
 
+/** Whether a value may go on in the indented lines below it, and whether their line breaks stay. */
+const BLOCK = /^([|>])[+-]?\d?\s*$/;
+
 /**
- * Minimal YAML frontmatter parser (flat `key: value` pairs plus a one-level
- * nested `metadata:` mapping). Values are kept as strings; surrounding quotes
- * are stripped.
+ * Minimal YAML frontmatter parser: `key: value` pairs, text over several lines
+ * (`|`, `>` or plain), lists, and a one-level nested `metadata:` mapping. Values
+ * are kept as strings; surrounding quotes are stripped.
  */
 export function parseYamlFrontmatter(yaml: string): Record<string, any> {
   const result: Record<string, any> = {};
-  const lines = yaml.split('\n');
-  let currentKey = '';
-  let inMetadata = false;
-  const metadataObj: Record<string, string> = {};
+  const unquote = (value: string) => value.trim().replace(/^["']|["']$/g, '');
+  const lines = yaml.split(/\r?\n/);
 
-  for (const line of lines) {
-    if (line.startsWith('metadata:')) {
-      inMetadata = true;
-      continue;
-    }
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(/^([^\s#][^\s:]*):(?:\s+(.*))?$/) ?? lines[i].match(/^([^\s#]\S*):\s*(.*)$/);
+    if (!match) continue;
+    const [, key, value = ''] = match;
+    // Everything indented below the key, and list items, belong to it.
+    const below: string[] = [];
+    while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]) || /^- /.test(lines[i + 1]) || (!lines[i + 1].trim() && below.length > 0))) below.push(lines[++i]);
+    while (below.length > 0 && !below[below.length - 1].trim()) below.pop();
 
-    if (inMetadata && line.startsWith('  ')) {
-      const match = line.match(/^\s+(\w+):\s*(.*)$/);
-      if (match) {
-        metadataObj[match[1]] = match[2].replace(/^["']|["']$/g, '');
+    const block = BLOCK.exec(value);
+    if (key === 'metadata' && !value) {
+      const nested: Record<string, string> = {};
+      for (const line of below) {
+        const pair = line.match(/^\s+([\w.-]+):\s*(.*)$/);
+        if (pair) nested[pair[1]] = unquote(pair[2]);
       }
-      continue;
-    } else if (inMetadata && !line.startsWith('  ')) {
-      inMetadata = false;
-      result.metadata = metadataObj;
+      result.metadata = nested;
+    } else if (block) {
+      const indent = Math.min(...below.filter((line) => line.trim()).map((line) => line.search(/\S/)));
+      const text = below.map((line) => line.slice(indent));
+      result[key] = block[1] === '|'
+        ? text.join('\n')
+        : text.reduce((all, line) => (!line ? `${all}\n` : !all || all.endsWith('\n') ? all + line : `${all} ${line}`), '');
+    } else if (!value && below.length > 0 && below.every((line) => !line.trim() || /^\s*- /.test(line))) {
+      result[key] = below.filter((line) => line.trim()).map((line) => unquote(line.replace(/^\s*- /, '')));
+    } else if (/^\[.*\]$/.test(value.trim())) {
+      result[key] = value.trim().slice(1, -1).split(',').map(unquote).filter(Boolean);
+    } else {
+      result[key] = unquote([value, ...below.map((line) => line.trim())].filter(Boolean).join(' '));
     }
-
-    const match = line.match(/^(\S+):\s*(.*)$/);
-    if (match) {
-      currentKey = match[1];
-      result[currentKey] = match[2].replace(/^["']|["']$/g, '');
-    }
-  }
-
-  if (inMetadata) {
-    result.metadata = metadataObj;
   }
 
   return result;
@@ -92,6 +97,7 @@ export function parseYamlFrontmatter(yaml: string): Record<string, any> {
  * @throws {ParseError} If frontmatter is missing or not properly closed
  */
 export function parseFrontmatter(content: string): { metadata: Record<string, any>; body: string } {
+  content = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   if (!content.startsWith('---')) {
     throw new ParseError('SKILL.md must start with YAML frontmatter (---)');
   }

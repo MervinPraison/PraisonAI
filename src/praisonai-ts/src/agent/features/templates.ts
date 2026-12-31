@@ -10,7 +10,7 @@
  *   the template has no placeholder).
  * - `response`: either a wrapper applied to the answer (`{response}`
  *   placeholder) or, without one, a formatting instruction added to the
- *   system prompt.
+ *   user prompt.
  * - `useSystemPrompt: false`: no system message is sent at all.
  */
 
@@ -82,6 +82,17 @@ export function applyPromptTemplate(config: TemplateConfig | undefined, input: s
   return `${config.prompt}\n\n${input}`;
 }
 
+/**
+ * The user prompt as the templates make it. A `response` template without
+ * `{response}` is an instruction to the model. It goes here and not into the system
+ * prompt (as in Python), which `useSystemPrompt: false` leaves out.
+ */
+export function promptInTemplate(config: TemplateConfig | undefined, prompt: string): string {
+  const filled = applyPromptTemplate(config, prompt);
+  if (!config?.response || responseTemplateIsWrapper(config)) return filled;
+  return `${filled}\n\nIMPORTANT: Format your response according to this template:\n${config.response}`;
+}
+
 /** Whether the response template is a wrapper (has `{response}`) rather than an instruction. */
 export function responseTemplateIsWrapper(config: TemplateConfig | undefined): boolean {
   return Boolean(config?.response && config.response.includes('{response}'));
@@ -91,4 +102,13 @@ export function responseTemplateIsWrapper(config: TemplateConfig | undefined): b
 export function applyResponseTemplate(config: TemplateConfig | undefined, response: string): string {
   if (!responseTemplateIsWrapper(config)) return response;
   return renderTemplate(config!.response!, { response });
+}
+
+/** The answer in a text that {@link applyResponseTemplate} made; any other text as it is. */
+export function outOfResponseTemplate(config: TemplateConfig | undefined, text: string): string {
+  if (!responseTemplateIsWrapper(config)) return text;
+  const around = config!.response!.split('{response}');
+  const length = (text.length - around.join('').length) / (around.length - 1);
+  const response = text.slice(around[0].length, around[0].length + length);
+  return around.join(response) === text ? response : text;
 }

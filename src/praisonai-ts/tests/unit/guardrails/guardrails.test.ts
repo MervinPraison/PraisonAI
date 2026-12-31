@@ -85,6 +85,21 @@ describe('GuardrailManager', () => {
     expect(passed).toBe(false);
   });
 
+  it.each([
+    ['a pair', [false, 'no'], { status: 'failed', message: 'no' }],
+    ['a pair that changes the text', [true, 'new'], { status: 'passed', modifiedContent: 'new' }],
+    ['false', false, { status: 'failed' }],
+    ['true', true, { status: 'passed' }],
+    ['the form of Python', { success: false, result: null, error: 'no' }, { status: 'failed', message: 'no' }],
+    ['a warning', { status: 'warning', message: 'hm' }, { status: 'warning', message: 'hm' }],
+    ['nothing', undefined, { status: 'failed', message: expect.stringContaining('no readable result') }],
+    ['an unknown word', { status: 'fail' }, { status: 'failed', message: expect.stringContaining('no readable result') }],
+  ])('reads what a check in plain JavaScript returns: %s', async (_name, answer, result) => {
+    const { passed, results } = await new GuardrailManager().add(guardrail({ name: 'g', check: () => answer as any })).runAll('test');
+    expect(results).toEqual([{ name: 'g', result }]);
+    expect(passed).toBe(result.status !== 'failed');
+  });
+
   it('should stop on block failure', async () => {
     const manager = new GuardrailManager();
     manager.add(guardrail({ name: 'g1', onFail: 'block', check: () => ({ status: 'failed' }) }));

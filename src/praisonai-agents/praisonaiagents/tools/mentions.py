@@ -367,9 +367,9 @@ class MentionsParser:
         """Process @web:query mention."""
         try:
             # Try to use web search
-            from praisonaiagents.tools import duckduckgo
+            from praisonaiagents.tools import internet_search
             
-            results = duckduckgo(query, max_results=3)
+            results = internet_search(query, max_results=3)
             if results:
                 return f"# Web Search: {query}\n{results}"
             else:

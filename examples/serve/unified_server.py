@@ -49,14 +49,14 @@ def main():
         name="Assistant",
         role="Helpful AI Assistant",
         goal="Help users with their questions",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     researcher = Agent(
         name="Researcher",
         role="Research Specialist",
         goal="Find accurate information",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     agents = [assistant, researcher]

@@ -28,7 +28,7 @@ def example_blog_generator():
     """Generate a blog post."""
     print("\n=== AI Blog Generator ===")
     
-    llm = LLMTool(provider="openai", model="gpt-4o-mini")
+    llm = LLMTool(provider="openai", model="gpt-6-luna")
     
     topic = "The Future of AI in Healthcare"
     
@@ -54,7 +54,7 @@ def example_social_media_generator():
     """Generate social media posts."""
     print("\n=== AI Social Media Generator ===")
     
-    llm = LLMTool(provider="openai", model="gpt-4o-mini")
+    llm = LLMTool(provider="openai", model="gpt-6-luna")
     
     content = "We just launched our new AI-powered productivity app!"
     
@@ -80,7 +80,7 @@ def example_faq_generator():
     """Generate FAQ from content."""
     print("\n=== AI FAQ Generator ===")
     
-    llm = LLMTool(provider="openai", model="gpt-4o-mini")
+    llm = LLMTool(provider="openai", model="gpt-6-luna")
     
     documentation = """
     Our product is a cloud-based project management tool.
@@ -110,7 +110,7 @@ def example_sentiment_analyzer():
     """Analyze sentiment in text."""
     print("\n=== AI Sentiment Analyzer ===")
     
-    llm = LLMTool(provider="openai", model="gpt-4o-mini")
+    llm = LLMTool(provider="openai", model="gpt-6-luna")
     
     reviews = [
         "This product is amazing! Best purchase ever.",

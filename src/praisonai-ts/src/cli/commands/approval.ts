@@ -2,14 +2,11 @@
  * Approval command - Tool approval management for AI SDK v6 parity
  */
 
-import { 
-  getApprovalManager, 
-  ApprovalManager,
-  createCLIApprovalPrompt 
-} from '../../ai/tool-approval';
+import { getApprovalManager } from '../../ai/tool-approval';
 import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 
 export interface ApprovalOptions {
@@ -18,6 +15,9 @@ export interface ApprovalOptions {
   json?: boolean;
   timeout?: number;
 }
+
+/** Requests and rules live in the memory of the program that asks; no other command can reach them. */
+const ELSEWHERE = 'Approvals are answered by the program that runs the agent, not by another command.';
 
 export async function execute(args: string[], options: ApprovalOptions): Promise<void> {
   const action = args[0] || 'status';
@@ -44,13 +44,13 @@ export async function execute(args: string[], options: ApprovalOptions): Promise
         await cancelAll(outputFormat);
         break;
       case 'auto-approve':
-        await addAutoApprove(args.slice(1), outputFormat);
+        await addAutoApprove(args.slice(1));
         break;
       case 'auto-deny':
-        await addAutoDeny(args.slice(1), outputFormat);
+        await addAutoDeny(args.slice(1));
         break;
       case 'interactive':
-        await startInteractive(options);
+        await startInteractive();
         break;
       case 'help':
       default:
@@ -156,6 +156,9 @@ async function cancelRequest(requestId: string, outputFormat: string): Promise<v
   }
   
   const manager = getApprovalManager();
+  if (!manager.getPendingRequests().some((request) => request.requestId === requestId)) {
+    throw new Error(`No pending request with ID: ${requestId}. ${ELSEWHERE}`);
+  }
   manager.cancel(requestId);
   
   if (outputFormat === 'json') {
@@ -179,49 +182,30 @@ async function cancelAll(outputFormat: string): Promise<void> {
   }
 }
 
-async function addAutoApprove(args: string[], outputFormat: string): Promise<void> {
+async function addAutoApprove(args: string[]): Promise<void> {
   const toolName = args[0];
   if (!toolName) {
     throw new Error('Tool name required. Usage: praisonai approval auto-approve <toolName>');
   }
   
-  const manager = getApprovalManager();
-  manager.addAutoApprove(toolName);
-  
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess({ toolName, autoApprove: true }));
-  } else {
-    await pretty.success(`Added auto-approve for: ${toolName}`);
-  }
+  throw new Error(
+    `No rule was added. ${ELSEWHERE} In that program, call getApprovalManager().addAutoApprove(${JSON.stringify(toolName)}).`
+  );
 }
 
-async function addAutoDeny(args: string[], outputFormat: string): Promise<void> {
+async function addAutoDeny(args: string[]): Promise<void> {
   const toolName = args[0];
   if (!toolName) {
     throw new Error('Tool name required. Usage: praisonai approval auto-deny <toolName>');
   }
   
-  const manager = getApprovalManager();
-  manager.addAutoDeny(toolName);
-  
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess({ toolName, autoDeny: true }));
-  } else {
-    await pretty.success(`Added auto-deny for: ${toolName}`);
-  }
+  throw new Error(
+    `No rule was added. ${ELSEWHERE} In that program, call getApprovalManager().addAutoDeny(${JSON.stringify(toolName)}).`
+  );
 }
 
-async function startInteractive(options: ApprovalOptions): Promise<void> {
-  await pretty.heading('Interactive Approval Mode');
-  await pretty.plain('Waiting for approval requests... (Ctrl+C to exit)\n');
-  
-  const manager = getApprovalManager();
-  const handler = createCLIApprovalPrompt();
-  
-  manager.onApprovalRequest(handler);
-  
-  // Keep process alive
-  await new Promise(() => {});
+async function startInteractive(): Promise<void> {
+  throw new Error(`There is nothing to wait for here. ${ELSEWHERE} With \`new Agent({ approval: true })\` it asks on its own terminal.`);
 }
 
 async function showHelp(outputFormat: string): Promise<void> {
@@ -235,9 +219,9 @@ async function showHelp(outputFormat: string): Promise<void> {
       { name: 'deny <id>', description: 'Deny a pending request' },
       { name: 'cancel <id>', description: 'Cancel a pending request' },
       { name: 'cancel-all', description: 'Cancel all pending requests' },
-      { name: 'auto-approve <tool>', description: 'Auto-approve a tool' },
-      { name: 'auto-deny <tool>', description: 'Auto-deny a tool' },
-      { name: 'interactive', description: 'Start interactive approval mode' },
+      { name: 'auto-approve <tool>', description: 'How to auto-approve a tool in your program' },
+      { name: 'auto-deny <tool>', description: 'How to auto-deny a tool in your program' },
+      { name: 'interactive', description: 'How to be asked on the terminal' },
     ],
     examples: [
       'praisonai approval status',
@@ -248,20 +232,11 @@ async function showHelp(outputFormat: string): Promise<void> {
     ],
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Approval Command');
-    await pretty.plain('Manage tool approval requests for safe AI agent execution.\n');
-    
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    
-    await pretty.plain('\nExamples:');
-    for (const ex of help.examples) {
-      await pretty.plain(`  ${ex}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Approval Command',
+    description: 'Manage tool approval requests for safe AI agent execution.\n',
+    width: 20,
+    examples: help.examples,
+    plain: true,
+  });
 }

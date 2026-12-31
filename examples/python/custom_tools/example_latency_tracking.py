@@ -28,7 +28,7 @@ def example_with_tool():
         role="Information Researcher",
         goal="Research and provide information",
         tools=[latency_tracking_tool],  # Add our custom tool
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     # Start tracking manually
@@ -61,7 +61,7 @@ def example_with_wrappers():
         name="Analyst",
         role="Data Analyst",
         goal="Analyze data and provide insights",
-        llm="gpt-4o-mini",
+        llm="gpt-6-luna",
     )
     
     # Operations are automatically tracked
@@ -83,7 +83,7 @@ def example_with_context_manager():
         name="Calculator",
         role="Math Expert",
         goal="Solve mathematical problems",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     request_id = "request_3"
@@ -126,7 +126,7 @@ def example_mcp_tracking():
                 name="Assistant",
                 role="MCP Assistant",
                 goal="Handle MCP requests",
-                model="gpt-4o-mini"
+                model="gpt-6-luna"
             )
             plan = agent.chat("Plan: Search for Python documentation")
         
@@ -166,7 +166,7 @@ def example_concurrent_tracking():
                 name=f"Agent_{i}",
                 role="Concurrent Worker",
                 goal="Process requests concurrently",
-                model="gpt-4o-mini"
+                model="gpt-6-luna"
             )
             
             with tracker.track("processing", request_id):

@@ -75,6 +75,11 @@ describe('HandoffConfig parity', () => {
       });
     });
 
+    it('accepts an object that only has parse()', () => {
+      const h = new Handoff({ agent: fakeAgent(), inputType: { parse: (input: unknown) => input } });
+      expect(h.getToolDefinition().parameters).toEqual({ type: 'object', properties: {}, required: [] });
+    });
+
     it('keeps the free-text reason parameter without an inputType', () => {
       const h = new Handoff({ agent: fakeAgent() });
       expect(h.getToolDefinition().parameters.properties).toHaveProperty('reason');

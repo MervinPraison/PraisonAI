@@ -190,16 +190,16 @@ def test_openai_loop_sets_max_steps_when_budget_exhausted(monkeypatch):
     assert messages == [{"role": "user", "content": "do a big task"}]
 
 
-def test_agent_last_stop_reason_reports_max_steps_via_openai_client():
-    """agent.last_stop_reason surfaces the OpenAI-native backend's truncation."""
+def test_agent_last_stop_reason_is_not_read_from_the_shared_openai_client():
+    """The native loop reports its reason to its agent; the client serves other agents too."""
     agent = Agent(name="coder", instructions="Be helpful")
 
     class _StubClient:
         _last_stop_reason = "max_steps"
 
-    # Populate the raw (name-mangled) attribute the property reads from,
-    # without triggering the lazy OpenAI client creation.
     agent._Agent__openai_client = _StubClient()
+    assert agent.last_stop_reason == "completed"
+    agent._loop_usage_kwargs()["_on_stop_reason"]("max_steps")
     assert agent.last_stop_reason == "max_steps"
 
 

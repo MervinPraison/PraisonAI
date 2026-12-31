@@ -61,6 +61,22 @@ BOTH = {"lead": "tg_lead", "writer": "tg_writer"}
 COMBINED = "**lead**: lead here @writer\n\n**writer**: writer here"
 
 
+def test_channel_clone_keeps_voices_and_isolates_mutable_room_state():
+    sent = []
+    room = _room(BOTH, _sender(sent))
+    clone = room.clone_for_channel()
+
+    assert clone.config == room.config
+    assert clone.config.roster is not room.config.roster
+    assert clone.voices == room.voices and clone.voices is not room.voices
+    assert clone.agents["lead"] is not room.agents["lead"]
+    assert clone.routing == room.routing
+    assert asyncio.run(_run(clone)) == (COMBINED, True)
+    assert [channel for channel, *_ in sent] == ["tg_lead", "tg_writer"]
+    assert room.agents["lead"].calls == 0
+    assert room.chat_history == []
+
+
 def test_each_member_posts_through_its_own_bot_in_order():
     sent = []
     room = _room(BOTH, _sender(sent))
@@ -433,9 +449,18 @@ def test_post_room_voice_uses_the_delivery_router_after_the_gate():
     assert router.calls[-1] == ("tg:-100", "hi")
 
 
-def test_post_room_voice_cancelled_by_the_gate_counts_as_handled():
+class _AsyncBot(_Bot):
+    async def afire_message_sending(self, chat_id, content, reply_to=None):
+        return super().fire_message_sending(chat_id, content)
+
+    def fire_message_sending(self, *args, **kwargs):
+        raise AssertionError("a slow hook would hold up the gateway")
+
+
+@pytest.mark.parametrize("bot", [_Bot, _AsyncBot])
+def test_post_room_voice_cancelled_by_the_gate_counts_as_handled(bot):
     router = _Router()
-    gw = _gateway(_Bot(cancel=True), router)
+    gw = _gateway(bot(cancel=True), router)
     assert asyncio.run(gw._post_room_voice("tg", "-100", "", "NO_REPLY")) == VoicePost()
     assert router.calls == []
 
@@ -535,6 +560,24 @@ def test_timed_out_voice_send_keeps_prior_chunks_out_of_fallback(monkeypatch):
     assert "second" in post.rest
 
 
+def test_failed_voice_send_is_not_stored_because_the_primary_reply_carries_it(tmp_path):
+    from praisonai_bot.bots._dlq import OutboundDLQ
+    from praisonai_bot.bots._resilience import deliver_with_retry
+
+    store = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+
+    class StoringBot(_Bot):
+        async def send_message(self, chat_id, content, **kw):
+            async def send():
+                raise ValueError("chat not found")
+
+            await deliver_with_retry(
+                send, parked_store=store, reply_data={"channel_id": chat_id, "reply_text": content})
+
+    assert asyncio.run(_gateway(StoringBot())._post_room_voice("tg", "-100", "", "hi")) == VoicePost(rest="hi")
+    assert store.size() == 0
+
+
 def test_a_task_cancel_after_a_post_keeps_the_posted_turn_and_cancels():
     """A task cancel on the group path keeps posted turns (from the room's
     transcript, opener excluded) and still raises the cancel."""
@@ -592,3 +635,28 @@ def test_a_cancel_during_a_voice_post_keeps_that_turn():
     assert [m["content"] for m in room.chat_history] == [
         "find flats", "lead: lead here @writer", "writer: writer here",
     ]
+
+
+def test_gateway_agent_gets_its_tool_retry_policy():
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._create_agents_from_config({"a": {"model": "gpt-4o-mini", "tool_retry_policy": {"max_attempts": 5}}})
+    assert gateway.get_agent("a")._tool_retry_policy.max_attempts == 5
+    with pytest.raises(ValueError, match="agents.b"):
+        gateway._create_agents_from_config({"b": {"model": "gpt-4o-mini", "tool_retry_policy": "fast"}})
+
+
+def test_a_bad_tool_retry_policy_rejects_the_reload_and_keeps_the_agents(tmp_path):
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._create_agents_from_config({"a": {"model": "gpt-4o-mini"}})
+    path = tmp_path / "gateway.yaml"
+    path.write_text("agents:\n  a:\n    model: gpt-4o-mini\n    tool_retry_policy: fast\n"
+                    "channels:\n  telegram:\n    token: t\n")
+
+    asyncio.run(gateway._reload_config_locked(str(path)))
+
+    assert gateway.get_agent("a") is not None
+    assert "tool_retry_policy" in gateway._reload_status.error

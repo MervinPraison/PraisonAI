@@ -248,6 +248,7 @@ def enable_trace_output(
         tool_name: str = None,
         tool_input: dict = None,
         tool_output: str = None,
+        success: bool = True,
         **kwargs
     ):
         """Callback for tool calls."""
@@ -259,7 +260,7 @@ def enable_trace_output(
             _trace_output.tool_start(tool_name, tool_input)
             # If we have output, call tool_end immediately for inline display
             if tool_output is not None:
-                _trace_output.tool_end(tool_name, result=str(tool_output)[:200], success=True)
+                _trace_output.tool_end(tool_name, result=str(tool_output)[:200], success=success)
             return
         
         # Handle legacy message format (for backward compatibility)

@@ -6,6 +6,8 @@ session context, and the result must reach the turn's outbound messenger.
 
 import time
 
+import pytest
+
 from praisonaiagents.background.job_manager import get_job_manager
 from praisonaiagents.gateway.protocols import DeliveryResult
 from praisonaiagents.session.context import (
@@ -35,10 +37,11 @@ class _FakeMessenger:
         return []
 
 
-def _spawn_in_turn(messenger, deliver="origin", **kwargs):
+def _spawn_in_turn(messenger, deliver="origin", account="", **kwargs):
     tool = create_subagent_tool(agent_factory=lambda **kw: _StubAgent())
     ctx = set_session_context(
-        platform="telegram", chat_id="100", thread_id="7", user_id="alice"
+        platform="telegram", chat_id="100", thread_id="7", user_id="alice",
+        account=account,
     )
     msg = register_outbound_messenger(messenger)
     try:
@@ -176,3 +179,16 @@ def test_empty_output_still_notifies_before_marking_delivered():
     info = _wait_info(handle["job_id"])
     assert info.delivered is True
     assert len(messenger.sent) == 1
+
+
+@pytest.mark.parametrize("kwargs, expected", [
+    ({}, "work"),
+    ({"platform": "Telegram", "chat_id": "100"}, "work"),
+    ({"platform": "telegram/personal"}, ""),
+    ({"platform": "slack"}, ""),
+    ({"chat_id": "200"}, ""),
+])
+def test_origin_account_is_the_turns_own_only(kwargs, expected):
+    handle = _spawn_in_turn(_FakeMessenger(), account="work", **kwargs)
+    info = _wait_info(handle["job_id"])
+    assert info.origin["account"] == expected

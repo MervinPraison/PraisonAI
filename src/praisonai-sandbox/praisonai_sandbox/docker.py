@@ -7,13 +7,14 @@ Provides isolated code execution in Docker containers.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import logging
 import os
 import shlex
 import tempfile
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from praisonaiagents.sandbox import (
     SandboxConfig,
@@ -22,6 +23,8 @@ from praisonaiagents.sandbox import (
     ResourceLimits,
 )
 from praisonaiagents.sandbox.config import SecurityPolicy
+
+from .subprocess import _drain_and_wait
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +57,28 @@ def _sandbox_relative(path: str) -> str:
     if path.startswith(prefix):
         return "/" + path[len(prefix):]
     return path
+
+async def _kill_container(container_name: str, proc) -> None:
+    """Kill the container, not just the client.
+
+    Ending the docker CLI leaves the container that it started running, and
+    nothing would stop it any more.
+    """
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            "docker", "kill", container_name,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await killer.wait()
+    except Exception:  # best effort: the container may already be gone
+        logger.warning("Could not kill container %s", container_name)
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    await _drain_and_wait(proc)
+
 
 class DockerSandbox:
     """Docker-based sandbox for safe code execution.
@@ -96,6 +121,7 @@ class DockerSandbox:
         self,
         cmd: List[str],
         policy: SecurityPolicy,
+        working_dir: Optional[str] = None,
     ) -> Optional[str]:
         """Return an error message when *cmd* violates *policy*.
 
@@ -108,12 +134,12 @@ class DockerSandbox:
         if not cmd:
             return "Empty command"
 
+        from ._policy import blocked_command
         from ._shell import policy_scan_parts, strip_heredoc_bodies
 
-        cmd_str = strip_heredoc_bodies(" ".join(cmd))
-        for blocked in policy.blocked_commands:
-            if blocked and blocked in cmd_str:
-                return f"Blocked command pattern: {blocked}"
+        error = blocked_command(strip_heredoc_bodies(" ".join(cmd)), policy)
+        if error:
+            return error
 
         if policy.allowed_commands:
             base_cmd = os.path.basename(cmd[0])
@@ -132,7 +158,9 @@ class DockerSandbox:
         for part in policy_scan_parts([strip_heredoc_bodies(c) for c in cmd]):
             if not part.startswith(("/", "~", ".")):
                 continue
-            expanded = os.path.realpath(os.path.expanduser(part))
+            # A relative path starts in the container's working directory.
+            expanded = os.path.realpath(
+                os.path.join(working_dir or SANDBOX_ROOT, os.path.expanduser(part)))
             for blocked_path in policy.blocked_paths:
                 blocked_abs = os.path.realpath(os.path.expanduser(blocked_path))
                 if expanded == blocked_abs or expanded.startswith(blocked_abs + os.sep):
@@ -146,6 +174,48 @@ class DockerSandbox:
                 if not allowed:
                     return f"Path not in allowlist: {part}"
         return None
+
+    def _network_args(self, limits: ResourceLimits) -> List[str]:
+        """Network needs the limits and, when the user wrote a policy, that too.
+
+        Without one, network_enabled decides alone: ResourceLimits.generous()
+        promises a network, and nobody chose the default policy's False.
+        """
+        policy = self.config.security_policy
+        no_policy_given = getattr(policy, "_is_default", False)
+        if limits.network_enabled and (policy.allow_network or no_policy_given):
+            return []
+        if limits.network_enabled:
+            logger.warning(
+                "Docker sandbox runs without network: SecurityPolicy.allow_network is False. "
+                "Set allow_network=True together with network_enabled=True to use the network."
+            )
+        return ["--network", "none"]
+
+    def _privilege_args(self) -> List[str]:
+        """No extra rights for the container's root user, and none gained later.
+
+        Three stay, because the mounted sandbox directory belongs to the host
+        user: root in the container must read and write its files (DAC_OVERRIDE),
+        ``chmod`` them (FOWNER) and unpack archives there (CHOWN). An image that
+        needs more (``apt-get install``, switching users) can ask for Docker's
+        usual rights with ``SandboxConfig(metadata={"docker_privileges": "default"})``.
+        """
+        if self.config.metadata.get("docker_privileges") == "default":
+            return []
+        return ["--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", "--cap-add=CHOWN",
+                "--security-opt", "no-new-privileges"]
+
+    def _mount_args(self) -> List[str]:
+        """The shared sandbox directory; read-only, as all else, without file writes.
+
+        ``/dev/shm`` stays writable: Python's multiprocessing needs it, it is
+        memory, and it goes away with the container.
+        """
+        mount = f"{self._temp_dir}:{SANDBOX_ROOT}"
+        if self.config.security_policy.allow_file_write:
+            return ["-v", mount]
+        return ["-v", f"{mount}:ro", "--read-only"]
 
     def _truncate_output(self, data: bytes) -> bytes:
         """Bound host-side buffered output to the policy's max_output_size.
@@ -233,12 +303,46 @@ class DockerSandbox:
         working_dir: Optional[str] = None,
     ) -> SandboxResult:
         """Execute code in the sandbox."""
+        return await self._run_script(code, language, (), limits, env, working_dir)
+    
+    async def _run_script(
+        self,
+        code: str,
+        language: str,
+        args: Sequence[str],
+        limits: Optional[ResourceLimits],
+        env: Optional[Dict[str, str]],
+        working_dir: Optional[str] = None,
+    ) -> SandboxResult:
+        """Write *code* to a script and run it with *args*."""
         if not self._is_running:
             await self.start()
         
         limits = limits or self.config.resource_limits
         execution_id = str(uuid.uuid4())
-        
+
+        # The same command policy as run_command(), before the script is
+        # written. A bash script is a command; anything else runs under Python,
+        # where only the interpreter itself is a command.
+        policy_error = self._validate_command_against_policy(
+            ["bash", "-c", code, *map(str, args)] if language == "bash" else ["python"],
+            self.config.security_policy,
+            working_dir,
+        )
+        if args and language != "bash" and not policy_error:
+            # A path in an argument counts like a path in a shell command.
+            policy_error = self._validate_command_against_policy(
+                ["python", *map(str, args)],
+                replace(self.config.security_policy, blocked_commands=[], allowed_commands=[]),
+                working_dir,
+            )
+        if policy_error:
+            return SandboxResult(
+                execution_id=execution_id,
+                status=SandboxStatus.FAILED,
+                error=policy_error,
+            )
+
         # Drop the script inside the mounted sandbox dir rather than a private
         # /code mount. That way execute() sees files written by write_file() or
         # a prior run_command(), and anything it writes survives for the next
@@ -256,6 +360,7 @@ class DockerSandbox:
             env=env,
             working_dir=working_dir,
             container_name=container_name,
+            args=args,
         )
         
         started_at = time.time()
@@ -289,20 +394,7 @@ class DockerSandbox:
                     completed_at=completed_at,
                 )
             except asyncio.TimeoutError:
-                # Kill the container, not just the client. proc.kill() ends the
-                # docker CLI while the container it started keeps running,
-                # unnamed and unreachable.
-                try:
-                    killer = await asyncio.create_subprocess_exec(
-                        "docker", "kill", container_name,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    await killer.wait()
-                except Exception:  # pragma: no cover - best effort teardown
-                    logger.warning("Could not kill container %s", container_name)
-                proc.kill()
-                await proc.wait()
+                await _kill_container(container_name, proc)
 
                 return SandboxResult(
                     execution_id=execution_id,
@@ -312,6 +404,9 @@ class DockerSandbox:
                     started_at=started_at,
                     completed_at=time.time(),
                 )
+            except asyncio.CancelledError:
+                await _kill_container(container_name, proc)
+                raise
         except Exception as e:
             return SandboxResult(
                 execution_id=execution_id,
@@ -342,7 +437,10 @@ class DockerSandbox:
         with open(file_path, "r") as f:
             code = f.read()
         
-        return await self.execute(code, limits=limits, env=env)
+        language = "bash" if os.fspath(file_path).endswith((".sh", ".bash")) else "python"
+        return await self._run_script(
+            code, language, [str(arg) for arg in args or ()], limits, env
+        )
     
     async def run_command(
         self,
@@ -385,7 +483,7 @@ class DockerSandbox:
         # and blocked paths have to be checked here -- the same enforcement
         # SubprocessSandbox already applies.
         policy_error = self._validate_command_against_policy(
-            cmd_parts, self.config.security_policy
+            cmd_parts, self.config.security_policy, working_dir
         )
         if policy_error:
             return SandboxResult(
@@ -404,7 +502,8 @@ class DockerSandbox:
         # a fresh --rm container with no shared storage.
         docker_cmd = [
             "docker", "run", "--rm", "--name", container_name,
-            "-v", f"{self._temp_dir}:{SANDBOX_ROOT}",
+            *self._mount_args(),
+            *self._privilege_args(),
             "-w", SANDBOX_ROOT,
             "--memory", f"{limits.memory_mb}m",
             "--cpus", str(limits.cpu_percent / 100),
@@ -426,12 +525,10 @@ class DockerSandbox:
             pids = max(limits.max_processes, MIN_CONTAINER_PIDS)
             docker_cmd.extend(["--pids-limit", str(pids)])
         
-        if not limits.network_enabled:
-            docker_cmd.extend(["--network", "none"])
+        docker_cmd.extend(self._network_args(limits))
         
-        if env:
-            for key, value in env.items():
-                docker_cmd.extend(["-e", f"{key}={value}"])
+        for key, value in {**self.config.env, **(env or {})}.items():
+            docker_cmd.extend(["-e", f"{key}={value}"])
         
         if working_dir and working_dir != SANDBOX_ROOT:
             docker_cmd.extend(["-w", working_dir])
@@ -469,20 +566,8 @@ class DockerSandbox:
                     completed_at=completed_at,
                 )
             except asyncio.TimeoutError:
-                # Kill the container, not just the client
-                try:
-                    kill_proc = await asyncio.create_subprocess_exec(
-                        "docker", "kill", container_name,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL
-                    )
-                    await kill_proc.wait()
-                except Exception:
-                    pass  # Container may already be gone
-                
-                proc.kill()
-                await proc.wait()
-                
+                await _kill_container(container_name, proc)
+
                 return SandboxResult(
                     execution_id=execution_id,
                     status=SandboxStatus.TIMEOUT,
@@ -491,6 +576,9 @@ class DockerSandbox:
                     started_at=started_at,
                     completed_at=time.time(),
                 )
+            except asyncio.CancelledError:
+                await _kill_container(container_name, proc)
+                raise
         except Exception as e:
             return SandboxResult(
                 execution_id=execution_id,
@@ -592,6 +680,7 @@ class DockerSandbox:
         env: Optional[Dict[str, str]] = None,
         working_dir: Optional[str] = None,
         container_name: str = "",
+        args: Sequence[str] = (),
     ) -> List[str]:
         """Build the Docker run command.
 
@@ -610,7 +699,8 @@ class DockerSandbox:
             "docker", "run", "--rm",
             "--name", container_name,
             "--label", "praisonai=sandbox-exec",
-            "-v", f"{self._temp_dir}:{SANDBOX_ROOT}",
+            *self._mount_args(),
+            *self._privilege_args(),
             "--memory", f"{limits.memory_mb}m",
             "--cpus", str(limits.cpu_percent / 100),
         ]
@@ -625,12 +715,10 @@ class DockerSandbox:
                 ["--pids-limit", str(max(limits.max_processes, MIN_CONTAINER_PIDS))]
             )
         
-        if not limits.network_enabled:
-            docker_cmd.extend(["--network", "none"])
+        docker_cmd.extend(self._network_args(limits))
         
-        if env:
-            for key, value in env.items():
-                docker_cmd.extend(["-e", f"{key}={value}"])
+        for key, value in {**self.config.env, **(env or {})}.items():
+            docker_cmd.extend(["-e", f"{key}={value}"])
         
         docker_cmd.extend(["-w", working_dir or SANDBOX_ROOT])
         
@@ -641,5 +729,6 @@ class DockerSandbox:
             docker_cmd.extend(["bash", script_path])
         else:
             docker_cmd.extend(["python", script_path])
+        docker_cmd.extend(args)
         
         return docker_cmd

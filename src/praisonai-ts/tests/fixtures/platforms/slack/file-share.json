@@ -1,0 +1,80 @@
+{
+  "$source": [
+    "https://docs.slack.dev/reference/events/message/file_share",
+    "https://docs.slack.dev/reference/objects/file-object",
+    "https://docs.slack.dev/apis/events-api/#callback-field"
+  ],
+  "token": "made-up-verification-token",
+  "team_id": "T123ABC456",
+  "context_team_id": "T123ABC456",
+  "context_enterprise_id": null,
+  "api_app_id": "A123ABC456",
+  "event": {
+    "type": "message",
+    "subtype": "file_share",
+    "text": "We got one!",
+    "files": [
+      {
+        "id": "F0RDC39U1",
+        "created": 1766700004,
+        "timestamp": 1766700004,
+        "name": "ghostrap.png",
+        "title": "ghostrap.png",
+        "mimetype": "image/png",
+        "filetype": "png",
+        "pretty_type": "PNG",
+        "user": "U123ABC456",
+        "user_team": "T123ABC456",
+        "editable": false,
+        "size": 196920,
+        "mode": "hosted",
+        "is_external": false,
+        "external_type": "",
+        "is_public": false,
+        "public_url_shared": false,
+        "display_as_bot": false,
+        "username": "",
+        "url_private": "https://files.slack.example/files-pri/T123ABC456-F0RDC39U1/ghostrap.png",
+        "url_private_download": "https://files.slack.example/files-pri/T123ABC456-F0RDC39U1/download/ghostrap.png",
+        "thumb_64": "https://files.slack.example/files-tmb/T123ABC456-F0RDC39U1-0000000000/ghostrap_64.png",
+        "thumb_80": "https://files.slack.example/files-tmb/T123ABC456-F0RDC39U1-0000000000/ghostrap_80.png",
+        "thumb_360": "https://files.slack.example/files-tmb/T123ABC456-F0RDC39U1-0000000000/ghostrap_360.png",
+        "thumb_360_w": 360,
+        "thumb_360_h": 360,
+        "thumb_480": "https://files.slack.example/files-tmb/T123ABC456-F0RDC39U1-0000000000/ghostrap_480.png",
+        "thumb_480_w": 480,
+        "thumb_480_h": 480,
+        "thumb_160": "https://files.slack.example/files-tmb/T123ABC456-F0RDC39U1-0000000000/ghostrap_160.png",
+        "image_exif_rotation": 1,
+        "original_w": 512,
+        "original_h": 512,
+        "pjpeg": "https://files.slack.example/files-tmb/T123ABC456-F0RDC39U1-0000000000/ghostrap_pjpeg.jpg",
+        "permalink": "https://example.slack.example/files/U123ABC456/F0RDC39U1/ghostrap.png",
+        "permalink_public": "https://slack-files.example/T123ABC456-F0RDC39U1-0000000000",
+        "has_rich_preview": false
+      }
+    ],
+    "upload": false,
+    "user": "U123ABC456",
+    "display_as_bot": false,
+    "ts": "1766700004.000086",
+    "client_msg_id": "00000000-0000-4000-8000-000000000004",
+    "channel": "D024BE91L",
+    "event_ts": "1766700004.000086",
+    "channel_type": "im"
+  },
+  "type": "event_callback",
+  "event_id": "Ev123ABC004",
+  "event_time": 1766700004,
+  "authorizations": [
+    {
+      "enterprise_id": null,
+      "team_id": "T123ABC456",
+      "user_id": "U0LAN0Z89",
+      "is_bot": true,
+      "is_enterprise_install": false
+    }
+  ],
+  "is_ext_shared_channel": false,
+  "event_context": "EC123ABC004"
+}

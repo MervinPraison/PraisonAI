@@ -55,7 +55,7 @@ agents:
       - tool_name_2
     
     # LLM configuration
-    llm: gpt-4o-mini  # or model: gpt-4o-mini (alias)
+    llm: gpt-6-luna  # or model: gpt-6-luna (alias)
     
     # Feature configurations (all optional)
     memory: true  # Enable memory (bool or config object)
@@ -307,19 +307,18 @@ agents:
   assistant:
     role: AI Assistant
     goal: Complete tasks
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 ```
 
 ### ImageAgent
-Generates images using AI models (DALL-E, Stable Diffusion).
+Generates images using AI models (GPT Image, Stable Diffusion).
 ```yaml
 agents:
   artist:
-    type: image  # Use ImageAgent
+    agent: ImageAgent
     role: Image Generator
     goal: Create images from descriptions
-    llm: dall-e-3  # or openai/dall-e-3
-    style: natural  # natural, vivid
+    llm: openai/gpt-image-2.5-flare
 ```
 
 ### AudioAgent
@@ -327,22 +326,23 @@ Text-to-Speech (TTS) and Speech-to-Text (STT) capabilities.
 ```yaml
 agents:
   narrator:
-    type: audio  # Use AudioAgent
+    agent: AudioAgent
     role: Audio Narrator
     goal: Convert text to speech
-    llm: tts-1  # or tts-1-hd
-    voice: alloy  # alloy, echo, fable, onyx, nova, shimmer
+    llm: openai/gpt-audio-1.5
+    audio:
+      voice: alloy  # alloy, echo, fable, onyx, nova, shimmer
 ```
 
 ### VideoAgent
-Generates videos using AI models (Sora, Runway).
+Generates videos using AI models (Veo, Runway).
 ```yaml
 agents:
   video_creator:
-    type: video  # Use VideoAgent
+    agent: VideoAgent
     role: Video Generator
     goal: Create videos from descriptions
-    llm: openai/sora-2
+    llm: vertex_ai/veo-3.1-generate-001  # needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT
 ```
 
 ### DeepResearchAgent
@@ -350,10 +350,10 @@ Automated deep research using specialized APIs.
 ```yaml
 agents:
   researcher:
-    type: deep_research  # Use DeepResearchAgent
+    agent: DeepResearchAgent
     role: Deep Researcher
     goal: Conduct comprehensive research
-    llm: o3-deep-research  # or deep-research-pro for Gemini
+    llm: gpt-5.6-sol
 ```
 
 ### OCRAgent
@@ -361,10 +361,10 @@ Extract text from documents and images.
 ```yaml
 agents:
   document_reader:
-    type: ocr  # Use OCRAgent
+    agent: OCRAgent
     role: Document Reader
     goal: Extract text from images and PDFs
-    llm: gpt-4o-mini
+    llm: mistral/mistral-ocr-latest  # needs MISTRAL_API_KEY
 ```
 
 ### RouterAgent
@@ -372,12 +372,12 @@ Dynamically routes to different models based on task.
 ```yaml
 agents:
   smart_router:
-    type: router  # Use RouterAgent
+    agent: RouterAgent
     role: Smart Router
     goal: Route tasks to optimal models
     models:
-      - gpt-4o-mini
-      - gpt-4o
+      - gpt-6-luna
+      - gpt-6.2-sol
     routing_strategy: cost-optimized  # auto, cost-optimized, performance-optimized
 ```
 

@@ -27,11 +27,12 @@ const SETTINGS = [
     description: "Any OpenAI-compatible model id. New chats use this. A provider-prefixed id (anthropic/…, gemini/…, ollama/…) routes through litellm to that provider — set its API key in the environment, or run Ollama locally. For an OpenAI-compatible endpoint instead, set a Base URL and use that endpoint’s bare model id.",
     keywords: ["llm", "gpt", "claude", "provider"],
     control: { kind: "combobox", suggestions: [
-      "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-4o-mini", "gpt-4o", "gpt-4.1-mini",
+      "gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-terra",
         "anthropic/claude-sonnet-5-5", "gemini/gemini-3.8-flash",
         "ollama/llama3.2",
         "lm_studio/qwen2.5-7b-instruct", "hosted_vllm/meta-llama/Llama-3.1-8B-Instruct",
         "huggingface/meta-llama/Llama-3.1-8B-Instruct", "openrouter/qwen/qwen-2.5-72b-instruct",
+        "gpt-4o-mini", "gpt-4o", "gpt-4.1-mini",
     ]},
     default: "gpt-6-luna" },
 
@@ -113,6 +114,10 @@ const SETTINGS = [
       { value: 4000, label: "4,000 characters" }, { value: 8000, label: "8,000 characters" },
     ]}, default: 4000 },
 
+  { key: "memory", section: "chat", label: "Remember facts about me",
+    description: "Keeps names and preferences you mention on this computer and sends them to the model in new chats.",
+    control: { kind: "toggle" }, default: false },
+
   // ---- Appearance ---------------------------------------------------------
   { key: "theme", section: "appearance", label: "Theme",
     control: { kind: "segmented", options: [
@@ -154,8 +159,7 @@ const SETTINGS = [
   { key: "approval_timeout", section: "safety", label: "Approval timeout",
     description: "Seconds to wait before declining an unanswered request.",
     control: { kind: "number", min: 10, max: 3600, step: 10, unit: "s" },
-    default: 300, validate: clampNum(10, 3600),
-    visibleWhen: (g) => g("approval_mode") !== "never" },
+    default: 300, validate: clampNum(10, 3600) },
 
   { key: "confirm_delete", section: "safety", label: "Confirm before deleting a chat",
     control: { kind: "toggle" }, default: true },
@@ -187,6 +191,13 @@ const SETTINGS = [
     confirm: { when: () => true,
                message: "Delete every conversation? This cannot be undone." } },
 
+  { key: "clear_memory", section: "data", label: "Forget what it remembers",
+    description: "Removes the remembered facts. Conversations stay.",
+    keywords: ["memory", "reset", "wipe", "clear"],
+    control: { kind: "action", verb: "Forget", danger: true }, action: "clear_memory",
+    confirm: { when: () => true,
+               message: "Forget everything it remembers about you? This cannot be undone." } },
+
   // ---- About --------------------------------------------------------------
   { key: "version", section: "about", label: "PraisonAI Desktop",
     control: { kind: "readout", value: () =>
@@ -212,7 +223,7 @@ const SETTINGS = [
 
   // ---- Integrations -------------------------------------------------------
   { key: "mcp_servers", section: "integrations", label: "MCP servers",
-    description: "Saved for a future release. Servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
+    description: "Chat can use the tools of enabled remote connectors. Local servers listed here are stored only \u2014 the engine does not launch them yet, so the model cannot use them.",
     keywords: ["tools", "model context protocol", "stdio", "extensions"],
     control: { kind: "action", verb: "Manage" }, action: "mcp" },
 

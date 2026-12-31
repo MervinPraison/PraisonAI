@@ -5,6 +5,9 @@
  * Extracts text from documents and images using AI models.
  */
 
+import { connectionOf } from '../llm/openaiClientOptions';
+import { setHidden } from '../utils/hidden';
+
 // ============================================================================
 // Configuration Types
 // ============================================================================
@@ -16,9 +19,9 @@
 export interface OCRConfig {
   /** Include base64 images in response */
   includeImageBase64?: boolean;
-  /** Specific pages to extract (for PDFs) */
+  /** Specific pages to extract (for PDFs). The first page is 0. */
   pages?: number[];
-  /** Maximum images per page */
+  /** Most images to extract */
   imageLimit?: number;
   /** Timeout in seconds */
   timeout?: number;
@@ -70,10 +73,7 @@ export interface OCRExtractRequest {
   apiKey?: string;
 }
 
-/**
- * A pluggable OCR backend. Supplying one is the only way to make
- * `OCRAgent.extract()` return text.
- */
+/** Your own OCR backend, used instead of Mistral. */
 export type OCRExtractor = (request: OCRExtractRequest) => Promise<OCRResult>;
 
 /**
@@ -81,11 +81,8 @@ export type OCRExtractor = (request: OCRExtractRequest) => Promise<OCRResult>;
  */
 export interface OCRAgentConfig {
   /**
-   * OCR backend that performs the extraction.
-   *
-   * Without one, `extract()` throws. It used to return a bracketed
-   * "[OCR extraction from <source> ...]" string and log `✓ OCR complete`, so a
-   * caller could not tell a fabricated document from a real one.
+   * Your own OCR backend. Without one, documents are read by Mistral with
+   * `apiKey` or the MISTRAL_API_KEY environment variable.
    */
   extractor?: OCRExtractor;
   /** Agent name */
@@ -129,7 +126,8 @@ const DEFAULT_OCR_CONFIG: Required<OCRConfig> = {
  * Extracts text from documents (PDFs) and images using AI models.
  * 
  * Supported Providers:
- * - Mistral: `mistral/mistral-ocr-latest`
+ * - Mistral: `mistral/mistral-ocr-latest` (needs MISTRAL_API_KEY)
+ * - Any other: pass an `extractor`
  * 
  * @example
  * ```typescript
@@ -155,8 +153,8 @@ export class OCRAgent {
   private readonly instructions?: string;
   private readonly llm: string;
   private readonly baseUrl?: string;
-  private readonly apiKey?: string;
-  private readonly ocrConfig: Required<OCRConfig>;
+  private readonly apiKey!: string | undefined;
+  private readonly ocrConfig!: Required<OCRConfig>;
   private readonly verbose: boolean | number;
   private readonly extractor?: OCRExtractor;
 
@@ -167,20 +165,22 @@ export class OCRAgent {
     this.name = config.name || 'OCRAgent';
     this.instructions = config.instructions;
     this.llm = llm || process.env.PRAISONAI_OCR_MODEL || OCRAgent.DEFAULT_MODEL;
-    this.baseUrl = config.baseUrl;
-    this.apiKey = config.apiKey;
+    const { apiKey, baseURL } = connectionOf(config);
+    this.baseUrl = baseURL;
+    setHidden(this, { apiKey });
     this.verbose = config.verbose ?? true;
     this.extractor = config.extractor;
 
     // Resolve OCR configuration
-    this.ocrConfig = this.resolveOCRConfig(config.ocr);
+    setHidden(this, { ocrConfig: this.resolveOCRConfig(config.ocr) });
   }
 
   private resolveOCRConfig(ocr?: boolean | OCRConfig): Required<OCRConfig> {
     if (ocr === undefined || ocr === true || ocr === false) {
       return { ...DEFAULT_OCR_CONFIG };
     }
-    return { ...DEFAULT_OCR_CONFIG, ...ocr };
+    const { apiKey = '', baseURL: apiBase = '' } = connectionOf(ocr);
+    return { ...DEFAULT_OCR_CONFIG, ...ocr, apiKey, apiBase };
   }
 
   private buildDocument(source: string): { type: string; [key: string]: string } {
@@ -202,7 +202,7 @@ export class OCRAgent {
   /**
    * Extract text from a document or image.
    * 
-   * @param source - URL or path to document/image
+   * @param source - URL of a document or image, or the path of a local file, which is sent to Mistral
    * @param options - Override options for this extraction
    * @returns OCRResult with pages, markdown content, and metadata
    */
@@ -222,19 +222,16 @@ export class OCRAgent {
     // Build document reference
     const document = this.buildDocument(source);
 
-    // No backend, no result. This deliberately throws instead of returning a
-    // shaped placeholder: the previous code returned a bracketed "[OCR
-    // extraction from <source> ...]" string, logged `✓ OCR complete`, and handed
-    // downstream code something that looked exactly like a real extraction.
-    if (!this.extractor) {
+    const apiKey = this.apiKey || this.ocrConfig.apiKey || (this.extractor ? undefined : process.env.MISTRAL_API_KEY);
+    if (!this.extractor && !apiKey) {
       throw new Error(
-        `OCRAgent has no extractor configured, so '${source}' was not read. ` +
-          "Pass one explicitly, e.g. `new OCRAgent({ extractor: myMistralOcrCall })`. " +
-          `Intended model: ${model}.`
+        `OCRAgent has no extractor configured and no Mistral key, so '${source}' was not read. ` +
+          'Set MISTRAL_API_KEY, pass `apiKey`, or pass your own `extractor`.'
       );
     }
+    const extractor = this.extractor ?? (await import('./ocr-mistral')).mistralOCR;
 
-    const result = await this.extractor({
+    const result = await extractor({
       source,
       document,
       model,
@@ -244,8 +241,8 @@ export class OCRAgent {
         pages: options?.pages ?? this.ocrConfig.pages,
         imageLimit: options?.imageLimit ?? this.ocrConfig.imageLimit,
       },
-      baseUrl: this.baseUrl,
-      apiKey: this.apiKey,
+      baseUrl: this.baseUrl || this.ocrConfig.apiBase || undefined,
+      apiKey,
     });
 
     this.log('✓ OCR complete');

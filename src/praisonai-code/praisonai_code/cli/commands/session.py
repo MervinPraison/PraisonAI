@@ -500,12 +500,13 @@ def session_resume(
 
     # Continue the run with the restored state via the shared run path so
     # behaviour matches `praisonai run --session <id>`.
-    from .run import _run_prompt
+    from .run import _apply_config_defaults, _run_prompt
 
     _run_prompt(
         prompt=prompt,
         model=restored.model,
         session=session_id,
+        permissions_config=_apply_config_defaults(None, None, None)[2],
     )
 
 

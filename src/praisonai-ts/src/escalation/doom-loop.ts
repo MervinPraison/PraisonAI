@@ -12,6 +12,7 @@
  */
 
 import { Logger } from '../utils/logger';
+import { timerDelay } from '../utils/timers';
 
 /** Python parity: escalation/doom_loop.py:17 `DoomLoopType(Enum)`. */
 export enum DoomLoopType {
@@ -398,7 +399,7 @@ export class DoomLoopDetector {
     const delay = Math.min(this.currentBackoff, this.config.maxBackoff);
     this.currentBackoff *= this.config.backoffMultiplier;
     if (delay > 0) {
-      await new Promise<void>((resolve) => setTimeout(resolve, delay * 1000));
+      await new Promise<void>((resolve) => setTimeout(resolve, timerDelay(delay * 1000)));
     }
     return delay;
   }

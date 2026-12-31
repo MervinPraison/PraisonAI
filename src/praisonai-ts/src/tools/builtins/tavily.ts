@@ -2,11 +2,13 @@
  * Tavily Tools (Search, Extract, Crawl, Map)
  * 
  * Web search, content extraction, crawling, and site mapping.
- * Package: @tavily/ai-sdk (uses @tavily/core internally)
+ * Calls Tavily's API, so no package is needed. Only `getTavilyAISDKTool` loads
+ * @tavily/ai-sdk.
  */
 
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
 import { MissingDependencyError, MissingEnvVarError } from '../registry/types';
+import { fetchJson } from '../../utils/fetch-json';
 
 export const TAVILY_METADATA: ToolMetadata = {
   id: 'tavily',
@@ -28,6 +30,7 @@ export const TAVILY_METADATA: ToolMetadata = {
     crawl: true,
   },
   packageName: '@tavily/ai-sdk',
+  needsPackage: false,
 };
 
 // Search types
@@ -106,20 +109,39 @@ export interface TavilyCrawlResult {
   }>;
 }
 
-// Helper to check env and load package
-async function loadTavilyPackage() {
-  if (!process.env.TAVILY_API_KEY) {
-    throw new MissingEnvVarError(
-      TAVILY_METADATA.id,
-      'TAVILY_API_KEY',
-      TAVILY_METADATA.docsSlug
-    );
-  }
+function requireKey(given?: string): string {
+  const key = given || process.env.TAVILY_API_KEY;
+  if (key) return key;
+  throw new MissingEnvVarError(
+    TAVILY_METADATA.id,
+    'TAVILY_API_KEY',
+    TAVILY_METADATA.docsSlug
+  );
+}
 
+/** Unset options are left out by JSON. */
+async function callTavily(path: 'search' | 'extract' | 'crawl', apiKey: string | undefined, body: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal) {
+  return fetchJson('Tavily', `https://api.tavily.com/${path}`, {
+    headers: { authorization: `Bearer ${requireKey(apiKey)}` },
+    body,
+    signal,
+    timeoutMs,
+  });
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const pages = (answer: any): Array<{ url: string; rawContent: string }> =>
+  (answer.results || []).map((r: { url: string; raw_content: string }) => ({ url: r.url, rawContent: r.raw_content }));
+
+// Helper to load the package
+async function loadTavilyPackage() {
   try {
     // @ts-ignore - optional dependency
     return await import('@tavily/ai-sdk');
-  } catch {
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
+      throw new Error('@tavily/ai-sdk can only be loaded from an ES module: call getTavilyAISDKTool from one, or use tavilySearch, tavilyExtract or tavilyCrawl, which need no package.');
+    }
     throw new MissingDependencyError(
       TAVILY_METADATA.id,
       TAVILY_METADATA.packageName,
@@ -135,9 +157,6 @@ async function loadTavilyPackage() {
  * Returns a PraisonTool that can be used with agents or directly
  */
 export function tavilySearch(config?: TavilySearchConfig): PraisonTool<TavilySearchInput, TavilySearchResult> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let cachedTool: any = null;
-
   return {
     name: 'tavilySearch',
     description: 'Search the web for information using Tavily. Returns relevant results with content snippets and optional AI-generated answers.',
@@ -161,29 +180,18 @@ export function tavilySearch(config?: TavilySearchConfig): PraisonTool<TavilySea
       },
       required: ['query'],
     },
-    execute: async (input: TavilySearchInput, _context?: ToolExecutionContext): Promise<TavilySearchResult> => {
-      const pkg = await loadTavilyPackage();
-      
-      // Create the AI SDK tool with config
-      if (!cachedTool) {
-        cachedTool = pkg.tavilySearch({
-          apiKey: config?.apiKey || process.env.TAVILY_API_KEY,
-          searchDepth: config?.searchDepth,
-          topic: config?.topic,
-          includeAnswer: config?.includeAnswer,
-          maxResults: config?.maxResults,
-          includeImages: config?.includeImages,
-          timeRange: config?.timeRange,
-          includeDomains: config?.includeDomains,
-          excludeDomains: config?.excludeDomains,
-        });
-      }
-      
-      // AI SDK tools have execute method - call with required params
-      const result = await cachedTool.execute(
-        { query: input.query, searchDepth: input.searchDepth, timeRange: input.timeRange },
-        { toolCallId: 'tavily-search', messages: [] }
-      );
+    execute: async (input: TavilySearchInput, context?: ToolExecutionContext): Promise<TavilySearchResult> => {
+      const result = await callTavily('search', config?.apiKey, {
+        query: input.query,
+        search_depth: input.searchDepth ?? config?.searchDepth,
+        topic: config?.topic,
+        include_answer: config?.includeAnswer,
+        max_results: config?.maxResults,
+        include_images: config?.includeImages,
+        time_range: input.timeRange ?? config?.timeRange,
+        include_domains: config?.includeDomains,
+        exclude_domains: config?.excludeDomains,
+      }, 60_000, context?.signal);
       
       // Transform to our result type
       return {
@@ -194,9 +202,9 @@ export function tavilySearch(config?: TavilySearchConfig): PraisonTool<TavilySea
           score: r.score,
         })),
         answer: result.answer,
-        images: result.images,
+        images: result.images?.map((image: string | { url: string }) => (typeof image === 'string' ? { url: image } : image)),
         query: result.query,
-        responseTime: result.responseTime,
+        responseTime: result.response_time,
       };
     },
   };
@@ -206,9 +214,6 @@ export function tavilySearch(config?: TavilySearchConfig): PraisonTool<TavilySea
  * Create a Tavily Extract tool
  */
 export function tavilyExtract(config?: TavilyExtractConfig): PraisonTool<TavilyExtractInput, TavilyExtractResult> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let cachedTool: any = null;
-
   return {
     name: 'tavilyExtract',
     description: 'Extract structured content from web pages using Tavily. Provide URLs to extract their content.',
@@ -232,27 +237,13 @@ export function tavilyExtract(config?: TavilyExtractConfig): PraisonTool<TavilyE
       },
       required: ['urls'],
     },
-    execute: async (input: TavilyExtractInput, _context?: ToolExecutionContext): Promise<TavilyExtractResult> => {
-      const pkg = await loadTavilyPackage();
-      
-      if (!cachedTool) {
-        cachedTool = pkg.tavilyExtract({
-          apiKey: config?.apiKey || process.env.TAVILY_API_KEY,
-          extractDepth: config?.extractDepth,
-        });
-      }
-      
-      const result = await cachedTool.execute(
-        { urls: input.urls, extractDepth: input.extractDepth, query: input.query },
-        { toolCallId: 'tavily-extract', messages: [] }
-      );
-      
-      return {
-        results: (result.results || []).map((r: { url: string; rawContent: string }) => ({
-          url: r.url,
-          rawContent: r.rawContent,
-        })),
-      };
+    execute: async (input: TavilyExtractInput, context?: ToolExecutionContext): Promise<TavilyExtractResult> => {
+      const result = await callTavily('extract', config?.apiKey, {
+        urls: input.urls,
+        extract_depth: input.extractDepth ?? config?.extractDepth,
+        query: input.query,
+      }, 60_000, context?.signal);
+      return { results: pages(result) };
     },
   };
 }
@@ -261,9 +252,6 @@ export function tavilyExtract(config?: TavilyExtractConfig): PraisonTool<TavilyE
  * Create a Tavily Crawl tool
  */
 export function tavilyCrawl(config?: TavilyCrawlConfig): PraisonTool<TavilyCrawlInput, TavilyCrawlResult> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let cachedTool: any = null;
-
   return {
     name: 'tavilyCrawl',
     description: 'Crawl a website using Tavily. Discovers and extracts content from multiple pages starting from a base URL.',
@@ -294,31 +282,15 @@ export function tavilyCrawl(config?: TavilyCrawlConfig): PraisonTool<TavilyCrawl
       },
       required: ['url'],
     },
-    execute: async (input: TavilyCrawlInput, _context?: ToolExecutionContext): Promise<TavilyCrawlResult> => {
-      const pkg = await loadTavilyPackage();
-      
-      if (!cachedTool) {
-        cachedTool = pkg.tavilyCrawl({
-          apiKey: config?.apiKey || process.env.TAVILY_API_KEY,
-          maxDepth: config?.maxDepth,
-          extractDepth: config?.extractDepth,
-          instructions: config?.instructions,
-          allowExternal: config?.allowExternal,
-        });
-      }
-      
-      const result = await cachedTool.execute(
-        { url: input.url, maxDepth: input.maxDepth, extractDepth: input.extractDepth, instructions: input.instructions, allowExternal: input.allowExternal },
-        { toolCallId: 'tavily-crawl', messages: [] }
-      );
-      
-      return {
-        baseUrl: result.baseUrl || input.url,
-        results: (result.results || []).map((r: { url: string; rawContent: string }) => ({
-          url: r.url,
-          rawContent: r.rawContent,
-        })),
-      };
+    execute: async (input: TavilyCrawlInput, context?: ToolExecutionContext): Promise<TavilyCrawlResult> => {
+      const result = await callTavily('crawl', config?.apiKey, {
+        url: input.url,
+        max_depth: input.maxDepth ?? config?.maxDepth,
+        extract_depth: input.extractDepth ?? config?.extractDepth,
+        instructions: input.instructions ?? config?.instructions,
+        allow_external: input.allowExternal ?? config?.allowExternal,
+      }, 150_000, context?.signal);
+      return { baseUrl: result.base_url || input.url, results: pages(result) };
     },
   };
 }
@@ -328,8 +300,8 @@ export function tavilyCrawl(config?: TavilyCrawlConfig): PraisonTool<TavilyCrawl
  * This returns the native @tavily/ai-sdk tool
  */
 export async function getTavilyAISDKTool(type: 'search' | 'extract' | 'crawl' | 'map' = 'search', config?: TavilySearchConfig) {
+  const apiKey = requireKey(config?.apiKey);
   const pkg = await loadTavilyPackage();
-  const apiKey = config?.apiKey || process.env.TAVILY_API_KEY;
   
   switch (type) {
     case 'search':

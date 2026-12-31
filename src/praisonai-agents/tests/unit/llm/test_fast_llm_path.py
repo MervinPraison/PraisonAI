@@ -49,9 +49,9 @@ def transport(request, monkeypatch, tmp_path):
 
 def _set_mode(monkeypatch, fast):
     if fast:
-        monkeypatch.setenv("PRAISONAI_NATIVE", "1")
+        monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)  # the default
     else:
-        monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)
+        monkeypatch.setenv("PRAISONAI_NATIVE", "0")
 
 
 def _both(monkeypatch, transport, script, run):
@@ -74,6 +74,12 @@ def _both(monkeypatch, transport, script, run):
     return out
 
 
+@pytest.fixture
+def quick_retries(monkeypatch):
+    """The SDK still retries as often, without its half-second back-off."""
+    monkeypatch.setattr("openai._base_client.INITIAL_RETRY_DELAY", 0.001)
+
+
 def _bodies(server):
     return [body for _, _, body in server.requests]
 
@@ -89,6 +95,19 @@ def test_flag_off_or_no_transport_builds_the_real_sdk_client(monkeypatch, transp
     assert isinstance(OpenAIClient(base_url="http://127.0.0.1:9/v1").sync_client, openai.OpenAI)
     monkeypatch.setattr(_fast_client, "_transport", transport)
     assert isinstance(OpenAIClient(base_url="http://127.0.0.1:9/v1").sync_client, _fast_client.FastOpenAIClient)
+
+
+@pytest.mark.parametrize("value, fast", [(None, True), ("", True), ("1", True), ("on", True),
+                                         ("0", False), ("false", False), ("off", False), ("maybe", False)])
+def test_the_fast_path_is_the_default_and_can_be_turned_off(monkeypatch, transport, value, fast):
+    import openai
+    if value is None:
+        monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)
+    else:
+        monkeypatch.setenv("PRAISONAI_NATIVE", value)
+    client = OpenAIClient(base_url="http://127.0.0.1:9/v1")
+    assert isinstance(client.sync_client, _fast_client.FastOpenAIClient if fast else openai.OpenAI)
+    assert isinstance(client.async_client, _fast_client.AsyncFastOpenAIClient if fast else openai.AsyncOpenAI)
 
 
 def test_replaced_sdk_classes_keep_the_sdk_route(monkeypatch, transport):
@@ -385,7 +404,7 @@ def test_ineligible_calls_go_to_the_sdk(monkeypatch, transport, extra):
     {"ALL_PROXY": "https://127.0.0.1:9"},
     {"SSL_CERT_FILE": "/nonexistent/ca.pem"},
 ])
-def test_sdk_only_environment_goes_to_the_sdk(monkeypatch, transport, env):
+def test_sdk_only_environment_goes_to_the_sdk(monkeypatch, transport, quick_retries, env):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     _set_mode(monkeypatch, True)
@@ -727,6 +746,51 @@ def test_assigned_client_options_reach_both_routes(monkeypatch, transport):
     assert fast._sdk_client.api_key == "sk-newer"
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+def test_organization_and_project_stay_with_the_client(monkeypatch, transport, is_async):
+    _set_mode(monkeypatch, True)
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-original")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "project-original")
+    server = ScriptedServer([(200, {}, completion())])
+
+    async def run():
+        owner = OpenAIClient(base_url=server.url, max_retries=0)
+        client = owner.async_client if is_async else owner.sync_client
+        monkeypatch.setenv("OPENAI_ORG_ID", "org-later")
+        monkeypatch.setenv("OPENAI_PROJECT_ID", "project-later")
+
+        async def send(**kwargs):
+            result = client.chat.completions.create(
+                model="m", messages=[{"role": "user", "content": "x"}], **kwargs
+            )
+            if is_async:
+                await result
+
+        await send()
+        await send(extra_headers={"X": "fallback"})
+        client.organization, client.project = "org-assigned", "project-assigned"
+        await send()
+        await send(extra_headers={"X": "fallback"})
+        if is_async:
+            await client.close()
+        else:
+            client.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.close()
+
+    assert len(transport.calls) == 2
+    assert [(headers.get("openai-organization"), headers.get("openai-project"))
+            for _, headers, _ in server.requests] == [
+        ("org-original", "project-original"),
+        ("org-original", "project-original"),
+        ("org-assigned", "project-assigned"),
+        ("org-assigned", "project-assigned"),
+    ]
+
+
 def _logprobs_completion():
     body = completion("see [1]")
     body["choices"][0]["logprobs"] = {"content": [{"token": "see", "logprob": -0.25, "bytes": [115],
@@ -799,7 +863,7 @@ def test_in_place_list_edits_reach_model_dump_like_the_sdk(monkeypatch, transpor
 
 
 @pytest.mark.parametrize("option,value", [("timeout", "httpx-timeout"), ("max_retries", -1), ("max_retries", 1.5)])
-def test_unsupported_client_options_go_to_the_sdk(monkeypatch, transport, option, value):
+def test_unsupported_client_options_go_to_the_sdk(monkeypatch, transport, quick_retries, option, value):
     if value == "httpx-timeout":
         from openai import _base_client
         value = (getattr(_base_client, "httpx2", None) or _base_client.httpx).Timeout(3.0)
@@ -1392,7 +1456,14 @@ def test_sync_bridge_cancellation_disconnects_in_progress_request(monkeypatch, t
                 model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}]))
             received = bytearray()
             while b'"content":"hi"' not in received:
-                chunk = await asyncio.wait_for(loop.sock_recv(peer, 4096), timeout=2)
+                read = asyncio.ensure_future(loop.sock_recv(peer, 4096))
+                done, _ = await asyncio.wait({read, task}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+                if read not in done:  # show why no request came, not only that none did
+                    read.cancel()
+                    assert task in done, f"no request within 10 s, got {bytes(received)!r}"
+                    task.result()
+                    pytest.fail(f"the call returned before writing the request, got {bytes(received)!r}")
+                chunk = read.result()
                 assert chunk, "connection closed before writing the request"
                 received.extend(chunk)
             task.cancel()
@@ -1487,13 +1558,53 @@ def test_sync_bridge_follows_redirects_to_other_hosts_without_aiohttp(monkeypatc
 
 # -- sync bridge: threaded http.client path against real local sockets ---------
 
+_socket_log = []  # what happened to the sockets during one ``threaded`` test, in order
+
+
+def _log_socket(what, sock=None):
+    """Note one event with its time, thread, socket and callers; ``_RawServer.close`` prints them."""
+    import threading
+    where = ""
+    if sock is not None:
+        ends = []
+        for name in ("getsockname", "getpeername"):
+            try:
+                ends.append(str(getattr(sock, name)()[1]))
+            except (OSError, IndexError):  # closed, not connected, or no TCP socket
+                ends.append("?")
+        frame, callers = sys._getframe(1), []
+        while frame is not None and len(callers) < 4:
+            name = os.path.basename(frame.f_code.co_filename)
+            if name not in ("socket.py", "ssl.py") and frame.f_code.co_name != "logged":
+                callers.append(f"{name}:{frame.f_lineno}")
+            frame = frame.f_back
+        where = f" fd={sock.fileno()} port {'->'.join(ends)} from {' < '.join(callers)}"
+    _socket_log.append(f"{time.monotonic():.4f} [{threading.current_thread().name}] {what}{where}")
+
+
+def _log_socket_ends(monkeypatch):
+    """Note every ``shutdown`` and ``close`` of a Python socket, whoever calls it."""
+    def noting(name):
+        real = getattr(socket.socket, name)
+
+        def logged(sock, *args):
+            if sock.fileno() != -1:
+                _log_socket(f"{name}{args}", sock)
+            return real(sock, *args)
+        return logged
+
+    _socket_log.clear()
+    for name in ("shutdown", "close"):
+        monkeypatch.setattr(socket.socket, name, noting(name))
+
+
 class _RawServer:
     """A loopback HTTP(S) server for the threaded path that counts what it sees.
 
     ``plan(n)`` says what to do with the n-th request (from 1): ``"reply"`` with a
-    completion (keep-alive) or ``"hang"``: read it, never answer, and wait for the
-    client to close. ``handshake=False`` (TLS only) accepts TCP but never answers
-    the ClientHello. Every socket has a timeout so a broken client can't hang it.
+    completion (keep-alive), ``"late"``: the same after a moment, or ``"hang"``:
+    read it, never answer, and wait for the client to close. ``handshake=False``
+    (TLS only) accepts TCP but never answers the ClientHello. Every socket has a timeout so a broken client can't hang it.
     """
 
     def __init__(self, tls=None, plan=lambda n: "reply", handshake=True):
@@ -1507,6 +1618,7 @@ class _RawServer:
         self.cond = threading.Condition()
         self.connections, self.hellos, self.closed = 0, 0, 0
         self.requests = []  # request bodies, in arrival order
+        self.ends = []  # why each connection ended
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(16)
@@ -1521,6 +1633,7 @@ class _RawServer:
                 client, _ = self.sock.accept()
             except OSError:
                 return
+            _log_socket("server: accepted", client)
             with self.cond:
                 self.connections += 1
                 self.cond.notify_all()
@@ -1532,7 +1645,7 @@ class _RawServer:
 
     def _serve(self, client):
         client.settimeout(15)
-        conn = client
+        conn, why = client, "the client closed it"
         try:
             if self.ctx is not None:
                 if not self.handshake:
@@ -1543,6 +1656,7 @@ class _RawServer:
                         self._drain(client)
                     return
                 conn = self.ctx.wrap_socket(client, server_side=True)
+                _log_socket("server: TLS handshake done", conn)
             buf = b""
             while True:
                 while b"\r\n\r\n" not in buf:
@@ -1562,21 +1676,28 @@ class _RawServer:
                         return
                     buf += chunk
                 body, buf = buf[:length], buf[length:]
+                _log_socket(f"server: read {body!r}", conn)
                 with self.cond:
                     self.requests.append(body)
                     n = len(self.requests)
                     self.cond.notify_all()
-                if self.plan(n) == "hang":
+                plan = self.plan(n)
+                if plan == "hang":
                     self._drain(conn)
                     return
+                if plan == "late":
+                    time.sleep(0.05)
                 payload = json.dumps(completion(f"reply {n}")).encode()
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                              b"Content-Length: %d\r\n\r\n" % len(payload) + payload)
-        except OSError:  # ssl.SSLError included
-            pass
+                _log_socket(f"server: sent reply {n}", conn)
+        except OSError as e:  # ssl.SSLError included
+            why = repr(e)
         finally:
+            _log_socket(f"server: connection ended, {why}", conn)
             with self.cond:
                 self.closed += 1
+                self.ends.append(why)
                 self.cond.notify_all()
             conn.close()
             client.close()
@@ -1588,6 +1709,12 @@ class _RawServer:
 
     def close(self):
         self.sock.close()
+        import platform
+        import ssl
+        # pytest shows this when a test fails
+        print("_RawServer connections ended:", self.ends)
+        print("Socket events:", *_socket_log, sep="\n  ")
+        print("On", platform.release(), ssl.OPENSSL_VERSION)
 
 
 async def _until(predicate, timeout=5.0, what="condition"):
@@ -1623,11 +1750,13 @@ def threaded(monkeypatch, tmp_path):
     native = FastTransport()
     native.tls = (cert, key)
     native.opened = []
+    _log_socket_ends(monkeypatch)
     real_connection = FastTransport._connection
 
     def connection(parts, key, connect_timeout, sock=None):
         conn = real_connection(parts, key, connect_timeout, sock)
         native.opened.append(conn)
+        _log_socket("client: connected", conn.sock)
         return conn
 
     async def no_aiohttp(*args, **kwargs):
@@ -1807,6 +1936,24 @@ async def _wait_closed(server, n):
     await _until(lambda: server.count("closed") >= n, 2, "the server to see the connection closed")
 
 
+def test_a_shut_down_socket_is_named_in_the_socket_events(threaded, capsys):
+    """The events have to name who shut a socket down: that is what a failure in CI is read for."""
+    server = _RawServer(tls=threaded.tls)
+
+    def shuts_it(sock):
+        sock.shutdown(socket.SHUT_RDWR)
+
+    try:
+        with socket.create_connection(("127.0.0.1", server.port)) as sock:
+            port = sock.getsockname()[1]
+            shuts_it(sock)
+    finally:
+        server.close()
+    line = next(x for x in capsys.readouterr().out.splitlines() if "shutdown(" in x)
+    assert f"port {port}->{server.port}" in line and "[MainThread]" in line
+    assert f"test_fast_llm_path.py:{shuts_it.__code__.co_firstlineno + 1}" in line
+
+
 def test_sync_bridge_call_after_cancel_works_and_nothing_is_resent(threaded):
     native = threaded
     server = _RawServer(tls=native.tls, plan=lambda n: "hang" if n == 1 else "reply")
@@ -1826,6 +1973,31 @@ def test_sync_bridge_call_after_cancel_works_and_nothing_is_resent(threaded):
         assert asyncio.run(run()) == [(200, "reply 2"), (200, "reply 3")]
         assert server.requests == [b'{"n": 1}', b'{"n": 2}', b'{"n": 3}']
         assert server.count("connections") == 2  # the cancelled one, then one reused for 2 and 3
+    finally:
+        server.close()
+
+
+def test_sync_bridge_a_cancelled_call_leaves_no_error_for_the_next_one_on_its_thread(threaded):
+    """The worker thread of a cancelled call serves later calls, also on pooled connections."""
+    from concurrent.futures import ThreadPoolExecutor
+    native = threaded
+    server = _RawServer(tls=native.tls, plan=lambda n: "hang" if n % 2 == 0 else "late")
+    url = server.url + "/chat/completions"
+    pooled = f"https://localhost:{server.port}/v1/chat/completions"  # a connection of its own
+    last = 21  # whether a cancelled read ends in an error or in an end of file is a race: try ten
+
+    async def run():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        for n in range(1, last + 1):
+            if n % 2 == 0:
+                await _cancel_hung_request(native, server, url, body=b'{"n": %d}' % n)
+            else:
+                assert (await native.asend("POST", pooled, {}, b'{"n": %d}' % n, (5, 5)))[0] == 200
+
+    try:
+        asyncio.run(run())
+        assert server.requests == [b'{"n": %d}' % n for n in range(1, last + 1)]
+        assert server.count("connections") == 1 + last // 2  # every good call used the same one
     finally:
         server.close()
 

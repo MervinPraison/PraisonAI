@@ -166,6 +166,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         self._agent = None
         self._model_options = {}
         self._completer = None
+        self._count_usage = None  # the owning agent's, for the research agent's requests
         
     def _get_llm(self):
         """Lazy load LLM instance."""
@@ -204,6 +205,8 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 output="verbose" if self.verbose > 0 else "silent",
                 **connection,
             )
+            if self._count_usage is not None:
+                self._agent._record_model_llm_usage = self._count_usage
         return self._agent
 
     def _format_agents_info(self, agents: List['Agent']) -> str:
@@ -391,11 +394,10 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if self.verbose >= 2:
             logger.info(f"Creating plan for: {request[:100]}...")
         
-        agent = self._get_agent()
-        if agent is not None:
-            response = agent.chat(prompt)
-        elif self._completer is not None:
+        if self._completer is not None:
             response = self._completer(prompt)
+        elif (agent := self._get_agent()) is not None:
+            response = agent.chat(prompt)
         else:
             response = self._get_llm().get_response(prompt)
         

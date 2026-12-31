@@ -11320,8 +11320,8 @@ xata = [
 [package.metadata]
 requires-dist = [
     { name = "a2a-sdk", extras = ["http-server"], marker = "extra == 'flow'", specifier = ">=1.0.0" },
-    { name = "ag2", marker = "extra == 'ag2'", specifier = ">=0.11.0" },
-    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=0.7.0" },
+    { name = "ag2", marker = "extra == 'ag2'", specifier = ">=0.11.0,<1" },
+    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=0.7.0,<2" },
     { name = "agentops", marker = "extra == 'agentops'", specifier = ">=0.3.12" },
     { name = "aidiagram", marker = "extra == 'diagram'", specifier = ">=0.2.5,<0.3" },
     { name = "aiohttp", marker = "extra == 'all'", specifier = ">=3.8.0" },

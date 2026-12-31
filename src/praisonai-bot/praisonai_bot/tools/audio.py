@@ -55,7 +55,7 @@ def tts_tool(
     Args:
         text: Text to convert to speech
         voice: Voice to use (e.g., "alloy", "echo", "fable", "onyx", "nova", "shimmer")
-        model: TTS model (default: "openai/tts-1")
+        model: TTS model (default: "openai/gpt-audio-1.5")
         output_dir: Directory to save audio (default: temp directory)
         output_format: Audio format (mp3, opus, aac, flac, wav)
         speed: Speaking-rate multiplier (0.25 to 4.0); provider default when None
@@ -87,7 +87,8 @@ def tts_tool(
             )
         
         # Build kwargs
-        kwargs = {"response_format": output_format}
+        # OpenAI's name for Ogg Opus, the voice-note format, is "opus".
+        kwargs = {"response_format": "opus" if output_format.lower() == "ogg" else output_format}
         if voice:
             kwargs["voice"] = voice
         if model:

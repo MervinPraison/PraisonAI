@@ -15,6 +15,7 @@
  */
 
 import type { Task } from '../types';
+import { timerDelay } from '../../utils/timers';
 
 /** Python `max_retry_delay`: the five-minute cap on exponential backoff. */
 export const MAX_RETRY_DELAY_SECONDS = 300;
@@ -43,7 +44,7 @@ export function sleepSeconds(
     timer: (fn: () => void, ms: number) => unknown = setTimeout
 ): Promise<void> {
     if (seconds <= 0) return Promise.resolve();
-    return new Promise((resolve) => { timer(resolve, seconds * 1000); });
+    return new Promise((resolve) => { timer(resolve, timerDelay(seconds * 1000)); });
 }
 
 /**

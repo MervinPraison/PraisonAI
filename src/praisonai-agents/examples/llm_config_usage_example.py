@@ -8,8 +8,8 @@ from praisonaiagents.config import LLMConfig
 def example_llm_param():
     """Using LLMConfig via the llm parameter."""
     config = LLMConfig(
-        model="gpt-4o",
-        fallback_models=["claude-3-5-sonnet", "gpt-4o-mini"],
+        model="gpt-6-luna",
+        fallback_models=["anthropic/claude-sonnet-5-5"],
         base_url="https://api.example.com",
         api_key="test-key"
     )
@@ -29,8 +29,8 @@ def example_llm_param():
 def example_model_param():
     """Using LLMConfig via the model parameter (preferred)."""
     config = LLMConfig(
-        model="gpt-4o", 
-        fallback_models=["claude-3-5-sonnet", "gpt-4o-mini"],
+        model="gpt-6-luna", 
+        fallback_models=["anthropic/claude-sonnet-5-5"],
         base_url="https://api.example.com",
         api_key="test-key"
     )
@@ -52,7 +52,7 @@ def example_traditional():
     agent = Agent(
         name="Assistant",
         instructions="You are a helpful assistant",
-        model="gpt-4o",
+        model="gpt-6-luna",
         base_url="https://api.example.com",
         api_key="test-key"
     )

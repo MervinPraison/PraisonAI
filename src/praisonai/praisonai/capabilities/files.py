@@ -7,6 +7,8 @@ Provides file upload and management functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict, Literal, BinaryIO
 
+from ._request import call_kwargs, list_items
+
 
 @dataclass
 class FileResult:
@@ -19,6 +21,24 @@ class FileResult:
     purpose: Optional[str] = None
     status: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _to_result(
+    response: Any,
+    file_id: str = '',
+    purpose: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> FileResult:
+    return FileResult(
+        id=getattr(response, 'id', file_id),
+        object=getattr(response, 'object', 'file'),
+        bytes=getattr(response, 'bytes', None),
+        created_at=getattr(response, 'created_at', None),
+        filename=getattr(response, 'filename', None),
+        purpose=getattr(response, 'purpose', purpose),
+        status=getattr(response, 'status', None),
+        metadata=metadata or {},
+    )
 
 
 def file_create(
@@ -57,32 +77,17 @@ def file_create(
         file_obj = open(file, 'rb')
     
     try:
-        call_kwargs = {
-            'file': file_obj,
-            'purpose': purpose,
-            'custom_llm_provider': custom_llm_provider,
-            'timeout': timeout,
-        }
-        
-        if api_key:
-            call_kwargs['api_key'] = api_key
-        if api_base:
-            call_kwargs['api_base'] = api_base
-        
-        call_kwargs.update(kwargs)
-        
-        response = litellm.create_file(**call_kwargs)
-        
-        return FileResult(
-            id=getattr(response, 'id', ''),
-            object=getattr(response, 'object', 'file'),
-            bytes=getattr(response, 'bytes', None),
-            created_at=getattr(response, 'created_at', None),
-            filename=getattr(response, 'filename', None),
-            purpose=getattr(response, 'purpose', purpose),
-            status=getattr(response, 'status', None),
-            metadata=metadata or {},
-        )
+        response = litellm.create_file(**call_kwargs(
+            {
+                'file': file_obj,
+                'purpose': purpose,
+                'custom_llm_provider': custom_llm_provider,
+                'timeout': timeout,
+            },
+            {'api_key': api_key, 'api_base': api_base},
+            kwargs,
+        ))
+        return _to_result(response, purpose=purpose, metadata=metadata)
     finally:
         if isinstance(file, str) and hasattr(file_obj, 'close'):
             file_obj.close()
@@ -111,32 +116,17 @@ async def afile_create(
         file_obj = await open_binary_file(file, open)
     
     try:
-        call_kwargs = {
-            'file': file_obj,
-            'purpose': purpose,
-            'custom_llm_provider': custom_llm_provider,
-            'timeout': timeout,
-        }
-        
-        if api_key:
-            call_kwargs['api_key'] = api_key
-        if api_base:
-            call_kwargs['api_base'] = api_base
-        
-        call_kwargs.update(kwargs)
-        
-        response = await litellm.acreate_file(**call_kwargs)
-        
-        return FileResult(
-            id=getattr(response, 'id', ''),
-            object=getattr(response, 'object', 'file'),
-            bytes=getattr(response, 'bytes', None),
-            created_at=getattr(response, 'created_at', None),
-            filename=getattr(response, 'filename', None),
-            purpose=getattr(response, 'purpose', purpose),
-            status=getattr(response, 'status', None),
-            metadata=metadata or {},
-        )
+        response = await litellm.acreate_file(**call_kwargs(
+            {
+                'file': file_obj,
+                'purpose': purpose,
+                'custom_llm_provider': custom_llm_provider,
+                'timeout': timeout,
+            },
+            {'api_key': api_key, 'api_base': api_base},
+            kwargs,
+        ))
+        return _to_result(response, purpose=purpose, metadata=metadata)
     finally:
         if isinstance(file, str) and hasattr(file_obj, 'close'):
             file_obj.close()
@@ -162,37 +152,13 @@ def file_list(
         List of FileResult objects
     """
     import litellm
-    
-    call_kwargs = {
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if purpose:
-        call_kwargs['purpose'] = purpose
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.file_list(**call_kwargs)
-    
-    results = []
-    data = getattr(response, 'data', response) if hasattr(response, 'data') else response
-    if isinstance(data, list):
-        for item in data:
-            results.append(FileResult(
-                id=getattr(item, 'id', ''),
-                object=getattr(item, 'object', 'file'),
-                bytes=getattr(item, 'bytes', None),
-                created_at=getattr(item, 'created_at', None),
-                filename=getattr(item, 'filename', None),
-                purpose=getattr(item, 'purpose', None),
-                status=getattr(item, 'status', None),
-            ))
-    
-    return results
+
+    response = litellm.file_list(**call_kwargs(
+        {'custom_llm_provider': custom_llm_provider},
+        {'purpose': purpose, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return [_to_result(item) for item in list_items(response)]
 
 
 async def afile_list(
@@ -208,37 +174,13 @@ async def afile_list(
     See file_list() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if purpose:
-        call_kwargs['purpose'] = purpose
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.afile_list(**call_kwargs)
-    
-    results = []
-    data = getattr(response, 'data', response) if hasattr(response, 'data') else response
-    if isinstance(data, list):
-        for item in data:
-            results.append(FileResult(
-                id=getattr(item, 'id', ''),
-                object=getattr(item, 'object', 'file'),
-                bytes=getattr(item, 'bytes', None),
-                created_at=getattr(item, 'created_at', None),
-                filename=getattr(item, 'filename', None),
-                purpose=getattr(item, 'purpose', None),
-                status=getattr(item, 'status', None),
-            ))
-    
-    return results
+
+    response = await litellm.afile_list(**call_kwargs(
+        {'custom_llm_provider': custom_llm_provider},
+        {'purpose': purpose, 'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return [_to_result(item) for item in list_items(response)]
 
 
 def file_retrieve(
@@ -261,30 +203,13 @@ def file_retrieve(
         FileResult with file metadata
     """
     import litellm
-    
-    call_kwargs = {
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.file_retrieve(**call_kwargs)
-    
-    return FileResult(
-        id=getattr(response, 'id', file_id),
-        object=getattr(response, 'object', 'file'),
-        bytes=getattr(response, 'bytes', None),
-        created_at=getattr(response, 'created_at', None),
-        filename=getattr(response, 'filename', None),
-        purpose=getattr(response, 'purpose', None),
-        status=getattr(response, 'status', None),
-    )
+
+    response = litellm.file_retrieve(**call_kwargs(
+        {'file_id': file_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return _to_result(response, file_id)
 
 
 async def afile_retrieve(
@@ -300,30 +225,13 @@ async def afile_retrieve(
     See file_retrieve() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.afile_retrieve(**call_kwargs)
-    
-    return FileResult(
-        id=getattr(response, 'id', file_id),
-        object=getattr(response, 'object', 'file'),
-        bytes=getattr(response, 'bytes', None),
-        created_at=getattr(response, 'created_at', None),
-        filename=getattr(response, 'filename', None),
-        purpose=getattr(response, 'purpose', None),
-        status=getattr(response, 'status', None),
-    )
+
+    response = await litellm.afile_retrieve(**call_kwargs(
+        {'file_id': file_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
+    return _to_result(response, file_id)
 
 
 def file_delete(
@@ -346,21 +254,12 @@ def file_delete(
         True if deleted successfully
     """
     import litellm
-    
-    call_kwargs = {
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.file_delete(**call_kwargs)
-    
+
+    response = litellm.file_delete(**call_kwargs(
+        {'file_id': file_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
     return getattr(response, 'deleted', True)
 
 
@@ -377,21 +276,12 @@ async def afile_delete(
     See file_delete() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.afile_delete(**call_kwargs)
-    
+
+    response = await litellm.afile_delete(**call_kwargs(
+        {'file_id': file_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
     return getattr(response, 'deleted', True)
 
 
@@ -415,21 +305,12 @@ def file_content(
         File content as bytes
     """
     import litellm
-    
-    call_kwargs = {
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = litellm.file_content(**call_kwargs)
-    
+
+    response = litellm.file_content(**call_kwargs(
+        {'file_id': file_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
     if hasattr(response, 'content'):
         return response.content
     return bytes(response) if response else b''
@@ -448,21 +329,12 @@ async def afile_content(
     See file_content() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'file_id': file_id,
-        'custom_llm_provider': custom_llm_provider,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    response = await litellm.afile_content(**call_kwargs)
-    
+
+    response = await litellm.afile_content(**call_kwargs(
+        {'file_id': file_id, 'custom_llm_provider': custom_llm_provider},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs,
+    ))
     if hasattr(response, 'content'):
         return response.content
     return bytes(response) if response else b''

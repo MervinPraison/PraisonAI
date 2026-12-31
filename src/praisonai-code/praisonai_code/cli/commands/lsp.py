@@ -5,13 +5,25 @@ Wraps existing LSP functionality from features/lsp_cli.py.
 Provides LSP service lifecycle management.
 """
 
-from typing import Optional
+from typing import List, Optional
 
 import typer
 
 from ..output.console import get_output_controller
 
 app = typer.Typer(help="LSP service lifecycle management")
+
+
+def _run(args: List[str]) -> None:
+    """Hand ``args`` to run_lsp_command and exit with its code."""
+    try:
+        from praisonai_code.cli.features.lsp_cli import run_lsp_command
+        exit_code = run_lsp_command(args)
+        raise typer.Exit(exit_code)
+    except ImportError as e:
+        output = get_output_controller()
+        output.print_error(f"LSP module not available: {e}")
+        raise typer.Exit(4)
 
 
 @app.command("start")
@@ -27,14 +39,7 @@ def lsp_start(
     if json_output:
         args.append("--json")
     
-    try:
-        from praisonai_code.cli.features.lsp_cli import run_lsp_command
-        exit_code = run_lsp_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"LSP module not available: {e}")
-        raise typer.Exit(4)
+    _run(args)
 
 
 @app.command("stop")
@@ -46,14 +51,7 @@ def lsp_stop(
     if json_output:
         args.append("--json")
     
-    try:
-        from praisonai_code.cli.features.lsp_cli import run_lsp_command
-        exit_code = run_lsp_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"LSP module not available: {e}")
-        raise typer.Exit(4)
+    _run(args)
 
 
 @app.command("status")
@@ -66,14 +64,7 @@ def lsp_status(
     if json_output:
         args.append("--json")
     
-    try:
-        from praisonai_code.cli.features.lsp_cli import run_lsp_command
-        exit_code = run_lsp_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"LSP module not available: {e}")
-        raise typer.Exit(4)
+    _run(args)
 
 
 @app.command("logs")
@@ -86,14 +77,7 @@ def lsp_logs(
     if json_output:
         args.append("--json")
     
-    try:
-        from praisonai_code.cli.features.lsp_cli import run_lsp_command
-        exit_code = run_lsp_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"LSP module not available: {e}")
-        raise typer.Exit(4)
+    _run(args)
 
 
 @app.callback(invoke_without_command=True)

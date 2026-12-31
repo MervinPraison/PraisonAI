@@ -170,7 +170,9 @@ def _agent(route, url, monkeypatch, fallbacks, **kwargs):
         kwargs.update(base_url=url, api_key="sk-local-fake")
     elif route == "native_responses":
         # The client uses /responses only when it knows of no base URL. Hide it there;
-        # the openai SDK still reads OPENAI_BASE_URL, so the requests stay local.
+        # the openai SDK still reads OPENAI_BASE_URL, so the requests stay local. The fast path
+        # (PRAISONAI_NATIVE=1) does not read it, so give it the stub as its default address.
+        monkeypatch.setattr("praisonaiagents.llm._fast_client._DEFAULT_BASE_URL", url)
         monkeypatch.setattr("praisonaiagents.llm.openai_client._env_base_url", lambda: None)
         # The shared client is cached by that hidden URL: drop the one for an earlier stub.
         monkeypatch.setattr("praisonaiagents.llm.openai_client._global_client", None)
@@ -352,7 +354,10 @@ def test_achat_that_streams_reports_a_broken_stream(server, monkeypatch, fault, 
 
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 @pytest.mark.parametrize("status", ["cancelled", "in_progress", "queued"])
-def test_unfinished_responses_result_is_a_failure(server, monkeypatch, mode, status):
+@pytest.mark.parametrize("native", ["0", "1"])
+def test_unfinished_responses_result_is_a_failure(server, monkeypatch, mode, status, native):
+    monkeypatch.setenv("PRAISONAI_NATIVE", native)
+
     def unfinished(body):
         return json.dumps(dict(json.loads(body), status=status, output=[]))
 
@@ -383,3 +388,24 @@ def test_finished_output_marked_in_progress_is_accepted(server, monkeypatch, mod
         assert turn.error is not None and not ran
     else:
         assert (turn.text, turn.error, ran) == ("hello", None, ["x"])
+
+
+@pytest.mark.parametrize("retry,sent", [({}, 2), ({"retry": False}, 1)], ids=["default", "off"])
+@pytest.mark.parametrize("at", [0, 1], ids=["first", "after_tool"])
+@pytest.mark.parametrize("client_call", ["chat", "achat"])
+def test_a_streamed_responses_request_on_litellm_is_repeated(server, monkeypatch, client_call, at, retry, sent):
+    pytest.importorskip("litellm")
+    ran = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        ran.append(query)
+        return "found it"
+
+    agent = _agent("native_chat", server, monkeypatch, fallbacks=False, base_url=server, api_key="sk-local-fake",
+                   tools=[lookup] if at else [], **retry)
+    monkeypatch.setattr(agent, client_call, partial(getattr(agent, client_call), stream=True))
+    turn = _turn(agent, client_call, _once(_status(503), at=at), "go")
+    assert (turn.text or None) == (None if retry else "hello")
+    assert [(path, bool(req.get("stream"))) for path, req in REQUESTS] == [("/responses", True)] * (at + sent)
+    assert len(ran) == at

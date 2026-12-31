@@ -4,7 +4,7 @@
  * aliases, key order and Nemotron 3 reasoning switch.
  */
 
-import { AISDKError, AISDKProviderOptions } from './types';
+import type { AISDKProviderOptions } from './types';
 import { getEnv } from '../../openaiClientOptions';
 
 export const NVIDIA_NIM_DEFAULT_BASE_URL = 'https://integrate.api.nvidia.com/v1';
@@ -45,6 +45,7 @@ export async function createNvidiaNimProvider(
   let apiKey = options.apiKey || getEnv('NVIDIA_NIM_API_KEY') || getEnv('NVIDIA_API_KEY');
   if (!apiKey) {
     if (baseURL.includes('integrate.api.nvidia.com')) {
+      const { AISDKError } = await import('./error');
       throw new AISDKError(
         'NVIDIA_API_KEY is not set. Get one at build.nvidia.com, or pass baseURL for a local NIM.',
         'AUTHENTICATION',
@@ -53,11 +54,12 @@ export async function createNvidiaNimProvider(
     }
     apiKey = 'not-used';
   }
-  const { createOpenAICompatible } = await import(packageName);
+  const { createOpenAICompatible } = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ packageName);
   return createOpenAICompatible({
     name: 'nvidia-nim',
     baseURL,
     apiKey,
+    includeUsage: true,
     ...(options.headers ? { headers: options.headers } : {}),
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });

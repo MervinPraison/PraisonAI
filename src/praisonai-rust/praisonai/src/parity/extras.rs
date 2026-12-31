@@ -135,10 +135,11 @@ impl FileSearchCall {
 }
 
 /// Supported Deep Research providers
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     /// OpenAI Deep Research
+    #[default]
     OpenAI,
     /// Gemini Deep Research
     Gemini,
@@ -146,19 +147,9 @@ pub enum Provider {
     LiteLLM,
 }
 
-impl Default for Provider {
-    fn default() -> Self {
-        Self::OpenAI
-    }
-}
-
 impl std::fmt::Display for Provider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::OpenAI => write!(f, "openai"),
-            Self::Gemini => write!(f, "gemini"),
-            Self::LiteLLM => write!(f, "litellm"),
-        }
+        self.serialize(f)
     }
 }
 
@@ -240,7 +231,10 @@ impl DeepResearchResponse {
 // RAG Types
 // =============================================================================
 
-/// RAG citation (alias for Citation)
+/// Another name for [`Citation`], the source of a deep research answer.
+///
+/// [`RAG`](crate::rag::RAG) returns [`rag::Citation`](crate::rag::Citation),
+/// which has other fields.
 pub type RAGCitation = Citation;
 
 /// Retrieval policy for RAG
@@ -398,7 +392,7 @@ pub trait AgentAppProtocol: Send + Sync {
 /// Agent OS protocol (alias)
 pub trait AgentOSProtocol: AgentAppProtocol {}
 
-/// Agent application configuration
+/// Agent application configuration. For your own server: nothing here reads it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentAppConfig {
     /// Application name
@@ -583,9 +577,8 @@ pub fn embed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
 }
 
 /// Alias for [`embed`]
-pub fn embedding(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
-    embed(text, model)
-}
+#[doc(inline)]
+pub use self::embed as embedding;
 
 /// Like [`embed`], for several texts at once: one vector per text, in order.
 pub fn embeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {
@@ -598,9 +591,8 @@ pub async fn aembed(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
 }
 
 /// Alias for [`aembed`]
-pub async fn aembedding(text: &str, model: Option<&str>) -> Result<Vec<f32>> {
-    aembed(text, model).await
-}
+#[doc(inline)]
+pub use self::aembed as aembedding;
 
 /// Like [`aembed`], for several texts at once: one vector per text, in order.
 pub async fn aembeddings(texts: &[&str], model: Option<&str>) -> Result<Vec<Vec<f32>>> {

@@ -9,6 +9,7 @@ the previous good file: the old bytes stay intact and ``os.replace`` swaps in th
 new content atomically on both POSIX and Windows.
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -17,13 +18,14 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 __all__ = [
     "atomic_write_json",
     "atomic_write_text",
     "quarantine_corrupt_file",
     "safe_join",
+    "set_replacement_mode",
     "update_json",
 ]
 
@@ -72,6 +74,102 @@ def safe_join(base: str, name: str, suffix: str = "") -> str:
 # Per-path in-process mutexes so threads in one process serialise before they
 # even reach the cross-process ``FileLock``. Keyed by absolute path.
 _path_mutexes: "defaultdict[str, threading.RLock]" = defaultdict(threading.RLock)
+
+
+def _new_file_mode(directory: str) -> int:
+    """Return the mode open() would give a new file in ``directory``.
+
+    Create an empty probe file there and look at its mode, so a default ACL
+    on the directory is honoured as well as the umask. Never calls
+    os.umask(): reading it means setting it, which is process-wide and races
+    with other threads.
+    """
+    import secrets
+    probe = os.path.join(directory, f".mode-probe-{secrets.token_hex(8)}")
+    fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    try:
+        return os.fstat(fd).st_mode & 0o777
+    finally:
+        os.close(fd)
+        os.unlink(probe)
+
+
+def _match_existing_file(fd: int, path: str) -> Optional[int]:
+    """Give the staging file ``fd`` the group and access ACL of ``path``.
+
+    Returns the permission bits to apply, or None if there is no regular
+    file at ``path`` (missing or a symlink), in which case it is
+    treated as a new file. If the file exists but can't be read, the
+    staging file is kept 0600 rather than guessing. Mode, group and ACL are
+    all read from one descriptor so they describe the same file. The staging
+    file was created with our group and the directory's default ACL, so
+    copying only the mode could hand the old file's group bits to another
+    group, or widen the ACL mask over named entries the old file never had.
+    """
+    import stat
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        src = os.open(path, flags)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ELOOP):
+            return None
+        return 0o600
+    try:
+        st = os.fstat(src)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        mode = st.st_mode & 0o777
+        keep_group = True
+        if hasattr(os, "fchown") and os.fstat(fd).st_gid != st.st_gid:
+            try:
+                os.fchown(fd, -1, st.st_gid)
+            except OSError:
+                # Can't keep the group, so don't give its bits to ours.
+                mode &= ~0o070
+                keep_group = False
+        if hasattr(os, "getxattr"):
+            name = "system.posix_acl_access"
+            skip = (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP)
+            acl = None
+            # Without the old group, the old ACL's mask would open the group
+            # class to our group, so only the inherited ACL is dropped then.
+            if keep_group:
+                try:
+                    acl = os.getxattr(src, name)
+                except OSError as e:
+                    if e.errno not in skip:
+                        raise
+            try:
+                if acl is None:
+                    os.removexattr(fd, name)
+                else:
+                    os.setxattr(fd, name, acl)
+            except OSError as e:
+                if e.errno not in skip:
+                    raise
+        return mode
+    finally:
+        os.close(src)
+
+
+def set_replacement_mode(f: Any, path: str) -> Optional[int]:
+    """Give the ``mkstemp`` file ``f``, fully written, the mode it needs as ``path``.
+
+    ``mkstemp`` makes files 0600, and ``os.replace`` would carry that over. A
+    replaced file keeps its permission bits (without setuid/setgid/sticky), its
+    group and its ACL; a new one gets what ``open()`` would give. The mode is
+    set through the descriptor, so a swapped temp path can't redirect it.
+    Returns the mode when the platform has no ``fchmod``; the caller then sets
+    it on the closed temp file.
+    """
+    f.flush()  # a failing last write raises while the file is still 0600
+    mode = _match_existing_file(f.fileno(), path)
+    if mode is None:
+        mode = _new_file_mode(os.path.dirname(os.path.abspath(path)))
+    if hasattr(os, "fchmod"):
+        os.fchmod(f.fileno(), mode)
+        return None
+    return mode
 
 
 def atomic_write_text(path: str, text: str, encoding: str = "utf-8") -> None:
@@ -149,6 +247,8 @@ def update_json(
     path: str,
     mutate: Callable[[Any], Any],
     default: Callable[[], Any] = dict,
+    *,
+    validate: Optional[Callable[[Any], None]] = None,
     **dump_kwargs: Any,
 ) -> Any:
     """Locked read-modify-write for a JSON file.
@@ -170,6 +270,8 @@ def update_json(
         path: JSON file path.
         mutate: Callable invoked with the loaded data; mutate it in place.
         default: Factory for the initial value when the file is missing/corrupt.
+        validate: Optional document check. A ValueError quarantines the file
+            under the same lock before updating the default value.
         **dump_kwargs: Passed through to :func:`json.dump` (e.g. ``indent=2``).
 
     Returns:
@@ -183,6 +285,8 @@ def update_json(
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
+            if validate is not None:
+                validate(data)
         except FileNotFoundError:
             data = default()
         except (json.JSONDecodeError, ValueError):

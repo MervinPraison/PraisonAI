@@ -153,3 +153,116 @@ def test_yaml_context_strategy(strategy, monkeypatch):
         monkeypatch.setattr(Agent, "chat", chat)
         parser.parse_string(source).run()
         assert seen == [(OptimizerStrategy.TRUNCATE, 777)]
+
+
+def _record_requests(monkeypatch, agent, reply):
+    """Answer the agent's requests with ``reply`` and return the list of their prompts."""
+    prompts = []
+
+    async def complete(messages, **kwargs):
+        prompts.append(messages[0]["content"])
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(agent, "_execute_unified_achat_completion", complete)
+    return prompts
+
+
+@pytest.mark.parametrize("reply", ["A1 has seven units", None, "  ", TimeoutError("offline")])
+def test_agent_summarizer_handles_tool_output(monkeypatch, reply):
+    from praisonaiagents import Agent
+    from praisonaiagents.context.optimizer import SummarizeToolOutputsOptimizer
+
+    agent = Agent(instructions="Check stock", model="gpt-4o", context={"llm_summarize": True})
+    prompts = _record_requests(monkeypatch, agent, reply)
+
+    raw = "inventory row " * 500 + "A1: 7"
+    tool = {"role": "tool", "tool_call_id": "call_1", "content": raw}
+    optimizer = SummarizeToolOutputsOptimizer(
+        llm_summarize_fn=agent.context_manager._llm_summarize_fn, preserve_recent=0,
+    )
+    result, stats = optimizer.optimize([tool], target_tokens=100)
+
+    assert result[0]["content"] == (reply if isinstance(reply, str) and reply.strip() else raw)
+    assert result[0]["tool_call_id"] == "call_1"
+    assert tool["content"] == raw
+    assert stats.tool_outputs_summarized == int(result[0]["content"] != raw)
+    assert len(prompts) == 1
+    assert "A1: 7" in prompts[0]
+
+
+def test_smart_context_passes_tool_evidence_to_agent_summarizer(monkeypatch):
+    from praisonaiagents import Agent
+
+    agent = Agent(
+        instructions="Check stock",
+        model="gpt-3.5-turbo",
+        context={"strategy": "smart", "llm_summarize": True, "keep_recent_turns": 0},
+    )
+    _record_requests(monkeypatch, agent, "A1 has seven units")
+    messages = [
+        {"role": "user", "content": "How many A1 units?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "stock", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "row " * 25000 + "A1: 7"},
+    ]
+    result = agent.context_manager.process(messages)
+    assert result["optimized"]
+    assert result["messages"][-1]["content"] == "A1 has seven units"
+    assert result["messages"][-1]["tool_call_id"] == "call_1"
+
+
+def test_agent_summarizer_fits_mixed_script_tool_output_to_auxiliary_window(monkeypatch):
+    from praisonaiagents import Agent
+    from praisonaiagents.config import loader
+    from praisonaiagents.context import budgeter
+    from praisonaiagents.context.tokens import estimate_messages_tokens
+
+    monkeypatch.setattr(loader, "get_small_model", lambda **kwargs: "gpt-3.5-turbo")
+    monkeypatch.setattr(budgeter, "_litellm_model_info", lambda model: None)
+    agent = Agent(name="test", model="gpt-4o")
+    prompts = _record_requests(monkeypatch, agent, "A1 has seven units")
+    summarize = agent._create_llm_summarize_fn()
+    raw = "inventory head: " + "row 在📦 " * 25_000 + "A1: 7"
+
+    assert summarize(raw, 100) == "A1 has seven units"
+    assert summarize(raw, 16_385) == ""  # no room: no request, the original stays
+
+    assert len(prompts) == 1
+    assert estimate_messages_tokens([{"role": "user", "content": prompts[0]}]) + 100 <= 16_385
+    assert "inventory head:" in prompts[0]
+    assert "A1: 7" in prompts[0]
+    assert raw not in prompts[0]
+
+
+@pytest.mark.parametrize("tool_output", [True, False])
+def test_agent_summarizer_disables_storage_on_native_requests(monkeypatch, tool_output):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from praisonaiagents import Agent
+    from praisonaiagents.config import loader
+    from praisonaiagents.llm.openai_client import OpenAIClient
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setattr(loader, "get_small_model", lambda **kwargs: "gpt-4o-mini")
+    create = AsyncMock(return_value={
+        "status": "completed",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "summary"}]}],
+    })
+    backend = MagicMock()
+    backend.responses.create = create
+    monkeypatch.setattr(OpenAIClient, "async_client", backend)
+    agent = Agent(name="test", model="gpt-4o", api_key="test-key")
+    evidence = "A1: 7" if tool_output else [{"role": "tool", "content": "A1: 7"}]
+
+    assert agent._create_llm_summarize_fn()(evidence, 100) == "summary"
+
+    create.assert_awaited_once()
+    params = create.await_args.kwargs
+    assert params["store"] is False
+    assert params["max_output_tokens"] == 100
+    assert "A1: 7" in params["input"][0]["content"]
+    assert params["model"] == "gpt-4o-mini"

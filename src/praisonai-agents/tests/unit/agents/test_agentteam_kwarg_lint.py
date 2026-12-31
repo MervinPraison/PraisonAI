@@ -14,6 +14,8 @@ which makes ``inspect`` report a generic ``(*args, **kwargs)`` signature.
 import ast
 from pathlib import Path
 
+from tests.source_scan import names_text, parse
+
 # Repo root: .../src/praisonai-agents/tests/unit/agents/<this file>
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 _AGENTS_SRC = (
@@ -85,7 +87,10 @@ def _iter_python_files():
 
 def _find_bad_kwargs(path: Path, valid_kwargs):
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        if "AgentTeam" not in names_text(text):
+            return []
+        tree = parse(text)
     except (SyntaxError, UnicodeDecodeError):
         return []
     bad = []

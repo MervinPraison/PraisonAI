@@ -23,7 +23,7 @@ from collections import OrderedDict
 from copy import deepcopy
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-from .conversation.base import ConversationStore, AsyncConversationStore, ConversationSession, ConversationMessage
+from .conversation.base import ConversationStore, ConversationSession, ConversationMessage
 from .knowledge.base import KnowledgeStore, KnowledgeDocument
 from .state.base import StateStore
 from .config import PersistenceConfig
@@ -368,28 +368,15 @@ class PersistenceOrchestrator:
         
         from .conversation._ops import aresume_or_create_session
 
-        is_async = isinstance(self.conversation, AsyncConversationStore)
-
-        async def _get_session():
-            if is_async:
-                return await self.conversation.get_session(session_id)
-            # Run blocking store off the loop so we don't block multi-agent execution
-            return await asyncio.to_thread(self.conversation.get_session, session_id)
-
-        async def _create_session(s):
-            if is_async:
-                return await self.conversation.create_session(s)
-            return await asyncio.to_thread(self.conversation.create_session, s)
-
-        async def _get_messages():
-            if is_async:
-                return await self.conversation.get_messages(session_id)
-            return await asyncio.to_thread(self.conversation.get_messages, session_id)
+        # The adapter picks the async method of the store, so all async hooks
+        # run on the caller's event loop (a connection pool belongs to one loop).
+        dispatch = self._adapter()._dispatch_async
+        store = self.conversation
 
         # Try to load existing session
         session = None
         if resume:
-            session = await _get_session()
+            session = await dispatch(store, "get_session", "async_get_session", session_id)
 
         if session:
             logger.info(f"Resuming session: {session_id}")
@@ -415,12 +402,12 @@ class PersistenceOrchestrator:
             return new_session
 
         messages = await aresume_or_create_session(
-            self.conversation,
+            store,
             session,
             session_id,
             build_session=_build_session,
-            create_session=_create_session,
-            get_messages=_get_messages,
+            create_session=lambda s: dispatch(store, "create_session", "async_create_session", s),
+            get_messages=lambda: dispatch(store, "get_messages", "async_get_messages", session_id),
         )
 
         if messages is None:

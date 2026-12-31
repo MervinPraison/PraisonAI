@@ -66,6 +66,7 @@ class AgentState:
     previous_tool_results: List[Any] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
     cancel_event: Optional[Any] = None
+    artifact_store: Optional[Any] = None  # the calling agent's store, for the artifact tools
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for Injected[dict] usage."""
@@ -88,6 +89,20 @@ _current_state: ContextVar[Optional[AgentState]] = ContextVar('current_state', d
 def get_current_state() -> Optional[AgentState]:
     """Get the current injection state."""
     return _current_state.get()
+
+
+def current_conversation_id() -> str:
+    """Id of the conversation this code runs in, or ``""``.
+
+    The chat a host is answering, else what the agent whose tool is running sees.
+    """
+    from ..session.context import get_session_context
+    session_id = get_session_context().session_id
+    if session_id:
+        return session_id
+    state = get_current_state()
+    session_id = getattr(state, "session_id", None)
+    return session_id if session_id and session_id != "default" else ""
 
 
 def set_current_state(state: Optional[AgentState]) -> None:

@@ -1,7 +1,7 @@
 from praisonaiagents._logging import get_logger
 import asyncio
 import inspect
-from typing import List, Optional, Dict, Any, Type, Callable, Union, Coroutine, Literal, Tuple, get_args, get_origin
+from typing import List, Optional, Dict, Any, Type, Callable, Union, Coroutine, Literal, Tuple
 from pydantic import BaseModel
 from ..output.models import TaskOutput
 from ..agent.agent import Agent
@@ -150,6 +150,7 @@ class Task:
         # Failure handling policy configuration
         fail_on_callback_error: bool = False,
         fail_on_memory_error: bool = False,
+        max_retry_delay: float = 300,  # Longest wait in seconds between two retries in an AgentTeam
     ):
         # Add check if memory config is provided
         if memory is not None or (config and config.get('memory_config')):
@@ -181,6 +182,7 @@ class Task:
         self.expected_output = expected_output if expected_output is not None else "Complete the task successfully"
         self.agent = agent
         self.tools = tools if tools else []
+        self._no_tools = tools is not None and not tools  # an empty list was given: not even default tools
         # A TaskContextConfig (markdown workflows build one) carries settings, not
         # tasks: unpack it so the engine sees context_from / retain_full_context
         # and .context stays a list of tasks (F-20).
@@ -202,7 +204,7 @@ class Task:
         self.output_pydantic = output_pydantic
         # Handle callback/on_task_complete: on_task_complete is canonical, callback is deprecated
         if callback is not None and on_task_complete is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "callback",
                 since="1.0.0",
@@ -222,6 +224,7 @@ class Task:
         self.status = TaskStatus(status) if status in TaskStatus._value2member_map_ else status
         self.result = result
         self._last_agent_error: Optional[Exception] = None
+        self._guardrail_emptied = False
         self.create_directory = create_directory
         self.images = images if images else []
         self.next_tasks = next_tasks if next_tasks else []
@@ -242,7 +245,7 @@ class Task:
         self.retain_full_context = retain_full_context
         # Handle guardrail/guardrails: guardrails (plural) is canonical, guardrail (singular) is deprecated
         if guardrail is not None and guardrails is None:
-            from ..utils.deprecation import warn_deprecated_param
+            from ..utils import warn_deprecated_param
             warn_deprecated_param(
                 "guardrail",
                 since="1.0.0", 
@@ -269,6 +272,7 @@ class Task:
         # ============================================================
         self.skip_on_failure = skip_on_failure
         self.retry_delay = retry_delay
+        self.max_retry_delay = max_retry_delay
 
         # ============================================================
         # NEW PARAMS FROM WORKFLOWSTEP (Phase 4 Consolidation)
@@ -386,6 +390,25 @@ class Task:
         self.planning = planning
         self.hooks = hooks
         self.caching = caching
+        # These are stored but nothing reads them, so say so instead of losing them silently.
+        unused = [
+            key for key in (
+                "autonomy", "knowledge", "web", "reflection", "planning", "hooks", "caching", "output_config")
+            if getattr(self, key)
+        ]
+        if unused:
+            import warnings
+            agent_level = [key for key in unused if key != "output_config"]
+            hints = []
+            if agent_level:
+                hints.append(f"Set {', '.join(agent_level)} on the task's Agent.")
+            if "output_config" in unused:
+                hints.append("Use output= instead of output_config=.")
+            warnings.warn(
+                f"Task '{name or str(description)[:50]}': {', '.join(unused)} has no effect on a Task. "
+                + " ".join(hints),
+                UserWarning, stacklevel=2,
+            )
         # Output variable name - for storing output in workflow variables
         # Only set from param if explicitly provided (unified output may have set it)
         if output_variable is not None:
@@ -486,29 +509,10 @@ class Task:
             # Check return annotation if present
             return_annotation = sig.return_annotation
             if return_annotation != inspect.Signature.empty:
-                # Import GuardrailResult for checking
-                from ..guardrails import GuardrailResult
-                
-                # Check if it's a GuardrailResult type
-                is_guardrail_result = return_annotation is GuardrailResult
-                
-                # Check for tuple return type
-                return_annotation_args = get_args(return_annotation)
-                is_tuple = (
-                    get_origin(return_annotation) is tuple
-                    and len(return_annotation_args) == 2
-                    and return_annotation_args[0] is bool
-                    and (
-                        return_annotation_args[1] is Any
-                        or return_annotation_args[1] is str
-                        or return_annotation_args[1] is TaskOutput
-                        or return_annotation_args[1] == Union[str, TaskOutput]
-                    )
-                )
-                
-                if not (is_guardrail_result or is_tuple):
+                from ..guardrails.guardrail_result import is_verdict_annotation
+                if not is_verdict_annotation(return_annotation):
                     raise ValueError(
-                        "If return type is annotated, it must be GuardrailResult or Tuple[bool, Any]"
+                        "If return type is annotated, it must be bool, GuardrailResult, GuardrailRetry or Tuple[bool, Any]"
                     )
             
             self._guardrail_fn = self.guardrail
@@ -517,24 +521,21 @@ class Task:
             from ..guardrails import LLMGuardrail
             if not self.agent:
                 raise ValueError("Agent is required for string-based guardrails")
-            # Prefer the configured LLM instance (with api_key/base_url/client
-            # overrides) over the bare model-name string in agent.llm, matching
-            # Agent._setup_guardrail. Using the bare string would drop custom
-            # provider/endpoint settings and authenticate against the wrong backend.
-            llm = getattr(self.agent, 'llm_instance', None) or getattr(self.agent, 'llm', None)
-            # Guardrail validation is an internal, non-user-facing LLM call.
-            # Route a plain model-name string through the auxiliary
-            # ``small_model`` when configured (unset -> primary, unchanged).
-            if isinstance(llm, str):
-                try:
-                    from ..config.loader import get_small_model
-                    llm = get_small_model(primary_model=llm, fallback=llm) or llm
-                except Exception:
-                    logger.debug("small_model lookup failed; guardrail uses %s", llm,
-                                 exc_info=True)
+            # The model, endpoint and key of the agent that wrote the output.
+            if callable(getattr(type(self.agent), "_judge_model", None)):
+                llm = self.agent._judge_model()
+            else:
+                llm = getattr(self.agent, "llm_instance", None) or getattr(self.agent, "llm", None)
             self._guardrail_fn = LLMGuardrail(description=self.guardrail, llm=llm)
         else:
-            raise ValueError("Guardrail must be either a callable or a string description")
+            from ..guardrails.chain import chain_guardrail_objects, checks_output
+            chain = chain_guardrail_objects(self.guardrail)
+            # A task checks its output only: a guardrail without that check would never run.
+            if chain is None or not checks_output(chain):
+                raise ValueError(
+                    "Guardrail must be a callable, a string description, or an object (or a list of "
+                    "objects) with a validate_output method")
+            self._guardrail_fn = chain
 
     def set_status(self, new_status: str) -> None:
         """Set task status with transition validation.
@@ -735,8 +736,9 @@ class Task:
             self.memory = await self.initialize_memory_async()
 
         logger.info(f"Memory object exists: {self.memory is not None}")
-        if self.memory and self._verify_memory_ready():
-            logger.info(f"Memory config: {self.memory.cfg}")
+        # An answer that a guardrail emptied has nothing to store or to score.
+        if task_output.raw and self.memory:
+            logger.info(f"Memory config: {getattr(self.memory, 'cfg', None)}")
             # Store task output in memory
             try:
                 logger.info(f"Task {self.id}: Storing task output in memory...")
@@ -747,7 +749,7 @@ class Task:
                 await asyncio.to_thread(
                     self.store_in_memory,
                     task_output.raw,
-                    self.agent.name if self.agent else "Agent",
+                    (self.agent.name if self.agent else None) or task_output.agent,
                     self.id
                 )
                 logger.info(f"Task {self.id}: Task output stored in memory")
@@ -760,7 +762,7 @@ class Task:
 
         logger.info(f"Task output: {task_output.raw[:100]}...")
 
-        if self.quality_check and self.memory and self._verify_memory_ready():
+        if task_output.raw and self.quality_check and self.memory and self._verify_memory_ready():
             try:
                 logger.info(f"Task {self.id}: Starting memory operations")
                 logger.info(f"Task {self.id}: Calculating quality metrics for output: {task_output.raw[:100]}...")
@@ -780,11 +782,21 @@ class Task:
                         # For standard model strings
                         llm_model = self.agent.llm
 
-                metrics = self.memory.calculate_quality_metrics(
-                    task_output.raw,
-                    self.expected_output,
-                    llm=llm_model
-                )
+                from ..memory.memory import Memory
+
+                calculate_quality = self.memory.calculate_quality_metrics
+                # The built-in evaluator makes a synchronous LLM request and
+                # does not access a memory adapter. Keep custom evaluators and
+                # adapter operations on the caller's thread.
+                if (
+                    type(self.memory) is Memory
+                    and getattr(calculate_quality, "__func__", None) is Memory.calculate_quality_metrics
+                ):
+                    metrics = await asyncio.to_thread(
+                        calculate_quality, task_output.raw, self.expected_output, llm=llm_model
+                    )
+                else:
+                    metrics = calculate_quality(task_output.raw, self.expected_output, llm=llm_model)
                 logger.info(f"Task {self.id}: Quality metrics calculated: {metrics}")
 
                 quality_score = metrics.get("accuracy", 0.0)
@@ -844,7 +856,7 @@ class Task:
                 logger.error(f"Task {self.id}: Failed to process memory operations: {e}")
                 logger.exception(e)  # Print full stack trace
                 # Continue execution even if memory operations fail
-        elif self.quality_check and self.config.get('memory_config'):
+        elif task_output.raw and self.quality_check and self.config.get('memory_config'):
             # Only log as error if quality_check was enabled AND memory was explicitly requested via config
             logger.warning(f"Task {self.id}: Memory requested for quality checks but not available, skipping memory operations")
             self.non_fatal_errors.append("memory requested for quality checks but not available")
@@ -931,10 +943,12 @@ Context:
             # crashes GuardrailResult.from_tuple and is misreported as a
             # validation failure. This mirrors how Task.callback already detects
             # and awaits coroutine callbacks.
-            if asyncio.iscoroutinefunction(self._guardrail_fn):
-                result = self._run_async_guardrail(task_output)
-            else:
-                result = self._guardrail_fn(task_output)
+            from ..llm._model_middleware import count_helpers
+            with count_helpers(getattr(self.agent, "_count_helper_reply", None)):
+                if asyncio.iscoroutinefunction(self._guardrail_fn):
+                    result = self._run_async_guardrail(task_output)
+                else:
+                    result = self._guardrail_fn(task_output)
 
             # Check if result is already a GuardrailResult
             if isinstance(result, GuardrailResult):

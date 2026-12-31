@@ -2,9 +2,13 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
+import yaml
 
 SUITE = Path(__file__).resolve().parents[2] / "benchmarks" / "suite"
 
@@ -32,13 +36,13 @@ def test_native_flag_from_the_shell_never_reaches_a_target(monkeypatch):
     assert bench.env_with({"PRAISONAI_NATIVE": "1"})["PRAISONAI_NATIVE"] == "1"  # a target's own env wins
 
 
-def test_c_is_opt_in_and_carries_the_flag():
+def test_c_is_opt_in_and_turns_the_fast_path_off():
     spec = json.loads((SUITE / "frameworks.json").read_text())
     c = next(f for f in spec["frameworks"] if f["id"] == "praisonaiagents-C")
-    assert c["env"] == {"PRAISONAI_NATIVE": "1"} and c.get("opt_in") is True
+    assert c["env"] == {"PRAISONAI_NATIVE": "0"} and c.get("opt_in") is True
     bench = _load("bench")
     assert "praisonaiagents-C" in bench.PROFILES["native"]["frameworks"]
-    assert bench.PROFILES["native"]["aa"] == "praisonaiagents-B"
+    assert bench.PROFILES["native"]["aa"] == "praisonaiagents-C"  # compare reads the baseline's repeat
 
 
 def _target(bench, tmp_path, env=None):
@@ -90,11 +94,11 @@ def test_a_run_that_skipped_the_native_path_is_flagged():
     assert any("Native fast path not used" in r[1] and r[2] == "1 run(s)" and r[3] == "n/a" for r in rows)
 
 
-def test_adapter_reports_engagement_only_when_asked(monkeypatch):
+def test_adapter_reports_engagement_unless_turned_off(monkeypatch):
     ad = _load("adapters/ad_praisonai")
-    monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)
+    monkeypatch.setenv("PRAISONAI_NATIVE", "0")
     assert ad.info() == {}
-    monkeypatch.setenv("PRAISONAI_NATIVE", "1")
+    monkeypatch.delenv("PRAISONAI_NATIVE")
     monkeypatch.setitem(sys.modules, "openai", object())
     assert ad.info() == {"native_active": False}
     monkeypatch.delitem(sys.modules, "openai")
@@ -130,3 +134,45 @@ def test_a_target_with_the_flag_off_is_not_asked_to_confirm():
     b = {"metrics": {}, "workloads": {"single": [ok]}}
     c = {"metrics": {}, "target_env": {"PRAISONAI_NATIVE": "0"}, "workloads": {"single": [dict(ok)]}}
     assert not any("Native fast path" in r[1] for r in report.health(b, c))
+
+
+def _workflow():
+    text = (SUITE.parents[3] / ".github/workflows/benchmark-suite.yml").read_text(encoding="utf-8")
+    return yaml.load(text, yaml.BaseLoader)  # BaseLoader: the key ``on`` stays a text
+
+
+def test_the_workflow_offers_every_profile():
+    options = _workflow()["on"]["workflow_dispatch"]["inputs"]["profile"]["options"]
+    assert sorted(options) == sorted(_load("bench").PROFILES)
+
+
+def test_the_workflow_writes_reports_as_utf_8():
+    assert _workflow()["jobs"]["benchmark"]["env"]["PYTHONUTF8"] == "1"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs bash")
+@pytest.mark.parametrize("measured, pairs", [
+    (["praisonaiagents-A", "praisonaiagents-B"], [("praisonaiagents-A", "praisonaiagents-B")]),
+    (["praisonaiagents-B", "praisonaiagents-C", "openai-direct"], [("praisonaiagents-C", "praisonaiagents-B")]),
+    (["praisonaiagents-B", "praisonaiagents-C", "praisonai-B", "praisonai-C"],
+     [("praisonaiagents-C", "praisonaiagents-B"), ("praisonai-C", "praisonai-B")]),
+    (["openai-direct"], []),
+])
+def test_the_workflow_compares_each_measured_pair(tmp_path, measured, pairs):
+    step = next(step for step in _workflow()["jobs"]["benchmark"]["steps"]
+                if step.get("name") == "Compare the pairs that were measured")
+    (tmp_path / "bench-results").mkdir()
+    (tmp_path / "bench-results/results.json").write_text(json.dumps({"frameworks": dict.fromkeys(measured, {})}))
+    fake = tmp_path / "src/praisonai/benchmarks/suite/bench.py"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("import sys\na = sys.argv\nopen(a[a.index('--out') + 1], 'w').write(' '.join(a[1:]) + '\\n')\n")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/python").symlink_to(sys.executable)
+    env = {**os.environ, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+           "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+    subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=tmp_path, env=env, check=True)
+    summary = tmp_path / "summary.md"
+    text = summary.read_text() if summary.exists() else ""
+    assert [line for line in text.splitlines() if line.startswith("## ")] == [f"## {a} to {b}" for a, b in pairs]
+    for before, after in pairs:
+        assert f"--baseline-id {before} --candidate-id {after}" in text

@@ -297,13 +297,17 @@ class WarmRuntime:
         Any interrupt or steering left over from a previous turn is cleared first
         so it cannot leak into this one (the warm agent is reused across turns
         and, on the anonymous path, across clients).
+
+        A turn that a limit or a cancel cut raises on every model route.
         """
+        from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+
         _reset_live_control(agent)
         if stream_id:
             with self._lock:
                 self._live.setdefault(stream_id, []).append(agent)
         try:
-            return agent.start(prompt)
+            return chat_or_raise_if_cut(agent, prompt, _method="start")
         finally:
             if stream_id:
                 with self._lock:
@@ -545,6 +549,9 @@ def _make_handler(token: str, runtime: WarmRuntime):
                         "result": str(result),
                         "stop_reason": getattr(result, "stop_reason", None),
                     })
+                except InterruptedError as e:
+                    # A limit or a cancel ended the turn: the client must not run it again.
+                    self._send_json(200, {"ok": False, "interrupted": True, "error": str(e)})
                 except Exception as e:  # noqa: BLE001 - surface to client as error
                     self._send_json(200, {"ok": False, "error": str(e)})
                 return

@@ -125,10 +125,10 @@ def list_models(
     except ImportError:
         # Show basic fallback models
         fallback_models = [
-            {"provider": "OpenAI", "models": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-4o", "gpt-4o-mini"]},
+            {"provider": "OpenAI", "models": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"]},
             {"provider": "Anthropic", "models": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001"]},
             {"provider": "Google", "models": ["gemini-3.8-flash", "gemini-3.5-flash-lite"]},
-            {"provider": "Groq", "models": ["llama-3.3-70b-versatile", "mixtral-8x7b-32768"]},
+            {"provider": "Groq", "models": ["groq/openai/gpt-oss-120b", "groq/openai/gpt-oss-20b"]},
         ]
         
         if json_output:
@@ -143,13 +143,13 @@ def list_models(
             output.print(json.dumps(models_list, indent=2))
         else:
             output.print_warning("Model catalogue not available. Install litellm for full model listing:")
-            output.print("  pip install 'praisonai[litellm]'")
+            output.print("  pip install 'praisonaiagents[llm]'")
             
             if provider:
                 fallback_models = [p for p in fallback_models if p["provider"].lower() == provider.lower()]
             
             for prov in fallback_models:
-                output.print_subheader(f"{prov['provider']} Models")
+                output.print(f"{prov['provider']} Models", style="bold")
                 for model in prov['models']:
                     if not search or search.lower() in model.lower():
                         output.print(f"  • {model}")
@@ -190,11 +190,11 @@ def refresh_models(
             output.print_warning(
                 f"litellm unavailable — showing {len(models)} built-in models; "
                 "cache not updated. Install litellm to refresh: "
-                "pip install 'praisonai[litellm]'"
+                "pip install 'praisonaiagents[llm]'"
             )
     except ImportError:
         output.print_warning("Model catalogue not available. Install litellm to refresh:")
-        output.print("  pip install 'praisonai[litellm]'")
+        output.print("  pip install 'praisonaiagents[llm]'")
     except Exception as e:
         output.print_error(f"Error refreshing models: {e}")
         raise typer.Exit(1) from e
@@ -231,7 +231,7 @@ def describe_model(
             raise typer.Exit(1)
         
         # Display model details
-        output.print_subheader(f"Model: {info.get('id', model)}")
+        output.print(f"Model: {info.get('id', model)}", style="bold")
         
         if info.get("provider"):
             output.print(f"Provider: {info['provider']}")
@@ -270,7 +270,7 @@ def describe_model(
         
     except ImportError:
         output.print_warning("Model catalogue not available. Install litellm for detailed model info:")
-        output.print("  pip install 'praisonai[litellm]'")
+        output.print("  pip install 'praisonaiagents[llm]'")
     except typer.Exit:
         # Re-raise typer.Exit without catching it
         raise
@@ -287,7 +287,7 @@ def validate_model(
     Validate if a model ID is valid and available.
     
     Examples:
-        praisonai models validate gpt-4o
+        praisonai models validate gpt-6-luna
         praisonai models validate invalid-model
     """
     output = get_output_controller()
@@ -326,7 +326,7 @@ def validate_model(
             
     except ImportError:
         output.print_warning("Model catalogue not available. Install litellm for model validation:")
-        output.print("  pip install 'praisonai[litellm]'")
+        output.print("  pip install 'praisonaiagents[llm]'")
     except typer.Exit:
         # Re-raise typer.Exit without catching it
         raise

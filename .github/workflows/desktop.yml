@@ -41,6 +41,17 @@ jobs:
       - name: Install the engine packages from this checkout
         working-directory: .
         run: python -m pip install -e ./src/praisonai-agents -e ./src/praisonai pillow
+      - name: Answer the loopback reverse lookup locally (macOS)
+        # http.server looks up the name of 127.0.0.1 whenever it binds. On the
+        # macOS runners that takes 35 seconds, once per process, and these
+        # suites start 49 such processes. Linux answers "localhost" at once; so does
+        # this, for every Python process the tests start.
+        if: runner.os == 'macOS'
+        run: |
+          cat > "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/loopback.pth" <<'PTH'
+          import socket; socket.getfqdn = lambda name="", lookup=socket.getfqdn: "localhost" if name == "127.0.0.1" else lookup(name)
+          PTH
+          python -c 'import socket; assert socket.getfqdn.__name__ == "<lambda>"; assert socket.getfqdn("127.0.0.1") == "localhost"'
       - name: Run the engine tests
         shell: bash
         env:
@@ -116,4 +127,8 @@ jobs:
         # from filling on the Windows leg.
         run: cargo test --workspace --config 'profile.test.debug=false' --config 'profile.dev.debug=false'
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        # The same settings as the tests, or it compiles every dependency again.
+        run: >-
+          cargo clippy --workspace --all-targets
+          --config 'profile.test.debug=false' --config 'profile.dev.debug=false'
+          -- -D warnings

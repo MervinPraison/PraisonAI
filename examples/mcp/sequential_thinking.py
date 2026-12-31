@@ -38,7 +38,7 @@ def main():
         1. Use the sequential thinking tool to analyze it step by step
         2. Provide clear, actionable steps
         3. Explain your reasoning at each step""",
-        model="openai/gpt-4o-mini",
+        model="openai/gpt-6-luna",
         tools=sequential_mcp
     )
     

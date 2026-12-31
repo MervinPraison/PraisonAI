@@ -13,50 +13,15 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from praisonaiagents.gateway import (
+    GATEWAY_FATAL_CONFIG_EXIT_CODE,
+    GATEWAY_OK_EXIT_CODE,
+    GATEWAY_RESTART_EXIT_CODE,  # noqa: F401
+    FatalConfigError,
+    classify_exit_reason,
+)
+
 logger = logging.getLogger(__name__)
-
-# Restart-intent exit-code protocol (Issue #2437). Source of truth lives in
-# core; fall back to the sysexits.h values only when running against an older
-# core that predates the protocol. We import the gateway package first and read
-# the symbols off it, so a genuinely broken core install (an ImportError raised
-# *while importing* praisonaiagents.gateway) still surfaces instead of being
-# silently masked by the fallback — only the absence of the new symbols
-# (AttributeError) triggers the compatibility shims.
-
-
-def _gateway_exit_protocol_fallbacks():
-    """Build the (constants, FatalConfigError, classifier) fallback tuple."""
-    ok, restart, fatal = 0, 75, 78
-
-    class FatalConfigError(Exception):
-        """Fallback fatal-config error when core lacks the protocol."""
-
-    def classify_exit_reason(exc):
-        if exc is None or isinstance(exc, KeyboardInterrupt):
-            return ok
-        if isinstance(exc, FatalConfigError):
-            return fatal
-        return restart
-
-    return ok, restart, fatal, FatalConfigError, classify_exit_reason
-
-
-try:
-    import praisonaiagents.gateway as _gw
-
-    GATEWAY_OK_EXIT_CODE = _gw.GATEWAY_OK_EXIT_CODE
-    GATEWAY_RESTART_EXIT_CODE = _gw.GATEWAY_RESTART_EXIT_CODE
-    GATEWAY_FATAL_CONFIG_EXIT_CODE = _gw.GATEWAY_FATAL_CONFIG_EXIT_CODE
-    FatalConfigError = _gw.FatalConfigError
-    classify_exit_reason = _gw.classify_exit_reason
-except (ModuleNotFoundError, AttributeError):  # pragma: no cover - old/absent core
-    (
-        GATEWAY_OK_EXIT_CODE,
-        GATEWAY_RESTART_EXIT_CODE,
-        GATEWAY_FATAL_CONFIG_EXIT_CODE,
-        FatalConfigError,
-        classify_exit_reason,
-    ) = _gateway_exit_protocol_fallbacks()
 
 
 def _load_praisonai_env_file() -> Dict[str, str]:
@@ -110,7 +75,8 @@ _START_FLAG_KEYS = (
     "agent_file", "config_file", "drain_timeout", "max_concurrent_runs",
     "queue_depth", "overflow_policy", "reliability", "openai_api", "mcp",
     "identity_store", "scale_to_zero", "idle_minutes", "drain_marker",
-    "watchdog", "watchdog_timeout", "trusted_proxies", "safe_mode",
+    "watchdog", "watchdog_timeout", "trusted_proxies", "safe_mode", "tunnel",
+    "tracing",
 )
 
 
@@ -366,6 +332,8 @@ class GatewayHandler:
         watchdog_timeout: Optional[float] = None,
         trusted_proxies: Optional[list] = None,
         safe_mode: Optional[bool] = None,
+        tunnel: Optional[str] = None,
+        tracing: Optional[bool] = None,
     ) -> int:
         """Start the gateway server.
 
@@ -406,6 +374,11 @@ class GatewayHandler:
             safe_mode: Skip external plugins and inbound YAML hooks (#5747)
                 by setting ``PRAISONAI_NO_PLUGINS`` for this process. Persisted
                 so a direct ``restart`` stays in safe mode.
+            tunnel: Installed program (``cloudflared`` | ``ngrok``) that gives
+                the gateway a public address (#8519). Overrides
+                ``gateway.tunnel``.
+            tracing: Publish trace events of WebSocket and channel turns on
+                the default ``EventBus`` (#8577). Overrides ``gateway.tracing``.
         """
         # Ensure INFO-level logs surface to bot-stdout.log / bot-stderr.log
         # when running under launchd / systemd. Many key lifecycle events
@@ -425,6 +398,19 @@ class GatewayHandler:
         # Load ~/.praisonai/.env BEFORE any config parsing or ${VAR}
         # substitution — daemons don't inherit shell env.
         _load_praisonai_env_file()
+
+        # Refused here, before anything is saved: a tunnel that cannot start must not
+        # replace the saved flags of a running gateway (#8519). After the env file,
+        # which may set the PATH that the program is on.
+        if tunnel is not None:
+            from praisonai_bot.gateway.auth import GatewayStartupError
+            from praisonai_bot.gateway.tunnel import _find_program
+
+            try:
+                _find_program(tunnel)
+            except GatewayStartupError as e:
+                print(f"Fatal config error: {e}")
+                return GATEWAY_FATAL_CONFIG_EXIT_CODE
 
         # --pure / --no-plugins / --safe-mode: the gateway is one long-lived
         # process, so set PRAISONAI_NO_PLUGINS for its lifetime. The core
@@ -459,6 +445,8 @@ class GatewayHandler:
             "watchdog_timeout": watchdog_timeout,
             "trusted_proxies": trusted_proxies,
             "safe_mode": safe_mode,
+            "tunnel": tunnel,
+            "tracing": tracing,
         }
 
         def _commit_start_flags() -> None:
@@ -540,6 +528,11 @@ class GatewayHandler:
                 self._gateway._watchdog_override = watchdog
             if watchdog_timeout is not None:
                 self._gateway._watchdog_timeout_override = watchdog_timeout
+            if tunnel is not None:
+                self._gateway._tunnel_override = tunnel
+            # CLI --tracing/--no-tracing overrides gateway.tracing in YAML (#8577)
+            if tracing is not None:
+                self._gateway._tracing_override = tracing
             print(f"Loading gateway config from {config_file}")
             # Config wiring validated; the gateway is about to bind. Persist the
             # launch posture now so a restart can replay it, but only after the
@@ -577,8 +570,13 @@ class GatewayHandler:
             config.trusted_proxies = [
                 str(p).strip() for p in trusted_proxies if str(p).strip()
             ]
+        trace_hook = None
+        if tracing:
+            from praisonaiagents.gateway import EventBusGatewayTraceHook
+
+            trace_hook = EventBusGatewayTraceHook()
         self._gateway = WebSocketGateway(
-            config=config, openai_api=openai_api, mcp=mcp
+            config=config, openai_api=openai_api, mcp=mcp, trace_hook=trace_hook
         )
         # CLI --watchdog also applies in no-config mode (#3410): build the
         # opt-in liveness watchdog directly since start_with_config's YAML
@@ -589,6 +587,8 @@ class GatewayHandler:
             self._gateway._configure_watchdog(
                 self._gateway._merge_watchdog_overrides(None)
             )
+        if tunnel is not None:
+            self._gateway._tunnel_override = tunnel
         # Resolved graceful-drain window for this no-config run. Defaults to the
         # explicit ``--drain-timeout`` (``None`` → gateway default) and is
         # replaced below by the ``--reliability`` preset's drain when a preset
@@ -696,6 +696,12 @@ class GatewayHandler:
             )
 
         from praisonaiagents import Agent
+        from praisonaiagents.config.trust import check_file_model_addresses
+
+        try:
+            check_file_model_addresses(config)
+        except ValueError as e:
+            raise FatalConfigError(f"Agent file {file_path}: {e}") from e
 
         agents = config["agents"]
         if not isinstance(agents, list):
@@ -1051,10 +1057,11 @@ class GatewayHandler:
                 from ...scheduler.config_loader import schedule_job_from_config
 
                 if session_id:
-                    if not channel:
-                        print("Error: --session-id requires --channel")
+                    if channel:
+                        deliver["session_id"] = session_id
+                    elif session_target != "main":
+                        print("Error: --session-id requires --channel or --session-target main")
                         return 1
-                    deliver["session_id"] = session_id
                     if session_target == "main":
                         entry["session_id"] = session_id
                 if session_target:
@@ -1122,12 +1129,15 @@ class GatewayHandler:
             print(f"PID lock status: Unavailable ({e})")
         
         # Try to connect to health endpoint
-        url = f"http://{host}:{port}/health"
+        from praisonai_bot.gateway.port_utils import local_endpoint
+
+        scheme, tls = local_endpoint(host, port)
+        url = f"{scheme}://{host}:{port}/health"
         
         try:
             import time as _time
 
-            with urllib.request.urlopen(url, timeout=5) as response:
+            with urllib.request.urlopen(url, timeout=5, **tls) as response:
                 data = json.loads(response.read().decode())
                 print(f"Gateway Status: {data.get('status', 'unknown')}")
                 print(f"  Uptime: {data.get('uptime', 0):.1f}s")
@@ -1198,7 +1208,10 @@ class GatewayHandler:
         except Exception:
             return
 
-        url = f"http://{host}:{port}/info"
+        from praisonai_bot.gateway.port_utils import local_endpoint
+
+        scheme, tls = local_endpoint(host, port)
+        url = f"{scheme}://{host}:{port}/info"
         try:
             req = urllib.request.Request(url)
             token = __import__("os").environ.get("GATEWAY_AUTH_TOKEN", "").strip()
@@ -1207,7 +1220,7 @@ class GatewayHandler:
             # HTTP probe deliberately omits it rather than expose the credential.
             if token and host in ("127.0.0.1", "localhost", "::1"):
                 req.add_header("Authorization", f"Bearer {token}")
-            with urllib.request.urlopen(req, timeout=3) as response:
+            with urllib.request.urlopen(req, timeout=3, **tls) as response:
                 data = json.loads(response.read().decode())
         except Exception:
             return

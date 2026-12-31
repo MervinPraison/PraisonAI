@@ -1,0 +1,143 @@
+{{- include "praisonai-gateway.validateAuth" . -}}
+{{- include "praisonai-gateway.validatePersistence" . -}}
+{{- $persistence := .Values.persistence | default dict -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "praisonai-gateway.fullname" . }}
+  labels:
+    {{- include "praisonai-gateway.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  {{- if $persistence.enabled }}
+  # In a rollout the old pod must release the volume and the bot connections first.
+  # This does not cover a deleted or evicted pod: see README.md.
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "praisonai-gateway.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "praisonai-gateway.selectorLabels" . | nindent 8 }}
+      {{- if or .Values.config .Values.podAnnotations }}
+      annotations:
+        {{- if .Values.config }}
+        checksum/config: {{ toYaml .Values.config | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "praisonai-gateway.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ include "praisonai-gateway.terminationGracePeriodSeconds" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: gateway
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if .Values.config }}
+          args: ["--config", "/etc/praisonai/gateway.yaml"]
+          {{- end }}
+          {{- if or .Values.config $persistence.enabled }}
+          volumeMounts:
+            {{- if .Values.config }}
+            - name: config
+              mountPath: /etc/praisonai
+              readOnly: true
+            {{- end }}
+            {{- if $persistence.enabled }}
+            - name: state
+              mountPath: {{ $persistence.mountPath | quote }}
+            {{- end }}
+          {{- end }}
+          ports:
+            - name: gateway
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          env:
+            - name: GATEWAY_PORT
+              value: {{ .Values.service.port | quote }}
+            {{- if .Values.auth.enabled }}
+            - name: GATEWAY_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "praisonai-gateway.authSecretName" . }}
+                  key: {{ .Values.auth.secretKey }}
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if .Values.probes.enabled }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.path }}
+              port: gateway
+              {{- with .Values.config.gateway }}
+              {{- if .ssl_cert }}
+              scheme: HTTPS
+              {{- end }}
+              {{- end }}
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.path }}
+              port: gateway
+              {{- with .Values.config.gateway }}
+              {{- if .ssl_cert }}
+              scheme: HTTPS
+              {{- end }}
+              {{- end }}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- if or .Values.config $persistence.enabled }}
+      volumes:
+        {{- if .Values.config }}
+        - name: config
+          configMap:
+            name: {{ include "praisonai-gateway.fullname" . }}
+        {{- end }}
+        {{- if $persistence.enabled }}
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ include "praisonai-gateway.stateClaimName" . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

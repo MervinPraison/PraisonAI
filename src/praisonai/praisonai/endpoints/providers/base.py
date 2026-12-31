@@ -229,3 +229,114 @@ class BaseProvider(ABC):
             return {"status": 0, "error": {"message": f"Connection error: {e.reason}"}}
         except Exception as e:
             return {"status": 0, "error": {"message": str(e)}}
+    
+    def _stream_events(
+        self,
+        method: str,
+        path: str,
+        data: Optional[bytes] = None,
+        default_event: str = "message",
+    ) -> Iterator[Dict[str, Any]]:
+        """
+        Yield the server-sent events of a request; a failed request raises.
+        
+        Args:
+            method: HTTP method
+            path: URL path
+            data: Optional encoded JSON body
+            default_event: Event name when the server sends none
+        """
+        import json
+        import urllib.request
+        
+        headers = {"Accept": "text/event-stream"}
+        if method == "POST":
+            headers["Content-Type"] = "application/json"
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+        
+        req = urllib.request.Request(
+            f"{self.base_url}{path}", data=data, headers=headers, method=method,
+        )
+        
+        with urllib.request.urlopen(req, timeout=300) as response:
+            buffer = ""
+            for line in response:
+                buffer += line.decode("utf-8")
+                
+                if buffer.endswith("\n\n"):
+                    event_type = default_event
+                    event_data = ""
+                    
+                    for part in buffer.strip().split("\n"):
+                        if part.startswith("event:"):
+                            event_type = part[6:].strip()
+                        elif part.startswith("data:"):
+                            event_data = part[5:].strip()
+                    
+                    if event_data:
+                        try:
+                            event_data = json.loads(event_data)
+                        except json.JSONDecodeError:
+                            pass
+                        yield {"event": event_type, "data": event_data}
+                    
+                    buffer = ""
+    
+    def _stream_or_error(
+        self, method: str, path: str, json_data: Optional[Dict] = None, **kwargs
+    ) -> Iterator[Dict[str, Any]]:
+        """Like ``_stream_events``, with a failed request as a last error event."""
+        import json
+        
+        data = json.dumps(json_data).encode("utf-8") if json_data else None
+        try:
+            yield from self._stream_events(method, path, data, **kwargs)
+        except Exception as e:
+            yield {"event": "error", "data": {"error": str(e)}}
+    
+    def _discovered(self, streaming: str, *extra_fields: str) -> Optional[List[EndpointInfo]]:
+        """
+        Endpoints of this provider type from the unified discovery document.
+        
+        Args:
+            streaming: Streaming mode of an entry that names none
+            extra_fields: Further EndpointInfo fields to copy when present
+            
+        Returns:
+            List of endpoints, or None if the server has no discovery document
+        """
+        result = self._make_request("GET", "/__praisonai__/discovery")
+        if result.get("error") or not result.get("data"):
+            return None
+        
+        return [
+            EndpointInfo(
+                name=ep.get("name", ""),
+                description=ep.get("description", ""),
+                provider_type=self.provider_type,
+                tags=ep.get("tags", []),
+                streaming=ep.get("streaming", [streaming]),
+                auth_modes=ep.get("auth_modes", ["none"]),
+                **{key: ep[key] for key in extra_fields if key in ep},
+            )
+            for ep in result["data"].get("endpoints", [])
+            if ep.get("provider_type") == self.provider_type
+        ]
+    
+    def _failed(self, result: Dict[str, Any]) -> InvokeResult:
+        """InvokeResult for a response with an error."""
+        return InvokeResult(
+            ok=False,
+            status="error",
+            error=result["error"].get("message", str(result["error"])),
+        )
+    
+    def _unhealthy(self, result: Dict[str, Any]) -> HealthResult:
+        """HealthResult for a response with an error."""
+        return HealthResult(
+            healthy=False,
+            status="unhealthy",
+            provider_type=self.provider_type,
+            metadata={"error": result["error"].get("message", str(result["error"]))},
+        )

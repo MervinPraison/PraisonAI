@@ -1,6 +1,6 @@
 [project]
 name = "praisonai-sandbox"
-version = "0.3.12"
+version = "0.3.16"
 description = "Where PraisonAI agents run code — Docker, E2B, Modal, Daytona, Fly.io, Tenki, Novita, Sandlock, SSH and subprocess, as both single sandboxes and multi-instance compute providers."
 readme = "README.md"
 license = {text = "MIT"}
@@ -9,7 +9,7 @@ authors = [
     { name = "Mervin Praison" }
 ]
 dependencies = [
-    "praisonaiagents>=1.6.126",
+    "praisonaiagents>=1.13.0",
     "rich>=13.7",
     "typer>=0.12.0",
     "click>=8.4.2",
@@ -20,7 +20,7 @@ docker = [
     "docker>=7.0.0",
 ]
 e2b = [
-    "e2b-code-interpreter>=1.0.0",
+    "e2b-code-interpreter>=2.0.0",
 ]
 sandlock = [
     "sandlock>=0.1.0",

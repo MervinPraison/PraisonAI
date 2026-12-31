@@ -1,15 +1,14 @@
 """T-08, llm/llm.py: swallowed failures are logged at debug and the result is
 unchanged (no block in this file runs from a finalizer).
 """
-import ast
 import logging
-from pathlib import Path
 
 import pytest
 
 import praisonaiagents.llm.adapters as adapters
 import praisonaiagents.llm.llm as llm_mod
 from praisonaiagents.llm.llm import LLM, _replay_observe
+from tests.source_scan import silent_handlers
 
 
 def _boom(*a, **k):
@@ -21,11 +20,7 @@ def _records(caplog, text):
 
 
 def test_no_silent_broad_handlers_left():
-    tree = ast.parse(Path(llm_mod.__file__).read_text(encoding="utf-8"))
-    silent = [n.lineno for n in ast.walk(tree)
-              if isinstance(n, ast.ExceptHandler) and len(n.body) == 1 and isinstance(n.body[0], ast.Pass)
-              and (n.type is None or getattr(n.type, "id", None) in ("Exception", "BaseException"))]
-    assert silent == []
+    assert silent_handlers("llm/llm.py") == []
 
 
 def test_failed_provider_discovery_is_logged_and_openai_used(monkeypatch, caplog):

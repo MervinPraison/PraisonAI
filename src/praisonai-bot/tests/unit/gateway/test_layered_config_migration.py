@@ -151,3 +151,25 @@ def test_layered_migration_keeps_root_comments(tmp_path):
     for comment in ("# my deployment", "# base", "# the team"):
         assert comment in text
     assert load_composed_yaml(str(root))["channels"]["telegram"]["allowed_users"] == ["a", "b"]
+
+
+@pytest.mark.parametrize("repair", ["start", "doctor"])
+def test_an_empty_user_list_still_refuses_unknown_users_after_migration(tmp_path, repair):
+    from praisonai_bot.bots._channel_access import channel_access_kwargs
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    root = tmp_path / "gateway.yaml"
+    root.write_text(
+        "agents: {a: {instructions: hi}}\n"
+        "channels: {signal: {account: '+1555', allowed_users: ''}}\n", encoding="utf-8",
+    )
+    if repair == "start":
+        result = CliRunner().invoke(
+            gateway.app, ["start", "--config", str(root), "--no-preflight", "--no-verify-turn"],
+        )
+        assert result.exit_code == 0, result.output
+    else:
+        repair_gateway_config(root, fix=True)
+    assert yaml.safe_load(root.read_text())["config_version"] == config.GATEWAY_CONFIG_VERSION
+    channel = WebSocketGateway.load_gateway_config(str(root))["channels"]["signal"]
+    assert channel_access_kwargs(channel)["unknown_user_policy"] == "deny"

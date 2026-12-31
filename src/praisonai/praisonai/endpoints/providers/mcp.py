@@ -82,17 +82,19 @@ class MCPProvider(BaseProvider):
     def _list_stdio_tools(self, tags: Optional[List[str]] = None) -> List[EndpointInfo]:
         """List tools from stdio MCP server."""
         try:
+            from ...capabilities.mcp import describe_tool
+            
             mcp = self._build_stdio_mcp()
-            tools = mcp.get_tools()
+            try:
+                tools = [describe_tool(tool) for tool in mcp.get_tools()]
+            finally:
+                mcp.shutdown()
             
             endpoints = []
             for tool in tools:
-                tool_name = getattr(tool, 'name', str(tool))
-                tool_desc = getattr(tool, 'description', '')
-                
                 endpoints.append(EndpointInfo(
-                    name=tool_name,
-                    description=tool_desc,
+                    name=tool['name'],
+                    description=tool['description'],
                     provider_type=self.provider_type,
                     streaming=["mcp-stream"],
                     auth_modes=["none"],
@@ -106,21 +108,8 @@ class MCPProvider(BaseProvider):
     def _list_http_tools(self, tags: Optional[List[str]] = None) -> List[EndpointInfo]:
         """List tools from HTTP MCP server."""
         # Try unified discovery first
-        result = self._make_request("GET", "/__praisonai__/discovery")
-        
-        if not result.get("error") and result.get("data"):
-            data = result.get("data", {})
-            endpoints = []
-            for ep in data.get("endpoints", []):
-                if ep.get("provider_type") == self.provider_type:
-                    endpoints.append(EndpointInfo(
-                        name=ep.get("name", ""),
-                        description=ep.get("description", ""),
-                        provider_type=self.provider_type,
-                        tags=ep.get("tags", []),
-                        streaming=ep.get("streaming", ["mcp-stream"]),
-                        auth_modes=ep.get("auth_modes", ["none"]),
-                    ))
+        endpoints = self._discovered("mcp-stream")
+        if endpoints is not None:
             return endpoints
         
         # Fallback: try MCP tools endpoint
@@ -168,19 +157,23 @@ class MCPProvider(BaseProvider):
     def _invoke_stdio(self, name: str, input_data: Optional[Dict[str, Any]] = None) -> InvokeResult:
         """Invoke tool via stdio MCP."""
         try:
-            mcp = self._build_stdio_mcp()
-            tools = mcp.get_tools()
+            from ...capabilities.mcp import describe_tool
             
-            for tool in tools:
-                tool_name = getattr(tool, 'name', str(tool))
-                if tool_name == name:
-                    if callable(tool):
+            mcp = self._build_stdio_mcp()
+            try:
+                for tool in mcp.get_tools():
+                    if describe_tool(tool)['name'] == name and callable(tool):
                         result = tool(**(input_data or {}))
+                        # A tool that failed gives a dict with its error, it does not raise
+                        if isinstance(result, dict) and result.get("mcp_error"):
+                            return InvokeResult(ok=False, status="error", error=str(result.get("error")))
                         return InvokeResult(
                             ok=True,
                             status="success",
                             data=result,
                         )
+            finally:
+                mcp.shutdown()
             
             return InvokeResult(
                 ok=False,
@@ -204,11 +197,7 @@ class MCPProvider(BaseProvider):
         result = self._make_request("POST", "/mcp/tools/call", json_data=body)
         
         if result.get("error"):
-            return InvokeResult(
-                ok=False,
-                status="error",
-                error=result["error"].get("message", str(result["error"])),
-            )
+            return self._failed(result)
         
         data = result.get("data", {})
         return InvokeResult(
@@ -255,12 +244,7 @@ class MCPProvider(BaseProvider):
         result = self._make_request("GET", "/health")
         
         if result.get("error"):
-            return HealthResult(
-                healthy=False,
-                status="unhealthy",
-                provider_type=self.provider_type,
-                metadata={"error": result["error"].get("message", str(result["error"]))},
-            )
+            return self._unhealthy(result)
         
         data = result.get("data", {})
         return HealthResult(

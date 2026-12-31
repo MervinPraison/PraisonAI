@@ -282,6 +282,63 @@ class TestBaseCLIIntegrationAsync:
         assert "failure" in exc.value.stderr
 
 
+class TestStreamEvents:
+    """Every integration yields its JSON lines, and other lines as text events."""
+
+    INTEGRATIONS = [
+        ("claude_code", "ClaudeCodeIntegration"),
+        ("gemini_cli", "GeminiCLIIntegration"),
+        ("codex_cli", "CodexCLIIntegration"),
+        ("cursor_cli", "CursorCLIIntegration"),
+    ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("module, name", INTEGRATIONS)
+    async def test_mixed_json_and_plain_lines(self, module, name):
+        import importlib
+        integration = getattr(importlib.import_module(f"praisonai.integrations.{module}"), name)()
+
+        async def lines(cmd):
+            for line in ['{"type": "a"}', "  ", "plain text", "[1]"]:
+                yield line
+
+        integration.stream_async = lines
+        events = [event async for event in integration.stream("hi")]
+
+        assert events == [{"type": "a"}, {"type": "text", "content": "plain text"}, [1]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("module, name", INTEGRATIONS)
+    async def test_stopping_early_closes_the_command(self, module, name):
+        import importlib
+        integration = getattr(importlib.import_module(f"praisonai.integrations.{module}"), name)()
+        closed = []
+
+        async def lines(cmd):
+            try:
+                while True:
+                    yield '{"type": "a"}'
+            finally:
+                closed.append(True)
+
+        integration.stream_async = lines
+        stream = integration.stream("hi")
+        assert await stream.__anext__() == {"type": "a"}
+        await stream.aclose()
+
+        assert closed == [True]
+
+    @pytest.mark.asyncio
+    async def test_either_run_method_can_be_overridden_with_the_other(self):
+        from praisonai.integrations.claude_code import ClaudeCodeIntegration
+
+        class Custom(ClaudeCodeIntegration):
+            async def execute_async_with_stderr(self, cmd, timeout=None):
+                return await self.execute_async(cmd, timeout), ""
+
+        assert await Custom().execute_async_with_stderr(["echo", "hi"]) == ("hi\n", "")
+
+
 class TestAvailabilityCache:
     """Tests for the availability caching mechanism."""
     

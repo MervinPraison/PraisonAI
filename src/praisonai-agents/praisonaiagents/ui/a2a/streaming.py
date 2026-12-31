@@ -6,6 +6,7 @@ SSE streaming support for A2A task updates.
 
 import asyncio
 import json
+from functools import partial
 from typing import AsyncIterator, Optional
 
 from praisonaiagents.ui.a2a.types import (
@@ -22,9 +23,13 @@ from praisonaiagents._logging import get_logger
 
 logger = get_logger(__name__)
 
+TASK_FAILED = "The agent could not finish this task."
+
 
 class A2AEventEncoder:
     """Encode A2A events for SSE streaming."""
+    
+    opens_with_task = False
     
     @staticmethod
     def encode_event(event_type: str, data: dict) -> str:
@@ -140,6 +145,7 @@ async def stream_agent_response(
     *,
     task_store=None,
     running: Optional[dict] = None,
+    encoder=None,
 ) -> AsyncIterator[str]:
     """
     Stream agent response as A2A events.
@@ -156,13 +162,16 @@ async def stream_agent_response(
         context_id: Optional context ID
         task_store: Optional TaskStore to keep in sync
         running: Optional dict of task_id -> future, used for cancellation
+        encoder: Optional encoder of the events (default: A2AEventEncoder)
         
     Yields:
         SSE-formatted event strings
     """
-    from praisonaiagents.ui.a2a.conversion import praisonai_to_a2a_message
+    from praisonaiagents.ui.a2a.conversion import (
+        chat_in_turn, create_a2ui_artifact, find_a2ui_tool_result, praisonai_to_a2a_message,
+    )
     
-    encoder = A2AEventEncoder()
+    encoder = encoder or A2AEventEncoder()
     
     if task_store is not None:
         task_store.update_status(task_id, TaskState.WORKING)
@@ -170,8 +179,19 @@ async def stream_agent_response(
         # terminal (and evictable) before we finish.
         task_store._pinned.add(task_id)
     
+    def stop_if_cancelled():
+        # tasks/cancel may land while we are suspended at a yield, before
+        # the call is registered: don't report work and don't start it.
+        task = task_store.get_task(task_id) if task_store is not None else None
+        if task is not None and task.status.state == TaskState.CANCELLED:
+            raise asyncio.CancelledError()
+
     fut = None
     try:
+        if encoder.opens_with_task and task_store is not None:
+            yield encoder.encode_task(task_store.get_task(task_id))
+            stop_if_cancelled()
+        
         # Emit working status
         yield encoder.encode_task_status(create_status_event(
             task_id=task_id,
@@ -179,18 +199,18 @@ async def stream_agent_response(
             context_id=context_id,
         ))
         
-        # tasks/cancel may have landed while we were suspended at the
-        # yield above, before the call was registered: don't start it.
-        if task_store is not None:
-            task = task_store.get_task(task_id)
-            if task is not None and task.status.state == TaskState.CANCELLED:
-                raise asyncio.CancelledError()
+        stop_if_cancelled()
         
-        call = agent.chat if hasattr(agent, "chat") else agent.start
+        if hasattr(agent, "chat"):
+            call = partial(chat_in_turn, agent)
+        else:
+            def call(prompt):
+                return agent.start(prompt), None
         fut = asyncio.ensure_future(asyncio.to_thread(call, user_input))
         if running is not None:
             running[task_id] = fut
-        response = str(await fut)
+        response, history = await fut
+        response = str(response)
         
         artifact_event = create_artifact_event(
             task_id=task_id,
@@ -198,6 +218,10 @@ async def stream_agent_response(
             context_id=context_id,
             last_chunk=True,
         )
+        # As in message/send: a surface the agent sent goes out as A2UI data.
+        surface = find_a2ui_tool_result(history)
+        if surface:  # the text stays in it: these events carry no history
+            artifact_event.artifact.parts[:0] = create_a2ui_artifact(surface).parts
         if task_store is not None:
             task_store.add_to_history(
                 task_id, praisonai_to_a2a_message(response, task_id=task_id)
@@ -231,7 +255,8 @@ async def stream_agent_response(
     
     except Exception as e:
         logger.error("A2A stream failed for task %s: %s", task_id, e, exc_info=True)
-        reason = praisonai_to_a2a_message(str(e), task_id=task_id)
+        # The cause stays in the log above: it can name files, hosts or keys.
+        reason = praisonai_to_a2a_message(TASK_FAILED, task_id=task_id)
         if task_store is not None:
             task_store.update_status(task_id, TaskState.FAILED, message=reason)
         yield encoder.encode_task_status(create_status_event(
@@ -256,4 +281,6 @@ async def stream_agent_response(
             task_store._pinned.discard(task_id)
     
     # Emit done
-    yield encoder.encode_done()
+    done = encoder.encode_done()
+    if done:
+        yield done

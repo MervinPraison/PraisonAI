@@ -87,7 +87,8 @@ class FlowDisplayHandler(FlagHandler):
                 console.print(f"[red]Error: File not found: {yaml_file}[/red]")
                 return False
             
-            with open(yaml_file, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(yaml_file) as f:
                 config = yaml.safe_load(f)
         except Exception as e:
             console.print(f"[red]Error loading YAML: {e}[/red]")

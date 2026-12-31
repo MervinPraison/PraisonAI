@@ -119,6 +119,8 @@ class MCPToolDefinition:
             annotations["title"] = self.title
         
         schema["annotations"] = annotations
+        # Any tool may be called with a ``task`` field (MCPServer runs it).
+        schema["execution"] = {"taskSupport": "optional"}
         return schema
 
 
@@ -417,6 +419,9 @@ class MCPToolRegistry:
     
     def _type_to_json_schema(self, hint: Any) -> Dict[str, Any]:
         """Convert Python type hint to JSON schema."""
+        args = getattr(hint, "__args__", ())
+        if len(args) == 2 and type(None) in args:  # Optional[X] is described as X
+            hint = args[0] if args[1] is type(None) else args[1]
         if hint is str:
             return {"type": "string"}
         elif hint is int:

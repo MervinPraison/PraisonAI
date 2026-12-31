@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from datetime import datetime
 
+from ._delivery import JOB_NAME_ENV
+
 
 class DaemonManager:
     """Manages daemon processes for schedulers."""
@@ -78,7 +80,8 @@ class DaemonManager:
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,  # Detach from terminal
-                cwd=os.getcwd()
+                cwd=os.getcwd(),
+                env={**os.environ, JOB_NAME_ENV: name},
             )
         
         return proc.pid
@@ -88,10 +91,10 @@ class DaemonManager:
         name: str,
         task: Optional[str] = None,
         recipe_name: Optional[str] = None,
-        interval: str = "hourly",
+        interval: Optional[str] = "hourly",
         max_cost: Optional[float] = None,
         timeout: Optional[int] = None,
-        max_retries: int = 3,
+        max_retries: Optional[int] = 3,
         deliver: Optional[str] = None
     ) -> int:
         """
@@ -101,10 +104,10 @@ class DaemonManager:
             name: Scheduler name
             task: Task to schedule (mutually exclusive with recipe_name)
             recipe_name: Recipe name to schedule (mutually exclusive with task)
-            interval: Schedule interval
+            interval: Schedule interval. None leaves it to the agents file
             max_cost: Maximum cost budget
             timeout: Timeout per execution
-            max_retries: Maximum retry attempts
+            max_retries: Maximum retry attempts. None leaves it to the agents file
             deliver: Optional delivery target token (e.g. "telegram:123456")
                 forwarded to the daemon child so scheduled results are routed
                 to the chat target instead of being silently dropped.
@@ -128,7 +131,11 @@ class DaemonManager:
         else:
             raise ValueError("Either task or recipe_name must be provided")
         
-        command.extend(["--interval", interval, "--schedule-max-retries", str(max_retries)])
+        if interval:
+            command.extend(["--interval", interval])
+        
+        if max_retries:
+            command.extend(["--schedule-max-retries", str(max_retries)])
         
         if timeout:
             command.extend(["--timeout", str(timeout)])

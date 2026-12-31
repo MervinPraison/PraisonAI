@@ -110,8 +110,10 @@ class EmbeddingAgent:
                 - EmbeddingConfig: Full configuration object
             verbose: Verbosity level for output
         """
-        from ..utils.model_alias import resolve_model_name
-        llm = resolve_model_name(llm, model, "EmbeddingAgent")
+        from ..utils.model_alias import resolve_model_connection
+        llm, base_url, api_key = resolve_model_connection(
+            llm, model, "EmbeddingAgent", base_url, api_key
+        )
         
         self.name = name or "EmbeddingAgent"
         self.instructions = instructions
@@ -151,7 +153,6 @@ class EmbeddingAgent:
             try:
                 import litellm
                 litellm.telemetry = False
-                litellm.success_callback = []
                 self._litellm = litellm
             except ImportError:
                 raise ImportError(

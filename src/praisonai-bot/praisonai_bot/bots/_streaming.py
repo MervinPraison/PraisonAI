@@ -15,9 +15,10 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, Dict, Optional, Protocol, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Protocol, TYPE_CHECKING
 
 from ._chunk import _calculate_length, chunk_message, enforce_hard_cap
+from ._redact import redact_outbound_text
 
 if TYPE_CHECKING:
     from praisonaiagents.streaming.events import StreamEvent
@@ -48,40 +49,6 @@ _REASONING_OPEN_RE = re.compile(
     r"<(?:think|reasoning)\b[^>]*>.*\Z",
     re.IGNORECASE | re.DOTALL,
 )
-
-
-def redact_outbound_text(text: str, adapter: Any = None) -> str:
-    """Scrub registered secrets + credential-shaped tokens from streamed text.
-
-    The progressive draft/edit path does not pass through the adapters'
-    ``fire_message_sending`` seam (only the final content does), so an
-    intermediate edit could otherwise flash a secret to the user before the
-    final scrub. Applying the same core primitive here closes that window.
-
-    When an ``adapter`` is supplied, the same controls as the mixin seam apply:
-    an injected ``_outbound_redactor`` (e.g. one that also enforces a PII
-    policy) takes precedence and ``_redact_secrets_outbound = False`` opts out,
-    so one consistent redaction policy governs every outbound seam (Issue #5055).
-    Best-effort — a scrubber error leaves the text unchanged.
-    """
-    if not text:
-        return text
-    if adapter is not None and not getattr(adapter, "_redact_secrets_outbound", True):
-        return text
-    redactor = getattr(adapter, "_outbound_redactor", None) if adapter is not None else None
-    try:
-        if redactor is not None:
-            masked = redactor.redact(text)
-            # Only honour a well-behaved injected redactor (returns a str);
-            # anything else falls back to the core primitive so a stray/mock
-            # attribute cannot yield a coroutine or drop the scrub.
-            if isinstance(masked, str):
-                return masked
-        from praisonaiagents.secrets import redact_outbound
-
-        return redact_outbound(text)
-    except Exception:  # pragma: no cover — never block a stream on a scrubber bug
-        return text
 
 
 # Privacy-safe activity surface: stable mapping from tool-name substrings to a
@@ -416,12 +383,16 @@ class DraftStreamer:
         *,
         send_message: Optional[Callable[[str, str], Awaitable[Any]]] = None,
         send_follow_on: Optional[Callable[[str, str], Awaitable[Any]]] = None,
+        thread_id: str = "",
+        reply_to: str = "",
     ):
         self._adapter = adapter
         self._channel_id = channel_id
         self._send_override = send_message
         # Sends the chunks after the first one of a long answer.
         self._follow_on_override = send_follow_on
+        # Where a stored answer goes that a later process sends.
+        self._target = {"thread_id": str(thread_id or ""), "reply_to": str(reply_to or "")}
         self._config = config
         self._rate_limiter = rate_limiter
         self._platform = platform
@@ -659,8 +630,11 @@ class DraftStreamer:
         # Import here to avoid circular imports
         from praisonaiagents.streaming.events import StreamEventType
         
+        # The first piece of an answer comes as FIRST_TOKEN, the others as DELTA_TEXT.
+        is_text = event.type in (StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT)
+
         # Reasoning deltas are not answer text: never post them to the chat.
-        if event.type == StreamEventType.DELTA_TEXT and getattr(event, "is_reasoning", False):
+        if is_text and getattr(event, "is_reasoning", False):
             return
 
         if event.type == StreamEventType.TODO_UPDATED:
@@ -697,7 +671,7 @@ class DraftStreamer:
                 self._todo_dirty = True
                 await self._schedule_update()
 
-        elif event.type == StreamEventType.DELTA_TEXT and event.content:
+        elif is_text and event.content:
             self._content_buffer += event.content
             await self._schedule_update()
             
@@ -947,6 +921,15 @@ class DraftStreamer:
         except Exception as exc:
             logger.debug("DraftStreamer cleanup failed: %s", exc)
 
+    def _stored(self, chunks: List[str]) -> Any:
+        """Keep the answer in the adapter's outbound store until it is sent."""
+        from ._outbound_resilience import OutboundResilienceMixin
+        from ._resilience import stored_parts
+
+        if isinstance(self._adapter, OutboundResilienceMixin):
+            return self._adapter.stored_parts(chunks, channel_id=self._channel_id, **self._target)
+        return stored_parts(None, self._platform, chunks)
+
     async def finalize(self, final_content: str) -> bool:
         """Finalize the draft and report whether all answer chunks were delivered."""
         if self._is_finalized or not self._active:
@@ -978,53 +961,55 @@ class DraftStreamer:
                 self._text_limit, length_unit=self._length_unit,
             )
 
-        # Keep a posted preview readable for the configured dwell before replacing it.
-        dwell = self._config.stream_min_preview_dwell_ms / 1000.0
-        if dwell > 0 and self._message_id and not self._status_text_only:
-            remaining = dwell - (time.monotonic() - self._preview_shown_at)
-            if remaining > 0:
-                await asyncio.sleep(remaining)
+        async with self._stored(chunks) as sent:
+            # Keep a posted preview readable for the configured dwell before replacing it.
+            dwell = self._config.stream_min_preview_dwell_ms / 1000.0
+            if dwell > 0 and self._message_id and not self._status_text_only:
+                remaining = dwell - (time.monotonic() - self._preview_shown_at)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
 
-        if self._rate_limiter:
-            await self._rate_limiter.acquire(self._channel_id)
-
-        # Primary delivery: when progressive edits are still healthy, edit the
-        # existing placeholder in place. When they were disabled by flooding, a
-        # fresh edit is likely to fail too, so try the placeholder edit first
-        # (to avoid leaving a stale "🤔 Thinking..." draft) and fall back to a
-        # new send below.
-        delivered = False
-        # Status-text mode and a never-posted deferred draft have nothing to edit.
-        if self._message_id and not self._status_text_only:
-            try:
-                await self._adapter.edit_message(self._channel_id, self._message_id, chunks[0])
-                delivered = True
-            except Exception as e:  # noqa: BLE001 - adapter boundary; preserve final delivery
-                logger.warning("DraftStreamer final edit failed: %s", e)
-
-        # Fallback: if the edit failed (or progressive editing was disabled by
-        # flooding), deliver the full answer as a fresh send so the user ALWAYS
-        # receives the completed answer regardless of the progressive path taken.
-        if not delivered:
-            try:
-                await self._send_message(chunks[0])
-                delivered = True
-            except Exception as send_exc:  # noqa: BLE001 - last-resort delivery fallback
-                logger.warning(
-                    "DraftStreamer final send fallback also failed: %s", send_exc
-                )
-
-        # Follow-on chunks: adapters' send_message already retries and parks
-        # exhausted sends in the DLQ, so do NOT wrap it again (a second retry
-        # layer would re-send a chunk that is already parked -> duplicates).
-        for chunk in chunks[1:]:
             if self._rate_limiter:
                 await self._rate_limiter.acquire(self._channel_id)
-            try:
-                await self._send_message(chunk, follow_on=True)
-            except Exception as chunk_exc:  # noqa: BLE001 - keep delivering remaining chunks
-                delivered = False
-                logger.warning("DraftStreamer follow-on chunk send failed: %s", chunk_exc)
+
+            # Primary delivery: when progressive edits are still healthy, edit the
+            # existing placeholder in place. When they were disabled by flooding, a
+            # fresh edit is likely to fail too, so try the placeholder edit first
+            # (to avoid leaving a stale "🤔 Thinking..." draft) and fall back to a
+            # new send below.
+            delivered = False
+            # Status-text mode and a never-posted deferred draft have nothing to edit.
+            if self._message_id and not self._status_text_only:
+                try:
+                    await self._adapter.edit_message(self._channel_id, self._message_id, chunks[0])
+                    delivered = True
+                    await sent()
+                except Exception as e:  # noqa: BLE001 - adapter boundary; preserve final delivery
+                    logger.warning("DraftStreamer final edit failed: %s", e)
+
+            # Fallback: if the edit failed (or progressive editing was disabled by
+            # flooding), deliver the full answer as a fresh send so the user ALWAYS
+            # receives the completed answer regardless of the progressive path taken.
+            if not delivered:
+                try:
+                    await self._send_message(chunks[0])
+                    delivered = True
+                except Exception as send_exc:  # noqa: BLE001 - last-resort delivery fallback
+                    logger.warning(
+                        "DraftStreamer final send fallback also failed: %s", send_exc
+                    )
+
+            # Follow-on chunks: adapters' send_message already retries and parks
+            # exhausted sends in the DLQ, so do NOT wrap it again (a second retry
+            # layer would re-send a chunk that is already parked -> duplicates).
+            for chunk in chunks[1:]:
+                if self._rate_limiter:
+                    await self._rate_limiter.acquire(self._channel_id)
+                try:
+                    await self._send_message(chunk, follow_on=True)
+                except Exception as chunk_exc:  # noqa: BLE001 - keep delivering remaining chunks
+                    delivered = False
+                    logger.warning("DraftStreamer follow-on chunk send failed: %s", chunk_exc)
 
         # Clear the status line so a finished turn no longer looks busy. Runs
         # after delivery so it can never delay or block the answer.

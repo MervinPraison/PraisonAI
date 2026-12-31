@@ -63,6 +63,7 @@ class RecipeCreator:
     def _get_litellm(self):
         """Lazy import litellm."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return litellm
         except ImportError:
@@ -257,7 +258,7 @@ SPECIALIZED AGENT TYPES (Use `agent:` field to specify type)
 
 ### AudioAgent - Text-to-Speech (TTS) and Speech-to-Text (STT)
 Keywords: "audio", "speech", "voice", "tts", "stt", "transcribe", "speak", "narrate", "read aloud"
-- TTS models: openai/tts-1, openai/tts-1-hd, elevenlabs/eleven_multilingual_v2
+- TTS models: openai/gpt-audio-1.5, elevenlabs/eleven_multilingual_v2
 - STT models: openai/gpt-transcribe, groq/whisper-large-v3, deepgram/nova-2
 - Use `agent: AudioAgent` in the agent definition
 - Action for TTS: "Convert the text to speech and save as audio file"
@@ -265,17 +266,17 @@ Keywords: "audio", "speech", "voice", "tts", "stt", "transcribe", "speak", "narr
 
 ### VideoAgent - Video Generation
 Keywords: "video", "generate video", "create video", "animation", "sora"
-- Models: openai/sora-2, gemini/veo-3.1-generate-preview
+- Models: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
 - Use `agent: VideoAgent` in the agent definition
 - Action: "Generate a video based on the prompt"
 
 ### ImageAgent - Image Generation
 Keywords: "generate image", "create image", "dall-e", "illustration", "draw"
-- Models: openai/dall-e-3, openai/dall-e-2, stability/stable-diffusion
+- Models: openai/gpt-image-2.5-flare, openai/gpt-image-2.6-sunburst, stability/stable-diffusion
 - Use `agent: ImageAgent` in the agent definition
 - Action: "Generate an image based on the description"
 - YAML supports `output:` field to save image to a file path
-- Generated image URL is stored in `_last_image_url` variable for next steps
+- With `output:`, the saved file path is stored in `_last_image_file` variable for next steps
 
 ### Image Analysis (Vision) - Analyzing/Understanding Images
 Keywords: "analyze image", "describe image", "understand image", "what's in the image", "image analysis"
@@ -508,9 +509,9 @@ CRITICAL: TOOL USAGE RULES
 - **writer**: Gets `tools: []` - uses LLM to create reports
 
 4. **SPECIALIZED AGENT TASKS** → Use specialized agent types
-   - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/tts-1 or openai/gpt-transcribe
-   - Image generation → Use `agent: ImageAgent` with llm: openai/dall-e-3
-   - Video generation → Use `agent: VideoAgent` with llm: openai/sora-2
+   - Audio/Speech tasks → Use `agent: AudioAgent` with llm: openai/gpt-audio-1.5 or openai/gpt-transcribe
+   - Image generation → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
+   - Video generation → Use `agent: VideoAgent` with llm: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
    - OCR/Document extraction → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest (needs MISTRAL_API_KEY)
 
 **TOOL CALL RELIABILITY (CRITICAL):**
@@ -578,29 +579,19 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
 2. Does the goal involve searching/finding current information? YES → researcher gets search_web
 3. Does the goal mention "save to file"? NO → Do NOT add write_file, approve field, or TAVILY_API_KEY
 4. Do NOT include version, description, author, license fields
-5. Only include: metadata.name, metadata.requires.env (just OPENAI_API_KEY), process, manager_llm, agents, steps
+5. Only include: metadata.name, metadata.requires.env (OPENAI_API_KEY, plus any key that points 9 and 10 name), process, manager_llm, agents, steps
 6. Writer should NOT save to file unless explicitly requested - just return the report as output
 7. Does the goal involve audio/speech? YES → Use `agent: AudioAgent` with appropriate llm
-8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/dall-e-3
-9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: openai/sora-2
+8. Does the goal involve image generation? YES → Use `agent: ImageAgent` with llm: openai/gpt-image-2.5-flare
+9. Does the goal involve video generation? YES → Use `agent: VideoAgent` with llm: vertex_ai/veo-3.1-generate-001 and add GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT
 10. Does the goal involve OCR/document extraction? YES → Use `agent: OCRAgent` with llm: mistral/mistral-ocr-latest and add MISTRAL_API_KEY
 """
         
         try:
-            try:
-                from praisonaiagents.llm.model_capabilities import (
-                    is_gpt6_luna_model,
-                    is_reasoning_model,
-                )
-            except ImportError:
-                def is_gpt6_luna_model(model_name: str) -> bool:
-                    return isinstance(model_name, str) and "gpt-6-luna" in model_name.lower()
-
-                def is_reasoning_model(model_name: str) -> bool:
-                    if not model_name or not isinstance(model_name, str):
-                        return False
-                    base = model_name.split("/")[-1].lower()
-                    return base.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))
+            from praisonaiagents.llm.model_capabilities import (
+                is_gpt6_luna_model,
+                is_reasoning_model,
+            )
 
             completion_kwargs: Dict[str, Any] = {
                 "model": self.model,
@@ -610,6 +601,8 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
                 completion_kwargs["temperature"] = self.temperature
                 completion_kwargs["reasoning_effort"] = "none"
                 completion_kwargs["allowed_openai_params"] = ["reasoning_effort"]
+                # A LiteLLM whose model list predates Luna refuses the temperature.
+                completion_kwargs["drop_params"] = True
                 completion_kwargs["max_completion_tokens"] = 2000
             elif is_reasoning_model(self.model):
                 completion_kwargs["max_completion_tokens"] = 2000
@@ -637,10 +630,19 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
             # Fix variable format: convert single braces to double braces
             yaml_content = self._fix_variable_format(yaml_content)
             
-            # Validate YAML
+            # Validate YAML: a refusal is valid YAML too, but not a recipe
             import yaml
-            yaml.safe_load(yaml_content)
-            
+            data = yaml.safe_load(yaml_content)
+            agents = (data.get("agents") or data.get("roles")) if isinstance(data, dict) else None
+            if isinstance(agents, dict):
+                agents = list(agents.values())
+            elif isinstance(data, dict) and "steps" in data:
+                agents = None  # 'recipe run' finds the agent of a step only in a mapping of names
+            if isinstance(data, dict) and "steps" not in data and isinstance(data.get("tasks"), dict):
+                agents = None  # and it reads the tasks of the recipe only as a list
+            if not agents or not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
+                raise ValueError("the answer is not a recipe")
+
             return yaml_content
             
         except Exception as e:
@@ -834,8 +836,11 @@ NOW GENERATE THE RECIPE FOR: "{goal}"
     def _get_fallback_yaml(self, goal: str, tools: List[str]) -> str:
         """Generate fallback YAML if LLM fails."""
         tools_yaml = '\n      - '.join(tools[:5]) if tools else 'read_file'
+        import yaml
+        # a quoted YAML string, whatever the goal holds
+        goal = yaml.safe_dump(goal, default_style='"', allow_unicode=True, width=float("inf")).strip()
         return f'''framework: praisonai
-topic: "{goal}"
+topic: {goal}
 
 process: hierarchical
 manager_llm: gpt-6-luna
@@ -852,7 +857,7 @@ agents:
 
 steps:
   - agent: assistant
-    action: "{goal}"
+    action: {goal}
     expected_output: "Completed task output"
 '''
     
@@ -1015,11 +1020,11 @@ safety:
             tools=tools,
             agent_types=agent_types,
         )
-        (recipe_path / "agents.yaml").write_text(agents_yaml)
+        (recipe_path / "agents.yaml").write_text(agents_yaml, encoding="utf-8")
         
         # Generate and write tools.py
         tools_py = self.generate_tools_py(task_tools)
-        (recipe_path / "tools.py").write_text(tools_py)
+        (recipe_path / "tools.py").write_text(tools_py, encoding="utf-8")
         
         # Note: TEMPLATE.yaml is no longer generated (simplified 2-file structure)
         # Metadata is now embedded in agents.yaml via the 'metadata' block

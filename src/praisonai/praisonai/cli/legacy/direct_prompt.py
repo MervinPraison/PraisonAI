@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+
 import argparse
 import json
 import logging
@@ -34,6 +36,94 @@ def _availability_flag(name: str):
 def _sdk_default_model() -> str:
     from praisonaiagents.llm.model_providers import DEFAULT_MODEL
     return DEFAULT_MODEL
+
+
+_LEGACY_JSON_PROVIDER_BLOCKS = frozenset({
+    "content_filtered",
+    "refused",
+    "length_truncated",
+})
+
+
+def _legacy_json_terminal_status(agent, output_text, run_result) -> str:
+    """Map agent/run outcome to legacy ``--output json`` status (align with ``run -o json``)."""
+    if run_result is not None and getattr(run_result, "success", None) is False:
+        completion = getattr(run_result, "completion_reason", None) or ""
+        if completion in ("max_iterations", "max_iter"):
+            return "truncated"
+        return "failed"
+    try:
+        stop = getattr(agent, "last_stop_reason", None)
+    except Exception:
+        stop = None
+    if stop == "max_steps":
+        return "truncated"
+    if stop in _LEGACY_JSON_PROVIDER_BLOCKS:
+        return stop
+    if not output_text or not str(output_text).strip():
+        return "failed"
+    return "ok"
+
+
+def _legacy_json_error_text(exc: BaseException) -> str:
+    try:
+        from praisonaiagents.secrets import redact_outbound
+        return redact_outbound(str(exc))
+    except Exception:
+        return str(exc)
+
+
+def _write_legacy_json_envelope(envelope: dict, *, stdout=None) -> None:
+    """Emit a one-line JSON object without Rich markup or wrapping on stdout."""
+    stream = sys.stdout if stdout is None else stdout
+    stream.write(json.dumps(envelope, separators=(",", ":")) + "\n")
+    stream.flush()
+
+
+def _finish_vision_output(self, prompt, result):
+    if getattr(self.args, "guardrail", None):
+        from ..features.guardrail import GuardrailHandler
+        handler = GuardrailHandler(verbose=getattr(self.args, "verbose", False))
+        handler.post_process_result(result, self.args.guardrail)
+    if getattr(self.args, "save", False):
+        self._save_output(prompt, result)
+
+
+def _run_legacy_vision_json(self, prompt, llm, stdout):
+    from ..features.image import ImageHandler
+
+    start = time.monotonic()
+    model = llm.get("model") if isinstance(llm, dict) else llm
+    result = None
+    error = None
+    try:
+        handler = ImageHandler(verbose=getattr(self.args, "verbose", False))
+        execute_result = getattr(handler, "execute_result", None)
+        if execute_result is None:
+            raise RuntimeError("Upgrade praisonai-code to use legacy vision with --output json.")
+        outcome = execute_result(prompt=prompt, image_path=self.args.image, llm=llm)
+        model = outcome.model or model
+        if outcome.error is not None:
+            raise RuntimeError(outcome.error)
+        if not outcome.text or not outcome.text.strip():
+            raise RuntimeError("Image description returned no text.")
+        _finish_vision_output(self, prompt, outcome.text)
+        result = outcome.text
+    except Exception as exc:
+        error = _legacy_json_error_text(exc)
+
+    envelope = {
+        "result": result,
+        "status": "failed" if error is not None else "ok",
+        "model": model if isinstance(model, str) else None,
+        "duration_ms": round((time.monotonic() - start) * 1000),
+    }
+    if error is not None:
+        envelope["error"] = error
+    _write_legacy_json_envelope(envelope, stdout=stdout)
+    if error is not None:
+        sys.exit(1)
+    return result
 
 
 def _rewrite_query(self, query: str, rewrite_tools: str = None, verbose: bool = False) -> str:
@@ -334,7 +424,9 @@ def _save_output(self, prompt: str, result: str):
         f.write(f"# Prompt\n\n{prompt}\n\n")
         f.write(f"# Output\n\n{result}\n")
     
-    print(f"[green]✅ Output saved to: {filepath}[/green]")
+    mode = self._resolve_display_mode()
+    if mode != "jsonl":
+        print(f"[green]✅ Output saved to: {filepath}[/green]", file=sys.stderr if mode == "json" else None)
 
 def _run_direct_prompt_via_adapter(self, prompt):
     """Run a one-shot direct prompt through the FrameworkAdapterRegistry.
@@ -422,13 +514,29 @@ def handle_direct_prompt(self, prompt):
     if hasattr(self, 'args') and getattr(self.args, 'workflow', None):
         return self._run_inline_workflow(prompt)
     
-    # Process @mentions in the prompt
+    args = getattr(self, "args", None)
+    if getattr(args, "image", None) and getattr(args, "output_format", None) == "json":
+        # The modern run command owns its output and does not set this legacy flag.
+        stdout = sys.stdout
+        with redirect_stdout(sys.stderr):
+            return _handle_direct_prompt(self, prompt, vision_stdout=stdout)
+    return _handle_direct_prompt(self, prompt)
+
+
+def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
+    # Process @mentions in the prompt, not in the text of a file that `run --file`
+    # put in front of it: that text goes to the model as it is.
     mention_context = ""
+    attached = getattr(getattr(self, "args", None), "attached_text", None)
+    if not (isinstance(attached, str) and prompt.startswith(attached)):
+        attached = ""
+    own_text = prompt[len(attached):]
     try:
         from praisonaiagents.tools.mentions import MentionsParser
         parser = MentionsParser(workspace_path=os.getcwd())
-        if parser.has_mentions(prompt):
-            mention_context, prompt = parser.process(prompt)
+        if parser.has_mentions(own_text):
+            mention_context, own_text = parser.process(own_text)
+            prompt = f"{attached}\n\n{own_text}" if attached else own_text
             if mention_context:
                 print("[bold cyan]Processing @mentions...[/bold cyan]")
     except ImportError:
@@ -443,6 +551,7 @@ def handle_direct_prompt(self, prompt):
     
     # Auto-inject project instruction files unless disabled
     rules_context = ""
+    rules_off = False
     try:
         should_load_rules = False
         max_chars = 32000  # Default cap
@@ -450,7 +559,7 @@ def handle_direct_prompt(self, prompt):
         
         # First check for explicit --no-rules flag
         if hasattr(self, 'args') and getattr(self.args, 'no_rules', False):
-            should_load_rules = False
+            rules_off = True
         else:
             # Check for manual include_rules
             include_rules = getattr(self.args, 'include_rules', None) if hasattr(self, 'args') else None
@@ -466,6 +575,7 @@ def handle_direct_prompt(self, prompt):
                     from ..configuration.loader import load_config
                     config = load_config()
                     should_load_rules = config.rules.auto
+                    rules_off = not should_load_rules
                     max_chars = config.rules.max_chars
                 except Exception:
                     pass  # Config not available, use defaults
@@ -509,6 +619,10 @@ def handle_direct_prompt(self, prompt):
             "goal": "Complete the given task",
             "backstory": "You are a helpful AI assistant"
         }
+        # Core adds the project rules to the system prompt on its own. Turn that
+        # off when they are not wanted, or are already in the prompt above.
+        if rules_off or rules_context:
+            agent_config["rules"] = False
         
         # Autonomy Mode - full_auto by default for multi-turn autonomous execution
         # ACP tools disabled by default for speed (~3s vs 174s+); use --acp to enable
@@ -519,7 +633,10 @@ def handle_direct_prompt(self, prompt):
         # Set SDK output preset based on verbosity flags
         # The display dispatcher handles CLI rendering; this controls SDK-level behavior
         v = getattr(self.args, 'verbose', 0) if hasattr(self, 'args') else 0
-        if v >= 2:
+        if hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output():
+            # The CLI owns stdout in quiet and machine-output modes.
+            agent_config["output"] = "silent"
+        elif v >= 2:
             agent_config["output"] = "verbose"  # SDK debug-level detail
         elif v >= 1:
             agent_config["output"] = "verbose"
@@ -555,10 +672,14 @@ def handle_direct_prompt(self, prompt):
         else:
             agent_config["tools"] = []  # Explicitly set empty tools
         
-        # Add llm if specified
-        if hasattr(self, 'args') and self.args.llm:
+        # Add llm if specified. A limit that the user typed needs a model to go with.
+        max_tokens_typed = hasattr(self, 'args') and getattr(self.args, '_max_tokens_explicit', False)
+        temperature = getattr(self.args, 'temperature', None) if hasattr(self, 'args') else None
+        if hasattr(self, 'args') and (self.args.llm or max_tokens_typed or temperature is not None):
             # Build LLM config dict
-            llm_config = {"model": self.args.llm}
+            llm_config = {"model": self.args.llm or PraisonAgent._get_default_model()}
+            if temperature is not None:
+                llm_config["temperature"] = temperature
             
             # Add max_tokens if specified
             max_tokens = getattr(self.args, 'max_tokens', 16000)
@@ -578,11 +699,16 @@ def handle_direct_prompt(self, prompt):
 
         # Add feature flags if enabled
         if hasattr(self, 'args'):
-            if getattr(self.args, 'web_search', False) or getattr(self.args, 'web_fetch', False):
-                from praisonaiagents.config.web_config import WebConfig
-                agent_config["web"] = WebConfig(
-                    search=getattr(self.args, 'web_search', False),
-                    fetch=getattr(self.args, 'web_fetch', False),
+            rpm = getattr(self.args, 'rpm', None)
+            tpm = getattr(self.args, 'tpm', None)
+            if rpm is not None or tpm is not None:
+                if min(n for n in (rpm, tpm) if n is not None) <= 0:
+                    print("[red]ERROR: --rpm and --tpm must be positive numbers.[/red]", file=sys.stderr)
+                    sys.exit(2)
+                from praisonaiagents import ExecutionConfig
+                from praisonaiagents.llm.rate_limiter import RateLimiter
+                agent_config["execution"] = ExecutionConfig(
+                    rate_limiter=RateLimiter(requests_per_minute=rpm, tokens_per_minute=tpm)
                 )
             if getattr(self.args, 'prompt_caching', False):
                 from praisonaiagents import CachingConfig
@@ -672,18 +798,17 @@ def handle_direct_prompt(self, prompt):
             retry_on_str = getattr(self.args, 'tool_retry_on', "timeout,rate_limit,connection_error")
             retry_on = set(error_type.strip() for error_type in retry_on_str.split(',') if error_type.strip())
 
-            if retry_attempts > 1:  # Only create retry policy if retries are enabled
-                from praisonaiagents.tools.retry import RetryPolicy
-                tool_config_kwargs["retry_policy"] = RetryPolicy(
-                    max_attempts=retry_attempts,
-                    initial_delay_ms=retry_delay,
-                    backoff_factor=retry_backoff,
-                    retry_on=retry_on
-                )
+            # Also for 1 (no retry): without a policy the core tries three times.
+            from praisonaiagents.tools.retry import RetryPolicy
+            tool_config_kwargs["retry_policy"] = RetryPolicy(
+                max_attempts=max(1, retry_attempts),
+                initial_delay_ms=retry_delay,
+                backoff_factor=retry_backoff,
+                retry_on=retry_on
+            )
 
-            if tool_config_kwargs:
-                from praisonaiagents.config.feature_configs import ToolConfig
-                agent_config["tool_config"] = ToolConfig(**tool_config_kwargs)
+            from praisonaiagents.config.feature_configs import ToolConfig
+            agent_config["tool_config"] = ToolConfig(**tool_config_kwargs)
             
             # Memory
             if getattr(self.args, 'memory', False):
@@ -692,27 +817,29 @@ def handle_direct_prompt(self, prompt):
                     memory_kwargs["user_id"] = self.args.user_id
                 if getattr(self.args, 'auto_save', None):
                     memory_kwargs["auto_save"] = self.args.auto_save
-                    print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
+                    if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                        print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
                 if memory_kwargs:
                     from praisonaiagents import MemoryConfig
                     agent_config["memory"] = MemoryConfig(**memory_kwargs)
                 else:
                     agent_config["memory"] = True
-                print("[bold cyan]Memory enabled - agent will remember context across sessions[/bold cyan]")
-            elif getattr(self.args, 'cli_project_sessions', False) and (
-                getattr(self.args, 'resume_session', None) or getattr(self.args, 'auto_save', None)
-            ):
+                if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                    print("[bold cyan]Memory enabled - agent will remember context across sessions[/bold cyan]")
+            elif getattr(self.args, 'cli_project_sessions', False) and getattr(self.args, 'auto_save', None):
                 from ..state.project_sessions import build_cli_memory_config
                 agent_config["memory"] = build_cli_memory_config(
                     getattr(self.args, 'resume_session', None),
                     getattr(self.args, 'auto_save', None),
                 )
                 session_label = agent_config['memory'].auto_save or agent_config['memory'].session_id
-                print(f"[bold cyan]Project session enabled - session '{session_label}'[/bold cyan]")
+                if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                    print(f"[bold cyan]Project session enabled - session '{session_label}'[/bold cyan]")
             elif getattr(self.args, 'auto_save', None):
                 from praisonaiagents import MemoryConfig
                 agent_config["memory"] = MemoryConfig(auto_save=self.args.auto_save)
-                print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
+                if not (hasattr(self, "_wants_minimal_cli_output") and self._wants_minimal_cli_output()):
+                    print(f"[bold cyan]Auto-save enabled - session will be saved as '{self.args.auto_save}'[/bold cyan]")
             
             if getattr(self.args, 'history', None):
                 if agent_config.get("memory") is None:
@@ -723,7 +850,12 @@ def handle_direct_prompt(self, prompt):
             # CLI session continuity from `praison run --continue/--session`
             # Only apply for resume sessions, not plain --auto-save
             _resume_id = getattr(self.args, 'resume_session', None)
-            if _resume_id:
+            # `run --session X --no-save`: apply_cli_session_continuity below
+            # loads the history; an agent with a memory config would also save.
+            _read_only = getattr(self.args, 'cli_project_sessions', False) and not getattr(
+                self.args, 'auto_save', None
+            )
+            if _resume_id and not _read_only:
                 _auto_save_id = getattr(self.args, 'auto_save', None)
                 from ..utils.project import build_cli_memory_config
                 _session_cfg = build_cli_memory_config(
@@ -732,10 +864,14 @@ def handle_direct_prompt(self, prompt):
                 )
                 if _session_cfg:
                     agent_config["memory"] = _session_cfg
-                    print(
-                        f"[bold cyan]Session continuity enabled - "
-                        f"session '{_session_cfg.session_id}'[/bold cyan]"
-                    )
+                    if not (
+                        hasattr(self, "_wants_minimal_cli_output")
+                        and self._wants_minimal_cli_output()
+                    ):
+                        print(
+                            f"[bold cyan]Session continuity enabled - "
+                            f"session '{_session_cfg.session_id}'[/bold cyan]"
+                        )
             
             # Claude Memory Tool (Anthropic only)
             if getattr(self.args, 'claude_memory', False):
@@ -784,22 +920,36 @@ def handle_direct_prompt(self, prompt):
                             from praisonaiagents.approval import console_approval_callback
                             return console_approval_callback(function_name, arguments, risk_level)
                     
+                    # Above the level it is the default prompt: an ``allow`` rule of the user answers it.
+                    level_based_approve.attached_by_default = True
                     set_approval_callback(level_based_approve)
                     print(f"[bold cyan]Auto-approve enabled for tools up to '{max_level}' risk level[/bold cyan]")
             
             # Approval Backend - Set agent-level approval via --approval flag
             approval_flag = getattr(self.args, 'approval', None)
-            if approval_flag:
+            permission_rules = getattr(self.args, 'permissions_config', None)
+            if approval_flag or permission_rules:
                 from ..features._approval_bridge import resolve_approval_config
                 try:
+                    # Rules alone use the console backend, which denies ``ask``
+                    # without a terminal instead of reading piped stdin. On one
+                    # it asks as a run without rules does, with no time limit.
+                    non_interactive = not approval_flag and not (sys.stdin and sys.stdin.isatty())
                     approval_val = resolve_approval_config(
-                        approval_flag,
+                        approval_flag or "console",
+                        non_interactive=non_interactive,
                         all_tools=getattr(self.args, 'approve_all_tools', False),
-                        timeout=getattr(self.args, 'approval_timeout', None),
+                        timeout=getattr(self.args, 'approval_timeout', None) or (None if approval_flag else "none"),
+                        permissions_config=permission_rules,
                     )
                     if approval_val is not None:
                         agent_config["approval"] = approval_val
-                        print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
+                        if not approval_flag:
+                            approval_val.backend.default_prompt = True
+                            # PRAISONAI_AUTO_APPROVE then approves what it does without rules.
+                            approval_val.backend.implied_by_rules = non_interactive
+                        else:
+                            print(f"[bold cyan]Approval backend: {approval_flag}[/bold cyan]")
                 except ValueError as e:
                     print(f"[red]ERROR: {e}[/red]")
                     sys.exit(1)
@@ -811,6 +961,34 @@ def handle_direct_prompt(self, prompt):
                 provider = getattr(self.args, 'router_provider', None)
                 selected_model = router.select_model(prompt, provider)
                 agent_config["llm"] = selected_model
+                if max_tokens_typed:
+                    from praisonai_code.cli.commands.run import _llm_spec_with_max_tokens, _resolve_max_tokens
+                    agent_config["llm"] = _llm_spec_with_max_tokens(
+                        selected_model, None, _resolve_max_tokens(selected_model, self.args.max_tokens))
+                if temperature is not None:
+                    spec = agent_config["llm"]
+                    spec = dict(spec) if isinstance(spec, dict) else {"model": spec}
+                    spec["temperature"] = temperature
+                    agent_config["llm"] = spec
+
+            # --web and --web-search are one option, stored as "web". This stands
+            # behind the router, because web fetch depends on the final model.
+            web_search = bool(getattr(self.args, 'web', False))
+            web_fetch = bool(getattr(self.args, 'web_fetch', False))
+            if web_fetch:
+                from praisonaiagents.llm.model_capabilities import supports_web_fetch
+                llm = agent_config.get("llm") or PraisonAgent._get_default_model()
+                model = llm["model"] if isinstance(llm, dict) else llm
+                if not supports_web_fetch(model):
+                    print(
+                        f"[yellow]Warning: --web-fetch needs a Claude model (--llm anthropic/...), "
+                        f"so it is off for {model}.[/yellow]",
+                        file=sys.stderr,
+                    )
+                    web_fetch = False
+            if web_search or web_fetch:
+                from praisonaiagents import WebConfig
+                agent_config["web"] = WebConfig(search=web_search, fetch=web_fetch)
 
             if getattr(self.args, "server_side_conversation", False):
                 llm = agent_config.get("llm")
@@ -845,15 +1023,28 @@ def handle_direct_prompt(self, prompt):
             # available — not just the first stdio server.
             mcp_command = getattr(self.args, 'mcp', None)
             mcp_servers = getattr(self.args, 'mcp_servers', None) or []
+            if mcp_servers:
+                # The default tools loaded above may hold the tools of these
+                # servers already; connecting again would register them twice.
+                connected = {getattr(tool, '_offered_by_server', None)
+                             for tool in agent_config.get('tools') or []}
+                mcp_servers = [server for server in mcp_servers
+                               if str(server.get('name') or 'mcp') not in connected]
+            if isinstance(agent_config.get('tools'), list):
+                # --tools and --toolset were added after the default tools had been named.
+                from ..commands.run import _rename_clashing_mcp_tools
+                _rename_clashing_mcp_tools(agent_config['tools'])
             if mcp_command or mcp_servers:
                 # Single source of truth for MCP tool aggregation, shared
                 # with the actions-mode run path (commands/run.py).
                 from ..commands.run import _build_mcp_tools
+                current_tools = agent_config.get('tools', [])
                 aggregated_mcp_tools = _build_mcp_tools(
                     mcp_command,
                     getattr(self.args, 'mcp_env', None),
                     mcp_servers,
                     verbose=getattr(self.args, 'verbose', False),
+                    existing_tools=current_tools if isinstance(current_tools, list) else None,
                 )
                 if aggregated_mcp_tools:
                     existing_tools = agent_config.get('tools', [])
@@ -952,7 +1143,7 @@ def handle_direct_prompt(self, prompt):
                 )
                 if agents:
                     # Use first agent with handoff chain
-                    result = agents[0].start(prompt)
+                    result = self._execute_agent_with_budget_handling(agents[0], "start", prompt)
                     
                     # Post-process with guardrail if enabled
                     if getattr(self.args, 'guardrail', None):
@@ -967,27 +1158,20 @@ def handle_direct_prompt(self, prompt):
                     return result
         
         # Image Description (Vision) - analyze existing images
-        if hasattr(self, 'args') and getattr(self.args, 'image', None):
+        if hasattr(self, "args") and getattr(self.args, "image", None):
+            if vision_stdout is not None:
+                return _run_legacy_vision_json(self, prompt, agent_config.get("llm"), vision_stdout)
+
             from ..features.image import ImageHandler
-            image_handler = ImageHandler(verbose=getattr(self.args, 'verbose', False))
+            image_handler = ImageHandler(verbose=getattr(self.args, "verbose", False))
             result = image_handler.execute(
                 prompt=prompt,
                 image_path=self.args.image,
-                llm=agent_config.get('llm')
+                llm=agent_config.get("llm"),
             )
-            
-            # Post-process with guardrail if enabled
-            if getattr(self.args, 'guardrail', None):
-                from ..features.guardrail import GuardrailHandler
-                guardrail = GuardrailHandler(verbose=getattr(self.args, 'verbose', False))
-                guardrail.post_process_result(result, self.args.guardrail)
-            
-            # Save output if --save is enabled
-            if getattr(self.args, 'save', False):
-                self._save_output(prompt, result)
-            
+            _finish_vision_output(self, prompt, result)
             return result
-        
+
         # Image Generation - create new images from text
         if hasattr(self, 'args') and getattr(self.args, 'image_generate', False):
             from ..features.image import ImageGenerateHandler
@@ -1040,7 +1224,9 @@ def handle_direct_prompt(self, prompt):
             auto_save = getattr(self.args, 'auto_save', None)
             if session_id:
                 from ..state.project_sessions import apply_cli_session_continuity
-                apply_cli_session_continuity(agent, session_id, auto_save=auto_save)
+                apply_cli_session_continuity(
+                    agent, session_id, auto_save=auto_save, persist=bool(auto_save)
+                )
         
         # AutoRag - Automatic RAG retrieval decision
         if hasattr(self, 'args') and getattr(self.args, 'auto_rag', False):
@@ -1073,17 +1259,11 @@ def handle_direct_prompt(self, prompt):
             
             if display_mode == 'silent':
                 # -qq: No output at all, exit code only
-                if hasattr(agent, 'start'):
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
-                else:
-                    result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
+                result = self._execute_agent_minimal_output(agent, prompt, prefer_run=True)
             
             elif display_mode == 'quiet':
-                # -q: Result only, no spinners or status
-                if hasattr(agent, 'start'):
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
-                else:
-                    result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
+                # -q: Result only; ``run()`` avoids ``start()`` TTY echo unless autonomy needs ``start()``.
+                result = self._execute_agent_minimal_output(agent, prompt, prefer_run=True)
                 if result is not None:
                     output = getattr(result, 'output', None) or (str(result) if result else None)
                     if output:
@@ -1151,32 +1331,66 @@ def handle_direct_prompt(self, prompt):
                 jsonl.on_complete(reason=reason or 'complete', iterations=iters,
                                  duration_ms=(time.time() - start_time) * 1000)
                 
-                # Print result to stdout
+                # Keep the literal answer on stdout and JSONL events on stderr.
                 if hasattr(result, 'output') and result.output:
-                    print(result.output)
+                    sys.stdout.write(f"{result.output}\n")
                 elif isinstance(result, str):
-                    print(result)
+                    sys.stdout.write(result + "\n")
             
             elif display_mode == 'json':
-                # --output json: JSON envelope output
-                import json as json_mod
+                # --output json: JSON envelope output (align with modern ``run -o json``)
                 start_time = time.time()
-                if hasattr(agent, 'start'):
-                    result = self._execute_agent_with_budget_handling(agent, 'start', prompt)
+                result = None
+                try:
+                    result = self._execute_agent_minimal_output(
+                        agent, prompt, prefer_run=False
+                    )
+                except Exception as exc:
+                    envelope = {
+                        "result": None,
+                        "status": "failed",
+                        "error": _legacy_json_error_text(exc),
+                        "model": agent_config.get("llm"),
+                        "duration_ms": round((time.time() - start_time) * 1000),
+                    }
+                    _write_legacy_json_envelope(envelope)
+                    sys.exit(1)
+
+                if result is None:
+                    output_text = None
+                elif isinstance(result, str):
+                    output_text = result
+                elif hasattr(result, "output"):
+                    output_text = result.output
                 else:
-                    result = self._execute_agent_with_budget_handling(agent, 'chat', prompt)
-                
-                output = result.output if hasattr(result, 'output') else str(result)
+                    output_text = str(result) if result is not None else None
+
+                status = _legacy_json_terminal_status(agent, output_text, result)
+
                 envelope = {
-                    'result': output,
-                    'model': agent_config.get('llm'),
-                    'duration_ms': round((time.time() - start_time) * 1000),
+                    "result": output_text,
+                    "status": status,
+                    "model": agent_config.get("llm"),
+                    "duration_ms": round((time.time() - start_time) * 1000),
                 }
-                if hasattr(result, 'completion_reason'):
-                    envelope['completion_reason'] = result.completion_reason
-                if hasattr(result, 'iterations'):
-                    envelope['iterations'] = result.iterations
-                print(json_mod.dumps(envelope, indent=2))
+                completion_reason = getattr(result, "completion_reason", None)
+                if isinstance(completion_reason, str):
+                    envelope["completion_reason"] = completion_reason
+                iterations = getattr(result, "iterations", None)
+                if isinstance(iterations, int):
+                    envelope["iterations"] = iterations
+                stop = getattr(agent, "last_stop_reason", None)
+                if isinstance(stop, str):
+                    envelope["stop_reason"] = stop
+                _write_legacy_json_envelope(envelope)
+                if status == "failed":
+                    if getattr(self.args, "save", False) and output_text:
+                        self._save_output(prompt, output_text)
+                    sys.exit(1)
+                if status != "ok":
+                    if getattr(self.args, "save", False) and output_text:
+                        self._save_output(prompt, output_text)
+                    sys.exit(2)
             
             elif display_mode == 'flow':
                 # --flow: SDK FlowDisplay - visual agent→tool chart
@@ -1294,6 +1508,9 @@ def handle_direct_prompt(self, prompt):
                 "backstory": f"You are an expert at {final_instruction.lower()}. You take research content and transform it into polished, detailed output."
             }
             
+            if rules_off:
+                final_agent_config["rules"] = False
+            
             # Use same LLM config
             if agent_config.get("llm"):
                 final_agent_config["llm"] = agent_config["llm"]
@@ -1313,7 +1530,7 @@ def handle_direct_prompt(self, prompt):
 Now, {final_instruction.lower()}:"""
             
             final_agent = PraisonAgent(**final_agent_config)
-            result = final_agent.start(final_prompt)
+            result = self._execute_agent_with_budget_handling(final_agent, "start", final_prompt)
             print(f"\n[bold green]✅ Final agent processing complete[/bold green]\n")
         
         # Save output if --save is enabled

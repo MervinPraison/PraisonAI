@@ -6,17 +6,24 @@ root-logger call in any file, new or old, is caught.
 """
 
 import ast
+import re
 from pathlib import Path
 
 import praisonaiagents
+from tests.source_scan import GAP, names_text, parse
 
 LEVELS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
+# ``logging.<level>``, ``import logging as x`` or ``from logging import ...``.
+MAY_LOG = re.compile(rf"logging{GAP}(?:\.{GAP}(?:{'|'.join(sorted(LEVELS))})|as\b|import\b)")
 
 ROOT = Path(praisonaiagents.__file__).parent
 
 
 def _root_logger_calls(path):
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8")
+    if not MAY_LOG.search(names_text(text)):
+        return []
+    tree = parse(text)
     # Names bound to the logging module, so `import logging as _logging` is covered.
     names = {"logging"} | {
         alias.asname for node in ast.walk(tree) if isinstance(node, ast.Import)

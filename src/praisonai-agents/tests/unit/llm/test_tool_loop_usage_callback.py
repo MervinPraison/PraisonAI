@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from praisonaiagents.errors import ToolExecutionError
 from praisonaiagents.llm.llm import LLMResponseError
 from praisonaiagents.llm.openai_client import OpenAIClient
 from praisonaiagents.llm.unified_adapters import OpenAIAdapter
@@ -90,3 +91,21 @@ async def test_reports_earlier_call_once_when_a_later_stream_is_cut(monkeypatch)
     with pytest.raises(LLMResponseError, match='cut'):
         await client.achat_completion_with_tools(**{**kwargs, 'stream': True})
     assert reported == [first]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['sync', 'async'])
+async def test_a_failing_report_does_not_hide_why_the_loop_ended(mode):
+    def halt(name, args, **kw):
+        raise ToolExecutionError('halted')
+
+    def over_budget(reply):
+        reported.append(reply)
+        raise RuntimeError('budget spent')
+
+    first = _resp([_tool()])
+    client, kwargs, reported, _ = _run(mode, iter([first]))
+    with pytest.raises(ToolExecutionError, match='halted') as caught:
+        await _call(client, {**kwargs, 'execute_tool_fn': halt, 'usage_callback': over_budget}, mode)
+    assert reported == [first]
+    assert str(caught.value.__cause__) == 'budget spent'

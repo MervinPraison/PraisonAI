@@ -18,6 +18,7 @@ from ..agent.agent import Agent
 from ..llm.model_providers import DEFAULT_MODEL
 from .workflows import Workflow, route, parallel, loop, repeat, Include, include
 from ..task.task import Task
+from ..utils.text_file import read_text
 
 logger = get_logger(__name__)
 
@@ -94,10 +95,7 @@ class YAMLWorkflowParser:
         if not file_path.exists():
             raise FileNotFoundError(f"Workflow file not found: {file_path}")
         
-        with open(file_path, 'r') as f:
-            yaml_content = f.read()
-        
-        return self.parse_string(yaml_content, extra_vars=extra_vars)
+        return self.parse_string(read_text(file_path), extra_vars=extra_vars)
     
     def parse_string(self, yaml_content: str, extra_vars: Optional[Dict[str, Any]] = None) -> Workflow:
         """
@@ -224,7 +222,7 @@ class YAMLWorkflowParser:
                     # Copy other task fields
                     for field in ['expected_output', 'context', 'output_file', 
                                   'output_json', 'create_directory', 'callback',
-                                  'async_execution', 'guardrail', 'max_retries',
+                                  'async_execution', 'guardrail', 'guardrails', 'max_retries',
                                   'skip_on_failure', 'retry_delay', 'on_error']:
                         if field in task_config:
                             step[field] = task_config[field]
@@ -243,6 +241,9 @@ class YAMLWorkflowParser:
         Returns:
             Workflow object
         """
+        from ..config.trust import check_file_model_addresses
+        check_file_model_addresses(data)
+
         # Extract workflow metadata
         name = data.get('name', 'Unnamed Workflow')
         description = data.get('description', '')
@@ -295,6 +296,12 @@ class YAMLWorkflowParser:
             # Convert roles format to agents format
             agents_data = self._convert_roles_to_agents(data['roles'])
         self._agents = self._parse_agents(agents_data)
+        from ..permissions.manager import attach_file_permissions, combine_file_permissions
+        including = getattr(self, "_including_permissions", None)
+        if including:  # rules of the file that includes this one
+            data = {**data, 'permissions': combine_file_permissions(data.get('permissions'), including)}
+        for agent_id, agent in self._agents.items():
+            attach_file_permissions(agent, agents_data[agent_id], {'permissions': data.get('permissions')})
         
         # Parse callbacks
         callbacks_data = data.get('callbacks', {})
@@ -417,6 +424,12 @@ class YAMLWorkflowParser:
         
         # Store approved tools for auto-approval during workflow execution
         workflow.approve_tools = approve_tools
+        # Rules for the agents that action-only steps build while running
+        workflow._file_permissions = data.get('permissions')
+        # ``approval`` blocks for the host, which resolves the backends they name
+        workflow._file_approvals = [
+            (agent, agents_data[agent_id].get('approval')) for agent_id, agent in self._agents.items()
+        ]
         
         # Store workflow input (from 'input' or 'topic' field)
         # This is the default input passed to workflow.start() if no input is provided
@@ -481,11 +494,24 @@ class YAMLWorkflowParser:
             if 'planning' in role_config:
                 agent['planning'] = role_config['planning']
             
+            for key in ('guardrail', 'guardrails'):
+                if key in role_config:
+                    agent[key] = role_config[key]
+
             if 'reasoning' in role_config:
                 agent['reasoning'] = role_config['reasoning']
 
             if isinstance(role_config.get('execution'), dict):
                 agent['execution'] = role_config['execution']
+
+            if 'tool_retry_policy' in role_config:
+                agent['tool_retry_policy'] = role_config['tool_retry_policy']
+
+            for key in ('approval', 'permissions'):
+                if key in role_config:
+                    agent[key] = role_config[key]
+            if 'tool_timeout' in role_config:
+                agent['tool_timeout'] = role_config['tool_timeout']
 
             agents[role_id] = agent
         
@@ -519,6 +545,7 @@ class YAMLWorkflowParser:
         - agent: ImageAgent  -> Creates ImageAgent for image generation
         - agent: OCRAgent    -> Creates OCRAgent for text extraction
         - agent: DeepResearchAgent -> Creates DeepResearchAgent for research
+        - agent: RouterAgent -> Creates RouterAgent, which picks a model per task
         - (no agent field)   -> Creates default Agent
         
         Args:
@@ -590,7 +617,7 @@ class YAMLWorkflowParser:
                 'instructions': instructions,
                 'backstory': backstory,
                 'llm': llm,
-                'tools': tools if tools else None,
+                'tools': tools if tools or config.get('tools') is not None else None,
             }
             if planning:
                 agent_kwargs['planning'] = planning
@@ -615,6 +642,18 @@ class YAMLWorkflowParser:
                 _execution['max_execution_time'] = max_execution_time
             if _execution:
                 agent_kwargs['execution'] = _execution
+            # Seconds allowed for one tool call; 0 means no limit.
+            tool_timeout = config.get('tool_timeout')
+            if (
+                isinstance(tool_timeout, (int, float))
+                and not isinstance(tool_timeout, bool)
+                and tool_timeout > 0
+            ):
+                agent_kwargs['tool_config'] = {'timeout': tool_timeout}
+            if config.get('tool_retry_policy') is not None:
+                from ..tools.retry import retry_policy_from_yaml
+                agent_kwargs.setdefault('tool_config', {})['retry_policy'] = retry_policy_from_yaml(
+                    config['tool_retry_policy'], _execution.get('max_retry_limit'))
             _reflection: Dict[str, Any] = {}
             if reflect_llm is not None:
                 _reflection['llm'] = reflect_llm
@@ -633,7 +672,20 @@ class YAMLWorkflowParser:
                 _templates['response'] = response_template
             if _templates:
                 agent_kwargs['templates'] = _templates
-            agent = Agent(**agent_kwargs)
+            guardrail = self._read_guardrail(config)
+            if guardrail not in (None, ''):
+                agent_kwargs['guardrails'] = guardrail
+            if agent_type == 'routeragent':
+                from ..agent import RouterAgent
+                agent = RouterAgent(
+                    models=config.get('models'),
+                    routing_strategy=config.get('routing_strategy', 'auto'),
+                    primary_model=agent_kwargs.pop('llm'),
+                    fallback_model=config.get('fallback_model'),
+                    **agent_kwargs,
+                )
+            else:
+                agent = Agent(**agent_kwargs)
             # Preserve legacy YAML reflection fields for callers/tests that still
             # read the pre-consolidation attribute names.
             if reflect_llm is not None:
@@ -666,7 +718,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., openai/tts-1, openai/gpt-transcribe)
+            llm: LLM model (e.g., openai/gpt-audio-1.5, openai/gpt-transcribe)
             config: Full agent configuration
             
         Returns:
@@ -691,7 +743,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., openai/sora-2)
+            llm: LLM model (e.g., vertex_ai/veo-3.1-fast-generate-001)
             config: Full agent configuration
             
         Returns:
@@ -763,7 +815,7 @@ class YAMLWorkflowParser:
         
         Args:
             name: Agent name
-            llm: LLM model (e.g., o3-deep-research)
+            llm: LLM model (e.g., gpt-5.6-sol)
             config: Full agent configuration
             
         Returns:
@@ -776,7 +828,7 @@ class YAMLWorkflowParser:
         
         agent = DeepResearchAgent(
             name=name,
-            model=llm or 'o3-deep-research',
+            model=llm or DeepResearchAgent.DEFAULT_OPENAI_MODEL,
             instructions=instructions,
         )
         return agent
@@ -831,11 +883,10 @@ class YAMLWorkflowParser:
             else:
                 # Fallback: try to import from praisonaiagents.tools
                 try:
-                    from praisonaiagents import tools as builtin_tools
-                    if hasattr(builtin_tools, tool_name):
-                        tool_func = getattr(builtin_tools, tool_name)
-                        if callable(tool_func):
-                            tools.append(tool_func)
+                    from ..tools.resolver import get_builtin_tool
+                    tool_func = get_builtin_tool(tool_name)
+                    if callable(tool_func):
+                        tools.append(tool_func)
                 except (ImportError, AttributeError):
                     pass
         return tools
@@ -925,6 +976,8 @@ class YAMLWorkflowParser:
         """
         self._warn_unused_on_error(step_data)
 
+        self._refuse_pause(step_data)
+
         # Check for pattern types
         if 'route' in step_data:
             return self._parse_route_step(step_data)
@@ -980,6 +1033,15 @@ class YAMLWorkflowParser:
         "include": "set it on the steps of the included recipe",
     }
 
+    @staticmethod
+    def _refuse_pause(step_data: Any) -> None:
+        """Raise for a step that waits for an answer: ignored, the flow would go on without it."""
+        if isinstance(step_data, dict) and 'pause' in step_data:
+            raise ValueError(
+                "A 'pause:' step works only in the JavaScript SDK: "
+                "run the file with `praisonai-ts workflow <file> --cache`"
+            )
+
     def _warn_unused_on_error(self, step_data: Dict) -> None:
         """Say so when ``on_error`` sits on a step that only holds other steps."""
         if step_data.get("on_error") is None:
@@ -998,6 +1060,12 @@ class YAMLWorkflowParser:
             logger.warning(
                 "'on_error' on a '%s' step has no effect: %s.", form, self._ON_ERROR_ADVICE[form]
             )
+
+    @staticmethod
+    def _read_guardrail(data: Dict[str, Any]) -> Any:
+        """The guardrail of an agent, a task or a step: ``guardrails``, else ``guardrail``, as in ``Task``."""
+        value = data.get("guardrails")
+        return value if value is not None else data.get("guardrail")
 
     def _parse_agent_step(
         self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
@@ -1021,8 +1089,9 @@ class YAMLWorkflowParser:
         on_error = self._read_on_error(step_data)
         if on_error is not None:
             options["on_error"] = on_error
-        if step_data.get("guardrail") is not None:
-            options["guardrails"] = step_data["guardrail"]
+        guardrail = self._read_guardrail(step_data)
+        if guardrail:
+            options["guardrails"] = guardrail
         name = step_data.get("name")
         default_name = getattr(agent, "name", f"agent_{index + 1}")
         if not name and step_names is not None:
@@ -1157,6 +1226,7 @@ class YAMLWorkflowParser:
         # Build list of parallel steps
         parallel_steps = []
         for item in parallel_config:
+            self._refuse_pause(item)
             if isinstance(item, dict) and item.get('agent') in self._agents:
                 # position 0: only the run knows whether earlier output exists, so
                 # a specialized agent's default prompt is settled there.

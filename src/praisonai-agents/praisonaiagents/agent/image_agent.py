@@ -4,9 +4,13 @@ This class extends the base Agent class to provide specific functionality for im
 including support for different image models, sizes, and quality settings.
 """
 import asyncio
+import base64
+from io import BytesIO
+from pathlib import Path
 from typing import Optional, Any, Dict, Union, List
+from urllib.parse import urlsplit
 from ..agent.agent import Agent
-from ._image_result import ImageResult
+from ._image_result import ImageResult, _download
 from pydantic import BaseModel, Field
 import logging
 from praisonaiagents._logging import get_logger
@@ -18,6 +22,43 @@ logger = logging.getLogger(__name__)
 warnings.filterwarnings("ignore", "Valid config keys have changed in V2", UserWarning)
 # dall-e-2/dall-e-3 were retired by OpenAI on 2026-05-12; gpt-image-1 on 2026-10-23.
 DEFAULT_IMAGE_MODEL = "gpt-image-2.5-flare"
+_VARIATION_PROMPT = (
+    "Create a variation of this image: the same subject and style, with a different composition."
+)
+
+
+def _upload(image: Any) -> Any:
+    """Read a path, URL, data URI or base64 text into a file object, also in a list.
+
+    Bytes, open files and ``pathlib.Path`` pass through.
+
+    LiteLLM sends a plain string as it is, so the provider would get the path's
+    text in place of the picture.
+    """
+    if isinstance(image, list):
+        return [_upload(i) for i in image]
+    if not isinstance(image, str):
+        return image
+    if image.startswith("data:"):
+        return BytesIO(base64.b64decode(image.partition(",")[2]))
+    is_url = image.lower().startswith(("http://", "https://"))
+    try:
+        file = BytesIO(_download(image) if is_url else Path(image).expanduser().read_bytes())
+    except OSError:
+        if is_url or len(image) < 100:  # too short for a picture: a wrong path
+            raise
+        try:
+            return BytesIO(base64.b64decode(image, validate=True))
+        except ValueError:
+            pass
+        raise
+    file.name = Path(urlsplit(image).path if is_url else image).name or "image.png"
+    return file
+
+
+def _has_variations_api(model: str) -> bool:
+    """Only dall-e-2 (on servers that still have it) and Topaz take variation requests."""
+    return model.rsplit("/", 1)[-1] == "dall-e-2" or model.startswith("topaz/")
 
 
 def _reject_markup(kwargs: Dict[str, Any]) -> None:
@@ -82,6 +123,14 @@ class ImageAgent(Agent):
             llm=llm,
             **kwargs
         )
+        from ..utils.model_alias import resolve_model_connection
+        chosen = kwargs.get("model") if llm is None else llm
+        image_model, api_base, api_key = resolve_model_connection(
+            chosen, None, "ImageAgent", api_base or kwargs.get("base_url"), api_key,
+            also_reads=("api_version",),
+        )
+        if isinstance(chosen, dict):
+            api_version = api_version or chosen.get("api_version")
         # Store image generation configuration
         self.image_config = ImageGenerationConfig(
             style=style,
@@ -93,7 +142,7 @@ class ImageAgent(Agent):
         )
         
         # Only an explicit llm=/model= names an image model; the base Agent's chat default must not leak into image calls
-        self._image_llm_set = llm is not None or kwargs.get("model") is not None
+        self._image_llm_set = image_model is not None
 
         # Lazy load litellm
         self._litellm = None
@@ -136,8 +185,7 @@ class ImageAgent(Agent):
                 import litellm
                 from litellm import image_generation
                 
-                # Configure litellm to disable success handler logs
-                litellm.success_callback = []
+                # Quiet LiteLLM, but leave the callbacks that the user registered
                 litellm._logging._disable_debugging()
                 
                 self._litellm = image_generation
@@ -304,18 +352,20 @@ class ImageAgent(Agent):
             
             config = {
                 "model": model_name,
-                "image": image,
+                "image": _upload(image),
                 "prompt": prompt,
                 "n": n,
             }
             if mask:
-                config["mask"] = mask
+                config["mask"] = _upload(mask)
             if size:
                 config["size"] = size
             if self.image_config.api_key:
                 config["api_key"] = self.image_config.api_key
             if self.image_config.api_base:
                 config["api_base"] = self.image_config.api_base
+            if self.image_config.api_version:
+                config["api_version"] = self.image_config.api_version
             
             config.update(kwargs)
             
@@ -355,7 +405,12 @@ class ImageAgent(Agent):
     ) -> ImageResult:
         """
         Generate variations of an existing image.
-        
+
+        OpenAI switched off dall-e-2 and its variations endpoint on 2026-05-12, so
+        the model is asked for them as an edit. Pass ``prompt=`` to say how the
+        variations should differ. A server that still has dall-e-2, and Topaz, get
+        a variation request when ``llm=`` names such a model.
+
         Args:
             image: Path or URL to the source image
             n: Number of variations to generate
@@ -367,7 +422,7 @@ class ImageAgent(Agent):
             
         Example:
             ```python
-            agent = ImageAgent(llm="openai/dall-e-2")
+            agent = ImageAgent()
             result = agent.variation("original.png", n=3)
             ```
         """
@@ -375,11 +430,20 @@ class ImageAgent(Agent):
             import litellm
             litellm.telemetry = False
             
-            model_name = self._image_model("dall-e-2")
-            
+            # A model given for this call decides the endpoint too
+            model_name = kwargs.pop("model", None) or self._image_model(DEFAULT_IMAGE_MODEL)
+            as_edit = not _has_variations_api(model_name)
+            if as_edit:
+                _reject_markup(kwargs)
+                kwargs["prompt"] = kwargs.get("prompt") or _VARIATION_PROMPT
+                if kwargs.get("mask"):
+                    kwargs["mask"] = _upload(kwargs["mask"])
+                if "gpt-image" in model_name:
+                    kwargs.pop("response_format", None)  # rejected: these always return base64
+
             config = {
                 "model": model_name,
-                "image": image,
+                "image": _upload(image),
                 "n": n,
             }
             if size:
@@ -388,13 +452,15 @@ class ImageAgent(Agent):
                 config["api_key"] = self.image_config.api_key
             if self.image_config.api_base:
                 config["api_base"] = self.image_config.api_base
+            if self.image_config.api_version:
+                config["api_version"] = self.image_config.api_version
             
             config.update(kwargs)
             
             if self.verbose:
                 self.console.print(f"[cyan]Generating variations with {model_name}...[/cyan]")
             
-            response = ImageResult(litellm.image_variation(**config))
+            response = ImageResult((litellm.image_edit if as_edit else litellm.image_variation)(**config))
             
             if self.verbose:
                 self.console.print(f"[green]✓ Variations generated successfully[/green]")

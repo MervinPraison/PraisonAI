@@ -202,64 +202,36 @@ steps:
 """,
         "model-routing": """# Model Routing Workflow
 name: Cost-Optimized Model Routing Workflow
-description: Uses custom models with automatic routing based on task complexity
-
-# Custom models configuration - define your own models with costs and capabilities
-models:
-  cheap-fast:
-    provider: openai
-    complexity: [simple]
-    cost_per_1k: 0.0001
-    capabilities: [text]
-    context_window: 16000
-  
-  balanced:
-    provider: openai
-    complexity: [moderate]
-    cost_per_1k: 0.001
-    capabilities: [text, function-calling]
-    context_window: 128000
-  
-  premium:
-    provider: anthropic
-    complexity: [complex, very_complex]
-    cost_per_1k: 0.015
-    capabilities: [text, vision, function-calling]
-    context_window: 200000
-    strengths: [reasoning, analysis, code-generation]
-
-workflow:
-  verbose: true
-  router: true  # Enable model routing
-  routing_strategy: cost-optimized  # Options: auto, cost-optimized, performance-optimized
+description: Picks the model for each task by its complexity
 
 agents:
   classifier:
     name: Classifier
     role: Request Classifier
     goal: Classify incoming requests by complexity
-    instructions: "Classify the request as 'simple', 'moderate', or 'complex'."
-    llm: cheap-fast  # Always use cheap model for classification
+    instructions: "Reply with one word: simple, moderate or complex."
+    llm: gpt-6-luna  # Always use the cheap model for classification
 
   researcher:
+    agent: RouterAgent  # Picks a model from the list for each task
     name: Researcher
     role: Research Analyst
     goal: Research topics thoroughly
     instructions: "Research the topic and provide detailed findings."
-    llm_routing: auto  # Auto-select based on task complexity
-    llm_models: [balanced, premium]  # Models to choose from
+    models: [gpt-6-luna, gpt-6.2-sol]
+    routing_strategy: cost-optimized  # auto, cost-optimized, performance-optimized
 
   writer:
     name: Writer
     role: Content Writer
     goal: Write high-quality content
     instructions: "Write clear, engaging content based on research."
-    llm: premium  # Always use premium for quality writing
+    llm: gpt-6.2-sol  # Always use the stronger model for quality writing
 
 steps:
   - agent: classifier
     action: "Classify complexity of: {{input}}"
-    
+
   - name: routing
     route:
       simple: [researcher]
@@ -454,19 +426,27 @@ Example:
             return None
         
         # Detect type: job or hybrid → route to appropriate executor
+        workflow_type = None
         try:
             import yaml
-            with open(file_path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(file_path) as f:
                 raw_data = yaml.safe_load(f)
             if isinstance(raw_data, dict):
                 workflow_type = raw_data.get("type")
                 # Security: Block job/hybrid workflows unless explicitly allowed
                 if workflow_type in ("job", "hybrid"):
-                    if os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
+                    if "--dry-run" not in args and os.environ.get("PRAISONAI_ALLOW_JOB_WORKFLOWS", "").lower() != "true":
                         self.print_status(
                             "Security: Job/hybrid workflows disabled. Set PRAISONAI_ALLOW_JOB_WORKFLOWS=true", 
                             "error"
                         )
+                        return None
+                    from praisonaiagents.config.trust import check_file_model_addresses
+                    try:
+                        check_file_model_addresses(raw_data)  # before the first step runs
+                    except ValueError as e:
+                        self.print_status(f"Workflow failed: {e}", "error")
                         return None
                     
                     if workflow_type == "job":
@@ -477,8 +457,11 @@ Example:
                         from .hybrid_workflow import HybridWorkflowExecutor
                         executor = HybridWorkflowExecutor(raw_data, file_path)
                         return executor.run(args)
-        except Exception:
-            pass  # Fall through to agent workflow
+        except Exception as e:
+            if workflow_type in ("job", "hybrid"):
+                self.print_status(f"Workflow failed: {e}", "error")
+                return None
+            # Fall through to agent workflow
         
         manager = self._get_manager()
         if not manager:
@@ -580,23 +563,30 @@ Example:
             self.print_status(f"File not found: {file_path}", "error")
             return False
         
-        parser = self._get_parser()
-        if not parser:
-            return False
-        
         self.print_status(f"Validating: {file_path}", "info")
         
         try:
             # Load raw YAML to check for non-canonical names
             import yaml
-            with open(file_path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(file_path) as f:
                 raw_data = yaml.safe_load(f)
-            
+            if isinstance(raw_data, dict) and raw_data.get("type") in ("job", "hybrid"):
+                self._validate_job_workflow(raw_data, file_path)
+                return True
+
+            parser = self._get_parser()
+            if not parser:
+                return False
+
             # Check for non-canonical names and suggest canonical ones
             suggestions = self._get_canonical_suggestions(raw_data)
             
             workflow = parser.parse_file(file_path)
-            
+            if not workflow.steps:
+                self.print_status("Workflow has no steps to run. Add steps: to the file.", "error")
+                return False
+
             # Print validation results
             from rich import print as rprint
             from rich.table import Table
@@ -630,6 +620,12 @@ Example:
             self.print_status(f"✗ Validation failed: {e}", "error")
             return False
     
+    def _validate_job_workflow(self, data: Dict, file_path: str) -> None:
+        from praisonai_code.cli.features.hybrid_workflow import _validate_job_workflow_steps
+
+        _validate_job_workflow_steps(data, file_path)
+        self.print_status("✓ Workflow is valid!", "success")
+
     def _get_canonical_suggestions(self, data: Dict) -> List[str]:
         """
         Check for non-canonical field names and return suggestions.
@@ -733,7 +729,8 @@ Example:
             try:
                 # Check if it's a job workflow
                 import yaml
-                with open(yaml_file, 'r') as f:
+                from praisonaiagents.utils.text_file import open_text
+                with open_text(yaml_file) as f:
                     raw = yaml.safe_load(f)
                 
                 if isinstance(raw, dict) and raw.get("type") == "job":

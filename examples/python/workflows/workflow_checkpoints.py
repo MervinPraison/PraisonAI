@@ -40,7 +40,7 @@ if __name__ == "__main__":
     print("=== Starting workflow with checkpoint ===")
     result = manager.execute(
         "Long Process",
-        default_llm="gpt-4o-mini",
+        default_llm="gpt-6-luna",
         checkpoint="my-checkpoint"  # Saves progress after each step
     )
     
@@ -55,7 +55,7 @@ if __name__ == "__main__":
     # Resume from checkpoint (if workflow was interrupted)
     # result = manager.execute(
     #     "Long Process",
-    #     default_llm="gpt-4o-mini",
+    #     default_llm="gpt-6-luna",
     #     resume="my-checkpoint"  # Resumes from last saved state
     # )
     

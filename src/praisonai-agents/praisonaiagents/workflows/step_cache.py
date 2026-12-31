@@ -110,10 +110,24 @@ def _function_fingerprint(fn: Any, seen: set) -> str:
         elif _immutable(value):
             parts.append(_stable(value, seen))
     fn_globals = getattr(fn, "__globals__", None) or {}
+    loaded_globals = None
     for name in fn.__code__.co_names:
-        helper = fn_globals.get(name)
+        if name not in fn_globals:
+            continue
+        helper = fn_globals[name]
         if hasattr(helper, "__code__") and not isinstance(helper, type):
             parts.append(name + "=" + _function_fingerprint(helper, seen))
+        elif _immutable(helper):
+            # co_names also includes attributes. Only a global read makes a
+            # module setting (e.g. a prompt prefix) part of this handler.
+            if loaded_globals is None:
+                import dis
+
+                loaded_globals = {
+                    op.argval for op in dis.get_instructions(fn) if op.opname == "LOAD_GLOBAL"
+                }
+            if name in loaded_globals:
+                parts.append(name + "=" + _stable(helper, seen))
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
@@ -131,6 +145,8 @@ def _config(obj: Any) -> Dict[str, Any]:
             t if isinstance(t, str) else str(getattr(t, "name", None) or getattr(t, "__name__", type(t).__name__))
             for t in tools
         )
+    if getattr(obj, "_no_tools", False) is True:  # an empty list was given: not even default tools
+        config["no_tools"] = True
     return config
 
 

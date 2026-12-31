@@ -7,7 +7,7 @@ It automatically handles agent creation, task setup, and execution flow.
 
 from .agents import AgentManager
 from ..agent.agent import Agent
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
 from ..task.task import Task
 from typing import List, Any, Optional, Dict, Tuple, Union
 from praisonaiagents._logging import get_logger
@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 from ..main import display_instruction, display_tool_call, display_interaction
 import json
 import sys
+import warnings
 
 logger = get_logger(__name__)
 
@@ -28,7 +29,7 @@ def __getattr__(name):
     still allowing these names to be resolved and patched as module-level
     attributes (e.g. ``patch('...autoagents.LLM')``).
     """
-    if name in ("get_openai_client", "LLM"):
+    if name in ("get_openai_client", "LLM", "OpenAIClient"):
         from .. import llm as _llm
         value = getattr(_llm, name)
         setattr(sys.modules[__name__], name, value)
@@ -71,9 +72,9 @@ class AutoAgents(AgentManager):
         allow_code_execution: bool = False,
         memory: bool = True,
         markdown: bool = True,
-        self_reflect: bool = False,
-        max_reflect: int = 3,
-        min_reflect: int = 1,
+        self_reflect: Optional[bool] = None,
+        max_reflect: Optional[int] = None,
+        min_reflect: Optional[int] = None,
         llm: Optional[str] = None,
         code_execution_mode: str = "safe",
         embedder_config: Optional[Dict[str, Any]] = None,
@@ -87,7 +88,7 @@ class AutoAgents(AgentManager):
         response_template: Optional[str] = None,
         max_rpm: Optional[int] = None,
         max_execution_time: Optional[int] = None,
-        max_iter: int = 20,
+        max_iter: Optional[int] = None,
         reflect_llm: Optional[str] = None,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
@@ -114,6 +115,7 @@ class AutoAgents(AgentManager):
         # Store all configuration parameters first
         self.instructions = instructions
         self.tools = tools or []
+        self._no_tools = tools is not None and not tools  # an empty list: not even default tools
         self.verbose = verbose  # Store verbose parameter
         self.max_agents = max_agents  # Store max_agents parameter
         self.allow_code_execution = allow_code_execution
@@ -139,6 +141,7 @@ class AutoAgents(AgentManager):
         self.reflect_llm = reflect_llm
         self.base_url = base_url
         self.api_key = api_key
+        self.llm = self._with_provider(self.llm)
         self.autonomy = autonomy  # Store autonomy config for agents
         
         # Store consolidated params (new SDK contract - take precedence over legacy)
@@ -150,6 +153,12 @@ class AutoAgents(AgentManager):
         self._guardrails = guardrails
         self._web = web
         self._hooks = hooks
+        if allow_delegation:
+            warnings.warn(
+                "AutoAgents(allow_delegation=True) has no effect. "
+                "Use Agent(handoffs=[...]) for agents that pass work on.",
+                UserWarning, stacklevel=2,
+            )
         
         # Display initial instruction
         if self.verbose:
@@ -289,6 +298,37 @@ Tools: {', '.join(agent_tools)}"""
         
         return True, ""
 
+    def _with_provider(self, model: str) -> str:
+        """Name the provider of a bare Claude or Gemini model.
+
+        An agent sends a bare name to its OpenAI client, and LiteLLM sends a bare Gemini name to
+        Vertex AI, which takes no key. With a ``base_url`` or a compatible server the name stays.
+        """
+        if self.base_url or not isinstance(model, str) or not model.lower().startswith(("claude-", "gemini-", "gemma-")):
+            return model
+        from ..llm.openai_client import _env_base_url, _is_openai_url
+        if not _is_openai_url(_env_base_url()):
+            return model
+        if model.lower().startswith("claude-"):
+            return f"anthropic/{model}"
+        has_key = self.api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        return f"gemini/{model}" if has_key else model
+
+    def _plans_on_openai_client(self) -> bool:
+        """Whether the built-in OpenAI client sends the planning request; ``LLM`` sends the rest."""
+        from ..llm import supports_structured_outputs
+        if not self.llm or not supports_structured_outputs(self.llm):
+            return False
+        routed = "/" in self.llm
+        if resolve_provider(self.llm) in (None, "openai"):
+            return not routed  # LiteLLM takes the prefix of ``openai/<name>`` off, the client does not
+        # Another provider's model, with the key or URL of that provider.
+        if self.base_url or (routed and self.api_key):
+            return False
+        # Else only an OpenAI-compatible server set in the environment takes such a name.
+        from ..llm.openai_client import _env_base_url, _is_openai_url
+        return not _is_openai_url(_env_base_url())
+
     def _generate_config(self) -> AutoAgentsConfig:
         """Generate the configuration for agents and tasks with retry logic"""
         base_prompt = f"""
@@ -348,17 +388,16 @@ IMPORTANT: Each task MUST be an object with name, description, expected_output, 
             client = None
             
             # Prepare prompt for this attempt
-            if attempt > 0 and last_response and last_error:
-                # On retry, include the previous response and error
+            if attempt > 0 and last_error:
+                # On retry, include the previous response (when one was received) and error
+                previous = (
+                    f"Your previous response was:\n```json\n{last_response}\n```\n\n"
+                    if last_response else ""
+                )
                 prompt = f"""{base_prompt}
 
 PREVIOUS ATTEMPT FAILED!
-Your previous response was:
-```json
-{last_response}
-```
-
-Error: {last_error}
+{previous}Error: {last_error}
 
 REMEMBER: Tasks MUST be objects with the following structure:
 {{
@@ -371,15 +410,20 @@ REMEMBER: Tasks MUST be objects with the following structure:
 DO NOT use strings for tasks. Each task MUST be a complete object with all four fields."""
             else:
                 prompt = base_prompt
-            
-            # Resolve get_openai_client / LLM via module attributes so they stay
-            # lazily loaded yet remain patchable in tests (see module __getattr__).
+            # A reply that fails to parse must not be paired with an older one.
+            last_response = None
+
+            # Resolve get_openai_client / OpenAIClient / LLM via module attributes so
+            # they stay lazily loaded yet remain patchable in tests (see module __getattr__).
             _module = sys.modules[__name__]
             try:
-                # Check if we have OpenAI API and the model supports structured output
-                from ..llm import supports_structured_outputs
-                if self.llm and supports_structured_outputs(self.llm):
-                    client = _module.get_openai_client()
+                if self._plans_on_openai_client():
+                    if self.base_url or self.api_key:
+                        # Private client: honour the configured endpoint without
+                        # replacing the process-wide client.
+                        client = _module.OpenAIClient(api_key=self.api_key, base_url=self.base_url)
+                    else:
+                        client = _module.get_openai_client()
                     use_openai_structured = True
             except Exception as e:
                 # If OpenAI client is not available, we'll use the LLM class
@@ -400,12 +444,8 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                     last_response = json.dumps(config.model_dump(), indent=2)
                 else:
                     # Use LLM class for all other providers (Gemini, Anthropic, etc.)
-                    llm_instance = _module.LLM(
-                        model=self.llm,
-                        base_url=self.base_url,
-                        api_key=self.api_key
-                    )
-                    
+                    llm_instance = _module.LLM(model=self.llm, base_url=self.base_url, api_key=self.api_key)
+
                     response_text = llm_instance.get_response(
                         prompt=prompt,
                         system_prompt="You are a helpful assistant designed to generate AI agent configurations.",
@@ -456,10 +496,9 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
                 
                 return config
                 
-            except ValueError as e:
-                # Re-raise validation errors
-                raise
             except Exception as e:
+                # JSONDecodeError and pydantic ValidationError are ValueErrors too;
+                # retry them, and re-raise the original exception after the last attempt.
                 last_error = str(e)
                 if attempt < max_retries - 1:
                     logger.warning(f"Error generating configuration (attempt {attempt + 1}/{max_retries}): {e}")
@@ -470,6 +509,73 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
         
         # This should never be reached due to the raise statements above
         raise RuntimeError(f"Failed to generate valid configuration after {max_retries} attempts")
+
+    def _member_execution(self):
+        if self._execution is not None:
+            return self._execution
+        overrides = {}
+        if self.max_iter is not None:
+            # A file's max_steps would otherwise take precedence over this explicit limit.
+            overrides.update(max_iter=self.max_iter, max_steps=None)
+        if self.max_rpm is not None:
+            overrides["max_rpm"] = self.max_rpm
+        if self.max_execution_time is not None:
+            overrides["max_execution_time"] = self.max_execution_time
+        if self.allow_code_execution or self.code_execution_mode != "safe":
+            # Legacy code execution never granted generated code access to member tools.
+            overrides.update(
+                code_execution=bool(self.allow_code_execution), code_mode=self.code_execution_mode,
+                code_tools=False, code_tools_allow=None,
+            )
+        if not overrides:
+            return None
+
+        # Passing an explicit config bypasses Agent's file defaults, so overlay only supplied limits.
+        from ..config.feature_configs import ExecutionConfig
+        from ..config.loader import apply_config_defaults
+        defaults = apply_config_defaults("execution", None, dict) or {}
+        return ExecutionConfig(**{**defaults, **overrides})
+
+    def _legacy_reflection_config(self):
+        # Omission lets Agent read project defaults. Only True explicitly opts into extra calls.
+        if self.self_reflect is not True:
+            return None if self.self_reflect is None else False
+        from ..config.feature_configs import ReflectionConfig
+        from ..config.loader import get_default
+        defaults = get_default("reflection")
+        settings = {}
+        if isinstance(defaults, dict):
+            keys = ("min_iterations", "max_iterations", "llm", "prompt")
+            settings = {key: defaults[key] for key in keys if key in defaults}
+            for legacy, canonical in (("min_reflect", "min_iterations"), ("max_reflect", "max_iterations")):
+                if legacy in defaults:
+                    settings.setdefault(canonical, defaults[legacy])
+        if self.min_reflect is not None:
+            settings["min_iterations"] = self.min_reflect
+        if self.max_reflect is not None:
+            settings["max_iterations"] = self.max_reflect
+        if self.reflect_llm is not None:
+            settings["llm"] = self.reflect_llm
+        return ReflectionConfig(**settings)
+
+    def _member_caching(self):
+        # cache=True is the default, so it leaves the project's own setting alone.
+        return False if self._caching is None and not self.cache else self._caching
+
+    def _member_hooks(self):
+        if self._hooks is not None or self.step_callback is None:
+            return self._hooks
+        from ..config.feature_configs import HooksConfig
+        return HooksConfig(on_step=self.step_callback)
+
+    def _member_templates(self):
+        if self.use_system_prompt and not (self.system_template or self.prompt_template or self.response_template):
+            return None
+        from ..config.feature_configs import TemplateConfig
+        return TemplateConfig(
+            system=self.system_template, prompt=self.prompt_template,
+            response=self.response_template, use_system_prompt=self.use_system_prompt,
+        )
 
     def _create_agents_and_tasks(self, config: AutoAgentsConfig) -> Tuple[List[Agent], List[Task]]:
         """Create agents and tasks from configuration"""
@@ -485,34 +591,26 @@ DO NOT use strings for tasks. Each task MUST be a complete object with all four 
             # Use consolidated knowledge if provided, else fall back to legacy knowledge_sources
             effective_knowledge = self._knowledge if self._knowledge is not None else self.knowledge_sources
             
-            # Build execution config merging legacy code_execution params
-            _effective_execution = self._execution
-            if _effective_execution is None and (self.allow_code_execution or self.code_execution_mode != "safe"):
-                from ..config.feature_configs import ExecutionConfig
-                _effective_execution = ExecutionConfig(
-                    code_execution=bool(self.allow_code_execution),
-                    code_mode=self.code_execution_mode,
-                )
-            
             agent = Agent(
                 name=agent_config.name,
                 role=agent_config.role,
                 goal=agent_config.goal,
                 backstory=agent_config.backstory,
-                tools=agent_tools,  # Use assigned tools
+                tools=agent_tools or ([] if self._no_tools else None),
                 memory=self.memory,
                 model=self.llm,  # model= is canonical; llm= warns as deprecated
                 base_url=self.base_url,
                 api_key=self.api_key,
                 # Consolidated params (new SDK contract)
                 output=self._output,  # Overrides verbose/markdown
-                reflection=self._reflection,  # Overrides self_reflect/max_reflect/min_reflect/reflect_llm
-                caching=self._caching,  # Overrides cache
+                reflection=self._reflection if self._reflection is not None else self._legacy_reflection_config(),
+                caching=self._member_caching(),
                 knowledge=effective_knowledge,  # Overrides knowledge_sources/embedder_config
-                execution=_effective_execution,  # Overrides max_iter + code execution
+                execution=self._member_execution(),
                 guardrails=self._guardrails,
                 web=self._web,
-                hooks=self._hooks,
+                hooks=self._member_hooks(),
+                templates=self._member_templates(),
                 autonomy=self.autonomy,
             )
             agents.append(agent)

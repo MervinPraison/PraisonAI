@@ -67,7 +67,18 @@ def test_release_scope_from_finalizer_leaves_the_contextvar_alone(registry):
     assert registry._approved_context.get() is seen
 
 
-def test_release_scope_from_finalizer_never_blocks_on_a_held_lock(registry):
+@pytest.fixture
+def no_stray_finalizers():
+    """Keep agents left behind by earlier tests from being collected mid-test."""
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    yield
+    if enabled:
+        gc.enable()
+
+
+def test_release_scope_from_finalizer_never_blocks_on_a_held_lock(registry, no_stray_finalizers):
     # GC can fire on the thread that already holds the non-reentrant lock.
     registry.auto_approve_tool("t", "dead")
     registry.auto_approve_tool("t", "live")

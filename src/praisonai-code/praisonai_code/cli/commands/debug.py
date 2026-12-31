@@ -5,7 +5,6 @@ Wraps existing debug functionality from features/debug.py.
 Provides debug commands for testing interactive flows.
 """
 
-import sys
 from typing import List, Optional
 
 import typer
@@ -13,6 +12,18 @@ import typer
 from ..output.console import get_output_controller
 
 app = typer.Typer(help="Debug and test interactive flows")
+
+
+def _run(args: List[str]) -> None:
+    """Hand ``args`` to run_debug_command and exit with its code."""
+    try:
+        from praisonai_code.cli.features.debug import run_debug_command
+        exit_code = run_debug_command(args)
+        raise typer.Exit(exit_code)
+    except ImportError as e:
+        output = get_output_controller()
+        output.print_error(f"Debug module not available: {e}")
+        raise typer.Exit(4)
 
 
 @app.command("interactive")
@@ -28,8 +39,6 @@ def debug_interactive(
     model: Optional[str] = typer.Option(None, "--model", "-m", help="LLM model to use"),
 ):
     """Run single interactive turn non-interactively."""
-    output = get_output_controller()
-    
     # Build args for existing handler
     args = [
         "interactive",
@@ -50,80 +59,42 @@ def debug_interactive(
     if model:
         args.extend(["--model", model])
     
-    # Delegate to existing handler
+    _run(args)
+
+
+# The parser in ``features/debug.py`` owns the subcommands and their options, so
+# these commands pass on what was typed, including ``--help``.
+_PASS_THROUGH = {"allow_extra_args": True, "ignore_unknown_options": True, "help_option_names": []}
+
+
+def _run_debug_group(group: str, args: List[str], default: str) -> None:
+    """Run ``praisonai debug GROUP ARGS``; without a subcommand, run ``default``."""
+    if not args or (args[0].startswith("-") and args[0] not in ("-h", "--help")):
+        args = [default, *args]
     try:
         from praisonai_code.cli.features.debug import run_debug_command
-        exit_code = run_debug_command(args)
-        raise typer.Exit(exit_code)
     except ImportError as e:
-        output.print_error(f"Debug module not available: {e}")
+        get_output_controller().print_error(f"Debug module not available: {e}")
         raise typer.Exit(4)
+    raise typer.Exit(run_debug_command([group, *args]))
 
 
-@app.command("lsp")
-def debug_lsp(
-    workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace root directory"),
-    language: Optional[str] = typer.Option(None, "--language", "-l", help="Language to probe"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Direct LSP probes."""
-    args = ["lsp", "--workspace", workspace]
-    if language:
-        args.extend(["--language", language])
-    if json_output:
-        args.append("--json")
-    
-    try:
-        from praisonai_code.cli.features.debug import run_debug_command
-        exit_code = run_debug_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"Debug module not available: {e}")
-        raise typer.Exit(4)
+@app.command("lsp", context_settings=_PASS_THROUGH)
+def debug_lsp(ctx: typer.Context):
+    """Direct LSP probes: status, symbols, definition, references, diagnostics."""
+    _run_debug_group("lsp", ctx.args, default="status")
 
 
-@app.command("acp")
-def debug_acp(
-    workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace root directory"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Direct ACP probes."""
-    args = ["acp", "--workspace", workspace]
-    if json_output:
-        args.append("--json")
-    
-    try:
-        from praisonai_code.cli.features.debug import run_debug_command
-        exit_code = run_debug_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"Debug module not available: {e}")
-        raise typer.Exit(4)
+@app.command("acp", context_settings=_PASS_THROUGH)
+def debug_acp(ctx: typer.Context):
+    """Direct ACP probes: status, plan, apply."""
+    _run_debug_group("acp", ctx.args, default="status")
 
 
-@app.command("trace")
-def debug_trace(
-    action: str = typer.Argument("list", help="Action: record, replay, diff, list"),
-    trace_id: Optional[str] = typer.Option(None, "--trace-id", "-t", help="Trace ID"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Trace record/replay/diff."""
-    args = ["trace", action]
-    if trace_id:
-        args.extend(["--trace-id", trace_id])
-    if json_output:
-        args.append("--json")
-    
-    try:
-        from praisonai_code.cli.features.debug import run_debug_command
-        exit_code = run_debug_command(args)
-        raise typer.Exit(exit_code)
-    except ImportError as e:
-        output = get_output_controller()
-        output.print_error(f"Debug module not available: {e}")
-        raise typer.Exit(4)
+@app.command("trace", context_settings=_PASS_THROUGH)
+def debug_trace(ctx: typer.Context):
+    """Trace record, replay, diff."""
+    _run_debug_group("trace", ctx.args, default="--help")
 
 
 @app.callback(invoke_without_command=True)

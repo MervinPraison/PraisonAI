@@ -50,6 +50,19 @@ export interface DeleteParams {
   filter?: Record<string, any>;
 }
 
+export interface ListParams {
+  indexName: string;
+  /** Only these documents. */
+  ids?: string[];
+  /** Only documents whose metadata has these values. */
+  filter?: Record<string, any>;
+  /** At most this many (default 100). */
+  limit?: number;
+}
+
+/** A stored document without its vector. */
+export type StoredVectorDocument = Omit<VectorDocument, 'vector'>;
+
 /**
  * Abstract base class for vector store implementations
  */
@@ -101,6 +114,19 @@ export abstract class BaseVectorStore {
    * Update vector metadata
    */
   abstract update(indexName: string, id: string, metadata: Record<string, any>): Promise<void>;
+
+  /**
+   * Read documents by id or by metadata, without a search. Not abstract, so a
+   * store written before this method existed still compiles.
+   */
+  async list(_params: ListParams): Promise<StoredVectorDocument[]> {
+    throw new Error(`${this.name} has no list() method, so its documents can only be searched.`);
+  }
+
+  /** Whether an index of this name exists. */
+  async hasIndex(indexName: string): Promise<boolean> {
+    return (await this.listIndexes()).includes(indexName);
+  }
 }
 
 /**
@@ -180,7 +206,7 @@ export class MemoryVectorStore extends BaseVectorStore {
       results.push({
         id,
         score,
-        metadata: params.includeMetadata ? doc.metadata : undefined,
+        metadata: params.includeMetadata !== false ? doc.metadata : undefined,
         content: doc.content,
         vector: params.includeVectors ? doc.vector : undefined
       });
@@ -222,6 +248,21 @@ export class MemoryVectorStore extends BaseVectorStore {
     }
   }
 
+  async list(params: ListParams): Promise<StoredVectorDocument[]> {
+    const index = this.indexes.get(params.indexName);
+    if (!index) {
+      throw new Error(`Index ${params.indexName} not found`);
+    }
+    const found: StoredVectorDocument[] = [];
+    for (const doc of index.vectors.values()) {
+      if (found.length >= (params.limit ?? 100)) break;
+      if (params.ids && !params.ids.includes(doc.id)) continue;
+      if (params.filter && !this.matchesFilter(doc.metadata || {}, params.filter)) continue;
+      found.push({ id: doc.id, metadata: doc.metadata, content: doc.content });
+    }
+    return found;
+  }
+
   private calculateSimilarity(a: number[], b: number[], metric: string): number {
     if (a.length !== b.length) {
       throw new Error('Vector dimensions must match');
@@ -243,7 +284,7 @@ export class MemoryVectorStore extends BaseVectorStore {
     const dot = this.dotProduct(a, b);
     const normA = Math.sqrt(a.reduce((sum, x) => sum + x * x, 0));
     const normB = Math.sqrt(b.reduce((sum, x) => sum + x * x, 0));
-    return dot / (normA * normB);
+    return dot === 0 ? 0 : dot / (normA * normB);
   }
 
   private euclideanDistance(a: number[], b: number[]): number {

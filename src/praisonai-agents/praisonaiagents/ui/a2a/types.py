@@ -7,7 +7,9 @@ Based on the A2A Protocol Specification v1.0.
 
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
+
+from praisonaiagents.ui.protocols import is_a2ui_mime_type
 
 
 # =============================================================================
@@ -75,8 +77,15 @@ class DataPart(BaseModel):
     
     Based on A2A Protocol Specification Section 4.1.8.
     """
-    data: Dict[str, Any]
+    data: Any  # any JSON value; A2UI sends a list of messages
     metadata: Optional[Dict[str, Any]] = None
+
+    @field_serializer("data")
+    def _data_before_1_0(self, data: Any) -> Any:
+        # Before A2A 1.0 the data is a JSON object. ``wire`` sends the 1.0 form.
+        if isinstance(data, list) and is_a2ui_mime_type((self.metadata or {}).get("mimeType")):
+            return {"messages": data}
+        return data
 
 
 # Union type for all Part types

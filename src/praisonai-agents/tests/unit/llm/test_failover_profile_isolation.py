@@ -11,7 +11,10 @@ mutating shared attributes, so an in-flight request on another coroutine can
 never observe another request's failover credentials.
 """
 
+import asyncio
 from unittest.mock import Mock, patch
+
+import pytest
 
 from praisonaiagents.llm.failover import AuthProfile, FailoverManager
 from praisonaiagents.llm.llm import LLM
@@ -188,3 +191,95 @@ class TestTokenTrackingFollowsServingModel:
         llm, _ = _make_llm_with_profiles()
         response = Mock(spec=[])  # no ``model`` attribute
         assert llm._response_model_for_tracking(response) == llm.model
+
+
+@pytest.mark.parametrize("primary_url", ["https://primary.example.com/v1", None])
+@pytest.mark.parametrize("mode", ["chat", "achat", "stream", "astream", "events"])
+def test_the_responses_route_follows_a_rotated_profile(monkeypatch, mode, primary_url):
+    """litellm.responses() routes on api_base, so key and address change together."""
+    import litellm
+
+    class Refused(Exception):
+        status_code = 429
+
+    def answer(**params):
+        sent.append((params["api_key"], params.get("api_base")))
+        if params["api_key"] == "sk-primary":
+            raise Refused("rate limit exceeded")
+        response = {"id": "r", "output": [{"type": "message", "content": [{"type": "output_text", "text": "hello"}]}]}
+        events = [{"type": "response.output_text.delta", "delta": "hello"},
+                  {"type": "response.completed", "response": response}]
+        return events if params.get("stream") else response
+
+    async def aanswer(**params):
+        result = answer(**params)
+
+        async def events():
+            for event in result:
+                yield event
+
+        return events() if params.get("stream") else result
+
+    monkeypatch.setattr(litellm, "responses", answer)
+    monkeypatch.setattr(litellm, "aresponses", aanswer)
+    sent, manager = [], FailoverManager()
+    for priority, (name, url) in enumerate({"primary": primary_url, "backup": "https://backup.example.com/v1"}.items()):
+        manager.add_profile(AuthProfile(name=name, provider="openai", api_key=f"sk-{name}", base_url=url, priority=priority))
+    llm = LLM(model="openai/gpt-4o-mini", failover_manager=manager)
+    llm._retry_delay = 0.01
+    options = dict(verbose=False, stream=mode in ("stream", "astream"))
+    if mode == "events":
+        reply = "".join(llm.get_response_stream("hi", verbose=False))
+    elif mode in ("achat", "astream"):
+        reply = asyncio.run(llm.get_response_async("hi", **options))
+    else:
+        reply = llm.get_response("hi", **options)
+    assert reply == "hello"
+    assert sent == [("sk-primary", primary_url), ("sk-backup", "https://backup.example.com/v1")]
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["plain", "server_side_conversation"])
+@pytest.mark.parametrize("mode", ["stream", "astream", "events"])
+def test_a_refused_stream_is_repeated_on_the_profile_that_refused_it(monkeypatch, mode, stored):
+    """The backup answers without streaming; the primary, still rate limited, is not asked again."""
+    import litellm
+
+    class Refused(Exception):
+        def __init__(self, status, message):
+            super().__init__(message)
+            self.status_code = status
+
+    def answer(**params):
+        sent.append((params["api_key"], params["model"], params.get("api_base"), bool(params.get("stream"))))
+        if params["api_key"] == "sk-primary":
+            raise Refused(429, "rate limit exceeded")
+        if params.get("stream"):
+            raise Refused(400, "Your organization must be verified to stream this model.")
+        return {"id": "r", "status": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "hello"}]}]}
+
+    async def aanswer(**params):
+        return answer(**params)
+
+    monkeypatch.setattr(litellm, "responses", answer)
+    monkeypatch.setattr(litellm, "aresponses", aanswer)
+    sent, succeeded, manager = [], [], FailoverManager()
+    url = "https://backup.example.com/v1"
+    manager.add_profile(AuthProfile(name="primary", provider="openai", api_key="sk-primary", priority=0))
+    manager.add_profile(AuthProfile(name="backup", provider="openai", api_key="sk-backup", base_url=url,
+                                    model="openai/gpt-4.1-mini", priority=1))
+    monkeypatch.setattr(manager, "mark_success", lambda profile: succeeded.append(profile.name))
+    llm = LLM(model="openai/gpt-4o-mini", failover_manager=manager, server_side_conversation=stored)
+    llm._retry_delay = 0.01
+    if mode == "events":
+        reply = "".join(llm.get_response_stream("hi", verbose=False))
+    elif mode == "astream":
+        reply = asyncio.run(llm.get_response_async("hi", verbose=False, stream=True))
+    else:
+        reply = llm.get_response("hi", verbose=False, stream=True)
+    assert reply == "hello"
+    primary_model = sent[0][1]
+    assert sent == [("sk-primary", primary_model, None, True),
+                    ("sk-backup", "openai/gpt-4.1-mini", url, True),
+                    ("sk-backup", "openai/gpt-4.1-mini", url, False)]
+    assert succeeded == ["backup"]

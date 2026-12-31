@@ -1,6 +1,17 @@
+import { startModelServer, type ModelServer } from '../../helpers/http-model-server';
 import { OpenAIService } from '../../../src/llm/openai';
 
-jest.mock('openai');
+let server: ModelServer;
+const savedBase = process.env.OPENAI_BASE_URL;
+beforeAll(async () => {
+  server = await startModelServer((request) => ({ text: request.stream ? 'Mock stream response' : 'Mock response' }));
+  process.env.OPENAI_BASE_URL = server.url;
+});
+afterAll(async () => {
+  if (savedBase === undefined) delete process.env.OPENAI_BASE_URL;
+  else process.env.OPENAI_BASE_URL = savedBase;
+  await server.close();
+});
 
 describe('OpenAI Service Integration', () => {
   let openAIService: OpenAIService;

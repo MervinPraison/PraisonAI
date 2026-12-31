@@ -5,7 +5,7 @@ agents:
   assistant:
     instructions: Answer briefly.
     llm:
-      model: gpt-4o-mini
+      model: gpt-6-luna
       server_side_conversation: true
 steps:
   - agent: assistant

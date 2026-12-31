@@ -38,7 +38,7 @@ def call_main(
 
     Examples:
         praisonai call
-        praisonai call --model gpt-4o
+        praisonai call --model gpt-realtime-2.1
         praisonai call --public
         praisonai call --host 0.0.0.0 --port 9000
     """

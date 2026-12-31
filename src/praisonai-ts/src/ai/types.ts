@@ -19,14 +19,19 @@ export interface TextPart {
 
 export interface ImagePart {
   type: 'image';
+  /** Image data as URL, base64 string, or Uint8Array */
   image: string | Uint8Array | URL;
+  /** MIME type (auto-detected if not provided) */
   mimeType?: string;
 }
 
 export interface FilePart {
   type: 'file';
+  /** File data as URL, base64 string, or Uint8Array */
   data: string | Uint8Array | URL;
+  /** MIME type (required) */
   mimeType: string;
+  /** File name (optional) */
   name?: string;
 }
 

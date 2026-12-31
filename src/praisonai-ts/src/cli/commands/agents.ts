@@ -6,11 +6,12 @@
  */
 
 import { Agent, Agents } from '../../agent';
+import { assertTeamProcess } from '../../agent/team-options';
 import { resolveConfig } from '../config/resolve';
-import { printSuccess, printError, outputJson, formatSuccess, formatError } from '../output/json';
+import { printSuccess, printError, outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, normalizeError } from '../output/errors';
+import { ERROR_CODES, exitMissingArg, exitWithError, exitWithNormalizedError } from '../output/errors';
 
 export interface AgentsOptions {
   agents?: string;  // Comma-separated agent instructions
@@ -34,15 +35,11 @@ function parseAgentDefinitions(agentsStr: string): string[] {
  * Execute agents run subcommand
  */
 export async function executeRun(args: string[], options: AgentsOptions): Promise<void> {
-  const prompt = args[0];
+  const prompt = args.join(' ');
+  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
   
   if (!prompt) {
-    if (options.json || options.output === 'json') {
-      printError(ERROR_CODES.MISSING_ARG, 'Please provide a prompt/task');
-    } else {
-      await pretty.error('Please provide a prompt/task');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a prompt/task');
   }
 
   const config = resolveConfig({
@@ -53,10 +50,19 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
   });
 
   const startTime = Date.now();
-  const outputFormat = options.json ? 'json' : (options.output || 'pretty');
+  try {
+    if (options.process !== undefined) assertTeamProcess(options.process);
+  } catch (error) {
+    await exitWithError(outputFormat, (error as Error).message, { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
+  }
 
   try {
     // Create agents from definitions or use defaults
+    // Pretty output shows the answers as they stream; a quiet agent prints nothing.
+    // Those of agents at work at the same time would be mixed up, so they are shown at the end.
+    const live = outputFormat === 'pretty' && options.process !== 'parallel';
+    const loud = config.verbose && outputFormat !== 'json';
+    const verbose = loud || live;
     let agentList: Agent[];
     
     if (options.agents) {
@@ -66,7 +72,7 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
           instructions,
           name: `Agent_${i + 1}`,
           llm: config.model,
-          verbose: config.verbose
+          verbose
         })
       );
     } else {
@@ -78,13 +84,13 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
           instructions: 'Research the assigned topic thoroughly.',
           name: 'Researcher',
           llm: config.model,
-          verbose: config.verbose
+          verbose
         }),
         new Agent({
           instructions: 'Summarize and write a clear report based on the research provided.',
           name: 'Writer',
           llm: config.model,
-          verbose: config.verbose
+          verbose
         })
       ];
     }
@@ -97,9 +103,19 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
       agents: agentList,
       // Pass the CLI prompt as a task, rather than interpolating it into
       // trusted agent instructions (CWE-1427 prompt injection).
-      tasks: [prompt, 'Summarize and write a clear report based on the research provided.'],
+      // Each agent gets a task of its own; in a sequence it also sees the answers so far.
+      tasks: options.agents || options.process === 'parallel'
+        ? agentList.map(() => prompt)
+        : [prompt, 'Summarize and write a clear report based on the research provided.'],
       process: options.process || 'sequential',
-      verbose: config.verbose
+      verbose: loud,
+      ...(live && {
+        hooks: {
+          onTaskStart: ({ agent }: { agent?: string }) => pretty.info(`${agent}:`),
+          // A streamed answer does not end its line.
+          onTaskComplete: () => console.log('\n'),
+        },
+      }),
     });
 
     const results = await agents.start();
@@ -117,29 +133,19 @@ export async function executeRun(args: string[], options: AgentsOptions): Promis
           model: config.model
         }
       ));
-    } else if (outputFormat === 'text') {
-      results.forEach((result, i) => {
-        console.log(`\n--- Agent ${i + 1} ---\n${result}`);
-      });
     } else {
-      // Pretty output
-      console.log();
+      if (!live) {
+        results.forEach((result, i) => {
+          console.log(`\n--- Agent ${i + 1} ---\n${result}`);
+        });
+      }
+      if (outputFormat === 'text') return;
+      if (!live) console.log();
       await pretty.success(`Completed ${agentList.length} agents in ${duration}ms`);
     }
 
   } catch (error) {
-    const cliError = normalizeError(error);
-    
-    if (outputFormat === 'json') {
-      outputJson(formatError(cliError.code, cliError.message, cliError.details));
-    } else {
-      await pretty.error(cliError.message);
-      if (config.verbose && error instanceof Error && error.stack) {
-        await pretty.dim(error.stack);
-      }
-    }
-    
-    process.exit(cliError.exitCode);
+    await exitWithNormalizedError(outputFormat, error, { verbose: config.verbose });
   }
 }
 

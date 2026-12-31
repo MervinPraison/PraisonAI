@@ -10,6 +10,6 @@ webhook_port: 8080
 agent:
   name: "WhatsApp Assistant"
   instructions: "You are a friendly assistant on WhatsApp. Keep responses concise."
-  llm: "gpt-4o-mini"
+  llm: "gpt-6-luna"
   memory: true
   web_search: true

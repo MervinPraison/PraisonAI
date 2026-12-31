@@ -8,6 +8,7 @@ import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
+import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, speechModelName, usesChatAudio } from '../../ai/chat-audio';
 
 export interface VoiceOptions {
   verbose?: boolean;
@@ -74,13 +75,12 @@ async function speakText(args: string[], options: VoiceOptions, outputFormat: st
     const { buildOpenAIClientOptions } = await import('../../llm/openaiClientOptions');
     const client = new OpenAI(buildOpenAIClientOptions());
 
-    const response = await client.audio.speech.create({
-      model: 'tts-1',
-      voice: voice as any,
-      input: text,
-    });
-
-    const buffer = Buffer.from(await response.arrayBuffer());
+    const model = speechModelName(options.model || defaultSpeechModel(client.baseURL), client.baseURL);
+    const buffer = Buffer.from(
+      usesChatAudio(model, client.baseURL)
+        ? chatAudioBytes(await client.chat.completions.create(chatAudioRequest(model, text, { voice }) as any), text)
+        : new Uint8Array(await (await client.audio.speech.create({ model, voice: voice as any, input: text })).arrayBuffer())
+    );
     fs.writeFileSync(outputFile, buffer);
 
     if (outputFormat === 'json') {
@@ -180,7 +180,7 @@ async function showInfo(outputFormat: string): Promise<void> {
     feature: 'Voice',
     description: 'Text-to-speech and speech-to-text using OpenAI',
     models: {
-      tts: 'tts-1 (Text-to-Speech)',
+      tts: `${defaultSpeechModel()} (Text-to-Speech)`,
       stt: 'gpt-transcribe (Speech-to-Text)'
     },
     capabilities: [
@@ -205,7 +205,7 @@ async function showInfo(outputFormat: string): Promise<void> {
 
 async function listProviders(outputFormat: string): Promise<void> {
   const providers = [
-    { name: 'openai', description: 'OpenAI TTS and Whisper', available: true }
+    { name: 'openai', description: 'OpenAI speech and transcription', available: true }
   ];
 
   if (outputFormat === 'json') {
@@ -231,6 +231,7 @@ async function showHelp(outputFormat: string): Promise<void> {
     ],
     flags: [
       { name: '--voice <name>', description: 'Voice to use (alloy, echo, fable, onyx, nova, shimmer)' },
+      { name: '--model <name>', description: 'Speech or transcription model to use' },
       { name: '--file <path>', description: 'Output file path for speech' }
     ]
   };

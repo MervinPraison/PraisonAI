@@ -50,6 +50,7 @@ import json
 import logging
 import shlex
 from praisonaiagents._logging import get_logger
+from praisonaiagents._process import run_command
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Callable, Literal
@@ -320,13 +321,11 @@ class HooksManager:
             # Execute
             # Use shell=False with shlex.split for safer execution
             args = shlex.split(command)
-            result = subprocess.run(
+            result = run_command(
                 args,
                 shell=False,  # Use shell=False for security
                 cwd=str(self.workspace_path),
                 env=env,
-                capture_output=True,
-                text=True,
                 timeout=hook.timeout
             )
             

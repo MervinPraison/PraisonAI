@@ -23,6 +23,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from ._failure import failure_reply_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -106,7 +108,7 @@ class RelayAdapter:
             from ._session import build_session_manager
 
             config = self._config or BotConfig(token="")
-            self._session = build_session_manager(config, self._platform)
+            self._session = build_session_manager(config, self._platform, relayed=True)
         return self._session
 
     async def start(self) -> None:
@@ -198,11 +200,11 @@ class RelayAdapter:
                 chat_id=channel_id,
                 message_id=message_id,
             )
-        except Exception:
+        except Exception as error:
             logger.exception(
                 "RelayAdapter(%s) agent run failed", self._platform
             )
-            return
+            response = failure_reply_text(error)
 
         if response:
             try:
@@ -258,27 +260,7 @@ class RelayAdapter:
         return await self._transport.send_outbound(target, message)
 
     def _redact_outbound(self, content: Any) -> Any:
-        """Scrub secrets/credentials from relayed text before dispatch.
+        """Scrub secrets from relayed text; see :func:`._redact.redact_outbound_text`."""
+        from ._redact import redact_outbound_text
 
-        Honours the same controls as the mixin seam: an injected
-        ``_outbound_redactor`` (e.g. one that also applies a PII policy) takes
-        precedence, ``_redact_secrets_outbound = False`` opts out, and any
-        scrubber error (or a core predating the primitive) leaves the content
-        unchanged rather than blocking delivery.
-        """
-        if not content or not isinstance(content, str):
-            return content
-        if not getattr(self, "_redact_secrets_outbound", True):
-            return content
-        redactor = getattr(self, "_outbound_redactor", None)
-        try:
-            if redactor is not None:
-                masked = redactor.redact(content)
-                # Only honour a well-behaved injected redactor (returns a str).
-                if isinstance(masked, str):
-                    return masked
-            from praisonaiagents.secrets import redact_outbound
-
-            return redact_outbound(content)
-        except Exception:  # pragma: no cover — never block delivery on a scrubber bug
-            return content
+        return redact_outbound_text(content, self)

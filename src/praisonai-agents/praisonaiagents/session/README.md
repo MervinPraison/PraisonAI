@@ -185,7 +185,7 @@ from praisonaiagents import Agent, MemoryConfig, CachingConfig
 
 agent = Agent(
     name="Assistant",
-    llm="anthropic/claude-sonnet-4-5",
+    llm="anthropic/claude-sonnet-5-5",
     memory=MemoryConfig(session_id="my-session"),
     caching=CachingConfig(prompt_caching=True),
 )

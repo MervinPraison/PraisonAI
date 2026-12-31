@@ -6,6 +6,7 @@ Zero dependencies beyond stdlib.
 """
 
 import copy
+import errno
 import hashlib
 import itertools
 import json
@@ -24,15 +25,26 @@ try:
 except ImportError:
     _HAS_FCNTL = False
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from contextlib import nullcontext
-from typing import Any, Callable, Dict, List, Optional
+from contextvars import ContextVar
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..paths import get_sessions_dir
 
 logger = get_logger(__name__)
 
+
+
+def _session_file_exists(filepath: str) -> bool:
+    """Treat only FileNotFoundError as absence, not arbitrary stat failures."""
+    try:
+        os.stat(filepath)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _legacy_session_filename(session_id: str) -> str:
@@ -60,6 +72,15 @@ _WARNED_NO_FCNTL = False
 # Orders spill files written by this process within the same millisecond;
 # ``next()`` on a count is atomic under the GIL.
 _SPILL_SEQ = itertools.count()
+
+# Bounds for the salvage folder, so a disk that stays broken cannot fill it:
+# the oldest files go first (Issue #8285).
+_SPILL_MAX_FILES = 5000
+_SPILL_MAX_BYTES = 64 * 1024 * 1024
+_SPILL_MAX_AGE = 30 * 24 * 3600  # seconds
+
+# Metadata key of a gateway state snapshot. Only the newest one is ever read.
+_SNAPSHOT_KEY = "session_data"
 
 # Default session directory (uses centralized paths - DRY).
 #
@@ -328,6 +349,12 @@ class _CompactionView:
     checkpoint: Optional[CompactionCheckpoint]
 
 
+# Metadata keys that `SessionData.to_dict` also writes to the top level.
+_MIRRORED_METADATA_KEYS = (
+    "model", "llm", "total_tokens", "token_count", "cost", "source", "reasoning_effort",
+)
+
+
 @dataclass
 class SessionData:
     """Complete session data structure."""
@@ -350,6 +377,10 @@ class SessionData:
     archived_messages: List[SessionMessage] = field(default_factory=list)
     # Compaction checkpoint for cheap resume - Issue #2741 (optional, backward compatible)
     last_compaction: Optional[CompactionCheckpoint] = None
+    # Top-level fields of the saved record that this class does not know, such
+    # as the snapshots and fork links of HierarchicalSessionStore. They are
+    # written back unchanged.
+    _extra: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -368,10 +399,11 @@ class SessionData:
         }
         if self.last_compaction is not None:
             data["last_compaction"] = self.last_compaction.to_dict()
-        for key in ("model", "llm", "total_tokens", "token_count", "cost", "source",
-                    "reasoning_effort"):
+        for key in _MIRRORED_METADATA_KEYS:
             if key in self.metadata:
                 data[key] = self.metadata[key]
+        for key, value in self._extra.items():
+            data.setdefault(key, value)
         return data
     
     @classmethod
@@ -425,10 +457,20 @@ class SessionData:
         # resume can recover the recorded model instead of silently reverting to
         # the current default (Issue #3685). Existing metadata always wins.
         metadata = dict(data.get("metadata") or {})
-        for key in ("model", "llm", "total_tokens", "token_count", "cost", "source",
-                    "reasoning_effort"):
+        for key in _MIRRORED_METADATA_KEYS:
             if key not in metadata and data.get(key) is not None:
                 metadata[key] = data[key]
+        known = {f.name for f in fields(SessionData)}.union(_MIRRORED_METADATA_KEYS)
+        extra = {key: value for key, value in data.items() if key not in known}
+        if isinstance(extra.get("snapshots"), list):
+            # An old snapshot is only a position in `messages`. This class does
+            # not keep positions up to date, so it must not be restored later.
+            extra["snapshots"] = [
+                {**snap, "invalidated": True}
+                if isinstance(snap, dict) and not {"transcript", "transcript_refs"} & snap.keys()
+                else snap
+                for snap in extra["snapshots"]
+            ]
         return cls(
             session_id=data.get("session_id", ""),
             messages=messages,
@@ -442,6 +484,7 @@ class SessionData:
             runtime_state=data.get("runtime_state") or {},
             archived_messages=archived,
             last_compaction=last_compaction,
+            _extra=extra,
         )
     
     @staticmethod
@@ -463,6 +506,45 @@ class SessionData:
         while start < len(messages) and messages[start].role == "tool":
             start += 1
         return messages[start:]
+
+    @staticmethod
+    def _recent_conversation(
+        messages: List["SessionMessage"], limit: Optional[int]
+    ) -> Tuple[List["SessionMessage"], int]:
+        """The last ``limit`` messages to resume from, and the index of the first.
+
+        Tool calls and results do not count, or a few tool calls would push the
+        user's messages out. They are kept as whole exchanges, newest first, up
+        to ``limit`` messages of their own, so the request stays bounded. A
+        history that had to be cut starts at a user message.
+        """
+        if not limit or len(messages) <= limit:
+            return messages, 0
+        kept: List[int] = []
+        unit: List[int] = []  # a message, or tool results up to their call
+        texts, room, cut = 0, limit, False
+        for i in range(len(messages) - 1, -1, -1):
+            row = messages[i]
+            is_call = bool(row.tool_calls)
+            if row.role != "tool" and not is_call and texts == limit:
+                cut = True
+                break
+            unit.append(i)
+            if row.role == "tool":
+                continue
+            if not is_call:
+                texts += 1
+            elif len(unit) <= room:
+                room -= len(unit)
+            else:
+                room, unit = 0, []
+            kept += unit
+            unit = []
+        kept.reverse()
+        if cut:
+            first = next((n for n, i in enumerate(kept) if messages[i].role == "user"), 0)
+            kept = kept[first:]
+        return [messages[i] for i in kept], kept[0] if kept else len(messages)
 
     def get_chat_history(self, max_messages: Optional[int] = None) -> List[Dict[str, str]]:
         """
@@ -508,29 +590,69 @@ class SessionData:
         messages appended *after* compaction (the retained tail). Falls back to
         the full raw history when no checkpoint is present, keeping pre-existing
         sessions fully backward compatible.
+
+        ``max_messages`` counts the conversation and the summary. Tool calls and
+        results come on top, at most ``max_messages`` of them.
         """
         return self._working_history_with_start(max_messages)[0]
+
+    @staticmethod
+    def _group_tool_results(messages):
+        """Put each first matching result beside its call in the model view."""
+        pending = {}
+        results = {}
+        linked = set()
+        moved = False
+        for index, row in enumerate(messages):
+            if row.role == "assistant" and row.tool_calls:
+                for call in row.tool_calls:
+                    if isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]:
+                        pending[call["id"]] = index
+            elif row.role == "tool" and isinstance(row.tool_call_id, str) and row.tool_call_id in pending:
+                caller = pending.pop(row.tool_call_id)
+                siblings = results.setdefault(caller, [])
+                moved |= index != caller + len(siblings) + 1
+                siblings.append(row)
+                linked.add(index)
+        if not moved:
+            return messages
+
+        grouped = []
+        for index, row in enumerate(messages):
+            if index not in linked:
+                grouped.append(row)
+                grouped.extend(results.get(index, ()))
+        return grouped
+
+    def _recent_working_rows(self, messages, limit):
+        grouped = self._group_tool_results(messages)
+        recent, start = self._recent_conversation(grouped, limit)
+        if grouped is not messages and recent:
+            # Checkpoint validation still uses the first retained raw row.
+            start = next(i for i, row in enumerate(messages) if row is recent[0])
+        return recent, start
 
     def _working_history_with_start(self, max_messages):
         checkpoint = self.last_compaction
         if checkpoint is None:
-            history = self.get_chat_history(max_messages)
-            return history, len(self.messages) - len(history)
+            recent, start = self._recent_working_rows(self.messages, max_messages)
+            return [m.to_llm_message() for m in recent], start
 
         index = max(0, min(checkpoint.message_index, len(self.messages)))
         systems = checkpoint._retained_systems(self.messages)
-        tail = self.messages[index:]
+        tail, start = self.messages[index:], index
         if max_messages and 1 + len(systems) + len(tail) > max_messages:
             budget = max(0, max_messages - 1)  # reserve the summary
-            tail = tail[-budget:] if budget else []
-            remaining = budget - len(tail)
+            tail, start = self._recent_working_rows(tail, budget) if budget else ([], len(tail))
+            start += index
+            remaining = budget - sum(m.role != "tool" and not m.tool_calls for m in tail)
             systems = systems[-remaining:] if remaining else []
-            while tail and tail[0].role == "tool":
-                tail = tail[1:]  # omit a result if its initiating call was trimmed
+        else:
+            tail = self._group_tool_results(tail)
         history = [m.to_llm_message() for m in systems]
         history.append(checkpoint.as_message())
         history.extend(m.to_llm_message() for m in tail)
-        return history, len(self.messages) - len(tail)
+        return history, start
 
 class FileLock:
     """
@@ -730,6 +852,18 @@ class _SessionMirrorWriter:
                 "session mirror is still draining after close timeout; "
                 "use flush_mirror to wait for processing before exiting"
             )
+
+
+@dataclass
+class _StrictSessionRead:
+    store: "DefaultSessionStore"
+    session_id: str
+    completed: bool = False
+
+
+_STRICT_SESSION_READ: ContextVar[Optional[_StrictSessionRead]] = ContextVar(
+    "strict_session_read", default=None
+)
 
 
 class DefaultSessionStore:
@@ -965,23 +1099,36 @@ class DefaultSessionStore:
             0, session.last_compaction.message_index - dropped
         )
 
-    def _get_session_path(self, session_id: str) -> str:
+    def _get_session_path(self, session_id: str, *, strict: bool = False) -> str:
         """Get the file path for a session (injective mapping, Issue #6024)."""
         path = self._session_file_path(session_id)
         legacy = os.path.join(self.session_dir, f"{_legacy_session_filename(session_id)}.json")
         # Migrate a pre-#6024 file only when it is provably this id's own.
         # Recheck under the destination lock so a racing worker that already
         # migrated and wrote here is never clobbered by a stale move.
-        if legacy != path and not os.path.exists(path) and os.path.exists(legacy):
-            try:
-                with FileLock(path, self.lock_timeout):
-                    if not os.path.exists(path):
-                        with open(legacy, "r", encoding="utf-8") as f:
-                            owner = json.load(f).get("session_id")
-                        if owner == session_id:
-                            os.replace(legacy, path)
-            except (OSError, ValueError, AttributeError):
-                pass
+        exists = _session_file_exists if strict else os.path.exists
+        if legacy == path or exists(path):
+            return path
+        try:
+            if not exists(legacy):
+                return path
+        except OSError as exc:
+            # An unrepresentable legacy filename cannot hold a checkpoint.
+            if exc.errno == errno.ENAMETOOLONG:
+                return path
+            raise
+        try:
+            with FileLock(path, self.lock_timeout):
+                if not exists(path):
+                    with open(legacy, "r", encoding="utf-8") as f:
+                        owner = json.load(f).get("session_id")
+                    if owner == session_id:
+                        os.replace(legacy, path)
+        except OSError:
+            if strict:
+                raise
+        except (ValueError, AttributeError):
+            pass
         return path
 
     def _session_file_path(self, session_id: str) -> str:
@@ -1075,7 +1222,7 @@ class DefaultSessionStore:
           session. ``json.JSONDecodeError`` is a subclass of ``ValueError``,
           not ``OSError``, so genuine corruption is handled separately.
         """
-        if not os.path.exists(filepath):
+        if not _session_file_exists(filepath):
             return SessionData(session_id=session_id)
         try:
             with open(filepath, "r", encoding="utf-8") as f:
@@ -1113,13 +1260,28 @@ class DefaultSessionStore:
             )
             raise
 
+    def _strict_read_for(self, session_id: str) -> Optional[_StrictSessionRead]:
+        read = _STRICT_SESSION_READ.get()
+        if read is not None and read.store is self and read.session_id == session_id:
+            return read
+        return None
+
     def _read_session_fresh(self, session_id: str) -> SessionData:
         """Reload session from disk and refresh the in-process cache."""
-        filepath = self._get_session_path(session_id)
+        strict_read = self._strict_read_for(session_id)
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError:
+            if strict_read is not None:
+                raise
+            with self._lock:
+                return self._cache.get(session_id) or SessionData(session_id=session_id)
         with FileLock(filepath, self.lock_timeout):
             try:
                 session = self._load_session_from_disk(session_id, filepath)
             except OSError:
+                if strict_read is not None:
+                    raise
                 # Read-only path: fall back to any cached copy on a transient
                 # failure rather than raising or caching an empty session.
                 with self._lock:
@@ -1130,6 +1292,8 @@ class DefaultSessionStore:
             self._reingest_spill(session_id, session)
         with self._lock:
             self._cache[session_id] = session
+        if strict_read is not None:
+            strict_read.completed = True
         return session
 
     def _quarantine_corrupt(self, filepath: str) -> Optional[str]:
@@ -1165,39 +1329,41 @@ class DefaultSessionStore:
         corruption reset becomes a recorded non-outcome. Fully guarded and a
         no-op when no such hook is registered (zero overhead).
         """
-        try:
-            from ..hooks.registry import get_default_registry
-            from ..hooks.types import HookEvent
-
-            registry = get_default_registry()
-            if not registry.has_hooks(HookEvent.SESSION_PERSIST_FAILED):
-                return
-
-            from ..hooks.events import SessionPersistFailedInput
-            from ..hooks.runner import HookRunner
-
-            event_input = SessionPersistFailedInput(
-                session_id=session_id,
-                cwd=os.getcwd(),
-                event_name=HookEvent.SESSION_PERSIST_FAILED.value,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                role="",
-                content="",
-                error=f"corrupt session file: {error}",
-                spilled=quarantine_path is not None,
-                spill_path=quarantine_path,
-            )
-            HookRunner(registry).execute_sync(
-                HookEvent.SESSION_PERSIST_FAILED, event_input
-            )
-        except Exception:  # pragma: no cover - observability must never break load
-            logger.debug("SESSION corruption hook failed", exc_info=True)
+        self._fire_persist_failed_hook(
+            session_id,
+            SessionMessage(role="", content=""),
+            f"corrupt session file: {error}",
+            quarantine_path,
+            failure_log="SESSION corruption hook failed",
+        )
 
     def _report_unreadable_session(self, session_id: str, filepath: str, error: Exception) -> None:
         """Report decode failures during scans without modifying the source file."""
-        if isinstance(error, (UnicodeDecodeError, json.JSONDecodeError)):
+        if isinstance(error, ValueError):  # bad encoding, bad JSON or no object
             logger.warning("Skipping unreadable session file %s: %s", filepath, error)
             self._fire_corruption_hook(session_id, str(error), None)
+
+    def _iter_session_files(self) -> Iterator[tuple[str, Dict[str, Any]]]:
+        """Yield ``(file name without .json, data)`` for every readable session.
+
+        Unreadable files are reported and skipped; directory read errors propagate.
+        """
+        for filename in os.listdir(self.session_dir):
+            if not filename.endswith(".json"):
+                continue
+            filepath = os.path.join(self.session_dir, filename)
+            try:
+                with open(filepath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
+                self._report_unreadable_session(filename[:-5], filepath, exc)
+                continue
+            if not isinstance(data, dict):
+                self._report_unreadable_session(
+                    filename[:-5], filepath, ValueError("not a JSON object")
+                )
+                continue
+            yield filename[:-5], data
 
     def _dump_session_json(self, data: Any, stream) -> None:
         """Write durable JSON; subclasses can format private storage records.
@@ -1240,6 +1406,84 @@ class DefaultSessionStore:
         from ..paths import get_session_spill_dir
         return str(get_session_spill_dir())
 
+    def _spill_owner(self) -> str:
+        """Which store a spill belongs to; two stores can hold the same session id."""
+        return self._spill_relative(self.session_dir)
+
+    def _spill_relative(self, path: str) -> str:
+        """``path`` seen from the spill folder, so a moved home keeps its spills."""
+        path = os.path.realpath(path)
+        try:
+            return os.path.relpath(path, os.path.realpath(self._spill_dir()))
+        except ValueError:  # another drive on Windows
+            return path
+
+    @staticmethod
+    def _trim_spill_dir(spill_dir: str, newest: str, incoming: int) -> None:
+        """Drop the oldest salvage files so ``newest``, of ``incoming`` bytes, fits the limits."""
+        files = []
+        with os.scandir(spill_dir) as entries:
+            for entry in entries:
+                try:
+                    if entry.name.endswith((".json", ".tmp")) and entry.path != newest:
+                        info = entry.stat()
+                        files.append((info.st_mtime, entry.path, info.st_size))
+                except OSError:
+                    continue  # consumed by another process meanwhile
+        oldest = time.time() - _SPILL_MAX_AGE
+        # One that is over the size limit by itself must not push out all the others.
+        total = incoming if incoming <= _SPILL_MAX_BYTES else 0
+        dropped = 0
+        for count, (modified, path, size) in enumerate(sorted(files, reverse=True), 2):
+            if count <= _SPILL_MAX_FILES and total + size <= _SPILL_MAX_BYTES and modified >= oldest:
+                total += size
+                continue
+            try:
+                os.remove(path)
+                dropped += 1
+            except OSError:
+                continue
+        if dropped:
+            logger.error(
+                "Session salvage folder %s is over its limits; dropped the %d oldest file(s)",
+                spill_dir, dropped,
+            )
+
+    @staticmethod
+    def _sync_dir(path: str) -> None:
+        """Best-effort directory fsync so a rename in it is durable."""
+        try:
+            dir_fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+    def _sync_saved(self, filepath: str) -> bool:
+        """Flush a saved session to the disk; False if that failed.
+
+        A normal save leaves this to the system. It is needed only before the
+        other copy of a message, its spill, is deleted.
+        """
+        try:
+            fd = os.open(filepath, os.O_RDWR if os.name == "nt" else os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            logger.warning("Could not flush %s; keeping its salvage files: %s", filepath, e)
+            return False
+        self._sync_dir(os.path.dirname(filepath) or ".")
+        return True
+
+    @staticmethod
+    def _is_snapshot(messages: List["SessionMessage"]) -> bool:
+        return bool(messages) and all(
+            m.role == "system" and _SNAPSHOT_KEY in (m.metadata or {}) for m in messages)
+
     def _spill(
         self, session_id: str, messages: List["SessionMessage"]
     ) -> Optional[str]:
@@ -1271,13 +1515,15 @@ class DefaultSessionStore:
             filepath = os.path.join(spill_dir, filename)
             payload = {
                 "session_id": session_id,
+                "store": self._spill_owner(),
                 "spilled_at": datetime.now(timezone.utc).isoformat(),
                 "messages": [m.to_dict() for m in messages],
             }
+            content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             fd, temp_path = tempfile.mkstemp(dir=spill_dir, suffix=".tmp")
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(content)
                     f.flush()
                     os.fsync(f.fileno())
                 try:
@@ -1292,15 +1538,15 @@ class DefaultSessionStore:
                         os.remove(temp_path)
                     except OSError:
                         pass
-            # Best-effort directory fsync so the rename is durable.
-            try:
-                dir_fd = os.open(spill_dir, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except OSError:
-                pass
+            self._sync_dir(spill_dir)
+            # Only now: a write that fails must not cost the older files.
+            self._trim_spill_dir(spill_dir, filepath, len(content))
+            if self._is_snapshot(messages):
+                # The gateway writes a new snapshot at every retry: keep the last.
+                self._discard_spill([
+                    spill for spill in self._collect_spill(session_id, owned=True)
+                    if spill[0] < filepath and self._is_snapshot(spill[1])
+                ])
             return filepath
         except (IOError, OSError, TypeError, ValueError) as e:
             logger.error(f"Session spill failed for {session_id}: {e}")
@@ -1312,6 +1558,7 @@ class DefaultSessionStore:
         message: "SessionMessage",
         error: str,
         spill_path: Optional[str],
+        failure_log: str = "SESSION_PERSIST_FAILED hook failed",
     ) -> None:
         """Emit SESSION_PERSIST_FAILED so a silent failure is observable.
 
@@ -1345,43 +1592,50 @@ class DefaultSessionStore:
                 HookEvent.SESSION_PERSIST_FAILED, event_input
             )
         except Exception:  # pragma: no cover - observability must never break persistence
-            logger.debug("SESSION_PERSIST_FAILED hook failed", exc_info=True)
+            logger.debug(failure_log, exc_info=True)
 
     def _on_write_failure(
         self, session_id: str, messages: List["SessionMessage"], error: str
-    ) -> None:
+    ) -> bool:
         """Spill salvage + fire the observability hook on a durable-write failure."""
         if not messages:
-            return
+            return False
         spill_path = self._spill(session_id, messages)
         self._fire_persist_failed_hook(
             session_id, messages[-1], error, spill_path
         )
+        return spill_path is not None
 
-    def _reingest_spill(self, session_id: str, session: SessionData) -> None:
-        """Re-ingest any spilled turns for a session on load (Issue #3597).
-
-        Merges salvaged messages that are not already present (matched on
-        role+content+timestamp) back into the loaded session, then persists and
-        deletes each spill file only after it is successfully folded in. Fully
-        guarded: a failure here must never break loading a session.
-        """
+    def _spill_files(self, session_id: str) -> List[str]:
+        """Paths of spill files that may belong to a session, oldest first."""
         try:
             spill_dir = self._spill_dir()
             if not os.path.isdir(spill_dir):
-                return
-            # Also match pre-#6024 spill names; the session_id check below
-            # rejects any spill that belongs to a colliding id.
+                return []
+            # Also match pre-#6024 spill names; the session_id check in
+            # ``_collect_spill`` rejects any spill of a colliding id.
             prefixes = (
                 f"{_safe_session_filename(session_id)}.",
                 f"{_legacy_session_filename(session_id)}.",
             )
-            candidates = sorted(
-                f for f in os.listdir(spill_dir)
+            return sorted(
+                os.path.join(spill_dir, f) for f in os.listdir(spill_dir)
                 if f.startswith(prefixes) and f.endswith(".json")
             )
         except (IOError, OSError):
-            return
+            return []
+
+    def _collect_spill(
+        self, session_id: str, session: Optional[SessionData] = None, *, owned: bool = False
+    ) -> List[Tuple[str, List["SessionMessage"]]]:
+        """Read a session's spills as ``(path, messages)``; changes nothing.
+
+        Messages already in ``session`` (matched on role+content+timestamp) are
+        left out. ``owned`` leaves out older spills that do not name their store.
+        """
+        candidates = self._spill_files(session_id)
+        if not candidates:
+            return []
 
         def _freeze(value: Any) -> Any:
             # A flat, iterative key avoids recursion both while converting and
@@ -1418,16 +1672,18 @@ class DefaultSessionStore:
                 message.role, message.content, message.timestamp,
             ))
 
+        owner = self._spill_owner()
         seen = set()
-        for message in session.messages:
+        # A recovered turn may already have been compacted out of the window.
+        known = [*session.archived_messages, *session.messages] if session is not None else []
+        for message in known:
             try:
                 seen.add(_key(message))
             except (RecursionError, TypeError, ValueError):
                 # An unsupported existing value must not stop other salvage.
                 continue
         recovered: List[tuple] = []  # (filepath, [SessionMessage])
-        for filename in candidates:
-            filepath = os.path.join(spill_dir, filename)
+        for filepath in candidates:
             try:
                 with open(filepath, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -1440,6 +1696,8 @@ class DefaultSessionStore:
             if not isinstance(data, dict):
                 continue
             if data.get("session_id") != session_id:
+                continue
+            if data.get("store", None if owned else owner) != owner:  # absent in older spills
                 continue
             raw_messages = data.get("messages")
             if not isinstance(raw_messages, list):
@@ -1461,16 +1719,70 @@ class DefaultSessionStore:
                 continue
             seen.update(pending_keys)
             recovered.append((filepath, msgs))
+        return recovered
 
+    @staticmethod
+    def _discard_spill(recovered: List[Tuple[str, List["SessionMessage"]]]) -> None:
+        """Delete spill files whose messages are durable or no longer wanted."""
+        for filepath, _ in recovered:
+            try:
+                os.remove(filepath)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                # A read-only folder, or a reader on Windows. An emptied file is
+                # ignored, so its messages do not come back.
+                try:
+                    os.truncate(filepath, 0)
+                except OSError as e:
+                    logger.error(
+                        "Could not remove salvage file %s; its messages may come back: %s",
+                        filepath, e)
+
+    def _fold_spill(
+        self, session_id: str, session: SessionData
+    ) -> List[Tuple[str, List["SessionMessage"]]]:
+        """Add pending spills to ``session``; its lock is held by the caller.
+
+        Every read-modify-write does this first, so a change also applies to the
+        salvaged turns. Pass the result to ``_settle_spill`` after the write.
+        """
+        recovered = self._collect_spill(session_id, session)
+        for _, messages in recovered:
+            for message in messages:
+                self._append_session_message(session, message)
+        return recovered
+
+    def _settle_spill(
+        self, session: SessionData, recovered: List[Tuple[str, List["SessionMessage"]]],
+        filepath: Optional[str] = None,
+    ) -> None:
+        """After a successful write: mirror the turns it kept and delete their spills.
+
+        ``filepath`` is the session file to flush first. SQLite flushes at COMMIT.
+        """
         if not recovered:
             return
+        if self._mirror_writer is not None:
+            kept = {id(m) for m in (*session.archived_messages, *session.messages)}
+            self._mirror_append(
+                session.session_id, [m for _, spilled in recovered for m in spilled if id(m) in kept])
+        if filepath is None or self._sync_saved(filepath):
+            self._discard_spill(recovered)
 
-        new_messages = [m for _, msgs in recovered for m in msgs]
-        if new_messages:
-            session.messages.extend(new_messages)
-            # Callers already hold this path's lock; the migrating lookup
-            # would take it again and stall for ``lock_timeout``.
-            filepath = self._session_file_path(session_id)
+    def _reingest_spill(self, session_id: str, session: SessionData) -> None:
+        """Re-ingest any spilled turns for a session on load (Issue #3597).
+
+        Merges salvaged messages that are not already present back into the
+        loaded session, then persists and deletes each spill file only after it
+        is successfully folded in. Fully guarded: a failure here must never
+        break loading a session.
+        """
+        recovered = self._fold_spill(session_id, session)
+        # Callers already hold this path's lock; the migrating lookup
+        # would take it again and stall for ``lock_timeout``.
+        filepath = self._session_file_path(session_id)
+        if any(messages for _, messages in recovered):
             session.updated_at = datetime.now(timezone.utc).isoformat()
             # Recovered turns extend the active window like any other append, so
             # they must go through the same retention policy (compact/truncate)
@@ -1484,11 +1796,7 @@ class DefaultSessionStore:
                 return
 
         # Persisted (or nothing new to persist) — delete the consumed spills.
-        for filepath, _ in recovered:
-            try:
-                os.remove(filepath)
-            except OSError:
-                pass
+        self._settle_spill(session, recovered, filepath)
 
     def _modify_session_locked(
         self,
@@ -1504,7 +1812,11 @@ class DefaultSessionStore:
         ``touch=False`` keeps ``updated_at``, for housekeeping writes that must
         not make the session look like the last one used.
         """
-        filepath = self._get_session_path(session_id)
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError:
+            logger.error(f"Failed to {error_label} {session_id}: could not migrate existing session")
+            return False
 
         with FileLock(filepath, self.lock_timeout):
             try:
@@ -1514,6 +1826,7 @@ class DefaultSessionStore:
                 # existing (still valid) session file with partial data.
                 logger.error(f"Failed to {error_label} {session_id}: could not read existing session")
                 return False
+            recovered = self._fold_spill(session_id, session)
             if mutator(session) is False:
                 return False
             if touch:
@@ -1525,6 +1838,7 @@ class DefaultSessionStore:
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):
                 logger.error(f"Failed to {error_label} {session_id}")
                 return False
+            self._settle_spill(session, recovered, filepath)
 
             with self._lock:
                 self._cache[session_id] = session
@@ -1537,7 +1851,11 @@ class DefaultSessionStore:
 
     def _save_session(self, session: SessionData) -> bool:
         """Save session to disk with atomic write."""
-        filepath = self._get_session_path(session.session_id)
+        try:
+            filepath = self._get_session_path(session.session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save session {session.session_id}: {exc}")
+            return False
         session.updated_at = datetime.now(timezone.utc).isoformat()
         
         # Apply retention policy to the active window (Issue #2709)
@@ -1574,8 +1892,6 @@ class DefaultSessionStore:
         Returns:
             True if saved successfully.
         """
-        filepath = self._get_session_path(session_id)
-        
         message = SessionMessage(
             role=role,
             content=content,
@@ -1585,6 +1901,13 @@ class DefaultSessionStore:
             tool_call_id=tool_call_id,
         )
         
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save session {session_id}: {exc}")
+            self._on_write_failure(session_id, [message], str(exc))
+            return False
+
         # Use file lock for atomic read-modify-write
         with FileLock(filepath, self.lock_timeout):
             # Always reload from disk inside lock to avoid race conditions.
@@ -1603,8 +1926,9 @@ class DefaultSessionStore:
                 self._on_write_failure(session_id, [message], str(e))
                 return False
 
-            # Add message
-            session.messages.append(message)
+            # Add message, after any turn that an earlier failure spilled
+            recovered = self._fold_spill(session_id, session)
+            self._append_session_message(session, message)
             session.updated_at = datetime.now(timezone.utc).isoformat()
             
             # Apply retention policy to the active window (Issue #2709)
@@ -1619,6 +1943,7 @@ class DefaultSessionStore:
                 # recoverable on next load.
                 self._on_write_failure(session_id, [message], "atomic write failed")
                 return False
+            self._settle_spill(session, recovered, filepath)
 
             # Update cache
             with self._lock:
@@ -1627,6 +1952,104 @@ class DefaultSessionStore:
         # Local write succeeded → mirror the new record (non-blocking, off the
         # lock). A mirror outage never reaches here as a failure (Issue #3646).
         self._mirror_append(session_id, [message])
+        return True
+
+    def _append_messages(
+        self, session_id: str, messages: List[Dict[str, Any]], metadata: Dict[str, Any],
+        usage: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Append message dicts, merge run stats and add usage in one write; False if nothing was written.
+
+        ``usage`` is set to 0 when only the messages could be saved.
+        """
+        now = time.time()
+        rows = [
+            SessionMessage(
+                role=message["role"],
+                content=message.get("content") or "",
+                # Spill recovery and the mirror tell rows apart by timestamp.
+                timestamp=now + index * 1e-6,
+                tool_calls=message.get("tool_calls"),
+                tool_call_id=message.get("tool_call_id"),
+            )
+            for index, message in enumerate(messages)
+        ]
+
+        if messages and "_staged_at" in messages[0]:
+            # A shared wake can finish while this prompt is awaiting its reply.
+            prompt = rows[0]
+            prompt.timestamp = messages[0]["_staged_at"] or now
+
+            def insert_prompt(session: SessionData) -> None:
+                index = len(session.messages)
+                while index and session.messages[index - 1].timestamp > prompt.timestamp:
+                    if (session.messages[index - 1].metadata or {}).get("compaction"):
+                        break  # the synthetic retention summary must stay first
+                    index -= 1
+                # A concurrent writer may have completed a tool exchange since staging.
+                while index < len(session.messages) and session.messages[index].role == "tool":
+                    index += 1
+                if session.last_compaction and index < session.last_compaction.message_index:
+                    # The summary never saw this prompt. Resume from the transcript instead.
+                    session.last_compaction = None
+                session.messages.insert(index, prompt)
+                session.messages.extend(rows[1:])
+                self._merge_metadata(session, metadata)
+                self._add_usage(session, usage or {})
+
+            if not self._modify_session_locked(session_id, insert_prompt, error_label="save session turn"):
+                # A durable spill will be replayed on load. Count it for
+                # auto-save so it does not enqueue the same exchange twice.
+                # The spill holds the messages only, so the caller keeps the usage.
+                for key in usage or ():
+                    usage[key] = 0
+                return self._on_write_failure(session_id, rows, "could not save session turn")
+            self._mirror_append(session_id, rows)
+            return True
+        # The caller adds a refused batch again one by one, and each of those is
+        # salvaged on its own; a spill of the batch as well would repeat them.
+        return self._append_rows(
+            session_id, rows, metadata, usage, error_label="add messages to session", salvage=False)
+
+    @staticmethod
+    def _append_session_message(session: SessionData, message: SessionMessage) -> None:
+        """Keep arrival order and invalidate a checkpoint hiding a newly completed call."""
+        checkpoint = session.last_compaction
+        if checkpoint and message.role == "tool" and (call_id := message.tool_call_id):
+            for index in range(len(session.messages) - 1, -1, -1):
+                row = session.messages[index]
+                if row.role == "tool" and row.tool_call_id == call_id:
+                    break  # a deferred update follows an already recorded result
+                if row.role == "assistant" and any(
+                    call.get("id") == call_id for call in row.tool_calls or ()
+                    if isinstance(call, dict)
+                ):
+                    if index < checkpoint.message_index:
+                        session.last_compaction = None
+                    break
+        session.messages.append(message)
+
+    def _append_rows(
+        self, session_id: str, rows: List["SessionMessage"],
+        metadata: Optional[Dict[str, Any]] = None, usage: Optional[Dict[str, Any]] = None,
+        *, error_label: str, salvage: bool = True,
+    ) -> bool:
+        """Append ``rows``, merge ``metadata`` and add ``usage`` in one locked write, then mirror the rows.
+
+        If the write is refused, ``rows`` are spilled unless ``salvage`` is
+        False. An exception is left to the caller, which may retry.
+        """
+        def _apply(session: SessionData) -> None:
+            for row in rows:
+                self._append_session_message(session, row)
+            self._merge_metadata(session, metadata or {})
+            self._add_usage(session, usage or {})
+
+        if not self._modify_session_locked(session_id, _apply, error_label=error_label):
+            if salvage:
+                self._on_write_failure(session_id, rows, f"failed to {error_label}")
+            return False
+        self._mirror_append(session_id, rows)
         return True
 
     def _mirror_append(
@@ -1703,6 +2126,26 @@ class DefaultSessionStore:
     ) -> bool:
         """Add an assistant message to a session."""
         return self.add_message(session_id, "assistant", content, metadata)
+
+    def _replace_deferred_result(self, session_id: str, message: Dict[str, Any], note: str) -> None:
+        """Put a late tool result in the place of the stored ``note`` that answered its call."""
+        from ..llm._helpers import _put_deferred_result
+
+        def _rows(session: SessionData) -> List[Dict[str, Any]]:
+            return [{"role": m.role, "tool_call_id": m.tool_call_id, "content": m.content} for m in session.messages]
+
+        if not self.session_exists(session_id) or not _put_deferred_result(
+            _rows(self.get_session(session_id)), message, note
+        ):
+            return
+
+        def _apply(session: SessionData) -> None:
+            rows = _rows(session)
+            _put_deferred_result(rows, message, note)
+            for stored, row in zip(session.messages, rows):
+                stored.content = row["content"]
+
+        self._modify_session_locked(session_id, _apply, error_label="save deferred tool result")
 
     def upsert_partial_assistant_message(
         self,
@@ -1866,6 +2309,23 @@ class DefaultSessionStore:
     def get_session(self, session_id: str) -> SessionData:
         """Get full session data."""
         return self._read_session_fresh(session_id)
+
+    def get_session_strict(self, session_id: str) -> SessionData:
+        """Read a fresh session or raise on I/O failure, without stale fallback."""
+        # Existing subclasses may override the one-argument reader. Carry the
+        # strict mode to the underlying read without changing that call contract.
+        request = _StrictSessionRead(self, session_id)
+        token = _STRICT_SESSION_READ.set(request)
+        try:
+            session = self._read_session_fresh(session_id)
+        finally:
+            _STRICT_SESSION_READ.reset(token)
+        if not request.completed:
+            raise RuntimeError(
+                "A custom session reader must implement get_session_strict() "
+                "and propagate I/O failures"
+            )
+        return session
 
     def get_session_model(self, session_id: str) -> Optional[str]:
         """Return the model a session was created / last run with (Issue #3685).
@@ -2137,17 +2597,37 @@ class DefaultSessionStore:
         if not fields:
             return True
 
-        def _apply(session: SessionData) -> None:
-            for key, value in fields.items():
-                if value is None:
-                    continue
-                session.metadata[key] = value
-                if key in ("agent_id", "agent_name", "user_id"):
-                    setattr(session, key, value)
-
         return self._modify_session_locked(
-            session_id, _apply, error_label="update session metadata"
+            session_id, lambda session: self._merge_metadata(session, fields),
+            error_label="update session metadata",
         )
+
+    def add_session_usage(
+        self, session_id: str, *, total_tokens: int = 0, cost: float = 0.0, **fields: Any
+    ) -> bool:
+        """Add tokens and cost to the saved totals; other ``fields`` replace the saved ones."""
+        def _apply(session: SessionData) -> None:
+            self._merge_metadata(session, fields)
+            self._add_usage(session, {"total_tokens": total_tokens, "cost": cost})
+
+        return self._modify_session_locked(session_id, _apply, error_label="add session usage")
+
+    @staticmethod
+    def _add_usage(session: SessionData, usage: Dict[str, Any]) -> None:
+        for key, value in usage.items():
+            saved = session.metadata.get(key)
+            if saved is None and key == "total_tokens":
+                saved = session.metadata.get("token_count")  # the name in older files
+            session.metadata[key] = (saved if isinstance(saved, (int, float)) else 0) + value
+
+    @staticmethod
+    def _merge_metadata(session: SessionData, fields: Dict[str, Any]) -> None:
+        for key, value in fields.items():
+            if value is None:
+                continue
+            session.metadata[key] = value
+            if key in ("agent_id", "agent_name", "user_id"):
+                setattr(session, key, value)
 
     def merge_session_metadata_map(
         self, session_id: str, key: str, updates: Dict[str, Any],
@@ -2186,6 +2666,8 @@ class DefaultSessionStore:
                 session.metadata["title"] = title
             else:
                 session.metadata.pop("title", None)
+            if "title" in session._extra:
+                session._extra["title"] = title or None
 
         return self._modify_session_locked(
             session_id, _apply, error_label="rename session"
@@ -2193,9 +2675,15 @@ class DefaultSessionStore:
 
     def delete_session(self, session_id: str) -> bool:
         """Delete a session completely."""
-        filepath = self._get_session_path(session_id)
-        
-        if not os.path.exists(filepath):
+        try:
+            filepath = self._get_session_path(session_id, strict=True)
+            exists = _session_file_exists(filepath)
+        except OSError as exc:
+            logger.error(f"Failed to delete session {session_id}: {exc}")
+            return False
+
+        if not exists:
+            self._discard_spill(self._collect_spill(session_id))
             with self._lock:
                 self._cache.pop(session_id, None)
             return True
@@ -2212,8 +2700,9 @@ class DefaultSessionStore:
 
         try:
             with lock:
-                if os.path.exists(filepath):
+                if _session_file_exists(filepath):
                     os.remove(filepath)
+                self._discard_spill(self._collect_spill(session_id))
                 with self._lock:
                     self._cache.pop(session_id, None)
             return True
@@ -2221,48 +2710,44 @@ class DefaultSessionStore:
             logger.error(f"Failed to delete session {session_id}: {e}")
             return False
     
+    @staticmethod
+    def _session_row(data: Dict[str, Any], default_id: str) -> Dict[str, Any]:
+        """Build the ``list_sessions`` entry for one stored session."""
+        meta = data.get("metadata") or {}
+        session_id = data.get("session_id", default_id)
+        return {
+            "session_id": session_id,
+            "id": session_id,
+            "agent_name": data.get("agent_name"),
+            # Human-readable title set via `session rename` /
+            # `/rename` (Issue #3737); None when never renamed.
+            "title": meta.get("title"),
+            "agent_id": data.get("agent_id") or meta.get("agent_id"),
+            "source": data.get("source") or meta.get("source"),
+            # Surface parentage so callers can distinguish root
+            # sessions from sub-agent/forked children (Issue #2655).
+            "parent_id": data.get("parent_id") or meta.get("parent_id"),
+            "parent_session_id": data.get("parent_session_id") or meta.get("parent_session_id"),
+            # Surface the agent_key tag written by Session._save_agent_chat_histories
+            # so bulk restore resolves it exactly (no prefix-parse ambiguity).
+            "agent_key": data.get("agent_key") or meta.get("agent_key"),
+            "created_at": data.get("created_at"),
+            "updated_at": data.get("updated_at"),
+            "message_count": len(data.get("messages", [])),
+            "model": data.get("model") or data.get("llm") or meta.get("model"),
+            "total_tokens": data.get("total_tokens") or data.get("token_count") or meta.get("total_tokens"),
+            "cost": data.get("cost") or meta.get("cost"),
+            # Per-tool outcome tally for `usage --by tool` (Issue #6158).
+            "tool_stats": meta.get("tool_stats"),
+        }
+
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
         """List sessions with metadata; directory read errors propagate."""
+        if limit is not None and limit <= 0:
+            return []
         sessions = []
-        filenames = os.listdir(self.session_dir)
-        
-        try:
-            for filename in filenames:
-                if filename.endswith(".json"):
-                    filepath = os.path.join(self.session_dir, filename)
-                    try:
-                        with open(filepath, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        sessions.append({
-                            "session_id": data.get("session_id", filename[:-5]),
-                            "id": data.get("session_id", filename[:-5]),
-                            "agent_name": data.get("agent_name"),
-                            # Human-readable title set via `session rename` /
-                            # `/rename` (Issue #3737); None when never renamed.
-                            "title": (data.get("metadata") or {}).get("title"),
-                            "agent_id": data.get("agent_id") or (data.get("metadata") or {}).get("agent_id"),
-                            "source": data.get("source") or (data.get("metadata") or {}).get("source"),
-                            # Surface parentage so callers can distinguish root
-                            # sessions from sub-agent/forked children (Issue #2655).
-                            "parent_id": data.get("parent_id") or (data.get("metadata") or {}).get("parent_id"),
-                            "parent_session_id": data.get("parent_session_id") or (data.get("metadata") or {}).get("parent_session_id"),
-                            # Surface the agent_key tag written by Session._save_agent_chat_histories
-                            # so bulk restore resolves it exactly (no prefix-parse ambiguity).
-                            "agent_key": data.get("agent_key") or (data.get("metadata") or {}).get("agent_key"),
-                            "created_at": data.get("created_at"),
-                            "updated_at": data.get("updated_at"),
-                            "message_count": len(data.get("messages", [])),
-                            "model": data.get("model") or data.get("llm") or (data.get("metadata") or {}).get("model"),
-                            "total_tokens": data.get("total_tokens") or data.get("token_count") or (data.get("metadata") or {}).get("total_tokens"),
-                            "cost": data.get("cost") or (data.get("metadata") or {}).get("cost"),
-                            # Per-tool outcome tally for `usage --by tool` (Issue #6158).
-                            "tool_stats": (data.get("metadata") or {}).get("tool_stats"),
-                        })
-                    except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                        self._report_unreadable_session(filename[:-5], filepath, exc)
-                        continue
-        except (IOError, OSError):
-            pass
+        for stem, data in self._iter_session_files():
+            sessions.append(self._session_row(data, stem))
         
         # Sort by updated_at descending
         sessions.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
@@ -2282,23 +2767,12 @@ class DefaultSessionStore:
         Returns:
             List of session IDs belonging to the specified agent
         """
+        if limit is not None and limit <= 0:
+            return []
         session_ids = []
-        filenames = os.listdir(self.session_dir)
-        
-        try:
-            for filename in filenames:
-                if filename.endswith(".json"):
-                    filepath = os.path.join(self.session_dir, filename)
-                    try:
-                        with open(filepath, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        if data.get("agent_name") == agent_name:
-                            session_ids.append(data.get("session_id", filename[:-5]))
-                    except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                        self._report_unreadable_session(filename[:-5], filepath, exc)
-                        continue
-        except (IOError, OSError):
-            pass
+        for stem, data in self._iter_session_files():
+            if data.get("agent_name") == agent_name:
+                session_ids.append(data.get("session_id", stem))
         
         return session_ids[:limit]
     
@@ -2394,21 +2868,9 @@ class DefaultSessionStore:
         Returns:
             SessionData if found, None otherwise
         """
-        filenames = os.listdir(self.session_dir)
-        try:
-            for filename in filenames:
-                if filename.endswith(".json"):
-                    filepath = os.path.join(self.session_dir, filename)
-                    try:
-                        with open(filepath, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        if data.get("gateway_session_id") == gateway_session_id:
-                            return SessionData.from_dict(data)
-                    except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                        self._report_unreadable_session(filename[:-5], filepath, exc)
-                        continue
-        except (IOError, OSError):
-            pass
+        for _, data in self._iter_session_files():
+            if data.get("gateway_session_id") == gateway_session_id:
+                return SessionData.from_dict(data)
         
         return None
     
@@ -2424,25 +2886,15 @@ class DefaultSessionStore:
         Returns:
             List of session IDs linked to the gateway agent
         """
+        if limit == 0:
+            return []
         session_ids = []
-        filenames = os.listdir(self.session_dir)
-        
-        try:
-            for filename in filenames:
-                if filename.endswith(".json"):
-                    filepath = os.path.join(self.session_dir, filename)
-                    try:
-                        with open(filepath, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        if data.get("agent_id") == agent_id:
-                            session_ids.append(data.get("session_id", filename[:-5]))
-                    except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                        self._report_unreadable_session(filename[:-5], filepath, exc)
-                        continue
-        except (IOError, OSError):
-            pass
-        
-        return session_ids[:limit]
+        for stem, data in self._iter_session_files():
+            if data.get("agent_id") == agent_id:
+                session_ids.append(data.get("session_id", stem))
+
+        # A negative limit means no limit, as in the SQLite stores.
+        return session_ids if limit is None or limit < 0 else session_ids[:limit]
     
     # ── Cross-Session Recall (Issue #2184) ────────────────────────────
     #
@@ -2639,26 +3091,15 @@ class DefaultSessionStore:
         from .protocols import SessionHit
 
         query = (query or "").strip()
-        if not query:
+        if not query or (limit is not None and limit <= 0):
             return []
+        window = max(window, 0)
 
         needle = query.lower()
         terms = [t for t in needle.split() if t]
         hits: List[tuple] = []
 
-        filenames = os.listdir(self.session_dir)
-
-        for filename in filenames:
-            if not filename.endswith(".json"):
-                continue
-            filepath = os.path.join(self.session_dir, filename)
-            try:
-                with open(filepath, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
-                self._report_unreadable_session(filename[:-5], filepath, exc)
-                continue
-
+        for stem, data in self._iter_session_files():
             messages = self._searchable_messages(data)
             if not messages:
                 continue
@@ -2707,7 +3148,7 @@ class DefaultSessionStore:
                 total_score *= self.AUTOMATED_DEMOTION
 
             hit = SessionHit(
-                session_id=data.get("session_id", filename[:-5]),
+                session_id=data.get("session_id", stem),
                 title=self._session_title(data),
                 when=data.get("updated_at") or data.get("created_at"),
                 snippet=self._make_snippet(
@@ -2764,6 +3205,7 @@ class DefaultSessionStore:
             except (TypeError, ValueError):
                 anchor = len(messages) - 1
         anchor = max(0, min(anchor, len(messages) - 1))
+        window = max(window, 0)
 
         start = max(0, anchor - window)
         end = min(len(messages), anchor + window + 1)
@@ -2794,9 +3236,9 @@ class DefaultSessionStore:
         return summaries
 
     def session_exists(self, session_id: str) -> bool:
-        """Check if a session exists."""
+        """Check if a session exists, even if its only turns are still salvaged."""
         filepath = self._get_session_path(session_id)
-        return os.path.exists(filepath)
+        return os.path.exists(filepath) or bool(self._collect_spill(session_id, owned=True))
 
     # ── Portable export / import / migration (Issue #4267) ────────────────
     #
@@ -2892,12 +3334,16 @@ class DefaultSessionStore:
         export is not truncated/compacted by the destination's own retention
         settings before it lands on disk.
         """
-        filepath = self._get_session_path(session.session_id)
+        try:
+            filepath = self._get_session_path(session.session_id, strict=True)
+        except OSError as exc:
+            logger.error(f"Failed to save imported session {session.session_id}: {exc}")
+            return False
         session.updated_at = datetime.now(timezone.utc).isoformat()
         with FileLock(filepath, self.lock_timeout):
             # The initial import check can race with a peer creating this file.
             # Check again inside the same lock that protects the replacement.
-            if not overwrite and os.path.exists(filepath):
+            if not overwrite and _session_file_exists(filepath):
                 raise FileExistsError(filepath)
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):
                 logger.error(f"Failed to save imported session {session.session_id}")

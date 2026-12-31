@@ -15,6 +15,9 @@
  * guard {@link isAgentRuntime}.
  */
 
+import type { StopReason } from '../agent/simple';
+import { setHidden } from '../utils/hidden';
+
 /** Execution mode for the runtime (Python `turn_context.py::RuntimeMode`). */
 export type RuntimeMode = 'sync' | 'async' | 'stream' | 'async_stream';
 
@@ -69,6 +72,10 @@ export interface RuntimeResultInit {
   metadata?: Record<string, unknown>;
   /** Default `null`. */
   error?: string | null;
+  /** What was thrown, when `error` is its message. The agent throws it on as it is. */
+  cause?: unknown;
+  /** How the turn ended, such as `'length_truncated'`. Default: `'completed'`, or `'error'` with an `error`. */
+  stopReason?: StopReason;
 }
 
 /** Result from runtime execution (Python `protocols.py::RuntimeResult`). */
@@ -76,11 +83,17 @@ export class RuntimeResult {
   content: string;
   metadata: Record<string, unknown>;
   error: string | null;
+  /** What was thrown, when `error` is its message. Not enumerable: it is no part of the result as JSON. */
+  declare readonly cause?: unknown;
+  /** How the turn ended, when the runtime says so. Not enumerable, as `cause`. */
+  declare readonly stopReason?: StopReason;
 
   constructor(config: RuntimeResultInit) {
     this.content = config.content;
     this.metadata = config.metadata ?? {};
     this.error = config.error ?? null;
+    if (config.cause !== undefined) setHidden(this, { cause: config.cause });
+    if (config.stopReason !== undefined) setHidden(this, { stopReason: config.stopReason });
   }
 }
 
@@ -125,6 +138,24 @@ export interface RunTurnOptions {
   systemPrompt?: string | null;
   /** Optional model reference. Default `null`. */
   modelRef?: string | null;
+  /** Python `temperature`. */
+  temperature?: number;
+  /** Python `max_tokens`. */
+  maxTokens?: number;
+  /** Python `tool_choice` of the call: `auto`, `none`, `required` or a tool name. */
+  toolChoice?: string;
+  /** Python `output_json`: the JSON Schema that the answer must fit, of the call or of the agent. The agent checks the answer. */
+  outputJson?: Record<string, any>;
+  /** The `seed` of the call. */
+  seed?: number;
+  /** Python `attachments` of the call: paths and addresses of pictures and files. */
+  attachments?: string[];
+  /**
+   * How the agent that hands over the turn reaches its model: `apiKey`, `baseURL`, `fetch`,
+   * `reasoningEffort`, `stream`, its `llm` settings and, when it was made with a model object, `model`.
+   * The fields hold keys, so they are not enumerable: read them by name.
+   */
+  agentConfig?: Record<string, unknown>;
   /** Additional runtime-specific options (Python `**kwargs`). */
   [key: string]: unknown;
 }
@@ -185,10 +216,19 @@ const AGENT_RUNTIME_METHODS: ReadonlyArray<keyof AgentRuntimeProtocol> = [
  * `runtimeVersion` must be strings.
  */
 export function isAgentRuntime(value: unknown): value is AgentRuntimeProtocol {
+  return isAlmostRuntime(value) && missingFromRuntime(value).length === 0;
+}
+
+/** Whether `value` is an object with some of what a runtime has. */
+export function isAlmostRuntime(value: unknown): value is Partial<AgentRuntimeProtocol> {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate.runtimeName !== 'string' || typeof candidate.runtimeVersion !== 'string') {
-    return false;
-  }
-  return AGENT_RUNTIME_METHODS.every((method) => typeof candidate[method] === 'function');
+  return 'runtimeName' in value || AGENT_RUNTIME_METHODS.some((method) => typeof (value as Partial<AgentRuntimeProtocol>)[method] === 'function');
+}
+
+/** The members of {@link AgentRuntimeProtocol} that `runtime` lacks. */
+export function missingFromRuntime(runtime: Partial<AgentRuntimeProtocol>): string[] {
+  return [
+    ...(['runtimeName', 'runtimeVersion'] as const).filter((name) => typeof runtime[name] !== 'string'),
+    ...AGENT_RUNTIME_METHODS.filter((method) => typeof runtime[method] !== 'function').map((method) => `${method}()`),
+  ];
 }

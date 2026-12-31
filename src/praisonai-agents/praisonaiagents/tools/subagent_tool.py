@@ -7,11 +7,77 @@ enabling hierarchical task delegation and multi-agent coordination.
 
 import threading
 import time as _time
+from contextlib import contextmanager
 from praisonaiagents._logging import get_logger
-from praisonaiagents.session.provenance import wrap_inter_agent
+from praisonaiagents.session.provenance import JOB_TURN_NOTE, wrap_inter_agent
 from typing import Any, Callable, Dict, List, Optional
 
 logger = get_logger(__name__)
+
+# From the most to the least that a subagent may do without being asked.
+_MODE_ORDER = ("bypass_permissions", "accept_edits", "default", "dont_ask", "plan")
+_mode_lock = threading.Lock()
+
+
+def _is_stricter(mode: str, than: Optional[str]) -> bool:
+    return _MODE_ORDER.index(mode) > _MODE_ORDER.index(than or "default")
+
+
+def _mode_name(value: Any) -> Optional[str]:
+    """The canonical name of a permission mode, ``None`` for no mode."""
+    if not value:
+        return None
+    from ..permissions.rules import PermissionMode
+    mode = PermissionMode.resolve(value)
+    if mode is None:
+        raise ValueError(f"Unknown permission mode {value!r}")
+    return mode.value
+
+
+def _takes_mode(factory: Callable[..., Any]) -> bool:
+    from inspect import signature
+    try:
+        return "permission_mode" in signature(factory).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@contextmanager
+def _in_mode(agent: Any, mode: Optional[str], *, named: bool = False, told: bool = False):
+    """Run *agent* in *mode* for the block and yield the mode it is in.
+
+    An agent that has a mode of its own, or a definition of its own (*named*),
+    only gets a stricter one. *told*: the factory was given the mode. Calls that
+    share an agent run in the strictest of their modes until the last one ends.
+    """
+    if not hasattr(agent, "_permission_mode"):
+        if mode and not told and _is_stricter(mode, None):
+            raise ValueError(f"This subagent cannot run in permission mode '{mode}'")
+        yield mode if told else None
+        return
+    from ..permissions.rules import PermissionMode
+    with _mode_lock:
+        before, running = agent.__dict__.get("_subagent_modes") or (agent._permission_mode, [])
+        own = PermissionMode.resolve(before)
+        own = own.value if own else None
+        applies = bool(mode) and (_is_stricter(mode, own) or own is None and not named)
+        if applies:
+            running.append(mode)
+            agent._subagent_modes = before, running
+            agent._permission_mode = PermissionMode(max(running, key=_MODE_ORDER.index))
+    if not applies:
+        yield own
+        return
+    try:
+        yield mode
+    finally:
+        with _mode_lock:
+            running.remove(mode)
+            if running:
+                agent._permission_mode = PermissionMode(max(running, key=_MODE_ORDER.index))
+            else:  # the host may use the same agent elsewhere
+                agent._permission_mode = before
+                del agent._subagent_modes
 
 
 def _get_parent_session_id(parent: Any) -> Optional[str]:
@@ -74,6 +140,20 @@ def _emit_subagent_stop(
         logger.debug("SUBAGENT_STOP hook failed", exc_info=True)
 
 
+def _job_outcome(info: Any) -> tuple[bool, str]:
+    """Whether a finished job succeeded, and its result as text for the chat."""
+    result = info.result
+    ok = not info.error
+    if info.error:
+        text = f"Background task failed: {info.error}"
+    elif isinstance(result, dict):
+        ok = bool(result.get("success"))
+        text = result.get("output") if ok else f"Background task failed: {result.get('error')}"
+    else:
+        text = result
+    return ok, str(text) if text else "Background task finished with no output."
+
+
 def _messenger_delivery(messenger: Any) -> Callable[[Any], None]:
     """Build an ``on_complete`` callback that sends a finished job's result
     back to the turn's own chat (``"origin"``) through its outbound messenger.
@@ -85,22 +165,91 @@ def _messenger_delivery(messenger: Any) -> Callable[[Any], None]:
     def _deliver(info: Any) -> None:
         from .messaging_tools import _run_async
 
-        result = info.result
-        if info.error:
-            text = f"Background task failed: {info.error}"
-        elif isinstance(result, dict):
-            text = result.get("output") if result.get("success") else (
-                f"Background task failed: {result.get('error')}"
-            )
-        else:
-            text = result
-        if not text:
-            text = "Background task finished with no output."
-        outcome = _run_async(messenger.send("origin", str(text)))
+        outcome = _run_async(messenger.send("origin", _job_outcome(info)[1]))
         if not getattr(outcome, "ok", False):
             raise RuntimeError(getattr(outcome, "summary", "") or "delivery failed")
 
     return _deliver
+
+
+# The longest prompt that a finished job may start a turn with, in characters.
+_CONTINUE_PROMPT_LIMIT = 4000
+
+
+def _continue_refusal(background: bool) -> Optional[str]:
+    """Why this turn cannot use ``continue_on_complete``, ``None`` when it can."""
+    if not background:
+        return "continue_on_complete needs background=True"
+    from ..session.context import get_outbound_messenger
+    from .messaging_tools import _check_send_policy
+
+    messenger = get_outbound_messenger()
+    if not (
+        callable(getattr(messenger, "continue_turn", None))
+        and getattr(messenger, "can_continue_turn", True)
+    ):
+        return (
+            "continue_on_complete needs a running bot or gateway that can start "
+            "a new turn. Use subagent_result to collect the result instead."
+        )
+    return _check_send_policy("origin")
+
+
+def _continue_prompt(
+    job_id: str, task: str, source: str, trusted: bool, ok: bool, text: str
+) -> str:
+    from ..secrets import redact_outbound  # redact_secrets, and keys known by their shape
+
+    # An error and an output that is not a string have no envelope yet.
+    text = wrap_inter_agent(text, source=source, trusted=ok and trusted)
+    head = (
+        f"[Background task {job_id} {'completed' if ok else 'failed'}]\n"
+        f"Task: {redact_outbound(task)[:500]}\n"
+        f"{JOB_TURN_NOTE} Continue the work it was for and tell the user the outcome.\n"
+    )
+    text = redact_outbound(text)
+    if len(head) + len(text) > _CONTINUE_PROMPT_LIMIT:
+        head += f'The result is cut. subagent_result("{job_id}") returns more of it.\n'
+        text = text[:_CONTINUE_PROMPT_LIMIT - len(head)]
+    return head + text
+
+
+def _messenger_continuation(
+    messenger: Any, task: str, source: str, trusted: bool,
+    delivery: Optional[Callable[[Any], None]], in_chat: bool,
+) -> Callable[[Any], None]:
+    """Build an ``on_complete`` callback that starts a new turn of the agent that
+    launched the job. When none starts, the result is sent as text.
+
+    *delivery* is the job's own ``deliver`` callback and runs first. *in_chat*:
+    it is known to send to this same chat (a host's ``on_job_complete`` is not),
+    so the text is not sent there a second time.
+    """
+
+    def _continue(info: Any) -> None:
+        from .messaging_tools import _run_async
+
+        sent = False
+        try:
+            if delivery is not None:
+                delivery(info)
+                sent = in_chat
+        finally:
+            ok, text = _job_outcome(info)
+            try:
+                # Returns once the turn is scheduled: the turn itself may wait
+                # for this very job through ``subagent_result(wait=True)``.
+                started = _run_async(messenger.continue_turn(
+                    _continue_prompt(info.job_id, task, source, trusted, ok, text),
+                    job_id=info.job_id, fallback="" if sent else text,
+                ))
+            except Exception:
+                logger.warning("No turn started for background job %s", info.job_id, exc_info=True)
+                started = False
+            if not started and not sent:
+                _messenger_delivery(messenger)(info)
+
+    return _continue
 
 
 def create_subagent_tool(
@@ -125,7 +274,9 @@ def create_subagent_tool(
         allowed_agents: Optional list of allowed agent names
         max_depth: Maximum nesting depth for subagents
         default_llm: Default LLM model for subagents (Claude Code parity)
-        default_permission_mode: Default permission mode for subagents (Claude Code parity)
+        default_permission_mode: Permission mode the subagents run in (Claude Code
+            parity). A call can ask for a stricter mode, not for a looser one. An
+            ``agent_factory`` with a ``permission_mode`` parameter is given the mode.
         agent_resolver: Optional callback that, given a named-agent name,
             returns a ready-to-run ``Agent`` instance (honouring that agent's
             own model/tools/permission). When provided and the caller supplies
@@ -214,7 +365,7 @@ def create_subagent_tool(
             task=task,
             agent_name=agent_name,
             effective_llm=effective_llm,
-            effective_permission_mode=effective_permission_mode,
+            effective_permission_mode=result.get("permission_mode", effective_permission_mode),
             depth=parent_depth + 1,
             duration_ms=(_time.monotonic() - started) * 1000.0,
             session_id=session_id,
@@ -239,6 +390,9 @@ def create_subagent_tool(
         the duration of the execution so nested subagents see the correct
         value even when running off the main thread.
         """
+        from praisonaiagents.agent.chat_mixin import _chat_or_raise, _record_turns
+
+        turns = ()
         previous_depth = _get_depth()
         try:
             _depth_state.current_depth = parent_depth + 1
@@ -254,26 +408,30 @@ def create_subagent_tool(
             if agent_resolver and agent_name:
                 resolved = agent_resolver(agent_name)
                 if resolved is not None:
-                    result = resolved.chat(prompt)
+                    with _in_mode(resolved, effective_permission_mode, named=True) as mode, _record_turns() as turns:
+                        result = _chat_or_raise(resolved, prompt)
                     return {
                         "success": True,
                         "output": _envelope(result, agent_name or "subagent"),
                         "agent_name": agent_name,
                         "task": task,
                         "llm": effective_llm,
-                        "permission_mode": effective_permission_mode,
+                        "permission_mode": mode,
                     }
 
             # If we have an agent factory, use it
             if agent_factory:
+                told = effective_permission_mode and _takes_mode(agent_factory)
                 subagent = agent_factory(
                     name=agent_name or "subagent",
                     tools=tools,
                     llm=effective_llm,
+                    **({"permission_mode": effective_permission_mode} if told else {}),
                 )
 
                 # Execute the subagent
-                result = subagent.chat(prompt)
+                with _in_mode(subagent, effective_permission_mode, told=bool(told)) as mode, _record_turns() as turns:
+                    result = _chat_or_raise(subagent, prompt)
 
                 return {
                     "success": True,
@@ -281,7 +439,7 @@ def create_subagent_tool(
                     "agent_name": agent_name or "subagent",
                     "task": task,
                     "llm": effective_llm,
-                    "permission_mode": effective_permission_mode,
+                    "permission_mode": mode,
                 }
             else:
                 # Without factory, return a placeholder
@@ -295,11 +453,16 @@ def create_subagent_tool(
                     "note": "No agent factory provided - simulation mode",
                 }
         except Exception as e:
+            from praisonaiagents.secrets import redact_outbound
             logger.error(f"Subagent execution failed: {e}")
             return {
                 "success": False,
-                "error": str(e),
+                # For the parent's model and chat users: a provider's 401 echoes part of the key.
+                "error": redact_outbound(str(e)),
                 "output": None,
+                # Out of time, or failed after a tool started: running it again could
+                # repeat what its tools did, so it is never retried.
+                **({"interrupted": True} if isinstance(e, InterruptedError) or any(t["tools"] for t in turns) else {}),
             }
         finally:
             _depth_state.current_depth = previous_depth
@@ -317,6 +480,7 @@ def create_subagent_tool(
         chat_id: str = "",
         thread_id: str = "",
         session_id: str = "",
+        continue_on_complete: bool = False,
     ) -> Dict[str, Any]:
         """
         Spawn a subagent to handle a specific task.
@@ -327,7 +491,8 @@ def create_subagent_tool(
             context: Optional additional context
             tools: Optional list of tools to give the subagent
             llm: Optional LLM model override (Claude Code parity)
-            permission_mode: Optional permission mode (Claude Code parity)
+            permission_mode: Optional permission mode (Claude Code parity),
+                used when it is stricter than the one the subagent has
             background: When True, run the subagent on the background job
                 runner and return immediately with a ``job_id`` instead of
                 blocking until completion. Defaults to False (synchronous).
@@ -343,7 +508,13 @@ def create_subagent_tool(
             chat_id: Origin chat/channel id captured for ``deliver="origin"``.
             thread_id: Optional origin thread id.
             session_id: Optional origin session id to preserve context.
-            
+            continue_on_complete: When True, the finished job starts one new
+                turn of the agent in this same chat, with the result, and the
+                reply is sent there. Needs ``background=True``, a running bot
+                or gateway and a send policy that allows this chat. The result
+                is sent as text when no turn can start, such as after too
+                many such turns for one message. Defaults to False.
+
         Returns:
             Result from the subagent execution. When ``background=True`` a
             ``{"success": True, "job_id": ..., "status": "running"}`` handle
@@ -367,10 +538,21 @@ def create_subagent_tool(
                 "output": None,
             }
 
+        if continue_on_complete:
+            refusal = _continue_refusal(background)
+            if refusal:
+                return {"success": False, "error": refusal, "output": None}
+
         # Resolve LLM (parameter > default > None)
         effective_llm = llm or default_llm
-        # Resolve permission mode (parameter > default > None)
-        effective_permission_mode = permission_mode or default_permission_mode
+        # Resolve permission mode (the default, or a stricter parameter)
+        try:
+            effective_permission_mode = _mode_name(default_permission_mode)
+            asked = _mode_name(permission_mode)
+        except ValueError as e:
+            return {"success": False, "error": str(e), "output": None}
+        if asked and _is_stricter(asked, effective_permission_mode):
+            effective_permission_mode = asked
 
         from praisonaiagents.agent.tool_execution import _active_turn_cancel
 
@@ -390,56 +572,75 @@ def create_subagent_tool(
             job_id = uuid4().hex[:12]
 
             from ..memory.scope import get_memory_user_id, memory_user_scope
+            from ..session.context import (
+                clear_session_context,
+                get_session_context,
+                set_session_context,
+            )
 
-            # The worker thread has no turn context: carry the turn's memory user.
+            from .injected import current_conversation_id
+
+            turn_session_id = current_conversation_id()
+
+            # The worker thread has no turn context: carry the turn's memory user
+            # and the conversation's id.
             @memory_user_scope(get_memory_user_id())
             def _job() -> Dict[str, Any]:
-                return _run_subagent(
-                    task=task,
-                    agent_name=agent_name,
-                    context=context,
-                    tools=tools,
-                    effective_llm=effective_llm,
-                    effective_permission_mode=effective_permission_mode,
-                    parent_depth=parent_depth,
-                    session_id=hook_session_id,
-                    job_id=job_id,
-                )
+                token = set_session_context(session_id=turn_session_id)
+                try:
+                    return _run_subagent(
+                        task=task,
+                        agent_name=agent_name,
+                        context=context,
+                        tools=tools,
+                        effective_llm=effective_llm,
+                        effective_permission_mode=effective_permission_mode,
+                        parent_depth=parent_depth,
+                        session_id=hook_session_id,
+                        job_id=job_id,
+                    )
+                finally:
+                    clear_session_context(token)
 
             # Capture origin/delivery context so a gateway can route the
             # result back to the originating conversation when the job
-            # finishes. Only populated when a ``deliver`` target is set;
-            # otherwise the job stays pull-only (unchanged behaviour).
+            # finishes. Only populated when a ``deliver`` target or
+            # ``continue_on_complete`` is set; otherwise the job stays
+            # pull-only (unchanged behaviour).
             origin: Dict[str, Any] = {}
             job_on_complete = None
-            if deliver:
+            if deliver or continue_on_complete:
                 # Fill the origin from the current turn (still in scope here)
                 # rather than from the model; explicit arguments still win.
-                from praisonaiagents.session.context import (
-                    get_outbound_messenger,
-                    get_session_context,
-                )
+                from praisonaiagents.session.context import get_outbound_messenger
 
                 ctx = get_session_context()
                 use_ctx = not chat_id or chat_id == ctx.chat_id
+                # The turn's account belongs to the turn's platform only; a
+                # different one (or ``platform/account``) names its own.
+                same_platform = (
+                    not platform or platform.lower() == ctx.platform.lower()
+                )
                 origin = {
                     "deliver": deliver,
                     "platform": platform or (ctx.platform if use_ctx else ""),
+                    "account": ctx.account if use_ctx and same_platform else "",
                     "chat_id": chat_id or ctx.chat_id,
                     "thread_id": thread_id or (ctx.thread_id if use_ctx else ""),
                     "session_id": session_id,
                     "user_id": ctx.user_id,
                     "task": task,
                 }
-                if on_job_complete is not None:
+                messenger = get_outbound_messenger()
+                in_chat = False
+                if deliver and on_job_complete is not None:
                     job_on_complete = on_job_complete
-                else:
+                elif deliver:
                     # Auto-send only back to the turn's own chat and only if
                     # the send policy allows it (as ``send_message`` does);
                     # any other target needs an explicit ``on_job_complete``.
                     from .messaging_tools import _check_send_policy
 
-                    messenger = get_outbound_messenger()
                     same_chat = (
                         (not chat_id or chat_id == ctx.chat_id)
                         and (not platform or platform == ctx.platform)
@@ -452,6 +653,12 @@ def create_subagent_tool(
                         and _check_send_policy(deliver) is None
                     ):
                         job_on_complete = _messenger_delivery(messenger)
+                        in_chat = True
+                if continue_on_complete:
+                    source = agent_name or "subagent"
+                    job_on_complete = _messenger_continuation(
+                        messenger, task, source, source in _trusted, job_on_complete, in_chat
+                    )
 
             job_manager.start_job(
                 _job,
@@ -470,6 +677,8 @@ def create_subagent_tool(
             }
             if deliver:
                 handle["deliver"] = deliver
+            if continue_on_complete:
+                handle["continue_on_complete"] = True
             return handle
 
         # A foreground subagent is work the parent turn must not be superseded
@@ -594,12 +803,12 @@ def create_subagent_tool(
                 },
                 "llm": {
                     "type": "string",
-                    "description": "Optional LLM model to use for the subagent (e.g., 'gpt-4o-mini', 'claude-3-sonnet')",
+                    "description": "Optional LLM model to use for the subagent (e.g., 'gpt-6-luna', 'anthropic/claude-sonnet-5-5')",
                 },
                 "permission_mode": {
                     "type": "string",
                     "enum": ["default", "accept_edits", "dont_ask", "bypass_permissions", "plan"],
-                    "description": "Optional permission mode for the subagent (default, accept_edits, dont_ask, bypass_permissions, plan)",
+                    "description": "Optional stricter permission mode for the subagent (plan: read only; dont_ask: refuse what needs approval). A looser mode than it already has is ignored.",
                 },
                 "background": {
                     "type": "boolean",
@@ -609,6 +818,11 @@ def create_subagent_tool(
                 "deliver": {
                     "type": "string",
                     "description": "Optional delivery target for a background job's result when it finishes (e.g. 'origin', 'all', 'telegram:12345'). When set, the completed result is proactively delivered back to that chat with no active turn required. Empty means pull-only via subagent_result.",
+                },
+                "continue_on_complete": {
+                    "type": "boolean",
+                    "description": "When true, you get one new turn in this chat with the result when the background job finishes, so you can go on with the work without polling. Requires background=true and a running bot or gateway.",
+                    "default": False,
                 },
             },
             "required": ["task"],

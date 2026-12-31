@@ -172,6 +172,14 @@ def _collect(text: str, node: Any, changes: dict, depth: int, edits: list) -> No
                 new = "\n" + _block(value, column + 2).rstrip("\n")
             else:
                 new = " " + _flow(value)
+                if v.start_mark.line > k.end_mark.line and v.start_mark.column <= column:
+                    # The list's dashes stand under its key, where no other value
+                    # may stand. Put the new one on the key's own line.
+                    at = text.index(":", k.end_mark.index) + 1
+                    first = v.start_mark.index - v.start_mark.column
+                    edits.append((at, -depth, at, new))
+                    edits.append((first, -depth, _next_line(text, _end(text, k, v)), ""))
+                    continue
             start = v.start_mark.index
             if text[start - 1] == " ":
                 start -= 1

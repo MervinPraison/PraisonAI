@@ -101,7 +101,7 @@ if TEXTUAL_AVAILABLE:
             
             self.workspace = workspace or os.getcwd()
             self.session_id = session_id or str(uuid.uuid4())[:8]
-            self.model = model or os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+            self.model = model or os.environ.get("OPENAI_MODEL", "gpt-6-luna")
             self.agent_config = agent_config or {}
             self.enable_acp = enable_acp
             self.enable_lsp = enable_lsp
@@ -120,6 +120,7 @@ if TEXTUAL_AVAILABLE:
             
             # State
             self._current_run_id: Optional[str] = None
+            self._submit_lock = asyncio.Lock()  # A fast run waits until its answer is on screen
             self._streaming_content: str = ""
             self._last_stream_update: float = 0.0  # Throttle streaming UI to 100ms
             self._total_tokens: int = 0
@@ -248,14 +249,22 @@ if TEXTUAL_AVAILABLE:
             Using @work decorator ensures the UI remains responsive.
             User can type while agent is processing.
             """
+            async with self._submit_lock:
+                await self._submit_message(content)
+        
+        async def _submit_message(self, content: str) -> None:
+            """Show and queue one message, with an empty answer for the run to fill."""
             # Add user message to chat display
             main_screen = self.screen
             if isinstance(main_screen, MainScreen):
                 await main_screen.add_user_message(content)
                 main_screen.set_processing(True)
             
-            # Add user message to session store for history persistence
-            self._session_store.add_user_message(self.session_id, content)
+            # Earlier messages for context, then save this one to the session
+            session = self._session_store.get_or_create(self.session_id)
+            chat_history = session.get_chat_history(max_messages=50)
+            session.add_user_message(content)
+            self._session_store.save(session)
 
             # Record a pre-turn checkpoint so /undo can roll back this turn's
             # file edits individually. Best-effort and default-safe: no-ops when
@@ -267,9 +276,6 @@ if TEXTUAL_AVAILABLE:
             except Exception:
                 pass
 
-            # Get chat history for context continuity
-            chat_history = self._session_store.get_chat_history(self.session_id, max_messages=50)
-            
             # Submit to queue with chat history
             # Note: tools are NOT included in config (they can't be JSON serialized)
             # Instead, they are stored in QueueManager._tools_registry and retrieved by worker
@@ -289,6 +295,7 @@ if TEXTUAL_AVAILABLE:
                             "model": self.model,
                             "verbose": False,
                             "session_id": self.session_id,  # Pass to agent for history
+                            **{k: self.agent_config[k] for k in ("permissions", "approval") if k in self.agent_config},
                         }
                     }
                 )
@@ -339,17 +346,30 @@ if TEXTUAL_AVAILABLE:
                         agent_name="System",
                     )
         
+        async def _cancel_run(self, run_id: str) -> None:
+            """Cancel a run. It reports nothing after that, so its empty answer is closed here."""
+            if not await self.queue_manager.cancel(run_id):
+                return
+            async with self._submit_lock:  # until its placeholder is on the screen
+                pass
+            screen = next((s for s in self.screen_stack if isinstance(s, MainScreen)), None)
+            if screen is not None:
+                await screen.complete_streaming(run_id, "Cancelled.")
+            if run_id == self._current_run_id:
+                self._current_run_id = None
+                self._streaming_content = ""
+                if screen is not None:
+                    screen.set_processing(False)
+        
         async def on_main_screen_cancel_requested(
             self, event: MainScreen.CancelRequested
         ) -> None:
             """Handle cancel request."""
             if self._current_run_id:
-                await self.queue_manager.cancel(self._current_run_id)
-                self._current_run_id = None
+                await self._cancel_run(self._current_run_id)
                 
                 main_screen = self.screen
                 if isinstance(main_screen, MainScreen):
-                    main_screen.set_processing(False)
                     await main_screen.add_assistant_message(
                         content="Operation cancelled.",
                         agent_name="System",
@@ -361,7 +381,7 @@ if TEXTUAL_AVAILABLE:
             self, event: QueueScreen.RunCancelled
         ) -> None:
             """Handle run cancellation from queue screen."""
-            await self.queue_manager.cancel(event.run_id)
+            await self._cancel_run(event.run_id)
             self._update_queue_screen()
         
         async def on_queue_screen_run_retried(
@@ -423,6 +443,8 @@ if TEXTUAL_AVAILABLE:
         
         async def _handle_output(self, run_id: str, chunk: str) -> None:
             """Handle streaming output with 100ms throttle."""
+            async with self._submit_lock:
+                pass
             if run_id != self._current_run_id:
                 return
             
@@ -440,6 +462,8 @@ if TEXTUAL_AVAILABLE:
         
         async def _handle_complete(self, run_id: str, run: QueuedRun) -> None:
             """Handle run completion."""
+            async with self._submit_lock:
+                pass
             output_content = run.output_content or self._streaming_content
             
             main_screen = self.screen
@@ -449,7 +473,9 @@ if TEXTUAL_AVAILABLE:
             
             # Store assistant response in session store for history persistence
             if output_content and run.session_id:
-                self._session_store.add_assistant_message(run.session_id, output_content, run_id)
+                session = self._session_store.get_or_create(run.session_id)
+                session.add_assistant_message(output_content)
+                self._session_store.save(session)
             
             # Update metrics
             if run.metrics:
@@ -465,9 +491,12 @@ if TEXTUAL_AVAILABLE:
         
         async def _handle_error(self, run_id: str, error: Exception) -> None:
             """Handle run error."""
+            async with self._submit_lock:
+                pass
             main_screen = self.screen
             if isinstance(main_screen, MainScreen):
-                await main_screen.complete_streaming(run_id, f"Error: {error}")
+                from praisonaiagents.secrets import redact_outbound
+                await main_screen.complete_streaming(run_id, f"Error: {redact_outbound(str(error))}")
                 main_screen.set_processing(False)
             
             if run_id == self._current_run_id:
@@ -549,7 +578,7 @@ Press `:` then type a command:
             """Cancel a run."""
             run_id = args.strip() if args else self._current_run_id
             if run_id:
-                await self.queue_manager.cancel(run_id)
+                await self._cancel_run(run_id)
                 main_screen = self.screen
                 if isinstance(main_screen, MainScreen):
                     await main_screen.add_assistant_message(
@@ -894,10 +923,10 @@ Tip: Ask the agent to "commit the changes with message X".
             """Quit the application."""
             self.exit()
         
-        def action_cancel(self) -> None:
+        async def action_cancel(self) -> None:
             """Cancel current operation."""
             if self._current_run_id and self.queue_manager:
-                asyncio.create_task(self.queue_manager.cancel(self._current_run_id))
+                await self._cancel_run(self._current_run_id)
 
 else:
     class TUIApp:

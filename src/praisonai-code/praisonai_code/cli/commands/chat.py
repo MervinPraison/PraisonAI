@@ -15,6 +15,15 @@ from praisonai_code.cli.utils.env_utils import scopes_no_plugins
 app = typer.Typer(help="Terminal-native interactive chat mode")
 
 
+def _one_of(*choices: str):
+    """Callback for an option that takes one of a few words."""
+    def check(value: Optional[str]) -> Optional[str]:
+        if value is not None and value not in choices:
+            raise typer.BadParameter(f"{value!r} is not one of: {', '.join(choices)}")
+        return value
+    return check
+
+
 def _parse_memory_flag(memory: Optional[str], no_memory: bool) -> Union[bool, str, None]:
     """
     Parse memory CLI flag to value for Agent.
@@ -49,7 +58,7 @@ def _parse_memory_flag(memory: Optional[str], no_memory: bool) -> Union[bool, st
     return memory
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True, context_settings={"allow_interspersed_args": True})
 @scopes_no_plugins
 def chat_main(
     ctx: typer.Context,
@@ -113,6 +122,44 @@ def chat_main(
         is_flag=False,
         flag_value="true",
     ),
+    context_auto_compact: Optional[bool] = typer.Option(
+        None, "--context-auto-compact/--no-context-auto-compact", rich_help_panel="Context",
+        help="Compact the conversation when it nears the limit of the model (default: on)",
+    ),
+    context_strategy: Optional[str] = typer.Option(
+        None, "--context-strategy", rich_help_panel="Context", help="How to compact: smart (default), truncate, sliding_window, summarize, prune_tools",
+        callback=_one_of("smart", "truncate", "sliding_window", "summarize", "prune_tools"),
+    ),
+    context_threshold: Optional[float] = typer.Option(
+        None, "--context-threshold", min=0.0, max=1.0, rich_help_panel="Context",
+        help="Share of the usable budget at which to compact (default: 0.8)",
+    ),
+    context_output_reserve: Optional[int] = typer.Option(
+        None, "--context-output-reserve", min=0, rich_help_panel="Context",
+        help="Tokens to keep free for the answer (default: 8000)",
+    ),
+    context_monitor: Optional[bool] = typer.Option(
+        None, "--context-monitor", rich_help_panel="Context", help="Write a snapshot of the context to a file",
+    ),
+    context_monitor_path: Optional[str] = typer.Option(
+        None, "--context-monitor-path", rich_help_panel="Context", help="Snapshot file (default: ./context.txt)",
+    ),
+    context_monitor_format: Optional[str] = typer.Option(
+        None, "--context-monitor-format", rich_help_panel="Context", help="Snapshot format: human (default) or json",
+        callback=_one_of("human", "json"),
+    ),
+    context_monitor_frequency: Optional[str] = typer.Option(
+        None, "--context-monitor-frequency", rich_help_panel="Context",
+        help="When to write: turn (default), overflow (near the limit) or manual (only /context dump)",
+        callback=_one_of("turn", "overflow", "manual"),
+    ),
+    context_redact: Optional[bool] = typer.Option(
+        None, "--context-redact/--no-context-redact", rich_help_panel="Context",
+        help="Hide keys and passwords in snapshots (default: on)",
+    ),
+    context_show_config: bool = typer.Option(
+        False, "--context-show-config", rich_help_panel="Context", help="Print the context settings and exit",
+    ),
     output: Optional[str] = typer.Option(
         None, "--output", "-o",
         help="Output mode (default: actions). Options: actions, plain, verbose, json, silent",
@@ -157,7 +204,7 @@ def chat_main(
     Examples:
         praisonai chat
         praisonai chat "Hello, how are you?"
-        praisonai chat --model gpt-4o --memory
+        praisonai chat --model gpt-6-luna --memory
         praisonai chat --continue  # Resume last session
         praisonai chat "Summarize this" --file README.md
         praisonai chat "What is 2+2?" --profile
@@ -226,6 +273,26 @@ def chat_main(
         from praisonai_code.llm.env import DEFAULT_FALLBACK_MODEL
         resolved_model = model or DEFAULT_FALLBACK_MODEL
 
+    from praisonai_code.cli.features.context_manager import context_overrides
+    # Called as a plain function (ctx=None), the options hold Typer's defaults, not values.
+    context_options = {} if ctx is None else context_overrides(
+        auto_compact=context_auto_compact,
+        strategy=context_strategy,
+        compact_threshold=context_threshold,
+        output_reserve=context_output_reserve,
+        monitor_enabled=context_monitor,
+        monitor_path=context_monitor_path,
+        monitor_format=context_monitor_format,
+        monitor_frequency=context_monitor_frequency,
+        redact_sensitive=context_redact,
+    )
+    if context_show_config is True:
+        from rich.console import Console
+        from praisonai_code.cli.features.context_manager import ContextManagerHandler, handle_context_command
+        handler = ContextManagerHandler(model=resolved_model, cli_overrides=context_options)
+        handle_context_command(Console(), "config", {}, handler)
+        return
+
     _headless = bool(json_output) or not _sys.stdin.isatty()
 
     # Both single-prompt and interactive modes run in praisonai-code (the TUI is
@@ -266,11 +333,16 @@ def chat_main(
     else:
         os.environ["PRAISON_APPROVAL_MODE"] = "auto"
     
-    # Wire --approval backend via global registry (TUI creates agents internally)
+    # Wire --approval backend via global registry; the TUI gives it to its agent too
+    backend = None
     if approval:
         from praisonai_code.cli.features._approval_bridge import resolve_approval_backend
         try:
-            backend = resolve_approval_backend(approval)
+            backend = resolve_approval_backend(approval, project_dir=workspace)
+            if hasattr(backend, "ready_answers_only"):
+                backend.ready_answers_only = True  # deny instead of waiting on a silent stdin
+            if hasattr(backend, "_events"):
+                backend._events = _sys.stdout  # the TUI captures stdout during a turn
             if backend is not None:
                 from praisonaiagents.approval import get_approval_registry
                 get_approval_registry().set_backend(backend)
@@ -321,6 +393,7 @@ def chat_main(
         debug=debug,
         autonomy_mode=autonomy,
         no_rules=no_rules,
+        approval=backend,
         # --no-acp/--no-lsp were parsed and dropped, so there was no way to
         # turn the ACP/LSP runtimes off from `chat` (`code` already passes
         # these through to the same config).
@@ -336,6 +409,7 @@ def chat_main(
         reflection=reflection,
         planning=planning,
         context=context,
+        context_options=context_options,
         execution=execution,
         caching=caching,
         # --tools/--toolset restrict the interactive session's callable set via
@@ -370,6 +444,7 @@ def _run_profiled_chat(
     toolset: Optional[str] = None,
 ):
     """Run chat with profiling enabled."""
+    from praisonai_code.cli.commands.run import _start_agent
     from praisonai_code.cli.features.cli_profiler import (
         CLIProfileConfig,
         CLIProfiler,
@@ -432,7 +507,7 @@ def _run_profiled_chat(
     failed = False
     profiler.mark_exec_start()
     try:
-        response = agent.start(prompt)
+        response = _start_agent(agent, prompt)
     except Exception as exc:  # noqa: BLE001 - surface any failure via exit code
         typer.echo(f"Error: {exc}", err=True)
         failed = True

@@ -18,17 +18,24 @@ import threading
 import logging
 import warnings
 from praisonaiagents._logging import get_logger
-from ..errors import BudgetExceededError, ToolExecutionError
+from ..errors import BudgetExceededError, ToolExecutionError, is_hook_failure, mark_hook_failure
 from ..llm._helpers import (
-    inject_steering, notify_tool_call, split_at_tool_limit, tool_limit_message, usage_value,
+    inject_steering, notify_tool_call, release_tool_choice, split_at_tool_limit, tool_limit_message, usage_value,
     _DeferredResults, _RequestLimitCancelled, _StreamToolCalls, _capture_tool_turns,
-    _tool_turns_for_response,
+    _put_deferred_result, _tool_turns_for_response,
 )
-from ..llm.error_classifier import is_hook_failure, mark_hook_failure
-from ..llm.model_providers import DEFAULT_MODEL
-from .tool_execution import _active_turn_cancel
+from ..llm.model_providers import DEFAULT_MODEL, is_hosted_only_model, resolve_provider
+from ..utils.turn_limit import (
+    LimitedStream, acall as arun_limited, call as run_limited, request_timeout, run_deadline as _run_deadline, time_left,
+    yield_bound as _yield_bound,
+)
+from .tool_execution import (
+    MEDIA_ATTACHED_NOTE, MEDIA_DROPPED_NOTE, _active_turn_cancel, _checking_tools, _loaded_mcp_class,
+    _offered_first, _permission_rules, _server_name_check,
+)
 from .interrupt import protect_turn
-from .turn_lock import serial_aturn, serial_stream_turn, serial_turn
+from .turn_lock import _turn, awaited, serial_aturn, serial_stream_turn, serial_turn
+from .turn_model import configured_aturn, configured_stream_turn, configured_turn
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
@@ -38,28 +45,48 @@ logger = get_logger(__name__)
 # Sentinel returned by the bounded recovery helper when its policy does not
 # apply, so callers can keep their existing error path unchanged.
 _RECOVERY_NOT_APPLIED = object()
+_STOPPED_TURN = object()  # in place of a reply: the turn ended without one
 
 
 _turns_lock = threading.Lock()
 
-# Per-turn loop guard: ``[agent, LoopGuard | None]`` bound by ``_enter_turn``. Copied
-# into tool worker threads with the context, so each turn has its own counters and
-# overlapping turns on a shared agent never exhaust each other's limits.
+# Per-turn loop state: ``[agent, LoopGuard | None, loop detector window]`` bound by
+# ``_enter_turn``. Copied into tool worker threads with the context, so each turn has its
+# own counters and overlapping turns on a shared agent never exhaust each other's limits.
 _turn_loop_guard = contextvars.ContextVar("praisonai_turn_loop_guard", default=None)
+# ``(agent, window)`` while an autonomous run is in a turn: its iterations share one window.
+_run_loop_window = contextvars.ContextVar("praisonai_run_loop_window", default=None)
+
+# ``(agent, text)``: what chat_with_context() retrieved for the turn it starts.
+_turn_context = contextvars.ContextVar("praisonai_turn_context", default=None)
+
+# ``(agent, max_tokens)``: the agent asks a helper question for itself here (``_ask_helper_model``).
+_helper_request = contextvars.ContextVar("praisonai_helper_request", default=None)
 
 # One list per enclosing ``_record_turns`` block. Copied contexts share the lists.
 _turn_counters = contextvars.ContextVar("praisonai_turn_counters", default=())
 
 
+class _Turns(list):
+    """The counters of each turn. ``handlers`` are the task handlers that started, which have no turn."""
+
+    def __init__(self):
+        super().__init__()
+        self.handlers = []
+
+
 @contextlib.contextmanager
 def _record_turns():
     """Yield a list that receives the counters of each turn started in this block."""
-    turns = []
+    turns = _Turns()
     token = _turn_counters.set((*_turn_counters.get(), turns))
     try:
         yield turns
     finally:
         _turn_counters.reset(token)
+
+
+record_turns = _record_turns  # public name for other PraisonAI packages (G-22); the private name stays
 
 
 def _turn_error(turns, agent):
@@ -68,10 +95,106 @@ def _turn_error(turns, agent):
     ``agent._last_error`` may already belong to an overlapping run. A turn nested
     in another one here, such as an agent used as a tool, is not the caller's result.
     """
-    own = [t for t in turns if t["agent"] is agent and not any(t["outer"] is o for o in turns)]
-    return own[-1]["error"] if own else None
+    turn = _last_turn(turns, agent)
+    return turn and turn["error"]
 
 
+turn_error = _turn_error  # public name for other PraisonAI packages (G-22); the private name stays
+
+
+def _last_turn(turns, agent=None):
+    """The last of ``agent``'s own ``turns`` (see ``_turn_error``), or None. No agent means any."""
+    own = [t for t in turns if agent in (None, t["agent"]) and not any(t["outer"] is o for o in turns)]
+    return own[-1] if own else None
+
+
+def _take_tool_turns(error):
+    """The tool rounds that ``error`` carries, taken once so no outer agent adds them again."""
+    turns = getattr(error, "_praisonai_tool_turns", None)
+    if turns is not None:
+        error._praisonai_tool_turns = None
+    return turns
+
+
+def _emptied(turn, reply):
+    """Whether ``reply`` is an answer that the guardrail of its ``turn`` emptied, not missing output."""
+    return bool(turn and turn["emptied"]) and reply == ""
+
+
+def _cut_by_limit(turns, agent, outcome):
+    """Whether its time limit, not an answer or a cancel, ended ``agent``'s last turn.
+
+    ``outcome`` is the reply or the error. The OpenAI-native route raises; LiteLLM
+    replies with a notice. A turn that answered just in time keeps its answer,
+    also one that its guardrail emptied.
+    """
+    turn = _last_turn(turns, agent)
+    return bool(turn and turn["timed_out"]) and (
+        isinstance(outcome, InterruptedError) or not (outcome or _emptied(turn, outcome))
+        or turn["notice"] is not None)
+
+
+def _raise_if_cut(turns, agent, reply):
+    """Return ``reply``, or raise ``InterruptedError`` if a limit or a cancel cut ``agent``'s turn."""
+    turn = _last_turn(turns, agent)
+    notice = turn and turn["notice"]
+    if notice or _cut_by_limit(turns, agent, reply):
+        raise InterruptedError(notice or str(reply or "Task interrupted: timeout"))
+    return reply
+
+
+def _chat_or_raise_if_cut(agent, *args, _method="chat", **kwargs):
+    """``agent.chat(...)``, but a turn cut by its time limit or a cancel raises on every route."""
+    with _record_turns() as turns:
+        return _raise_if_cut(turns, agent, getattr(agent, _method)(*args, **kwargs))
+
+
+async def _achat_or_raise_if_cut(agent, *args, _method="achat", **kwargs):
+    """Async twin of :func:`_chat_or_raise_if_cut`."""
+    with _record_turns() as turns:
+        return _raise_if_cut(turns, agent, await getattr(agent, _method)(*args, **kwargs))
+
+
+# Public names for other PraisonAI packages (G-22); the private names stay.
+raise_if_cut, chat_or_raise_if_cut, achat_or_raise_if_cut = (
+    _raise_if_cut, _chat_or_raise_if_cut, _achat_or_raise_if_cut)
+
+
+def _raise_if_failed(turns, agent, reply):
+    """Return ``reply``, or raise why ``agent``'s turn has none: its model call failed or it was cut."""
+    reply = _raise_if_cut(turns, agent, reply)
+    from .autonomy import AutonomyResult
+
+    # An adapter may use completion_reason for its own application data.
+    reason = reply.completion_reason if isinstance(reply, AutonomyResult) else None
+    if reason in ("timeout", "interrupted"):
+        raise InterruptedError(reply.output)
+    if reason == "error":
+        raise _turn_error(turns, agent) or RuntimeError(reply.error)
+    if reply is None and (error := _turn_error(turns, agent)) is not None:
+        raise error
+    return reply
+
+
+def _chat_or_raise(agent, *args, _method="chat", **kwargs):
+    """``agent.chat(...)`` for callers that report success: a failed or cut turn raises.
+
+    ``None`` without an error, such as a turn that a hook blocked, is returned. An
+    autonomous run reports such a turn as an error, so that raises.
+    """
+    with _record_turns() as turns:
+        return _raise_if_failed(turns, agent, getattr(agent, _method)(*args, **kwargs))
+
+
+async def _achat_or_raise(agent, *args, _method="achat", **kwargs):
+    """Async twin of :func:`_chat_or_raise`."""
+    with _record_turns() as turns:
+        method = getattr(agent, _method) if isinstance(_method, str) else _method
+        return _raise_if_failed(turns, agent, await method(*args, **kwargs))
+
+
+# Agent whose streamed turn has already sent BEFORE_AGENT, set for the chat() fallback of that turn.
+_stream_sent_before_agent = contextvars.ContextVar("praisonai_stream_sent_before_agent", default=None)
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
@@ -119,7 +242,7 @@ async def _abackoff(agent, seconds, cancel_token):
         cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()))
 
 
-def _uses_builtin_llm_request_limits(llm, *, asynchronous):
+def _uses_builtin_llm_request_limits(llm, *, asynchronous, entry="get_response"):
     """Check whether dispatch and the underlying request path honor per-request limits."""
     from ..llm.llm import LLM
 
@@ -132,7 +255,7 @@ def _uses_builtin_llm_request_limits(llm, *, asynchronous):
          "_call_responses_api_async", "_call_responses_api_async_impl",
          "_stream_responses_api_async", "_stream_responses_api_async_impl")
         if asynchronous
-        else ("get_response", "_completion_with_retry", "_call_with_retry",
+        else (entry, "_completion_with_retry", "_call_with_retry",
               "_call_responses_api", "_call_responses_api_impl",
               "_stream_responses_api", "_stream_responses_api_impl",
               "_stream_responses_api_events", "_responses_stream_events")
@@ -146,25 +269,200 @@ def _check_chat_cancelled(cancel_token):
         raise InterruptedError(f"Agent chat cancelled: {reason}")
 
 
-def _yield_bound(bind, stream):
-    """Yield from ``stream``, entering ``bind()`` around each step and leaving it before the yield.
-
-    A consumer may drive each step in another context or between steps of another stream,
-    so a generator cannot keep context variables set while it is paused.
-    """
+def _run_in_turn(agent, cancel_token, fn, *args, **kwargs):
+    """Run a streamed turn's tool with that turn's token and deadline (a generator cannot keep them set)."""
+    if cancel_token is None:
+        return fn(*args, **kwargs)
+    turn = _active_turn_cancel.set((agent, cancel_token))
+    deadline = getattr(cancel_token, "deadline", None)
+    limit = _run_deadline.set(_run_deadline.get() if deadline is None else deadline)
     try:
-        while True:
-            with bind():
-                try:
-                    chunk = next(stream)
-                except StopIteration as stop:
-                    return stop.value
-            yield chunk
+        return fn(*args, **kwargs)
     finally:
-        close = getattr(stream, "close", None)
-        if callable(close):
-            with bind():
-                close()
+        _run_deadline.reset(limit)
+        _active_turn_cancel.reset(turn)
+
+
+def _custom_stream_in_turn(start, cancel_token):
+    """Yield from the stream a custom LLM's ``start()`` returns; end with a notice once the turn must stop.
+
+    A silent backend cannot hold the turn: a reader thread waits for it. All its steps share
+    one context, so it may keep context variables set from one chunk to the next.
+    """
+    context, end, stream = contextvars.copy_context(), object(), None
+
+    def step(turn):
+        nonlocal stream
+        _turn.set(turn)  # each step may be another one
+        if stream is None:
+            stream = iter(start())
+        return next(stream, end)
+
+    def read():
+        try:
+            while (chunk := advance()) is not end:
+                yield chunk
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                context.run(close)
+
+    with contextlib.closing(LimitedStream(partial(_check_chat_cancelled, cancel_token), read())) as chunks:
+        try:
+            while True:
+                # The turn waits for this step: agents it calls must see that, or they could wait for each other.
+                advance = awaited(partial(context.run, step, _turn.get()))
+                chunk = next(chunks, end)
+                if chunk is end:
+                    return
+                yield chunk
+        except InterruptedError:
+            if not cancel_token.is_set():
+                raise
+            yield _stop_notice(cancel_token)
+
+
+def _stop_notice(cancel_token):
+    """What a custom LLM's turn answers once it was stopped, as LiteLLM's does."""
+    return f"Task interrupted: {getattr(cancel_token, 'reason', None) or 'user'}"
+
+
+def _ask_custom_llm(llm, llm_kwargs, cancel_token):
+    """``llm.get_response()``; the wait for a backend of the user's own ends with the turn."""
+    if cancel_token is None or _uses_builtin_llm_request_limits(llm, asynchronous=False):
+        return llm.get_response(**llm_kwargs)  # LLM's own requests end with the turn
+    try:
+        return run_limited(partial(_check_chat_cancelled, cancel_token),
+                           awaited(partial(llm.get_response, **llm_kwargs)))
+    except InterruptedError:
+        if not cancel_token.is_set():
+            raise
+        return _stop_notice(cancel_token)
+
+
+async def _aask_custom_llm(llm, llm_kwargs, cancel_token):
+    """Async twin of :func:`_ask_custom_llm`; a stopped ``get_response_async()`` is cancelled."""
+    if cancel_token is None or _uses_builtin_llm_request_limits(llm, asynchronous=True):
+        return await llm.get_response_async(**llm_kwargs)
+
+    async def ask():
+        return await llm.get_response_async(**llm_kwargs)
+
+    try:
+        return await arun_limited(partial(_check_chat_cancelled, cancel_token), awaited(ask()))
+    except InterruptedError:
+        if not cancel_token.is_set():
+            raise
+        return _stop_notice(cancel_token)
+
+
+# Cancel token of the request being sent in this context, for ``_obey_turn``.
+_sending_for = contextvars.ContextVar("praisonai_sending_for", default=None)
+
+
+def _obey_turn(client):
+    """Let the SDK ``client`` start no further attempt once the turn that sends it is over.
+
+    The SDK has no public hook for this. Without it, a request left behind still
+    ends by its timeout, after the SDK's own retries.
+    """
+    client = getattr(client, "_sdk", lambda: client)()  # the fast client sends these through the SDK's
+    prepare = getattr(client, "_prepare_options", None)
+    if not hasattr(type(client), "_prepare_options") or getattr(prepare, "obeys_turn", False):
+        return  # a stand-in for the SDK, or done before
+
+    def prepare_in_turn(options):
+        token = _sending_for.get()
+        if token is not None:
+            _check_chat_cancelled(token)
+            if getattr(token, "_observed", False) is True:  # an abandoned worker: its turn has returned
+                raise InterruptedError("Agent chat cancelled: the turn is over")
+        return prepare(options)
+
+    prepare_in_turn.obeys_turn = True
+    client._prepare_options = prepare_in_turn
+
+
+def _send_natively(client, create, cancel_token, params):
+    """Call ``create`` of the sync ``client``; its request, SDK retries and reads end with the turn."""
+    from ..llm.openai_client import _drop_private_keys
+    _drop_private_keys(params)
+    if cancel_token is None:
+        return create(**params)
+    check = partial(_check_chat_cancelled, cancel_token)
+    _obey_turn(client)
+    left = time_left(cancel_token)
+    if left is not None:
+        params = {**params, "timeout": request_timeout(
+            params.get("timeout", getattr(client, "timeout", None)), left)}
+    sending = _sending_for.set(cancel_token)
+    try:
+        result = run_limited(check, create, **params)
+    finally:
+        _sending_for.reset(sending)
+    return LimitedStream(check, result) if params.get("stream") else result
+
+
+async def _asend_natively(create, cancel_token, params):
+    """Async twin of :func:`_send_natively`; cancelling closes the connection."""
+    from ..llm.openai_client import _drop_private_keys
+    _drop_private_keys(params)
+    if cancel_token is None:
+        return await create(**params)
+    check = partial(_check_chat_cancelled, cancel_token)
+    result = await arun_limited(check, create(**params))
+    return LimitedStream(check, result) if params.get("stream") else result
+
+
+def _stopped_unanswered(cancel_token):
+    """Whether the turn bound here was stopped before it had an approved answer.
+
+    An answer kept although the turn was stopped while it was checked is a completed run.
+    """
+    if cancel_token is None or not cancel_token.was_cancelled():
+        return False
+    turn = _active_turn_cancel.get()
+    return not (turn and len(turn) > 2 and turn[2]["answered"])
+
+
+def _acquire_slot(limiter, cancel_token):
+    """Wait for a slot of the agent's rate limiter, if it has one, but not longer than the turn."""
+    if limiter is None:
+        return
+    if cancel_token is None:
+        return limiter.acquire()
+    run_limited(partial(_check_chat_cancelled, cancel_token), limiter.acquire)
+
+
+async def _aacquire_slot(limiter, cancel_token, *, on_thread=False):
+    """Async twin of :func:`_acquire_slot`. ``on_thread``: use the limiter's synchronous wait."""
+    if limiter is None:
+        return
+    wait = asyncio.to_thread(limiter.acquire) if on_thread else limiter.acquire_async()
+    if cancel_token is None:
+        return await wait
+    await arun_limited(partial(_check_chat_cancelled, cancel_token), wait)
+
+
+# The agent that sends its request again after a failure, on the OpenAI client.
+_retrying_agent = contextvars.ContextVar("praisonai_retrying_agent", default=None)
+
+
+@contextlib.contextmanager
+def _retrying(agent):
+    token = _retrying_agent.set(agent)
+    try:
+        yield
+    finally:
+        _retrying_agent.reset(token)
+
+
+def _note_stopped_turn(agent, cancel_token):
+    """Keep why the turn stopped, if one of its checks saw it cancelled or out of time."""
+    if getattr(cancel_token, "timed_out", False):
+        agent._last_stop_reason = "timeout"
+    elif getattr(cancel_token, "_observed", False):
+        agent._last_stop_reason = "cancelled"
 
 
 def _enter_turn(agent, cancel):
@@ -172,11 +470,18 @@ def _enter_turn(agent, cancel):
     with _turns_lock:
         agent._turns_in_flight = getattr(agent, "_turns_in_flight", 0) + 1
     outer = _active_turn_cancel.get()
-    counters = {"tools": 0, "error": None, "agent": agent,
+    deadline = getattr(cancel, "deadline", None)
+    limit = _run_deadline.set(deadline) if isinstance(deadline, (int, float)) else None
+    counters = {"tools": 0, "given": (),  # tools started, and the turn's own ``tools=`` once one did
+                "error": None, "timed_out": False, "emptied": False,
+                "answered": False,  # an answer of the model was approved
+                "notice": None,  # LiteLLM's reply for a stopped turn, once it gave one
+                "agent": agent,
                 "outer": outer[2] if outer and len(outer) > 2 else None}
     for turns in _turn_counters.get():
         turns.append(counters)
-    return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set([agent, None])
+    slot = [agent, None, _new_loop_window(agent)]
+    return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set(slot), limit
 
 
 def _exit_turn(agent, ctx_token):
@@ -185,8 +490,14 @@ def _exit_turn(agent, ctx_token):
         return
     with _turns_lock:
         agent._turns_in_flight = max(getattr(agent, "_turns_in_flight", 1) - 1, 0)
-    cancel_token, guard_token = ctx_token
-    for var, token in ((_active_turn_cancel, cancel_token), (_turn_loop_guard, guard_token)):
+    turn = _active_turn_cancel.get()
+    if turn and len(turn) > 2:
+        turn[2]["timed_out"] = bool(getattr(turn[1], "timed_out", False))
+    cancel_token, guard_token, limit = ctx_token
+    bound = [(_active_turn_cancel, cancel_token), (_turn_loop_guard, guard_token)]
+    if limit is not None:
+        bound.append((_run_deadline, limit))
+    for var, token in bound:
         try:
             var.reset(token)
         except (ValueError, LookupError):
@@ -204,6 +515,28 @@ def _current_turn_loop_guard(agent):
             from ..escalation.loop_guard import LoopGuard
             slot[1] = LoopGuard(agent._loop_guard.config)
         return slot[1]
+
+
+def _new_loop_window(agent):
+    """The loop detector window for a new turn: ``agent``'s autonomous run's, else an empty one."""
+    run = _run_loop_window.get()
+    return run[1] if run is not None and run[0] is agent else []
+
+
+def _current_turn_loop_window(agent):
+    """This turn's loop detector window, or ``None`` when not inside one of ``agent``'s turns."""
+    slot = _turn_loop_guard.get()
+    return slot[2] if slot is not None and slot[0] is agent else None
+
+
+@contextlib.contextmanager
+def _loop_window_scope(agent, window):
+    """Let every turn of ``agent`` started in this block share the loop detector ``window``."""
+    token = _run_loop_window.set((agent, window))
+    try:
+        yield
+    finally:
+        _run_loop_window.reset(token)
 
 
 def _redacted(exc):
@@ -252,14 +585,9 @@ def _sleep_unless_cancelled(seconds: float, cancel_token: Any = None, step: floa
         time.sleep(min(step, remaining))
 
 
-# ``time.monotonic()`` deadline for turns started in this context, set by
-# ``run_autonomous(timeout_seconds=...)`` so a single long turn cannot overrun it.
-_run_deadline = contextvars.ContextVar("praisonai_run_deadline", default=None)
-
-
 @contextlib.contextmanager
 def _deadline_scope(seconds):
-    """Bound every turn started in this block to ``seconds`` from now (no-op when falsy)."""
+    """Bound every turn and tool started in this block to ``seconds`` from now (no-op when falsy)."""
     if not seconds:
         yield
         return
@@ -285,6 +613,7 @@ def _stop_scope(stop=None):
     owned = stop is None
     if owned:
         stop = threading.Event()
+        stop.ends_with_scope = True  # background work does not end with it: leave_turn()
     token = _run_stops.set(_run_stops.get() + (stop,))
     try:
         yield stop
@@ -292,6 +621,23 @@ def _stop_scope(stop=None):
         if owned:
             stop.set()
         _run_stops.reset(token)
+
+
+stop_scope = _stop_scope  # public name for other PraisonAI packages (G-22); the private name stays
+
+
+def _run_is_over():
+    """Whether the work around this context, not just one of its turns, was stopped or ran out of time."""
+    return time_left() == 0 or any(stop.is_set() for stop in _run_stops.get())
+
+
+def _start_handler(handler, context):
+    """Call a task's handler and record that it started, or raise if the run is over."""
+    for turns in _turn_counters.get():
+        turns.handlers.append(handler)
+    if _run_is_over():  # look after the record: whoever ends the run reads it after that
+        raise InterruptedError("Task handler not started: the run is over")
+    return handler(context)
 
 
 class _TurnCancelToken:
@@ -311,34 +657,54 @@ class _TurnCancelToken:
         self._source = source
         self._observed = False
         self._turn_id = turn_id
-        self._deadline = deadline
+        outer = getattr(source, "deadline", None)
+        if isinstance(outer, (int, float)):
+            deadline = outer if deadline is None else min(deadline, outer)
+        self.deadline = deadline
         self._stops = _run_stops.get()
         self.timed_out = False
-        self.stopped = False
+        self._reason = None
+
+    def _observe(self, reason, timed_out=False) -> None:
+        """Keep what stopped the turn first: a cancel stays one when its time runs out too."""
+        with _turns_lock:
+            if not self._observed:
+                self._reason, self.timed_out, self._observed = reason, timed_out, True
 
     def is_set(self) -> bool:
-        if self._deadline is not None and time.monotonic() >= self._deadline:
-            self.timed_out = self._observed = True
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self._observe("timeout", timed_out=True)
             return True
         if any(stop.is_set() for stop in self._stops):
-            self.stopped = self._observed = True
+            reasons = (getattr(s, "reason", None) for s in self._stops if s.is_set())
+            self._observe(next(filter(None, reasons), "run abandoned by caller"))
             return True
         turn_checker = getattr(self._source, "_turn_is_cancelled", None)
         if self._turn_id is not None and callable(turn_checker):
             is_set = bool(turn_checker(self._turn_id))
         else:
             is_set = bool(getattr(self._source, "is_set", lambda: False)())
-        self._observed = self._observed or is_set
+        if is_set:
+            self._observe(getattr(self._source, "reason", None), getattr(self._source, "timed_out", False) is True)
         return is_set
 
     @property
     def reason(self):
-        if self.timed_out:
+        if self._observed:
+            return self._reason
+        if self.deadline is not None and time.monotonic() >= self.deadline:
             return "timeout"
-        if self.stopped:
-            reasons = (getattr(s, "reason", None) for s in self._stops if s.is_set())
-            return next(filter(None, reasons), "run abandoned by caller")
         return getattr(self._source, "reason", None)
+
+    @property
+    def counts_cut_request(self) -> bool:
+        """Whether a request cut by the end of the turn may still be answered, to count its cost."""
+        return any(getattr(stop, "counts_cut_request", False) for stop in self._stops)
+
+    @property
+    def notice(self) -> Optional[str]:
+        """What LiteLLM replies for this turn once it is stopped, else None."""
+        return f"Task interrupted: {self._reason or 'user'}" if self._observed else None
 
     def check(self) -> None:
         if self.is_set():
@@ -363,6 +729,7 @@ class ChatMixin:
     # The exception behind the last turn that returned None (G-02); reset to
     # None at the start of every chat()/achat() turn.
     _last_error = None
+    _warned_no_stream_reflection = False
 
     @staticmethod
     def _reflection_parse_kwargs(model: Any, temperature: Optional[float]) -> Dict[str, Any]:
@@ -404,6 +771,7 @@ class ChatMixin:
         kept on ``agent._last_error`` and a FutureWarning names the change, so
         callers can detect the failure today. Raising instead is a 2.0 decision.
         """
+        self._call_on_error(exc)  # first: a callback that uses the agent again resets _last_error
         self._last_error = exc
         turn = _active_turn_cancel.get()
         if turn and turn[0] is self and len(turn) > 2:
@@ -425,6 +793,39 @@ class ChatMixin:
         except FutureWarning:
             pass
         return True
+
+    def _call_on_error(self, exc):
+        """Tell the ``on_error`` callback, if set, that a turn has failed. A fault in it is only logged.
+
+        Called once per failed turn on every route, sync also from async code, where the turn
+        returns None or raises; not per request, which may be retried. It gets an ``LLMError``
+        with the error category, and the provider's error as its cause.
+        """
+        callback = getattr(self, "on_error", None)
+        # A budget stop, a cancel or a tool's own error is no failed model call.
+        if not callback or isinstance(exc, (BudgetExceededError, InterruptedError, ToolExecutionError)):
+            return
+        # The callback may ask the agent again: that turn must not replace what is known of this one.
+        kept = {name: getattr(self, name, None) for name in ("_last_stop_reason", "_last_error")}
+        try:
+            from ..errors import LLMError
+            from ..llm.error_classifier import classify_llm_error, is_shutdown_error
+            if is_shutdown_error(exc):
+                return
+            error = exc
+            if not isinstance(exc, LLMError) or "error_category" not in exc.context:
+                model = self.llm if isinstance(self.llm, str) else "unknown"
+                found = classify_llm_error(exc, provider="", model=model)
+                if not isinstance(exc, LLMError):
+                    error = LLMError(str(exc), model_name=model, agent_id=self.name, is_retryable=found.is_retryable)
+                    error.__cause__ = exc
+                error.context.update(error_category=found.error_category, user_message=found.user_message)
+            callback(error)
+        except Exception as hook_error:
+            logger.debug(f"Error in on_error hook: {hook_error}")
+        finally:
+            for name, value in kept.items():
+                setattr(self, name, value)
 
     def _on_error_input(self, exc):
         """Build the terminal event for a failed turn with ON_ERROR observers."""
@@ -526,6 +927,19 @@ class ChatMixin:
             latency_ms=latency_ms if latency_ms is not None else (time.time() - start_time) * 1000,
         )
 
+    def _refused_stream_text(self, prompt, text, start_time):
+        """Send AFTER_AGENT for a stream that a BEFORE_LLM hook refused and return the text to show.
+
+        Nothing is stored: a refused prompt stays out of the history and the memory.
+        """
+        from ..hooks import HookEvent
+        tools_used = self._drain_turn_tools()
+        if self._hook_runner.registry.has_hooks(HookEvent.AFTER_AGENT):
+            data = self._build_after_agent_input(prompt, text, start_time, tools_used)
+            results = self._hook_runner.execute_sync(HookEvent.AFTER_AGENT, data)
+            text = self._apply_after_agent_results(text, data, results, update_history=False)
+        return text
+
     def _finish_stream_turn(self, prompt, response_text, start_time):
         """Run the after-turn pipeline for a completed streamed turn.
 
@@ -574,6 +988,20 @@ class ChatMixin:
             return _TurnCancelToken(source, deadline=deadline)
         return _TurnCancelToken(source, turn_id=begin_turn(), deadline=deadline)
 
+    @contextlib.contextmanager
+    def _backend_turn(self, cancel_token):
+        """A turn of a managed backend, with its cancel token. A stop during the run is this turn's."""
+        self._last_stop_reason = "completed"
+        cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
+        turn_token = self._turn_cancel_token(cancel, explicit=cancel_token is not None)
+        try:
+            _check_chat_cancelled(turn_token)
+            yield turn_token
+        finally:
+            if turn_token is not None:
+                _note_stopped_turn(self, turn_token)
+                turn_token.close()
+
     _notify_tool_call = staticmethod(notify_tool_call)
 
     def _durable_sync_tool_executor(self, execute_tool_fn):
@@ -596,19 +1024,31 @@ class ChatMixin:
             return execute
         return execute_tool_fn
 
+    def _memory_recall_config(self) -> Any:
+        """The config for turn-start recall; a store passed as ``memory=`` gets the defaults and its own user.
+
+        A store that names no user is not recalled from: nothing tells whose records it holds.
+        """
+        config = getattr(self, "_memory_config", None)
+        memory = getattr(self, "_memory_instance", None)
+        if config is None and memory is not None and getattr(self, "memory", None) is memory:
+            user_id = getattr(memory, "_default_user_id", None)
+            if user_id:
+                from ..config.feature_configs import MemoryConfig
+                return MemoryConfig(user_id=user_id)
+        return config
+
     def _memory_prefetch_scope(self) -> Dict[str, Any]:
         """Return explicit identity filters for a shared memory backend."""
-        config = getattr(self, "_memory_config", None)
-        scope: Dict[str, Any] = {}
-        from ..memory.scope import get_memory_user_id
+        config = getattr(self, "_memory_config", None) or self._memory_recall_config()
+        from ..memory.scope import get_memory_user_id, get_store_scope
 
         user_id = get_memory_user_id(config)
+        scope = {"user_id": user_id} if user_id else get_store_scope(getattr(self, "_memory_instance", None))
         session_id = getattr(config, "session_id", None)
-        if user_id:
-            scope["user_id"] = user_id
         if session_id:
             scope["session_id"] = session_id
-            scope["metadata_filter"] = {"session_id": session_id}
+            scope["metadata_filter"] = {**scope.get("metadata_filter", {}), "session_id": session_id}
         return scope
 
     @staticmethod
@@ -754,7 +1194,7 @@ class ChatMixin:
         """Best-effort synchronous turn-start retrieval."""
         if not self.use_system_prompt:
             return ""
-        config = getattr(self, "_memory_config", None)
+        config = self._memory_recall_config()
         memory = getattr(self, "_memory_instance", None)
         if not self._memory_prefetch_enabled(config, memory):
             return ""
@@ -784,6 +1224,36 @@ class ChatMixin:
             logger.debug("Memory prefetch failed; continuing without recalled context: %s", exc)
             return ""
 
+    def _take_turn_context(self) -> Optional[str]:
+        """The text that chat_with_context() gave this turn. Only the turn it started gets it,
+        not one that a hook, a guardrail or a tool starts inside it."""
+        given = _turn_context.get()
+        if given is None or given[0] is not self:
+            return None
+        _turn_context.set(None)
+        return given[1]
+
+    def _with_context_block(self, llm_prompt: Any, context: Optional[str]) -> Any:
+        """Return ``llm_prompt`` plus ``context`` in the configured template. Neither is stored."""
+        if not context:
+            return llm_prompt
+        config = self._retrieval_config
+        template = (config.context_template if config is not None else "") or (
+            "<retrieved_context>\n{context}\n</retrieved_context>"
+        )
+        try:
+            block = template.format(context=context)
+        except (KeyError, IndexError, ValueError):  # other braces in it, such as JSON
+            block = template.replace("{context}", context)
+        if not isinstance(llm_prompt, list):
+            return f"{llm_prompt}\n\n{block}"
+        parts = list(llm_prompt)
+        for i in range(len(parts) - 1, -1, -1):
+            if isinstance(parts[i], dict) and parts[i].get("type") == "text":
+                parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
+                return parts
+        return [*parts, {"type": "text", "text": block}]
+
     def _add_knowledge_context(self, prompt: Any, llm_prompt: Any, *, force: bool = False, skip: bool = False) -> Any:
         """Return ``llm_prompt`` plus the knowledge the retrieval policy asks for.
 
@@ -804,29 +1274,13 @@ class ChatMixin:
         if not wanted or not self.knowledge:
             return llm_prompt
         context, _ = self._get_knowledge_context(query, use_rag=True)
-        if not context:
-            return llm_prompt
-        template = (config.context_template if config is not None else "") or (
-            "<retrieved_context>\n{context}\n</retrieved_context>"
-        )
-        try:
-            block = template.format(context=context)
-        except (KeyError, IndexError, ValueError):  # other braces in it, such as JSON
-            block = template.replace("{context}", context)
-        if not isinstance(llm_prompt, list):
-            return f"{llm_prompt}\n\n{block}"
-        parts = list(llm_prompt)
-        for i in range(len(parts) - 1, -1, -1):
-            if isinstance(parts[i], dict) and parts[i].get("type") == "text":
-                parts[i] = dict(parts[i], text=f"{parts[i].get('text', '')}\n\n{block}")
-                return parts
-        return [*parts, {"type": "text", "text": block}]
+        return self._with_context_block(llm_prompt, context)
 
     async def _aprefetch_memory(self, prompt: Any) -> str:
         """Best-effort asynchronous turn-start retrieval."""
         if not self.use_system_prompt:
             return ""
-        config = getattr(self, "_memory_config", None)
+        config = self._memory_recall_config()
         memory = getattr(self, "_memory_instance", None)
         if not self._memory_prefetch_enabled(config, memory):
             return ""
@@ -839,10 +1293,12 @@ class ChatMixin:
             budget = max(0, int(getattr(config, "prefetch_token_budget", 512)))
             if not limit or not budget:
                 return ""
+            # asearch_memory() adds the ids of the agent's own config itself.
+            scope = {} if getattr(self, "_memory_config", None) else self._memory_prefetch_scope()
             results: List[Any] = []
             for term in self._memory_prefetch_search_queries(query):
                 batch = await self.asearch_memory(
-                    term, memory_type="long_term", limit=limit
+                    term, memory_type="long_term", limit=limit, **scope
                 )
                 if batch:
                     results = list(batch)
@@ -1144,8 +1600,11 @@ class ChatMixin:
         # Use provided tools or fall back to self.tools
         tools_to_use = tools if tools is not None else self.tools
         if tools_to_use:
+            from ..tools.schema import _is_tool_available
             tool_names = []
             for tool in tools_to_use:
+                if not _is_tool_available(tool, getattr(self, "_declared_tool", None)):
+                    continue
                 try:
                     if callable(tool) and hasattr(tool, '__name__'):
                         tool_names.append(tool.__name__)
@@ -1168,7 +1627,8 @@ class ChatMixin:
             
             # Prune permission-denied tool names so the advertised surface in the
             # system prompt matches the function schema (and execution-time rules).
-            tool_names = [n for n in tool_names if self._tool_name_allowed(n)]
+            allowed = self._allowed_tool_names(tool_names)
+            tool_names = [n for n in tool_names if n in allowed]
 
             if tool_names:
                 system_prompt += f"\n\nYou have access to the following tools: {', '.join(tool_names)}. Use these tools when appropriate to help complete your tasks. Always use tools when they can help provide accurate information or perform actions."
@@ -1411,59 +1871,106 @@ class ChatMixin:
                         ),
                     })
             normalized["tool_calls"] = serializable
+        elif normalized.get("content") == MEDIA_ATTACHED_NOTE:
+            normalized["content"] = MEDIA_DROPPED_NOTE
         return normalized
 
-    def _commit_assistant_reply(self, reply, persist=True, tool_turns=None, deferred=None):
+    def _rollback_unanswered_prompt(self, *, stream_stored=False, cancelled=False):
+        """Keep an already saved prompt so a same-text retry will not write it twice."""
+        if not cancelled and (stream_stored or self._db is not None):
+            return
+        from .memory_mixin import _active_turn_owned
+        owned = _active_turn_owned.get()
+        if owned and owned[-1].get("role") == "user":
+            self._remove_unanswered_prompt(owned[-1])
+
+    def _stage_prompt(self, content, stored, prompt):
+        """Make the prompt visible to handoffs now, but save it with the approved reply."""
+        staging = not stored and self._db is None and self._session_store is not None
+        message = self._add_to_chat_history_if_not_duplicate("user", content, prompt, staging=staging)
+        if message and not stored:  # a retried stream may have stored it already
+            if staging:
+                return partial(self._commit_assistant_reply, session_prompt=(message, time.time()))
+            self._persist_message("user", content)
+        return self._commit_assistant_reply
+
+    async def _astage_prompt(self, content, prompt):
+        """Keep DB callbacks in run order, including native async adapters."""
+        staging = self._db is None and self._session_store is not None
+        message = self._add_to_chat_history_if_not_duplicate("user", content, prompt, staging=staging)
+        if message:
+            if staging:
+                return partial(self._acommit_assistant_reply, session_prompt=(message, time.time()))
+            await self._apersist_message("user", content)
+        return self._acommit_assistant_reply
+
+    def _commit_assistant_reply(self, reply, persist=True, tool_turns=None, deferred=None, session_prompt=None):
         """Record the *approved* assistant reply in chat history (and the DB).
 
         Called only after guardrail validation so a rejected answer never
         reaches history, the session store or the next turn's context.
         ``deferred`` holds the deferred tool results that came before their calls.
+        The reply ``_STOPPED_TURN`` records ``tool_turns`` only.
         """
-        for turn in tool_turns or ():
-            normalized = self._normalize_tool_turn(turn)
-            self._append_to_chat_history(normalized)
-            if persist:
-                self._persist_message(
-                    normalized["role"],
-                    normalized.get("content") or "",
-                    tool_calls=normalized.get("tool_calls"),
-                    tool_call_id=normalized.get("tool_call_id"),
-                )
+        text = self._assistant_reply_text(reply)
+        if session_prompt is not None:
+            prompt, staged_at = session_prompt
+            outcome = self._turn_outcome()
+            missing = not text.strip() and not _emptied(outcome, text)
+            if not tool_turns and (outcome.get("notice") or missing):
+                self._remove_unanswered_prompt(prompt)
+                return
+        turns = [self._normalize_tool_turn(turn) for turn in tool_turns or ()]
+        self._append_to_chat_history(*turns)
         if deferred is not None:
             deferred.release()
-        text = self._assistant_reply_text(reply)
-        self._append_to_chat_history({"role": "assistant", "content": text})
-        if persist:
+        if reply is not _STOPPED_TURN:
+            turns.append({"role": "assistant", "content": text})
+            self._append_to_chat_history(turns[-1])
+        if session_prompt is not None:
+            # Write the approved exchange together, including a no-tool reflection reply.
+            staged = {**prompt, "_staged_at": staged_at}
+            self._persist_messages([staged, *turns])
+            return
+        if not persist:
+            return
+        if tool_turns:
+            self._persist_messages(turns)
+        else:
             self._persist_message("assistant", text)
 
-    async def _acommit_assistant_messages(self, reply, persist, tool_turns=()):
-        for turn in tool_turns:
-            normalized = self._normalize_tool_turn(turn)
-            self._append_to_chat_history(normalized)
+    async def _acommit_assistant_messages(self, reply, persist, tool_turns=(), deferred=None):
+        turns = [self._normalize_tool_turn(turn) for turn in tool_turns]
+        self._append_to_chat_history(*turns)  # at once: a deferred result must not come between them
+        if deferred is not None:
+            deferred.release()
+        for turn in turns:
             await self._apersist_message(
-                normalized["role"],
-                normalized.get("content") or "",
-                tool_calls=normalized.get("tool_calls"),
-                tool_call_id=normalized.get("tool_call_id"),
+                turn["role"],
+                turn.get("content") or "",
+                tool_calls=turn.get("tool_calls"),
+                tool_call_id=turn.get("tool_call_id"),
             )
+        if reply is _STOPPED_TURN:
+            return
         text = self._assistant_reply_text(reply)
         self._append_to_chat_history({"role": "assistant", "content": text})
         if persist:
             await self._apersist_message("assistant", text)
 
-    async def _acommit_assistant_reply(self, reply, persist=True, tool_turns=None):
+    async def _acommit_assistant_reply(self, reply, persist=True, tool_turns=None, session_prompt=None, deferred=None):
         """Async twin of :meth:`_commit_assistant_reply` (DB write off-loop)."""
-        if tool_turns:
-            # A cancelled caller must not leave a tool call without its result.
+        if tool_turns or session_prompt is not None:
+            # Finish the exchange even if the caller cancels during the write.
             if persist and self._db is not None and any(
                 self._async_db_hook(name)
                 for name in ("on_assistant_message", "on_tool_message", "on_agent_message")
             ):
-                commit = self._acommit_assistant_messages(reply, persist, tool_turns)
+                commit = self._acommit_assistant_messages(reply, persist, tool_turns or (), deferred)
             else:
                 commit = asyncio.to_thread(
                     self._commit_assistant_reply, reply, persist=persist, tool_turns=tool_turns,
+                    deferred=deferred, session_prompt=session_prompt,
                 )
             pending = asyncio.create_task(commit)
             try:
@@ -1621,7 +2128,8 @@ class ChatMixin:
             session_history = self._read_session_view(
                 self._history_session_id, max_messages=self._history_limit
             )
-            return list(session_history) if session_history else []
+            from .memory_mixin import _complete_exchanges
+            return _complete_exchanges(session_history) if session_history else []
         except Exception as e:
             logger.debug(f"Failed to load session history: {e}")
             return []
@@ -1651,7 +2159,7 @@ class ChatMixin:
                     tools=tools,
                     memory_prefetch_context=memory_prefetch_context,
                 ),
-                chat_history=self._load_session_history() + list(self.chat_history or []),
+                chat_history=self._load_session_history() + self._history_with_images(self.chat_history or []),
                 output_json=None if use_native_format else output_json,
                 output_pydantic=None if use_native_format else output_pydantic
             )
@@ -1669,7 +2177,7 @@ class ChatMixin:
             
             # Add in-memory chat history (current conversation)
             if self.chat_history:
-                messages.extend(self.chat_history)
+                messages.extend(self._history_with_images(self.chat_history))
             
             # Add user prompt
             if isinstance(prompt, list):
@@ -1695,9 +2203,18 @@ class ChatMixin:
         
         durable_context = self._get_durable_run_context()
         if durable_context is not None and restore_durable:
-            durable_context.restore_messages(messages)
+            durable_context.restore_messages(messages, self.execute_tool)
 
         return messages, original_prompt
+
+    def _declared_tool(self, name):
+        """The tool of this Agent that ``name`` stands for, or None."""
+        # Only declared tools: never globals() or __main__, which execution
+        # refuses too (see ToolExecutionMixin._execute_tool_impl).
+        for tool in _offered_first(self.tools, name):
+            if callable(tool) and name in (self._get_tool_display_name(tool), getattr(tool, '__name__', None)):
+                return tool
+        return None
 
     def _format_tools_for_completion(self, tools=None):
         """Format tools for OpenAI completion API.
@@ -1730,15 +2247,23 @@ class ChatMixin:
         # later plugin disable/unregister revokes the advertised capability.
         if getattr(self, "_plugin_tool_owners", None) and isinstance(tools, (list, tuple)):
             tools = [tool for tool in tools if self._is_plugin_tool_active(tool)]
+        # Asked on every request, before the cache: a tool may become available later.
+        if isinstance(tools, (list, tuple)):
+            from ..tools.schema import _is_tool_available
+            tools = [tool for tool in tools if _is_tool_available(tool, getattr(self, "_declared_tool", None))]
         
         if not tools:
             return []
         
-        # Check cache first - include tool_search config in cache key for safety
-        tools_key = self._get_tools_cache_key(tools)
-        tool_search_enabled = getattr(self, '_tool_search_config', None) is not None
-        cache_key = f"{tools_key}:tool_search={tool_search_enabled}"
-        cached_entry = self._cache_get(self._formatted_tools_cache, cache_key)
+        # A schema override can change the tool definition between requests.
+        from ..tools.schema import _has_dynamic_tool_schema
+
+        cache_key = cached_entry = None
+        if not _has_dynamic_tool_schema(tools):
+            tools_key = self._get_tools_cache_key(tools)
+            tool_search_enabled = getattr(self, '_tool_search_config', None) is not None
+            cache_key = f"{tools_key}:tool_search={tool_search_enabled}"
+            cached_entry = self._cache_get(self._formatted_tools_cache, cache_key)
         if cached_entry is not None:
             cached_tools, cached_metadata = cached_entry
             self._tool_search_metadata = cached_metadata
@@ -1788,9 +2313,13 @@ class ChatMixin:
                 if isinstance(openai_tools, list):
                     formatted_tools.extend(openai_tools)
                 elif openai_tools is not None:
+                    if isinstance(getattr(tool, "__original_name__", None), str):
+                        # One tool of a server with a prefix: offered as it is in the server's own list
+                        openai_tools = {
+                            **openai_tools, "function": {**openai_tools["function"], "name": tool.__name__}}
                     formatted_tools.append(openai_tools)
-            # Handle BaseTool-style instances (ClarifyTool, etc.)
-            elif getattr(tool, "name", None) and hasattr(tool, "run"):
+            # Handle foreign tool objects; a BaseTool describes itself (callable branch below)
+            elif getattr(tool, "name", None) and hasattr(tool, "run") and not hasattr(tool, "get_schema"):
                 tool_def = self._generate_tool_definition(tool.name)
                 if tool_def:
                     formatted_tools.append(tool_def)
@@ -1814,7 +2343,10 @@ class ChatMixin:
                     logger.warning(f"Could not generate definition for tool: {fname}")
             else:
                 logger.warning(f"Tool {tool} not recognized")
-        
+
+        from ..tools.schema import first_of_each_name
+        formatted_tools = first_of_each_name(formatted_tools, self)
+
         # Validate JSON serialization before returning
         if formatted_tools:
             try:
@@ -1869,11 +2401,12 @@ class ChatMixin:
 
         # Cache the unpruned tools with LRU eviction, including tool search
         # metadata, so a later change to the deny/allow sets takes effect.
-        self._cache_put(
-            self._formatted_tools_cache,
-            cache_key,
-            (cleaned_tools, getattr(self, "_tool_search_metadata", None)),
-        )
+        if cache_key is not None:
+            self._cache_put(
+                self._formatted_tools_cache,
+                cache_key,
+                (cleaned_tools, getattr(self, "_tool_search_metadata", None)),
+            )
         # Prune permission-denied tools from the advertised set so the model is
         # only ever offered tools it can actually call. Mirrors the execution-time
         # enforcement in tool_execution.py (_perm_deny / _perm_allow). No-op when
@@ -1998,6 +2531,7 @@ class ChatMixin:
                 return str(tool.get("function", {}).get("name") or "")
             return ""
 
+        allowed = self._allowed_tool_names(filter(None, map(_tool_id, formatted_tools)))
         pruned = []
         for tool in formatted_tools:
             name = _tool_id(tool)
@@ -2005,18 +2539,85 @@ class ChatMixin:
                 # Keep unrecognized schemas as-is; cannot evaluate permission.
                 pruned.append(tool)
                 continue
-            if not self._tool_name_allowed(name):
+            if name not in allowed:
                 logger.debug("Pruning permission-denied tool from payload: %s", name)
                 continue
             pruned.append(tool)
         return pruned
+
+    def _permitted_llm_tools(self, tools):
+        """``tools`` for a request through ``llm_instance``, without denied ones.
+
+        That route formats tools in the LLM class, which does not know the agent's
+        permissions. The rest are passed on as given: for Ollama that class checks
+        a call's arguments against the function itself.
+        """
+        if not tools or not (
+            getattr(self, "_perm_deny", None)
+            or getattr(self, "_perm_allow", None) is not None
+            or getattr(self, "_permission_manager", None) is not None
+        ):
+            return tools
+        permitted = []
+        for tool in tools if isinstance(tools, (list, tuple)) else [tools]:
+            if hasattr(tool, "to_openai_tool") and not callable(tool):
+                tool = tool.to_openai_tool()  # an MCP server stands for several tools
+            if isinstance(tool, (dict, list)):
+                permitted.extend(self._prune_denied_tools(tool if isinstance(tool, list) else [tool]))
+            elif self._tool_name_allowed(tool if isinstance(tool, str) else self._get_tool_display_name(tool)):
+                permitted.append(tool)
+        return permitted
+
+    def _allowed_tool_names(self, names):
+        """The set of ``names`` that :meth:`_tool_name_allowed` accepts.
+
+        The agent's tools are listed once: a server can bring hundreds of names.
+        """
+        if _loaded_mcp_class() is None:
+            return {name for name in names if self._tool_name_allowed(name)}
+        by_name, allowed = {}, set()
+        for _, tool in self._iter_active_named_tools():
+            by_name.setdefault(getattr(tool, "__name__", None), []).append(tool)
+        for name in names:
+            with _checking_tools(self, by_name.get(name, ())):
+                if self._tool_name_allowed(name):
+                    allowed.add(name)
+        return allowed
+
+    def _definitions_for_hook(self, tools):
+        """``tools`` as definitions when a BEFORE_TOOL_DEFINITIONS hook reads them, else None."""
+        from ..hooks import HookEvent
+        runner = getattr(self, "_hook_runner", None)
+        if not tools or runner is None or not runner.registry.has_hooks(HookEvent.BEFORE_TOOL_DEFINITIONS):
+            return None
+        formatter = getattr(self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion)
+        return formatter(tools if isinstance(tools, (list, tuple)) else [tools])
+
+    def _tools_for_llm_instance(self, tools):
+        """The tools of a turn through ``llm_instance``: permitted, then shaped by the hooks.
+
+        Tools that a hook left as they were are passed on as given, for the
+        reason that ``_permitted_llm_tools`` names.
+        """
+        tools = self._permitted_llm_tools(tools)
+        definitions = self._definitions_for_hook(tools)
+        shaped = self._apply_before_tool_definitions_hook(definitions)
+        return tools if shaped == definitions else shaped
+
+    async def _atools_for_llm_instance(self, tools):
+        """Async variant of ``_tools_for_llm_instance``."""
+        tools = self._permitted_llm_tools(tools)
+        definitions = self._definitions_for_hook(tools)
+        shaped = await self._aapply_before_tool_definitions_hook(definitions)
+        return tools if shaped == definitions else shaped
 
     def _tool_name_allowed(self, name):
         """Return ``True`` if ``name`` is callable under the agent's permissions.
 
         Mirrors the execution-time enforcement in ``tool_execution.py``
         (``_perm_deny`` / ``_perm_allow``): a tool is denied if it is in the
-        deny set or, when an allow set is configured, absent from it.
+        deny set (unless a rule of the user allows some of its calls) or, when an
+        allow set is configured, absent from it.
         ``ask``/``allow`` tools remain callable (approval happens at execution
         time). No-op (always allowed) when no permission shaping is configured.
         """
@@ -2024,7 +2625,7 @@ class ChatMixin:
             return True
         perm_deny = getattr(self, "_perm_deny", None)
         perm_allow = getattr(self, "_perm_allow", None)
-        if perm_deny and name in perm_deny:
+        if perm_deny and self._denied_by_tier(name, None, every_call=True):
             return False
         if perm_allow is not None and name not in perm_allow:
             return False
@@ -2036,7 +2637,9 @@ class ChatMixin:
         manager = getattr(self, "_permission_manager", None)
         if manager is not None:
             try:
-                if manager.is_denied(name, getattr(self, "name", None)):
+                agent = getattr(self, "name", None)
+                if manager.is_denied(name, agent) or _server_name_check(
+                        self, name, lambda own: _permission_rules(self).is_denied(own, agent)):
                     return False
             except Exception as e:  # noqa: BLE001
                 logger.debug("permission manager is_denied failed for %s: %s", name, e)
@@ -2051,7 +2654,8 @@ class ChatMixin:
         Build a multimodal prompt from text and attachments.
         
         This is a DRY helper used by chat/achat/run/arun/start/astart.
-        Attachments are ephemeral - only text is stored in history.
+        ``chat_history`` holds the text. Images are kept beside it for the next requests
+        (``PRAISONAI_HISTORY_IMAGES``), other attachments are for this turn only.
         
         Routing lives in ``praisonaiagents.agent.attachments``. The contract is
         that an attachment is **never dropped silently**: a bad path raises
@@ -2063,7 +2667,7 @@ class ChatMixin:
         Args:
             prompt: Text query (ALWAYS stored in chat_history)
             attachments: Image/document/audio paths, URLs, or content-part
-                dicts for THIS turn only (NEVER stored)
+                dicts for this turn (never written to a stored session)
             
         Returns:
             Either a string (no attachments) or multimodal message list
@@ -2382,7 +2986,8 @@ class ChatMixin:
         session_id = getattr(self, "_history_session_id", None) or getattr(
             self, "_session_id", None
         )
-        if store is None or session_id is None:
+        is_ephemeral = getattr(self, "_is_ephemeral", None)
+        if store is None or session_id is None or (is_ephemeral and is_ephemeral()):
             return
         summary = getattr(result, "summary", "") or ""
         if not summary.strip():
@@ -2446,13 +3051,14 @@ class ChatMixin:
             logger.debug(f"Failed to persist compaction checkpoint: {e}")
 
     def _run_pre_compaction_memory_flush(self, messages, compactor):
-        """Run the default-off sync flush at the compactor's older boundary."""
+        """Offer the messages that may be dropped to the memory, then run the default-off flush."""
         try:
             execution = getattr(self, "execution", None)
             setting = getattr(execution, "pre_compaction_memory_flush", False)
             older_slice = compactor.preview_older_slice(messages)
-            from ..compaction.memory_flush import run_pre_compaction_flush_sync
+            from ..compaction.memory_flush import run_pre_compaction_flush_sync, tell_memory_sync
 
+            tell_memory_sync(self, older_slice)
             return run_pre_compaction_flush_sync(self, older_slice, setting)
         except Exception as exc:
             logger.warning(
@@ -2462,13 +3068,14 @@ class ChatMixin:
             return None
 
     async def _arun_pre_compaction_memory_flush(self, messages, compactor):
-        """Await the default-off async flush at the compactor's older boundary."""
+        """Async version of ``_run_pre_compaction_memory_flush``."""
         try:
             execution = getattr(self, "execution", None)
             setting = getattr(execution, "pre_compaction_memory_flush", False)
             older_slice = compactor.preview_older_slice(messages)
-            from ..compaction.memory_flush import run_pre_compaction_flush
+            from ..compaction.memory_flush import run_pre_compaction_flush, tell_memory
 
+            await tell_memory(self, older_slice)
             return await run_pre_compaction_flush(self, older_slice, setting)
         except Exception as exc:
             logger.warning(
@@ -2648,7 +3255,7 @@ class ChatMixin:
             self._openai_client = get_openai_client(api_key=getattr(self, 'api_key', None))
         return create_llm_dispatcher(openai_client=self._openai_client, model=model)
 
-    def _fallback_llm_for(self, model):
+    def _fallback_llm_for(self, model, params=None):
         """Build a throwaway LLM bound to fallback ``model`` for the custom-LLM path.
 
         Never assigned to ``self.llm_instance``, so concurrent turns keep the
@@ -2660,7 +3267,7 @@ class ChatMixin:
         if not isinstance(model, str):
             return model
         from ..llm.llm import LLM
-        params = dict(getattr(self, '_llm_init_params', None) or {})
+        params = dict(params or getattr(self, '_llm_init_params', None) or {})
         primary = str(params.get('model') or self.llm or '')
         # Bare names (no "provider/" prefix) share the configured server.
         prefix = lambda name: name.split('/', 1)[0] if '/' in name else ''
@@ -2672,6 +3279,13 @@ class ChatMixin:
 
     def _classify_custom_llm_fallback(self, error, failed_model, fallback_index):
         """Return ``(next_model, category)`` if ``error`` warrants a model fallback."""
+        next_model, category = self._next_model_for(error, failed_model, fallback_index)
+        if next_model is not None:
+            logger.info(f"[{self.name}] {failed_model} unavailable — falling back to {next_model}")
+        return next_model, category
+
+    def _next_model_for(self, error, failed_model, fallback_index):
+        """``(next_model, category)`` for ``error``, or ``(None, None)``. Asks only, switches nothing."""
         next_model = self._get_next_fallback_model(fallback_index)
         if next_model is None:
             return None, None
@@ -2681,8 +3295,17 @@ class ChatMixin:
         classification = classify_llm_error(error, provider=provider, model=model_name)
         if not classification.should_fallback_model:
             return None, None
-        logger.info(f"[{self.name}] {model_name} unavailable — falling back to {next_model}")
         return next_model, classification.error_category
+
+    def _next_model_binding(self, llm, model, fallback_index, can_restart):
+        """Let ``llm`` skip its long retry waits while another model can take the request over.
+
+        ``can_restart()`` is false once a tool has run or text was shown. From then on
+        the Agent does not switch models, and the ordinary retries are all there is.
+        """
+        from ..llm.llm import _bind_next_model
+        return _bind_next_model(
+            llm, lambda error: can_restart() and self._next_model_for(error, model, fallback_index)[0] is not None)
 
     @staticmethod
     def _track_tool_runs(llm_kwargs):
@@ -2709,8 +3332,15 @@ class ChatMixin:
                 return fn(*args, **kwargs)
         return {**llm_kwargs, 'execute_tool_fn': tracked}, ran
 
-    @staticmethod
-    def _history_before_turn(history, content):
+    def _history_with_images(self, history):
+        """``history`` for a request, with the images that were sent in earlier turns."""
+        history = list(history)
+        if all(type(message) is dict for message in history):
+            return history
+        from .attachments import resolve_attachment_model_name, with_history_images
+        return with_history_images(history, resolve_attachment_model_name(self))
+
+    def _history_before_turn(self, history, content):
         """``history`` without the copy of this turn's user message stored before the call.
 
         ``LLM._build_messages`` appends ``prompt`` after ``chat_history``, so
@@ -2721,8 +3351,8 @@ class ChatMixin:
         if history:
             last = history[-1]
             if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == content:
-                return list(history[:-1])
-        return history
+                history = history[:-1]
+        return self._history_with_images(history or [])
 
     def _custom_llm_hook_messages(self, llm_kwargs):
         """The custom-LLM request as the message list BEFORE_LLM / AFTER_LLM hooks see."""
@@ -2732,6 +3362,24 @@ class ChatMixin:
         messages.extend(llm_kwargs.get('chat_history') or [])
         messages.append({"role": "user", "content": llm_kwargs.get('prompt')})
         return messages
+
+    def _budget_custom_llm_request(self, llm_kwargs):
+        """Fit the custom-LLM request, prompt included, into the context window (``context=``).
+
+        The model object appends ``prompt`` to ``chat_history``, so the possibly
+        shortened prompt is split off again. Nothing happens with ``context=False``.
+        """
+        if not self.context_manager:
+            return
+        system_prompt = llm_kwargs.get('system_prompt')
+        request = self._custom_llm_hook_messages(llm_kwargs)
+        history, _ = self._apply_context_management(
+            request[1:] if system_prompt else request, system_prompt, llm_kwargs.get('tools'),
+        )
+        if history and history[-1].get("role") == "user":
+            llm_kwargs['prompt'] = history[-1]["content"]
+            history = history[:-1]
+        llm_kwargs['chat_history'] = history
 
     def _custom_llm_before_input(self, llm_kwargs):
         """BEFORE_LLM input for the custom-LLM path, or ``None`` when no hook is registered."""
@@ -2806,7 +3454,8 @@ class ChatMixin:
         response = self._custom_llm_dispatch(llm_kwargs, tally)
         after = self._custom_llm_after_input(llm_kwargs, response, tally, start_time)
         if after is not None:
-            self._hook_runner.execute_sync(HookEvent.AFTER_LLM, after)
+            with _capture_tool_turns(enabled=False):
+                self._hook_runner.execute_sync(HookEvent.AFTER_LLM, after)
         return response
 
     async def _custom_llm_get_response_async(self, llm_kwargs):
@@ -2822,7 +3471,8 @@ class ChatMixin:
         response = await self._custom_llm_dispatch_async(llm_kwargs, tally)
         after = self._custom_llm_after_input(llm_kwargs, response, tally, start_time)
         if after is not None:
-            await self._hook_runner.execute(HookEvent.AFTER_LLM, after)
+            with _capture_tool_turns(enabled=False):
+                await self._hook_runner.execute(HookEvent.AFTER_LLM, after)
         return response
 
     def _custom_llm_get_response_with_recovery(self, llm_kwargs):
@@ -2881,13 +3531,111 @@ class ChatMixin:
                 return recovered
             raise
 
+    def _custom_llm_reflection(self, llm_kwargs, answer):
+        """Yield the requests of the reflection rounds and return the final answer.
+
+        A generator, so chat() and achat() share the rounds: it is sent the reply
+        to each request, or None when it brought no complete answer, and then keeps
+        the answer it has. ``internal`` marks a request whose reply the engine reads.
+        """
+        if not self.self_reflect or llm_kwargs.get("output_json") or llm_kwargs.get("output_pydantic"):
+            return answer
+        if not self._custom_llm_reply_complete(answer):
+            return answer
+        from ..main import ReflectionOutput
+
+        history = list(llm_kwargs.get("chat_history") or [])
+        asked = llm_kwargs["prompt"]
+        reflecting = {**llm_kwargs, "tools": None, "execute_tool_fn": None, "stream": False,
+                      "verbose": False, "internal": True}
+        for key in ("tool_choice", "steering_drain", "stream_callback"):
+            reflecting.pop(key, None)
+        for count in range(self.max_reflect):
+            history += [{"role": "user", "content": asked}, {"role": "assistant", "content": answer}]
+            asked = f"""Reflect on your previous response.
+{self.reflect_prompt or "Identify any flaws, improvements, or actions."}
+Provide a "satisfactory" status ('yes' or 'no').
+Output MUST be JSON with 'reflection' and 'satisfactory'."""
+            verdict = yield {**reflecting, "prompt": asked, "chat_history": list(history)}
+            try:
+                output = ReflectionOutput(**json.loads(self.clean_json_output(verdict or "")))
+            except (TypeError, ValueError):
+                logger.warning("Agent %s: got no usable reflection; keeping the answer.", self.name)
+                return answer
+            if self.verbose:
+                _get_display_functions()['display_self_reflection'](f"Agent {self.name} self reflection: reflection='{output.reflection}' satisfactory='{output.satisfactory}'", console=self.console)
+            if count >= self.max_reflect - 1 or (output.satisfactory == "yes" and count >= self.min_reflect - 1):
+                return answer
+            history += [{"role": "user", "content": asked}, {"role": "assistant", "content": verdict}]
+            asked = "Now regenerate your response using the reflection you made"
+            improved = yield {**llm_kwargs, "prompt": asked, "chat_history": list(history)}
+            if not improved:
+                return answer
+            answer = improved
+        return answer
+
+    def _custom_llm_reply_complete(self, reply):
+        """Whether ``reply`` is a finished answer, not a refusal, a cut or a hook's block notice."""
+        return (isinstance(reply, str) and bool(reply.strip())
+                and not reply.startswith("[LLM request blocked by hook")
+                and getattr(self.llm_instance, "_last_stop_reason", "completed") == "completed")
+
+    def _custom_llm_reflect_reply(self, reply):
+        """``reply`` to a reflection request, or None if it is not complete.
+
+        The turn keeps the stop reason of the answer it already has.
+        """
+        if self._custom_llm_reply_complete(reply):
+            return reply
+        if hasattr(self.llm_instance, "_last_stop_reason"):
+            self.llm_instance._last_stop_reason = self._last_stop_reason = "completed"
+        return None
+
+    def _custom_llm_reflect(self, llm_kwargs, answer):
+        """Reflect on ``answer`` and return the improved one."""
+        rounds, reply = self._custom_llm_reflection(llm_kwargs, answer), None
+        while True:
+            try:
+                request = rounds.send(reply)
+            except StopIteration as done:
+                return done.value
+            try:
+                reply = self._custom_llm_reflect_reply(self._custom_llm_get_response_with_recovery(request))
+            except (ToolExecutionError, BudgetExceededError, InterruptedError):
+                raise
+            except Exception as error:
+                logger.warning("Agent %s: a reflection request failed: %s", self.name, error)
+                reply = self._custom_llm_reflect_reply(None)
+
+    async def _custom_llm_reflect_async(self, llm_kwargs, answer):
+        """Async twin of :meth:`_custom_llm_reflect`."""
+        rounds, reply = self._custom_llm_reflection(llm_kwargs, answer), None
+        while True:
+            try:
+                request = rounds.send(reply)
+            except StopIteration as done:
+                return done.value
+            try:
+                reply = self._custom_llm_reflect_reply(
+                    await self._custom_llm_get_response_with_recovery_async(request))
+            except (ToolExecutionError, BudgetExceededError, InterruptedError):
+                raise
+            except Exception as error:
+                logger.warning("Agent %s: a reflection request failed: %s", self.name, error)
+                reply = self._custom_llm_reflect_reply(None)
+
     def _custom_llm_dispatch(self, llm_kwargs, tally=None):
         """Call ``llm_instance.get_response`` walking ``fallback_models`` on outage."""
+        from ..llm._model_middleware import adopt
         from ..llm.llm import _bind_agent_request_limiter
 
         llm, index, current = self.llm_instance, 0, self.llm
         stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
+        internal = llm_kwargs.pop("internal", False)
+        if internal and self._reflection_config and self._reflection_config.llm:
+            current = self._reflection_config.llm
+            llm = self._fallback_llm_for(current)
         limiter = self._rate_limiter
         cancel_token = llm_kwargs.get("cancel_token")
         while True:
@@ -2895,11 +3643,12 @@ class ChatMixin:
                 request_limiter = (
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=False) else None
                 )
-                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
-                    if limiter is not None and request_limiter is None:
-                        limiter.acquire()
-                        _check_chat_cancelled(cancel_token)
-                    return llm.get_response(**llm_kwargs)
+                with self._next_model_binding(llm, current, index, lambda: not tools_ran), \
+                        self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token), \
+                        adopt(llm, llm) if internal else contextlib.nullcontext():
+                    if request_limiter is None:
+                        _acquire_slot(limiter, cancel_token)
+                    return _ask_custom_llm(llm, llm_kwargs, cancel_token)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
             except Exception as e:
@@ -2913,11 +3662,22 @@ class ChatMixin:
 
     async def _custom_llm_dispatch_async(self, llm_kwargs, tally=None):
         """Async twin of :meth:`_custom_llm_dispatch`."""
+        from ..llm._model_middleware import adopt
         from ..llm.llm import _bind_agent_request_limiter
 
         llm, index, current = self.llm_instance, 0, self.llm
         stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
+        heard = {"answer_streamed": False}
+        emitter = getattr(self, 'stream_emitter', None)
+        if llm_kwargs.get("stream") and emitter is not None and (
+                emitter.has_callbacks or emitter.get_metrics() is not None):
+            llm_kwargs = {**llm_kwargs, "emit_events": True,
+                          "stream_callback": self._track_recovery_stream(llm_kwargs.get("stream_callback"), heard)}
+        internal = llm_kwargs.pop("internal", False)
+        if internal and self._reflection_config and self._reflection_config.llm:
+            current = self._reflection_config.llm
+            llm = self._fallback_llm_for(current)
         limiter = self._rate_limiter
         cancel_token = llm_kwargs.get("cancel_token")
         while True:
@@ -2925,15 +3685,17 @@ class ChatMixin:
                 request_limiter = (
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=True) else None
                 )
-                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token):
-                    if limiter is not None and request_limiter is None:
-                        await limiter.acquire_async()
-                        _check_chat_cancelled(cancel_token)
-                    return await llm.get_response_async(**llm_kwargs)
+                with self._next_model_binding(llm, current, index,
+                                              lambda: not (tools_ran or heard["answer_streamed"])), \
+                        self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token), \
+                        adopt(llm, llm) if internal else contextlib.nullcontext():
+                    if request_limiter is None:
+                        await _aacquire_slot(limiter, cancel_token)
+                    return await _aask_custom_llm(llm, llm_kwargs, cancel_token)
             except (ToolExecutionError, BudgetExceededError, InterruptedError):
                 raise
             except Exception as e:
-                if tools_ran:
+                if tools_ran or heard["answer_streamed"]:  # a restart would repeat either
                     raise
                 next_model, category = self._classify_custom_llm_fallback(e, current, index)
                 if next_model is None:
@@ -3139,27 +3901,49 @@ class ChatMixin:
         if (cfg is None or not classification.is_retryable or classification.should_compress_context
                 or retry_depth >= cfg.max_retries):
             return None
+        return self._policy_backoff(exc, retry_depth)
+
+    def _policy_backoff(self, exc, retry_depth):
+        """Seconds the ``retry=`` policy waits before a retry, raised to the server's ``Retry-After``."""
         from .retry_utils import jittered_backoff
         from ..llm.error_classifier import extract_retry_after
+        cfg = self._retry_config
         delay = jittered_backoff(retry_depth, base_delay=cfg.base_delay, max_delay=cfg.max_delay,
                                  jitter_ratio=cfg.jitter_ratio)
         return max(delay, extract_retry_after(exc, cap_seconds=cfg.max_delay) or 0.0)
 
-    def _retry_hook_input(self, exc, retry_depth, delay, operation):
-        """``ON_RETRY`` hook input for a retry chosen by ``_retry_delay``."""
+    def _retry_hook_input(self, exc, retry_depth, delay, operation, max_retries=None):
+        """``ON_RETRY`` hook input for a retry chosen by ``_retry_delay``, or by an LLM with ``max_retries``."""
         from ..hooks import HookEvent, OnRetryInput
         return OnRetryInput(
             session_id=getattr(self, '_session_id', 'default'), cwd=os.getcwd(),
             event_name=HookEvent.ON_RETRY, timestamp=str(time.time()), agent_name=self.name,
-            retry_count=retry_depth + 1, max_retries=self._retry_config.max_retries,
+            retry_count=retry_depth + 1,
+            max_retries=self._retry_config.max_retries if max_retries is None else max_retries,
             error_message=str(exc), operation=operation, delay_seconds=delay, attempt=retry_depth,
         )
+
+    def _notify_llm_retry(self, error, attempt, delay, max_retries=None):
+        """Fire ``ON_RETRY`` for a model request. A custom LLM that retries itself passes its ``max_retries``."""
+        from ..hooks import HookEvent
+        self._hook_runner.execute_sync(
+            HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request", max_retries))
+
+    async def _anotify_llm_retry(self, error, attempt, delay, max_retries=None):
+        """Async twin of :meth:`_notify_llm_retry`."""
+        from ..hooks import HookEvent
+        await self._hook_runner.execute_async(
+            HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request", max_retries))
+
+    def _explicit_retries(self):
+        """``max_retries`` of the ``retry=`` the user set; None when none was set (or just ``True``)."""
+        return getattr(self, "_llm_option_kwargs", {}).get("max_retries")
 
     def _native_endpoint_retries(self):
         """Use the configured budget on explicit native endpoints and zero on any native route with retries off."""
         if getattr(self, "_using_custom_llm", False):
             return None
-        retries = getattr(self, "_llm_option_kwargs", {}).get("max_retries")
+        retries = self._explicit_retries()
         # retry=False also covers the default and environment-only routes.
         return retries if retries == 0 or getattr(self, "_openai_base_url", None) else None
 
@@ -3174,11 +3958,11 @@ class ChatMixin:
         delay = self._followup_delay(error, attempt)
         if delay is None:
             return False
-        from ..hooks import HookEvent
-        await self._hook_runner.execute_async(HookEvent.ON_RETRY, self._retry_hook_input(error, attempt, delay, "llm_request"))
+        await self._anotify_llm_retry(error, attempt, delay)
         await self._aemit_retry_stream_event(attempt=attempt + 1, max_attempts=self._retry_config.max_retries + 1,
                                              delay=delay, reason=str(error))
         if not await _abackoff(self, delay, cancel_token):
+            _check_chat_cancelled(cancel_token)
             raise InterruptedError("Cancelled during tool follow-up backoff") from error
         _check_chat_cancelled(cancel_token)
         return True
@@ -3212,11 +3996,6 @@ class ChatMixin:
                 "user_message": classification.user_message,
             },
         )
-        if getattr(self, "on_error", None):
-            try:
-                self.on_error(failure)
-            except Exception as hook_error:
-                logger.debug(f"Error in on_error hook: {hook_error}")
         raise failure from error
 
     def _reply_counter(self, model):
@@ -3225,7 +4004,7 @@ class ChatMixin:
             *self._extract_llm_usage(response, model=model), model=model)
 
     def _loop_usage_kwargs(self, *, sync_rate_limit=False, model=None):
-        """OpenAI-client route: agent hooks for the tool loop (usage F-07, retries, limiter, steering).
+        """OpenAI-client route: agent hooks for the tool loop (usage F-07, stop reason, retries, limiter, steering).
 
         The loop makes one billed request per tool round; the agent records the
         final response itself, so the loop reports only the calls before it.
@@ -3234,12 +4013,17 @@ class ChatMixin:
         if getattr(self, "_using_custom_llm", False):
             return {}
         model = model or self.llm
-        kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup}
+        usage_agent = (self.display_name, getattr(self, "_approval_scope_id", None))
+        kwargs = {"usage_callback": self._reply_counter(model), "_followup_backoff": self._wait_for_followup,
+                  "_usage_agent": usage_agent,
+                  "_on_stop_reason": partial(setattr, self, "_last_stop_reason")}
+        if _retrying_agent.get() is self:
+            kwargs["_single_try"] = True
         if getattr(self, "_message_steering", None) is not None:
             kwargs["steering_drain"] = self._drain_steering_messages
 
         def unused(response):
-            self._openai_client._track_token_usage(response, model)
+            self._openai_client._track_token_usage(response, model, *usage_agent)
             kwargs["usage_callback"](response)
         model_middleware = self._model_middleware(model=model, unused=unused)
         if model_middleware is not None:
@@ -3260,11 +4044,16 @@ class ChatMixin:
 
     @staticmethod
     def _prompt_with_steering(prompt, notes):
-        """Fold the notes of a rolled-back stream into the prompt, as chat() does."""
+        """Fold steering notes into the prompt; in a list, into the first text part: the history keeps that one."""
         if not notes:
             return prompt
         text = "\n\n".join(note["content"] for note in notes)
-        return f"{prompt}\n\n{text}" if isinstance(prompt, str) else [*prompt, {"type": "text", "text": text}]
+        if not isinstance(prompt, list):
+            return f"{prompt}\n\n{text}"
+        for i, part in enumerate(prompt):
+            if part.get("type") == "text":
+                return [*prompt[:i], {**part, "text": f"{part['text']}\n\n{text}"}, *prompt[i + 1:]]
+        return [*prompt, {"type": "text", "text": text}]
 
     def _notify_llm(self, event, **metrics):
         """Fire the ``llm_start``/``llm_end`` display callback for one streamed request."""
@@ -3281,6 +4070,12 @@ class ChatMixin:
         # Calculate cost using litellm (if available) or fallback pricing
         cost_usd = self._calculate_llm_cost(prompt_tokens, completion_tokens, response=response, model=model)
         return prompt_tokens, completion_tokens, cost_usd
+
+    def _charge_to(self, owner):
+        """Count the replies of this helper agent in ``owner``'s totals, and stop it at ``owner``'s budget."""
+        self._record_model_llm_usage = owner._record_model_llm_usage
+        self._budget_cost = owner._budget_cost
+        self._max_budget, self._on_budget_exceeded = owner._max_budget, owner._on_budget_exceeded
 
     def _record_llm_usage(self, prompt_tokens, completion_tokens, cost_usd):
         """Add one LLM call to the agent's cost/token totals and enforce ``max_budget``.
@@ -3324,9 +4119,44 @@ class ChatMixin:
         """Preserve model identity for accounting extensions and charge the agent once."""
         self._record_llm_usage(prompt_tokens, completion_tokens, cost_usd)
 
+    def _undo_turn_over_budget(self, chat_history_length):
+        """End a turn that ``max_budget`` stopped as any failed turn: no unanswered prompt stays behind."""
+        self._last_stop_reason = "error"
+        self._rollback_chat_history_to(chat_history_length)
+
     def _budget_cost(self):
         with self._cost_lock:
             return self._total_cost
+
+    def _budget_spent(self):
+        """Whether ``max_budget`` refuses every further request of this agent."""
+        return bool(self._max_budget) and self._on_budget_exceeded == "stop" and self._budget_cost() >= self._max_budget
+
+    def _check_budget_before_request(self, messages, *, model=None, max_tokens=None):
+        """Raise BudgetExceededError when the next request would pass ``max_budget`` (``"stop"`` mode).
+
+        The minimum cost of the request is estimated from its input and from
+        ``max_tokens`` (default: the agent's own), so the limit is not passed
+        by a whole model call. ``model``: the model asked, if not the agent's.
+        """
+        if not self._max_budget or self._on_budget_exceeded != "stop":
+            return
+        if max_tokens is None:
+            max_tokens = getattr(self, "max_tokens", None)
+        if model is None or model == self.llm:
+            estimate = self._estimate_min_call_cost(messages, max_tokens)
+        else:
+            estimate = self._estimate_model_min_call_cost(messages, max_tokens, model=model)
+        current_cost = self._budget_cost()
+        if current_cost + estimate >= self._max_budget:
+            raise BudgetExceededError(
+                f"Agent '{self.name}' would exceed budget before call: "
+                f"${current_cost:.4f} + est ${estimate:.4f} >= ${self._max_budget:.4f}",
+                budget_type="cost",
+                limit=self._max_budget,
+                used=current_cost,
+                agent_id=self.name
+            )
 
     @contextlib.contextmanager
     def _llm_usage_sink(self, llm=None, tally=None):
@@ -3344,23 +4174,27 @@ class ChatMixin:
         Refuses to start when ``max_budget`` is already spent (``"stop"`` mode),
         so retrying after ``BudgetExceededError`` sends no further paid request.
         """
-        if self._max_budget and self._on_budget_exceeded == "stop":
+        if self._budget_spent():
             current_cost = self._budget_cost()
-            if current_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' exceeded budget: ${current_cost:.4f} >= ${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=current_cost,
-                    agent_id=self.name
-                )
-        from ..llm.llm import LLM, _bind_deferred_tool_history, _usage_sink
+            raise BudgetExceededError(
+                f"Agent '{self.name}' exceeded budget: ${current_cost:.4f} >= ${self._max_budget:.4f}",
+                budget_type="cost",
+                limit=self._max_budget,
+                used=current_cost,
+                agent_id=self.name
+            )
+        from ..llm.llm import (
+            LLM, _bind_deferred_tool_history, _retry_hook_sink, _stop_reason_sink, _usage_sink,
+        )
         from ..utils.cost_utils import _lookup_model_pricing
 
         llm = llm if llm is not None else self.llm_instance
 
-        def record(response, priced_model=None):
-            model = getattr(llm, "model", None) or self.llm
+        def record(response, priced_model=None, asked=llm):
+            turn = _active_turn_cancel.get()
+            if turn and len(turn) > 2 and turn[0] is self:  # another turn may be using ``llm`` too
+                turn[2]["token_metrics"] = getattr(llm, "last_token_metrics", None)
+            model = getattr(asked, "model", None) or self.llm
             prompt_tokens, completion_tokens, cost = self._extract_llm_usage(response, model=model)
             # Response labels can be gateway aliases. Retain the dispatched
             # model estimate, and consider only known alternative prices.
@@ -3382,10 +4216,15 @@ class ChatMixin:
         @contextlib.contextmanager
         def bind():
             token = _usage_sink.set((llm, record))
+            retry_token = _retry_hook_sink.set((llm, self._notify_llm_retry, self._anotify_llm_retry,
+                                                self._policy_backoff if self._explicit_retries() else None))
+            stops = _stop_reason_sink.set((llm, partial(setattr, self, "_last_stop_reason")))
             try:
-                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._append_deferred_tool_message):
+                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._deferred_result_sink()):
                     yield
             finally:
+                _stop_reason_sink.reset(stops)
+                _retry_hook_sink.reset(retry_token)
                 _usage_sink.reset(token)
         return bind
 
@@ -3642,6 +4481,7 @@ class ChatMixin:
                     and getattr(cancel_token, "is_set", lambda: False)()
                 ),
             ):
+                _check_chat_cancelled(cancel_token)
                 raise InterruptedError("Agent interrupted during recovery backoff")
             state["recovery_cycle"] = cycle
             try:
@@ -3731,26 +4571,7 @@ class ChatMixin:
             return f"[LLM request blocked by hook: {_block_reason}]"
 
         # Pre-call budget guard (zero overhead when _max_budget is None).
-        # Estimate this call's minimum cost from the known input size plus the
-        # configured max_tokens output reservation and refuse to dispatch when
-        # it would breach the ceiling. This turns max_budget into a genuine hard
-        # cap instead of one that can be overshot by a whole LLM call.
-        if self._max_budget and self._on_budget_exceeded == "stop":
-            _est_min_cost = self._estimate_min_call_cost(
-                messages, getattr(self, 'max_tokens', None)
-            )
-            _current_cost = self._budget_cost()
-            _projected_cost = _current_cost + _est_min_cost
-            if _projected_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' would exceed budget before call: "
-                    f"${_current_cost:.4f} + est ${_est_min_cost:.4f} >= "
-                    f"${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=_current_cost,
-                    agent_id=self.name
-                )
+        self._check_budget_before_request(messages)
 
         logger.debug("%s sending messages to LLM: %s", self.name, messages)
         
@@ -3789,13 +4610,12 @@ class ChatMixin:
                 with self._llm_usage_sink(llm, custom_usage), _bind_agent_request_limiter(
                     llm, request_limiter, cancel_token
                 ):
-                    if limiter is not None and request_limiter is None:
-                        limiter.acquire()
-                        _check_chat_cancelled(cancel_token)
+                    if request_limiter is None:
+                        _acquire_slot(limiter, cancel_token)
                     return self._chat_completion_with_retry(**kwargs)
 
         # Smart fallback for streaming: try streaming first, fall back to non-streaming if unsupported
-        streaming_response = None
+        streaming_response = request_error = None
         if stream is None or stream is True:
             # Auto-detect (stream=None) and explicit stream=True both attempt streaming
             # first; sync adapters raise "Streaming is not supported", which must not
@@ -3831,10 +4651,11 @@ class ChatMixin:
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except (ToolExecutionError, InterruptedError):
+            except (ToolExecutionError, InterruptedError, BudgetExceededError):
                 # A tool failed during the streaming attempt. Re-raise so it is
                 # not relabelled as an LLM error and so the tool is not executed
-                # a second time by the non-streaming fallback below.
+                # a second time by the non-streaming fallback below. A spent
+                # budget pays for no fallback either.
                 raise
             except Exception as e:
                 from ..errors import LLMError
@@ -3844,9 +4665,8 @@ class ChatMixin:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
                 self._prevent_endpoint_tool_replay(_tool_runs_at_start, e)
                 self._raise_if_stream_replay_unsafe(e, formatted_tools, _tool_runs_at_start)
-                # For any other exception, fall back to non-streaming
-                logger.debug(f"{self.name}: Streaming attempt failed, falling back to non-streaming")
-                stream = False  # Set for the main execution below
+                # The attempt already ended in a request without streaming: the retry layer below decides.
+                request_error, stream = e, False
         
         # If stream was explicitly set or fallback occurred, use the specified/fallback value
         try:
@@ -3854,6 +4674,8 @@ class ChatMixin:
             # UNIFIED: Single protocol-driven dispatch path (fixes DRY violation)
             # All LLM providers now go through unified dispatcher for consistency and maintainability
             stream_callback = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
+            if request_error is not None:
+                raise request_error
             if streaming_response is not None:
                 final_response = streaming_response
             else:
@@ -3927,7 +4749,7 @@ class ChatMixin:
                     completion_tokens=_completion_tokens,
                     cost_usd=_cost_usd,
                 )
-                if not custom_usage:
+                if not custom_usage and final_response is not None:  # None: no reply was paid for
                     self._record_model_llm_usage(
                         _prompt_tokens, _completion_tokens, _cost_usd, model=_answer_model or self.llm
                     )
@@ -3956,7 +4778,7 @@ class ChatMixin:
             )
             
             # Use structured error classification for all error types (replaces legacy heuristic checks)
-            from ..llm.error_classifier import classify_llm_error
+            from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
             
             model_name = self.llm if isinstance(self.llm, str) else "unknown"
             session_id = getattr(self, '_session_id', 'unknown')
@@ -4039,8 +4861,12 @@ class ChatMixin:
                         stream_callback=_sync_stream_callback,
                     )
 
-                    # Apply backoff if suggested
-                    if classification.backoff_seconds and classification.backoff_seconds > 0:
+                    # A fallback to a different model can skip the rate-limit delay.
+                    if (
+                        classification.backoff_seconds
+                        and classification.backoff_seconds > 0
+                        and (classification.error_category != "rate_limit" or next_model == current_model)
+                    ):
                         _sleep_unless_cancelled(
                             classification.backoff_seconds,
                             cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None),
@@ -4050,7 +4876,7 @@ class ChatMixin:
                     # for this call. Serialise the mutate/restore window so a
                     # concurrent turn on a shared Agent can't observe the wrong
                     # model; only fallback turns contend on this lock.
-                    with self._get_model_fallback_lock().sync():
+                    with self._get_model_fallback_lock().sync(), _model_fallback_attempt(e):
                         original_llm = self.llm
                         original_dispatcher = getattr(self, '_unified_dispatcher', None)
                         try:
@@ -4079,24 +4905,24 @@ class ChatMixin:
             # fallback chain is empty, which used to give up without a retry.
             _delay = self._retry_delay(e, classification, _retry_depth)
             if _delay is not None:
-                from ..hooks import HookEvent
                 logger.info(f"[{self.name}] {type(e).__name__}: retrying in {_delay:.1f}s ({_retry_depth + 1}/{self._retry_config.max_retries})")
-                self._hook_runner.execute_sync(HookEvent.ON_RETRY, self._retry_hook_input(e, _retry_depth, _delay, "llm_request"))
+                self._notify_llm_retry(e, _retry_depth, _delay)
                 self._emit_retry_stream_event(attempt=_retry_depth + 1, max_attempts=self._retry_config.max_retries + 1,
                                               delay=_delay, reason=str(e))
                 _sleep_unless_cancelled(
                     _delay,
                     cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None),
                 )
-                return self._chat_completion(
-                    messages, temperature, tools, stream, 
-                    reasoning_steps, task_name, task_description, task_id, response_format, 
-                    _retry_depth=_retry_depth + 1,
-                    _fallback_index=_fallback_index,
-                    cancel_token=cancel_token,
-                    _recovery_state=_recovery_state,
-                    _skip_accounting=_skip_accounting,
-                )
+                with _retrying(self):
+                    return self._chat_completion(
+                        messages, temperature, tools, stream,
+                        reasoning_steps, task_name, task_description, task_id, response_format,
+                        _retry_depth=_retry_depth + 1,
+                        _fallback_index=_fallback_index,
+                        cancel_token=cancel_token,
+                        _recovery_state=_recovery_state,
+                        _skip_accounting=_skip_accounting,
+                    )
 
             # Final bounded tier: retries, fallbacks and ordinary backoff are all
             # spent. Park the live turn through a transient provider outage and
@@ -4155,13 +4981,6 @@ class ChatMixin:
                 },
             )
             
-            # Call error hook if available for error interception
-            if hasattr(self, 'on_error') and self.on_error:
-                try:
-                    self.on_error(error)
-                except Exception as hook_error:
-                    logger.debug(f"Error in on_error hook: {hook_error}")
-            
             raise error from e
 
     async def _handle_async_llm_error(
@@ -4191,11 +5010,12 @@ class ChatMixin:
         Mirrors the sync error handling logic but with async-compatible primitives.
         """
         import asyncio
-        from ..llm.error_classifier import classify_llm_error
+        from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
         from ..errors import LLMError
         
         # A fallback attempt runs on its own dispatcher, so self.llm is still the primary.
-        failed_model = getattr(_dispatcher, "model", None) or self.llm
+        failed_dispatcher = _dispatcher if _dispatcher is not None else getattr(self, "_unified_dispatcher", None)
+        failed_model = getattr(failed_dispatcher, "model", None) or self.llm
         model_name = failed_model if isinstance(failed_model, str) else "unknown"
         session_id = getattr(self, '_session_id', 'unknown')
         
@@ -4275,29 +5095,33 @@ class ChatMixin:
                     stream_callback=stream_callback if emit_events else None,
                 )
 
-                # Apply backoff if suggested
-                if classification.backoff_seconds and classification.backoff_seconds > 0:
-                    if not await _abackoff(self, classification.backoff_seconds, cancel_token):
-                        raise exc
-                
-                # Run this single retry against a throwaway dispatcher bound to
-                # the fallback model, passed per-call. This never mutates the
-                # shared self.llm / self._unified_dispatcher, so a concurrent
-                # async turn on this shared Agent keeps dispatching on the
-                # original model (correct cost / observability attribution) even
-                # while this turn is suspended on the await — no lock needed on
-                # the async path. Custom-LLM agents get None here and fall back
-                # to the shared dispatcher, matching prior behaviour.
-                _fallback_dispatcher = self._build_fallback_dispatcher(next_model)
-                return await self._execute_unified_achat_completion(
-                    messages, temperature, tools, stream,
-                    reasoning_steps, task_name, task_description, task_id, response_format,
-                    stream_callback, emit_events,
-                    _dispatcher=_fallback_dispatcher,
-                    cancel_token=cancel_token,
-                    _sync_rate_limit=_sync_rate_limit,
-                    _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1, _resume=_resume,
-                )
+                # The throwaway dispatcher keeps the shared Agent on its usual model.
+                # A custom-LLM fallback can return None and reuse the shared dispatcher.
+                with _model_fallback_attempt(exc):
+                    fallback_dispatcher = self._build_fallback_dispatcher(next_model)
+                    fallback_target = (
+                        fallback_dispatcher if fallback_dispatcher is not None
+                        else self._unified_dispatcher
+                    )
+                    fallback_model = getattr(fallback_target, "model", None) or self.llm
+                    if (
+                        classification.backoff_seconds
+                        and classification.backoff_seconds > 0
+                        and (classification.error_category != "rate_limit" or fallback_model == failed_model)
+                    ):
+                        if not await _abackoff(self, classification.backoff_seconds, cancel_token):
+                            _check_chat_cancelled(cancel_token)
+                            raise exc
+
+                    return await self._execute_unified_achat_completion(
+                        messages, temperature, tools, stream,
+                        reasoning_steps, task_name, task_description, task_id, response_format,
+                        stream_callback, emit_events,
+                        _dispatcher=fallback_dispatcher,
+                        cancel_token=cancel_token,
+                        _sync_rate_limit=_sync_rate_limit,
+                        _retry_depth=_retry_depth + 1, _fallback_index=_fallback_index + 1, _resume=_resume,
+                    )
             else:
                 logger.warning(f"[{self.name}] {classification.user_message} (no more fallback models available)")
                 # Continue to error handling without retry
@@ -4337,15 +5161,6 @@ class ChatMixin:
             _resume.update(messages=messages, _retry_depth=_retry_depth + 1,
                            _fallback_index=_fallback_index, _dispatcher=_dispatcher)
 
-        # Call error hook if available for error interception
-        if hasattr(self, 'on_error') and self.on_error:
-            try:
-                # Note: calling sync hook from async context - this is intentional
-                # for backward compatibility with existing hook implementations
-                self.on_error(error)
-            except Exception as hook_error:
-                logger.debug(f"Error in on_error hook: {hook_error}")
-        
         # Raise the enriched error, keeping the provider error as its cause
         raise error from exc
 
@@ -4366,14 +5181,39 @@ class ChatMixin:
             return {}
         return {'reasoning_effort': native['reasoning_effort']}
 
-    def _tool_call_is_stored(self, call_id):
-        """Whether the history holds this call. A turn that was cut short stores neither its calls nor their results."""
-        calls = (call for m in list(self.chat_history) for call in m.get("tool_calls") or ())
-        return any((call.get("id") if isinstance(call, dict) else getattr(call, "id", None)) == call_id for call in calls)
+    def _append_deferred_tool_message(self, message, note, call=None):
+        """Put the result in the place of the ``note`` that answered its call, where a model API expects it.
 
-    def _append_deferred_tool_message(self, message):
-        """Append the result to the history that owns the tool call."""
-        self._append_to_chat_history(message)
+        A turn that was cut short stores neither its calls nor their results. A LiteLLM turn
+        stores no call whose result is still to come, so that route also hands over the ``call``.
+        """
+        if call is None:
+            with self._history_lock:
+                replaced = _put_deferred_result(self.chat_history, message, note)
+            if replaced:  # the turn may be in the session file already, with its note
+                self._store_deferred_result(message, note)
+            else:
+                logger.debug("No note left for the deferred result of call %s", message["tool_call_id"])
+            return
+        with self._history_lock:
+            self._append_to_chat_history(call, message)
+            if (self._db is None and self._session_store is not None
+                    and self.auto_save and self.auto_save == self._session_id):
+                # The turns of this session move the auto-save position by the messages they store.
+                self._late_results = [*getattr(self, "_late_results", ()), call, message]
+                self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + 2
+
+    def _store_deferred_result(self, message, note):
+        """Give a saved session the result where it holds the note. A store without this keeps the note."""
+        replace = getattr(self._session_store, "_replace_deferred_result", None)
+        if replace is None or self._db is not None:
+            return
+        for session_id in {self._session_id, self.auto_save}:
+            if isinstance(session_id, str) and session_id:
+                try:
+                    replace(session_id, message, note)
+                except Exception as e:  # noqa: BLE001 — the history holds the result
+                    logger.warning("Failed to save a deferred tool result: %s", e)
 
     def _execute_unified_chat_completion(
         self, 
@@ -4404,7 +5244,7 @@ class ChatMixin:
         # turn replays, not the loop copy.
         turn_agent, deferred_sink = _turn_deferred.get() or (None, None)
         if turn_agent is not self:
-            deferred_sink = self._append_deferred_tool_message
+            deferred_sink = self._deferred_result_sink()
         
         # Get or create unified dispatcher
         if not hasattr(self, '_unified_dispatcher') or self._unified_dispatcher is None:
@@ -4471,7 +5311,7 @@ class ChatMixin:
                     stream = False  # Set for the main execution below
                 else:
                     raise  # Re-raise if it's a different ValueError
-            except InterruptedError:
+            except (InterruptedError, BudgetExceededError):
                 raise
             except Exception as e:
                 # Never replay a tool turn after a post-dispatch failure (#3860)
@@ -4601,24 +5441,7 @@ class ChatMixin:
             dispatched_model = self.llm
         # Pre-call budget guard (parity with sync _chat_completion). Price a
         # fallback dispatcher without mutating the agent's primary model.
-        if self._max_budget and self._on_budget_exceeded == "stop":
-            max_tokens = getattr(self, "max_tokens", None)
-            if dispatched_model == self.llm:
-                _est_min_cost = self._estimate_min_call_cost(messages, max_tokens)
-            else:
-                _est_min_cost = self._estimate_model_min_call_cost(messages, max_tokens, model=dispatched_model)
-            _current_cost = self._budget_cost()
-            _projected_cost = _current_cost + _est_min_cost
-            if _projected_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' would exceed budget before call: "
-                    f"${_current_cost:.4f} + est ${_est_min_cost:.4f} >= "
-                    f"${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=_current_cost,
-                    agent_id=self.name
-                )
+        self._check_budget_before_request(messages, model=dispatched_model)
         
         # Trigger BEFORE_LLM hook (parity with sync _chat_completion). Without
         # this, hook-based features registered on BEFORE_LLM (e.g. PII
@@ -4626,10 +5449,17 @@ class ChatMixin:
         # async path. Only build the input if a hook is actually registered.
         _achat_start_time = time.time()
         # Adopts any BEFORE_LLM hook mutations (e.g. PII redactor).
-        messages, _block_reason = await self._abefore_llm_gate(messages, temperature)
+        # Gate on the model this call is actually dispatched to (a fallback
+        # dispatcher differs from ``self.llm``).
+        messages, _block_reason = await self._abefore_llm_gate(messages, temperature, dispatched_model)
         if _block_reason is not None:
             self._mark_planned_turn_blocked()
             return f"[LLM request blocked by hook: {_block_reason}]"
+
+        # As on the sync path: a late result goes to the history that a later turn replays.
+        turn_agent, deferred_sink = _turn_deferred.get() or (None, None)
+        if turn_agent is not self:
+            deferred_sink = self._deferred_result_sink()
 
         # Execute unified async dispatch with all necessary parameters
         # Includes all parameters from both legacy paths to ensure full compatibility
@@ -4638,9 +5468,10 @@ class ChatMixin:
                 stream_callback = getattr(self.stream_emitter, 'emit', None)
             adapter = getattr(dispatcher, "adapter", None)
             dispatched_llm = adapter.llm if isinstance(adapter, LiteLLMAdapter) else None
-            usage_kwargs = {"_return_raw_answer": True} if dispatched_llm is not None else self._loop_usage_kwargs(
-                sync_rate_limit=_sync_rate_limit, model=dispatched_model
-            )
+            usage_kwargs = {"_return_raw_answer": True} if dispatched_llm is not None else {
+                "deferred_history_sink": deferred_sink,
+                **self._loop_usage_kwargs(sync_rate_limit=_sync_rate_limit, model=dispatched_model),
+            }
             dispatch_kwargs = dict(
                 **usage_kwargs,
                 cancel_token=cancel_token,
@@ -4684,6 +5515,7 @@ class ChatMixin:
                     or None
                 ),
             )
+            dispatch_kwargs.update(self._helper_request_kwargs(dispatcher))
 
             usage_tally = []
             if dispatched_llm is None:
@@ -4698,18 +5530,14 @@ class ChatMixin:
                 with self._llm_usage_sink(dispatched_llm, usage_tally), _bind_agent_request_limiter(
                     dispatched_llm, request_limiter, cancel_token
                 ):
-                    if limiter is not None and request_limiter is None:
-                        if _sync_rate_limit:
-                            await asyncio.to_thread(limiter.acquire)
-                        else:
-                            await limiter.acquire_async()
-                        _check_chat_cancelled(cancel_token)
+                    if request_limiter is None:
+                        await _aacquire_slot(limiter, cancel_token, on_thread=_sync_rate_limit)
                     final_response = await dispatcher.achat_completion(**dispatch_kwargs)
 
             _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(
                 final_response, model=dispatched_model
             )
-            if not usage_tally:
+            if not usage_tally and final_response is not None:  # None: no reply was paid for
                 self._record_model_llm_usage(
                     _prompt_tokens, _completion_tokens, _cost_usd, model=dispatched_model
                 )
@@ -4778,9 +5606,9 @@ class ChatMixin:
                     ]
                     or None
                 ),
-                              task_name=None,  # Not available in this context
-                              task_description=None,  # Not available in this context
-                              task_id=None)  # Not available in this context
+                              task_name=task_name,
+                              task_description=task_description,
+                              task_id=task_id)
             self._final_display_shown = True
 
     def _display_generating(self, content: str, start_time: float):
@@ -4823,14 +5651,28 @@ class ChatMixin:
         # Fast path: no context management
         if not self.context_manager:
             return messages, None
-        
+
+        from collections.abc import Sized
+
+        context_tools = tools
         try:
+            # Materialize only reusable unsized providers; preserve one-shot payloads.
+            if tools is None:
+                context_tools = []
+            elif not isinstance(tools, Sized):
+                try:
+                    tool_iterator = iter(tools)
+                except TypeError:
+                    context_tools = [tools]
+                else:
+                    context_tools = [] if tool_iterator is tools else list(tool_iterator)
+
             # First check if compression will be needed
             self.context_manager._ledger.reset()
             if system_prompt:
                 self.context_manager._ledger.track_system_prompt(system_prompt)
-            if tools:
-                self.context_manager._ledger.track_tools(tools or [])
+            if context_tools:
+                self.context_manager._ledger.track_tools(context_tools)
             self.context_manager._ledger.track_history(messages)
             
             utilization = self.context_manager._ledger.get_utilization()
@@ -4838,37 +5680,15 @@ class ChatMixin:
             
             # Only call on_pre_compress hook when compression will actually occur
             if needs_optimization and self._memory_instance:
-                try:
-                    # Try async version first if in async context, fallback to sync
-                    import asyncio
-                    summary = ""
-                    try:
-                        loop = asyncio.get_running_loop()
-                        # In async context - run async hook if available
-                        if hasattr(self._memory_instance, 'aon_pre_compress'):
-                            # Schedule async hook without blocking
-                            task = asyncio.create_task(self._memory_instance.aon_pre_compress(messages))
-                            # For now, we'll run sync hook to avoid blocking
-                            # TODO: Make this method async-aware or run async hook in background
-                            if hasattr(self._memory_instance, 'on_pre_compress'):
-                                summary = self._memory_instance.on_pre_compress(messages)
-                        elif hasattr(self._memory_instance, 'on_pre_compress'):
-                            summary = self._memory_instance.on_pre_compress(messages)
-                    except RuntimeError:
-                        # Not in async context - use sync hook
-                        if hasattr(self._memory_instance, 'on_pre_compress'):
-                            summary = self._memory_instance.on_pre_compress(messages)
-                    
-                    if summary:
-                        logger.debug(f"[{self.name}] Memory provider extracted: {summary[:100]}...")
-                except Exception as e:
-                    logger.warning(f"[{self.name}] Memory on_pre_compress hook failed: {e}")
-            
+                from ..compaction.memory_flush import tell_memory_sync
+
+                tell_memory_sync(self, messages)
+
             # Process through context manager
             result = self.context_manager.process(
                 messages=messages,
                 system_prompt=system_prompt,
-                tools=tools or [],
+                tools=context_tools,
                 trigger="turn",
             )
             
@@ -4892,7 +5712,7 @@ class ChatMixin:
                 # Count the whole request (history + system prompt + tool schemas),
                 # otherwise a large prompt/tool block can push the call over the
                 # window while the history alone stays under the threshold.
-                overhead = self._estimate_request_overhead_tokens(system_prompt, tools)
+                overhead = self._estimate_request_overhead_tokens(system_prompt, context_tools)
                 current_tokens = estimate_messages_tokens(optimized) + overhead
                 
                 # If over 95% of limit, apply emergency truncation
@@ -4927,7 +5747,7 @@ class ChatMixin:
                 # Include the system prompt and tool schemas in the budget: the
                 # request can exceed the window on those alone even when the
                 # history is under the threshold.
-                overhead = self._estimate_request_overhead_tokens(system_prompt, tools)
+                overhead = self._estimate_request_overhead_tokens(system_prompt, context_tools)
                 if estimate_messages_tokens(messages) + overhead > model_limit * 0.95:
                     target = max(1, int(model_limit * 0.8) - overhead)
                     truncated = self.context_manager.emergency_truncate(messages, target)
@@ -5073,19 +5893,24 @@ class ChatMixin:
     def chat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Type[_OutputT]] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, _OutputT]]: ...
 
     @serial_turn
+    @configured_turn
     def chat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Any] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, "BaseModel"]]:
         """
         Chat with the agent.
         
         Args:
             prompt: Text query that WILL be stored in chat_history
-            attachments: Optional list of image/file paths that are ephemeral
-                        (used for THIS turn only, NEVER stored in history).
+            attachments: Optional list of image/file paths for this turn. Images are sent
+                        again with later turns, never written to a stored session.
                         Supports: file paths, URLs, or data URIs.
+            config: Optional ``model``, ``provider`` and ``temperature`` for THIS turn only,
+                        such as ``{"model": "anthropic/claude-sonnet-5-5"}``.
             tool_choice: Optional tool choice mode ('auto', 'required', 'none').
                         'required' forces the LLM to call a tool before responding.
             ...other args...
         """
+        turn_context = self._take_turn_context()
+
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
         # because AgentTeam and AgentFlow call these three directly -- an
@@ -5104,7 +5929,7 @@ class ChatMixin:
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
@@ -5125,15 +5950,6 @@ class ChatMixin:
             # handing off to the managed backend, so backend requests obey the
             # same request limits and cancel token as direct-LLM calls instead
             # of bypassing both guards (parity with the async achat() path).
-            _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
-            if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
-                reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
-                raise InterruptedError(f"Agent chat cancelled: {reason}")
-            if self._rate_limiter is not None:
-                self._rate_limiter.acquire()
-            if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
-                reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
-                raise InterruptedError(f"Agent chat cancelled: {reason}")
             # Extract kwargs for delegation, excluding 'self' and function locals
             delegation_kwargs = {
                 'temperature': temperature,
@@ -5151,7 +5967,9 @@ class ChatMixin:
                 'attachments': attachments,
                 'tool_choice': tool_choice
             }
-            return self._delegate_to_backend(prompt, **delegation_kwargs)
+            with self._backend_turn(cancel_token) as _cancel:
+                _acquire_slot(self._rate_limiter, _cancel)
+                return self._delegate_to_backend(prompt, context=turn_context, **delegation_kwargs)
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -5174,6 +5992,7 @@ class ChatMixin:
                 cancel_source, explicit=cancel_token is not None
             )
             self._active_turn_token = _cancel
+            self._last_stop_reason = "completed"  # setup may raise before the turn starts
             _cancel_ctx = _enter_turn(self, _cancel)
             if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
                 reason = getattr(_cancel, "reason", None) or "cancelled before LLM call"
@@ -5190,25 +6009,21 @@ class ChatMixin:
                 self._start_run(prompt if isinstance(prompt, str) else str(prompt))
             _scope_token = self._enter_turn_tool_scope(tools)
             try:
-                result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel)
+                result = self._chat_impl(prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice, seed=seed, cancel_token=_cancel, turn_context=turn_context)
             finally:
                 self._exit_turn_tool_scope(_scope_token)
             db_output = str(result) if result is not None else None
             # A guardrail-blocked turn returns a non-None refusal string; it must
             # be recorded as "error", not "completed" (the answer was rejected).
-            db_status = "cancelled" if _cancel is not None and _cancel.was_cancelled() else (
-                "error" if result is None else "completed"
-            )
+            stopped = _stopped_unanswered(_cancel)
+            db_status = "cancelled" if stopped else ("error" if result is None else "completed")
             if durable_context is not None:
-                outcome = (
-                    "cancelled"
-                    if _cancel is not None and _cancel.was_cancelled()
-                    else ("failed" if result is None else "succeeded")
-                )
+                outcome = "cancelled" if stopped else ("failed" if result is None else "succeeded")
                 durable_context.finalize(outcome)
                 self.execution.resume_run_id = None
             return result
         except ToolExecutionError as exc:
+            self._record_raised_turn()
             if durable_context is not None and not exc.is_retryable:
                 durable_context.finalize("failed")
                 self.execution.resume_run_id = None
@@ -5218,6 +6033,10 @@ class ChatMixin:
             if durable_context is not None:
                 durable_context.finalize("cancelled")
                 self.execution.resume_run_id = None
+            raise
+        except Exception as exc:
+            self._record_raised_turn()
+            self._call_on_error(exc)  # raised to the caller instead of returning None
             raise
         finally:
             try:
@@ -5238,11 +6057,15 @@ class ChatMixin:
                     self._active_turn_token = None
                 _exit_turn(self, _cancel_ctx)
                 if _cancel is not None:
-                    if getattr(_cancel, "timed_out", False):
-                        self._last_stop_reason = "timeout"
+                    _note_stopped_turn(self, _cancel)
                     _cancel.close()
 
-    def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None):
+    def _record_raised_turn(self):
+        """A turn that ends by raising stopped with an error, unless something else already stopped it."""
+        if getattr(self, "_last_stop_reason", "completed") == "completed":
+            self._last_stop_reason = "error"
+
+    def _chat_impl(self, prompt, temperature, tools, output_json, output_pydantic, reasoning_steps, stream, task_name, task_description, task_id, config, force_retrieval, skip_retrieval, attachments, _trace_emitter, tool_choice=None, seed=None, cancel_token=None, turn_context=None):
         """Internal chat implementation (extracted for trace wrapping)."""
         # The stream this turn replaces may have stored the prompt already; a turn
         # started inside this one still stores its own.
@@ -5257,8 +6080,8 @@ class ChatMixin:
         self._last_stop_reason = "completed"
         self._last_error = None
         cli_backend = getattr(self, "_cli_backend", None)
-        if self._rate_limiter is not None and cli_backend is not None:
-            self._rate_limiter.acquire()
+        if cli_backend is not None:
+            _acquire_slot(self._rate_limiter, cancel_token)
         
         # Initialize DB session on first chat (lazy)
         self._init_db_session()
@@ -5268,9 +6091,12 @@ class ChatMixin:
         self._init_session_store()
 
         # Trigger BEFORE_AGENT hook (the helper only builds input if a hook is registered)
-        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
-        if not allowed:
-            return None
+        if _stream_sent_before_agent.get() is self:  # sent by the stream that this turn replaces
+            _stream_sent_before_agent.set(None)  # a turn started inside this one sends its own
+        else:
+            allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+            if not allowed:
+                return None
 
         if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
@@ -5278,7 +6104,7 @@ class ChatMixin:
             return run_coroutine_from_any_context(
                 self._chat_via_cli_backend(
                     prompt, attachments=attachments, cancel_token=cancel_token,
-                    output_pydantic=output_pydantic,
+                    output_pydantic=output_pydantic, context=turn_context,
                 ), timeout=None,
             )
 
@@ -5316,9 +6142,12 @@ class ChatMixin:
         # guard returns before touching the backend.
         memory_prefetch_context = self._prefetch_memory(prompt)
         
-        llm_prompt = self._add_knowledge_context(
-            prompt, llm_prompt, force=force_retrieval, skip=skip_retrieval,
-        )
+        if turn_context is not None:  # the caller searched already
+            llm_prompt = self._with_context_block(llm_prompt, turn_context)
+        else:
+            llm_prompt = self._add_knowledge_context(
+                prompt, llm_prompt, force=force_retrieval, skip=skip_retrieval,
+            )
         model_prompt = self._apply_prompt_templates(llm_prompt)
         if self._using_custom_llm:
             # Track messages THIS turn appends so a failure rolls back only our
@@ -5367,6 +6196,7 @@ class ChatMixin:
                                 converted_tools.append(t)
                         tool_param = converted_tools
                         logger.debug(f"Converted {len(converted_tools)} tools from list")
+                tool_param = self._tools_for_llm_instance(tool_param)
                 
                 # Store chat history length for potential rollback
                 chat_history_length = len(self.chat_history)
@@ -5377,11 +6207,7 @@ class ChatMixin:
                     # Extract text from multimodal prompts
                     normalized_content = next((item["text"] for item in prompt if item.get("type") == "text"), "")
                 
-                # Add user message to chat history BEFORE LLM call so handoffs can access it
-                # Use atomic check-then-act to prevent TOCTOU race conditions
-                if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
-                    if not prompt_stored:
-                        self._persist_message("user", normalized_content)
+                commit_reply = self._stage_prompt(normalized_content, prompt_stored, llm_prompt)
                 
                 try:
                     # --- Proactive Context Budget Management (sync custom LLM path) ---
@@ -5404,18 +6230,23 @@ class ChatMixin:
                             raise
                         logger.debug(f"[proactive-context-sync] fallback to original history: {_ce}")
                         working_history = self.chat_history
+
+                    # Compact the request now and replace shared history only
+                    # after this turn succeeds.
+                    pending_compaction = None
+                    if working_history is self.chat_history:
+                        from ..hooks import HookEvent as _HE
+                        history_snapshot = list(working_history)
+                        fallback_history = list(history_snapshot)
+                        if self._apply_context_compaction(fallback_history, _HE):
+                            if getattr(self, "_compaction_view", None) is None:
+                                pending_compaction = (fallback_history, history_snapshot)
+                            working_history = fallback_history
                     
-                    # Apply legacy context management on the (possibly compacted) history
-                    # Zero overhead when context=False
-                    processed_history, context_result = self._apply_context_management(
-                        messages=working_history,
-                        system_prompt=system_prompt_for_llm,
-                        tools=tool_param,
-                    )
                     durable_context = self._get_durable_run_context()
                     if durable_context is not None:
-                        processed_history = durable_context.restore_messages(
-                            list(processed_history)
+                        working_history = durable_context.restore_messages(
+                            list(working_history), self.execute_tool
                         )
                     
                     # Pass everything to LLM class
@@ -5423,7 +6254,7 @@ class ChatMixin:
                     llm_kwargs = dict(
                         prompt=model_prompt,
                         system_prompt=system_prompt_for_llm,
-                        chat_history=self._history_before_turn(processed_history, normalized_content),
+                        chat_history=self._history_before_turn(working_history, normalized_content),
                         temperature=temperature,
                         tools=tool_param,
                         output_json=output_json,
@@ -5474,7 +6305,12 @@ class ChatMixin:
                     if hasattr(self, '_drain_steering_messages') and getattr(self, '_message_steering', None) is not None:
                         llm_kwargs['steering_drain'] = self._drain_steering_messages
 
-                    response_text = self._custom_llm_get_response_with_recovery(llm_kwargs)
+                    self._budget_custom_llm_request(llm_kwargs)
+
+                    with _capture_tool_turns(enabled=durable_context is None) as captured:
+                        response_text = self._custom_llm_get_response_with_recovery(llm_kwargs)
+                    tool_turns = _tool_turns_for_response(captured, response_text) if durable_context is None else None
+                    response_text = self._custom_llm_reflect(llm_kwargs, response_text)
 
                     # Log completion time if in debug mode
                     if get_logger().getEffectiveLevel() == logging.DEBUG:
@@ -5486,10 +6322,10 @@ class ChatMixin:
                         validated_response = self._apply_guardrail_with_retry(
                             response_text, prompt, temperature, tools, task_name,
                             task_description, task_id, cancel_token=cancel_token,
-                            messages=self._custom_llm_hook_messages(llm_kwargs),
+                            messages=self._custom_llm_hook_messages(llm_kwargs), tool_turns=tool_turns,
                         )
                         # Commit only the approved reply (never the rejected one).
-                        self._commit_assistant_reply(validated_response)
+                        commit_reply(validated_response, tool_turns=tool_turns)
                         # Coerce into the requested Pydantic model so callers
                         # get a validated instance, not a raw JSON string.
                         # Only output_pydantic changes the return type; output_json
@@ -5501,7 +6337,13 @@ class ChatMixin:
                             )
                         # Execute callback and display after validation
                         self._execute_callback_and_display(prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
-                        return self._trigger_after_agent_hook(prompt, validated_response, start_time)
+                        reply = self._trigger_after_agent_hook(prompt, validated_response, start_time)
+                        if pending_compaction is not None and getattr(self, "_compaction_view", None) is None:
+                            compacted, snapshot = pending_compaction
+                            self._replace_chat_history(
+                                compacted, previous_history=snapshot, require_current_prefix=True
+                            )
+                        return reply
                     except Exception as e:
                         logger.error(f"Agent {self.name}: Guardrail validation failed for custom LLM: {e}")
                         # Rollback chat history on guardrail failure
@@ -5517,7 +6359,13 @@ class ChatMixin:
                     if _is_fatal_model_error(e):
                         raise
                     return self._none_after_failed_turn(e)
-            except (ToolExecutionError, BudgetExceededError):
+            except (ToolExecutionError, BudgetExceededError) as e:
+                stopped_turns = _take_tool_turns(e)
+                if isinstance(e, BudgetExceededError):
+                    self._last_stop_reason = "error"
+                if stopped_turns:
+                    commit_reply(_STOPPED_TURN, tool_turns=stopped_turns)
+                self._rollback_unanswered_prompt(stream_stored=prompt_stored)
                 raise
             except Exception as e:
                 self._last_stop_reason = "error"
@@ -5558,8 +6406,8 @@ class ChatMixin:
             # messages and corrupted the shared transcript.
             _turn_token = self._begin_turn_tracking()
             # The turn's tool calls are stored with its reply; their deferred results come after them.
-            _deferred = _DeferredResults(
-                lambda m: self._tool_call_is_stored(m["tool_call_id"]) and self._append_deferred_tool_message(m))
+            _add_result = self._deferred_result_sink()
+            _deferred = _DeferredResults(_add_result)
             _deferred.hold()
             _deferred_token = _turn_deferred.set((self, _deferred))
 
@@ -5575,14 +6423,7 @@ class ChatMixin:
                     # Extract text from multimodal prompts
                     normalized_content = next((item["text"] for item in original_prompt if item.get("type") == "text"), "")
 
-                # Add user message to chat history BEFORE LLM call so handoffs can
-                # access it. Use atomic check-then-act to prevent TOCTOU races: an
-                # unatomic read of chat_history[-1] followed by a separate append
-                # lets a concurrent turn's user message be mistaken for this turn's
-                # own duplicate, silently dropping this user turn from the record.
-                if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
-                    if not prompt_stored:
-                        self._persist_message("user", normalized_content)
+                commit_reply = self._stage_prompt(normalized_content, prompt_stored, llm_prompt)
 
                 reflection_count = 0
                 start_time = time.time()
@@ -5629,7 +6470,7 @@ class ChatMixin:
                         else:
                             message = response.choices[0].message
                             content = message.content
-                        response_text = content.strip() if content else ""
+                        response_text = content if content and content.strip() else ""
                         if output_pydantic and not response_text and message is not None:
                             parsed_only = getattr(message, "parsed", None)
                             if parsed_only is not None:
@@ -5646,7 +6487,7 @@ class ChatMixin:
                             # reply is committed to history/DB only once approved.
                             try:
                                 validated_response = self._apply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, response_format=response_format, tool_turns=tool_turns)
-                                self._commit_assistant_reply(validated_response, tool_turns=tool_turns, deferred=_deferred)
+                                commit_reply(validated_response, tool_turns=tool_turns, deferred=_deferred)
                                 # Coerce into the requested Pydantic model so callers
                                 # get a validated instance, not a raw JSON string.
                                 # output_json intentionally stays a string (backward compat).
@@ -5674,7 +6515,7 @@ class ChatMixin:
                                 try:
                                     validated_reasoning = self._apply_guardrail_with_retry(message.reasoning_content, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, tool_turns=tool_turns)
                                     # Commit the approved text, not the unchecked answer.
-                                    self._commit_assistant_reply(validated_reasoning, tool_turns=tool_turns, deferred=_deferred)
+                                    commit_reply(validated_reasoning, tool_turns=tool_turns, deferred=_deferred)
                                     # Execute callback after validation
                                     self._execute_callback_and_display(original_prompt, validated_reasoning, time.time() - start_time, task_name, task_description, task_id)
                                     return self._trigger_after_agent_hook(original_prompt, validated_reasoning, start_time)
@@ -5689,7 +6530,7 @@ class ChatMixin:
                             # Apply guardrail to regular response
                             try:
                                 validated_response = self._apply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, response_format=response_format, tool_turns=tool_turns)
-                                self._commit_assistant_reply(validated_response, tool_turns=tool_turns, deferred=_deferred)
+                                commit_reply(validated_response, tool_turns=tool_turns, deferred=_deferred)
                                 # Execute callback after validation
                                 self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                 return self._trigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -5746,7 +6587,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # Apply guardrail validation after satisfactory reflection
                                 try:
                                     validated_response = self._apply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, tool_turns=tool_turns)
-                                    self._commit_assistant_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns, deferred=_deferred)
+                                    commit_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns, deferred=_deferred)
                                     # Execute callback after validation
                                     self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                     return self._trigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -5763,7 +6604,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # Apply guardrail validation after max reflections
                                 try:
                                     validated_response = self._apply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, tool_turns=tool_turns)
-                                    self._commit_assistant_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns, deferred=_deferred)
+                                    commit_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns, deferred=_deferred)
                                     # Execute callback after validation
                                     self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                     return self._trigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -5776,16 +6617,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # If not satisfactory and not at max reflections, continue with regeneration
                             logger.debug(f"{self.name} reflection count {reflection_count + 1}, continuing reflection process")
                             messages.append({"role": "user", "content": "Now regenerate your response using the reflection you made"})
-                            # For reflection, always use non-streaming to ensure compatibility with sync adapters
-                            # and to avoid streaming complexity during regeneration process
-                            use_stream = False
-                            response = self._chat_completion(messages, temperature=temperature, tools=None, stream=use_stream, task_name=task_name, task_description=task_description, task_id=task_id, cancel_token=cancel_token)
-                            content = response if isinstance(response, str) else response.choices[0].message.content
-                            response_text = content.strip() if content else ""
                             reflection_count += 1
-                            continue  # Continue the loop for more reflections
+                            continue  # The request at the top of the loop writes the new answer
 
-                        except BudgetExceededError:
+                        except (BudgetExceededError, InterruptedError):
                             self._rollback_chat_history_to(chat_history_length)
                             raise
                         except Exception as e:
@@ -5802,13 +6637,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         _get_display_functions()['display_self_reflection']("Maximum reflection count reached after repeated parse errors, returning current response", console=self.console)
                                     try:
                                         validated_response = self._apply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, cancel_token=cancel_token, messages=messages, tool_turns=tool_turns)
-                                        self._commit_assistant_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns, deferred=_deferred)
+                                        commit_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns, deferred=_deferred)
                                         self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                         return self._trigger_after_agent_hook(original_prompt, validated_response, start_time)
+                                    except BudgetExceededError:
+                                        raise
                                     except Exception as guard_e:
                                         logger.error(f"Agent {self.name}: Guardrail validation failed after reflection error: {guard_e}")
                                         self._rollback_chat_history_to(chat_history_length)
-                                        return None
+                                        return self._guardrail_blocked_message(guard_e)
                                 continue  # Continue even after error to try again
                     except Exception:
                         # Catch any exception from the inner try block and re-raise to outer handler
@@ -5816,9 +6653,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except InterruptedError:
                 self._rollback_chat_history_to(chat_history_length)
                 raise
-            except (ToolExecutionError, BudgetExceededError):
+            except (ToolExecutionError, BudgetExceededError) as e:
+                stopped_turns = _take_tool_turns(e)
+                if isinstance(e, BudgetExceededError):
+                    self._last_stop_reason = "error"
+                if stopped_turns:
+                    commit_reply(_STOPPED_TURN, tool_turns=stopped_turns, deferred=_deferred)
                 # Parity with the custom-LLM and async paths: a budget stop must
                 # reach the caller, not turn into a ``None`` reply.
+                self._rollback_unanswered_prompt(stream_stored=prompt_stored)
                 raise
             except Exception as e:
                 self._last_stop_reason = "error"
@@ -5850,13 +6693,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
     async def achat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Type[_OutputT]] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, _OutputT]]: ...
 
     @serial_aturn
+    @configured_aturn
     async def achat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, output_json: Optional[Any] = None, output_pydantic: Optional[Any] = None, reasoning_steps: bool = False, stream: Optional[bool] = None, task_name: Optional[str] = None, task_description: Optional[str] = None, task_id: Optional[str] = None, config: Optional[Dict[str, Any]] = None, force_retrieval: bool = False, skip_retrieval: bool = False, attachments: Optional[List[str]] = None, tool_choice: Optional[str] = None, seed: Optional[int] = None, cancel_token: Optional[Any] = None) -> Optional[Union[str, "BaseModel"]]:
         """Async version of chat method with self-reflection support.
         
         Args:
             prompt: Text query that WILL be stored in chat_history
-            attachments: Optional list of image/file paths that are ephemeral
-                        (used for THIS turn only, NEVER stored in history).
+            attachments: Optional list of image/file paths for this turn. Images are sent
+                        again with later turns, never written to a stored session.
         """
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
@@ -5875,7 +6719,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 steering_msg = self._check_steering_messages()
                 if steering_msg:
                     # Inject steering message into prompt with clear separator
-                    prompt = f"{prompt}\n\n{steering_msg}"
+                    prompt = self._prompt_with_steering(prompt, [{"content": steering_msg}])
             except Exception as e:
                 logger.warning(f"Steering check failed, continuing without steering: {e}")
 
@@ -5891,15 +6735,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # handing off to the managed backend, so backend requests obey the
             # same request limits and cancel token as direct-LLM calls instead
             # of bypassing both guards.
-            _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
-            if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
-                reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
-                raise InterruptedError(f"Agent chat cancelled: {reason}")
-            if self._rate_limiter is not None:
-                await self._rate_limiter.acquire_async()
-            if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
-                reason = getattr(_cancel, "reason", None) or "cancelled before backend call"
-                raise InterruptedError(f"Agent chat cancelled: {reason}")
             delegation_kwargs = {
                 'temperature': temperature,
                 'tools': tools,
@@ -5916,7 +6751,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 'attachments': attachments,
                 'tool_choice': tool_choice,
             }
-            return await self._adelegate_to_backend(prompt, **delegation_kwargs)
+            with self._backend_turn(cancel_token) as _cancel:
+                await _aacquire_slot(self._rate_limiter, _cancel)
+                return await self._adelegate_to_backend(prompt, **delegation_kwargs)
 
         # Emit context trace event (zero overhead when not set)
         from ..trace.context_events import get_context_emitter
@@ -5933,6 +6770,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             cancel_source, explicit=cancel_token is not None
         )
         self._active_turn_token = _cancel
+        self._last_stop_reason = "completed"  # setup may raise before the turn starts
         _cancel_ctx = _enter_turn(self, _cancel)
         try:
             if _cancel is not None and _cancel.is_set():
@@ -5967,28 +6805,30 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             db_output = str(result) if result is not None else None
             # A guardrail-blocked turn returns a non-None refusal string; record
             # it as "error", not "completed" (see sync chat()).
-            db_status = "cancelled" if _cancel is not None and _cancel.was_cancelled() else (
-                "error" if result is None else "completed"
-            )
+            stopped = _stopped_unanswered(_cancel)
+            db_status = "cancelled" if stopped else ("error" if result is None else "completed")
             if durable_context is not None:
-                outcome = (
-                    "cancelled"
-                    if _cancel is not None and _cancel.was_cancelled()
-                    else ("failed" if result is None else "succeeded")
-                )
+                outcome = "cancelled" if stopped else ("failed" if result is None else "succeeded")
                 await durable_context.afinalize(outcome)
                 self.execution.resume_run_id = None
             return result
         except ToolExecutionError as exc:
+            self._record_raised_turn()
             if durable_context is not None and not exc.is_retryable:
                 await durable_context.afinalize("failed")
                 self.execution.resume_run_id = None
             raise
         except (InterruptedError, asyncio.CancelledError):
             db_status = "cancelled"
+            if self._last_stop_reason == "completed":  # cancelled before the turn had a reason
+                self._last_stop_reason = "cancelled"
             if durable_context is not None:
                 await durable_context.afinalize("cancelled")
                 self.execution.resume_run_id = None
+            raise
+        except Exception as exc:
+            self._record_raised_turn()
+            self._call_on_error(exc)  # raised to the caller instead of returning None
             raise
         finally:
             try:
@@ -6010,8 +6850,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self._active_turn_token = None
                         _exit_turn(self, _cancel_ctx)
                         if _cancel is not None:
-                            if getattr(_cancel, "timed_out", False):
-                                self._last_stop_reason = "timeout"
+                            _note_stopped_turn(self, _cancel)
                             _cancel.close()
 
     async def _aprepare_guarded_prompt(self, prompt):
@@ -6063,17 +6902,24 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
     def _prepare_before_agent_prompt(self, prompt, tools=None):
         """Sync counterpart of ``_aprepare_before_agent_prompt``."""
+        allowed, prompt, _ = self._prepare_before_agent_prompt_with_reason(prompt, tools)
+        return allowed, prompt
+
+    def _prepare_before_agent_prompt_with_reason(self, prompt, tools=None):
+        """Prepare the sync prompt and retain the first denial reason for observers."""
         from ..hooks import HookEvent
 
         # Load skills before tools are snapshotted for this turn.
         if getattr(self, "_skills_pending", None) and self._skills_pending():
             self._ensure_skills_ready()
         if not self._hook_runner.registry.has_hooks(HookEvent.BEFORE_AGENT):
-            return True, prompt
+            return True, prompt, None
         results = self._hook_runner.execute_sync(
             HookEvent.BEFORE_AGENT, self._before_agent_input(prompt, tools)
         )
-        return self._apply_before_agent_results(results, prompt)
+        allowed, prompt = self._apply_before_agent_results(results, prompt)
+        reason = None if allowed else self._hook_runner.get_blocking_reason(results)
+        return allowed, prompt, reason
 
     async def _aprepare_before_agent_prompt(self, prompt, tools=None):
         from ..hooks import HookEvent
@@ -6102,11 +6948,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         self._last_stop_reason = "completed"
         self._last_error = None
         cli_backend = getattr(self, "_cli_backend", None)
-        if self._rate_limiter is not None and (
-            cli_backend is not None
-            or (not self._using_custom_llm and not getattr(self, "_use_unified_llm_dispatch", True))
+        if cli_backend is not None or (
+            not self._using_custom_llm and not getattr(self, "_use_unified_llm_dispatch", True)
         ):
-            await self._rate_limiter.acquire_async()
+            await _aacquire_slot(self._rate_limiter, cancel_token)
         # C2 - cooperative cancellation: abort early if a pre-set token is given
         _cancel = cancel_token if cancel_token is not None else getattr(self, "interrupt_controller", None)
         if _cancel is not None and getattr(_cancel, "is_set", lambda: False)():
@@ -6156,7 +7001,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         
         start_time = time.time()
         reasoning_steps = reasoning_steps or self.reasoning_steps
-        chat_history_length = None
+        chat_history_length = _deferred = None
 
         # Async adapters are awaited (sync adapters are offloaded by
         # AsyncMemoryMixin), so turn-start retrieval never blocks the loop.
@@ -6189,10 +7034,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Extract text from multimodal prompts
                     normalized_content = next((item["text"] for item in prompt if item.get("type") == "text"), "")
                 
-                # Add user message to chat history BEFORE LLM call so handoffs can access it.
-                # Use atomic check-then-act to prevent TOCTOU race conditions (matches sync chat()).
-                if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
-                    await self._apersist_message("user", normalized_content)
+                commit_reply = await self._astage_prompt(normalized_content, llm_prompt)
 
                 # --- Proactive Context Budget Management (async custom LLM path) ---
                 from ..context.policy import CompactionRoute, CompactionStrategy
@@ -6241,11 +7083,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Restore against the raw source to avoid re-adding an existing pair.
                         raw_history = list(self.chat_history)
                         raw_length = len(raw_history)
-                        restored = await durable_context.arestore_messages(raw_history)
+                        restored = await durable_context.arestore_messages(raw_history, self.execute_tool)
                         replayed_turns = restored[raw_length:]
                         effective_history = effective_history + replayed_turns
                     else:
-                        effective_history = await durable_context.arestore_messages(list(effective_history))
+                        effective_history = await durable_context.arestore_messages(
+                            list(effective_history), self.execute_tool
+                        )
 
                 try:
                     _custom_system_prompt = self._build_system_prompt(
@@ -6258,7 +7102,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'system_prompt': _custom_system_prompt,
                         'chat_history': self._history_before_turn(effective_history, normalized_content),
                         'temperature': temperature,
-                        'tools': tools,
+                        'tools': await self._atools_for_llm_instance(tools),
                         'output_json': output_json,
                         'output_pydantic': output_pydantic,
                         'verbose': self.verbose,
@@ -6284,6 +7128,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         'stream': stream
                     }
                     
+                    effective_tool_choice = tool_choice or getattr(self, '_yaml_tool_choice', None)
+                    if effective_tool_choice:
+                        llm_kwargs['tool_choice'] = effective_tool_choice
+
                     # C1 - per-call seed overrides llm_instance.seed for determinism  
                     if seed is not None:
                         llm_kwargs['seed'] = seed
@@ -6302,20 +7150,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         llm_kwargs['steering_drain'] = self._drain_steering_messages
 
                     if self.context_manager:
-                        # Budget the actual request, then split off the possibly
-                        # shortened prompt before the backend appends it again.
-                        request = self._custom_llm_hook_messages(llm_kwargs)
-                        history, _ = await asyncio.to_thread(
-                            self._apply_context_management,
-                            request[1:] if _custom_system_prompt else request,
-                            _custom_system_prompt, tools,
-                        )
-                        if history and history[-1].get("role") == "user":
-                            llm_kwargs["prompt"] = history[-1]["content"]
-                            history = history[:-1]
-                        llm_kwargs["chat_history"] = history
+                        await asyncio.to_thread(self._budget_custom_llm_request, llm_kwargs)
 
-                    response_text = await self._custom_llm_get_response_with_recovery_async(llm_kwargs)
+                    with _capture_tool_turns(enabled=durable_context is None) as captured:
+                        response_text = await self._custom_llm_get_response_with_recovery_async(llm_kwargs)
+                    tool_turns = _tool_turns_for_response(captured, response_text) if durable_context is None else None
+                    response_text = await self._custom_llm_reflect_async(llm_kwargs, response_text)
 
                     # Retain native session turns after a declined checkpoint so
                     # a later compaction can still summarize the whole prefix.
@@ -6333,10 +7173,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         validated_response = await self._aapply_guardrail_with_retry(
                             response_text, prompt, temperature, tools, task_name,
                             task_description, task_id,
-                            messages=self._custom_llm_hook_messages(llm_kwargs),
+                            messages=self._custom_llm_hook_messages(llm_kwargs), tool_turns=tool_turns,
                         )
                         # Commit + persist only the approved reply (matches sync chat()).
-                        await self._acommit_assistant_reply(validated_response, tool_turns=replayed_turns)
+                        await commit_reply(validated_response, tool_turns=replayed_turns or tool_turns)
                         # Coerce into the requested Pydantic model so callers
                         # get a validated instance, not a raw JSON string.
                         # output_json intentionally stays a string (backward compat).
@@ -6350,7 +7190,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Rollback chat history on guardrail failure
                         self._rollback_chat_history_to(chat_history_length)
                         return self._guardrail_blocked_message(e)
-                except (ToolExecutionError, BudgetExceededError):
+                except ToolExecutionError:
+                    raise
+                except BudgetExceededError:
+                    self._undo_turn_over_budget(chat_history_length)
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -6379,7 +7222,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 original_prompt = prompt
             durable_context = self._get_durable_run_context()
             if durable_context is not None:
-                messages = await durable_context.arestore_messages(messages)
+                messages = await durable_context.arestore_messages(messages, self.execute_tool)
             
             # Track messages THIS turn appends so a failure rolls back only our
             # own messages, never a concurrent turn's (see memory_mixin). The
@@ -6389,6 +7232,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # _clear_turn_tracking() ran at the top of this turn, so this list is
             # cleaned up when the next turn on this task starts.
             self._begin_turn_tracking()
+            # As in chat(): late results come after the calls that this turn stores with its reply.
+            _add_result = self._deferred_result_sink()
+            _deferred = _DeferredResults(_add_result)
+            _deferred.hold()
+            _deferred_token = _turn_deferred.set((self, _deferred))
 
             # Store chat history length for potential rollback
             chat_history_length = len(self.chat_history)
@@ -6399,14 +7247,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # Extract text from multimodal prompts
                 normalized_content = next((item["text"] for item in original_prompt if item.get("type") == "text"), "")
             
-            # Add user message to chat history BEFORE LLM call so handoffs can
-            # access it. Use atomic check-then-act to prevent TOCTOU races: an
-            # unatomic read of chat_history[-1] followed by a separate append
-            # lets a concurrent turn's user message be mistaken for this turn's
-            # own duplicate, silently dropping this user turn from the record.
-            if self._add_to_chat_history_if_not_duplicate("user", normalized_content):
-                # Persist user message to DB (matches sync chat())
-                await self._apersist_message("user", normalized_content)
+            commit_reply = partial(await self._astage_prompt(normalized_content, llm_prompt), deferred=_deferred)
 
             # --- Proactive Context Budget Management (async standard OpenAI path) ---
             try:
@@ -6492,8 +7333,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                         # Extract response content using the same method as sync
                         response_text = self._extract_llm_response_content(response)
-                        if isinstance(response_text, str):
-                            response_text = response_text.strip()
+                        if isinstance(response_text, str) and not response_text.strip():
+                            response_text = ""
 
                         # Handle output_json or output_pydantic if specified
                         if output_json or output_pydantic:
@@ -6501,7 +7342,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # reply is committed to history/DB only once approved.
                             try:
                                 validated_response = await self._aapply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, messages=messages, response_format=response_format, tool_turns=tool_turns)
-                                await self._acommit_assistant_reply(validated_response, tool_turns=tool_turns)
+                                await commit_reply(validated_response, tool_turns=tool_turns)
                                 # Coerce into the requested Pydantic model so callers
                                 # get a validated instance, not a raw JSON string.
                                 # output_json intentionally stays a string (backward compat).
@@ -6528,7 +7369,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 try:
                                     validated_reasoning = await self._aapply_guardrail_with_retry(response.choices[0].message.reasoning_content, original_prompt, temperature, tools, task_name, task_description, task_id, messages=messages, tool_turns=tool_turns)
                                     # Commit the approved text, not the unchecked answer.
-                                    await self._acommit_assistant_reply(validated_reasoning, tool_turns=tool_turns)
+                                    await commit_reply(validated_reasoning, tool_turns=tool_turns)
                                     # Execute callback after validation
                                     self._execute_callback_and_display(original_prompt, validated_reasoning, time.time() - start_time, task_name, task_description, task_id)
                                     return await self._atrigger_after_agent_hook(original_prompt, validated_reasoning, start_time)
@@ -6541,7 +7382,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # Apply guardrail to regular response content
                                 try:
                                     validated_response = await self._aapply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, messages=messages, response_format=response_format, tool_turns=tool_turns)
-                                    await self._acommit_assistant_reply(validated_response, tool_turns=tool_turns)
+                                    await commit_reply(validated_response, tool_turns=tool_turns)
                                     # Execute callback after validation
                                     self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                     return await self._atrigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -6554,18 +7395,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # If self-reflection is enabled, implement reflection logic
                         if self.self_reflect:
                             # Implement async self-reflection similar to sync path
-                            reflection_prompt = f"""
+                            def answer_to_reflect_on():
+                                return [
+                                    {"role": "assistant", "content": response_text},
+                                    {"role": "user", "content": f"""
 Reflect on your previous response: '{response_text}'.
 {self.reflect_prompt if self.reflect_prompt else "Identify any flaws, improvements, or actions."}
 Provide a "satisfactory" status ('yes' or 'no').
 Output MUST be JSON with 'reflection' and 'satisfactory'.
-                            """
-                            
-                            # Add reflection prompt to messages
-                            reflection_messages = messages + [
-                                {"role": "assistant", "content": response_text},
-                                {"role": "user", "content": reflection_prompt}
-                            ]
+                            """},
+                                ]
+
+                            reflection_messages = messages + answer_to_reflect_on()
                             
                             reflection_count = 0
                             
@@ -6579,7 +7420,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         # Return the original response without reflection
                                         try:
                                             validated_response = await self._aapply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, messages=messages, tool_turns=tool_turns)
-                                            await self._acommit_assistant_reply(validated_response, tool_turns=tool_turns)
+                                            await commit_reply(validated_response, tool_turns=tool_turns)
                                             # Execute callback after validation
                                             self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                             return await self._atrigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -6601,7 +7442,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         # Add to chat history and return
                                         try:
                                             validated_response = await self._aapply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, messages=messages, tool_turns=tool_turns)
-                                            await self._acommit_assistant_reply(validated_response, tool_turns=tool_turns)
+                                            await commit_reply(validated_response, tool_turns=tool_turns)
                                             # Execute callback after validation
                                             self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                             return await self._atrigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -6618,7 +7459,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         # Add to chat history and return
                                         try:
                                             validated_response = await self._aapply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, messages=messages, tool_turns=tool_turns)
-                                            await self._acommit_assistant_reply(validated_response, tool_turns=tool_turns)
+                                            await commit_reply(validated_response, tool_turns=tool_turns)
                                             # Execute callback after validation
                                             self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                             return await self._atrigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -6650,15 +7491,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if new_response:
                                         new_response_text = self._extract_llm_response_content(new_response)
                                         if isinstance(new_response_text, str):
-                                            response_text = new_response_text.strip()
-                                        # Update reflection_messages to include the new response for next iteration
-                                        reflection_messages = regenerate_messages + [
-                                            {"role": "assistant", "content": response_text}
-                                        ]
+                                            response_text = new_response_text if new_response_text.strip() else ""
+                                        # The next round reflects on the new response
+                                        reflection_messages = regenerate_messages + answer_to_reflect_on()
                                     
                                     reflection_count += 1
                                     
-                                except BudgetExceededError:
+                                except (BudgetExceededError, InterruptedError):
                                     raise
                                 except Exception as e:
                                     if self.verbose:
@@ -6669,10 +7508,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         # Return original response after max reflection attempts
                                         try:
                                             validated_response = await self._aapply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, messages=messages, tool_turns=tool_turns)
-                                            await self._acommit_assistant_reply(validated_response, tool_turns=tool_turns)
+                                            await commit_reply(validated_response, tool_turns=tool_turns)
                                             # Execute callback after validation
                                             self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                             return await self._atrigger_after_agent_hook(original_prompt, validated_response, start_time)
+                                        except BudgetExceededError:
+                                            raise
                                         except Exception as guard_e:
                                             logger.error(f"Agent {self.name}: Guardrail validation failed after reflection error: {guard_e}")
                                             # Rollback chat history on guardrail failure
@@ -6691,7 +7532,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             _get_display_functions()['display_error'](error_msg)
                             return None
 
-                        # Make the API call based on the type of request
+                        response_format = None
+                        tool_turns = []
                         if tools:
                             effective_tool_choice = tool_choice or getattr(self, '_yaml_tool_choice', None)
                             tool_call_kwargs = dict(
@@ -6706,35 +7548,27 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             response = await self._anative_request(
                                 **tool_call_kwargs
                             )
-                            result = await self._achat_completion(response, tools, messages=messages)
-                            if get_logger().getEffectiveLevel() == logging.DEBUG:
-                                total_time = time.time() - start_time
-                                logger.debug(f"Agent.achat completed in {total_time:.2f} seconds")
-                            # Execute callback after tool completion
-                            self._execute_callback_and_display(original_prompt, result, time.time() - start_time, task_name, task_description, task_id)
-                            return await self._atrigger_after_agent_hook(original_prompt, result, start_time)
+                            response_text = await self._achat_completion(
+                                response, tools, messages=messages, tool_turns=tool_turns,
+                            )
+                            if response_text is None:
+                                self._rollback_unanswered_prompt()
+                                self._execute_callback_and_display(
+                                    original_prompt, None, time.time() - start_time, task_name, task_description, task_id,
+                                )
+                                return await self._atrigger_after_agent_hook(original_prompt, None, start_time)
                         elif output_json or output_pydantic:
+                            response_format = {"type": "json_object"}
                             _json_kwargs = {}
                             if temperature is not None:
                                 _json_kwargs['temperature'] = temperature
                             response = await self._anative_request(
                                 model=self.llm,
                                 messages=messages,
-                                response_format={"type": "json_object"},
+                                response_format=response_format,
                                 **_json_kwargs
                             )
                             response_text = response.choices[0].message.content
-                            if get_logger().getEffectiveLevel() == logging.DEBUG:
-                                total_time = time.time() - start_time
-                                logger.debug(f"Agent.achat completed in {total_time:.2f} seconds")
-                            # Coerce into the requested Pydantic model so callers
-                            # get a validated instance, not a raw JSON string.
-                            # output_json intentionally stays a string (backward compat).
-                            if output_pydantic:
-                                response_text = self._coerce_structured_output(response_text, output_pydantic)
-                            # Execute callback after JSON/Pydantic completion
-                            self._execute_callback_and_display(original_prompt, response_text, time.time() - start_time, task_name, task_description, task_id)
-                            return await self._atrigger_after_agent_hook(original_prompt, response_text, start_time)
                         else:
                             _plain_kwargs = {}
                             if temperature is not None:
@@ -6745,10 +7579,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 **_plain_kwargs
                             )
                         
-                        response_text = response.choices[0].message.content
-                        
-                        # Handle self-reflection if enabled
-                        if self.self_reflect:
+                            response_text = response.choices[0].message.content
+
+                        if not tools and not response_format and self.self_reflect:
                             reflection_count = 0
                             
                             while True:
@@ -6772,8 +7605,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         if self.verbose:
                                             _get_display_functions()['display_self_reflection'](f"Agent {self.name}: Self-reflection with structured output is not supported for custom LLM providers. Skipping reflection.", console=self.console)
                                         # Return the original response without reflection
-                                        self._append_to_chat_history({"role": "user", "content": original_prompt})
-                                        self._append_to_chat_history({"role": "assistant", "content": response_text})
+                                        await commit_reply(response_text)
                                         if get_logger().getEffectiveLevel() == logging.DEBUG:
                                             total_time = time.time() - start_time
                                             logger.debug(f"Agent.achat completed in {total_time:.2f} seconds")
@@ -6816,7 +7648,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     response_text = new_response.choices[0].message.content
                                     reflection_count += 1
                                     
-                                except BudgetExceededError:
+                                except (BudgetExceededError, InterruptedError):
                                     raise
                                 except Exception as e:
                                     if self.verbose:
@@ -6833,7 +7665,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         
                         # Apply guardrail validation for OpenAI client response
                         try:
-                            validated_response = await self._aapply_guardrail_with_retry(response_text, original_prompt, temperature, tools, task_name, task_description, task_id, messages=messages)
+                            validated_response = await self._aapply_guardrail_with_retry(
+                                response_text, original_prompt, temperature, tools, task_name,
+                                task_description, task_id, messages=messages,
+                                response_format=response_format, tool_turns=tool_turns,
+                            )
+                            if response_format and output_pydantic:
+                                validated_response = self._coerce_structured_output(validated_response, output_pydantic)
+                            await commit_reply(validated_response, tool_turns=tool_turns)
                             # Execute callback after validation
                             self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                             return await self._atrigger_after_agent_hook(original_prompt, validated_response, start_time)
@@ -6842,7 +7681,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Rollback chat history on guardrail failure
                             self._rollback_chat_history_to(chat_history_length)
                             return self._guardrail_blocked_message(e)
-                except (ToolExecutionError, InterruptedError):
+                except (ToolExecutionError, InterruptedError, BudgetExceededError):
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -6861,12 +7700,23 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if chat_history_length is not None:
                 self._rollback_chat_history_to(chat_history_length)
             raise
-        except ToolExecutionError:
+        except (asyncio.CancelledError, ToolExecutionError) as exc:
+            stopped_turns = _take_tool_turns(exc)
+            if stopped_turns:
+                await commit_reply(_STOPPED_TURN, tool_turns=stopped_turns)
+            if chat_history_length is not None:
+                self._rollback_unanswered_prompt(cancelled=isinstance(exc, asyncio.CancelledError))
+            raise
+        except BudgetExceededError as exc:
+            # Raised on every route, as chat() does.
+            stopped_turns = _take_tool_turns(exc)
+            self._last_stop_reason = "error"
+            if stopped_turns:
+                await commit_reply(_STOPPED_TURN, tool_turns=stopped_turns)
+            if chat_history_length is not None:
+                self._rollback_unanswered_prompt()
             raise
         except Exception as e:
-            # The custom-LLM path raises on an exhausted budget (sync parity).
-            if isinstance(e, BudgetExceededError) and self._using_custom_llm:
-                raise
             self._last_stop_reason = "error"
             _get_display_functions()['display_error'](f"Error in achat: {e}")
             if get_logger().getEffectiveLevel() == logging.DEBUG:
@@ -6876,6 +7726,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # dangling, unanswered user message (mirrors the sync path).
             if chat_history_length is not None:
                 self._rollback_chat_history_to(chat_history_length)
+            # As in chat(), a budget stop reaches the caller, not a ``None`` reply.
             if _is_fatal_model_error(e):
                 raise
             return await self._anone_after_failed_turn(e)
@@ -6889,8 +7740,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # cleanup treated its committed messages as still live. Rollback in
             # the except blocks above already read ownership before this runs.
             self._clear_turn_tracking()
+            if _deferred is not None:
+                _turn_deferred.reset(_deferred_token)
+                _deferred.release()
 
-    async def _achat_completion(self, response, tools, reasoning_steps=False, messages=None):
+    async def _achat_completion(self, response, tools, reasoning_steps=False, messages=None, *, tool_turns=None):
         """Async version of _chat_completion method.
 
         ``messages`` is the conversation that produced ``response``; it is kept in
@@ -6936,12 +7790,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             success=False,
                             agent_name=self.name,
                         )
-                        results.append(
-                            tool_parse_error_message(
-                                function_name,
-                                getattr(tool_call, "id", None),
-                            )["content"]
-                        )
+                        error = tool_parse_error_message(function_name, getattr(tool_call, "id", None))
+                        results.append((tool_call, error["content"]))
                         continue
 
                     # Find the matching tool by comparing every supported identifier:
@@ -6974,14 +7824,30 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tools_override=tools,
                     )
 
-                    results.append(result)
+                    if result is None:
+                        # ``None`` marks a failed call below; this one succeeded.
+                        from ..tools.result_encoding import EMPTY_TOOL_RESULT
+                        result = EMPTY_TOOL_RESULT
+                    results.append((tool_call, str(result)))
                 except Exception as e:
                     _get_display_functions()['display_error'](f"Error executing tool {function_name}: {e}")
-                    results.append(None)
 
             # If we have results, format them into a response
             if results:
-                formatted_results = "\n".join([str(r) for r in results if r is not None])
+                # Preserve call IDs for guardrail retries and resume. The legacy
+                # follow-up itself still consumes the combined text.
+                if tool_turns is not None:
+                    linked = [(call, text) for call, text in results if getattr(call, "id", None)]
+                    if linked:
+                        tool_turns.append({
+                            "role": "assistant", "content": getattr(message, "content", None) or "",
+                            "tool_calls": [call for call, _ in linked],
+                        })
+                        tool_turns.extend(
+                            {"role": "tool", "tool_call_id": call.id, "content": text}
+                            for call, text in linked
+                        )
+                formatted_results = "\n".join(text for _, text in results)
                 if formatted_results:
                     if messages:
                         follow_up_messages = list(messages)
@@ -7034,6 +7900,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             return final_response.choices[0].message.reasoning_content
                         return final_response.choices[0].message.content if final_response else full_response_text
 
+                    except InterruptedError:
+                        raise
                     except Exception as e:
                         if is_hook_failure(e):
                             raise
@@ -7041,6 +7909,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return formatted_results
                 return formatted_results
             return None
+        except InterruptedError:
+            raise
         except Exception as e:
             if is_hook_failure(e):
                 raise
@@ -7084,8 +7954,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # Use the internal streaming generator (guardrail-bypass warning is
         # emitted inside _start_stream so it covers start(stream=True) too).
-        for chunk in self._start_stream(prompt, **kwargs):
-            yield chunk
+        # ``yield from``: closing this generator ends the turn at once, also while
+        # the caller keeps a reference to it (a ``for`` leaves that to its deletion).
+        yield from self._start_stream(prompt, **kwargs)
         
         # Auto-save session if enabled
         self._auto_save_session()
@@ -7096,7 +7967,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # A stream is a turn too: give it its own loop guard (as chat/achat get
         # via _enter_turn) so overlapping streams on a shared agent neither
         # exhaust nor inherit each other's per-turn limits.
-        guard_token = _turn_loop_guard.set([self, None])
+        guard_token = _turn_loop_guard.set([self, None, _new_loop_window(self)])
         # Record the streamed turn like chat()/achat() do, so a live replay can
         # show the agent running while its words stream (no-op when tracing is off).
         from ..trace.context_events import get_context_emitter
@@ -7104,9 +7975,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         status = "completed"
         if _trace_emitter._enabled:
             _trace_emitter.agent_start(self.name, {"role": self.role, "goal": self.goal})
+        # Cancellation and time limit, resolved once for the whole turn before its first
+        # wait (explicit token first, then the interrupt controller, as chat() does).
+        cancel = kwargs.get("cancel_token")
+        kwargs["cancel_token"] = turn_token = self._turn_cancel_token(
+            cancel if cancel is not None else getattr(self, "interrupt_controller", None),
+            explicit=cancel is not None)
         try:
-            # _start_stream_turn returns "failed" when a guardrail or hook blocks
-            # the turn, matching chat(), which records a blocked turn as failed.
+            # _start_stream_turn returns "failed" when a guardrail or hook blocks the turn
+            # and "cancelled" when a cancel or time limit cut it, matching chat().
             status = (yield from self._start_stream_turn(prompt, **kwargs)) or status
             if status == "failed" and self._last_stop_reason == "completed":
                 self._last_stop_reason = "error"
@@ -7122,14 +7999,57 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         finally:
             if _trace_emitter._enabled:
                 _trace_emitter.agent_end(self.name, {"status": status})
+            if turn_token is not None:
+                _note_stopped_turn(self, turn_token)
+                turn_token.close()
             try:
                 _turn_loop_guard.reset(guard_token)
             except (ValueError, LookupError):
                 _turn_loop_guard.set(None)
 
+    def _llm_takes_stream_slots(self):
+        """Whether the LLM takes a rate-limit slot before each request of a stream, as it does in chat()."""
+        return self._using_custom_llm and _uses_builtin_llm_request_limits(
+            self.llm_instance, asynchronous=False, entry="get_response_stream")
+
+    def _emit_stream_refusal_hooks(self, prompt, response, start_time, reason):
+        """Emit ON_ERROR and AFTER_AGENT observers for a refused streamed turn."""
+        self._last_stop_reason = "error"
+        runner = getattr(self, "_hook_runner", None)
+        if runner is None:
+            return
+        from ..hooks import HookEvent
+        has_error = runner.registry.has_hooks(HookEvent.ON_ERROR)
+        has_after = (
+            not getattr(self, "_in_skill_review", False)
+            and runner.registry.has_hooks(HookEvent.AFTER_AGENT)
+        )
+        refusal_error = self._last_error
+        guardrail_error = self._last_guardrail_error
+        for event, registered in ((HookEvent.ON_ERROR, has_error), (HookEvent.AFTER_AGENT, has_after)):
+            if not registered:
+                continue
+            try:
+                if event is HookEvent.ON_ERROR:
+                    from ..plugins.plugin import GuardrailBlocked
+                    data = self._on_error_input(GuardrailBlocked(reason))
+                else:
+                    data = self._build_after_agent_input(prompt, response, start_time, tools_used=[])
+                if data is not None:
+                    runner.execute_sync(event, data)
+            except Exception:
+                logger.debug("%s hook dispatch failed", event.name, exc_info=True)
+            finally:
+                # A nested turn must not replace the outer refusal's outcome.
+                self._last_stop_reason = "error"
+                self._last_error = refusal_error
+                self._last_guardrail_error = guardrail_error
+
+    @configured_stream_turn
     def _start_stream_turn(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         self._last_stop_reason = "completed"
         self._last_error = None
+        _turn_started = time.time()
         # Tools go to their sandbox before the first model call, once per
         # agent. Placed on chat/achat/_start_stream rather than run/start
         # because AgentTeam and AgentFlow call these three directly -- an
@@ -7148,19 +8068,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if not _in_ok:
                 logger.warning(f"Agent {getattr(self, 'name', '')}: input blocked by guardrail: {_in_err}")
                 self._last_guardrail_error = _in_err
-                yield self._guardrail_blocked_message(_in_err)
+                blocked_msg = self._guardrail_blocked_message(_in_err)
+                self._emit_stream_refusal_hooks(prompt, blocked_msg, _turn_started, str(_in_err) if _in_err else blocked_msg)
+                yield blocked_msg
                 return "failed"
             prompt = _in_prompt
 
         # Same pre-turn checks as chat()/achat(): a streamed turn must not
         # bypass a configured rate limit or a blocking BEFORE_AGENT hook.
-        if getattr(self, '_rate_limiter', None) is not None:
-            self._rate_limiter.acquire()
-        tools = kwargs.get("tools")
-        if isinstance(tools, list) and not tools:
-            tools = self.tools  # Match the streaming tool selection below.
-        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+        if not self._llm_takes_stream_slots():
+            _acquire_slot(getattr(self, '_rate_limiter', None), kwargs.get('cancel_token'))
+        allowed, prompt, reason = self._prepare_before_agent_prompt_with_reason(prompt, kwargs.get("tools"))
         if not allowed:
+            self._emit_stream_refusal_hooks(
+                prompt, "", _turn_started, reason or "Execution blocked by BEFORE_AGENT hook",
+            )
             return "failed"
 
         durable_context = None
@@ -7173,7 +8095,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if durable_context is not None:
                     end_durable_run(durable_token)
                     stream = _yield_bound(partial(bind_durable_run, durable_context), stream)
-            status = yield from stream
+            try:
+                status = yield from stream
+            except Exception as exc:
+                # The fallback request is a chat() turn, which has told on_error itself.
+                self._record_raised_turn()
+                if not getattr(exc, "_praisonai_stream_fallback_exhausted", False):
+                    self._call_on_error(exc)
+                raise
             if durable_context is not None:
                 durable_context.finalize(status or "succeeded")
                 self.execution.resume_run_id = None
@@ -7205,29 +8134,58 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 "applied to streamed responses (iter_stream / stream=True). "
                 "Use chat() for guardrail-validated output."
             )
+        if self.self_reflect and not self._warned_no_stream_reflection:
+            # The text has reached the caller before a round could judge it.
+            self._warned_no_stream_reflection = True
+            logger.warning(
+                f"Agent {self.display_name}: reflection is not applied to streamed responses "
+                "(iter_stream / stream=True). Use chat() or achat() for a reflected answer."
+            )
         # Input-side guardrail validation is performed by _start_stream (before
         # begin_durable_run), so the prompt reaching this generator is already
         # validated/transformed. Kept out of this impl so a blocked prompt never
         # opens a durable run that would then finalize as "succeeded".
-        # Cancellation, resolved once for the whole streamed turn (explicit
-        # token first, then the interrupt controller, as chat() does). A token
-        # that is already set stops the turn before any request (F-09).
-        _stream_cancel_source = kwargs.get('cancel_token')
-        if _stream_cancel_source is None:
-            _stream_cancel_source = getattr(self, "interrupt_controller", None)
-        _stream_cancel_token = self._turn_cancel_token(
-            _stream_cancel_source, explicit=kwargs.get('cancel_token') is not None)
+        # The turn's token comes from _start_stream. One that is already set stops
+        # the turn before any request (F-09).
+        _stream_cancel_token = kwargs.get('cancel_token')
         if _stream_cancel_token is not None and _stream_cancel_token.is_set():
+            _note_stopped_turn(self, _stream_cancel_token)
             reason = getattr(_stream_cancel_token, "reason", None) or "cancelled before LLM call"
             raise InterruptedError(f"Agent stream cancelled: {reason}")
+        # As in chat(): None means the agent's tools, an empty list no tools.
+        tools = kwargs.get('tools')
+        tool_param = self.tools if tools is None else tools
         # Once the caller sees text or a local tool starts, replay is unsafe.
         _yielded_text = False
         _tools_ran = False
+
+        def _run_stream_tool(executor, *args, **tool_kwargs):
+            """Run one tool of this stream, looking it up in this turn's tools as chat() does."""
+            nonlocal _tools_ran
+            _tools_ran = True
+            scope_token = self._enter_turn_tool_scope(tools)
+            try:
+                return _run_in_turn(self, _stream_cancel_token, executor, *args, **tool_kwargs)
+            finally:
+                self._exit_turn_tool_scope(scope_token)
+
+        durable_context = self._get_durable_run_context()
+
+        def _restore_stream_history(messages):
+            if durable_context is None:
+                return messages
+            scope_token = self._enter_turn_tool_scope(tools)
+            try:
+                return durable_context.restore_messages(list(messages), self.execute_tool)
+            finally:
+                self._exit_turn_tool_scope(scope_token)
+
         _round_open = False  # a round's calls have run without all their replies stored
         _own_prompt = None  # the user message this stream added to the history
         _prompt_stored = False  # that message is also in the session store
         _no_replay = False
         _steering_notes = []  # taken from the queue; a fallback request needs them again
+        _tool_choice = kwargs.get('tool_choice') or getattr(self, '_yaml_tool_choice', None)
         # Final text of a completed stream; the after-turn pipeline runs once,
         # outside the try below, so its failure never triggers the fallback.
         _turn_started = time.time()
@@ -7260,13 +8218,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
             # For custom LLM path, use the new get_response_stream generator
             if self._using_custom_llm:
-                # Handle tools properly
-                tools = kwargs.get('tools', self.tools)
-                if tools is None or (isinstance(tools, list) and len(tools) == 0):
-                    tool_param = self.tools
-                else:
-                    tool_param = tools
-                
                 # Convert MCP tools if needed
                 if tool_param is not None:
                     from .tool_execution import _loaded_mcp_class
@@ -7299,13 +8250,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tool_param,
                         memory_prefetch_context=memory_prefetch_context,
                     )
-                    stream_history = self.chat_history
-                    durable_context = self._get_durable_run_context()
-                    if durable_context is not None:
-                        stream_history = durable_context.restore_messages(
-                            list(stream_history)
-                        )
+                    stream_history = _restore_stream_history(self.chat_history)
                     stream_sampling_kwargs = {}
+                    if _tool_choice:
+                        stream_sampling_kwargs['tool_choice'] = _tool_choice
                     if kwargs.get('max_tokens') is not None:
                         stream_sampling_kwargs['max_tokens'] = kwargs['max_tokens']
                     if kwargs.get('top_p') is not None:
@@ -7328,17 +8276,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     @wraps(tool_executor)
                     def execute_stream_tool(*args, **tool_kwargs):
-                        nonlocal _tools_ran
-                        _tools_ran = True
-                        return tool_executor(*args, **tool_kwargs)
+                        return _run_stream_tool(tool_executor, *args, **tool_kwargs)
 
                     from ..hooks import HookEvent as _HookEvent
-                    stream_tools = tool_param
-                    if tool_param and self._hook_runner.registry.has_hooks(_HookEvent.BEFORE_TOOL_DEFINITIONS):
-                        formatter = getattr(
-                            self.llm_instance, "_format_tools_for_litellm", self._format_tools_for_completion,
-                        )
-                        stream_tools = self._apply_before_tool_definitions_hook(formatter(tool_param))
+                    stream_tools = self._tools_for_llm_instance(tool_param)
 
                     # Build the request once so BEFORE_LLM can inspect or
                     # rewrite exactly what get_response_stream() will send.
@@ -7381,6 +8322,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             stream_llm_kwargs, _before_llm_input, _before_llm_results
                         )
                         if _blocked:
+                            yield self._refused_stream_text(prompt, _blocked, _turn_started)
                             return "failed"
 
                     if self.context_manager:
@@ -7399,24 +8341,45 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             compacted = compacted[:-1]
                         stream_llm_kwargs["chat_history"] = list(compacted)
 
-                    _own_prompt = self._add_to_chat_history_if_not_duplicate("user", normalized_content)
+                    _own_prompt = self._add_to_chat_history_if_not_duplicate(
+                        "user", normalized_content, actual_prompt)
                     if _own_prompt is not None:
                         # Pair partial streamed output with its accepted prompt on resume.
                         _prompt_stored = self._persist_message("user", normalized_content)
 
+                    # Keep this stream's tool records local even when generators interleave.
+                    from ..llm.llm import LLM
+                    tool_turns = []
+                    if durable_context is None and isinstance(self.llm_instance, LLM):
+                        stream_llm_kwargs["_tool_turns"] = tool_turns
+                    if isinstance(self.llm_instance, LLM):
+                        stream_llm_kwargs["output_continuation"] = getattr(
+                            getattr(self, "execution", None), "output_continuation", True)
+
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
-                    from ..llm.llm import _bind_agent_request_limiter
+                    from ..llm.llm import LLM, _bind_agent_request_limiter
                     _bind_turn = self._llm_turn_binding(self.llm_instance, _custom_llm_tally, live=True)
+                    _limiter = getattr(self, "_rate_limiter", None) if self._llm_takes_stream_slots() else None
 
                     @contextlib.contextmanager
                     def _bind_step():
-                        with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, None, _stream_cancel_token):
+                        with _bind_turn(), _bind_agent_request_limiter(
+                                self.llm_instance, _limiter, _stream_cancel_token), self._next_model_binding(
+                                self.llm_instance, self.llm, 0, lambda: not (_tools_ran or _yielded_text)):
                             yield
 
-                    with contextlib.closing(_yield_bound(
-                            _bind_step, iter(self.llm_instance.get_response_stream(**stream_llm_kwargs)))) as chunks:
+                    _start_custom = partial(self.llm_instance.get_response_stream, **stream_llm_kwargs)
+                    if (_stream_cancel_token is None
+                            or getattr(_start_custom.func, "__func__", None) is LLM.get_response_stream):
+                        _custom_chunks = iter(_start_custom())  # LLM's own requests end with the turn
+                    else:
+                        _custom_chunks = _custom_stream_in_turn(_start_custom, _stream_cancel_token)
+                    with contextlib.closing(_yield_bound(_bind_step, _custom_chunks)) as chunks:
                         for chunk in chunks:
+                            if (response_content and chunk.startswith("Task interrupted: ")
+                                    and _stream_cancel_token is not None and _stream_cancel_token.is_set()):
+                                chunk = "\n\n" + chunk  # a notice, not the end of the cut sentence
                             response_content += chunk
                             # Flush the growing partial turn so an interrupt mid
                             # stream retains it in the store (Issue #5407, debounced).
@@ -7431,14 +8394,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     )
                     if _after_llm_input is not None:
                         self._hook_runner.execute_sync(_HookEvent.AFTER_LLM, _after_llm_input)
-                    # Add complete response to chat history
-                    if response_content:
-                        self._append_to_chat_history({"role": "assistant", "content": response_content})
-                    else:  # no reply: leave no unanswered user message, as chat()
-                        self._remove_unanswered_prompt(_own_prompt)
-                    # Finalize the streamed turn (promotes the partial record or
-                    # falls back to a single terminal write).
-                    self._finalize_assistant_turn(response_content)
+                    if tool_turns and response_content:
+                        self._discard_partial_assistant_turn()
+                        self._commit_assistant_reply(response_content, tool_turns=tool_turns)
+                    else:
+                        if response_content:
+                            self._append_to_chat_history({"role": "assistant", "content": response_content})
+                        else:  # no reply: leave no unanswered user message, as chat()
+                            self._remove_unanswered_prompt(_own_prompt)
+                        self._finalize_assistant_turn(response_content)
                     _finished_text = response_content
 
                 except GeneratorExit:
@@ -7446,7 +8410,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # was produced so --continue can recover it (Issue #5407).
                     self._persist_assistant_delta(response_content, force=True)
                     raise
-                except (ToolExecutionError, InterruptedError):
+                except ToolExecutionError as e:
+                    stopped_turns = _take_tool_turns(e)
+                    if stopped_turns:
+                        self._discard_partial_assistant_turn()
+                        self._commit_assistant_reply(_STOPPED_TURN, tool_turns=stopped_turns)
+                    else:
+                        self._remove_unanswered_prompt(_own_prompt)
+                    raise
+                except InterruptedError:
                     # A cancel is not a streaming failure: no error log.
                     self._remove_unanswered_prompt(_own_prompt)
                     raise
@@ -7463,35 +8435,34 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     
             else:
                 # For OpenAI-style models, implement proper streaming without display
-                # Handle tools properly
-                tools = kwargs.get('tools', self.tools)
-                if tools is None or (isinstance(tools, list) and len(tools) == 0):
-                    tool_param = self.tools
-                else:
-                    tool_param = tools
-                
                 # Build messages using the helper method
                 model_prompt = self._apply_prompt_templates(actual_prompt)
                 messages, original_prompt = self._build_messages(model_prompt, kwargs.get('temperature', 1.0),
                                                                kwargs.get('output_json'), kwargs.get('output_pydantic'),
                                                                tools=tool_param,
+                                                               restore_durable=False,
                                                                memory_prefetch_context=memory_prefetch_context)
+                messages = _restore_stream_history(messages)
                 if model_prompt is not prompt:
                     original_prompt = prompt
                 
                 messages = self._apply_context_to_native_messages(messages, tool_param)
+                # Before a steering note leaves its queue and before the prompt is stored.
+                self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
                 _steering_drain = self._drain_steering_messages
                 _steering_notes = inject_steering(messages, _steering_drain)
 
                 # Trigger BEFORE_LLM before the first streamed request. The
                 # shared gate gives the stream the same payload, message
                 # rewrites and blocking semantics as chat(). A block ends the
-                # turn with no request, like a blocked BEFORE_AGENT.
+                # turn with no request; the refusal is its only text.
                 messages, _before_llm_block = self._before_llm_gate(
                     messages, kwargs.get('temperature', 1.0)
                 )
                 if _before_llm_block is not None:
                     self._record_steering(_steering_notes)  # taken from the queue: the next turn sends them
+                    yield self._refused_stream_text(
+                        prompt, f"[LLM request blocked by hook: {_before_llm_block}]", _turn_started)
                     return "failed"
 
                 # Normalize original_prompt for consistent chat history storage
@@ -7500,7 +8471,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     normalized_content = next((item["text"] for item in original_prompt if item.get("type") == "text"), "")
                 
                 # Prevent duplicate messages in chat history
-                _own_prompt = self._add_to_chat_history_if_not_duplicate("user", normalized_content)
+                _own_prompt = self._add_to_chat_history_if_not_duplicate(
+                    "user", normalized_content, actual_prompt)
                 if _own_prompt is not None:
                     # Persist the user turn so a recovered partial assistant turn
                     # is paired with its prompt on resume (Issue #5407).
@@ -7511,15 +8483,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # The history entries of this stream alone: another turn may add its own meanwhile.
                 _own_messages = [m for m in (_own_prompt, *_steering_notes) if m is not None]
 
-                def _record_own(message, append=self._append_to_chat_history):
-                    append(message)
+                def _record_own(message):
+                    self._append_to_chat_history(message)
                     _own_messages.append(message)
 
-                def _add_deferred(message):
-                    if self._tool_call_is_stored(message["tool_call_id"]):
-                        _record_own(message, append=self._append_deferred_tool_message)
-
-                _deferred = _DeferredResults(_add_deferred)
+                _deferred = _DeferredResults(self._deferred_result_sink())
 
                 # (emitter, start) of an llm_request with no llm_response yet,
                 # so a failed stream still closes its trace pair (F-11).
@@ -7529,8 +8497,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Check if OpenAI client is available
                     if self._openai_client is None:
                         raise ValueError("OpenAI client is not initialized. Please provide OPENAI_API_KEY or use a custom LLM provider.")
-                    # The stream runs its own loop; drop what chat() left on the client.
-                    self._openai_client._last_stop_reason = "completed"
+                    # chat() and the custom-LLM stream refuse here too: a spent budget pays for nothing more.
+                    self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
                     
                     # Format tools for OpenAI and let hooks/plugins inspect
                     # or rewrite the advertised definitions, exactly as the
@@ -7581,14 +8549,69 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             pass
                     if formatted_tools:
                         completion_args["tools"] = formatted_tools
+                    if _tool_choice or getattr(self, 'tool_choice', None):
+                        completion_args["tool_choice"] = _tool_choice or self.tool_choice
 
-                    from ..llm.openai_client import _normalize_chat_params, check_stream_end, parse_tool_arguments
+                    from ..llm.openai_client import (
+                        _completion_to_stream_chunk, _normalize_chat_params, check_stream_end, parse_tool_arguments)
                     completion_args = _normalize_chat_params(completion_args)
                     _model_middleware = self._model_middleware(live=True, unused=self._reply_counter(self.llm))
                     request_args = completion_args
                     if _model_middleware is not None:
                         request_args = _normalize_chat_params(_model_middleware.prepare(completion_args))
                         _check_chat_cancelled(_stream_cancel_token)  # a hook may cancel the turn
+
+                    from .run_outcome import classify_finish_reason
+                    from ..llm._continuation import OutputContinuation, continue_cut_stream, is_structured
+                    _continuation = OutputContinuation(
+                        False if kwargs.get('output_json') or kwargs.get('output_pydantic')
+                        or is_structured(completion_args.get('response_format'))
+                        else getattr(getattr(self, "execution", None), "output_continuation", True))
+
+                    def _close_quietly(stream):
+                        try:
+                            getattr(stream, "close", lambda: None)()
+                        except Exception:
+                            logger.debug("Failed to close native provider stream", exc_info=True)
+
+                    def _new_part():
+                        nonlocal _finish, _last
+                        _finish = _last = None  # each part reports its own end
+
+                    def _continue_with(sent_args, record_usage):
+                        """Return the function that asks for the rest of a cut answer."""
+                        def send(stream_messages):
+                            if record_usage() is False:  # billed on its own; False: over budget
+                                return None
+                            _check_chat_cancelled(_stream_cancel_token)
+                            more_messages, blocked = self._before_llm_gate(
+                                stream_messages, sent_args.get('temperature'))
+                            if blocked is not None:
+                                return None
+                            more_args = dict(sent_args, messages=more_messages)
+                            if _model_middleware is not None:
+                                more_args = _model_middleware.prepare(more_args)
+                            _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
+                            client = self._openai_client.sync_client
+                            try:
+                                more = _send_natively(
+                                    client, client.chat.completions.create, _stream_cancel_token,
+                                    _normalize_chat_params(more_args))
+                            except Exception as error:  # noqa: BLE001
+                                _check_chat_cancelled(_stream_cancel_token)
+                                # What was shown stays, reported as cut at the length limit.
+                                logger.warning("Could not continue the cut answer: %s", error)
+                                return None
+                            _new_part()
+                            return more if _model_middleware is None else _model_middleware.tee(more)
+                        return send
+
+                    def _record_stop(finish_chunk):
+                        """Keep why a final answer ended, as chat() does."""
+                        reason = finish_chunk is not None and classify_finish_reason(
+                            finish_chunk.choices[0].finish_reason)
+                        if reason and getattr(self, "_last_stop_reason", "completed") == "completed":
+                            self._last_stop_reason = reason
                     
                     # Import StreamEvent types for event emission
                     from ..streaming.events import StreamEvent, StreamEventType
@@ -7614,7 +8637,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     self._notify_llm('llm_start')
                     # Local setup errors can still fall back before this first request.
                     _no_replay = self._native_endpoint_retries() == 0
-                    provider_stream = self._openai_client.sync_client.chat.completions.create(**request_args)
+                    _client = self._openai_client.sync_client
+                    provider_stream = _send_natively(
+                        _client, _client.chat.completions.create, _stream_cancel_token, request_args)
                     if _model_middleware is not None:
                         provider_stream = _model_middleware.tee(provider_stream)
                     
@@ -7639,9 +8664,30 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     active_stream = {"text": "", "after_tools": False}
                     
                     _stream_usage = None
-                    _chunks = []
+                    # Only what check_stream_end needs: keeping every chunk of a long
+                    # answer costs memory and garbage collections.
+                    _finish = _last = None
+                    _part_usage = [0, 0, 0.0]  # tokens and cost of the parts before the last one
+                    _part_budget_error = None
+
+                    def _record_part():
+                        nonlocal _stream_usage, _part_budget_error
+                        if _stream_usage is None:
+                            return
+                        used, _stream_usage = self._extract_llm_usage(_stream_usage), None
+                        for position, amount in enumerate(used):
+                            _part_usage[position] += amount or 0
+                        try:
+                            self._record_model_llm_usage(*used, model=self.llm)
+                        except BudgetExceededError as exc:
+                            _part_budget_error = exc  # raised after the end events
+                            return False
+
+                    provider_stream = continue_cut_stream(
+                        provider_stream, completion_args["messages"], _continuation,
+                        _continue_with(completion_args, _record_part), _close_quietly)
                     for chunk in provider_stream:
-                        _chunks.append(chunk)
+                        _last = chunk
                         if getattr(chunk, "usage", None):
                             _stream_usage = chunk
                         # Azure opens with a content-filter chunk and usage
@@ -7649,6 +8695,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # loop below does (F-10).
                         if not chunk.choices:
                             continue
+                        if getattr(chunk.choices[0], "finish_reason", None):
+                            _finish = chunk
                         delta = chunk.choices[0].delta
                         reasoning = getattr(delta, "reasoning_content", None)
                         if isinstance(reasoning, str) and reasoning:
@@ -7696,10 +8744,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             for tool_call_delta in delta.tool_calls:
                                 stream_tool_calls.add(tool_call_delta)
                     
-                    check_stream_end(_chunks, self._openai_client)
+                    check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                     _stream_prompt_tokens = _stream_completion_tokens = 0
                     _stream_cost = None
-                    _stream_budget_error = None
+                    _stream_budget_error = _part_budget_error
                     if _stream_usage is not None:  # one billed call (F-08)
                         _stream_prompt_tokens, _stream_completion_tokens, _stream_cost = (
                             self._extract_llm_usage(_stream_usage)
@@ -7710,6 +8758,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             )
                         except BudgetExceededError as exc:
                             _stream_budget_error = exc
+                    _stream_prompt_tokens += _part_usage[0]
+                    _stream_completion_tokens += _part_usage[1]
+                    if _part_usage[0] or _part_usage[1]:
+                        _stream_cost = (_stream_cost or 0) + _part_usage[2]
                     # Emit LAST_TOKEN and STREAM_END events after streaming loop
                     if last_content_time:
                         self.stream_emitter.emit(StreamEvent(
@@ -7725,6 +8777,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         self.name,
                         duration_ms=(time_module.perf_counter() - request_start_perf) * 1000,
                         response_content=response_text,
+                        prompt_tokens=_stream_prompt_tokens,
+                        completion_tokens=_stream_completion_tokens,
+                        cost_usd=_stream_cost or 0.0,
                     )
                     _open_llm_call = None
                     self._notify_llm(
@@ -7755,15 +8810,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _tool_call_count = 0
                         _calls_skipped = False
 
-                        def _add_to_round(message):
-                            # Stored once the round is complete: a tool may run another turn of this
-                            # agent, and a call without its reply is not a valid history.
-                            _round_messages.append(message)
-                            _own_messages.append(message)
-
                         while True:
                             _tool_round += 1
+                            # Stored once the round is complete: a tool may run another turn of this
+                            # agent, and a call without its reply is not a valid history.
                             _round_messages = []
+                            _add_to_round = _round_messages.append
+
+                            def _store_round(held):
+                                for _m, _note in held:
+                                    _put_deferred_result(_round_messages, _m, _note)
+                                _own_messages.extend(_round_messages)
+                                self._append_to_chat_history(*_round_messages)
                             # Drop any partial record for this turn before writing
                             # the authoritative tool-call assistant turn below so the
                             # store never keeps a stale partial (Issue #5407).
@@ -7787,7 +8845,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     } for tc in tool_calls_data if tc['id']
                                 ]
                             _round_open = True
-                            _deferred.hold()
+                            _deferred.hold({tc['id'] for tc in tool_calls_data})
                             _add_to_round(assistant_message)
                             # Persist the assistant tool-call turn so resume replays
                             # it (Issue #3089).
@@ -7859,10 +8917,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             )
                                             else {}
                                         )
+                                        _check_chat_cancelled(_stream_cancel_token)
                                         _tool_started = time_module.perf_counter()
-                                        _tools_ran = True
                                         try:
-                                            tool_result = executor(
+                                            tool_result = _run_stream_tool(
+                                                executor,
                                                 tool_call['function']['name'],
                                                 parsed_args,
                                                 tool_call_id=tool_call.get('id'),
@@ -7886,7 +8945,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         # non-streaming path (F-13).
                                         from ..llm.openai_client import _handle_native_deferred_result
                                         tool_result = _handle_native_deferred_result(
-                                            tool_result, self.chat_history, tool_call.get('id'),
+                                            tool_result, _round_messages, tool_call.get('id'),
                                             tool_call['function']['name'],
                                             history_sink=_deferred,
                                         )
@@ -7904,20 +8963,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         from .tool_execution import build_tool_result_message_pair
                                         _pair = build_tool_result_message_pair(
                                             tool_result, tool_call['id'],
-                                            function_name=tool_call['function']['name'],
+                                            function_name=tool_call['function']['name'], model=self.llm,
                                         )
-                                        if isinstance(tool_result, (dict, list, tuple)):
-                                            try:
-                                                tool_content = json.dumps(tool_result)
-                                            except (TypeError, ValueError):
-                                                tool_content = str(tool_result)
-                                        else:
-                                            tool_content = str(tool_result)
                                         if _pair:
                                             _tool_msg, _followup_msg = _pair
                                             _add_to_round(_tool_msg)
-                                            _deferred_media_followups.append(_followup_msg)
+                                            # The session keeps the reply's text, not the media, as chat() does.
+                                            tool_content = self._normalize_tool_turn(_tool_msg)["content"]
+                                            if _followup_msg:
+                                                _deferred_media_followups.append(_followup_msg)
                                         else:
+                                            from ..tools.result_encoding import serialize_tool_result
+                                            tool_content = serialize_tool_result(tool_result)
                                             _add_to_round({
                                                 "role": "tool",
                                                 "tool_call_id": tool_call['id'],
@@ -7956,13 +9013,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             for _m in _deferred_media_followups:
                                 _add_to_round(_m)
 
-                            def _store_round(held):
-                                for _m in held:
-                                    _add_to_round(_m)
-                                self._append_to_chat_history(*_round_messages)
-
                             _deferred.release(_store_round)
                             _round_open = False
+                            self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
 
                             # Ask the model for the answer now that the tools have
                             # run. Without this the generator ends here: the tool
@@ -7983,6 +9036,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 reason = getattr(_stream_cancel_token, "reason", None) or "cancelled during tools"
                                 raise InterruptedError(f"Agent stream cancelled: {reason}")
                             followup_args = dict(completion_args)
+                            release_tool_choice(followup_args)
                             followup_args['messages'] = (
                                 list(messages) + _own_messages[tool_turn_start:]
                             )
@@ -7997,6 +9051,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 followup_args['messages'], followup_args.get('temperature')
                             )
                             if _followup_block is not None:
+                                refusal = self._refused_stream_text(
+                                    prompt, f"[LLM request blocked by hook: {_followup_block}]", _turn_started)
+                                yield "\n\n" + refusal if _yielded_text else refusal
                                 return "failed"
                             if _tool_call_count >= _max_tool_calls and 'tools' in followup_args:
                                 followup_args['tool_choice'] = "none"  # budget spent: answer now
@@ -8007,6 +9064,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 followup_args.pop('tools', None)
                                 followup_args.pop('tool_choice', None)
                                 followup_args.pop('parallel_tool_calls', None)
+                            _unprepared = followup_args  # a continuation passes the middleware itself
                             if _model_middleware is not None:
                                 followup_args = _model_middleware.prepare(followup_args)
                             followup_args = _normalize_chat_params(followup_args)
@@ -8042,27 +9100,58 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             attempt = 0
                             while True:
                                 _check_chat_cancelled(_stream_cancel_token)
+                                _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
                                 try:
-                                    provider_stream = self._openai_client.sync_client.chat.completions.create(**followup_args)
+                                    _client = self._openai_client.sync_client
+                                    provider_stream = _send_natively(
+                                        _client, _client.chat.completions.create, _stream_cancel_token, followup_args)
                                     break
                                 except Exception as exc:
-                                    delay = self._followup_delay(exc, attempt) if self._native_endpoint_retries() else None
+                                    from ..llm.error_classifier import _unverified_stream_fallback_params
+                                    plain = followup_args.get('stream') and _unverified_stream_fallback_params(
+                                        exc, logger, self.llm, self, followup_args)
+                                    if plain:  # repeat this request without streaming; the tools ran
+                                        delay, followup_args = 0, plain
+                                    else:
+                                        delay = self._followup_delay(exc, attempt) if self._native_endpoint_retries() else None
                                     if delay is None:
                                         raise
                                     _sleep_unless_cancelled(delay, _stream_cancel_token)
-                                    if getattr(self, "_rate_limiter", None) is not None:
-                                        self._rate_limiter.acquire()
                                     attempt += 1
+                            if not followup_args.get('stream'):
+                                provider_stream = iter([_completion_to_stream_chunk(provider_stream)])
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)
-                            _chunks = []
+                            _finish = _last = _refusal = None
+                            _followup_part_budget_error = None
+                            _followup_part_usage = [0, 0, 0.0]  # the parts before the last one
+
+                            def _record_followup_part():
+                                nonlocal _followup_usage, _followup_part_budget_error
+                                if _followup_usage is None:
+                                    return
+                                used, _followup_usage = self._extract_llm_usage(_followup_usage), None
+                                for position, amount in enumerate(used):
+                                    _followup_part_usage[position] += amount or 0
+                                try:
+                                    self._record_model_llm_usage(*used, model=self.llm)
+                                except BudgetExceededError as exc:
+                                    _followup_part_budget_error = exc  # raised after the end events
+                                    return False
+
+                            provider_stream = continue_cut_stream(
+                                provider_stream, _unprepared["messages"], _continuation,
+                                _continue_with(_unprepared, _record_followup_part), _close_quietly)
                             for followup_chunk in provider_stream:
-                                _chunks.append(followup_chunk)
+                                _last = followup_chunk
                                 if getattr(followup_chunk, "usage", None):
                                     _followup_usage = followup_chunk
                                 if not followup_chunk.choices:
                                     continue
+                                if getattr(followup_chunk.choices[0], "finish_reason", None):
+                                    _finish = followup_chunk
                                 _fdelta = followup_chunk.choices[0].delta
+                                _refusal = _refusal or getattr(_fdelta, "refusal", None)
                                 reasoning = getattr(_fdelta, "reasoning_content", None)
                                 if isinstance(reasoning, str) and reasoning:
                                     followup_reasoning.append(reasoning)
@@ -8096,10 +9185,23 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     self._persist_assistant_delta(followup_text)
                                     _yielded_text = True
                                     yield piece
-                            check_stream_end(_chunks, self._openai_client)
+                            check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
+                            _notice = ""
+                            from .run_outcome import classify_finish_reason
+                            if not followup_text and _tool_round >= _max_tool_rounds and not classify_finish_reason(
+                                    _finish and _finish.choices[0].finish_reason, _refusal):
+                                # Steps spent and still no answer: say so, as chat() does.
+                                from ..llm.llm import LLM
+                                _notice = LLM.STEP_LIMIT_FALLBACK_MESSAGE
+                                followup_last_content_time = time_module.perf_counter()
+                                self.stream_emitter.emit(StreamEvent(
+                                    type=StreamEventType.FIRST_TOKEN,
+                                    timestamp=followup_last_content_time,
+                                    content=_notice,
+                                ))
                             _followup_prompt_tokens = _followup_completion_tokens = 0
                             _followup_cost = None
-                            _followup_budget_error = None
+                            _followup_budget_error = _followup_part_budget_error
                             if _followup_usage is not None:  # the follow-up is billed too (F-08)
                                 _followup_prompt_tokens, _followup_completion_tokens, _followup_cost = (
                                     self._extract_llm_usage(_followup_usage)
@@ -8110,6 +9212,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     )
                                 except BudgetExceededError as exc:
                                     _followup_budget_error = exc
+                            _followup_prompt_tokens += _followup_part_usage[0]
+                            _followup_completion_tokens += _followup_part_usage[1]
+                            if _followup_part_usage[0] or _followup_part_usage[1]:
+                                _followup_cost = (_followup_cost or 0) + _followup_part_usage[2]
                             if followup_last_content_time:
                                 self.stream_emitter.emit(StreamEvent(
                                     type=StreamEventType.LAST_TOKEN,
@@ -8118,12 +9224,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             self.stream_emitter.emit(StreamEvent(
                                 type=StreamEventType.STREAM_END,
                                 timestamp=time_module.perf_counter(),
-                                metadata={"response_length": len(followup_text)}
+                                metadata={"response_length": len(followup_text or _notice)}
                             ))
                             _stream_trace.llm_response(
                                 self.name,
                                 duration_ms=(time_module.perf_counter() - _followup_started) * 1000,
                                 response_content=followup_text,
+                                prompt_tokens=_followup_prompt_tokens,
+                                completion_tokens=_followup_completion_tokens,
+                                cost_usd=_followup_cost or 0.0,
                             )
                             _open_llm_call = None
                             self._notify_llm(
@@ -8147,9 +9256,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 response_text = followup_text
                                 response_reasoning = followup_reasoning
                                 continue
+                            if _notice:
+                                followup_text = active_stream["text"] = _notice
+                                _yielded_text = True
+                                yield followup_text
                             if followup_text:
                                 if _calls_skipped or _tool_round >= _max_tool_rounds:
                                     self._last_stop_reason = "max_steps"
+                                _record_stop(_finish)
                                 _record_own(
                                     {"role": "assistant", "content": followup_text}
                                 )
@@ -8171,6 +9285,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     "no answer".format(len(tool_calls_data)))
                             break
                     else:
+                        _record_stop(_finish)
                         # Add complete response to chat history (text-only response)
                         if response_text:
                             _record_own({"role": "assistant", "content": response_text})
@@ -8190,7 +9305,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         active_stream["text"], force=True
                     )
                     raise
-                except (ToolExecutionError, InterruptedError, BudgetExceededError):
+                except ToolExecutionError as e:
+                    if _round_open:
+                        from ..llm._helpers import _answer_open_calls
+                        _results = len(_round_messages)
+                        _answer_open_calls(e, _round_messages)
+                        for _m in _round_messages[_results:]:
+                            self._persist_message("tool", _m["content"], tool_call_id=_m["tool_call_id"])
+                        _deferred.release(_store_round)
+                    elif not _tools_ran:
+                        self._remove_from_chat_history(_own_messages)
+                    raise
+                except (InterruptedError, BudgetExceededError):
                     # A cancel or a budget stop is not a streaming failure: no fallback request.
                     self._remove_from_chat_history(_own_messages)
                     raise
@@ -8207,6 +9333,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     logger.error("OpenAI streaming error: %s", _redacted(e))
                     if not _tools_ran:
                         self._remove_from_chat_history(_own_messages)
+                    from ..llm.error_classifier import _is_billing_error
+                    # Without credit the same request fails again: end the turn, here and in the outer handler.
+                    _no_replay = _no_replay or _is_billing_error(e)
                     if _tools_ran or _yielded_text or _no_replay or is_hook_failure(e):
                         raise
                     # Fall back to simulated streaming (preserving newlines/indentation)
@@ -8250,6 +9379,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 raise
             if getattr(e, '_praisonai_stream_fallback_exhausted', False):
                 raise
+            # The LLM has asked without streaming too, so chat() helps only with what it adds.
+            if getattr(e, '_praisonai_retries_spent', False) and not (
+                    self._get_next_fallback_model(0) or getattr(self._retry_config, 'recovery_cycles', 0)):
+                _no_replay = True
             if _no_replay or is_hook_failure(e):
                 # Match chat's failed-turn contract without another request.
                 self._last_stop_reason = "error"
@@ -8269,10 +9402,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 yield response
         finally:
             self.verbose = original_verbose
+            _note_stopped_turn(self, _stream_cancel_token)
         # The fallback path above goes through chat(), which runs its own
         # after-turn pipeline; only a completed stream sets _finished_text.
         if _finished_text is not None:
             self._finish_stream_turn(prompt, _finished_text, _turn_started)
+        if getattr(_stream_cancel_token, "_observed", False):
+            return "cancelled"  # recorded as chat() records it, though a notice ended the stream
 
     def _stream_fallback_chat(self, prompt: str, kwargs: Dict[str, Any], streaming_error: BaseException,
                               prompt_stored: bool = False) -> Optional[str]:
@@ -8302,8 +9438,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # turn must not be re-issued. Surface the original failure instead. A
         # tool-less turn (or a pre-dispatch failure) keeps falling back.
         request_tools = kwargs.get('tools')
-        instance_tools = getattr(self, 'tools', None)
-        side_effecting = bool(request_tools) or bool(instance_tools)
+        side_effecting = bool(request_tools if request_tools is not None else getattr(self, 'tools', None))
         if side_effecting:
             try:
                 from praisonaiagents.llm.error_classifier import is_replay_unsafe_chain
@@ -8347,6 +9482,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
         # The streamed turn already records agent_start/agent_end; keep chat()
         # from recording the same turn a second time.
+        durable_context = self._get_durable_run_context()
+        if durable_context is not None:
+            durable_context.prepare_stream_fallback()
+        _sent = _stream_sent_before_agent.set(self)
         _traced = _stream_traced_agent.set(self)
         _stored = _stream_stored_prompt.set(self if prompt_stored else None)
         try:
@@ -8365,6 +9504,100 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         finally:
             _stream_traced_agent.reset(_traced)
             _stream_stored_prompt.reset(_stored)
+            _stream_sent_before_agent.reset(_sent)
+
+    def _helper_model(self, model=None):
+        """The model for a helper request: ``model``, the configured ``small_model`` or this agent's own."""
+        if not isinstance(self.llm, str):
+            return None
+        if model is None:
+            try:
+                from ..config.loader import get_small_model
+                model = get_small_model(primary_model=self.llm)
+            except Exception:
+                logger.debug("Small-model lookup failed; using %s", self.llm, exc_info=True)
+        return model or self.llm
+
+    def _fit_helper_input(self, text, frame, max_tokens):
+        """``text`` cut to what the helper model can read beside ``frame`` and its answer, or None."""
+        from ..context.budgeter import resolved_model_limit
+        from ..context.manager import _fit_user_message
+        from ..context.tokens import estimate_message_tokens, estimate_messages_tokens
+        # Unknown model names use a conservative window.
+        limit = resolved_model_limit(self._helper_model() or "") or 8192
+        room = limit - max_tokens - estimate_messages_tokens([{"role": "user", "content": frame}])
+        message = {"role": "user", "content": text}
+        if estimate_message_tokens(message) > room:
+            message = _fit_user_message(message, room)
+        return message and message["content"]
+
+    def _helper_dispatcher(self, model=None):
+        """The dispatcher for a helper request to ``model``, or None to ask this agent's own model.
+
+        Like a fallback model, it is asked at this agent's endpoint with its key, unless
+        its ``provider/`` prefix names another provider.
+        """
+        model = self._helper_model(model)
+        if model is None:
+            return None
+        bare = model.removeprefix("openai/")
+        if bare == self.llm.removeprefix("openai/"):
+            return None
+        if "/" in bare or self._using_custom_llm:
+            from ..llm import create_llm_dispatcher
+            if "/" not in bare and self.llm.startswith("openai/"):
+                bare = f"openai/{bare}"  # one server, so one prefix: _fallback_llm_for keeps the endpoint
+            return create_llm_dispatcher(llm_instance=self._fallback_llm_for(bare))
+        return self._build_fallback_dispatcher(bare)
+
+    def _ask_helper_model(self, prompt, *, model=None, max_tokens=None):
+        """Ask one question for the agent itself, such as a summary, and return the text.
+
+        Uses this agent's route, endpoint, key, rate limit, hooks, cost count and budget. The
+        question stays out of the chat history. ``model``: see :meth:`_helper_model`.
+        Raises when there is no answer.
+        """
+        from ..utils.async_bridge import run_coroutine_from_any_context
+        stop_reason = getattr(self, "_last_stop_reason", None)
+        token = _helper_request.set((self, max_tokens))
+        try:
+            return run_coroutine_from_any_context(
+                self._aask_model(prompt, dispatcher=self._helper_dispatcher(model), sync_rate_limit=True)
+            )
+        finally:
+            _helper_request.reset(token)
+            self._last_stop_reason = stop_reason  # the turn's own
+
+    def _helper_request_kwargs(self, dispatcher):
+        """What a helper request sends differently from a turn: its own limit, and no stored copy at OpenAI."""
+        helper = _helper_request.get()
+        if helper is None or helper[0] is not self:
+            return {}
+        options = {} if helper[1] is None else {"max_tokens": helper[1]}
+        client = getattr(getattr(dispatcher, "adapter", None), "client", None)
+        if client is not None and not getattr(client, "base_url", None):
+            options["store"] = False
+        return options
+
+    async def _aask_model(self, prompt, *, dispatcher=None, sync_rate_limit=False):
+        """One request without tools and events, outside of the chat history."""
+        turn = _active_turn_cancel.get()
+        cancel_token = turn[1] if turn is not None and turn[0] is self else None
+        response = await self._execute_unified_achat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            cancel_token=cancel_token,
+            temperature=0.3,
+            tools=None,
+            stream=False,
+            emit_events=False,
+            _sync_rate_limit=sync_rate_limit,
+            _dispatcher=dispatcher,
+        )
+        _check_chat_cancelled(cancel_token)
+        text = str(self._extract_llm_response_content(response) or "").strip()
+        if not text:
+            raise ValueError("The model returned an empty answer")
+        return text
 
     def _create_llm_summarize_function(self, *, sync_rate_limit=False):
         """
@@ -8375,29 +9608,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         async def llm_summarize_async(prompt: str) -> str:
             """Call the agent's LLM to summarize text."""
             try:
-                # Use the agent's unified chat completion for summarization
-                summary_messages = [
-                    {"role": "user", "content": prompt}
-                ]
-                turn = _active_turn_cancel.get()
-                cancel_token = turn[1] if turn is not None and turn[0] is self else None
-                response = await self._execute_unified_achat_completion(
-                    messages=summary_messages,
-                    cancel_token=cancel_token,
-                    temperature=0.3,
-                    tools=None,
-                    stream=False,
-                    emit_events=False,
-                    _sync_rate_limit=sync_rate_limit,
-                )
-                _check_chat_cancelled(cancel_token)
-
-                # Extract the content from response using existing method
-                extracted = self._extract_llm_response_content(response)
-                if not extracted or not str(extracted).strip():
-                    raise ValueError("LLM summarization returned empty content")
-                return str(extracted).strip()
-                    
+                return await self._aask_model(prompt, sync_rate_limit=sync_rate_limit)
             except Exception as e:
                 logger.warning(f"LLM summarization call failed: {e}")
                 raise
@@ -8691,6 +9902,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         fast path.
         """
         hooks = getattr(self, '_hooks', None)
+        shared = self._registry_model_hooks()
+        if shared:  # last, so that they see what this agent's own hooks add
+            from ..hooks import MiddlewareManager
+            return MiddlewareManager([*(hooks or []), *shared])
         if not hooks:
             return None
         manager = getattr(self, '_middleware_manager', None)
@@ -8700,26 +9915,56 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             self._middleware_manager = manager
         return manager if manager.has_model_hooks else None
 
+    def _registry_model_hooks(self):
+        """The ``every_request`` twins of registered BEFORE_LLM hooks, e.g. ``enable_pii_redaction()``.
+
+        BEFORE_LLM runs once per chat() turn; these ``before_model`` functions run for each request.
+        """
+        registry = getattr(getattr(self, '_hook_runner', None), 'registry', None)
+        if registry is None:
+            return ()
+        from ..hooks import HookEvent
+        if not registry.has_hooks(HookEvent.BEFORE_LLM):
+            return ()
+        funcs = [getattr(hook, 'func', None) for hook in registry.get_hooks(HookEvent.BEFORE_LLM)]
+        return [func.every_request for func in funcs if hasattr(func, 'every_request')]
+
     def _model_middleware(self, **options):
         """This turn's model hooks for the request loops, or ``None`` without any."""
         manager = self._get_model_middleware_manager()
         if manager is None:
             return None
         from ..llm._model_middleware import ModelMiddleware
-        return ModelMiddleware(self, manager, **options)
+        middleware = ModelMiddleware(self, manager, **options)
+        helper = _helper_request.get()
+        return middleware.for_helper(middleware.model) if helper and helper[0] is self else middleware
 
+    @contextlib.contextmanager
     def _bind_model_middleware(self):
-        """Apply this agent's model hooks to a helper that picks its own model."""
-        from ..llm._model_middleware import bind
-        return bind(None, self._model_middleware())
+        """Apply this agent's model hooks and usage count to a helper that picks its own model."""
+        from ..llm._model_middleware import bind, count_helpers
+        with count_helpers(self._count_helper_reply), bind(None, self._model_middleware()) as middleware:
+            yield middleware
+
+    def _count_helper_reply(self, response, model):
+        """Count a helper's paid reply. One that spends the budget is still used: the next request is refused."""
+        with contextlib.suppress(BudgetExceededError):
+            self._reply_counter(model)(response)
 
     async def _anative_request(self, **params):
         """A Chat Completions request made outside the tool loop, through the model hooks."""
         create = self._openai_client.async_client.chat.completions.create
+        token = self._turn_token()
         middleware = self._model_middleware(unused=self._reply_counter(params["model"]))
-        if middleware is None:
-            return await create(**params)
-        return await middleware.acompletion(create, **params)
+
+        async def send(**sent):
+            return await _asend_natively(create, token, sent)
+        return await (send(**params) if middleware is None else middleware.acompletion(send, **params))
+
+    def _turn_token(self):
+        """The cancel token of this agent's turn running in this context, if it has one."""
+        turn = _active_turn_cancel.get()
+        return turn[1] if turn and turn[0] is self else None
 
     def _reflection_request(self, messages, temperature):
         model = self.reflect_llm or self.llm
@@ -8756,8 +10001,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if blocked is not None:
             raise self._blocked_reflection(blocked)
 
+        client, token = self._openai_client.sync_client, self._turn_token()
+
         def send(**sent):
-            return self._count_reflection(self._openai_client.sync_client.beta.chat.completions.parse(**sent), model)
+            _acquire_slot(self._rate_limiter, token)
+            return self._count_reflection(
+                _send_natively(client, client.beta.chat.completions.parse, token, sent), model)
         response = send(**params) if middleware is None else middleware.completion(send, **params)
         self._emit_after_llm_hook(params["messages"], response, start_time,
                                   *self._extract_llm_usage(response, model=model)[:2], model=model)
@@ -8771,13 +10020,77 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if blocked is not None:
             raise self._blocked_reflection(blocked)
 
+        parse, token = self._openai_client.async_client.beta.chat.completions.parse, self._turn_token()
+
         async def send(**sent):
-            return self._count_reflection(
-                await self._openai_client.async_client.beta.chat.completions.parse(**sent), model)
+            await _aacquire_slot(self._rate_limiter, token)
+            return self._count_reflection(await _asend_natively(parse, token, sent), model)
         response = await (send(**params) if middleware is None else middleware.acompletion(send, **params))
         await self._aemit_after_llm_hook(params["messages"], response, start_time,
                                          *self._extract_llm_usage(response, model=model)[:2], model=model)
         return self._reflection_output(response)
+
+    def _judge_model(self):
+        """What a text guardrail asks: this agent's own LLM, or its model by way of :meth:`_ask_judge`."""
+        llm = self.llm_instance or self.llm
+        if not isinstance(llm, str):
+            return llm
+        # An internal request goes to the auxiliary ``small_model`` when one is configured.
+        try:
+            from ..config.loader import get_small_model
+            small = get_small_model(primary_model=llm, fallback=llm)
+        except Exception:
+            logger.debug("Small-model lookup for the guardrail failed; using %s", llm, exc_info=True)
+            small = None
+        return partial(self._ask_judge, small if small != llm else None)
+
+    def _ask_judge(self, small_model, prompt):
+        """Ask ``small_model``, or this agent's current model, with this agent's endpoint and key."""
+        from ..llm._model_middleware import adopt, send
+        model = small_model or self.llm
+        # A container's default model, set after this agent was built, may need an LLM.
+        llm = None if small_model else self.llm_instance
+        settings = None if llm is not None else self._judge_llm_settings(small_model)
+        if settings:
+            from ..llm import LLM
+            llm = LLM(**settings)
+        if llm is not None:
+            with adopt(llm):
+                return llm.get_response(prompt, temperature=0.1, verbose=False)
+        # ``create_completion`` picks the Responses API or Chat Completions, as for a turn.
+        client, token = self._openai_client, self._turn_token()
+
+        def ask(**sent):
+            reply = _send_natively(client.sync_client, client.create_completion, token, sent)
+            self._count_helper_reply(reply, model)
+            return reply
+
+        response = send(
+            ask, model=model, messages=[{"role": "user", "content": prompt}],
+            temperature=self._reflection_parse_kwargs(model, 0.1).get("temperature"))
+        return response.choices[0].message.content or ""
+
+    def _judge_llm_settings(self, small_model):
+        """Settings of the LLM a guardrail asks, or ``None`` to ask this agent's built-in client."""
+        by_name = {"model": small_model or self.llm}
+        if any(getattr(self, name, None) is not None for name in ("backend", "_cli_backend", "_runtime_config")):
+            return by_name  # its turns run elsewhere, so the client may have no key
+        if small_model is None:
+            return None
+        client = self._openai_client
+        if client is None:
+            return by_name
+        # A small model goes where LiteLLM routes its name. The client takes the names LiteLLM
+        # does not know: those of a compatible server.
+        from ..llm.model_capabilities import litellm_provider
+        from ..llm.openai_client import _is_openai_url
+        known, family = litellm_provider(small_model), resolve_provider(small_model)
+        if known == "openai":
+            return {**by_name, "api_key": client.api_key}
+        if known or (family not in (None, "openai") and (
+                "/" in small_model or is_hosted_only_model(small_model) or _is_openai_url(client.base_url))):
+            return by_name
+        return None
 
     def _chat_completion_with_retry(self, messages, temperature=None, tools=None, stream=None, reasoning_steps=False, task_name=None, task_description=None, task_id=None, response_format=None, stream_callback=None, emit_events=True, cancel_token=None, _fallback_index=0, _recovery_state=None, _outer_accounting=False):
         """
@@ -8808,9 +10121,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                        cancel_token=cancel_token)
 
         stream_callback = self._track_recovery_stream(stream_callback, _recovery_state)
-        from .retry_utils import jittered_backoff
-        from ..hooks import HookEvent, OnRetryInput
-        import time
         
         max_attempts = retry_config.max_retries + 1
         
@@ -8849,29 +10159,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return recovered
                     raise
                 
-                # Calculate delay for this retry attempt
-                delay = jittered_backoff(
-                    attempt,
-                    base_delay=retry_config.base_delay,
-                    max_delay=retry_config.max_delay,
-                    jitter_ratio=retry_config.jitter_ratio,
-                )
-                
-                # Fire OnRetry hook with delay information
-                retry_input = OnRetryInput(
-                    session_id=getattr(self, '_session_id', 'default'),
-                    cwd=os.getcwd(),
-                    event_name=HookEvent.ON_RETRY,
-                    timestamp=str(time.time()),
-                    agent_name=self.name,
-                    retry_count=attempt + 1,
-                    max_retries=retry_config.max_retries,
-                    error_message=str(e),
-                    operation="llm_request",
-                    delay_seconds=delay,
-                    attempt=attempt
-                )
-                self._hook_runner.execute_sync(HookEvent.ON_RETRY, retry_input)
+                # Never sooner than the server asked (Retry-After), as on the async path.
+                delay = self._policy_backoff(e.__cause__ or e, attempt)
+                self._notify_llm_retry(e, attempt, delay)
                 
                 # Surface the retry as a first-class stream event so CLI/UI
                 # consumers can show a live "retrying in Ns" status instead of
@@ -8891,9 +10181,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 interrupt_fn = getattr(self, '_is_interrupted', lambda: False)
                 sleep_start = time.time()
                 while time.time() - sleep_start < delay:
-                    if interrupt_fn():
+                    if interrupt_fn() or (cancel_token is not None
+                                          and getattr(cancel_token, "is_set", lambda: False)()):
                         # Interruption is terminal - stop retrying
-                        raise RuntimeError("Agent interrupted during retry backoff")
+                        raise InterruptedError("Agent chat cancelled: " + (
+                            getattr(cancel_token, "reason", None) or "interrupted during retry backoff"))
                     time.sleep(min(0.2, delay - (time.time() - sleep_start)))
         
         # This should never be reached, but just in case
@@ -8988,23 +10280,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             )
 
         stream_callback = self._track_recovery_stream(stream_callback, _recovery_state)
-        from .retry_utils import jittered_backoff, interruptible_sleep
-        from ..hooks import HookEvent, OnRetryInput
-        import time
-        import asyncio
-        
+        from .retry_utils import interruptible_sleep
+        from ..hooks import HookEvent
         max_attempts = retry_config.max_retries + 1
         
         resume = {}  # filled in by _handle_async_llm_error
         for attempt in range(max_attempts):
             try:
                 # Call the underlying unified chat completion directly to avoid infinite recursion
-                return await self._execute_unified_achat_completion(
-                    messages, temperature, tools, stream, reasoning_steps,
-                    task_name, task_description, task_id, response_format,
-                    stream_callback=stream_callback, emit_events=emit_events,
-                    cancel_token=cancel_token, _resume=resume, **resume,
-                )
+                with _retrying(self if attempt else None):
+                    return await self._execute_unified_achat_completion(
+                        messages, temperature, tools, stream, reasoning_steps,
+                        task_name, task_description, task_id, response_format,
+                        stream_callback=stream_callback, emit_events=emit_events,
+                        cancel_token=cancel_token, _resume=resume, **resume,
+                    )
             
             except Exception as e:
                 from ..errors import LLMError
@@ -9037,32 +10327,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         return recovered
                     raise
                 
-                # Calculate delay for this retry attempt
-                delay = jittered_backoff(
-                    attempt,
-                    base_delay=retry_config.base_delay,
-                    max_delay=retry_config.max_delay,
-                    jitter_ratio=retry_config.jitter_ratio,
-                )
                 # Never sooner than the server asked (Retry-After), as on the sync path.
-                from ..llm.error_classifier import extract_retry_after
-                delay = max(delay, extract_retry_after(e.__cause__ or e, cap_seconds=retry_config.max_delay) or 0.0)
-                
-                # Fire OnRetry hook with delay information
-                retry_input = OnRetryInput(
-                    session_id=getattr(self, '_session_id', 'default'),
-                    cwd=os.getcwd(),
-                    event_name=HookEvent.ON_RETRY,
-                    timestamp=str(time.time()),
-                    agent_name=self.name,
-                    retry_count=attempt + 1,
-                    max_retries=retry_config.max_retries,
-                    error_message=str(e),
-                    operation="async_llm_request",
-                    delay_seconds=delay,
-                    attempt=attempt
-                )
-                await self._hook_runner.execute_async(HookEvent.ON_RETRY, retry_input)
+                delay = self._policy_backoff(e.__cause__ or e, attempt)
+                await self._hook_runner.execute_async(
+                    HookEvent.ON_RETRY, self._retry_hook_input(e, attempt, delay, "async_llm_request"))
                 
                 # Surface a streaming RETRY event (see sync path for rationale).
                 # Use the async emitter so async-only consumers registered via
@@ -9086,7 +10354,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _tok is not None and getattr(_tok, "is_set", lambda: False)()
                     )
                 if not await interruptible_sleep(delay, interrupt_fn=interrupt_fn):
-                    raise RuntimeError("Agent interrupted during retry backoff")
+                    raise InterruptedError("Agent chat cancelled: " + (
+                        getattr(cancel_token, "reason", None) or "interrupted during retry backoff"))
         
         # This should never be reached, but just in case
         raise RuntimeError("Async retry loop completed without returning or raising an exception")

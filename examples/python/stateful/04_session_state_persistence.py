@@ -155,7 +155,7 @@ data_processor = Agent(
     goal="Process all customer data efficiently",
     backstory="A data processing specialist",
     tools=[process_customer_data],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 status_monitor = Agent(
     name="StatusMonitor",
@@ -163,7 +163,7 @@ status_monitor = Agent(
     goal="Track and report processing progress",
     backstory="A monitoring specialist",
     tools=[check_processing_status, save_checkpoint],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 task_runner = Agent(
     name="TaskRunner",
@@ -171,7 +171,7 @@ task_runner = Agent(
     goal="Execute tasks that may span multiple sessions",
     backstory="A task execution specialist",
     tools=[simulate_long_task],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 report_generator = Agent(
     name="ReportGenerator",
@@ -179,7 +179,7 @@ report_generator = Agent(
     goal="Create comprehensive session reports",
     backstory="A reporting specialist",
     tools=[generate_session_report],
-    model="gpt-4o-mini")
+    model="gpt-6-luna")
 
 # Create tasks for initial session
 initial_tasks = [

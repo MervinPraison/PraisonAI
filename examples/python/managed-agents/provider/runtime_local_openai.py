@@ -24,7 +24,7 @@ from praisonai.integrations import LocalAgent, LocalAgentConfig
 # Create a local agent using OpenAI's LLM
 local = LocalAgent(
     config=LocalAgentConfig(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         system="You are a helpful coding assistant. Be concise.",
         name="LocalOpenAIAgent",
         tools=["execute_command", "read_file", "write_file"],

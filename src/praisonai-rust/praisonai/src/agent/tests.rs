@@ -493,6 +493,41 @@ async fn the_whole_turn_is_stored_and_replayed() {
 }
 
 #[tokio::test]
+async fn images_are_part_of_every_call_of_their_run_and_not_of_the_history() {
+    let image = ImageInput::url("https://example.com/a.png").unwrap();
+    let seen = |request: Vec<Message>| -> Vec<usize> {
+        let users = request.iter().filter(|m| m.role == Role::User);
+        users.map(|m| m.images.len()).collect()
+    };
+    for streamed in [false, true] {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let provider = Script::new([calls(&[("a", "echo", "{}")]), text("a cat"), text("ok")]);
+        let agent = agent(&provider).tool(echo(&runs)).build().unwrap();
+        let images = [image.clone(), image.clone()];
+        let answer = if streamed {
+            let mut events = agent.execute_stream_with_images("What is this?", images);
+            loop {
+                if let AgentEvent::Completed(output) = events.next().await.unwrap().unwrap() {
+                    break output.content;
+                }
+            }
+        } else {
+            let output = agent.execute_with_images("What is this?", images).await;
+            output.unwrap().content
+        };
+        assert_eq!(answer, "a cat");
+        assert_eq!(seen(provider.request(0)), [2]);
+        assert_eq!(seen(provider.request(1)), [2], "after the tool call");
+
+        let history = agent.history().await.unwrap();
+        assert_eq!(history[0].content, "What is this?");
+        assert!(history[0].images.is_empty());
+        agent.chat("Thanks").await.unwrap();
+        assert_eq!(seen(provider.request(2)), [0, 0]);
+    }
+}
+
+#[tokio::test]
 async fn an_empty_answer_is_not_stored_as_a_message() {
     // Providers reject empty messages, so it would break every later run.
     let runs = Arc::new(AtomicUsize::new(0));

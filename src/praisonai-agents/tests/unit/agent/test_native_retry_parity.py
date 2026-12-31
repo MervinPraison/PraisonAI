@@ -52,6 +52,27 @@ def test_native_path_retries_retryable_error_then_succeeds():
     assert len(retries) == 1
 
 
+def test_native_path_waits_as_long_as_the_server_asked():
+    """An adapter's own ``LLMError`` keeps the provider error, with its ``Retry-After``, as cause."""
+    agent = Agent(name="test", instructions="Be helpful", retry=RetryBackoffConfig(base_delay=0.001, max_delay=1))
+    provider_error = Exception("rate limited")
+    provider_error.headers = {"retry-after": "0.15"}
+    calls, retries = [], []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise LLMError("rate limited", is_retryable=True) from provider_error
+        return "ok"
+
+    agent._execute_unified_chat_completion = flaky
+    agent._hook_runner.execute_sync = lambda event, data, target=None: retries.append(data) or []
+
+    assert agent._chat_completion_with_retry([{"role": "user", "content": "hi"}]) == "ok"
+    assert [(r.retry_count, r.max_retries, r.delay_seconds, r.operation) for r in retries] == [
+        (1, 3, 0.15, "llm_request")]
+
+
 def test_native_path_reraises_non_retryable_immediately():
     agent = _fast_retry_agent()
 

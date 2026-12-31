@@ -81,6 +81,19 @@ impl Request {
     }
 }
 
+/// Text, or a list of text and image parts.
+fn is_user_content(content: &Value) -> bool {
+    let is_part = |part: &Value| match part["type"].as_str() {
+        Some("text") => part["text"].is_string(),
+        Some("image_url") => part["image_url"]["url"].is_string(),
+        _ => false,
+    };
+    match content {
+        Value::Array(parts) => !parts.is_empty() && parts.iter().all(is_part),
+        content => content.is_string(),
+    }
+}
+
 /// What a provider would reject about this conversation.
 pub fn conversation_problem(messages: &[Value]) -> Option<String> {
     let mut open: Vec<&str> = Vec::new();
@@ -102,7 +115,7 @@ pub fn conversation_problem(messages: &[Value]) -> Option<String> {
         }
         match role {
             "system" if i == 0 => {}
-            "user" if message["content"].is_string() => {}
+            "user" if is_user_content(&message["content"]) => {}
             "assistant" => {
                 let calls = message["tool_calls"].as_array();
                 if calls.is_none() && !message["content"].is_string() {
@@ -483,6 +496,15 @@ pub struct Server {
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
+        // An HTTP client reads the root certificates of the system when it is built,
+        // which takes it longer than most tests (macOS: 0.25 s). The servers here
+        // speak plain HTTP, so give it an empty file. A server comes before its
+        // clients, as they need its address.
+        std::env::set_var(
+            "SSL_CERT_FILE",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        );
+        std::env::remove_var("SSL_CERT_DIR");
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

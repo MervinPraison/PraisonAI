@@ -24,7 +24,7 @@ else:
     from tools import _make_source_reader as make_source_reader
 
 HERE = Path(__file__).resolve().parent
-LIVE_MODEL = "openai/gpt-4o-mini"  # the model agents.yaml names
+LIVE_MODEL = "openai/gpt-6-luna"  # the model agents.yaml names
 REQUEST = "Write a release brief. Use the release-brief skill and read the current project sources."
 
 

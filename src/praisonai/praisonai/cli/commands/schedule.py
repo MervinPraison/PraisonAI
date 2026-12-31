@@ -5,6 +5,7 @@ Provides scheduler management.
 """
 
 import math
+import os
 import re
 from typing import Optional
 
@@ -15,25 +16,38 @@ from ..output.console import get_output_controller
 app = typer.Typer(help="Scheduler management")
 
 
+def _check_deliver(output, option: str, token: Optional[str]) -> None:
+    """Refuse a target such as ``telegram:`` before a job is stored or started."""
+    if not token:
+        return
+    from praisonaiagents.scheduler.models import DeliveryTarget
+
+    try:
+        if DeliveryTarget.parse(token) is None:
+            raise ValueError("the target is blank")
+    except ValueError as e:
+        output.print_error(f"{option}: {e}")
+        raise typer.Exit(1)
+
+
 def _run_schedule(args: list, **options) -> int:
     """Run schedule command with args; ``options`` become the handler's parsed flags."""
     try:
         from praisonai.cli.features.agent_scheduler import AgentSchedulerHandler
         
+        # Create minimal args namespace
+        class Args:
+            pass
+        
+        fake_args = Args()
+        vars(fake_args).update(options)
+        
         # Parse subcommand
         if args and args[0] in ['start', 'list', 'stop', 'logs', 'restart', 'delete', 'describe', 'save', 'stop-all', 'stats']:
-            subcommand = args[0]
-            remaining = args[1:] if len(args) > 1 else []
-            
-            # Create minimal args namespace
-            class Args:
-                pass
-            
-            fake_args = Args()
-            vars(fake_args).update(options)
-            return AgentSchedulerHandler.handle_daemon_command(subcommand, fake_args, remaining)
+            return AgentSchedulerHandler.handle_daemon_command(args[0], fake_args, args[1:])
         
-        return 0
+        # An agents file, to run in the foreground
+        return AgentSchedulerHandler.handle_schedule_command(fake_args, args)
     except ImportError as e:
         output = get_output_controller()
         output.print_error(f"Scheduler module not available: {e}")
@@ -51,7 +65,7 @@ def schedule_add_cmd(
     failure_deliver: str = typer.Option("", "--failure-deliver", help="Separate target for failure/recovery/hold notices (same grammar as --deliver); 'none' suppresses them. Default: same as --deliver"),
     channel: str = typer.Option("", "--channel", help="[Legacy] Delivery platform: telegram, discord, slack, whatsapp"),
     channel_id: str = typer.Option("", "--channel-id", help="[Legacy] Target chat/channel ID on the platform"),
-    session_id: str = typer.Option("", "--session-id", help="Session ID to preserve conversation context"),
+    session_id: str = typer.Option("", "--session-id", help="Session ID for the delivered result. Needs a delivery target; the job itself runs in an isolated context"),
     continuable: bool = typer.Option(True, "--continuable/--no-continuable", help="Seed a resumable session on delivery so a reply resumes the job with context (default); --no-continuable for fire-and-forget notices"),
     pre_run: str = typer.Option("", "--pre-run", help="Cheap pre-run gate command: exit 0 + output => run (output seeds the prompt); non-zero => skip (no model tokens, no delivery)"),
     condition: str = typer.Option("", "--condition", help="Natural-language / expression alias for the pre-run gate"),
@@ -62,7 +76,7 @@ def schedule_add_cmd(
     backend: str = typer.Option("", "--backend", help="External coding-CLI backend action: run the message as one headless turn via a registered backend (see 'praisonai backends'), e.g. claude-code, codex-cli. No native agent, no in-process model turn"),
     backend_cwd: str = typer.Option("", "--backend-cwd", help="Working directory for the --backend turn (default: the scheduler process cwd)"),
     backend_timeout: float = typer.Option(0.0, "--backend-timeout", help="Max seconds the --backend turn may run (default: the backend's own timeout, 300s)"),
-    model: str = typer.Option("", "--model", help="Pin this job to a specific model (e.g. 'openai/gpt-4o-mini'). Snapshotted so unattended runs stay stable and drift fails closed. Pass an explicit model to capture a snapshot"),
+    model: str = typer.Option("", "--model", help="Pin this job to a specific model (e.g. 'openai/gpt-6-luna'). Snapshotted so unattended runs stay stable and drift fails closed. Pass an explicit model to capture a snapshot"),
     pin: bool = typer.Option(True, "--pin/--no-pin", help="Enforce the model snapshot so drift fails closed (default; only takes effect once a snapshot exists via --model). --no-pin follows whatever the default becomes"),
     once: bool = typer.Option(False, "--once", help="One-shot job: auto-remove after its single fire (maps to delete_after_run). Ideal for 'at:'/'in ...' reminders"),
     json_output: bool = typer.Option(False, "--json", help="Output JSON"),
@@ -82,6 +96,8 @@ def schedule_add_cmd(
         praisonai schedule add "nightly-refactor" -s "cron:0 2 * * *" -m "tidy utils.py, run tests" --backend claude-code --backend-cwd ~/proj --deliver telegram
     """
     output = get_output_controller()
+    _check_deliver(output, "--deliver", deliver)
+    _check_deliver(output, "--failure-deliver", failure_deliver)
     if (
         backend
         and isinstance(backend_timeout, (int, float))
@@ -240,21 +256,27 @@ def schedule_add_cmd(
 
 @app.command("start")
 def schedule_start(
-    agents_file: Optional[str] = typer.Argument(None, help="Scheduler name (with a task or --recipe), or agents YAML file", show_default="agents.yaml"),
-    task: Optional[str] = typer.Argument(None, help="Task to run on the schedule"),
+    agents_file: Optional[str] = typer.Argument(None, help="Scheduler name (with a task, an agents YAML file or --recipe), or only an agents YAML file", show_default="agents.yaml"),
+    task: Optional[str] = typer.Argument(None, help="Task or agents YAML file to run on the schedule"),
     recipe: Optional[str] = typer.Option(None, "--recipe", help="Recipe to run instead of a task"),
     interval: Optional[str] = typer.Option(None, "--interval", "-i", help="Schedule interval (e.g., 'hourly', '*/30m')"),
-    daemon: bool = typer.Option(True, "--daemon/--no-daemon", help="Run as daemon"),
-    name: Optional[str] = typer.Option(None, "--name", "-n", help="Job name"),
+    daemon: bool = typer.Option(True, "--daemon/--no-daemon", help="Run as daemon. --no-daemon needs only an agents YAML file"),
+    name: Optional[str] = typer.Option(None, "--name", "-n", help="Scheduler name when only a file is given (default: the name of the file)"),
     timeout: Optional[int] = typer.Option(None, "--timeout", min=1, help="Max seconds per run (default 300)"),
     max_cost: Optional[float] = typer.Option(None, "--max-cost", min=0, help="Total budget in USD (default 1.00)"),
     max_retries: Optional[int] = typer.Option(None, "--max-retries", min=1, help="Attempts per run (default 3)"),
+    deliver: Optional[str] = typer.Option(None, "--deliver", "-d", help="Send each result to a chat: 'telegram' or 'platform:chat_id[:thread_id]'"),
 ):
     """Start scheduled agent execution.
 
     Examples:
         praisonai schedule start news-checker "Check AI news" --interval hourly
         praisonai schedule start news-checker --recipe news-monitor --interval hourly
+        praisonai schedule start news-checker "Check AI news" --interval hourly --deliver telegram:123456
+        praisonai schedule start news-checker agents.yaml
+        praisonai schedule start agents.yaml --no-daemon
+
+    With an agents YAML file, its schedule block applies. An option given here wins over it.
     """
     if (task or recipe) and (name or not daemon or not agents_file or (task and recipe)):
         get_output_controller().print_error(
@@ -263,7 +285,19 @@ def schedule_start(
         )
         raise typer.Exit(1)
 
-    args = ["start", agents_file or "agents.yaml"]
+    if not task and not recipe:  # only a file, or nothing
+        agents_file = agents_file or "agents.yaml"
+        if not agents_file.lower().endswith((".yaml", ".yml")) or not os.path.isfile(agents_file):
+            get_output_controller().print_error(
+                f"No agents file '{agents_file}'. Use: schedule start <agents.yaml>, "
+                "or schedule start <name> \"task\"."
+            )
+            raise typer.Exit(1)
+        task = agents_file
+        agents_file = name or os.path.splitext(os.path.basename(task))[0]
+
+    _check_deliver(get_output_controller(), "--deliver", deliver)
+    args = ["start", agents_file] if daemon else []
     if recipe:
         args.extend(["--recipe", recipe])
     elif task:
@@ -274,6 +308,7 @@ def schedule_start(
         schedule_max_retries=max_retries,
         timeout=timeout,
         max_cost=max_cost,
+        schedule_deliver=deliver,
     ))
 
 
@@ -284,9 +319,10 @@ def schedule_run(
     """Poll and fire store-backed jobs in the foreground (Ctrl-C to stop).
 
     Hosts the store poller standalone — without the messaging gateway or UI
-    host — so a job added via ``praisonai schedule add`` actually runs. Firing
-    is lease-safe (``claim_due_jobs``), so this never double-fires alongside a
-    running gateway.
+    host — so a job added via ``praisonai schedule add`` actually runs. A message
+    job runs with a plain assistant that has no tools. A job added with
+    ``--agent`` needs ``praisonai gateway start``. Firing is lease-safe
+    (``claim_due_jobs``), so this never double-fires alongside a running gateway.
 
     Examples:
         praisonai schedule add "brief" -s daily -m "morning brief" --deliver telegram
@@ -327,6 +363,21 @@ def schedule_run(
     except KeyboardInterrupt:
         pass
     output.print_info("Scheduler stopped.")
+
+
+@app.command("stop-all")
+def schedule_stop_all():
+    """Stop every scheduler that runs in the background."""
+    raise typer.Exit(_run_schedule(["stop-all"]))
+
+
+@app.command("save")
+def schedule_save(
+    name: str = typer.Argument(..., help="Name of the scheduler"),
+    output: Optional[str] = typer.Option(None, "--output", "-o", help="File to write (default: NAME.yaml)"),
+):
+    """Write the settings of a scheduler to a YAML file."""
+    raise typer.Exit(_run_schedule(["save", name, *([output] if output else [])]))
 
 
 @app.command("stop")
@@ -458,39 +509,79 @@ def schedule_list(
     raise typer.Exit(0)
 
 
+def _history_key(store, ident: str) -> tuple[str, str]:
+    """Resolve (job id, display name), including jobs removed after a run."""
+    import sys
+
+    job = store.get(ident)
+    if job is None and ident.strip():
+        # A retired ID still identifies one job, even if a new job uses it as a name.
+        previous = store.get_history(job_id=ident, limit=1)
+        if previous:
+            return ident, getattr(previous[0], "job_name", "") or ident
+    if job is None:
+        job = store.get_by_name(ident)
+    if job is not None:
+        return job.id, job.name
+    if not ident:
+        # Older history records may lack a name, which defaults to an empty string.
+        raise ValueError("Provide a schedule name or ID.")
+
+    # Check the entire retained history before applying --limit: a later job
+    # may have reused the same name. A missing ID cannot identify a job
+    # (in particular get_history(job_id=None) returns every job's runs).
+    ids = {
+        r.job_id
+        for r in store.get_history(limit=sys.maxsize)
+        if getattr(r, "job_name", "") == ident and isinstance(r.job_id, str) and r.job_id.strip()
+    }
+    if not ids:
+        raise ValueError(f"Schedule '{ident}' not found.")
+    if len(ids) > 1:
+        raise ValueError(f"Multiple schedules named '{ident}'. Use a job ID: {', '.join(sorted(ids))}")
+    return ids.pop(), ident
+
+
 @app.command("runs")
 def schedule_runs(
     name: str = typer.Argument(..., help="Schedule name or id"),
     limit: int = typer.Option(20, "--limit", "-n", help="Max run records to show"),
     json_output: bool = typer.Option(False, "--json", help="Output JSON"),
 ):
-    """Show past run history for a store-backed schedule."""
+    """Show run history, including removed schedules by ID or unique name."""
     output = get_output_controller()
     try:
         from praisonaiagents.tools.schedule_tools import _get_store
         store = _get_store()
-        job = store.get(name) or store.get_by_name(name)
-        if job is None:
-            output.print_error(f"Schedule '{name}' not found.")
+        if not callable(getattr(store, "get_history", None)):
+            output.print_error("This schedule store does not support run history.")
             raise typer.Exit(1)
-        records = store.get_history(job_id=job.id, limit=limit)
+        job_id, label = _history_key(store, name)
+        records = store.get_history(job_id=job_id, limit=limit)
         if json_output:
             import json as _json
             print(_json.dumps([r.to_dict() for r in records]))
             raise typer.Exit(0)
         if not records:
-            output.print_info(f"No run history for '{job.name}'.")
+            output.print_info(f"No run history for '{label}'.")
             raise typer.Exit(0)
-        _print_header(output, f"Runs for '{job.name}' ({len(records)}):")
+        _print_header(output, f"Runs for '{label}' ({len(records)}):")
         for r in records:
             delivered = "delivered" if r.delivered else "not-delivered"
             detail = f" — {r.error}" if r.error else ""
-            output.print_info(
+            output.print(
                 f"  {_fmt_ts(r.timestamp)} [{r.status}] "
-                f"{r.duration:.1f}s {delivered}{detail}"
+                f"{r.duration:.1f}s {delivered}{detail}",
+                markup=False,
             )
     except typer.Exit:
         raise
+    except ValueError as e:
+        output.print_error(str(e))
+        raise typer.Exit(1)
+    except OSError as e:
+        output.print_error(f"Could not read schedule history: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -527,6 +618,9 @@ def schedule_pause(
         output.print_success(f"Schedule '{job.name}' paused.")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -551,6 +645,9 @@ def schedule_resume(
         output.print_success(f"Schedule '{job.name}' resumed.")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -592,6 +689,9 @@ def schedule_update(
         output.print_success(f"Schedule '{job.name}' updated ({', '.join(changed)}).")
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -621,6 +721,9 @@ def schedule_remove(
             raise typer.Exit(1)
     except typer.Exit:
         raise
+    except OSError as e:
+        output.print_error(f"Could not save the change: {e}")
+        raise typer.Exit(1)
     except ImportError as e:
         output.print_error(f"Schedule tools not available: {e}")
         raise typer.Exit(4)
@@ -677,7 +780,12 @@ def schedule_delete(
     if store_job is not None:
         # Remove the exact resolved record by id so a duplicate name cannot
         # cause a different job to be deleted.
-        if store.remove(store_job.id):
+        try:
+            removed = store.remove(store_job.id)
+        except OSError as e:
+            output.print_error(f"Could not save the change: {e}")
+            raise typer.Exit(1)
+        if removed:
             output.print_success(f"Schedule '{store_job.name}' removed.")
         else:
             output.print_error(f"Schedule '{store_job.name}' not found.")

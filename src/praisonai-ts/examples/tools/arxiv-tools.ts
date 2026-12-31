@@ -1,4 +1,4 @@
-import { ArxivSearchTool, ArxivDownloadTool } from '../../src/tools/arxivTools';
+import { ArxivSearchTool, ArxivDownloadTool } from 'praisonai/tools/arxivTools';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -8,7 +8,7 @@ async function searchPapers() {
     const maxResults = 5;
 
     console.log(`Searching for papers about "${query}"...`);
-    const papers = await searchTool.execute(query, maxResults);
+    const papers = await searchTool.execute({ query, maxResults });
     
     console.log('\nSearch Results:');
     papers.forEach((paper, index) => {
@@ -26,10 +26,10 @@ async function downloadPaper(paperId: string) {
     const downloadTool = new ArxivDownloadTool();
     console.log(`\nDownloading paper ${paperId}...`);
     
-    const pdfBuffer = await downloadTool.execute(paperId);
+    const pdfBuffer = await downloadTool.execute({ paperId });
     
     // Create downloads directory if it doesn't exist
-    const downloadDir = path.join(__dirname, '..', 'downloads');
+    const downloadDir = path.resolve('downloads');
     if (!fs.existsSync(downloadDir)) {
         fs.mkdirSync(downloadDir, { recursive: true });
     }
@@ -56,7 +56,4 @@ async function main() {
     }
 }
 
-// Run the example if this file is executed directly
-if (require.main === module) {
-    main();
-}
+main();

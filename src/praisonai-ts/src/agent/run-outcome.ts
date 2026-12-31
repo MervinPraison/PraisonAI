@@ -13,6 +13,10 @@
  * lifecycle, not a terminal outcome, so its values are incompatible and it is
  * not reused.
  */
+import type { AgentCostSummary } from './features/budget';
+import type { RunStep } from './loop/types';
+import { isSuspended, type PendingApproval } from './run-suspended';
+import type { AgentMessage, StopReason } from './simple';
 
 // ============================================================================
 // RunStatus / TerminationReason (praisonaiagents/run_outcome.py)
@@ -316,9 +320,16 @@ export type TerminalReason =
   | 'cancelled'
   | 'aborted'
   | 'failed'
+  /** The provider's filter withheld a part of the answer. The rest is in `text`. */
   | 'content_filtered'
+  /**
+   * There is no answer that can be used, because the model or the provider's filter refused: the error
+   * code is `REFUSED`. A refusal in words, where no schema was asked for, is an answer: `completed`.
+   */
   | 'refused'
-  | 'length_truncated';
+  | 'length_truncated'
+  /** With `onApproval: 'suspend'`: not over yet. A person has to answer first, and then the run `runId` goes on. */
+  | 'suspended';
 
 /**
  * Provider-side terminal reasons derived from the LLM `finish_reason`/refusal
@@ -338,6 +349,7 @@ export const PROVIDER_BLOCK_REASONS: readonly TerminalReason[] = Object.freeze([
  */
 export const TERMINAL_REASON_PRECEDENCE: Readonly<Record<TerminalReason, number>> = Object.freeze({
   completed: 0,
+  suspended: 0,
   failed: 1,
   content_filtered: 2,
   refused: 2,
@@ -351,12 +363,22 @@ export const TERMINAL_REASON_PRECEDENCE: Readonly<Record<TerminalReason, number>
  * Constructor fields of `RunOutcome`.
  * Python parity: praisonaiagents/agent/run_outcome.py:65-67
  */
-export interface RunOutcomeInit {
+export interface RunOutcomeInit<T = string> {
   reason: TerminalReason;
-  /** Partial or final text, if any. */
-  output?: string;
-  /** Redacted message when `reason === "failed"`. */
+  /** Partial or final text, if any; the typed value of a run with an `output` schema. */
+  output?: T;
+  /** What went wrong. */
   error?: string;
+  // What `returnOutcome` adds:
+  text?: string;
+  cause?: unknown;
+  steps?: readonly RunStep[];
+  messages?: readonly AgentMessage[];
+  usage?: AgentCostSummary;
+  stopReason?: StopReason | null;
+  durationMs?: number;
+  runId?: string;
+  pendingApprovals?: readonly PendingApproval[];
 }
 
 /** Lower-cased error name substrings that classify an exception. */
@@ -390,16 +412,56 @@ function nameMatches(exc: unknown, needles: readonly string[]): boolean {
  * Closed, canonical description of how an agent run ended. Instances are
  * frozen (Python: `@dataclass(frozen=True)`).
  * Python parity: praisonaiagents/agent/run_outcome.py:55-117 (`RunOutcome`)
+ *
+ * `agent.run(prompt, { returnOutcome: true })` resolves to one, which also says
+ * what the run did. An outcome that was made by hand has only the first three fields.
  */
-export class RunOutcome {
+export class RunOutcome<T = string> {
+  /** How the run ended. A run that was stopped by `maxIterations` and still answered is `'completed'`: see `stopReason`. */
   readonly reason: TerminalReason;
-  readonly output?: string;
+  /** The answer: the text, or the typed value of a run with an `output` schema. */
+  readonly output?: T;
+  /** What went wrong, in words. */
   readonly error?: string;
+  /** The answer as text; when the run did not get to its end, the part of it that had arrived. */
+  readonly text: string;
+  /** The error that the run would have thrown. */
+  readonly cause?: unknown;
+  /**
+   * Each answer of the model with the tools it led to, oldest first, also one that `reflection` had
+   * written again or that broke off. A request that failed before any text came is not among them, and
+   * what is asked beside the answer (a plan, a critique, the verdict of a judge) only counts in `usage`.
+   */
+  readonly steps: readonly RunStep[];
+  /** What the run added, or would have added, to the conversation. */
+  readonly messages: readonly AgentMessage[];
+  /**
+   * Tokens, USD and model calls of this run alone, those of the agents it handed
+   * work to included. `NaN` where that cannot be known: runs of one agent that
+   * overlap in a browser, which has no `AsyncLocalStorage`.
+   */
+  readonly usage: AgentCostSummary;
+  /** As `agent.lastStopReason`, but of this run. */
+  readonly stopReason: StopReason | null;
+  readonly durationMs: number;
+  /** Of a `'suspended'` run: what `resolveApproval()` and `resumeRunId` take. */
+  readonly runId?: string;
+  /** Of a `'suspended'` run: the calls that wait for a person. */
+  readonly pendingApprovals?: readonly PendingApproval[];
 
-  constructor(init: RunOutcomeInit) {
+  constructor(init: RunOutcomeInit<T>) {
     this.reason = init.reason;
     this.output = init.output;
     this.error = init.error;
+    this.text = init.text ?? (typeof init.output === 'string' ? init.output : '');
+    this.cause = init.cause;
+    this.steps = init.steps ?? [];
+    this.messages = init.messages ?? [];
+    this.usage = init.usage ?? { tokensIn: 0, tokensOut: 0, cost: 0, llmCalls: 0 };
+    this.stopReason = init.stopReason ?? null;
+    this.durationMs = init.durationMs ?? 0;
+    if (init.runId !== undefined) this.runId = init.runId;
+    if (init.pendingApprovals) this.pendingApprovals = init.pendingApprovals;
     Object.freeze(this);
   }
 
@@ -423,7 +485,7 @@ export class RunOutcome {
    * Python parity: praisonaiagents/agent/run_outcome.py:86-117 (`RunOutcome.from_exception`)
    */
   static fromException(exc: unknown, output?: string): RunOutcome {
-    if (nameMatches(exc, HARD_TIMEOUT_NEEDLES)) {
+    if ((exc as { code?: unknown } | null | undefined)?.code === 'TIME_LIMIT' || nameMatches(exc, HARD_TIMEOUT_NEEDLES)) {
       return new RunOutcome({ reason: 'hard_timeout', output });
     }
     if (nameMatches(exc, ['aborterror']) || nameMatches(exc, CANCELLED_NEEDLES)) {
@@ -433,9 +495,17 @@ export class RunOutcome {
       return new RunOutcome({ reason: 'aborted', output });
     }
     const message = exc instanceof Error ? exc.message : String(exc);
+    if (isSuspended(exc)) return new RunOutcome({ reason: 'suspended', output, error: message, runId: exc.runId, pendingApprovals: exc.pendingApprovals });
     return new RunOutcome({ reason: 'failed', output, error: message });
   }
 }
+
+/** What `returnOutcome` resolves to. Once `succeeded` is checked, `output` is there; with `'suspended'`, `runId` and `pendingApprovals` are. */
+export type EndedRun<T = string> = RunOutcome<T> & (
+  | { readonly succeeded: true; readonly reason: 'completed'; readonly output: T }
+  | { readonly succeeded: false; readonly reason: 'suspended'; readonly runId: string; readonly pendingApprovals: readonly PendingApproval[] }
+  | { readonly succeeded: false; readonly reason: Exclude<TerminalReason, 'completed' | 'suspended'> }
+);
 
 /**
  * Map a provider `finish_reason`/refusal signal to a terminal reason.

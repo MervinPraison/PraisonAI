@@ -28,18 +28,20 @@ const getWeather = {
   }
 };
 
-// Make the function globally available
-// The agent will automatically find and use this function
-(global as any).get_weather = async function(location: string) {
+// The functions the agent runs, by tool name
+const toolFunctions = {
+  get_weather: async ({ location }: { location: string }) => {
     console.log(`Getting weather for ${location}...`);
     return `20°C`;
+  }
 };
 
 // Create an agent with the weather tool
 const agent = new Agent({ 
   instructions: `You provide the current weather for requested locations.`,
   name: "WeatherAgent",
-  tools: [getWeather]
+  tools: [getWeather],
+  toolFunctions
 });
 
 // Start the agent with a prompt that will trigger tool usage

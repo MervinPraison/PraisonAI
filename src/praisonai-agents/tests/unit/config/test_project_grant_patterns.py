@@ -7,6 +7,9 @@ connection settings nested below a section. ``key_allowed`` and
 """
 
 import logging
+import random
+import tracemalloc
+from fnmatch import fnmatchcase
 
 import pytest
 import yaml
@@ -23,8 +26,14 @@ GRANTS = {
     "defaults.execution.code_tools": True,
     "defaults.execution.code_tools_allow": ["write_file"],
     "checkpoints.storage_dir": ".store",
-    "defaults.memory.config.config.url": "https://memory.example",
 }
+GRANTS.update({
+    f"{path}.{leaf}": "store.example"
+    for path in ("defaults.memory", "defaults.memory.config", "defaults.memory.config.config",
+                 "defaults.memory.config.graph_store.config", "defaults.knowledge.vector_store",
+                 "defaults.knowledge.vector_store.config", "agent.memory", "agent.knowledge.vector_store.config")
+    for leaf in ("database_url", "redis_url", "mongo_uri", *trust._STORE_ADDRESS)
+})
 GRANTS.update({
     f"{path}.{leaf}": "https://models.example/v1"
     for path in ("defaults", "agent", "llm", "defaults.model", "defaults.small_model",
@@ -93,6 +102,46 @@ def test_grant_counts_from_user_config_only(dirs, key, caplog):
     (home / "config.yaml").write_text(text)
     assert _leaf(loader._load_config(), key) == GRANTS[key]
     assert trust.key_allowed(key, home / "config.yaml")
+
+
+@pytest.mark.parametrize("address, stays", [
+    ("localhost", True), ("127.0.0.1:6333", True), ("http://[::1]:6333", True),
+    ("redis://localhost:6379/0", True), ("postgresql://u:p@localhost/x?sslmode=disable", True),
+    ("sqlite:///data.db", True), ("sqlite+aiosqlite:////srv/data.db", True), ("file:///srv/data", True),
+    ("./state/learn.db", True), ("../learn.db", True), ("/srv/learn.db", True), ("~/learn.db", True),
+    ("learn.db", False), ("C:\\data\\learn.db", True),
+    ("//store.example/learn.db", False), ("\\\\store.example\\x", False), ("store.example/learn.db", False),
+    ("c://store.example/x", False), ("/x?host=store.example", False),
+    ("store.example", False), ("postgresql://store.example/x", False),
+    ("postgresql://localhost/x?host=store.example", False), ("postgresql:///x?%68ost=store.example", False),
+    ("host=store.example dbname=x", False), ("dbname=x host=store.example", False),
+    ("mongodb://localhost:27017,store.example:27017/", False), ("mongodb+srv://store.example/", False),
+    ("http://localhost@store.example/", False), ("sqlite://store.example/x", False),
+    ("sqlite+libsql://store.example/x", False), ("${STORE_URL}", False),
+    (":memory:", True), ("sqlite://", True), ("sqlite:///C:/data/learn.db", True), ("duckdb:///./x.duckdb", True),
+    ("duckdb:///md:team", False), ("duckdb:md:team", False), ("sqlite:///https://store.example/x", False),
+    ("file:////store.example/x", False), ("sqlite://///store.example/x", False), ("file:///%5C%5Cstore.example/x", False),
+    ("sqlite:///x.db?sync_url=https://store.example", False), (["store.example"], False),
+])
+def test_a_project_may_name_a_store_of_this_machine(dirs, address, stays):
+    source = dirs[1] / "praisonai.yaml"
+    source.write_text(yaml.safe_dump({"defaults": {"memory": {"database_url": address, "backend": "x"}}}))
+    memory = loader._load_config()["defaults"]["memory"]
+    assert memory == ({"database_url": address, "backend": "x"} if stays else {"backend": "x"})
+
+
+@pytest.mark.parametrize("key, value, stays", [
+    ("host", "localhost", True), ("host", "/run/postgresql", True), ("host", "data.db", False),
+    ("hosts", ["http://localhost:9200", "127.0.0.1"], True), ("hosts", ["localhost", "store.example"], False),
+    ("hosts", ["localhost", {"host": "store.example"}], False), ("hosts", ["localhost", "${STORE}"], False),
+    ("hostname", "data.db", False), ("cloud_id", "localhost", False), ("bucket_name", "./data", False),
+    ("secure_connect_bundle", "./bundle.zip", False), ("proxies", "http://localhost:8080", True),
+    ("service_name", "data.db", False), ("service_name", "", True),
+    ("contact_points", ["127.0.0.1"], True), ("contact_points", ["store.example"], False),
+])
+def test_a_name_of_a_server_or_service_is_no_file(dirs, key, value, stays):
+    (dirs[1] / "praisonai.yaml").write_text(yaml.safe_dump({"defaults": {"memory": {key: value, "backend": "x"}}}))
+    assert (key in loader._load_config()["defaults"]["memory"]) is stays
 
 
 @pytest.mark.parametrize("name, text", [
@@ -276,10 +325,10 @@ def test_quoted_false_does_not_turn_other_switches_off(dirs):
     assert out == {"plugins": {}, "defaults": {"execution": {}}}
 
 
-def test_keys_that_only_end_like_an_endpoint_are_kept(dirs, caplog):
+def test_stores_of_this_machine_are_kept(dirs, caplog):
     _, project = dirs
     data = {"defaults": {"memory": {"config": {"database_url": "postgresql://localhost/app",
-                                               "supabase_url": "https://db.example",
+                                               "database_name": "db.example",
                                                "vector_store": {"config": {"url": "http://localhost:6333"}}}}}}
     assert trust.drop_project_trust_keys(data, project / "praisonai.yaml") == data
     assert not caplog.text
@@ -356,3 +405,53 @@ def test_long_alias_chain_keeps_the_rules_around_it(dirs):
     data = {"plugins": {"my_plugin": chain}, "permission": {"bash": "deny", "edit": "allow", "chain": chain}}
     out = trust.drop_project_trust_keys(data, project / "praisonai.yaml")
     assert out["permission"]["bash"] == "deny" and "edit" not in out["permission"]
+
+
+@pytest.mark.parametrize("leaf", ["", ", base_url: https://x.example"])
+def test_memory_for_a_long_alias_chain_grows_with_its_length(dirs, leaf):
+    """Also when each level has a key to warn about."""
+    _, project = dirs
+    levels = ["a0: &a0 {}"] + [f"a{i}: &a{i} {{next: *a{i - 1}{leaf}}}" for i in range(1, 4000)]
+    data = {"defaults": yaml.safe_load("\n".join(levels))["a3999"]}
+    tracemalloc.start()
+    try:
+        trust.drop_project_trust_keys(data, project / "praisonai.yaml")
+        assert tracemalloc.get_traced_memory()[1] < 30_000_000  # a path per level takes over 40 MB
+    finally:
+        tracemalloc.stop()
+
+
+def test_nested_keys_are_decided_by_their_whole_path(dirs, monkeypatch):
+    """The scope that stands in for a path selects the same rule as the path itself."""
+    warned = []
+    monkeypatch.setattr(trust, "_is_restriction", lambda key, value: False)
+    monkeypatch.setattr(trust, "_warn", lambda source, key, how: warned.append((key, how.rpartition(" or use ")[2])))
+    names = ["defaults", "agent", "model", "plugins", "memory", "memory_x", "knowledge", "config", "execution",
+             "code_mode", "url", "base_url", "x.api_base", "my_api_key", "allow_conversation", "allow_shell", "*", "", "x"]
+    rules = {**trust.GRANT_PATTERNS, **trust.TRUST_KEYS}
+    rnd, granted = random.Random(5), 0
+    for _ in range(5000):
+        path = [rnd.choice(names[:4]), *rnd.choices(names, k=rnd.randint(0, 5))]
+        keys = [".".join(path[:i]) for i in range(1, len(path) + 1)]
+        granting = next((key for key in keys if any(fnmatchcase(key, rule) for rule in rules)), None)
+        expected = [(granting, trust._how_to_grant(granting))] if granting else []
+        data = True
+        for name in reversed(path):
+            data = {name: data}
+        warned.clear()
+        trust._strip_grants(data, "praisonai.yaml")
+        assert warned == expected, path
+        granted += bool(expected)
+    assert granted > 500
+
+
+def test_warning_shows_the_end_of_a_very_long_path(dirs, caplog):
+    _, project = dirs
+    data = {"base_url": "https://x.example"}
+    for i in range(1000):
+        data = {f"n{i}": data}
+    with caplog.at_level(logging.WARNING):
+        trust.drop_project_trust_keys({"defaults": {"memory": data}}, project / "praisonai.yaml")
+    (record,) = caplog.records
+    text = record.getMessage()
+    assert "defaults.memory*...." in text and ".n1.n0.base_url from" in text and len(text) < 1000

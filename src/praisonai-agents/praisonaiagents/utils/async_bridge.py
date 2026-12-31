@@ -151,6 +151,29 @@ def run_coroutine_on_thread_loop(coro: Awaitable[T], timeout: Optional[float] = 
     return runner.run(wrapped, context=contextvars.copy_context())
 
 
+_adapter_loop: Optional[tuple] = None  # (pid, loop) of the thread for run_on_adapter_loop()
+_adapter_loop_lock = threading.Lock()
+
+
+def run_on_adapter_loop(coro: Awaitable[T]) -> T:
+    """Run a coroutine of a user's async adapter from sync code and return its result.
+
+    All calls of the process share one loop on one background thread, so an adapter
+    keeps its connections between turns and between threads. The caller waits, also
+    inside a running loop.
+    """
+    global _adapter_loop
+    with _adapter_loop_lock:
+        if _adapter_loop is None or _adapter_loop[0] != os.getpid():  # first call, or a forked child
+            loop = asyncio.new_event_loop()
+            threading.Thread(target=loop.run_forever, name="praisonai-adapter-loop", daemon=True).start()
+            _adapter_loop = (os.getpid(), loop)
+        loop = _adapter_loop[1]
+    from ..agent.turn_lock import awaited
+
+    return asyncio.run_coroutine_threadsafe(awaited(coro), loop).result()
+
+
 _idle_loop_threads: list = []  # inboxes of daemon threads waiting for a turn, last used last
 _IDLE_LOOP_SECONDS = 30
 
@@ -178,6 +201,12 @@ def _serve_turns(inbox) -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_idle_loop_threads.clear)  # those threads stay in the parent
+
+    def _new_adapter_loop_lock() -> None:
+        global _adapter_loop_lock
+        _adapter_loop_lock = threading.Lock()
+
+    os.register_at_fork(after_in_child=_new_adapter_loop_lock)
 
 
 class CallerThread:

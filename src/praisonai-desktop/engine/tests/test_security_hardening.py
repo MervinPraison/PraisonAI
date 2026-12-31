@@ -22,7 +22,6 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 from unittest import mock
 
 _HOME = tempfile.mkdtemp(prefix="praison-sec-hardening-")
@@ -48,8 +47,8 @@ class DevCorsGatingTests(unittest.TestCase):
         self._prev_dev = os.environ.pop("PRAISONAI_DEV_CORS", None)
         self._prev_token = os.environ.pop("PRAISONAI_ENGINE_TOKEN", None)
         server.SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.httpd = server.EngineServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.base = "http://127.0.0.1:%d" % self.httpd.server_address[1]
 
     def tearDown(self):
@@ -128,8 +127,8 @@ class BearerTokenAuthTests(unittest.TestCase):
         self._prev_token = os.environ.get("PRAISONAI_ENGINE_TOKEN")
         os.environ["PRAISONAI_ENGINE_TOKEN"] = self.TOKEN
         server.SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.httpd = server.EngineServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         self.base = "http://127.0.0.1:%d" % self.httpd.server_address[1]
 
     def tearDown(self):
@@ -276,6 +275,7 @@ class BearerTokenAuthTests(unittest.TestCase):
             ("GET", "/logs", None),
             ("GET", "/chats", None),
             ("DELETE", "/chats/nonexistent", None),
+            ("DELETE", "/memory", None),
             ("PUT", "/bots/channels/nonexistent", {"enabled": True}),
         ]
         for method, path, body in protected:

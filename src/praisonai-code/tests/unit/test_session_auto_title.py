@@ -12,26 +12,6 @@ import os
 import pytest
 
 
-@pytest.fixture
-def project(tmp_path, monkeypatch):
-    """Isolated project dir + sessions home under the test sandbox."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praison_home"))
-    import praisonaiagents.paths as _paths
-
-    sessions_dir = tmp_path / "sessions"
-
-    def _fake_get_sessions_dir():
-        sessions_dir.mkdir(parents=True, exist_ok=True)
-        return sessions_dir
-
-    monkeypatch.setattr(_paths, "get_sessions_dir", _fake_get_sessions_dir)
-    monkeypatch.setattr(
-        "praisonaiagents.session.store.get_sessions_dir", _fake_get_sessions_dir
-    )
-    return tmp_path
-
-
 def _store(session_id, contents):
     from praisonai_code.cli.state.project_sessions import get_project_session_store
 

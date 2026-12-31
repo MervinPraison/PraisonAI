@@ -33,14 +33,14 @@ def main():
         role="Research Analyst",
         goal="Research and document key information about topics",
         backstory="Expert at analyzing and storing information in memory",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     retriever = Agent(
         role="Information Retriever",
         goal="Retrieve and verify stored information from memory",
         backstory="Specialist in searching and validating information from memory",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
 
     # Task 1: Process the facts

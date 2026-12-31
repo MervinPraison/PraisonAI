@@ -166,7 +166,7 @@ class TestLangfuseSinkEmit:
         sink = _make_sink_with_mock_client()
         mock_parent_span = MagicMock()
         mock_tool_span = MagicMock()
-        sink._client.start_observation.return_value = mock_tool_span
+        mock_parent_span.start_observation.return_value = mock_tool_span
         sink._spans["agent1-agent1"] = mock_parent_span
 
         event = _make_event(
@@ -176,8 +176,8 @@ class TestLangfuseSinkEmit:
         )
         sink.emit(event)
 
-        sink._client.start_observation.assert_called_once()
-        call_kwargs = sink._client.start_observation.call_args.kwargs
+        mock_parent_span.start_observation.assert_called_once()
+        call_kwargs = mock_parent_span.start_observation.call_args.kwargs
         assert call_kwargs.get("name") == "search_tool"
         assert sink._tool_stacks[("agent1-agent1", "search_tool")] == [mock_tool_span]
 
@@ -388,8 +388,8 @@ class TestContextToActionBridge:
         bridge.emit(context_event)
         
         # Should create tool span
-        sink._client.start_observation.assert_called_once()
-        call_kwargs = sink._client.start_observation.call_args.kwargs
+        mock_parent_span.start_observation.assert_called_once()
+        call_kwargs = mock_parent_span.start_observation.call_args.kwargs
         assert call_kwargs.get("name") == "search"
     
     def test_bridge_maps_tool_end_event(self):
@@ -408,12 +408,13 @@ class TestContextToActionBridge:
             timestamp=time.time(),
             session_id="test-session",
             agent_name="test-agent",
-            data={"tool_name": "search", "tool_result": "found"}
+            data={"tool_name": "search", "result": "found"}
         )
         
         bridge.emit(context_event)
         
         mock_tool_span.end.assert_called_once()
+        assert mock_tool_span.update.call_args.kwargs["output"] == "found"
     
     def test_bridge_maps_llm_request_event(self):
         """_ContextToActionBridge maps LLM_REQUEST correctly."""
@@ -436,8 +437,9 @@ class TestContextToActionBridge:
         
         bridge.emit(context_event)
         
-        # LLM request maps to TOOL_START
-        sink._client.start_observation.assert_called_once()
+        # LLM request maps to a generation under the agent span
+        mock_parent_span.start_observation.assert_called_once()
+        assert mock_parent_span.start_observation.call_args.kwargs["as_type"] == "generation"
     
     def test_bridge_maps_llm_response_event(self):
         """_ContextToActionBridge maps LLM_RESPONSE correctly."""

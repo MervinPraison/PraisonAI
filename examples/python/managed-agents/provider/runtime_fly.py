@@ -30,7 +30,7 @@ async def main():
     sandboxed = SandboxedAgent(
         compute="flyio",  # tool execution runs on Fly.io Machines
         config=SandboxedAgentConfig(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             system="You are a concise coding assistant.",
             name="FlyioRuntimeAgent",
         ),

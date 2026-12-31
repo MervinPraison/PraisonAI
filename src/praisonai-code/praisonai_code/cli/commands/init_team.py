@@ -123,6 +123,7 @@ from pathlib import Path
 
 import yaml
 from praisonaiagents import Agent, AgentTeam, Task
+from praisonaiagents.permissions.manager import attach_file_permissions
 
 CONFIG_DIR = Path(__file__).parent / "config"
 
@@ -132,12 +133,18 @@ def load_yaml(name: str) -> dict:
         return yaml.safe_load(f)
 
 
+def build_agent(spec: dict, agents_cfg: dict) -> Agent:
+    agent = Agent(**{k: v for k, v in spec.items() if k != "permissions"})
+    attach_file_permissions(agent, spec, agents_cfg)  # `permissions` of the agent and of the file
+    return agent
+
+
 def build_team(variables: dict | None = None) -> AgentTeam:
     agents_cfg = load_yaml("agents.yaml")
     tasks_cfg = load_yaml("tasks.yaml")
 
     agents = {
-        key: Agent(**spec)
+        key: build_agent(spec, agents_cfg)
         for key, spec in agents_cfg["agents"].items()
     }
 

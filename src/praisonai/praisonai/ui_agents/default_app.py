@@ -16,7 +16,8 @@ def load_agents_from_yaml():
         from praisonaiui.features.agents import get_agent_registry
         
         if os.path.exists("agents.yaml"):
-            with open("agents.yaml", "r") as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text("agents.yaml") as f:
                 config = yaml.safe_load(f)
                 
             if config and "agents" in config:
@@ -34,7 +35,7 @@ app = build_ui_app(UIPreset(
     agent_kwargs={
         "name": "AgentsRunner",
         "instructions": "You are an agent runner that coordinates YAML-defined workflows.",
-        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-4o-mini")),
+        "llm": os.getenv("MODEL_NAME", os.getenv("PRAISONAI_MODEL", "gpt-6-luna")),
     },
     starters=[
         {"label": "List Agents", "message": "Show me available agents", "icon": "📋"},

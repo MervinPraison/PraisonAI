@@ -21,6 +21,15 @@ import { evaluateWhen } from './conditions';
 /** Sentinel returned when routing says the workflow is finished. */
 export const EXIT = 'exit' as const;
 
+/** Decisions that send an answer back to be done again. Python: `Process.VALIDATION_FAILURE_DECISIONS`. */
+const SENDS_BACK: ReadonlySet<string> = new Set([
+    'invalid', 'retry', 'failed', 'error', 'unsuccessful', 'fail', 'errors', 'reject', 'rejected', 'incomplete',
+]);
+
+export function sendsBack(decision: string): boolean {
+    return SENDS_BACK.has(decision.toLowerCase().trim());
+}
+
 /** Where a task sends control next. */
 export type RouteDecision =
     | { kind: 'task'; name: string }

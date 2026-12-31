@@ -26,8 +26,11 @@ from importlib import util
 logger = logging.getLogger(__name__)
 
 
-def _check_tavily_available() -> tuple[bool, Optional[str]]:
+def _check_tavily_available(api_key: Optional[str] = None) -> tuple[bool, Optional[str]]:
     """Check if Tavily is available and API key is set.
+    
+    Args:
+        api_key: A key given directly; when empty, TAVILY_API_KEY must be set.
     
     Returns:
         Tuple of (is_available, error_message)
@@ -37,8 +40,7 @@ def _check_tavily_available() -> tuple[bool, Optional[str]]:
         return False, "Tavily package is not installed. Please install it using: pip install tavily-python"
     
     # Check if API key is set
-    api_key = os.environ.get("TAVILY_API_KEY")
-    if not api_key:
+    if not (api_key or os.environ.get("TAVILY_API_KEY")):
         return False, "TAVILY_API_KEY environment variable is not set. Please set it to use Tavily tools."
     
     return True, None
@@ -76,8 +78,13 @@ class TavilyTools:
     
     def _get_client(self):
         """Get or create synchronous Tavily client."""
+        from .web_search import _provider_refusal
+
+        refusal = _provider_refusal("tavily")
+        if refusal:
+            return None, refusal
         if self._client is None:
-            is_available, error = _check_tavily_available()
+            is_available, error = _check_tavily_available(self._get_api_key())
             if not is_available:
                 return None, error
             
@@ -90,8 +97,13 @@ class TavilyTools:
     
     def _get_async_client(self):
         """Get or create asynchronous Tavily client."""
+        from .web_search import _provider_refusal
+
+        refusal = _provider_refusal("tavily")
+        if refusal:
+            return None, refusal
         if self._async_client is None:
-            is_available, error = _check_tavily_available()
+            is_available, error = _check_tavily_available(self._get_api_key())
             if not is_available:
                 return None, error
             
@@ -101,6 +113,12 @@ class TavilyTools:
                 return None, "TAVILY_API_KEY not set"
             self._async_client = AsyncTavilyClient(api_key=api_key)
         return self._async_client, None
+    
+    @staticmethod
+    def _search_options(include_domains, exclude_domains, time_range, **options) -> Dict[str, Any]:
+        """The search options, with only the filters that were given."""
+        filters = {"include_domains": include_domains, "exclude_domains": exclude_domains, "time_range": time_range}
+        return {**options, **{name: value for name, value in filters.items() if value}}
     
     def search(
         self,
@@ -143,24 +161,18 @@ class TavilyTools:
             return {"error": error}
         
         try:
-            kwargs = {
-                "query": query,
-                "search_depth": search_depth,
-                "topic": topic,
-                "max_results": max_results,
-                "include_answer": include_answer,
-                "include_raw_content": include_raw_content,
-                "include_images": include_images,
-            }
-            
-            if include_domains:
-                kwargs["include_domains"] = include_domains
-            if exclude_domains:
-                kwargs["exclude_domains"] = exclude_domains
-            if time_range:
-                kwargs["time_range"] = time_range
-            
-            response = client.search(**kwargs)
+            response = client.search(**self._search_options(
+                query=query,
+                search_depth=search_depth,
+                topic=topic,
+                max_results=max_results,
+                include_answer=include_answer,
+                include_raw_content=include_raw_content,
+                include_images=include_images,
+                include_domains=include_domains,
+                exclude_domains=exclude_domains,
+                time_range=time_range,
+            ))
             return response
             
         except Exception as e:
@@ -326,24 +338,18 @@ class TavilyTools:
             return {"error": error}
         
         try:
-            kwargs = {
-                "query": query,
-                "search_depth": search_depth,
-                "topic": topic,
-                "max_results": max_results,
-                "include_answer": include_answer,
-                "include_raw_content": include_raw_content,
-                "include_images": include_images,
-            }
-            
-            if include_domains:
-                kwargs["include_domains"] = include_domains
-            if exclude_domains:
-                kwargs["exclude_domains"] = exclude_domains
-            if time_range:
-                kwargs["time_range"] = time_range
-            
-            response = await client.search(**kwargs)
+            response = await client.search(**self._search_options(
+                query=query,
+                search_depth=search_depth,
+                topic=topic,
+                max_results=max_results,
+                include_answer=include_answer,
+                include_raw_content=include_raw_content,
+                include_images=include_images,
+                include_domains=include_domains,
+                exclude_domains=exclude_domains,
+                time_range=time_range,
+            ))
             return response
             
         except Exception as e:

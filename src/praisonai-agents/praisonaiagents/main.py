@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 import contextvars
+from contextlib import contextmanager
 from praisonaiagents._logging import get_logger
 from typing import List, Optional, Dict, Any, Union, Literal, Type, TYPE_CHECKING
 import asyncio
@@ -33,6 +34,23 @@ from collections import deque
 MAX_ERROR_LOGS = 1000  # Maximum number of error logs to keep in memory
 error_logs = deque(maxlen=MAX_ERROR_LOGS)  # Ring buffer that auto-evicts old errors
 _error_logs_lock = threading.Lock()
+
+# When the PraisonAI CLI runs with ``--output json``, Rich error panels on stdout
+# would corrupt the machine-readable envelope. Callers bracket agent runs with
+# :func:`suppress_agent_display_errors`.
+_suppress_display_errors: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "suppress_display_errors", default=False
+)
+
+
+@contextmanager
+def suppress_agent_display_errors(enabled: bool = True):
+    """Suppress Rich ``display_error`` panels (log to logger instead)."""
+    token = _suppress_display_errors.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _suppress_display_errors.reset(token)
 
 # Separate registries for sync and async callbacks
 sync_display_callbacks = {}
@@ -242,6 +260,14 @@ def _clean_display_content(content: str, max_length: int = 20000) -> str:
     
     return content.strip()
 
+def _shown_task(task_description, prompt):
+    """The task text for the screen: a team task's own words, not its built prompt.
+
+    The built prompt also carries the recalled memory and earlier tasks' results.
+    Those go to the model, the debug log and the callbacks, not to the screen.
+    """
+    return _clean_display_content(task_description) if task_description else prompt
+
 def _sanitize_renderable(renderable, stream):
     """Replace unencodable decorative glyphs in a Rich renderable/str.
 
@@ -318,7 +344,12 @@ def _safe_console_print(console, *renderables, **kwargs):
             # redirected file), not the process-wide sys.stdout.
             print(plain, file=stream if stream is not None else None)
 
-def display_interaction(message, response, markdown=True, generation_time=None, console=None, agent_name=None, agent_role=None, agent_tools=None, task_name=None, task_description=None, task_id=None, metrics=None):
+def display_interaction(
+    message, response, markdown=True, generation_time=None, console=None,
+    agent_name=None, agent_role=None, agent_tools=None, task_name=None,
+    task_description=None, task_id=None, metrics=None, *, _callback_response=None,
+    _display_prefix=None, _intermediate=False, _answer_follows=False,
+):
     """Synchronous version of display_interaction.
     
     Displays the task/message and response in clean panels with semantic colors
@@ -326,6 +357,8 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
     
     Args:
         metrics: Optional dict with token_in, token_out, cost, model for footer display
+        _answer_follows: The caller shows the task and the answer itself. Run the
+            callbacks and show only a reasoning that stands before the answer
     """
     Console, Panel, Text, Markdown = _rich()
     if console is None:
@@ -336,17 +369,19 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
         message = text_content
 
     message = _clean_display_content(str(message))
+    if _display_prefix and _callback_response is None:
+        _callback_response = _clean_display_content(f"{_display_prefix}\n\n{response}")
     response = _clean_display_content(str(response))
 
     # Skip display if response is empty (common with Gemini tool calls)
     if not response or not response.strip():
         return
 
-    # Execute synchronous callbacks
+    # Status output can skip intermediate panels without hiding them from callbacks.
     execute_sync_callback(
         'interaction',
         message=message,
-        response=response,
+        response=response if _callback_response is None else _callback_response,
         markdown=markdown,
         generation_time=generation_time,
         agent_name=agent_name,
@@ -355,8 +390,19 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
         task_name=task_name,
         task_description=task_description,
         task_id=task_id,
-        metrics=metrics
+        metrics=metrics,
+        **({"_intermediate": True} if _intermediate else {}),
     )
+
+    if _answer_follows and not _intermediate:
+        reasoning = _display_prefix and _clean_display_content(str(_display_prefix))
+        if not reasoning:
+            head, found, _ = response.partition("\n\nAnswer:\n")
+            if found and head.startswith("Reasoning:\n"):
+                reasoning = head.removeprefix("Reasoning:\n")
+        if reasoning:
+            _safe_console_print(console, Panel.fit(Text(reasoning), title="Reasoning", border_style="dim"))
+        return
 
     # Build response title with time
     response_title = "Response"
@@ -379,6 +425,12 @@ def display_interaction(message, response, markdown=True, generation_time=None, 
             metrics_line += f" · {model}"
         response_content = response + metrics_line
 
+    # Limit reasoning separately so it cannot use the answer's display budget.
+    if _display_prefix:
+        prefix = _clean_display_content(str(_display_prefix))
+        response_content = f"{prefix}\n\n{response_content}"
+
+    message = _shown_task(task_description, message)
     # Task is inline (less visual weight), Response keeps panel (it's the main content)
     # Format: 📝 Task message
     task_prefix = "[bold #FF9B9B]📝[/]"
@@ -507,13 +559,21 @@ def display_error(message: str, console=None):
     if is_shutdown_error(message):  # a call cut off by Ctrl-C/exit is not an error to show
         logger.debug("not shown during shutdown: %s", message)
         return
-    Console, Panel, Text, _Md = _rich()
-    if console is None:
-        console = Console()
     from .secrets import redact_outbound
     # Provider errors can echo the API key (e.g. a 401 body); never render it.
     # Mask before cleaning, which can cut a long message inside the key.
     message = _clean_display_content(redact_outbound(str(message)))
+
+    if _suppress_display_errors.get():
+        logger.error("%s", message)
+        execute_sync_callback('error', message=message)
+        with _error_logs_lock:
+            error_logs.append(message)
+        return
+
+    Console, Panel, Text, _Md = _rich()
+    if console is None:
+        console = Console()
 
     # Execute synchronous callbacks
     execute_sync_callback('error', message=message)
@@ -640,6 +700,7 @@ async def adisplay_interaction(message, response, markdown=True, generation_time
         task_description=task_description,
         task_id=task_id
     )
+    message = _shown_task(task_description, message)
 
     # Rest of the display logic...
     if generation_time:
@@ -713,11 +774,19 @@ async def adisplay_error(message: str, console=None):
     """Async version of display_error."""
     if not message or not message.strip():
         return
+    from .secrets import redact_outbound
+    message = _clean_display_content(redact_outbound(str(message)))  # as display_error
+
+    if _suppress_display_errors.get():
+        logger.error("%s", message)
+        await execute_callback('error', message=message)
+        with _error_logs_lock:
+            error_logs.append(message)
+        return
+
     Console, Panel, Text, _Md = _rich()
     if console is None:
         console = Console()
-    from .secrets import redact_outbound
-    message = _clean_display_content(redact_outbound(str(message)))  # as display_error
     
     # Execute callbacks
     await execute_callback('error', message=message)

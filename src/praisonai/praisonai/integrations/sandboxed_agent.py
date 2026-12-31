@@ -29,7 +29,7 @@ Usage::
     sandboxed = SandboxedAgent(
         tools_run_on="e2b",  # Tools run in E2B, loop stays local
         config=SandboxedAgentConfig(
-            model="gpt-4o",
+            model="gpt-6-luna",
             system="You are a coding assistant.",
         )
     )

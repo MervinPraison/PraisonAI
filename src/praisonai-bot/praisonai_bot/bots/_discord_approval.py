@@ -32,10 +32,12 @@ from ._approval_base import (
     DurableApprovalMixin,
     classify_keyword,
     classify_with_llm,
+    decision_status,
     enforce_deny_only,
     format_arguments,
     is_authorized_actor,
     normalize_approvers,
+    reply_edits,
     sync_wrapper,
 )
 
@@ -90,11 +92,7 @@ class DiscordApproval(DurableApprovalMixin):
         self._channel_id = channel_id or os.environ.get("DISCORD_CHANNEL_ID", "")
         self._timeout = timeout
         self._poll_interval = poll_interval
-        if allowed_approvers is None:
-            _env = os.environ.get("DISCORD_APPROVERS", "").strip()
-            if _env:
-                allowed_approvers = [a.strip() for a in _env.split(",") if a.strip()]
-        self._allowed_approvers = normalize_approvers(allowed_approvers)
+        self._allowed_approvers = normalize_approvers(allowed_approvers, "DISCORD_APPROVERS")
         # Optional: set PRAISONAI_DISCORD_SSL_VERIFY=false to skip SSL verify
         # (e.g. corporate proxy / CA issues)
         _v = os.environ.get("PRAISONAI_DISCORD_SSL_VERIFY", "true").lower()
@@ -191,11 +189,11 @@ class DiscordApproval(DurableApprovalMixin):
                 decision = await self._poll_for_response(
                     channel_id, msg_id, request=request, session=session,
                 )
-                decision = enforce_deny_only(decision, deny_only)
 
                 # 3. Update original message with result
-                await self._update_message(
-                    channel_id, msg_id, request, decision, session=session,
+                decision = await self._confirm_edits(
+                    request, enforce_deny_only(decision, deny_only),
+                    lambda d: self._update_message(channel_id, msg_id, request, d, session=session),
                 )
 
                 await self._resolve_pending(request, decision)
@@ -336,7 +334,7 @@ class DiscordApproval(DurableApprovalMixin):
                                 approved=llm_result["approved"],
                                 reason=llm_result["reason"],
                                 approver=user_id,
-                                modified_args=llm_result.get("modified_args", {}),
+                                **reply_edits(llm_result),
                                 metadata={
                                     "platform": "discord",
                                     "message_id": msg.get("id"),
@@ -367,19 +365,8 @@ class DiscordApproval(DurableApprovalMixin):
         session: Optional[Any] = None,
     ) -> None:
         """Update the original approval message with the decision."""
-        if decision.approved:
-            status_emoji = "✅"
-            status_text = "Approved"
-            color = 0x00FF00
-        elif (decision.metadata or {}).get("timeout"):
-            # Unanswered: make it explicit nothing ran, not a human denial.
-            status_emoji = "⌛"
-            status_text = "Timed out — not run"
-            color = 0x808080
-        else:
-            status_emoji = "❌"
-            status_text = "Denied"
-            color = 0xFF0000
+        status_emoji, status_text = decision_status(decision)
+        color = {"Approved": 0x00FF00, "Denied": 0xFF0000}.get(status_text, 0x808080)
 
         approver = decision.approver or "system"
 

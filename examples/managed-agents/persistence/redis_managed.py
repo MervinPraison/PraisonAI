@@ -34,7 +34,7 @@ db = DB(database_url=SQLITE_PATH, state_url=REDIS_URL)
 managed = ManagedAgent(
     provider="local", db=db,
     config=LocalManagedConfig(
-        model="gpt-4o-mini", name="Redis Memory Agent",
+        model="gpt-6-luna", name="Redis Memory Agent",
         system="You are a helpful assistant. Remember all facts the user tells you.",
     ),
 )

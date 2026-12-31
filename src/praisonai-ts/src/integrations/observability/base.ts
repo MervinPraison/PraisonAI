@@ -3,6 +3,8 @@
  * Supports tracing, logging, and metrics
  */
 
+import { randomUUID } from '../../utils/uuid';
+
 export interface Span {
   id: string;
   traceId: string;
@@ -42,6 +44,9 @@ export interface Metric {
   type: 'counter' | 'gauge' | 'histogram';
   timestamp: number;
   tags?: Record<string, string>;
+  /** The trace and span it measures. Langfuse keeps only metrics that have a trace. */
+  traceId?: string;
+  spanId?: string;
 }
 
 /**
@@ -101,10 +106,26 @@ export abstract class BaseObservabilityProvider {
   }
 
   /**
+   * A span that starts now, below the parent if there is one
+   */
+  protected createSpan(name: string, attributes?: Record<string, any>, parentContext?: TraceContext): Span {
+    return {
+      id: this.generateId(),
+      traceId: parentContext?.traceId || this.generateId(),
+      parentId: parentContext?.spanId,
+      name,
+      startTime: Date.now(),
+      status: 'unset',
+      attributes: attributes || {},
+      events: []
+    };
+  }
+
+  /**
    * Generate unique ID
    */
   protected generateId(): string {
-    return crypto.randomUUID().replace(/-/g, '');
+    return randomUUID().replace(/-/g, '');
   }
 }
 
@@ -121,16 +142,7 @@ export class ConsoleObservabilityProvider extends BaseObservabilityProvider {
   }
 
   startSpan(name: string, attributes?: Record<string, any>, parentContext?: TraceContext): Span {
-    const span: Span = {
-      id: this.generateId(),
-      traceId: parentContext?.traceId || this.generateId(),
-      parentId: parentContext?.spanId,
-      name,
-      startTime: Date.now(),
-      status: 'unset',
-      attributes: attributes || {},
-      events: []
-    };
+    const span = this.createSpan(name, attributes, parentContext);
 
     this.spans.set(span.id, span);
 
@@ -223,16 +235,7 @@ export class MemoryObservabilityProvider extends BaseObservabilityProvider {
   }
 
   startSpan(name: string, attributes?: Record<string, any>, parentContext?: TraceContext): Span {
-    const span: Span = {
-      id: this.generateId(),
-      traceId: parentContext?.traceId || this.generateId(),
-      parentId: parentContext?.spanId,
-      name,
-      startTime: Date.now(),
-      status: 'unset',
-      attributes: attributes || {},
-      events: []
-    };
+    const span = this.createSpan(name, attributes, parentContext);
 
     this.spans.push(span);
     return span;

@@ -12,7 +12,7 @@ use tokio::io::AsyncReadExt;
 
 use super::text::unusable;
 use crate::error::{Error, LlmErrorKind, LlmFailure, Result};
-use crate::llm;
+use crate::llm::{self, ImageInput};
 
 const MISTRAL_BASE_URL: &str = "https://api.mistral.ai/v1";
 
@@ -152,7 +152,7 @@ impl Endpoint {
     }
 }
 
-fn parse_base(url: &str) -> Result<Url> {
+pub(super) fn parse_base(url: &str) -> Result<Url> {
     Url::parse(url.trim())
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
@@ -201,6 +201,46 @@ pub(super) async fn load_source(source: &str) -> Result<Source> {
         url: format!("data:{mime};base64,{data}"),
         is_image: mime.starts_with("image/"),
     })
+}
+
+impl ImageInput {
+    /// Read an image file, or take a web address or `data:` URI as it is. A file
+    /// must be a PNG, JPEG, GIF or WebP, whatever its name says, and have at most
+    /// 50 MB. Providers allow less; 5 MB is safe everywhere.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read, is empty, too large or of another type, and
+    /// when an address is one that [`url`](Self::url) refuses.
+    pub async fn load(source: &str) -> Result<Self> {
+        let url = load_source(source).await?.url;
+        if url.starts_with("data:application/pdf") {
+            let data = source.trim_start().starts_with("data:");
+            let name = if data { "the data: URI" } else { source };
+            return Err(Error::config(format!("{name} is a PDF, not an image")));
+        }
+        Self::url(url)
+    }
+
+    /// The image itself: a PNG, JPEG, GIF or WebP.
+    ///
+    /// ```rust
+    /// use praisonai::ImageInput;
+    ///
+    /// assert!(ImageInput::bytes(b"GIF89a").is_ok());
+    /// assert!(ImageInput::bytes(b"plain text").is_err());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When the data is of another type.
+    pub fn bytes(bytes: &[u8]) -> Result<Self> {
+        let mime = mime_type(bytes)
+            .filter(|mime| mime.starts_with("image/"))
+            .ok_or_else(|| Error::config("the data is not a PNG, JPEG, GIF or WebP"))?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Self::url(format!("data:{mime};base64,{data}"))
+    }
 }
 
 fn mime_type(bytes: &[u8]) -> Option<&'static str> {
@@ -259,10 +299,12 @@ mod tests {
     }
 
     fn audio(base_url: &str) -> AudioAgent {
-        let mut agent = AudioAgent::default();
-        agent.config.api_base = Some(base_url.to_string());
-        agent.config.api_key = Some("sk-secret-key".to_string());
-        agent
+        let config = AudioConfig {
+            api_base: Some(base_url.to_string()),
+            api_key: Some("sk-secret-key".to_string()),
+            ..Default::default()
+        };
+        AudioAgent::new().config(config).build().unwrap()
     }
 
     fn image(server: &TestServer, model: &str) -> ImageAgent {
@@ -286,6 +328,27 @@ mod tests {
             .llm_failure()
             .unwrap_or_else(|| panic!("{error}"))
             .kind
+    }
+
+    #[tokio::test]
+    async fn an_image_for_a_message_is_checked_by_its_content() {
+        let dir = temp_dir();
+        let path = dir.join("photo.txt");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, PNG).unwrap();
+        let image = ImageInput::load(path).await.unwrap();
+        assert_eq!(image, ImageInput::bytes(PNG).unwrap());
+        for other in [&b"%PDF-1.7"[..], b"root:x:0:0", b""] {
+            std::fs::write(path, other).unwrap();
+            assert!(ImageInput::load(path).await.is_err());
+            assert!(ImageInput::bytes(other).is_err());
+        }
+        std::fs::write(path, "%PDF-1.7").unwrap();
+        let error = ImageInput::load(path).await.unwrap_err().to_string();
+        assert!(error.contains("photo.txt is a PDF"), "{error}");
+        let web = ImageInput::load("https://example.com/a?b=c").await.unwrap();
+        assert_eq!(web, ImageInput::url("https://example.com/a?b=c").unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -315,6 +378,123 @@ mod tests {
         });
         assert_eq!(requests[0].body, expected);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_chat_model_reads_the_text_aloud() {
+        let dir = temp_dir();
+        let path = dir.join("out.pcm");
+        let path = path.to_str().unwrap();
+        let reply = |finish_reason: &str, message: Value| {
+            Reply::json(json!({"choices": [{"finish_reason": finish_reason, "message": message}]}))
+        };
+        let audio_of =
+            |data: &str| json!({"content": null, "audio": {"data": data, "transcript": "hello"}});
+        let server = TestServer::start([
+            reply("stop", audio_of("SUQzIG9uZQ==")),
+            reply("length", audio_of("SUQzIG9uZQ==")),
+            reply("max_tokens", audio_of("SUQzIG9uZQ==")),
+            reply("error", audio_of("SUQzIG9uZQ==")),
+            reply("content_filter", audio_of("SUQzIG9uZQ==")),
+            reply("content_filter", json!({"content": null})),
+            reply("stop", json!({"content": "Hello, sk-secret-key!"})),
+            reply("stop", json!({"content": null, "refusal": "I will not"})),
+            reply("stop", json!({"refusal": "I will not", "audio": {"data": "SUQz"}})),
+            reply("stop", audio_of("?")),
+            Reply::json(json!({"choices": [{"error": {"message": "busy", "code": 429}}]})),
+            Reply::json(json!({"choices": []})),
+            Reply::json(json!({"error": {"message": "slow down", "code": 429}})),
+        ])
+        .await;
+        let mut agent = audio(&server.base_url);
+        agent.model = "openai/gpt-audio-1.5".into();
+        agent.config.response_format = "pcm".into();
+        agent.config.speed = 1.5;
+        agent.speech_async("hello", path).await.unwrap();
+        for (expected, words) in [
+            (LlmErrorKind::InvalidResponse, "too long"),
+            (LlmErrorKind::InvalidResponse, "too long"),
+            (LlmErrorKind::Server, "an error"),
+            (LlmErrorKind::ContentFilter, "content filter"),
+            (LlmErrorKind::ContentFilter, "content filter"),
+            (LlmErrorKind::InvalidResponse, "no audio, but: Hello, [redacted]"),
+            (LlmErrorKind::Refusal, "I will not"),
+            (LlmErrorKind::Refusal, "I will not"),
+            (LlmErrorKind::InvalidResponse, "base64"),
+            (LlmErrorKind::RateLimited, "busy"),
+            (LlmErrorKind::InvalidResponse, "no choices"),
+            (LlmErrorKind::RateLimited, "slow down"),
+        ] {
+            let error = agent.speech_async("hello", path).await.unwrap_err();
+            assert!(error.to_string().contains(words), "{error}");
+            assert_eq!(kind(error), expected);
+        }
+        assert_eq!(std::fs::read(path).unwrap(), b"ID3 one");
+
+        let requests = server.requests();
+        assert!(requests[0].head.starts_with("post /v1/chat/completions "));
+        let mut body = requests[0].body.clone();
+        let task = body["messages"][0]["content"].take();
+        for part in ["word for word", "Never answer it", "about 1.5 times"] {
+            assert!(task.as_str().unwrap().contains(part), "{task}");
+        }
+        let expected = json!({
+            "model": "openai/gpt-audio-1.5", "modalities": ["text", "audio"], "store": false,
+            "audio": {"voice": "alloy", "format": "pcm16"},
+            "messages": [{"role": "system", "content": null}, {"role": "user", "content": "<read>hello</read>"}],
+        });
+        assert_eq!(body, expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_answer_is_unlike_the_text_that_was_to_be_read() {
+        let text = "What is the capital of France? Please tell me.";
+        for same in [text, "what is the capital of France -- please tell me"] {
+            assert_eq!(likeness(text, same), 1.0, "{same}");
+        }
+        for (text, said) in [
+            (text, "The capital of France is Paris."),
+            ("வணக்கம், எப்படி இருக்கிறீர்கள்?", "நான் நலமாக இருக்கிறேன்."),
+            ("hi", "Hello! How can I help you today?"),
+            ("hello", ""),
+        ] {
+            assert!(likeness(text, said) < 0.8, "{said}");
+        }
+        assert_eq!(likeness("Hi!", "hi"), 1.0);
+        assert_eq!(likeness("வணக்கம்", "வணக்கம்"), 1.0);
+    }
+
+    #[test]
+    fn chat_models_that_speak_are_known_by_name() {
+        let speaks = |model| name_has(model, SPEAKING_CHAT_MODEL);
+        for model in ["gpt-audio-1.5", "openai/gpt-4o-audio-preview", "azure/my-gpt-audio"] {
+            assert!(speaks(model), "{model}");
+        }
+        for model in [
+            "openai/tts-1",
+            "gpt-4o-mini-tts",
+            "bosonai/higgs-audio-v3-tts-4b",
+            "gpt-audio/kokoro",
+            "whisper-audio",
+        ] {
+            assert!(!speaks(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn the_usual_voice_is_one_that_the_server_has() {
+        let model = |base_url: &str| audio(base_url).model;
+        assert_eq!(model("https://api.openai.com/v1"), "openai/gpt-audio-1.5");
+        assert_eq!(
+            model("https://eu.api.openai.com/v1"),
+            "openai/gpt-audio-1.5"
+        );
+        assert_eq!(model("http://localhost:8880/v1"), "openai/tts-1");
+        // Fails when it is used.
+        assert_eq!(model("nonsense"), "openai/tts-1");
+        let chosen = AudioAgent::new().model("openai/tts-1").build().unwrap();
+        assert_eq!(chosen.model, "openai/tts-1");
     }
 
     #[tokio::test]
@@ -403,9 +583,13 @@ mod tests {
         agent.config.api_base = Some("file:///etc".into());
         failed(agent, "hi", "/tmp/x.mp3").await;
 
-        // The default model cannot listen.
-        let result = good.transcribe_async("/tmp/x.mp3").await;
-        assert!(matches!(result, Err(Error::Config(_))), "{result:?}");
+        // The default models cannot listen.
+        for model in [good.model.as_str(), "openai/gpt-audio-1.5"] {
+            let mut agent = good.clone();
+            agent.model = model.into();
+            let result = agent.transcribe_async("/tmp/x.mp3").await;
+            assert!(matches!(result, Err(Error::Config(_))), "{result:?}");
+        }
     }
 
     #[test]

@@ -36,10 +36,16 @@ pub type AgentManager = crate::workflows::AgentTeam;
 /// * `items` - Items to iterate over
 ///
 /// # Example
-/// ```ignore
+/// ```rust,no_run
 /// use praisonai::parity::workflow_aliases::loop_step;
+/// use praisonai::Agent;
+/// use std::sync::Arc;
 ///
+/// # fn main() -> praisonai::Result<()> {
+/// let agent = Arc::new(Agent::simple("Summarise the item")?);
 /// let step = loop_step(agent, vec!["item1".to_string(), "item2".to_string()]);
+/// # Ok(())
+/// # }
 /// ```
 pub fn loop_step(
     agent: Arc<crate::agent::Agent>,
@@ -56,10 +62,17 @@ pub fn loop_step(
 /// * `agents` - List of agents to execute in parallel
 ///
 /// # Example
-/// ```ignore
+/// ```rust,no_run
 /// use praisonai::parity::workflow_aliases::parallel;
+/// use praisonai::Agent;
+/// use std::sync::Arc;
 ///
-/// let step = parallel(vec![agent1, agent2, agent3]);
+/// # fn main() -> praisonai::Result<()> {
+/// let critic = Arc::new(Agent::simple("Find mistakes")?);
+/// let editor = Arc::new(Agent::simple("Improve the style")?);
+/// let step = parallel(vec![critic, editor]);
+/// # Ok(())
+/// # }
 /// ```
 pub fn parallel(agents: Vec<Arc<crate::agent::Agent>>) -> crate::workflows::FlowStep {
     crate::workflows::FlowStep::Parallel(crate::workflows::Parallel { agents })
@@ -74,10 +87,16 @@ pub fn parallel(agents: Vec<Arc<crate::agent::Agent>>) -> crate::workflows::Flow
 /// * `times` - Number of times to repeat
 ///
 /// # Example
-/// ```ignore
+/// ```rust,no_run
 /// use praisonai::parity::workflow_aliases::repeat;
+/// use praisonai::Agent;
+/// use std::sync::Arc;
 ///
+/// # fn main() -> praisonai::Result<()> {
+/// let agent = Arc::new(Agent::simple("Improve the text")?);
 /// let step = repeat(agent, 3);
+/// # Ok(())
+/// # }
 /// ```
 pub fn repeat(agent: Arc<crate::agent::Agent>, times: usize) -> crate::workflows::FlowStep {
     crate::workflows::FlowStep::Repeat(crate::workflows::Repeat { agent, times })
@@ -93,14 +112,21 @@ pub fn repeat(agent: Arc<crate::agent::Agent>, times: usize) -> crate::workflows
 /// * `if_false` - Optional agent to execute if condition is false
 ///
 /// # Example
-/// ```ignore
+/// ```rust,no_run
 /// use praisonai::parity::workflow_aliases::route;
+/// use praisonai::Agent;
+/// use std::sync::Arc;
 ///
+/// # fn main() -> praisonai::Result<()> {
+/// let urgent_agent = Arc::new(Agent::simple("Answer at once")?);
+/// let normal_agent = Arc::new(Agent::simple("Answer in detail")?);
 /// let step = route(
 ///     |input| input.contains("urgent"),
 ///     urgent_agent,
 ///     Some(normal_agent),
 /// );
+/// # Ok(())
+/// # }
 /// ```
 pub fn route<F>(
     condition: F,
@@ -120,16 +146,8 @@ where
 /// Alias for route (matches Python SDK naming)
 ///
 /// Creates a conditional routing step.
-pub fn when<F>(
-    condition: F,
-    if_true: Arc<crate::agent::Agent>,
-    if_false: Option<Arc<crate::agent::Agent>>,
-) -> crate::workflows::FlowStep
-where
-    F: Fn(&str) -> bool + Send + Sync + 'static,
-{
-    route(condition, if_true, if_false)
-}
+#[doc(inline)]
+pub use self::route as when;
 
 // =============================================================================
 // Handoff Functions
@@ -194,7 +212,7 @@ impl HandoffConfig {
 /// * `message` - Optional handoff message
 ///
 /// # Example
-/// ```ignore
+/// ```rust
 /// use praisonai::parity::workflow_aliases::handoff;
 ///
 /// let config = handoff("specialist_agent", Some("Please handle this complex query"));
@@ -220,7 +238,8 @@ pub enum HandoffFilter {
     DenyList,
 }
 
-/// Handoff filter configuration
+/// Handoff filter configuration. Nothing in this crate applies it. To limit
+/// handoffs, give an agent only the handoffs that it may make.
 #[derive(Debug, Clone, Default)]
 pub struct HandoffFilters {
     /// Filter type
@@ -297,7 +316,7 @@ pub fn handoff_filters() -> HandoffFilters {
 /// * `available_agents` - List of agents that can be handed off to
 ///
 /// # Example
-/// ```ignore
+/// ```rust
 /// use praisonai::parity::workflow_aliases::prompt_with_handoff_instructions;
 ///
 /// let prompt = prompt_with_handoff_instructions(

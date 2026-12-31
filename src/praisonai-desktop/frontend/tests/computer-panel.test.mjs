@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { JSDOM } from 'jsdom';
+import { composerReady, pageReady, quiet, sleep } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -34,7 +35,8 @@ const SRV = createServer((req, res) => {
 await new Promise((r) => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 const PORT = 65123;
 
 const DEFAULT_DOCTOR = {
@@ -481,15 +483,7 @@ async function boot({
   });
 
   const { window } = dom;
-  if (waitForReady) {
-    for (let i = 0; i < 80; i++) {
-      await new Promise((r) => setTimeout(r, 20));
-      if (window.document.getElementById('p') && !window.document.getElementById('p').disabled) break;
-    }
-  } else {
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  await new Promise((r) => setTimeout(r, 60));
+  await pageReady(window, waitForReady ? composerReady : (doc) => doc.querySelector('.setup'));
 
   return {
     window,
@@ -508,7 +502,7 @@ async function boot({
 }
 
 const click = (el) => el.dispatchEvent(new el.ownerDocument.defaultView.MouseEvent('click', { bubbles: true }));
-const settle = (ms = 100) => new Promise((r) => setTimeout(r, ms));
+const settle = (ms) => (ms ? sleep(ms) : quiet());
 
 // --- 1. Static CSP, Security & Layout Guardrails ---
 

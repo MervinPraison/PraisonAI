@@ -167,6 +167,22 @@ def test_model_object_that_hooks_cannot_reach_is_reported(mode, caplog):
     assert "model hooks do not run, because Own" in caplog.text
 
 
+@pytest.mark.parametrize("kind", ["before", "wrap"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_time_limit_still_ends_a_turn_with_hooks(stub, route, kind):
+    agent = _agent(route, stub, hooks=[_hook(kind, lambda _: None)])
+    agent.chat("warm up")  # imports are not part of the limit
+    STATE["delay"] = 2.0
+    agent.max_execution_time = 0.3
+    started = time.monotonic()
+    try:
+        agent.chat("go")
+    except (InterruptedError, TimeoutError):
+        pass
+    assert time.monotonic() - started < 1.5
+    assert agent.last_stop_reason == "timeout"
+
+
 # --- a wrapper cannot retry past the end of the turn ---------------------------------------
 
 def _retry(errors, swallow=False):
@@ -473,12 +489,8 @@ def test_verbose_turn_sends_nothing_after_the_budget_is_spent(stub, mode, monkey
     monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.0)
     monkeypatch.setattr(agent, "_calculate_llm_cost",
                         lambda tokens_in, tokens_out, **_: 0.01 if tokens_in + tokens_out else 0.0)
-    if mode == "chat":
-        with pytest.raises(BudgetExceededError):
-            _turn(agent, mode, stream=False)
-    else:
-        with pytest.warns(FutureWarning, match="BudgetExceededError"):
-            assert _turn(agent, mode, stream=False) is None
+    with pytest.raises(BudgetExceededError):
+        _turn(agent, mode, stream=False)
     assert len(REQUESTS) == 1
 
 

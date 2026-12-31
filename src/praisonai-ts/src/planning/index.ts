@@ -4,6 +4,9 @@
  * Python parity with praisonaiagents/planning module
  */
 
+import { connectionOf } from '../llm/openaiClientOptions';
+import type { LLMProvider } from '../llm/providers/types';
+
 // ============================================================================
 // READ_ONLY_TOOLS & RESTRICTED_TOOLS (Python parity)
 // ============================================================================
@@ -540,9 +543,14 @@ export function createPlanStorage(): PlanStorage {
 export interface PlanningAgentConfig {
   instructions?: string;
   name?: string;
-  llm?: string;
+  /** Model name, or a model object (such as ScriptedModel) to plan with. */
+  llm?: string | LLMProvider;
   verbose?: boolean;
   maxSteps?: number;
+  /** Credentials of the planning model, as on `Agent`. `new Agent({ planning })` passes its own. */
+  apiKey?: string;
+  baseURL?: string;
+  fetch?: typeof fetch;
 }
 
 export interface PlanResult {
@@ -573,7 +581,9 @@ export class PlanningAgent {
       name: config.name || 'PlanningAgent',
       llm: config.llm,
       verbose: config.verbose ?? true,
-      maxSteps: config.maxSteps ?? 10
+      maxSteps: config.maxSteps ?? 10,
+      ...connectionOf(config),
+      fetch: config.fetch
     };
   }
 
@@ -584,6 +594,10 @@ export class PlanningAgent {
         name: this.config.name,
         instructions: this.config.instructions,
         llm: this.config.llm,
+        apiKey: this.config.apiKey,
+        baseURL: this.config.baseURL,
+        fetch: this.config.fetch,
+        rules: false, // the agent that carries out the plan has the project's instructions
         verbose: this.config.verbose
       });
     }
@@ -591,11 +605,11 @@ export class PlanningAgent {
   }
 
   /**
-   * Create a plan for a task
+   * Create a plan for a task. An Agent with `planning` gives `ask`, and answers by its own model connection.
    */
-  async createPlan(task: string): Promise<Plan> {
-    const agent = await this.getAgent();
-    
+  async createPlan(
+    task: string, signal?: AbortSignal, ask?: (messages: Array<{ role: string; content: string }>) => Promise<string>,
+  ): Promise<Plan> {
     const planPrompt = `Create a step-by-step plan for: ${task}
 
 Return ONLY a numbered list of steps, one per line. Example:
@@ -603,7 +617,9 @@ Return ONLY a numbered list of steps, one per line. Example:
 2. Second step
 3. Third step`;
 
-    const response = await agent.chat(planPrompt);
+    const response: string = ask
+      ? await ask([{ role: 'system', content: this.config.instructions! }, { role: 'user', content: planPrompt }])
+      : await (await this.getAgent()).chat(planPrompt, undefined, signal);
     
     // Parse the response into steps
     const plan = new Plan({ name: task });

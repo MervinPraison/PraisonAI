@@ -134,7 +134,7 @@ class DefaultTurnContextBuilder:
     ) -> ModelReference:
         """Build model reference from agent configuration and overrides."""
         # Get model ID (kwargs override, then agent default)
-        model_id = kwargs.get('model') or getattr(agent, 'model', 'gpt-3.5-turbo')
+        model_id = kwargs.get('model') or getattr(agent, 'model', 'gpt-6-luna')
         
         # Determine provider from model ID or agent config
         provider = self._determine_provider(model_id, agent)

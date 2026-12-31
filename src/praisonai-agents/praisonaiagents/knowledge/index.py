@@ -8,10 +8,11 @@ Implementations are provided by the wrapper layer.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from enum import Enum
 from praisonaiagents._logging import get_logger
 import math
+from ._factory_registry import FactoryRegistry
 
 logger = get_logger(__name__)
 
@@ -97,43 +98,24 @@ class IndexProtocol(Protocol):
         """Get index statistics."""
         ...
 
-class IndexRegistry:
+class IndexRegistry(FactoryRegistry[IndexProtocol]):
     """Registry for index types."""
     
-    def __init__(self):
-        """Initialize a new registry instance."""
-        self._indices: Dict[str, Callable[..., IndexProtocol]] = {}
+    _kind = "index"
+    _logger = logger
     
     @classmethod
     def default(cls) -> "IndexRegistry":
         """Get a default global registry instance for convenience."""
         if not hasattr(cls, '_default_instance'):
-            with cls._init_lock:
+            with cls._lock:
                 if not hasattr(cls, '_default_instance'):
                     cls._default_instance = cls()
         return cls._default_instance
     
-    def register(self, name: str, factory: Callable[..., IndexProtocol]) -> None:
-        """Register an index factory."""
-        self._indices[name] = factory
-    
-    def get(self, name: str, **kwargs) -> Optional[IndexProtocol]:
-        """Get an index by name."""
-        if name in self._indices:
-            try:
-                return self._indices[name](**kwargs)
-            except Exception as e:
-                logger.warning(f"Failed to initialize index '{name}': {e}")
-                return None
-        return None
-    
     def list_indices(self) -> List[str]:
         """List all registered index names."""
-        return list(self._indices.keys())
-    
-    def clear(self) -> None:
-        """Clear all registered indices."""
-        self._indices.clear()
+        return self._names()
 
 def get_index_registry() -> IndexRegistry:
     """Get the global index registry instance."""
@@ -323,10 +305,6 @@ class KeywordIndex:
             score += idf * tf_norm
         
         return score
-
-# Initialize IndexRegistry class lock for thread safety
-import threading
-IndexRegistry._init_lock = threading.Lock()
 
 # Register the keyword index by default
 def _register_default_indices():

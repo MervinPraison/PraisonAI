@@ -283,6 +283,9 @@ def test_expand_access_groups_passthrough_and_comma_string():
     from praisonaiagents.bots.admission import expand_access_groups
 
     assert expand_access_groups(["1", "2"], None) == ["1", "2"]
+    # YAML reads one unquoted id as a number.
+    assert expand_access_groups(555, {"team": 777}) == ["555"]
+    assert expand_access_groups(["group:team"], {"team": 777}) == ["777"]
     assert expand_access_groups("group:a", {"a": "5, 6"}) == ["5", "6"]
     # Env-expanded "${ADMINS}" inside a list must still split into ids.
     assert expand_access_groups(["group:a"], {"a": ["5,6", "7"]}) == ["5", "6", "7"]

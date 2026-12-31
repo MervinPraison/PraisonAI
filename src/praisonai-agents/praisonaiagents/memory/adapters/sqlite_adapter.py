@@ -19,11 +19,12 @@ from typing import Any, Dict, List, Optional
 from datetime import datetime
 
 from ..protocols import MemoryProtocol
+from ..scope import _NoNamedUser
 
 logger = get_logger(__name__)
 
 
-def _execute_search(conn, table, query, limit, user_id=None):
+def _execute_search(conn, table, query, limit, user_id=None, category=None):
     """Match the whole query or any significant word, best matches first.
 
     A plain ``LIKE '%query%'`` misses natural-language queries such as
@@ -37,23 +38,64 @@ def _execute_search(conn, table, query, limit, user_id=None):
     score = " + ".join(["(content LIKE ?)"] * (len(patterns) - 1))
     if score:
         score += " DESC, "
-    user_filter = " AND memory_user_id(metadata) = ?" if user_id is not None else ""
-    params = patterns + ([str(user_id)] if user_id is not None else []) + patterns + [limit]
+    nobody = isinstance(user_id, _NoNamedUser)
+    user_filter = " AND memory_has_no_user(metadata)" if nobody else (
+        " AND memory_user_id(metadata) = ?" if user_id is not None else "")
+    category_filter = " AND memory_category(metadata) = ?" if category is not None else ""
+    params = list(patterns)
+    if user_id is not None and not nobody:
+        params.append(_owner_key(user_id))
+    if category is not None:
+        params.append(json.dumps(category, ensure_ascii=True))
+    params.extend(patterns)
+    params.append(limit)
     return conn.execute(
         f"SELECT id, content, metadata, timestamp FROM {table} "
-        f"WHERE ({match}){user_filter} "
+        f"WHERE ({match}){user_filter}{category_filter} "
         f"ORDER BY (content LIKE ?) DESC, {score}timestamp DESC LIMIT ?",
         params,
     )
 
 
-def _metadata_user_id(raw):
+def _metadata_owner(raw):
     """Match the existing Python JSON reader, including non-finite values."""
     try:
         metadata = json.loads(raw) if raw else {}
-        return str(metadata["user_id"]) if isinstance(metadata, dict) and metadata.get("user_id") is not None else None
     except (TypeError, ValueError):
         return None
+    return metadata.get("user_id") if isinstance(metadata, dict) else None
+
+
+def _owner_key(user_id):
+    """The text of an owner as ASCII: SQLite takes no lone surrogates."""
+    return json.dumps(str(user_id), ensure_ascii=True)
+
+
+def _metadata_user_id(raw):
+    owner = _metadata_owner(raw)
+    return None if owner is None else _owner_key(owner)
+
+
+def _metadata_category(raw):
+    """Encode category strings as ASCII so SQLite can compare lone surrogates."""
+    try:
+        metadata = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        return None
+    category = metadata.get("category") if isinstance(metadata, dict) else None
+    return json.dumps(category, ensure_ascii=True) if isinstance(category, str) else None
+
+
+def _register_owner_functions(conn):
+    conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+    conn.create_function(
+        "memory_has_no_user", 1, lambda raw: _NoNamedUser() == _metadata_owner(raw), deterministic=True)
+
+
+def _register_ltm_search_functions(conn):
+    # Legacy Memory methods may open the same thread-local connection first.
+    _register_owner_functions(conn)
+    conn.create_function("memory_category", 1, _metadata_category, deterministic=True)
 
 
 class SqliteMemoryAdapter:
@@ -131,7 +173,7 @@ class SqliteMemoryAdapter:
                     check_same_thread=False,
                     timeout=10.0
                 )
-                self._local.stm_conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+                _register_owner_functions(self._local.stm_conn)
                 self._local.stm_conn.execute("""
                     CREATE TABLE IF NOT EXISTS short_term_memory (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,7 +202,7 @@ class SqliteMemoryAdapter:
                     check_same_thread=False,
                     timeout=10.0
                 )
-                self._local.ltm_conn.create_function("memory_user_id", 1, _metadata_user_id, deterministic=True)
+                _register_ltm_search_functions(self._local.ltm_conn)
                 self._local.ltm_conn.execute("""
                     CREATE TABLE IF NOT EXISTS long_term_memory (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -267,7 +309,9 @@ class SqliteMemoryAdapter:
         """Search long-term memory."""
         with self._write_lock if self.long_db == ":memory:" else nullcontext():
             conn = self._get_ltm_conn()
-            cursor = _execute_search(conn, "long_term_memory", query, limit, kwargs.get("user_id"))
+            cursor = _execute_search(
+                conn, "long_term_memory", query, limit, kwargs.get("user_id"), kwargs.get("_category")
+            )
         
             results = []
             for row in cursor.fetchall():

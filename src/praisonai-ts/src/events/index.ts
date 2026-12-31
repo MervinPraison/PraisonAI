@@ -4,6 +4,9 @@
  */
 
 import { EventEmitter } from 'events';
+import { ignoreResult } from '../utils/callback';
+import { timerDelay } from '../utils/timers';
+import { randomUUID } from '../utils/uuid';
 
 export interface Event {
   id: string;
@@ -30,7 +33,7 @@ export abstract class PubSub {
  */
 export class EventEmitterPubSub extends PubSub {
   private emitter: EventEmitter;
-  private handlers = new Map<string, Map<EventHandler, EventHandler>>();
+  private handlers = new Map<string, Map<EventHandler, (event: Event, ack?: () => Promise<void>) => void>>();
   private pendingWaits = new Set<() => void>();
 
   constructor(existingEmitter?: EventEmitter) {
@@ -41,12 +44,14 @@ export class EventEmitterPubSub extends PubSub {
 
   async publish(topic: string, data: any, metadata?: Record<string, any>): Promise<void> {
     const event: Event = {
-      id: crypto.randomUUID(),
+      id: randomUUID(),
       topic,
       data,
       createdAt: new Date(),
       metadata
     };
+    // An emitter throws an 'error' event that nobody listens to. Here it is a topic like any other.
+    if (topic === 'error' && this.emitter.listenerCount(topic) === 0) return;
     this.emitter.emit(topic, event);
   }
 
@@ -57,7 +62,10 @@ export class EventEmitterPubSub extends PubSub {
       this.handlers.set(topic, handlers);
     }
     if (handlers.has(handler)) return;
-    const listener = handler.bind(this.emitter);
+    // The emitter does not look at what a listener returns, so nobody would catch the failure of an async one.
+    const listener = (event: Event, ack?: () => Promise<void>): void => ignoreResult(handler.call(this.emitter, event, ack), (error) => {
+      console.error(`[PubSub] a handler of '${topic}' failed:`, error);
+    });
     handlers.set(handler, listener);
     try {
       this.emitter.on(topic, listener);
@@ -124,7 +132,7 @@ export class EventEmitterPubSub extends PubSub {
       if (timeout) {
         timer = setTimeout(
           () => finish(() => reject(new Error(`Timeout waiting for event: ${topic}`))),
-          timeout,
+          timerDelay(timeout),
         );
       }
     });
@@ -139,7 +147,11 @@ export class EventEmitterPubSub extends PubSub {
 }
 
 /**
- * Agent Event Bus - Specialized event system for agent communication
+ * Agent Event Bus - named messages between parts of your own program.
+ *
+ * An Agent neither emits nor hears anything here, the names in `AgentEvents` included:
+ * call `emit()` yourself, from the `hooks` of an Agent for example. Every bus has a
+ * PubSub of its own unless you pass one; share it to let buses reach each other.
  */
 export class AgentEventBus {
   private pubsub: PubSub;
@@ -164,9 +176,7 @@ export class AgentEventBus {
    * Listen for agent events
    */
   async on(eventType: string, handler: (data: any) => void | Promise<void>): Promise<void> {
-    await this.pubsub.subscribe(`agent:${this.agentId}:${eventType}`, (event) => {
-      handler(event.data);
-    });
+    await this.pubsub.subscribe(`agent:${this.agentId}:${eventType}`, (event) => handler(event.data));
   }
 
   /**
@@ -183,9 +193,7 @@ export class AgentEventBus {
    * Listen for broadcast events
    */
   async onBroadcast(eventType: string, handler: (data: any, sourceAgentId: string) => void | Promise<void>): Promise<void> {
-    await this.pubsub.subscribe(`broadcast:${eventType}`, (event) => {
-      handler(event.data, event.metadata?.sourceAgentId);
-    });
+    await this.pubsub.subscribe(`broadcast:${eventType}`, (event) => handler(event.data, event.metadata?.sourceAgentId));
   }
 
   /**
@@ -204,7 +212,7 @@ export class AgentEventBus {
   }
 }
 
-// Standard event types
+/** Suggested event names. Nothing emits them for you. */
 export const AgentEvents = {
   STARTED: 'started',
   COMPLETED: 'completed',

@@ -347,6 +347,13 @@
         "guardrails": {
           "anyOf": [
             {
+              "const": false,
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
               "items": {
                 "type": "string"
               },
@@ -357,8 +364,31 @@
             }
           ],
           "default": null,
-          "description": "Guardrails to apply",
+          "description": "What the agent's answer must meet, in plain text (false: no check)",
           "title": "Guardrails"
+        },
+        "guardrail": {
+          "anyOf": [
+            {
+              "const": false,
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for guardrails, which wins if both are set",
+          "title": "Guardrail"
         },
         "approval": {
           "anyOf": [
@@ -379,6 +409,20 @@
           "default": null,
           "description": "Approval configuration",
           "title": "Approval"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Permission rules for this agent (pattern -> allow, deny or ask)",
+          "title": "Permissions"
         },
         "skills": {
           "anyOf": [
@@ -881,6 +925,40 @@
           "default": null,
           "description": "Condition for task execution",
           "title": "Condition"
+        },
+        "guardrails": {
+          "anyOf": [
+            {
+              "const": false,
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What the task's output must meet, in plain text (false: no check)",
+          "title": "Guardrails"
+        },
+        "guardrail": {
+          "anyOf": [
+            {
+              "const": false,
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Alias for guardrails, which wins if both are set",
+          "title": "Guardrail"
         }
       },
       "required": [
@@ -1412,6 +1490,20 @@
       "default": null,
       "description": "Global toolsets",
       "title": "Toolsets"
+    },
+    "permissions": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Permission rules for every agent (pattern -> allow, deny or ask)",
+      "title": "Permissions"
     },
     "config": {
       "anyOf": [

@@ -11,6 +11,7 @@
  * There were simply two rules that disagreed, and the constructor used the
  * wrong one.
  */
+import { startModelServer } from '../../helpers/http-model-server';
 import { Agent } from '../../../src/agent/simple';
 
 /** The Agent exposes no getter for this, and it decides the whole request
@@ -108,4 +109,31 @@ describe('per-agent credential forwarding to the AI-SDK backend', () => {
     expect(validateProviderApiKey('anthropic')).toBe(false);
     expect(validateProviderApiKey('anthropic', 'sk-ant-test')).toBe(true);
   });
+});
+
+it('says once, with a message, that PRAISONAI_BACKEND=ai-sdk leaves OpenAI models with the built-in client', async () => {
+  const server = await startModelServer(() => ({ text: 'ok' }));
+  const made = (llm: string) => new Agent({ instructions: 'x', llm, verbose: false, stream: false, apiKey: 'test', baseURL: server.url });
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  const said = () => warn.mock.calls.flat().filter((line) => String(line).includes('PRAISONAI_BACKEND=ai-sdk'));
+  const saved = process.env.PRAISONAI_BACKEND;
+  try {
+    delete process.env.PRAISONAI_BACKEND;
+    await made('gpt-4o').chat('q');
+    process.env.PRAISONAI_BACKEND = 'ai-sdk';
+    await made('anthropic/claude-sonnet-5-5').chat('q');
+    expect(said()).toEqual([]);
+    for (const llm of ['gpt-4o', 'gpt-6-luna']) {
+      const agent = made(llm);
+      expect(usesAISdk(agent)).toBe(false);
+      await agent.chat('q');
+    }
+    await new Promise(setImmediate);
+    expect(said()).toEqual([expect.stringContaining('pass a model object')]);
+  } finally {
+    if (saved === undefined) delete process.env.PRAISONAI_BACKEND;
+    else process.env.PRAISONAI_BACKEND = saved;
+    warn.mockRestore();
+    await server.close();
+  }
 });

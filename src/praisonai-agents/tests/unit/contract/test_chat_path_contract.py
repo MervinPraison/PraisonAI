@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from praisonaiagents import Agent, MemoryConfig
+from praisonaiagents import Agent, BaseTool, MemoryConfig, tool
 from praisonaiagents.tools.trust import EXTERNAL_CONTENT_FENCE_OPEN
 
 MODES = ["chat", "achat", "stream"]
@@ -47,6 +47,10 @@ def _tool_name(req):
     return tool.get("function", tool).get("name")
 
 
+def _may_call(req):
+    return bool(req.get("tools")) and req.get("tool_choice") != "none"
+
+
 def _next_calls(done):
     """Ids of the calls the next reply asks for: ``tool_batch`` at a time, ``tool_rounds * tool_batch`` in all."""
     total = STATE["tool_rounds"] * STATE["tool_batch"]
@@ -55,7 +59,7 @@ def _next_calls(done):
 
 def _chat_reply(req):
     done = sum(m.get("role") == "tool" for m in req.get("messages", []))
-    calls = _next_calls(done) if req.get("tools") or STATE["ignore_tools"] else ()
+    calls = _next_calls(done) if _may_call(req) or STATE["ignore_tools"] else ()
     if calls:
         return {"role": "assistant", "content": None, "tool_calls": [{
             "id": f"call_{n}", "type": "function",
@@ -66,12 +70,38 @@ def _chat_reply(req):
 def _responses_output(req):
     items = req.get("input") if isinstance(req.get("input"), list) else []
     done = sum(isinstance(i, dict) and i.get("type") == "function_call_output" for i in items)
-    calls = _next_calls(done) if req.get("tools") else ()
+    calls = _next_calls(done) if _may_call(req) else ()
     if calls:
         return [{"type": "function_call", "id": f"fc_{n}", "call_id": f"call_{n}", "name": _tool_name(req),
                  "arguments": '{"query": "x"}', "status": "completed"} for n in calls]
     return [{"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
              "content": [{"type": "output_text", "text": "hello", "annotations": []}]}]
+
+
+def _order_error(req):
+    """Why a model API refuses the order of this request, or None: one reply per call, directly after it."""
+    if req.get("previous_response_id"):  # the server holds the calls
+        return None
+    if isinstance(req.get("input"), list):  # Responses API: an output needs its call before it
+        waiting = set()
+        for item in req["input"]:
+            if item.get("type") == "function_call":
+                waiting.add(item["call_id"])
+            elif item.get("type") == "function_call_output":
+                if item["call_id"] not in waiting:
+                    return f"No tool call found for function call output {item['call_id']}"
+                waiting.remove(item["call_id"])
+        return f"No tool output found for function call {waiting}" if waiting else None
+    waiting = set()
+    for message in [*req.get("messages", ()), {"role": "end"}]:
+        if message["role"] == "tool":
+            if message["tool_call_id"] not in waiting:
+                return "a 'tool' message must answer a call of the preceding message with 'tool_calls', once"
+            waiting.remove(message["tool_call_id"])
+        elif waiting:
+            return f"tool_call_ids did not have response messages: {waiting}"
+        else:
+            waiting = {call["id"] for call in message.get("tool_calls") or ()}
 
 
 def _sse(events):
@@ -96,6 +126,8 @@ class _Handler(BaseHTTPRequestHandler):
         time.sleep(STATE["delay"])
         if STATE["fail"]:
             return self._send(401, json.dumps(_ERR))
+        if error := _order_error(req):
+            return self._send(400, json.dumps({"error": {"message": error, "type": "invalid_request_error"}}))
         if path.endswith("/responses"):
             output = _responses_output(req)
             resp = {"id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
@@ -236,6 +268,20 @@ def web_search(query: str) -> str:
     return PAYLOAD
 
 
+class SearchDocs(BaseTool):
+    name = "search_docs"
+    description = "Search the docs"
+
+    def run(self, query: str, tags: list = None) -> str:
+        return f"docs for {query}"
+
+
+@tool(name="search_wiki", description="Search the wiki")
+def _wiki(query: str) -> str:
+    """Internal helper."""
+    return f"wiki for {query}"
+
+
 class _Recorder:
     """Minimal DB adapter: records persisted messages."""
 
@@ -291,6 +337,53 @@ def test_turn_runs_more_than_one_tool_round(stub, mode, route):
     assert _turn(agent, mode) == "hello"
     assert len(calls) == 2, calls
     assert len(REQUESTS) == 3, [p for p, _ in REQUESTS]
+
+
+DECLARED = [
+    pytest.param(SearchDocs(), "Search the docs", "docs for x", id="base_tool"),
+    pytest.param(_wiki, "Search the wiki", "wiki for x", id="renamed_tool"),
+]
+
+
+def _assert_offered_and_run(declared, description, result):
+    assert len(REQUESTS[0][1].get("tools") or []) == 1, "the tool was not offered to the model"
+    sent = REQUESTS[0][1]["tools"][0]
+    sent = sent.get("function", sent)
+    assert (sent["name"], sent["description"]) == (declared.name, description)
+    assert sent["parameters"]["properties"]["query"] == {"type": "string"}
+    assert sent["parameters"]["required"] == ["query"]
+    if declared.name == "search_docs":
+        assert sent["parameters"]["properties"]["tags"]["items"] == {"type": "string"}
+    assert result in _tool_outputs()[-1]
+
+
+@pytest.mark.parametrize("declared,description,result", DECLARED)
+@pytest.mark.parametrize("mode,route", _cells())
+def test_declared_tool_is_offered_and_runs(stub, mode, route, declared, description, result):
+    """A BaseTool instance or ``@tool(name=...)`` is sent with its own schema, then called."""
+    assert _turn(_agent(route, stub, tools=[declared]), mode) == "hello"
+    _assert_offered_and_run(declared, description, result)
+
+
+@pytest.mark.parametrize("declared,description,result", DECLARED)
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_declared_turn_tool_is_offered_and_runs(stub, mode, declared, description, result):
+    assert _turn(_agent("openai_client", stub), mode, tools=[declared]) == "hello"
+    _assert_offered_and_run(declared, description, result)
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_the_tools_of_the_turn_win_over_the_tools_of_the_agent(stub, mode, route):
+    def named_lookup(answer):
+        def lookup(query: str) -> str:
+            """Look something up."""
+            return answer
+        return lookup
+
+    agent = _agent(route, stub, tools=[named_lookup("from the agent")])
+    assert _turn(agent, mode, tools=[named_lookup("from the turn")]) == "hello"
+    assert [output.strip('"') for output in _tool_outputs()] == ["from the turn"]
+    assert agent._turn_scope_tools() == ()
 
 
 def test_stream_tool_rounds_stop_at_max_steps(stub):
@@ -351,7 +444,11 @@ def test_trace_events_emitted(stub, mode, route):
         assert _turn(agent, mode) == "hello"
     types = [e.event_type for e in sink.get_events()]
     assert [t for t in types if t in (E.TOOL_CALL_START, E.TOOL_CALL_END)] == [E.TOOL_CALL_START, E.TOOL_CALL_END]
-    assert E.LLM_RESPONSE in types
+    answers = [e for e in sink.get_events() if e.event_type == E.LLM_RESPONSE]
+    assert answers
+    if route != "openai_client" or mode == "stream":  # chat() and achat() there trace the loop as one call
+        assert (sum(e.prompt_tokens for e in answers), sum(e.completion_tokens for e in answers)) == (
+            2 * USAGE_IN, 2 * USAGE_OUT)
 
 
 @pytest.mark.parametrize("mode,route", _cells())
@@ -425,13 +522,8 @@ def test_verbose_native_chat_honors_budget_with_stream_usage(stub, mode, monkeyp
         return 0.01 if tokens_in + tokens_out else 0.0
 
     monkeypatch.setattr(agent, "_calculate_llm_cost", price_usage)
-    if mode == "chat":
-        with pytest.raises(BudgetExceededError, match="exceeded budget: "):
-            _turn(agent, mode, stream=False)
-    else:
-        with pytest.warns(FutureWarning, match="BudgetExceededError"):
-            assert _turn(agent, mode, stream=False) is None
-        assert isinstance(agent._last_error, BudgetExceededError)
+    with pytest.raises(BudgetExceededError, match="exceeded budget: "):
+        _turn(agent, mode, stream=False)
 
     assert len(REQUESTS) == 1
     assert agent.cost_summary["llm_calls"] == 1
@@ -465,6 +557,7 @@ def test_stream_budget_stop_raises_without_fallback_call(stub, monkeypatch):
     from praisonaiagents.config.feature_configs import ExecutionConfig
     from praisonaiagents.errors import BudgetExceededError
     agent = _agent("openai_client", stub, execution=ExecutionConfig(max_budget=0.005))
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.0)
     monkeypatch.setattr(agent, "_calculate_llm_cost", lambda *a, **k: 0.01)
     with pytest.raises(BudgetExceededError, match="exceeded budget: "):  # the post-call stop
         _turn(agent, "stream")
@@ -510,6 +603,26 @@ def test_cancel_token_set_before_turn_stops_it(stub, mode, route):
         result = None
     assert result != "hello"
     assert REQUESTS == []
+
+
+@pytest.mark.parametrize("mode,route", _cells())
+def test_every_deferral_of_a_tool_that_is_called_often_is_registered(stub, mode, route):
+    """The loop guard adds a notice to the third call; the handle must still reach the resolver."""
+    from praisonaiagents.tools.call_executor import DeferredToolResult, get_deferred_resolver
+
+    STATE["tool_batch"] = 4
+    handles = [f"often-{mode}-{route}-{n}" for n in range(4)]
+    waiting = list(handles)
+
+    def lookup(query: str):
+        """Look something up."""
+        return DeferredToolResult(handle_id=waiting.pop(0), note="started")
+
+    agent = _agent(route, stub, tools=[lookup])
+    assert _turn(agent, mode) == "hello"
+    assert "[loop-guard]" in str(REQUESTS[-1][1])
+    assert waiting == []
+    assert [get_deferred_resolver().resolve(handle, handle) for handle in handles] == [True] * 4
 
 
 @pytest.mark.parametrize("mode,route", _cells())

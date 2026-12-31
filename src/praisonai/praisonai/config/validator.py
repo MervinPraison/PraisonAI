@@ -2,12 +2,14 @@
 Configuration validator with fail-fast validation and aggregated error reporting.
 """
 
+import os
+
 import yaml
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from pydantic import ValidationError
 
-from .schema import YAMLConfig, ValidationResult, AgentConfig
+from .schema import YAMLConfig, ValidationResult, AgentConfig, TaskConfig
 from ..tool_resolver import ToolResolver
 
 
@@ -21,6 +23,39 @@ _KNOWN_TOP_LEVEL = frozenset(YAMLConfig.model_fields.keys())
 # runtime ignores, so it must still warn. ``name`` is accepted as an alias the
 # runtime tolerates but the schema doesn't declare.
 _KNOWN_AGENT_FIELDS = frozenset(AgentConfig.model_fields.keys()) | {"name"}
+# Task fields, likewise schema-derived. The extras are task keys the runtime
+# reads beyond TaskConfig, so they must not warn: ``name`` names a task in the
+# top-level ``tasks:`` list form, and the CrewAI adapter reads the rest from
+# the task mapping (framework_adapters/crewai_adapter.py).
+_KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
+    "name",
+    "config",
+    "output_json",
+    "output_pydantic",
+    "callback",
+    "human_input",
+    "create_directory",
+}
+# Task keys that only the workflow parser reads, from tasks under a role
+# (workflows/yaml_parser.py, _extract_steps_from_roles). A team ignores them, except
+# ``guardrail``, which a team checks as it checks ``guardrails``.
+_WORKFLOW_TASK_FIELDS = _KNOWN_TASK_FIELDS | {
+    "action",
+    "guardrail",
+    "max_retries",
+    "on_error",
+    "retry_delay",
+    "skip_on_failure",
+}
+
+
+def runs_as_workflow(config: Dict[str, Any]) -> bool:
+    """True when ``praisonai file.yaml`` runs this configuration as a workflow, not as a team."""
+    return (
+        config.get('process', 'sequential') == 'workflow'
+        or ('steps' in config and 'workflow' in config)
+        or config.get('type') in ('job', 'hybrid')
+    )
 
 
 class ConfigValidator:
@@ -57,7 +92,7 @@ class ConfigValidator:
                 errors=[f"YAML syntax error: {e}"]
             )
         
-        return self.validate_config(config_dict, strict=strict)
+        return self._validate_as_run(config_dict, strict)
     
     def validate_yaml_file(self, file_path: str, strict: bool = False) -> ValidationResult:
         """Validate YAML configuration from file.
@@ -78,7 +113,8 @@ class ConfigValidator:
             )
         
         try:
-            with open(path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(path) as f:
                 config_dict = yaml.safe_load(f)
         except yaml.YAMLError as e:
             return ValidationResult(
@@ -91,7 +127,61 @@ class ConfigValidator:
                 errors=[f"Error reading file {file_path}: {e}"]
             )
         
-        return self.validate_config(config_dict, strict=strict, file_path=file_path)
+        return self._validate_as_run(config_dict, strict, file_path)
+
+    def _validate_as_run(self, config: Any, strict: bool, file_path: Optional[str] = None) -> ValidationResult:
+        """Validate the configuration that a run makes of the YAML."""
+        prefix = f"{file_path}: " if file_path else ""
+        try:
+            config, duplicates = self._as_the_run_reads_it(config)
+        except ValueError as e:
+            return ValidationResult(valid=False, errors=[f"{prefix}{e}"])
+        result = self.validate_config(config, strict=strict, file_path=file_path)
+        # A strict run refuses a name that is used twice, another one renames the second.
+        if strict and duplicates:
+            result.errors.extend(f"[strict mode] {prefix}{text}" for text in duplicates)
+            result.valid = False
+        else:
+            result.warnings.extend(prefix + text for text in duplicates)
+        return result
+
+    @staticmethod
+    def _as_the_run_reads_it(config: Any) -> Tuple[Any, List[str]]:
+        """Fill in what the run fills in, so a file that runs is not refused.
+
+        ``agents`` and ``roles`` may be lists, and an entry under ``agents`` needs no
+        ``role`` or ``goal``. ``tasks`` stay as written, so that a task of an unknown
+        agent is still an error here. Also returns a message for each section that uses a
+        name twice. Raises ``ValueError`` for a name that is no text.
+        """
+        if not isinstance(config, dict):
+            return config, []
+        from ..agents_generator import _agent_with_defaults, _list_to_dict
+
+        config = dict(config)
+        duplicates = []
+        for section, prefix in (("agents", "agent"), ("roles", "role")):
+            entries = config.get(section)
+            if not isinstance(entries, list):
+                continue
+            names = []
+            for i, entry in enumerate(entries):
+                name = entry.get("name") if isinstance(entry, dict) else None
+                if name and not isinstance(name, str):
+                    raise ValueError(f"{section}.{i}.name: Input should be a valid string")
+                if name:
+                    names.append(name)
+            repeated = sorted({name for name in names if names.count(name) > 1})
+            if repeated:
+                duplicates.append(f"Duplicate {prefix} name(s): {', '.join(repeated)}")
+            config[section] = _list_to_dict(entries, prefix, prefix, strict=False)
+        agents = config.get("agents")
+        if isinstance(agents, dict):
+            config["agents"] = {
+                name: _agent_with_defaults(name, entry) if entry is None or isinstance(entry, dict) else entry
+                for name, entry in agents.items()
+            }
+        return config, duplicates
     
     def validate_config(self, config: Dict[str, Any], strict: bool = False, file_path: Optional[str] = None) -> ValidationResult:
         """Validate configuration dictionary.
@@ -155,6 +245,9 @@ class ConfigValidator:
         unknown_warnings = self._check_unknown_fields(config, file_prefix)
         warnings.extend(unknown_warnings)
         
+        if strict:  # otherwise the rule is reported when it is loaded
+            errors.extend(self._check_permission_actions(config, file_prefix))
+
         # In strict mode, treat warnings as errors
         if strict and warnings:
             errors.extend([f"[strict mode] {w}" for w in warnings])
@@ -210,12 +303,20 @@ class ConfigValidator:
         if resolve_tool is None:
             resolve_tool = self.tool_resolver.resolve
 
+        load_error_for = getattr(self.tool_resolver, "_load_error_for", None)
+        if not callable(load_error_for):
+            load_error_for = getattr(self.tool_resolver, "_load_errors", {}).get
+
+        hint = self._skipped_tools_py_hint()
         for tool_name in tool_refs:
             try:
                 resolved = resolve_tool(tool_name)
                 if resolved is None:
+                    load_error = load_error_for(tool_name)
                     # Check if it might be a valid tool that's not installed
-                    if self._is_known_optional_tool(tool_name):
+                    if load_error is not None:
+                        warnings.append(f"{file_prefix}Tool '{tool_name}' cannot be loaded: {load_error}")
+                    elif self._is_known_optional_tool(tool_name):
                         warnings.append(
                             f"{file_prefix}Tool '{tool_name}' requires additional dependencies. "
                             f"Install with: pip install 'praisonai[tools]' or the specific tool package."
@@ -223,7 +324,7 @@ class ConfigValidator:
                     else:
                         errors.append(
                             f"{file_prefix}Unknown tool '{tool_name}'. "
-                            f"Ensure it's properly installed or defined in your configuration."
+                            f"Ensure it's properly installed or defined in your configuration.{hint}"
                         )
             except Exception as e:
                 # Tool resolution failed
@@ -233,6 +334,23 @@ class ConfigValidator:
         
         return errors, warnings
     
+    def _skipped_tools_py_hint(self) -> str:
+        """Say how to have an existing ``tools.py`` loaded while local tools are off ("" otherwise)."""
+        if os.environ.get("PRAISONAI_ALLOW_LOCAL_TOOLS", "").lower() == "true":
+            return ""
+        tools_py = Path(str(getattr(self.tool_resolver, "_tools_py_path", "tools.py")))
+        try:
+            if not tools_py.is_file():
+                return ""
+            outside = Path.cwd().resolve() not in tools_py.resolve().parents
+        except OSError:  # e.g. a folder the user may not read
+            return ""
+        if outside:  # the loader refuses it whatever the variable says
+            return (f" {tools_py} was not loaded: it is outside the working directory. "
+                    "Run from its folder, or move it into the working directory.")
+        return (f" {tools_py.name} was not loaded: set PRAISONAI_ALLOW_LOCAL_TOOLS=true in the environment "
+                "(a project .env cannot set it).")
+
     def _is_known_optional_tool(self, tool_name: str) -> bool:
         """Check if a tool name is a known optional tool.
 
@@ -258,6 +376,23 @@ class ConfigValidator:
 
         return False
     
+    @staticmethod
+    def _check_permission_actions(config: Dict[str, Any], file_prefix: str = "") -> List[str]:
+        """Return an error for each permission rule whose action is not allow, deny or ask."""
+        blocks = {"permissions": config.get("permissions")}
+        for section in ("agents", "roles"):
+            for name, agent in (config.get(section) or {}).items():
+                blocks[f"{section}.{name}.permissions"] = agent.get("permissions")
+                if isinstance(agent.get("approval"), dict):
+                    blocks[f"{section}.{name}.approval.permissions"] = agent["approval"].get("permissions")
+        errors = []
+        for where, rules in blocks.items():
+            for pattern, rule in (rules.items() if isinstance(rules, dict) else ()):
+                action = rule.get("action", "ask") if isinstance(rule, dict) else rule
+                if not (isinstance(action, str) and action.lower() in ("allow", "deny", "ask")):
+                    errors.append(f"{file_prefix}{where}: '{pattern}' must be allow, deny or ask, got {action!r}")
+        return errors
+
     def _check_unknown_fields(self, config: Dict[str, Any], file_prefix: str = "") -> List[str]:
         """Check for unknown fields in configuration.
         
@@ -269,6 +404,13 @@ class ConfigValidator:
             List of warnings about unknown fields
         """
         warnings = []
+        # The workflow parser makes steps of the tasks only when the file has no steps
+        # and names its agents under ``roles``.
+        reads_tasks = runs_as_workflow(config) and not {'agents', 'steps'} & set(config)
+        task_fields = _WORKFLOW_TASK_FIELDS if reads_tasks else _KNOWN_TASK_FIELDS
+        if runs_as_workflow(config) and not reads_tasks:
+            # The workflow runs its own steps, so nothing checks what a task asks for.
+            task_fields = task_fields - {"guardrail", "guardrails"}
 
         # Check top-level unknown fields (derived from YAMLConfig schema)
         for field in config:
@@ -283,11 +425,52 @@ class ConfigValidator:
             if section in config and isinstance(config[section], dict):
                 for agent_name, agent_config in config[section].items():
                     if isinstance(agent_config, dict):
+                        tasks = agent_config.get("tasks")
+                        entries = {"": agent_config}
+                        if isinstance(tasks, dict):
+                            entries.update({f".tasks.{name}": task for name, task in tasks.items()})
+                        for where, entry in entries.items():
+                            if isinstance(entry, dict) and entry.get("guardrail") and entry.get("guardrails") is not None:
+                                warnings.append(
+                                    f"{file_prefix}{section}.{agent_name}{where}: 'guardrail' is ignored, "
+                                    f"because 'guardrails' is set too."
+                                )
                         for field in agent_config:
                             if field not in _KNOWN_AGENT_FIELDS:
                                 warnings.append(
                                     f"{file_prefix}{section}.{agent_name}: Unknown field '{field}'. "
                                     f"This field will be ignored."
                                 )
+                        # Tasks nested under the agent: roles.<agent>.tasks.<task>
+                        tasks = agent_config.get('tasks')
+                        if isinstance(tasks, dict):
+                            for task_name, task_config in tasks.items():
+                                warnings.extend(self._unknown_task_fields(
+                                    task_config,
+                                    f"{section}.{agent_name}.tasks.{task_name}",
+                                    file_prefix,
+                                    task_fields,
+                                ))
+
+        # Top-level tasks: list form
+        if isinstance(config.get('tasks'), list):
+            for index, task_config in enumerate(config['tasks']):
+                warnings.extend(self._unknown_task_fields(
+                    task_config, f"tasks[{index}]", file_prefix, task_fields,
+                ))
 
         return warnings
+
+    @staticmethod
+    def _unknown_task_fields(
+        task_config: Any, where: str, file_prefix: str, known: frozenset,
+    ) -> List[str]:
+        """Warn about each task field the runtime will ignore."""
+        if not isinstance(task_config, dict):
+            return []
+        return [
+            f"{file_prefix}{where}: Unknown field '{field}'. "
+            f"This field will be ignored."
+            for field in task_config
+            if field not in known
+        ]

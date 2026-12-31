@@ -16,7 +16,7 @@ def test_capabilities_audio_transcribe_defaults_to_gpt_transcribe():
     assert mock_transcribe.call_args.kwargs["model"] == "gpt-transcribe"
 
 
-def test_capabilities_audio_speech_keeps_tts_1():
+def test_capabilities_audio_speech_leaves_the_default_to_the_capability():
     from praisonai_code.cli.features import capabilities
 
     mock_speech = MagicMock(return_value=MagicMock())
@@ -25,7 +25,13 @@ def test_capabilities_audio_speech_keeps_tts_1():
         rc = capabilities.CapabilitiesHandler._handle_audio_speech(None, ["hello", "-o", "/tmp/out.mp3"])
 
     assert rc == 0
-    assert mock_speech.call_args.kwargs["model"] == "tts-1"
+    assert "model" not in mock_speech.call_args.kwargs
+
+    with patch.object(capabilities, "_cap", return_value=mock_speech):
+        capabilities.CapabilitiesHandler._handle_audio_speech(
+            None, ["hello", "-m", "gemini/gemini-3.8-flash-tts", "-o", "/tmp/out.mp3"]
+        )
+    assert mock_speech.call_args.kwargs["model"] == "gemini/gemini-3.8-flash-tts"
 
 
 def test_capabilities_completions_defaults_to_gpt6_luna():
@@ -227,7 +233,8 @@ def test_compare_reports_agent_selected_model_when_unset(monkeypatch):
     fake_agent = MagicMock()
     fake_agent.llm = "gpt-4o-mini"
     fake_agent.tools = []
-    fake_agent.start.return_value = "done"
+    from praisonaiagents.agent.run_outcome import RunOutcome
+    fake_agent.run.return_value = RunOutcome.completed("done")
 
     with patch("praisonaiagents.Agent", return_value=fake_agent):
         res = CompareHandler()._run_mode("hello", "basic", model=None)
@@ -260,48 +267,18 @@ a5 = Agent(role="R5", model=Gemini(api_key=os.getenv("GKEY", get_api_key())))
     assert 'a5 = Agent(role="R5", llm="gemini/gemini-3.8-flash")' in res.converted_code
 
 
-def test_recipe_creator_fallback_when_model_capabilities_lacks_is_gpt6_luna_model(monkeypatch):
-    import sys
-    import types
-    from praisonai_code.cli.features.recipe_creator import RecipeCreator
+def test_compare_reports_typed_failure_and_preserves_empty_success():
+    from praisonai_code.cli.features.compare import CompareHandler
+    from praisonaiagents.agent.run_outcome import RunOutcome
 
-    monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
+    with patch("praisonaiagents.Agent") as agent:
+        agent.return_value.run.side_effect = [
+            RunOutcome(reason="failed", error="Backend unavailable"),
+            RunOutcome(reason="completed", output=None),
+        ]
+        handler = CompareHandler()
+        failed = handler.compare("hello", ["basic"]).comparisons[0]
+        succeeded = handler.compare("hello", ["basic"]).comparisons[0]
 
-    # Simulate an older praisonaiagents install whose model_capabilities module
-    # does not export is_gpt6_luna_model.
-    older_mc = types.ModuleType("praisonaiagents.llm.model_capabilities")
-    older_mc.is_reasoning_model = lambda m: False
-
-    def _run_with_older_sdk(model_arg):
-        mock_litellm = MagicMock()
-        mock_resp = MagicMock()
-        mock_resp.choices = [MagicMock()]
-        mock_resp.choices[0].message.content = "framework: praisonai\nagents: {}\n"
-        mock_litellm.completion.return_value = mock_resp
-        creator = RecipeCreator(model=model_arg, temperature=0.7)
-        with patch.dict(sys.modules, {"praisonaiagents.llm.model_capabilities": older_mc}):
-            with patch.object(creator, "_get_litellm", return_value=mock_litellm):
-                creator.generate_agents_yaml("Build a news summarizer")
-        return mock_litellm.completion.call_args.kwargs
-
-    luna_kwargs = _run_with_older_sdk(None)
-    assert luna_kwargs["model"] == "gpt-6-luna"
-    assert luna_kwargs["temperature"] == 0.7
-    assert luna_kwargs["reasoning_effort"] == "none"
-    assert luna_kwargs["allowed_openai_params"] == ["reasoning_effort"]
-    assert luna_kwargs["max_completion_tokens"] == 2000
-    assert "max_tokens" not in luna_kwargs
-
-    o3_kwargs = _run_with_older_sdk("openai/o3-mini")
-    assert o3_kwargs["model"] == "openai/o3-mini"
-    assert "temperature" not in o3_kwargs
-    assert "reasoning_effort" not in o3_kwargs
-    assert o3_kwargs["max_completion_tokens"] == 2000
-    assert "max_tokens" not in o3_kwargs
-
-    std_kwargs = _run_with_older_sdk("gpt-4o-mini")
-    assert std_kwargs["model"] == "gpt-4o-mini"
-    assert std_kwargs["temperature"] == 0.7
-    assert std_kwargs["max_tokens"] == 2000
-    assert "reasoning_effort" not in std_kwargs
-    assert "max_completion_tokens" not in std_kwargs
+    assert (failed.output, failed.error) == ("", "Backend unavailable")
+    assert (succeeded.output, succeeded.error) == ("None", None)

@@ -5,7 +5,7 @@
  * Package: @valyu/ai-sdk
  */
 
-import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
+import type { ToolMetadata, PraisonTool } from '../registry/types';
 import { MissingDependencyError, MissingEnvVarError } from '../registry/types';
 
 export const VALYU_METADATA: ToolMetadata = {
@@ -68,6 +68,13 @@ async function loadValyuPackage() {
   }
 }
 
+/** Run the tool that the package has under this name. */
+async function callValyu<T>(name: string, config: ValyuSearchConfig | undefined, input: object, signal?: AbortSignal): Promise<T> {
+  const make = (await loadValyuPackage() as Record<string, unknown>)[name];
+  if (typeof make !== 'function') throw new Error(`The installed ${VALYU_METADATA.packageName} has no "${name}" function`);
+  return make(config).execute(input, { toolCallId: 'valyu-search', messages: [], abortSignal: signal });
+}
+
 // Helper to create a Valyu search tool
 function createValyuTool(
   name: string,
@@ -88,19 +95,7 @@ function createValyuTool(
       },
       required: ['query'],
     },
-    execute: async (input: ValyuSearchInput, context?: ToolExecutionContext): Promise<ValyuSearchResult> => {
-      const pkg = await loadValyuPackage();
-      const searchFn = (pkg as Record<string, unknown>)[searchFnName];
-      
-      if (searchFn && typeof searchFn === 'function') {
-        const tool = searchFn(config);
-        if (tool && typeof tool.execute === 'function') {
-          return await tool.execute(input);
-        }
-      }
-      
-      return { results: [] };
-    },
+    execute: async (input, context) => callValyu(searchFnName, config, input, context?.signal),
   };
 }
 
@@ -188,16 +183,73 @@ export function valyuEconomicsSearch(config?: ValyuSearchConfig): PraisonTool<Va
   );
 }
 
+/** The parts of a company report, with the heading that the package gives them. Each one is a paid request. */
+const COMPANY_SECTIONS: Record<string, string> = {
+  summary: 'Business Overview',
+  leadership: 'Leadership & Key People',
+  products: 'Products & Services',
+  funding: 'Funding & Investment',
+  competitors: 'Competitive Landscape',
+  filings: 'SEC Filings Summary',
+  financials: 'Financial Metrics & Stock Performance',
+  news: 'Recent News & Developments',
+  insiders: 'Insider Trading Activity',
+};
+
+export interface ValyuCompanyInput {
+  /** Name, ticker symbol or web domain. */
+  company?: string;
+  /** The same as `company`: the name in version 1.12. */
+  query?: string;
+  /** Default: all nine. */
+  sections?: string[];
+}
+
+export interface ValyuCompanyReport {
+  company: string;
+  /** Markdown */
+  report: string;
+  /** The sections in the report. */
+  sections: string[];
+  /** Sections you asked for that are not in the report: the request failed, or Valyu found nothing. The package does not say which. */
+  missing: string[];
+  sources: Array<{ title?: string; url: string; date?: string }>;
+}
+
 /**
- * Create a Valyu Company Research tool
+ * Create a Valyu Company Research tool. Every section of the report is a paid
+ * request, nine when the call names none.
  */
-export function valyuCompanyResearch(config?: ValyuSearchConfig): PraisonTool<ValyuSearchInput, ValyuSearchResult> {
-  return createValyuTool(
-    'valyuCompanyResearch',
-    'Comprehensive company research and intelligence reports.',
-    'companyResearch',
-    config
-  );
+export function valyuCompanyResearch(config?: ValyuSearchConfig): PraisonTool<ValyuCompanyInput, ValyuCompanyReport> {
+  return {
+    name: 'valyuCompanyResearch',
+    description: 'Comprehensive company research and intelligence reports.',
+    parameters: {
+      type: 'object',
+      properties: {
+        company: { type: 'string', description: "Company name, ticker symbol or domain, such as 'Apple', 'AAPL' or 'apple.com'" },
+        sections: {
+          type: 'array',
+          description: 'The parts of the report that are needed. Leave out for all of them.',
+          items: { type: 'string', enum: Object.keys(COMPANY_SECTIONS) },
+        },
+      },
+      required: ['company'],
+    },
+    execute: async ({ company = '', query = '', sections }) => {
+      const name = company.trim() || query.trim();
+      if (!name) throw new Error('valyuCompanyResearch needs the name of a company');
+      const wanted = sections?.length ? sections : Object.keys(COMPANY_SECTIONS);
+      const answer = await callValyu<ValyuCompanyReport>('companyResearch', config, { company: name, sections: wanted });
+      // The package leaves out a section whose request failed, and says nothing about it.
+      const lines = new Set(answer.report.split('\n'));
+      const missing = wanted.filter((section) => !lines.has(`## ${COMPANY_SECTIONS[section]}`));
+      if (missing.length === wanted.length) {
+        throw new Error(`Valyu gave no answer about ${name} for ${wanted.join(', ')}. Either the requests failed (check VALYU_API_KEY and the credit of the account) or it found nothing.`);
+      }
+      return { ...answer, sections: wanted.filter((section) => !missing.includes(section)), missing };
+    },
+  };
 }
 
 /**

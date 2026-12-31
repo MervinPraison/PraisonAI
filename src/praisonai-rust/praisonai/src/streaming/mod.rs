@@ -80,17 +80,7 @@ pub enum StreamEventType {
 
 impl std::fmt::Display for StreamEventType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::RequestStart => write!(f, "request_start"),
-            Self::HeadersReceived => write!(f, "headers_received"),
-            Self::FirstToken => write!(f, "first_token"),
-            Self::DeltaText => write!(f, "delta_text"),
-            Self::DeltaToolCall => write!(f, "delta_tool_call"),
-            Self::ToolCallEnd => write!(f, "tool_call_end"),
-            Self::LastToken => write!(f, "last_token"),
-            Self::StreamEnd => write!(f, "stream_end"),
-            Self::Error => write!(f, "error"),
-        }
+        self.serialize(f)
     }
 }
 
@@ -942,12 +932,14 @@ mod tests {
 
     #[test]
     fn test_metrics_calculations() {
-        let mut metrics = StreamMetrics::default();
-        metrics.request_start = 1000;
-        metrics.first_token = 1100;
-        metrics.last_token = 2000;
-        metrics.stream_end = 2100;
-        metrics.token_count = 100;
+        let metrics = StreamMetrics {
+            request_start: 1000,
+            first_token: 1100,
+            last_token: 2000,
+            stream_end: 2100,
+            token_count: 100,
+            ..Default::default()
+        };
 
         assert_eq!(metrics.ttft_ms(), 100);
         assert_eq!(metrics.stream_duration_ms(), 900);

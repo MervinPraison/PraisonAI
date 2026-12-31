@@ -1,14 +1,8 @@
-/**
- * Weave (Weights & Biases) Observability Adapter
- *
- * DELIVERY IS NOT IMPLEMENTED. This adapter records traces in memory and sends
- * nothing to Weave (Weights & Biases). It therefore reports `isEnabled === false` and warns on
- * construction; see `./undelivered.ts` for the rationale.
- */
+/** Weights & Biases Weave Observability Adapter: sends traces by OTLP, see `../otlp.ts`. */
 import type { ObservabilityToolConfig } from '../../types';
-import { UndeliveredObservabilityAdapter } from './undelivered';
+import { OtlpObservabilityAdapter } from '../otlp';
 
-export class WeaveObservabilityAdapter extends UndeliveredObservabilityAdapter {
+export class WeaveObservabilityAdapter extends OtlpObservabilityAdapter {
   constructor(config?: ObservabilityToolConfig) {
     super('weave', config);
   }

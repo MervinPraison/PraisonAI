@@ -163,7 +163,10 @@ class SmartRetriever:
                 metadata_filters=metadata_filters,
             )
             result.filtered = True
-        
+
+        for chunk in chunks:
+            chunk.pop('_path_fallbacks', None)
+
         # Apply reranking if strategy requires it
         if strategy in ("reranked", "compressed", "hierarchical") and self._reranker:
             chunks = self._reranker.rerank(query, chunks, top_k=rerank_top_k or top_k)
@@ -183,12 +186,16 @@ class SmartRetriever:
     ) -> tuple:
         """Perform search on knowledge store. Returns ``(results, error)``."""
         try:
-            return self._knowledge.search(
+            results = self._knowledge.search(
                 query,
                 user_id=user_id,
                 agent_id=agent_id,
                 limit=top_k,
-            ), None
+            )
+            # mem0's adapter reports a failure in the result instead of raising.
+            metadata = getattr(results, "metadata", None)  # a list with mem0's graph
+            failure = metadata.get("error") if isinstance(metadata, dict) else None
+            return results, None if failure is None else str(failure) or "The knowledge store failed without a reason"
         except Exception as e:
             # Record the failure rather than returning a bare [] that is
             # indistinguishable from "nothing matched". Knowledge.search itself
@@ -209,6 +216,8 @@ class SmartRetriever:
     
     def _normalize_results(self, results: Any) -> List[Dict[str, Any]]:
         """Normalize search results to list of dicts."""
+        if hasattr(results, 'to_dict'):  # SearchResult, as the built-in stores return
+            results = results.to_dict()
         if not results:
             return []
         
@@ -227,14 +236,25 @@ class SmartRetriever:
         for item in items:
             if item is None:
                 continue
+            if not isinstance(item, dict) and hasattr(item, 'to_dict'):
+                item = item.to_dict()
             if isinstance(item, dict):
                 text = item.get('text') or item.get('memory', '')
                 metadata = item.get('metadata') or {}
-                normalized.append({
+                metadata = dict(metadata) if isinstance(metadata, dict) else {}
+                chunk = {
                     'text': str(text),
-                    'metadata': metadata if isinstance(metadata, dict) else {},
+                    'metadata': metadata,
                     'score': float(item.get('score', 0.0) or 0.0),
-                })
+                }
+                for key in ('source', 'filename'):
+                    value = item.get(key)
+                    if value:
+                        metadata.setdefault(key, value)
+                        if metadata[key] is None:
+                            # Top-level provenance still works for path matching.
+                            chunk.setdefault('_path_fallbacks', {})[key] = value
+                normalized.append(chunk)
         
         return normalized
     
@@ -254,8 +274,9 @@ class SmartRetriever:
         
         for chunk in chunks:
             metadata = chunk.get('metadata', {})
-            filename = metadata.get('filename', '')
-            filepath = metadata.get('filepath', metadata.get('source', ''))
+            fallbacks = chunk.get('_path_fallbacks', {})
+            filename = metadata.get('filename') or fallbacks.get('filename') or ''
+            filepath = metadata.get('filepath') or metadata.get('source') or fallbacks.get('source') or ''
             
             # Check include patterns
             if include_glob:
@@ -314,15 +335,18 @@ class SimpleReranker:
         top_k: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Rerank results by keyword overlap with query."""
-        query_words = set(query.lower().split())
+        from ..knowledge.rerankers import _document_words, _without_common_words, _words
+
+        # "What is the ...?" is in most passages; count the words asked about.
+        query_words = _words(query)
+        query_words = _without_common_words(query_words) or query_words
         
         scored = []
         for result in results:
             # Knowledge adapters may return SearchResultItem objects
             if not isinstance(result, dict) and hasattr(result, 'to_dict'):
                 result = result.to_dict()
-            text = (result.get('text') or result.get('memory') or '').lower()
-            text_words = set(text.split())
+            text_words = _document_words(result.get('text') or result.get('memory') or '')
             
             # Calculate overlap score
             overlap = len(query_words & text_words)

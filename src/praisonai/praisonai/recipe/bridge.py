@@ -96,11 +96,13 @@ def resolve(
     options = options or {}
     config = config or {}
     
+    # A run puts its config over the input, so a default may not hide an input value.
+    given = input_data if isinstance(input_data, dict) else {"input": input_data} if input_data else {}
     loader = TemplateLoader(offline=options.get('offline', False))
     
     try:
         # Load template configuration
-        template_config = loader.load(name, config=config, offline=options.get('offline', False))
+        template_config = loader.load(name, config={**given, **config}, offline=options.get('offline', False))
     except Exception as e:
         # Try to find similar recipes for helpful error message
         try:
@@ -138,7 +140,7 @@ def resolve(
         workflow_config=workflow_config,
         agents_config=agents_config,
         input_data=input_data,
-        config={**template_config.defaults, **config},
+        config={**{k: v for k, v in template_config.defaults.items() if k not in given}, **config},
         runtime_config=template_config.runtime,
         session_id=session_id,
         options=options,
@@ -160,8 +162,13 @@ def execute_resolved_recipe(
         
     Returns:
         Recipe execution result
+
+    Raises:
+        RecipeExecutionError: The recipe did not succeed. ``details["status"]``
+            holds its status.
     """
     from praisonai.recipe.core import run
+    from praisonai.recipe.exceptions import RecipeExecutionError
     
     # Build options dict
     options = {
@@ -173,13 +180,19 @@ def execute_resolved_recipe(
     
     # Execute using core recipe.run
     result = run(
-        resolved.name,
+        str(Path(resolved.path).resolve()) if resolved.path else resolved.name,
         input=resolved.input_data,
         config=resolved.config,
         session_id=resolved.session_id,
         options=options,
     )
     
+    if not result.ok:
+        raise RecipeExecutionError(
+            result.error or f"Recipe ended with status {result.status}",
+            recipe=result.recipe,
+            details=result.to_dict(),
+        )
     return result
 
 
@@ -208,7 +221,7 @@ def execute_resolved_recipe_stream(
     
     # Execute using core recipe.run_stream
     for event in run_stream(
-        resolved.name,
+        str(Path(resolved.path).resolve()) if resolved.path else resolved.name,
         input=resolved.input_data,
         config=resolved.config,
         session_id=resolved.session_id,

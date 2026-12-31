@@ -339,6 +339,24 @@ describe('Middleware Functions', () => {
       const result = await middleware({}, {}, next) as { ssn: string };
       expect(result.ssn).toBe('[REDACTED]');
     });
+
+    it('gives the tool its input as it is, or as redactInput returns it', async () => {
+      const seen: unknown[] = [];
+      const registry = createToolsRegistry();
+      registry.register({ id: 'mail', requiredEnv: [] } as any, () => ({
+        name: 'mail', description: '', parameters: { type: 'object', properties: {} },
+        execute: async (input: unknown) => { seen.push(input); return 'sent to a@b.com, id-7 and id-8'; },
+      }));
+      const passOn = (_input: unknown, _context: ToolExecutionContext, next: () => Promise<unknown>) => next();
+      registry.use(createRedactionMiddleware([/id-\d/])).use(passOn);
+      const mail = registry.create<unknown, unknown, unknown>('mail');
+
+      expect(await mail.execute({ to: 'a@b.com' })).toBe('sent to [REDACTED], [REDACTED] and [REDACTED]');
+      await mail.execute({ to: 'a@b.com' }, { redaction: { redactInput: () => ({ to: 'hidden' }) } });
+      await mail.execute({ to: 'a@b.com' }, { redaction: { redactInput: () => undefined } });
+      expect(seen).toEqual([{ to: 'a@b.com' }, { to: 'hidden' }, undefined]);
+      expect(await mail.execute({}, { redaction: { patterns: ['sent'] } })).toMatch(/^\[REDACTED\] to/);
+    });
   });
 
   describe('createRateLimitMiddleware', () => {

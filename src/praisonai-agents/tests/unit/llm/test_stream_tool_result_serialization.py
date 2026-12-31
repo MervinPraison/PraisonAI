@@ -95,9 +95,11 @@ def test_streaming_non_serializable_success_is_not_reported_as_error(monkeypatch
     assert not content.startswith("Error executing function"), (
         f"successful tool wrongly reported as an error: {content!r}"
     )
-    # Parity with the sync/async fallback: stringified into {"result": "..."}.
+    # All loops now share one result serializer (Issue #7570): a bytes leaf
+    # keeps its repr inside the JSON payload instead of the old repr-wrapped
+    # {"result": "..."} fallback.
     payload = json.loads(content)
-    assert payload == {"result": "{'data': b'sample'}"}
+    assert payload == {"data": "b'sample'"}
 
 
 def test_streaming_tool_execution_failure_still_reported_as_error(monkeypatch):

@@ -1,0 +1,32 @@
+# Does praisonai-rust work with the newest versions of its dependencies?
+#
+# The other Rust checks use Cargo.lock. Whoever adds the library to a program gets
+# the newest versions instead. A failure here stops no pull request.
+name: praisonai-rust newest dependencies
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  tests:
+    name: cargo test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: src/praisonai-rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Newest versions
+        run: cargo update
+      - name: Tests
+        run: cargo test --workspace --no-fail-fast

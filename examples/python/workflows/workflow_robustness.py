@@ -21,7 +21,7 @@ def main():
         role="Research Expert",
         goal="Find accurate information",
         instructions="Research topics thoroughly and provide accurate information.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     enricher = Agent(
@@ -29,7 +29,7 @@ def main():
         role="Data Enricher",
         goal="Add additional context to research",
         instructions="Enrich research with additional context and examples.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     writer = Agent(
@@ -37,7 +37,7 @@ def main():
         role="Content Writer",
         goal="Create engaging content",
         instructions="Write clear, engaging content based on research.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     # Create tasks with robustness features
@@ -111,7 +111,7 @@ def example_with_conditional():
         role="Quality Scorer",
         goal="Score content quality",
         instructions="Analyze content and return a quality score from 0-100.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     approver = Agent(
@@ -119,7 +119,7 @@ def example_with_conditional():
         role="Content Approver",
         goal="Approve high-quality content",
         instructions="Approve the content for publication.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     improver = Agent(
@@ -127,7 +127,7 @@ def example_with_conditional():
         role="Content Improver",
         goal="Improve low-quality content",
         instructions="Suggest improvements for the content.",
-        model="gpt-4o-mini"
+        model="gpt-6-luna"
     )
     
     # Workflow with conditional branching

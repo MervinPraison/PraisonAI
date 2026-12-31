@@ -1,14 +1,13 @@
 /**
- * Session command - Manage agent sessions with optional persistence
+ * Session command - Conversations that later commands can read and continue
  */
 
-import { Session, SessionManager, getSessionManager } from '../../session';
-import { db } from '../../db';
-import { ENV_VARS } from '../spec/cli-spec';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { isConversation, openStore, type CliStore } from '../runtime/local-store';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
+import { randomUUID } from '../../utils/uuid';
 
 export interface SessionOptions {
   verbose?: boolean;
@@ -17,118 +16,29 @@ export interface SessionOptions {
   db?: string;
 }
 
-// Get database URL from option or env var
-function getDbUrl(options: SessionOptions): string | undefined {
-  return options.db || process.env[ENV_VARS.PRAISONAI_DB];
-}
-
-// Persistent session manager using db adapter
-class PersistentSessionManager {
-  private adapter: any;
-  private sessions: Map<string, any> = new Map();
-
-  constructor(dbUrl: string) {
-    this.adapter = db(dbUrl);
-  }
-
-  async initialize(): Promise<void> {
-    if (this.adapter.initialize) {
-      await this.adapter.initialize();
-    }
-  }
-
-  async create(options?: { id?: string }): Promise<any> {
-    await this.initialize();
-    const id = options?.id || `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const now = Date.now();
-
-    if (this.adapter.createSession) {
-      await this.adapter.createSession(id, { createdAt: now });
-    }
-
-    const session = { id, messages: [], createdAt: now };
-    this.sessions.set(id, session);
-    return session;
-  }
-
-  async list(): Promise<any[]> {
-    await this.initialize();
-    // For SQLite, we need to query sessions table
-    if (this.adapter.db?.prepare) {
-      try {
-        const stmt = this.adapter.db.prepare('SELECT * FROM sessions ORDER BY created_at DESC');
-        const rows = stmt.all();
-        return rows.map((row: any) => ({
-          id: row.id,
-          messages: [],
-          createdAt: row.created_at
-        }));
-      } catch (e) {
-        return [];
-      }
-    }
-    return Array.from(this.sessions.values());
-  }
-
-  async get(id: string): Promise<any | null> {
-    await this.initialize();
-    if (this.adapter.getSession) {
-      const session = await this.adapter.getSession(id);
-      if (session) {
-        // Get messages for this session
-        let messages: any[] = [];
-        if (this.adapter.getMessages) {
-          messages = await this.adapter.getMessages(id);
-        }
-        return { ...session, messages };
-      }
-    }
-    return this.sessions.get(id) || null;
-  }
-
-  async delete(id: string): Promise<boolean> {
-    await this.initialize();
-    // SQLite delete
-    if (this.adapter.db?.prepare) {
-      try {
-        this.adapter.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
-        this.adapter.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
-        return true;
-      } catch (e) {
-        return false;
-      }
-    }
-    return this.sessions.delete(id);
-  }
-}
-
 export async function execute(args: string[], options: SessionOptions): Promise<void> {
   const action = args[0] || 'list';
   const actionArgs = args.slice(1);
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
-  const dbUrl = getDbUrl(options);
 
   try {
-    const manager = dbUrl
-      ? new PersistentSessionManager(dbUrl)
-      : getSessionManager();
-    const isPersistent = !!dbUrl;
+    const { store, place } = await openStore(options);
 
     switch (action) {
       case 'list':
-        await listSessions(manager, outputFormat, isPersistent);
+        await listSessions(store, outputFormat, place);
         break;
       case 'create':
-        await createSession(manager, actionArgs, outputFormat, isPersistent);
+        await createSession(store, actionArgs, outputFormat, place, options.db);
         break;
       case 'get':
-        await getSession(manager, actionArgs, outputFormat);
+        await getSession(store, actionArgs, outputFormat);
         break;
       case 'delete':
-        await deleteSession(manager, actionArgs, outputFormat);
+        await deleteSession(store, actionArgs, outputFormat);
         break;
       case 'export':
-        await exportSession(manager, actionArgs, outputFormat);
+        await exportSession(store, actionArgs, outputFormat);
         break;
       case 'help':
       default:
@@ -140,30 +50,27 @@ export async function execute(args: string[], options: SessionOptions): Promise<
   }
 }
 
-async function listSessions(manager: SessionManager | PersistentSessionManager, outputFormat: string, isPersistent: boolean): Promise<void> {
-  const sessions = await manager.list();
+async function listSessions(store: CliStore, outputFormat: string, place: string): Promise<void> {
+  const sessions = [];
+  for (const { id, createdAt } of (await store.listSessions(Number.MAX_SAFE_INTEGER)).filter(isConversation)) {
+    sessions.push({ id, createdAt, messageCount: (await store.getMessages(id)).length });
+  }
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
-      sessions: sessions.map((s: any) => ({
-        id: s.id,
-        messageCount: s.messages?.length || 0,
-        createdAt: s.createdAt
-      })),
+      sessions,
       count: sessions.length,
-      persistent: isPersistent
+      persistent: true
     }));
   } else {
     await pretty.heading('Sessions');
-    if (isPersistent) {
-      await pretty.dim('(persistent storage)');
-    }
+    await pretty.dim(`(${place})`);
     if (sessions.length === 0) {
       await pretty.info('No sessions found');
     } else {
       for (const session of sessions) {
         await pretty.plain(`  • ${session.id}`);
-        await pretty.dim(`    Messages: ${session.messages?.length || 0}`);
+        await pretty.dim(`    Messages: ${session.messageCount}`);
       }
     }
     await pretty.newline();
@@ -171,48 +78,41 @@ async function listSessions(manager: SessionManager | PersistentSessionManager, 
   }
 }
 
-async function createSession(manager: SessionManager | PersistentSessionManager, args: string[], outputFormat: string, isPersistent: boolean): Promise<void> {
-  const sessionId = args[0];
-  const session = await manager.create({ id: sessionId });
+async function createSession(store: CliStore, args: string[], outputFormat: string, place: string, db?: string): Promise<void> {
+  const sessionId = args[0] || `session_${randomUUID()}`;
+  if (await store.getSession(sessionId)) {
+    await exitWithError(outputFormat, `Session already exists: ${sessionId}`);
+  }
+  const now = Date.now();
+  await store.createSession({ id: sessionId, createdAt: now, updatedAt: now });
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
       created: true,
-      sessionId: session.id,
-      persistent: isPersistent
+      sessionId,
+      persistent: true
     }));
   } else {
-    await pretty.success(`Session created: ${session.id}${isPersistent ? ' (persistent)' : ''}`);
+    await pretty.success(`Session created: ${sessionId}`);
+    await pretty.dim(`Saved in ${place}. Use it with: praisonai-ts chat "..." --session ${sessionId}${db ? ` --db ${place}` : ''}`);
   }
 }
 
-async function getSession(manager: SessionManager | PersistentSessionManager, args: string[], outputFormat: string): Promise<void> {
+async function getSession(store: CliStore, args: string[], outputFormat: string): Promise<void> {
   const sessionId = args[0];
   if (!sessionId) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a session ID'));
-    } else {
-      await pretty.error('Please provide a session ID');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    await exitMissingArg(outputFormat, 'Please provide a session ID');
   }
 
-  const session = await manager.get(sessionId);
-  if (!session) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, `Session not found: ${sessionId}`));
-    } else {
-      await pretty.error(`Session not found: ${sessionId}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
-  }
+  const session = await store.getSession(sessionId);
+  if (!session) return exitWithError(outputFormat, `Session not found: ${sessionId}`);
 
-  const messages = session.messages || [];
+  const messages = await store.getMessages(sessionId);
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
       id: session.id,
-      messages: messages.map((m: any) => ({
+      messages: messages.map((m) => ({
         role: m.role,
         content: m.content
       })),
@@ -225,60 +125,43 @@ async function getSession(manager: SessionManager | PersistentSessionManager, ar
     await pretty.newline();
     for (const msg of messages.slice(-10)) {
       const role = msg.role.toUpperCase();
-      await pretty.plain(`  [${role}] ${msg.content?.substring(0, 100)}...`);
+      const text = msg.content ?? '';
+      await pretty.plain(`  [${role}] ${text.substring(0, 100)}${text.length > 100 ? '...' : ''}`);
     }
   }
 }
 
-async function deleteSession(manager: SessionManager | PersistentSessionManager, args: string[], outputFormat: string): Promise<void> {
+async function deleteSession(store: CliStore, args: string[], outputFormat: string): Promise<void> {
   const sessionId = args[0];
   if (!sessionId) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a session ID'));
-    } else {
-      await pretty.error('Please provide a session ID');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    await exitMissingArg(outputFormat, 'Please provide a session ID');
   }
 
-  const deleted = await manager.delete(sessionId);
+  if (!(await store.getSession(sessionId))) {
+    await exitWithError(outputFormat, `Session not found: ${sessionId}`);
+  }
+  await store.deleteSession(sessionId);
 
   if (outputFormat === 'json') {
-    outputJson(formatSuccess({ deleted, sessionId }));
+    outputJson(formatSuccess({ deleted: true, sessionId }));
   } else {
-    if (deleted) {
-      await pretty.success(`Session deleted: ${sessionId}`);
-    } else {
-      await pretty.error(`Session not found: ${sessionId}`);
-    }
+    await pretty.success(`Session deleted: ${sessionId}`);
   }
 }
 
-async function exportSession(manager: SessionManager | PersistentSessionManager, args: string[], outputFormat: string): Promise<void> {
+async function exportSession(store: CliStore, args: string[], outputFormat: string): Promise<void> {
   const sessionId = args[0];
   if (!sessionId) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a session ID'));
-    } else {
-      await pretty.error('Please provide a session ID');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    await exitMissingArg(outputFormat, 'Please provide a session ID');
   }
 
-  const session = await manager.get(sessionId);
-  if (!session) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, `Session not found: ${sessionId}`));
-    } else {
-      await pretty.error(`Session not found: ${sessionId}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
-  }
+  const session = await store.getSession(sessionId);
+  if (!session) return exitWithError(outputFormat, `Session not found: ${sessionId}`);
 
   // Output as JSON regardless of format
   outputJson(formatSuccess({
     id: session.id,
-    messages: session.messages || [],
+    messages: await store.getMessages(sessionId),
     createdAt: session.createdAt
   }));
 }
@@ -295,27 +178,17 @@ async function showHelp(outputFormat: string): Promise<void> {
       { name: 'help', description: 'Show this help' }
     ],
     options: [
-      { name: '--db <url>', description: 'Database URL for persistence (sqlite:./data.db)' }
+      { name: '--db <url>', description: 'Use the sessions in this database (sqlite:./data.db) instead of the PraisonAI folder' }
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Session Command');
-    await pretty.plain('Manage agent sessions\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Options:');
-    for (const opt of help.options) {
-      await pretty.plain(`  ${opt.name.padEnd(20)} ${opt.description}`);
-    }
-    await pretty.newline();
-    await pretty.dim('Examples:');
-    await pretty.dim('  praisonai-ts session create my-session --db sqlite:./data.db');
-    await pretty.dim('  praisonai-ts session list --db sqlite:./data.db');
-  }
+  await printCommandHelp(outputFormat, help, {
+    heading: 'Session Command',
+    description: 'Manage agent sessions\n',
+    width: 20,
+    examples: [
+      'praisonai-ts session create my-session',
+      'praisonai-ts session list --db sqlite:./data.db',
+    ],
+  });
 }

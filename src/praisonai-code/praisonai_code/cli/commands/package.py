@@ -6,41 +6,25 @@ Provides package management commands (pip-like).
 
 import typer
 
+from ._forward import forward_commands
+
 app = typer.Typer(help="Package management")
 
 
-@app.command("install")
-def package_install(
-    package: str = typer.Argument(..., help="Package to install"),
-    upgrade: bool = typer.Option(False, "--upgrade", "-U", help="Upgrade if already installed"),
-):
-    """Install a package."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['package', 'install', package]
-    if upgrade:
-        argv.append('--upgrade')
-    
-    run_wrapper_command(argv, feature="package")
+def _run(argv):
+    """Dispatch to the package feature handler and exit with its code."""
+    from praisonai_code.cli.features.package import PackageHandler
+
+    raise typer.Exit(PackageHandler().handle(argv))
 
 
-@app.command("uninstall")
-def package_uninstall(
-    package: str = typer.Argument(..., help="Package to uninstall"),
-):
-    """Uninstall a package."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['package', 'uninstall', package]
-    
-    run_wrapper_command(argv, feature="package")
-
-
-@app.command("list")
-def package_list():
-    """List installed packages."""
-    from praisonai_code._wrapper_bridge import run_wrapper_command
-    
-    argv = ['package', 'list']
-    
-    run_wrapper_command(argv, feature="package")
+COMMANDS = (
+    ("install", "PACKAGE...", "Install packages.",
+     {"--upgrade": "", "-U": "", "--index-url": "URL", "--extra-index-url": "URL", "--allow-extra-index": "",
+      "--python": "PATH", "--no-deps": "", "--json": ""}),
+    ("uninstall", "PACKAGE...", "Uninstall packages.", {"--yes": "", "-y": "", "--python": "PATH", "--json": ""}),
+    ("list", "", "List installed packages.", {"--outdated": "", "--python": "PATH", "--json": ""}),
+    ("search", "NAME", "Look up a package by its exact name on PyPI.", {"--json": ""}),
+    ("index", "show|set URL|add URL|remove", "Show or change the package index.", {"--json": ""}),
+)
+forward_commands(app, _run, COMMANDS)

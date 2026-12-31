@@ -1,54 +1,17 @@
 """E2E: onboarding, knowledge API, discord channel add (engine only)."""
 from __future__ import annotations
 
-import json
 import os
-import subprocess
-import sys
 import tempfile
 import urllib.error
-import urllib.request
 
-ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
-PORT_MARKER = "PRAISONAI_PORT="
-
-
-def req(port: int, path: str, payload=None, method=None):
-    data = json.dumps(payload).encode() if payload is not None else None
-    m = method or ("POST" if data is not None else "GET")
-    r = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=data,
-        method=m,
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(r, timeout=60) as resp:
-        body = resp.read().decode()
-        return resp.status, json.loads(body) if body else {}
+from e2e_common import req, start_engine
 
 
 def main() -> int:
     data = os.path.join(tempfile.gettempdir(), "praison-desktop-e2e")
     os.makedirs(data, exist_ok=True)
-    env = dict(os.environ, PRAISONAI_DESKTOP_HOME=data)
-    proc = subprocess.Popen(
-        [sys.executable, "-u", ENGINE],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    port = None
-    deadline = __import__("time").time() + 90
-    while __import__("time").time() < deadline:
-        line = proc.stdout.readline()
-        if not line:
-            proc.wait()
-            print("FAIL engine exited")
-            return 1
-        if PORT_MARKER in line:
-            port = int(line.split(PORT_MARKER, 1)[1].strip())
-            break
+    proc, port = start_engine(data)
     assert port is not None
     print(f"engine :{port}")
 

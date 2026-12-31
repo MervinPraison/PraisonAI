@@ -4,15 +4,18 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use praisonai::{EmbeddingAgent, EmbeddingConfig};
+//! ```rust,no_run
+//! use praisonai::EmbeddingAgent;
 //!
+//! # async fn demo() -> praisonai::Result<()> {
 //! let agent = EmbeddingAgent::new()
 //!     .model("text-embedding-3-small")
 //!     .build()?;
 //!
 //! let embedding = agent.embed("Hello world").await?;
 //! println!("Dimension: {}", embedding.len());
+//! # Ok(())
+//! # }
 //! ```
 
 use async_trait::async_trait;
@@ -229,7 +232,7 @@ impl EmbeddingAgentBuilder {
         self
     }
 
-    /// Set verbose mode
+    /// Set verbose mode. Has no effect.
     pub fn verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
         self
@@ -569,13 +572,11 @@ fn floats_or_base64<'de, D: serde::Deserializer<'de>>(
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(text)
                 .map_err(E::custom)?;
-            let words = bytes.chunks_exact(4);
-            if !words.remainder().is_empty() {
+            let (words, rest) = bytes.as_chunks();
+            if !rest.is_empty() {
                 return Err(E::custom("base64 vector is not a whole number of floats"));
             }
-            Ok(words
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect())
+            Ok(words.iter().copied().map(f32::from_le_bytes).collect())
         }
     }
     deserializer.deserialize_any(Floats)
@@ -674,10 +675,10 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
     // floats, so that would be added up one number at a time.
     const LANES: usize = 8;
     let product = |(x, y): (&f32, &f32)| f64::from(*x) * f64::from(*y);
-    let (a, b) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let rest: f64 = a.remainder().iter().zip(b.remainder()).map(product).sum();
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    let rest: f64 = a_rest.iter().zip(b_rest).map(product).sum();
     let mut sums = [0.0; LANES];
-    for (a, b) in a.zip(b) {
+    for (a, b) in a.iter().zip(b) {
         for (sum, pair) in sums.iter_mut().zip(a.iter().zip(b)) {
             *sum += product(pair);
         }
@@ -982,15 +983,20 @@ mod tests {
     async fn silent_and_closed_servers_are_retryable_failures() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let mut agent = agent(&url);
-        agent.config.timeout = 1;
-        let error = agent.embed("a").await.unwrap_err();
-        assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::Timeout);
+        let mut silent = agent(&url);
+        silent.config.timeout = 1;
 
-        drop(listener);
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut agent = agent(&format!("http://{}", closed.local_addr().unwrap()));
+        drop(closed);
         agent.config.timeout = 30; // Windows takes about 2 s to refuse a connection
-        let error = agent.embed("a").await.unwrap_err();
-        assert_eq!(error.llm_failure().unwrap().kind, LlmErrorKind::Connection);
+
+        // Both wait between their retries, so they do it at the same time.
+        let (timeout, refused) = tokio::join!(silent.embed("a"), agent.embed("a"));
+        drop(listener);
+        let kind = |error: Error| error.llm_failure().unwrap().kind;
+        assert_eq!(kind(timeout.unwrap_err()), LlmErrorKind::Timeout);
+        assert_eq!(kind(refused.unwrap_err()), LlmErrorKind::Connection);
 
         agent.config.api_base = Some("not a url".into());
         let error = agent.embed("a").await.unwrap_err();

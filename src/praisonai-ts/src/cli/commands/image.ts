@@ -3,11 +3,13 @@
  */
 
 import { createImageAgent } from '../../agent/image';
+import { readImageBytes, saveFile } from '../../agent/features/media-input';
 import { resolveConfig } from '../config/resolve';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface ImageOptions {
   model?: string;
@@ -17,6 +19,7 @@ export interface ImageOptions {
   size?: string;
   quality?: string;
   style?: string;
+  file?: string;
 }
 
 export async function execute(args: string[], options: ImageOptions): Promise<void> {
@@ -62,7 +65,7 @@ async function generateImage(args: string[], options: ImageOptions, config: any,
 
   const agent = createImageAgent({
     llm: config.model,
-    verbose: options.verbose
+    verbose: options.verbose && outputFormat !== 'json'
   });
 
   const result = await agent.generate({
@@ -73,20 +76,24 @@ async function generateImage(args: string[], options: ImageOptions, config: any,
   });
 
   const duration = Date.now() - startTime;
-  const urls = Array.isArray(result) ? result : [result];
+  // Today's models send the image itself, which is no use as text on a screen.
+  const file = options.file || (result[0]?.startsWith('data:') && outputFormat !== 'json' ? `image_${startTime}.png` : undefined);
+  if (file && result[0]) await saveFile(file, (await readImageBytes(result[0])).bytes);
 
   if (outputFormat === 'json') {
     outputJson(formatSuccess({
       prompt,
-      urls
+      urls: result,
+      ...(file ? { file } : {})
     }, {
       duration_ms: duration,
       model: config.model
     }));
   } else {
     await pretty.heading('Generated Image');
-    for (const url of urls) {
-      await pretty.plain(`URL: ${url}`);
+    if (file) await pretty.plain(`Image saved to: ${file}`);
+    for (const url of result) {
+      if (!url.startsWith('data:')) await pretty.plain(`URL: ${url}`);
     }
     await pretty.newline();
     await pretty.success(`Generated in ${duration}ms`);
@@ -114,7 +121,7 @@ async function analyzeImage(args: string[], options: ImageOptions, config: any, 
 
   const agent = createImageAgent({
     llm: config.model,
-    verbose: options.verbose
+    verbose: options.verbose && outputFormat !== 'json'
   });
 
   const result = await agent.analyze({
@@ -150,25 +157,12 @@ async function showHelp(outputFormat: string): Promise<void> {
       { name: 'help', description: 'Show this help' }
     ],
     flags: [
-      { name: '--size', description: 'Image size (1024x1024, 1792x1024, 1024x1792)' },
-      { name: '--quality', description: 'Image quality (standard, hd)' },
-      { name: '--style', description: 'Image style (vivid, natural)' }
+      { name: '--size', description: 'Image size (1024x1024, 1536x1024, 1024x1536)' },
+      { name: '--quality', description: 'Image quality (low, medium, high)' },
+      { name: '--style', description: 'Image style (vivid, natural)' },
+      { name: '--file', description: 'Where to save the image' }
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Image Command');
-    await pretty.plain('Generate and analyze images\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(30)} ${cmd.description}`);
-    }
-    await pretty.newline();
-    await pretty.plain('Flags:');
-    for (const flag of help.flags) {
-      await pretty.plain(`  ${flag.name.padEnd(20)} ${flag.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Image Command', description: 'Generate and analyze images\n', width: 30 });
 }

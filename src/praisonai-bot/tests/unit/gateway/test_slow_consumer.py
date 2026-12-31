@@ -138,7 +138,7 @@ async def test_healthy_client_drains_frames():
 
 
 @pytest.mark.asyncio
-async def test_broadcast_evicts_slow_consumer_without_stalling_healthy():
+async def test_broadcast_evicts_slow_consumer_without_stalling_healthy(skip_waits):
     gateway = WebSocketGateway(
         config=GatewayConfig(max_buffered_bytes=0, max_queued_frames=1)
     )
@@ -275,7 +275,7 @@ def test_only_sequenced_live_deltas_are_droppable():
 
 
 @pytest.mark.asyncio
-async def test_broadcast_keeps_slow_client_for_token_deltas_but_evicts_on_reliable():
+async def test_broadcast_keeps_slow_client_for_token_deltas_but_evicts_on_reliable(skip_waits):
     from praisonaiagents.gateway import GatewayEvent, EventType
 
     gateway = WebSocketGateway(
@@ -302,7 +302,7 @@ async def test_broadcast_keeps_slow_client_for_token_deltas_but_evicts_on_reliab
 
 
 @pytest.mark.asyncio
-async def test_session_frame_path_sheds_token_deltas():
+async def test_session_frame_path_sheds_token_deltas(skip_waits):
     gateway = WebSocketGateway(
         config=GatewayConfig(max_buffered_bytes=0, max_queued_frames=1)
     )
@@ -337,7 +337,7 @@ def test_close_code_enum_value():
 
 
 @pytest.mark.asyncio
-async def test_broadcast_keeps_unsequenced_token_delta_reliable():
+async def test_broadcast_keeps_unsequenced_token_delta_reliable(skip_waits):
     from praisonaiagents.gateway import GatewayEvent, EventType
 
     gateway = WebSocketGateway(

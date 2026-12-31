@@ -1,0 +1,36 @@
+{
+  "$source": [
+    "https://docs.slack.dev/reference/events/message/channel_join",
+    "https://docs.slack.dev/apis/events-api/#callback-field"
+  ],
+  "token": "made-up-verification-token",
+  "team_id": "T123ABC456",
+  "context_team_id": "T123ABC456",
+  "context_enterprise_id": null,
+  "api_app_id": "A123ABC456",
+  "event": {
+    "type": "message",
+    "subtype": "channel_join",
+    "ts": "1766700011.000011",
+    "user": "U2147483828",
+    "text": "<@U2147483828> has joined the channel",
+    "inviter": "U123ABC456",
+    "channel": "C123ABC456",
+    "event_ts": "1766700011.000011",
+    "channel_type": "channel"
+  },
+  "type": "event_callback",
+  "event_id": "Ev123ABC011",
+  "event_time": 1766700011,
+  "authorizations": [
+    {
+      "enterprise_id": null,
+      "team_id": "T123ABC456",
+      "user_id": "U0LAN0Z89",
+      "is_bot": true,
+      "is_enterprise_install": false
+    }
+  ],
+  "is_ext_shared_channel": false,
+  "event_context": "EC123ABC011"
+}

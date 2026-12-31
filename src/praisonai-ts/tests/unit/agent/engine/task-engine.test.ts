@@ -6,6 +6,7 @@
  */
 process.env.PRAISONAI_PARITY_SILENT = '1';
 
+import { decisionFrom } from '../../../../src/agent/team-runner';
 import { Task } from '../../../../src/agent/types';
 import {
     MAX_RETRY_DELAY_SECONDS,
@@ -54,6 +55,14 @@ describe('engine/task-retry: retryDelay, skipOnFailure, rerun', () => {
     it('caps the backoff at the Python five-minute ceiling', () => {
         const t = new Task({ description: 'd', retryDelay: 10 });
         expect(retryDelaySeconds(t, 30)).toBe(MAX_RETRY_DELAY_SECONDS);
+    });
+
+    it('maxRetryDelay changes the ceiling, also for the tasks of a loop', () => {
+        const t = new Task({ description: 'd', retryDelay: 10, maxRetryDelay: 25, loopOver: 'rows' });
+        expect([0, 1, 2, 30].map((attempt) => retryDelaySeconds(t, attempt))).toEqual([10, 20, 25, 25]);
+        const [first] = loopTaskConfigs(t, { rows: ['a'] });
+        expect(new Task(first).maxRetryDelay).toBe(25);
+        expect(new Task({ description: 'd' }).maxRetryDelay).toBe(MAX_RETRY_DELAY_SECONDS);
     });
 
     it('sleepSeconds schedules the computed wait and skips a zero one', async () => {
@@ -465,6 +474,11 @@ describe('engine/task-output: outputPydantic, outputConfig', () => {
     it('cleanJsonOutput strips a markdown fence', () => {
         expect(cleanJsonOutput('```json\n{"a":1}\n```')).toBe('{"a":1}');
         expect(cleanJsonOutput('{"a":1}')).toBe('{"a":1}');
+    });
+
+    it('reads the decision of a task when a sentence stands before the JSON', () => {
+        expect(decisionFrom('My answer:\n```json\n{"decision":"Approve"}\n```')).toBe('approve');
+        expect(decisionFrom(' Approve ')).toBe('approve');
     });
 
     it('resolveOutputConfig reads a string as a file and an object field by field', () => {

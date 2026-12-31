@@ -16,13 +16,14 @@ import {
   ifThen, whenValue,
   Loop, Repeat,
 } from '../../../src/workflows';
+import { Task as TeamTask } from '../../../src/agent/types';
+import { processorTime, sleep, together } from '../../helpers/wait';
 
 const step = (name: string, fn: (input: any, ctx: any) => any, extra: Partial<ConstructorParameters<typeof Task>[0]> = {}) =>
   new Task({ name, execute: fn, ...extra });
 
 const echo = (name: string, out?: any) => step(name, async (input) => out === undefined ? input : out);
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 describe('pattern constructors mirror the Python dataclasses', () => {
   it('If(condition, thenSteps, elseSteps=null) defaults elseSteps to []', () => {
@@ -85,6 +86,14 @@ describe('pattern constructors mirror the Python dataclasses', () => {
 });
 
 describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
+  it.each([
+    ['value === null', null, true], ['value === null', 'null', false], ['value === null', '', false], ['value !== null', undefined, true],
+    ["value === ''", '', true], ["value === ''", undefined, false], ["value !== ''", null, true], ['value == null', 'null', true], ["value == ''", undefined, true],
+  ])('%s with %j is %s', (condition, value, expected) => {
+    expect(evaluateWorkflowCondition(condition, { value })).toBe(expected);
+    expect(evaluateWorkflowCondition(condition.replace('value', '{{value}}'), { value })).toBe(expected);
+  });
+
   it('numeric comparison with {{var}}', () => {
     expect(evaluateWorkflowCondition('{{score}} > 80', { score: 90 })).toBe(true);
     expect(evaluateWorkflowCondition('{{score}} > 80', { score: 70 })).toBe(false);
@@ -113,6 +122,83 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
     expect(evaluateWorkflowCondition('{{previous_output}} contains done', {}, 'pending')).toBe(false);
   });
 
+  const values = { score: 80, text: '80', kind: 'bug', plan: 'pro', limit: 50, on_sale: true, off_sale: 'off', none: '', user: { age: 20 }, day: '2026-02-01', says: 'yes and x == 1' };
+  it.each<[string, boolean]>([
+    // Without braces: a name is a variable.
+    ['score == 80', true], ['score > 90', false], ['80 <= score', true], ['score > limit', true], ['user.age >= 18', true],
+    ['kind == bug', true], ['kind != bug', false], ['"bug" == kind', true], ['says contains yes', true], ['yes in says', true],
+    ["plan in ['pro', 'team']", true], ['on_sale', true], ['on_sale == true', true], ['off_sale', false], ['missing', false],
+    ['off', false], ['no', false], ['0', false], ['true', true], ['on', true], ['day >= 2026-01-15', true],
+    ['missing == null', true], ['kind == null', false], ['missing != bug', true], ['missing > 1', false],
+    // Quotes around a text do not count, and `===` compares the type too.
+    ['kind == "bug"', true], ['{{kind}} == "bug"', true], ["{{kind}} != 'bug'", false], ['"{{kind}}" == "bug"', true], ['{{says}} contains "yes"', true],
+    ['{{text}} == 80', true], ['text === 80', false], ['{{score}} === 80', true], ['{{none}} == ""', true],
+    // With braces: other words are text, and a value is never read as an operator.
+    ['bug == {{kind}}', true], ['{{kind}} == kind', false], ['{{says}}', true], ['{{off_sale}}', false], ['{{missing}} != bug', false],
+    ['{{says}} == yes and x == 1', true], ['{{day}} > a', false],
+    // `not contains`, `does not contain` and `not in` are one operator each.
+    ['kind not contains bug', false], ['kind not contains yes', true], ['{{kind}} not contains yes', true], ['{{kind}} NOT Contains BUG', false],
+    ['kind does not contain bug', false], ['{{kind}} does not contain yes', true], ['bug not in kind', false], ['yes not in kind', true],
+    ['yes not in {{kind}}', true], ['yes not in {{says}}', false], ["plan not in ['pro', 'team']", false], ["plan not in ['free']", true],
+    ['{{kind}} not contains "not in"', true], ['{{kind}} contains "not contains"', false], ['missing not contains x', true], ['{{missing}} not contains x', false],
+  ])('%s is %s', (condition, expected) => {
+    expect(evaluateWorkflowCondition(condition, values)).toBe(expected);
+    expect(new TeamTask({ description: 'd', when: condition }).evaluateWhen(values)).toBe(expected);
+  });
+
+  it('reads the fields of the last answer', async () => {
+    for (const condition of ['{{previous_output.score}} > 80', 'previous_output.score > 80']) {
+      const flow = new AgentFlow({ name: 'fields', steps: [() => ({ score: 90 }), when(condition, [echo('a', 'A')], [echo('b', 'B')])] });
+      expect((await flow.run('x')).output).toBe('A');
+    }
+    expect(evaluateWorkflowCondition('{{previous_output.length}} == 4', {}, 'text')).toBe(true);
+  });
+
+  it('finds the words of an operator in a value or in other words, not as an operator', () => {
+    expect(evaluateWorkflowCondition('{{a}} contains x', { a: 'x is not in y' })).toBe(true);
+    expect(evaluateWorkflowCondition('{{a}} not contains z', { a: 'x is not in y' })).toBe(true);
+    expect(evaluateWorkflowCondition('nothing contains x', { nothing: 'x' })).toBe(true);
+    expect(evaluateWorkflowCondition('nothing contains x', { nothing: 'y' })).toBe(false);
+  });
+
+  it('is quick with a long row of digits', async () => {
+    expect(await processorTime(() => {
+      expect(evaluateWorkflowCondition('{{text}} == 1', { text: `${'1'.repeat(100_000)}x` })).toBe(false);
+    })).toBeLessThan(5000);
+  });
+
+  it('says that two comparisons in one condition cannot be read', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (const condition of ['score > 10 and kind == bug', '{{score}} > 10 && {{kind}} == bug']) expect(evaluateWorkflowCondition(condition, values)).toBe(false);
+    expect(warn.mock.calls.filter(([line]) => String(line).includes('one comparison only'))).toHaveLength(2);
+    warn.mockRestore();
+  });
+
+  it.each([
+    'not {{flag}}', '!{{flag}}', '{{off}} and {{flag}}', '{{off}} or {{flag}}', '{{flag}} && {{flag}}', '{{score}} is not {{off}}', '({{flag}})',
+    '{{score}} > 80 and {{flag}}', '{{score}} > 80 and flag', '({{score}} > 80)', '({{score}} > 80) or {{off}}', 'not {{score}} < 80', '!({{kind}} == x)',
+    '{{kind}} != x and {{off}}', '{{kind}} != "x" && !{{flag}}', '{{off}} and {{kind}} != x', '{{kind}} == bug or {{off}}', '{{kind}} is not contains a', '{{kind}} is not in a',
+    'flag and off', '!off', '(flag)', 'score > 80 and flag', 'kind != x and off', 'off and kind != x', 'not kind != bug', '(kind != x)',
+  ])('says that %s cannot be read, and takes it as false', (condition) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(evaluateWorkflowCondition(condition, { flag: true, off: false, score: 90, kind: 'bug' })).toBe(false);
+    expect(warn.mock.calls.flat().join()).toContain(`'${condition}' cannot be read`);
+    warn.mockRestore();
+  });
+
+  it.each([
+    ['{{title}} == rock and roll', true], ['title == rock and roll', true], ['{{title}} contains and roll', true], ['rock and roll in {{title}}', true],
+    ['{{title}} == "rock and {{part}}"', true], ['"{{first}} and {{part}}" in {{title}}', true], ['{{state}} == not found', true], ['state != not found', false],
+    ['{{note}} contains (draft)', true], [':( in {{note}}', true], ['(draft) in {{note}}', true], ['{{first}} {{part}}', true], ['{{plan or not}} == a', true],
+    ['plan or not == a', true], ['plan or not', true], ['"{{title}}"', true], ['{{nothing}}{{first}}', true],
+  ])('reads words such as `and` in a text or a name: %s is %s', (condition, expected) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const values = { title: 'rock and roll', part: 'roll', first: 'rock', state: 'not found', note: 'a (draft) :(', 'plan or not': 'a' };
+    expect(evaluateWorkflowCondition(condition, values)).toBe(expected);
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it('substituteWorkflowVariables resolves nested paths and leaves unknowns intact', () => {
     expect(substituteWorkflowVariables('{{item.title}}/{{n}}', { item: { title: 'T' }, n: 2 })).toBe('T/2');
     expect(substituteWorkflowVariables('{{previous_output}}|{{input}}', {}, 'prev', 'in')).toBe('prev|in');
@@ -121,6 +207,14 @@ describe('evaluateWorkflowCondition (port of conditions/evaluator.py)', () => {
 });
 
 describe('AgentFlow.run with If', () => {
+  it('reads a condition without braces as a step does', async () => {
+    const flow = new AgentFlow({
+      name: 'bare', variables: { score: 80 },
+      steps: [echo('draft', 'fine'), when('score == 80', [echo('a', 'A')], [echo('b', 'B')]), when('result == A', [echo('c', 'C')], [echo('d', 'D')])],
+    });
+    expect((await flow.run('x')).output).toBe('C');
+  });
+
   it('takes the then branch when the condition holds and the else branch otherwise', async () => {
     const build = (score: number) => new AgentFlow({
       name: 'if',
@@ -209,7 +303,7 @@ describe('AgentFlow.run with Parallel', () => {
   const failing = (name: string, onError: 'fail' | 'skip' = 'fail') =>
     step(name, async () => { throw new Error(`${name} boom`); }, { onError, maxRetries: 0 });
 
-  it('partial_ok keeps going with null for a branch that failed with onError=skip', async () => {
+  it('partial_ok keeps going without the text of a branch that failed with onError=skip', async () => {
     const flow = new AgentFlow({
       name: 'partial',
       steps: [
@@ -218,9 +312,22 @@ describe('AgentFlow.run with Parallel', () => {
       ],
     });
     const { output, results } = await flow.run('x');
-    expect(output).toBe('A\n---\nnull\n---\nC|["A",null,"C"]');
+    expect(output).toBe('A\n---\nC|["A",null,"C"]');
     expect(results.map(r => r.stepName)).toEqual(['a', 'b', 'c', 'after']);
     expect(results[1].status).toBe('skipped');
+  });
+
+  it('partial_ok goes on without the agents that failed, unless no branch has an answer', async () => {
+    const agent = (name: string, text?: string) => ({
+      name, chat: async () => { if (!text) throw new Error(`${name} is overloaded`); return text; },
+    });
+    const run = async (...branches: any[]) => (await new AgentFlow({
+      steps: [new Parallel(branches), step('after', async (input) => `after ${input}`)],
+    }).run('x'));
+    const { output, results } = await run(agent('a'), agent('b', 'B'));
+    expect(output).toBe('after B');
+    expect(results.map(({ status }) => status)).toEqual(['failed', 'completed', 'completed']);
+    expect((await run(agent('a'), new Route({ default: [agent('c')] }))).output).toBeUndefined();
   });
 
   it('partial_ok still halts the enclosing workflow when a branch step asked to stop (onError=fail)', async () => {
@@ -254,7 +361,7 @@ describe('AgentFlow.run with Parallel', () => {
       name: 'fail-fast-control',
       steps: [new Parallel([echo('a', 'A'), failing('b', 'skip'), echo('c', 'C')], 1, 'partial_ok')],
     }).run('x');
-    expect(ok.output).toBe('A\n---\nnull\n---\nC');
+    expect(ok.output).toBe('A\n---\nC');
   });
 
   it('fail_fast stops scheduling branches after the failure (maxWorkers=1)', async () => {
@@ -294,12 +401,15 @@ describe('AgentFlow.run with Parallel', () => {
   });
 
   it('maxWorkers caps concurrency; null means min(DEFAULT_MAX_PARALLEL_WORKERS, n)', async () => {
-    const measure = async (maxWorkers: number | null, n = 6) => {
+    // The first `expected` branches wait for each other, so a lower peak never ends.
+    const measure = async (maxWorkers: number | null, expected: number, n = 6) => {
       let active = 0;
       let peak = 0;
+      const all = together(expected);
       const branch = (i: number) => step(`b${i}`, async () => {
         active++;
         peak = Math.max(peak, active);
+        await all();
         await sleep(15);
         active--;
         return i;
@@ -308,9 +418,9 @@ describe('AgentFlow.run with Parallel', () => {
       await new AgentFlow({ name: 'cap', steps: [new Parallel(branches, maxWorkers)] }).run('x');
       return peak;
     };
-    expect(await measure(2)).toBe(2);
-    expect(await measure(6)).toBe(6);
-    expect(await measure(null)).toBe(DEFAULT_MAX_PARALLEL_WORKERS);
+    expect(await measure(2, 2)).toBe(2);
+    expect(await measure(6, 6)).toBe(6);
+    expect(await measure(null, DEFAULT_MAX_PARALLEL_WORKERS)).toBe(DEFAULT_MAX_PARALLEL_WORKERS);
   });
 
   it('branches that throw outside a Task (plain functions) count as failures too', async () => {
@@ -459,7 +569,8 @@ describe('AgentFlow.run with Loop and Repeat (nested through the same executor)'
   it('Loop with parallel=true respects maxWorkers', async () => {
     let active = 0;
     let peak = 0;
-    const body = step('slow', async (item: number) => { active++; peak = Math.max(peak, active); await sleep(10); active--; return item; });
+    const both = together(2);
+    const body = step('slow', async (item: number) => { active++; peak = Math.max(peak, active); await both(); await sleep(10); active--; return item; });
     await new AgentFlow({ name: 'ploop', variables: { items: [1, 2, 3, 4] }, steps: [new Loop(body, { over: 'items', parallel: true, maxWorkers: 2 })] }).run('x');
     expect(peak).toBe(2);
     peak = 0;

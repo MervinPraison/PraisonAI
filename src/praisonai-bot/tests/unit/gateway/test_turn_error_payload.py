@@ -52,6 +52,13 @@ def test_timeout_is_transient():
     assert _turn_error_payload(asyncio.TimeoutError())["code"] == "transient"
 
 
+def test_a_stopped_turn_is_not_retryable():
+    """Its tools may have run, so a client must not send it again by itself."""
+    for reason, code in (("timeout", "timeout"), ("user", "cancelled")):
+        err = _turn_error_payload(InterruptedError(f"OpenAI request cancelled: {reason}"))
+        assert (err["code"], err["retryable"]) == (code, False)
+
+
 def test_retry_after_is_not_capped():
     class _LongResp:
         headers = {"retry-after": "3600"}

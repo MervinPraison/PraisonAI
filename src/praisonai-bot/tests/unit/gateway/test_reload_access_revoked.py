@@ -75,6 +75,30 @@ def test_newly_blocklisted_user_run_is_stopped():
     assert runs["alice"].reasons == ["access_revoked"]
 
 
+@pytest.mark.parametrize("entry, stopped", [("telegram:42", 1), ("@Alice", 1), ("@bob", 0)])
+def test_blocklist_entries_in_other_forms_stop_runs(entry, stopped):
+    from praisonai_bot.bots._protocol_mixin import MessageHookMixin
+
+    class _Bot(MessageHookMixin):
+        platform = "telegram"
+        config = SimpleNamespace(metadata={})
+
+    gw, runs = _gateway_with_runs("42")
+    bot = _Bot()
+    bot._session, bot._pairing_store = gw._channel_bots["tg"]._session, _Pairings()
+    gw._channel_bots["tg"] = bot
+    sender = SimpleNamespace(user_id="42", username="alice")
+    bot.fire_message_received(SimpleNamespace(sender=sender, content="hi"))
+    assert gw._stop_revoked_runs(_cfg(), _cfg(blocklist=[entry])) == stopped
+    assert runs["42"].reasons == ["access_revoked"] * stopped
+
+
+def test_an_allow_list_entry_written_with_its_platform_keeps_the_run():
+    gw, _ = _gateway_with_runs("42")
+    old, new = _cfg(allowed_users=["42"]), _cfg(allowed_users=["telegram:42"])
+    assert gw._stop_revoked_runs(old, new) == gw._stop_revoked_runs(new, old) == 0
+
+
 def test_reordered_or_rewritten_lists_do_not_stop_runs():
     gw, runs = _gateway_with_runs("alice", "bob")
     old = _cfg(allowed_users=["alice", "bob"], blocklist=["eve"])
@@ -188,6 +212,18 @@ def test_whatsapp_web_keeps_runs_in_the_accounts_own_chat_only():
     assert gw._stop_revoked_runs(_cfg(**same, respond_to_all=True), _cfg(**same)) == 1
     assert runs[own].reasons == []
     assert gw._stop_revoked_runs(_cfg(**same), _cfg(**same, blocklist=["15557777"])) == 2
+
+
+def test_whatsapp_web_stops_the_accounts_own_message_with_its_chat():
+    own, friend = "15557777@s.whatsapp.net", "15558888@s.whatsapp.net"
+    gw, runs = _gateway_with_runs("to a friend")
+    bot, run = gw._channel_bots["tg"], runs["to a friend"]
+    bot._session._run_origins[id(run)] = (run, own, friend)
+    bot._own_messages = {(own, friend): friend}
+    owner = {"platform": "whatsapp", "mode": "web", "owner_user_id": "15557777", "respond_to_all": True}
+    both, one = [friend, "g1@g.us"], ["g1@g.us"]
+    assert gw._stop_revoked_runs(_cfg(**owner, allowed_channels=both), _cfg(**owner, allowed_channels=both)) == 0
+    assert gw._stop_revoked_runs(_cfg(**owner, allowed_channels=both), _cfg(**owner, allowed_channels=one)) == 1
 
 
 def test_whatsapp_web_pairings_are_looked_up_by_number():
@@ -335,10 +371,14 @@ def test_signal_ids_are_compared_by_their_digits():
     assert runs["+1666"].reasons == ["access_revoked"]
 
 
-def test_signal_user_list_takes_precedence_over_allow():
+@pytest.mark.parametrize("policy, stopped", [
+    ({}, 1), ({"unknown_user_policy": "deny"}, 1), ({"unknown_user_policy": "pair"}, 1),
+    ({"unknown_user_policy": "allow"}, 0),
+])
+def test_signal_user_list_restricts_unless_allow_is_written(policy, stopped):
     gw, _ = _gateway_with_runs("+1555")
-    new = _cfg(platform="signal", allowed_users=["+1666"], unknown_user_policy="allow")
-    assert gw._stop_revoked_runs(_signal(), new) == 1
+    new = _cfg(platform="signal", allowed_users=["+1666"], **policy)
+    assert gw._stop_revoked_runs(_signal(), new) == stopped
 
 
 class _LinkedIdentity:
@@ -539,3 +579,124 @@ def test_missing_channel_bot_is_ignored():
     assert gw._stop_revoked_runs(
         _cfg(allowed_users=["alice"]), _cfg(allowed_users=["bob"])
     ) == 0
+
+
+class _SlowFirstTurn:
+    """Its first turn runs until released; ``prompts`` holds every turn that ran."""
+
+    name = "a"
+
+    def __init__(self):
+        self.chat_history, self.prompts = [], []
+        self.started, self.release = threading.Event(), threading.Event()
+
+    def chat(self, prompt, **kwargs):
+        self.prompts.append(prompt)
+        if len(self.prompts) == 1:
+            self.started.set()
+            self.release.wait(10)
+        return f"re: {prompt}"
+
+
+def _one_run_slot():
+    from praisonai_bot.bots._admission import AdmissionGate
+    from praisonaiagents.gateway import ConcurrencyLimitPolicy
+
+    return AdmissionGate(ConcurrencyLimitPolicy(max_concurrent_runs=1, queue_depth=5))
+
+
+@pytest.mark.parametrize("first", ["alice", "bob"])
+@pytest.mark.parametrize("gate", [lambda: None, _one_run_slot])
+def test_waiting_messages_of_a_removed_user_are_dropped(gate, first):
+    gw = WebSocketGateway()
+    session = BotSessionManager(platform="telegram", admission_gate=gate())
+    gw._channel_bots["tg"] = SimpleNamespace(_session=session, _pairing_store=_Pairings())
+    agent = _SlowFirstTurn()
+
+    async def _run():
+        turns = [asyncio.create_task(session.chat(agent, first, "first"))]
+        try:
+            assert await asyncio.to_thread(agent.started.wait, 10)
+            for user, text in (("alice", "a1"), ("bob", "b1"), ("alice", "a2"), ("bob", "b2")):
+                turns.append(asyncio.create_task(session.chat(agent, user, text)))
+            await asyncio.sleep(0.1)
+            assert agent.prompts == ["first"]
+            gw._stop_revoked_runs(
+                _cfg(allowed_users=["alice", "bob"]), _cfg(allowed_users=["bob"])
+            )
+        finally:
+            agent.release.set()
+        return await asyncio.wait_for(asyncio.gather(*turns, return_exceptions=True), 10)
+
+    answers = asyncio.run(_run())
+    assert [type(answers[1]), type(answers[3])] == [InterruptedError] * 2
+    assert [answers[2], answers[4]] == ["re: b1", "re: b2"]
+    assert agent.prompts == ["first", "b1", "b2"]
+    # Nothing stays locked, and a reload that admits the user again ends the check.
+    gw._stop_revoked_runs(_cfg(allowed_users=["bob"]), _cfg(allowed_users=["alice", "bob"]))
+    assert asyncio.run(asyncio.wait_for(session.chat(agent, "alice", "back"), 10)) == "re: back"
+
+
+def test_a_message_held_in_the_debounce_window_is_dropped():
+    from praisonai_bot.bots._debounce import InboundDebouncer
+
+    gw = WebSocketGateway()
+    session = BotSessionManager(platform="telegram")
+    gw._channel_bots["tg"] = SimpleNamespace(_session=session, _pairing_store=_Pairings())
+    agent, debouncer = _SlowFirstTurn(), InboundDebouncer(debounce_ms=60_000)
+    agent.release.set()
+
+    async def _handle(user):
+        batch = await debouncer.debounce(user, f"from {user}")
+        return await session.chat(agent, user, batch.final)
+
+    async def _run():
+        turns = [asyncio.create_task(_handle(user)) for user in ("alice", "bob")]
+        await asyncio.sleep(0)
+        assert debouncer.pending_count == 2
+        gw._stop_revoked_runs(
+            _cfg(allowed_users=["alice", "bob"]), _cfg(allowed_users=["bob"])
+        )
+        debouncer.cancel_all()  # as the bot's stop() does
+        return await asyncio.gather(*turns, return_exceptions=True)
+
+    alice, bob = asyncio.run(_run())
+    assert isinstance(alice, InterruptedError) and bob == "re: from bob"
+    assert agent.prompts == ["from bob"]
+
+
+def test_signal_sends_no_answer_to_a_waiting_message_of_a_removed_user():
+    from praisonai_bot.bots._failure import failure_reply_text
+    from praisonai_bot.bots.signal import SignalBot
+
+    gw, agent, sent = WebSocketGateway(), _SlowFirstTurn(), []
+    gw._channel_bots["tg"] = bot = SignalBot(agent=agent)
+
+    async def _send(chat_id, text, **kwargs):
+        sent.append((chat_id, text))
+
+    bot.send_message = _send
+
+    async def _run():
+        def handle(source, text):
+            envelope = {
+                "source": source, "timestamp": len(text), "dataMessage": {"message": text},
+            }
+            return asyncio.create_task(bot._handle_envelope(envelope))
+
+        turns = [handle("+1666", "first")]
+        try:
+            assert await asyncio.to_thread(agent.started.wait, 10)
+            turns += [handle("+1555", "waiting"), handle("+1666", "second")]
+            await asyncio.sleep(0.1)
+            gw._stop_revoked_runs(_signal("+1555", "+1666"), _signal("+1666"))
+        finally:
+            agent.release.set()
+        await asyncio.wait_for(asyncio.gather(*turns), 10)
+
+    asyncio.run(_run())
+    assert agent.prompts == ["first", "second"]
+    assert sorted(sent) == sorted([
+        ("+1666", "re: first"), ("+1666", "re: second"),
+        ("+1555", failure_reply_text(InterruptedError())),
+    ])

@@ -195,7 +195,7 @@ def build_review_page(
                             value=effort,
                             name="effort",
                         ),
-                        ui.text_input("Model (blank = default)", value=model, placeholder="gpt-4o-mini or ollama/qwen3.5:9b", name="model"),
+                        ui.text_input("Model (blank = default)", value=model, placeholder="gpt-6-luna or ollama/qwen3.5:9b", name="model"),
                     ]
                 )
             ],
@@ -382,7 +382,7 @@ def build_steward_page(
                     "steward_once",
                     children=[
                         ui.text_input("PR Number", value=pr, placeholder="e.g. 6852", name="pr"),
-                        ui.text_input("Model (blank = default)", value=model, placeholder="gpt-4o-mini", name="model"),
+                        ui.text_input("Model (blank = default)", value=model, placeholder="gpt-6-luna", name="model"),
                         ui.checkbox_input(
                             "I confirm running one Steward cycle (may push fix commits; never merges or force-pushes)",
                             checked=False,
@@ -643,7 +643,7 @@ class OpenShipPlugin:
                 title="OpenShip",
                 description="Default model, review effort, circuit-breaker limit, and optional policy preview path.",
                 fields=(
-                    SettingsField(key="default_model", label="Default LLM model", default="", description="e.g. gpt-4o-mini or ollama/qwen3.5:9b"),
+                    SettingsField(key="default_model", label="Default LLM model", default="", description="e.g. gpt-6-luna or ollama/qwen3.5:9b"),
                     SettingsField(key="default_effort", label="Default review effort", type="select", default="high", options=("low", "medium", "high", "xhigh", "max")),
                     SettingsField(key="steward_max_attempts", label="Steward max attempts", type="number", default=3, description="Circuit-breaker cap per failing check or review thread"),
                     SettingsField(key="policy_path", label="Optional local policy preview path", default="", description="Repo-relative YAML path; blank reads origin/<base>:.praisonai/approvals.yml"),

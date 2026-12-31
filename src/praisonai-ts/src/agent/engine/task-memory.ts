@@ -13,6 +13,7 @@
  *   unless `failOnMemoryError` is set, in which case it is re-raised.
  */
 
+import { resolveMemory } from '../../memory/source';
 import type { Task } from '../types';
 
 /** The store shape both `Memory` and `Agent`'s memory satisfy. */
@@ -25,9 +26,8 @@ export interface TaskMemoryStore {
 export type MemoryFactory = (config: Record<string, unknown>) => TaskMemoryStore;
 
 function defaultMemoryFactory(config: Record<string, unknown>): TaskMemoryStore {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { Memory } = require('../../memory/memory') as { Memory: new (c: Record<string, unknown>) => TaskMemoryStore };
-    return new Memory(config);
+    const { store, source } = resolveMemory(config);
+    return (store ?? source) as TaskMemoryStore;
 }
 
 function isStore(value: unknown): value is TaskMemoryStore {
@@ -106,9 +106,8 @@ export async function buildMemoryContext(
     const store = initializeTaskMemory(task, factory);
     if (!store) return '';
     try {
-        const hits = await store.search(query, maxItems);
-        if (!hits || hits.length === 0) return '';
-        return hits.map((h) => h.entry.content).join('\n');
+        const { recallFor } = await import('../features/recall');
+        return await recallFor(store, query, maxItems, (text) => text);
     } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         task.nonFatalErrors.push(`memory operations: ${message}`);

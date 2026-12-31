@@ -221,6 +221,61 @@ class TestContextManager:
         assert len(truncated) < len(large_output)
         # Should have some indication of truncation (chars, portions, etc)
         assert "chars" in truncated or "truncated" in truncated.lower() or "..." in truncated
+
+    def test_truncate_tool_output_fits_mixed_and_tight_token_budgets(self):
+        """Truncated body (with marker) must fit heuristic budgets across scripts."""
+        from praisonaiagents.context.tokens import estimate_tokens_heuristic
+
+        class _NoopStore:
+            def store(self, tool_name, output, call_id=None):
+                return {}
+
+            def format_reference(self, metadata, truncated_preview):
+                return truncated_preview
+
+        manager = ContextManager(model="gpt-4o-mini")
+        cases = [
+            ("mixed", "中" * 400 + "a" * 800, 200),
+            ("cjk", "中" * 300, 100),
+            ("tight_ascii", "a" * 200, 15),
+            ("marker_boundary", "a" * 200, 12),
+            ("tiny_ascii", "a" * 200, 5),
+            ("zero", "a" * 200, 0),
+            ("negative", "中" * 20, -10),
+        ]
+        with patch("praisonaiagents.runtime.tool_output_store.get_tool_output_store", return_value=_NoopStore()):
+            for name, payload, budget in cases:
+                manager.set_tool_budget(name, budget)
+                truncated = manager.truncate_tool_output(name, payload)
+                assert estimate_tokens_heuristic(truncated) <= max(0, budget), (name, budget)
+                if budget <= 0:
+                    assert truncated == "", name
+
+    def test_truncate_tool_output_does_not_overlap_head_and_tail(self):
+        """Head and tail slices must stay disjoint on dense CJK payloads."""
+        from praisonaiagents.context.tokens import estimate_tokens_heuristic
+
+        class _NoopStore:
+            def store(self, tool_name, output, call_id=None):
+                return {}
+
+            def format_reference(self, metadata, truncated_preview):
+                return truncated_preview
+
+        manager = ContextManager(model="gpt-4o-mini")
+        manager.set_tool_budget("cjk_tool", 100)
+        payload = "".join(chr(0x4E00 + i) for i in range(250))
+
+        with patch("praisonaiagents.runtime.tool_output_store.get_tool_output_store", return_value=_NoopStore()):
+            truncated = manager.truncate_tool_output("cjk_tool", payload)
+
+        marker = f"\n...[{len(payload):,} chars, showing first/last portions]...\n"
+        assert marker in truncated
+        head, tail = truncated.split(marker, 1)
+        assert len(head) + len(tail) < len(payload)
+        assert payload.startswith(head)
+        assert payload.endswith(tail)
+        assert estimate_tokens_heuristic(truncated) <= 100
     
     def test_optimization_history(self):
         """Test optimization history tracking."""
@@ -624,3 +679,35 @@ class TestSnapshotHookData:
         )
         
         assert hook1.message_hash != hook2.message_hash
+
+
+def test_store_output_even_without_space_for_preview():
+    manager = ContextManager(model="gpt-4o-mini")
+    with patch("praisonaiagents.runtime.tool_output_store.get_tool_output_store") as factory:
+        for budget in (0, -1):
+            manager.set_tool_budget("log", budget)
+            assert manager.truncate_tool_output("log", "payload", tool_call_id="id") == ""
+        assert factory.return_value.store.call_count == 2
+        factory.return_value.store.assert_called_with("log", "payload", call_id="id")
+        factory.return_value.format_reference.assert_not_called()
+
+
+def test_final_budget_includes_reference_and_survives_storage_failure():
+    from praisonaiagents.context.tokens import estimate_tokens_heuristic
+
+    manager = ContextManager(model="gpt-4o-mini")
+    with patch("praisonaiagents.runtime.tool_output_store.get_tool_output_store") as factory:
+        store = factory.return_value
+        store.store.return_value = {"path": "/tmp/log"}
+        store.format_reference.side_effect = lambda meta, text: text + " [stored at /tmp/log]"
+        manager.set_tool_budget("log", 60)
+        result = manager.truncate_tool_output("log", "中" * 500)
+        assert "/tmp/log" in result and estimate_tokens_heuristic(result) <= 60
+        manager.set_tool_budget("log", 3)
+        for failure in (None, OSError("offline")):
+            store.store.side_effect = failure
+            result = manager.truncate_tool_output("log", "a" * 500)
+            assert "..." in result and estimate_tokens_heuristic(result) <= 3
+        store.store.side_effect = None
+        store.store.return_value = {}
+        assert "..." in manager.truncate_tool_output("log", "a" * 500)

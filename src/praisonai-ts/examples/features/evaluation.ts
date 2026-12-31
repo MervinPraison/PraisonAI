@@ -1,16 +1,16 @@
 /**
  * Evaluation Example - Testing agent accuracy and performance
  * 
- * Run: npx ts-node examples/features/evaluation.ts
+ * Run: npx tsx examples/features/evaluation.ts
  */
 
-import { Agent, accuracyEval, performanceEval } from '../../src';
+import { Agent, accuracyEval, performanceEval } from 'praisonai';
 
 async function main() {
   // Create an agent to evaluate
   const agent = new Agent({
     instructions: "You are a math tutor. Answer math questions accurately.",
-    llm: "gpt-4o-mini",
+    llm: "gpt-6-luna",
     verbose: false
   });
 

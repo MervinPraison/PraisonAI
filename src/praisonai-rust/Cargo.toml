@@ -7,16 +7,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
 authors = ["MervinPraison"]
 repository = "https://github.com/MervinPraison/PraisonAI"
 homepage = "https://docs.praison.ai"
-description = "High-performance, agentic AI framework for Rust"
-keywords = ["ai", "agents", "llm", "openai", "anthropic"]
-categories = ["api-bindings", "asynchronous"]
 
 [workspace.dependencies]
 # Core async runtime
@@ -45,7 +42,6 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "stream",
     "multipart",
-    "charset",
     "http2",
     "macos-system-configuration",
     "rustls-tls-native-roots",
@@ -58,10 +54,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # UUID for session/agent IDs
 uuid = { version = "1", features = ["v4"] }
-
-# Optional: TUI
-ratatui = "0.29"
-crossterm = "0.28"
 
 # Optional: MCP support
 # rmcp = { version = "0.12", optional = true }

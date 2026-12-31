@@ -586,7 +586,8 @@ def _load_yaml_steps_as_todos(agent_file: str, sticky: StickyComment) -> None:
     except ImportError:
         return
     try:
-        with open(agent_file) as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(agent_file) as f:
             cfg = yaml.safe_load(f)
     except Exception:
         return

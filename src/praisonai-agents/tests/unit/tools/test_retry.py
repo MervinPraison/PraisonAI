@@ -1,4 +1,6 @@
 """Unit tests for tools/retry.py"""
+import pytest
+
 from praisonaiagents.tools.retry import (
     RetryPolicy,
     FallbackChain,
@@ -217,3 +219,75 @@ class TestToolExecutionConfig:
         assert config.retry_policy.max_attempts == 3
         assert config.fallback_chain is None
         assert config.timeout_ms is None
+
+
+class TestRetryPolicyFromDict:
+    """``tool_config={"retry_policy": {...}}`` builds a RetryPolicy."""
+
+    def test_agent_tool_config_dict(self):
+        from praisonaiagents import Agent
+
+        agent = Agent(name="a", tool_config={
+            "retry_policy": {"max_attempts": 5, "initial_delay_ms": 10, "retry_on": ["timeout"]},
+        })
+        try:
+            assert agent._effective_tool_retry_policy("any_tool") == RetryPolicy(
+                max_attempts=5, initial_delay_ms=10, retry_on={"timeout"})
+        finally:
+            agent.close()
+
+    def test_defaults_single_error_name_and_input_kept(self):
+        data = {"retry_on": "timeout"}
+        assert RetryPolicy.from_dict(data).retry_on == {"timeout"}
+        assert data == {"retry_on": "timeout"}
+        assert RetryPolicy.from_dict({}) == RetryPolicy()
+
+    def test_mistakes_are_reported(self):
+        with pytest.raises(ValueError, match="max_attempts"):
+            RetryPolicy.from_dict({"max_attempts": 0})
+
+    @staticmethod
+    def _build(place, policy):
+        """The policy that ``place`` keeps when it is given ``policy``."""
+        from praisonaiagents import Agent, tool
+        from praisonaiagents.config.feature_configs import ToolConfig
+        from praisonaiagents.tools.registry import get_registry
+
+        name = "policy_test_look_up"  # used by no other tool, so the registry is left as it was
+        if place == "ToolConfig":
+            return ToolConfig(retry_policy=policy).retry_policy
+        if place == "ToolConfig.from_dict":
+            return ToolConfig.from_dict({"retry_policy": policy}).retry_policy
+        if place == "Agent":
+            agent = Agent(name="a", tool_config={"retry_policy": policy})
+        else:
+            @tool(retry_policy=policy)
+            def policy_test_look_up(topic: str) -> str:
+                """Look up."""
+                return topic
+            get_registry().unregister(name)  # the agent is given the tool itself
+            agent = Agent(name="a", tools=[policy_test_look_up])
+        try:
+            return agent._effective_tool_retry_policy(name)
+        finally:
+            agent.close()
+
+    @pytest.mark.parametrize("place", ["ToolConfig", "ToolConfig.from_dict", "Agent", "@tool"])
+    def test_every_place_takes_a_dict_and_reports_a_wrong_key(self, place):
+        assert self._build(place, {"max_attempts": 5, "retry_on": ["timeout"]}) == RetryPolicy(
+            max_attempts=5, retry_on={"timeout"})
+        policy = RetryPolicy(max_attempts=4)
+        assert self._build(place, policy) is policy
+        with pytest.raises(TypeError, match=r"Unknown keys for retry_policy: \['delay'\].*initial_delay_ms"):
+            self._build(place, {"delay": 2})
+
+
+def test_tool_config_retry_policy_survives_a_json_roundtrip():
+    import json
+
+    from praisonaiagents.config.feature_configs import ToolConfig
+
+    config = ToolConfig(retry_policy={"max_attempts": 5, "retry_on": ["timeout", "rate_limit"]})
+    exported = json.loads(json.dumps(config.to_dict()))
+    assert exported["retry_policy"]["retry_on"] == ["rate_limit", "timeout"]
+    assert ToolConfig.from_dict(exported).retry_policy == config.retry_policy

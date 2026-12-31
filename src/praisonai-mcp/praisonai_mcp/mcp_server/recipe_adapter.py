@@ -218,7 +218,8 @@ class RecipeMCPAdapter:
         """Load YAML file."""
         try:
             import yaml
-            with open(path, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(path) as f:
                 return yaml.safe_load(f)
         except Exception as e:
             logger.warning(f"Failed to load YAML file {path}: {e}")
@@ -464,9 +465,11 @@ class RecipeMCPAdapter:
         """Execute the recipe."""
         try:
             from praisonai_mcp._wrapper_bridge import wrapper_callable
+            from .server import call_sync
             recipe_run = wrapper_callable("praisonai.recipe.core", "run")
-            
-            result = recipe_run(
+
+            result = await call_sync(
+                recipe_run,
                 name=self.recipe_name,
                 input=input or {},
                 config=config,
@@ -497,7 +500,8 @@ class RecipeMCPAdapter:
                 if asyncio.iscoroutinefunction(tool):
                     result = await tool(**arguments)
                 else:
-                    result = tool(**arguments)
+                    from .server import call_sync
+                    result = await call_sync(tool, **arguments)
                 return {"result": result, "status": "success"}
             
             return {"error": f"Tool not found: {tool_name}", "status": "failed"}

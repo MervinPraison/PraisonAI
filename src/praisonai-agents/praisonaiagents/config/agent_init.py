@@ -484,6 +484,8 @@ def resolve_agent_knowledge(knowledge: Any, user_retrieval_config: Any
                 retrieval_config.setdefault('embedder_provider', _knowledge_config.embedder)
             if _knowledge_config.embedder_config:
                 retrieval_config.setdefault('embedder_config', _knowledge_config.embedder_config)
+            if _knowledge_config.agent_id:
+                retrieval_config['agent_id'] = _knowledge_config.agent_id
             # `config=` is an escape hatch for keys the dataclass does not
             # model. It now overrides the resolved values instead of
             # replacing the whole dict, which silently reset retrieval_k.
@@ -597,14 +599,14 @@ def resolve_agent_guardrails(guardrails: Any, guardrail: Any, max_guardrail_retr
     # enforcement path wired up, so accepting it silently would run with zero
     # enforcement — a "safe by default" violation. Checked before resolution
     # so the clear message wins over the generic resolver's error. Direct
-    # users to the working `Agent(policy=PolicyEngine(...))` param.
+    # users to the working `agent.policy = PolicyEngine(...)` property.
     if isinstance(guardrails, (list, tuple)):
         from .parse_utils import is_policy_string
         _policy_strs = [g for g in guardrails if isinstance(g, str) and is_policy_string(g)]
         if _policy_strs:
             raise ValueError(
                 f"Policy-string guardrails {_policy_strs} are not enforced. "
-                "Use Agent(policy=PolicyEngine(...)) for tool policy enforcement, "
+                "Set agent.policy = PolicyEngine(...) for tool policy enforcement, "
                 "or pass a validator via guardrails=... / GuardrailConfig(validator=...)."
             )
 
@@ -632,24 +634,9 @@ def resolve_agent_guardrails(guardrails: Any, guardrail: Any, max_guardrail_retr
         # the agent ran with zero enforcement. Adapt it into a
         # ``GuardrailChain``, which is callable (so it satisfies the existing
         # guardrail runner) and forwards every protocol method.
-        from ..guardrails.protocols import is_guardrail_object
-        if is_guardrail_object(guardrails):
-            from ..guardrails import GuardrailChain
-            _guardrails_config = GuardrailChain([guardrails])
-        elif isinstance(guardrails, (list, tuple)) and any(
-            is_guardrail_object(g) for g in guardrails
-        ):
-            _bad = [g for g in guardrails if not is_guardrail_object(g)]
-            if _bad:
-                raise TypeError(
-                    "guardrails=[...] may not mix guardrail objects with "
-                    f"{[type(g).__name__ for g in _bad]}. Every item must implement "
-                    "validate_input/validate_output/validate_tool_call, or wrap the "
-                    "list yourself with GuardrailChain([...])."
-                )
-            from ..guardrails import GuardrailChain
-            _guardrails_config = GuardrailChain(list(guardrails))
-        else:
+        from ..guardrails.chain import chain_guardrail_objects
+        _guardrails_config = chain_guardrail_objects(guardrails)
+        if _guardrails_config is None:
             from .param_resolver import resolve_guardrails as _resolve_guardrails
             _guardrails_config = _resolve_guardrails(
                 value=guardrails,
@@ -664,7 +651,7 @@ def resolve_agent_guardrails(guardrails: Any, guardrail: Any, max_guardrail_retr
     ):
         raise ValueError(
             "GuardrailConfig.policy/.policies are not enforced. "
-            "Use Agent(policy=PolicyEngine(...)) for tool policy enforcement, "
+            "Set agent.policy = PolicyEngine(...) for tool policy enforcement, "
             "or pass a validator via GuardrailConfig(validator=...)."
         )
     # GuardrailConfig.on_fail has a single implemented policy (retry, then
@@ -729,7 +716,9 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
     ``is_interactive()`` and ``default_deny()`` are the agent's own hooks, called
     only on the paths that need them.
     """
-    from ..approval.protocols import ApprovalConfig
+    # The package first, not one of its modules: a thread that holds a module's import lock
+    # while another one imports the package makes both wait for each other.
+    from ..approval import PERMISSION_PRESETS, ApprovalConfig
     perm_deny = frozenset()  # Permission tier deny set (empty = no denials)
     # Optional Claude-Code-parity PermissionMode (bypass/plan/dont_ask/…).
     # None = normal rule flow. Consulted at tool-call approval time.
@@ -742,7 +731,6 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         # Deny-set presets are matched first so their exact behaviour is
         # unchanged; anything else falls through to the canonical
         # PermissionMode resolver, so all spellings share one model.
-        from ..approval.registry import PERMISSION_PRESETS
         # Normalise -/_ too so "read-only" hits the deny-set preset instead
         # of falling through to PermissionMode.resolve (which returns None
         # for deny-set names), which would silently produce an EMPTY deny
@@ -783,7 +771,6 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         _safety_env = (_raw_safety_env or "").strip().lower()
         _bypass_safety = _safety_env in ("off", "full", "none", "0", "false")
         if not _bypass_safety:
-            from ..approval.registry import PERMISSION_PRESETS
             _resolved_safety_env = _safety_env or "default"
             _preset_deny = PERMISSION_PRESETS.get(_resolved_safety_env)
             if _preset_deny is None and _safety_env:
@@ -812,6 +799,7 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
             if approval is None and is_interactive():
                 from ..approval.backends import ConsoleBackend
                 backend = ConsoleBackend()
+                backend.attached_by_default = True  # an ``allow`` rule of the user answers it
                 # Leave _perm_deny empty so dangerous tools reach the backend
                 # (which classifies them via DEFAULT_DANGEROUS_TOOLS) and the
                 # user is prompted to allow/deny rather than auto-denied.
@@ -855,6 +843,9 @@ def resolve_agent_approval(approval: Any, is_interactive: Any, default_deny: Any
         all_tools = False
         timeout = 0
         permissions = None
+    if permission_mode is not None:  # accepts the same names as ``approval="<name>"``
+        from ..permissions.rules import PermissionMode
+        permission_mode = PermissionMode.resolve(permission_mode)
     return backend, all_tools, timeout, permissions, perm_deny, permission_mode
 
 
@@ -922,12 +913,12 @@ def resolve_agent_model(
             auth = llm_config_obj.auth
         auth_profiles = llm_config_obj.auth_profiles
     elif llm is not None and model is None:
-        from ..utils.deprecation import warn_deprecated_param
+        from ..utils import warn_deprecated_param
         warn_deprecated_param(
             "llm",
             since="1.0.0",
             removal="2.0.0",
-            alternative="use 'model' instead. Example: Agent(model='gpt-4o-mini')",
+            alternative="use 'model' instead. Example: Agent(model='gpt-6-luna')",
             stacklevel=4,  # warn_deprecated_param -> here -> Agent.__init__ -> caller
         )
 
@@ -1081,27 +1072,70 @@ def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any]
     return True
 
 
+def _env_names_another_server() -> bool:
+    """True when OPENAI_BASE_URL (or OPENAI_API_BASE) points away from OpenAI and Azure."""
+    from ..llm.model_capabilities import is_openai_hosted_url
+    url = os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+    return bool(url) and not is_openai_hosted_url(url)
+
+
+def native_web_search_needs_llm(model: str, web_search: Any) -> bool:
+    """True when only the LiteLLM client can ask *model* for its own web search.
+
+    The built-in OpenAI client has no way to send the request. It stays in use
+    without LiteLLM installed, and for a server named only by the environment,
+    which may refuse a hosted tool.
+    """
+    if not web_search:
+        return False
+    import importlib.util
+    if importlib.util.find_spec("litellm") is None:
+        return False
+    from ..llm.model_capabilities import supports_web_search
+    if not supports_web_search(model):
+        return False
+    if _env_names_another_server():
+        logger.warning("web search is not sent to the server in OPENAI_BASE_URL; "
+                       "use llm='openai/%s' to ask for it", model)
+        return False
+    return True
+
+
 def resolve_agent_llm_init_params(
     llm: Any, base_url: Any, api_key: Any, auth: Any, options: Dict[str, Any], default_model: Any,
     *, has_failover: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """``(model_name, llm_init_params)`` for the routes that build an LLM from
-    settings: ``base_url=`` set, a dict with ``"model"``, or ``"provider/model"``.
+    settings: ``base_url=`` set, a dict of settings, or ``"provider/model"``.
+    A bare Claude or Gemini name counts as ``"provider/model"`` of its own provider.
     ``None`` for any other ``llm=`` (the caller's plain OpenAI default).
 
-    The routes differ on purpose: a dict is forwarded with only ``metrics`` and
-    ``max_iter`` added; with ``base_url=`` an explicit ``api_key`` replaces the
+    The routes differ on purpose: a dict is forwarded with ``metrics`` and
+    ``max_iter`` added, plus the web, prompt caching and Claude memory options
+    it does not set itself; with ``base_url=`` an explicit ``api_key`` replaces the
     dict's own, without it the dict's own wins; ``retry=`` never overrides a
     dict's ``max_retries``. *default_model* is called only when no model is named.
     *has_failover* keeps profile rotation on the LLM route for explicit endpoints.
     """
     retry = {'max_retries': options['max_retries']} if 'max_retries' in options else {}
 
+    # {"provider": "panel"} describes a panel of models and names no model itself.
+    if isinstance(llm, dict) and llm and not llm.get('model') and llm.get('provider') != 'panel':
+        if llm.get('provider'):
+            raise ValueError(
+                f"llm={{...}} names the provider {llm['provider']!r} but no model. Add a 'model' key, "
+                f"for example {{'model': '{llm['provider']}/<model name>'}}.")
+        llm = {**llm, 'model': default_model()}
+
     def _from_dict(config: Dict[str, Any]) -> Dict[str, Any]:
         config['metrics'] = options['metrics']
         config['max_iter'] = options['max_iter']
         if retry and 'max_retries' not in config:
             config.update(retry)
+        # Agent(web=, caching=, memory=); a value in the dict itself wins.
+        for key in ('web_search', 'web_fetch', 'prompt_caching', 'claude_memory'):
+            if options.get(key) and key not in config:
+                config[key] = options[key]
         return config
 
     if base_url:
@@ -1121,12 +1155,19 @@ def resolve_agent_llm_init_params(
                             'auth': auth, **options}
     if isinstance(llm, dict) and "model" in llm:
         config = llm.copy()
+        # Settings that name no endpoint or sign-in of their own go to the model's provider.
+        from ..llm.model_providers import names_own_route, own_provider_model_name
+        if not (auth or names_own_route(config)):
+            config['model'] = own_provider_model_name(config['model'])
         if api_key and 'api_key' not in config:
             config['api_key'] = api_key
         if auth and 'auth' not in config:
             config['auth'] = auth
         config = _from_dict(config)
         return config.get('model', default_model()), config
+    from ..llm.model_providers import own_provider_model_name
+    if not auth:  # a subscription sign-in names its provider itself; keep the name as given
+        llm = own_provider_model_name(llm)
     if isinstance(llm, str) and "/" in llm:
         return llm, provider_llm_params(llm, api_key, auth, options)
     return None
@@ -1136,27 +1177,105 @@ class DuplicateToolNameError(ValueError, PraisonAIError):
     """Raised when distinct Python callables share an advertised tool name."""
 
 
+def _tool_function(tool):
+    """The function that *tool* runs, also behind ``tool()``, a partial or a callable object, and what partials bind."""
+    from functools import partial
+    from inspect import unwrap
+
+    run = unwrap(getattr(tool, "_func", None) or getattr(type(tool), "run", None) or tool)
+    bound = []
+    while isinstance(run, partial):
+        bound += run.args, run.keywords
+        run = unwrap(run.func)
+    if not hasattr(run, "__code__"):
+        run = unwrap(type(run).__call__)
+    return run, bound
+
+
+def _same_tool(first, second):
+    """Whether two tools with one name do the same: dropping one of them needs no warning.
+
+    ``f`` and ``tool(f)`` with equal settings do, and so does a tool of a file that the command
+    line loads twice: its code is equal then, but not the same object.
+    """
+    import re
+
+    from ..tools.schema import _TOOL_SETTINGS
+
+    settings = (*_TOOL_SETTINGS, "_availability", "_to_model_output", "_schema_override", "risk_level")
+    if (getattr(first, "_func", None) or first) == (getattr(second, "_func", None) or second):
+        one, other = (getattr(tool, "__dict__", {}) for tool in (first, second))
+        return all(one.get(key) == other.get(key) for key in settings)
+
+    def configuration(tool):
+        # As text without the addresses and the module in "<module.X object at 0x1>" and "<class 'module.X'>":
+        # objects of two loads are never equal.
+        run, bound = _tool_function(tool)
+        values = [getattr(tool, "__dict__", {}).get(key) for key in settings]
+        text = repr([values, run.__defaults__, run.__kwdefaults__, bound])
+        module = re.escape(str(run.__module__))
+        return re.sub(rf" at 0x\w+|(?<=<){module}\.|(?<=<class '){module}\.", "", text)
+
+    one, other = (getattr(_tool_function(tool)[0], "__code__", None) for tool in (first, second))
+    return (one is not other and one == other and one.co_filename == other.co_filename
+            and configuration(first) == configuration(second))
+
+
 def _deduplicate_python_tools(tools, agent_name):
-    """Check names that both the native and LiteLLM formatters advertise."""
+    """Name nameless callables, and keep one tool for each name that the formatters advertise.
+
+    Two plain functions with one name are refused. For other tools a later release will do that;
+    until then the one that ran before is kept: the first one that has the name itself.
+    """
+    if not tools or len(tools) == 1 and getattr(tools[0], "__name__", None) not in (None, "", "<lambda>"):
+        return tools
     from inspect import isfunction, ismethod
 
-    names = {}
+    functions = {}
+    names = {}  # name -> (index in unique, the caller's object, whether it had that name)
+    clashes = set()
     unique = []
-    for tool in tools:
-        if isfunction(tool) or ismethod(tool):
-            name = tool.__name__
-            if getattr(tool, "name", None) in (None, "", name):
-                identity = (id(tool.__func__), id(tool.__self__)) if ismethod(tool) else (id(tool),)
-                previous = names.get(name)
-                if previous is not None:
-                    if previous != identity:
-                        raise DuplicateToolNameError(
-                            f"Duplicate tool name {name!r} for agent {agent_name!r}. "
-                            "Rename one of the tools before registering both."
-                        )
-                    continue
-                names[name] = identity
-        unique.append(tool)
+    for given in tools:
+        tool, name = given, None
+        if isfunction(given) or ismethod(given):
+            if getattr(given, "name", None) in (None, "", given.__name__):
+                name = given.__name__
+                identity = (id(given.__func__), id(given.__self__)) if ismethod(given) else (id(given),)
+                if functions.setdefault(name, identity) != identity:
+                    raise DuplicateToolNameError(
+                        f"Duplicate tool name {name!r} for agent {agent_name!r}. "
+                        "Rename one of the tools before registering both, for example with tool(func, name=...)."
+                    )
+        if name in (None, "<lambda>"):
+            own_name = getattr(given, "name", None)
+            if own_name and isinstance(own_name, str):
+                from ..tools import BaseTool  # the package first: see _lazy._import_module
+                if isinstance(given, BaseTool):
+                    name = own_name
+            elif getattr(given, "__name__", None) in (None, "", "<lambda>"):
+                from ..tools.schema import _named_function
+                tool = _named_function(given)
+                if tool is not given:
+                    name = tool.__name__
+        if not name:
+            unique.append(tool)
+        elif name not in names:
+            names[name] = len(unique), given, tool is given
+            unique.append(tool)
+        else:
+            index, kept, had_name = names[name]
+            if not _same_tool(kept, given):
+                clashes.add(name)
+            if tool is given and not had_name:  # a tool that has the name itself goes before a partial of it
+                names[name] = index, given, True
+                unique[index] = tool
+    for name in sorted(clashes):
+        kept = names[name][1]
+        code = getattr(_tool_function(kept)[0], "__code__", None)
+        logger.warning(
+            "Agent %r has more than one tool named %r. Only one of them runs: the %s%s. Rename the others, for "
+            "example with tool(func, name=...): a later release will refuse two tools with one name.",
+            agent_name, name, type(kept).__name__, f" at {code.co_filename}:{code.co_firstlineno}" if code else "")
     return unique
 
 
@@ -1168,13 +1287,15 @@ def resolve_agent_tools(
 
     A callable is wrapped in a list; a name string, or the name strings inside a
     list/tuple (per element), resolve through *resolve_names* / *resolve_list*.
+    A nameless callable gets a name. Two plain functions with one name raise
+    ``DuplicateToolNameError``; of other tools with one name one is kept.
     Named ``toolsets`` (ordered for the model family of *llm*) add the tools not
     already present. A ``ToolResolutionError`` propagates unchanged; other
     resolution or import failures are re-raised naming *agent_name*.
     """
     if callable(tools):
         # If a single function/callable is passed, wrap it in a list
-        resolved = [tools]
+        resolved = _deduplicate_python_tools([tools], agent_name)
     elif isinstance(tools, str):
         # Single tool name string - resolve from registry
         resolved = resolve_names([tools])
@@ -1182,25 +1303,21 @@ def resolve_agent_tools(
         # Resolve tool-name strings PER ELEMENT. An all-or-nothing `all(...)`
         # test silently left every name unresolved as soon as one callable
         # was present, so `tools=[my_tool, 'read_file']` dropped 'read_file'.
-        resolved = resolve_list(tools)
-        if len(resolved) > 1:
-            resolved = _deduplicate_python_tools(resolved, agent_name)
+        resolved = _deduplicate_python_tools(resolve_list(tools), agent_name)
     elif (
         tools is not None
         and not isinstance(tools, (bytes, dict, type))
         and hasattr(tools, "as_tools")
         and callable(tools.as_tools)
     ):
-        resolved = resolve_list(list(tools.as_tools()))
-        if len(resolved) > 1:
-            resolved = _deduplicate_python_tools(resolved, agent_name)
+        resolved = _deduplicate_python_tools(resolve_list(list(tools.as_tools())), agent_name)
     else:
         resolved = tools or []
 
     if toolsets:
         # Bound before the try: if the toolsets import fails, the except
         # clauses below must still be able to name ToolResolutionError.
-        from ..tools.resolver import ToolResolutionError
+        from ..tools import ToolResolutionError
         try:
             from ..toolsets import resolve_toolsets_for_model
             # Advertise the model-family's preferred edit primitive first

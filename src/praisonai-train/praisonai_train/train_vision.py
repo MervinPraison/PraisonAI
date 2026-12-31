@@ -10,10 +10,10 @@ import logging
 import os
 import random
 
+from praisonai_train import _trainer_common
 from praisonai_train._hub import (
     clean_local_repo_dir, hf_push_errors, hub_push_kwargs, push_gguf, push_merged,
 )
-import sys
 import yaml
 import shutil
 import subprocess
@@ -166,49 +166,21 @@ class TrainVisionModel:
     def load_config(self, path):
         with open(path, "r", encoding="utf-8") as file:
             self.config = yaml.safe_load(file)
-        print("DEBUG: Loaded config:", self.config)
+        print("DEBUG: Loaded config with the keys:", ", ".join(map(str, self.config)) if isinstance(self.config, dict) else type(self.config).__name__)
         # Unsupported method / key combinations stop here, before any model load.
         vision_rl.check(self.config)
 
     def print_system_info(self):
-        print("DEBUG: PyTorch version:", torch.__version__)
-        print("DEBUG: CUDA version:", torch.version.cuda)
-        if torch.cuda.is_available():
-            print("DEBUG: CUDA Device Capability:", torch.cuda.get_device_capability())
-        else:
-            print("DEBUG: CUDA is not available")
-        print("DEBUG: Python Version:", sys.version)
-        print("DEBUG: Python Path:", sys.executable)
+        _trainer_common.print_system_info(torch, print)
 
-    @staticmethod
-    def _flag(value, default=False):
-        """Coerce a config flag to bool, accepting YAML booleans and strings.
-
-        Mirrors the LLM trainer's helper so `train: true` and `train: "true"`
-        both work; the old `.lower()` crashed on a real boolean.
-        """
-        if value is None:
-            return default
-        if isinstance(value, bool):
-            return value
-        return str(value).strip().lower() in ("true", "1", "yes", "on")
+    _flag = staticmethod(_trainer_common.flag)
 
     def check_gpu(self):
-        # get_device_properties(0) raises a raw CUDA error on a CPU-only box.
-        if not torch.cuda.is_available():
-            print("NOTE: No CUDA GPU available.")
-            return
-        gpu_stats = torch.cuda.get_device_properties(0)
-        print(f"DEBUG: GPU = {gpu_stats.name}. Max memory = {round(gpu_stats.total_memory/(1024**3),3)} GB.")
+        _trainer_common.check_gpu(torch, print)
 
     def check_ram(self):
         from psutil import virtual_memory
-        ram_gb = virtual_memory().total / 1e9
-        print(f"DEBUG: Your runtime has {ram_gb:.1f} gigabytes of available RAM")
-        if ram_gb < 20:
-            print("DEBUG: Not using a high-RAM runtime")
-        else:
-            print("DEBUG: You are using a high-RAM runtime!")
+        _trainer_common.check_ram(virtual_memory().total, print)
 
     def load_kwargs(self):
         """Keyword arguments for FastVisionModel.from_pretrained.
@@ -348,7 +320,8 @@ class TrainVisionModel:
     def load_datasets(self):
         all_converted = []
         for dataset_info in self.config["dataset"]:
-            print("\nDEBUG: Loading vision dataset:", dataset_info)
+            name = dataset_info.get("name") if isinstance(dataset_info, dict) else dataset_info
+            print("\nDEBUG: Loading vision dataset:", name)
             all_converted.extend(self._load_rows(dataset_info))
 
         print("\nDEBUG: Combined vision dataset has", len(all_converted), "examples.")
@@ -448,13 +421,9 @@ class TrainVisionModel:
         they are read off the processor's own chat template (any family, no
         per-model table). None when the template cannot be probed.
         """
-        given = self.config.get("response_markers")
+        given = _trainer_common.configured_response_markers(self.config)
         if given:
-            if not (isinstance(given, (list, tuple)) and len(given) == 2
-                    and all(isinstance(m, str) and m for m in given)):
-                raise ValueError("response_markers must be two non-empty strings: "
-                                 "[user turn opener, assistant turn opener].")
-            return tuple(given)
+            return given
         if self.hf_tokenizer is None:
             return None
         return derive_response_markers(_TemplateProbe(self.hf_tokenizer),
@@ -810,7 +779,7 @@ class TrainVisionModel:
                                                  or self._flag(self.config.get("huggingface_save_gguf"))):
             from praisonai_train._hub import push_card
             push_card(self.config.get("final_model_dir") or DEFAULT_FINAL_MODEL_DIR,
-                      self.config["hf_model_name"])
+                      self.config["hf_model_name"], self.config)
         if self._flag(self.config.get("ollama_save")) and self.config.get("ollama_model"):
             self.create_and_push_ollama_model()
 

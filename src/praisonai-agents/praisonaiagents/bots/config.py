@@ -10,6 +10,10 @@ from typing import Any, Dict, List, Literal, Optional
 from .pairing_types import UnknownUserPolicy
 
 
+class _Default(str):
+    """A default value that can be told apart from the same text written by a caller."""
+
+
 @dataclass
 class BotConfig:
     """Configuration for messaging bots.
@@ -115,7 +119,8 @@ class BotConfig:
     workspace_scope: str = "session"  # "shared" | "session" | "user" | "agent"
     
     # Unknown user policy: "deny" (default), "pair", or "allow"
-    unknown_user_policy: UnknownUserPolicy = "deny"
+    # Channels that are open until restricted (WhatsApp, Signal) apply a written "deny".
+    unknown_user_policy: UnknownUserPolicy = _Default("deny")
     
     # Owner user ID for pairing approvals (platform-specific format)
     owner_user_id: Optional[str] = None
@@ -188,7 +193,7 @@ class BotConfig:
             "workspace_dir": self.workspace_dir,
             "workspace_access": self.workspace_access,
             "workspace_scope": self.workspace_scope,
-            "unknown_user_policy": self.unknown_user_policy,
+            "unknown_user_policy": str(self.unknown_user_policy),
             "owner_user_id": "***" if self.owner_user_id else None,
             "streaming": self.streaming,
             "stream_edit_interval_ms": self.stream_edit_interval_ms,

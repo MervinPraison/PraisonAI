@@ -34,6 +34,21 @@ export function getEnv(name: string): string | undefined {
     : undefined;
 }
 
+/**
+ * The key and the address in `options`, under any name they go by: `apiKey` or
+ * Python's `api_key`; `baseURL`, `baseUrl`, `apiBase` or Python's `base_url` and
+ * `api_base`. One that was missed would send key and prompts to OpenAI instead.
+ */
+export function connectionOf(options: object): { apiKey?: string; baseURL?: string } {
+  const { apiKey, api_key, baseURL, baseUrl, base_url, apiBase, api_base } = options as Record<string, string | undefined>;
+  return { apiKey: apiKey ?? api_key, baseURL: baseURL ?? baseUrl ?? base_url ?? apiBase ?? api_base };
+}
+
+/** Whether `baseURL` is OpenAI's own API, regional addresses included. */
+export function isOpenAIHost(baseURL: string | undefined): boolean {
+  return /^https?:\/\/(?:[\w-]+\.)?api\.openai\.com(?:[:/]|$)/i.test(baseURL ?? '');
+}
+
 /** Key sent to a custom base URL when none is configured (same as Python). */
 const LOCAL_SERVER_API_KEY_PLACEHOLDER = 'not-needed';
 

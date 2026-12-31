@@ -5,6 +5,12 @@
  * By default, tools are safe no-ops that require explicit implementation.
  */
 
+import {
+  createCLIApprovalPrompt as createToolApprovalPrompt,
+  type ToolApprovalRequest,
+} from '../ai/tool-approval';
+import type { ToolContext } from '../tools/decorator';
+
 export interface ComputerUseConfig {
   /** Enable browser control */
   browser?: boolean;
@@ -244,18 +250,27 @@ export class ComputerUseClient {
 
   /**
    * Get tools for use with an agent.
+   * An Agent takes them as a list: `tools: Object.values(computer.getTools())`.
+   * `parallel: false`: there is one screen, so an Agent runs them one by one, in order.
    */
   getTools(): Record<string, any> {
     return {
       computer_screenshot: {
+        name: 'computer_screenshot',
+        parallel: false,
         description: 'Take a screenshot of the current screen',
         parameters: { type: 'object', properties: {} },
-        execute: async () => {
+        execute: async (_args?: unknown, context?: ToolContext) => {
           const result = await this.screenshot();
-          return JSON.stringify({ width: result.width, height: result.height, hasImage: !!result.base64 });
+          const text = JSON.stringify({ width: result.width, height: result.height, hasImage: !!result.base64 });
+          // An Agent shows its model the picture. Hooks and any other caller get the text.
+          if (result.base64) context?.addPicture?.({ type: 'image', image: result.base64 });
+          return text;
         },
       },
       computer_click: {
+        name: 'computer_click',
+        parallel: false,
         description: 'Click at specific coordinates on the screen',
         parameters: {
           type: 'object',
@@ -272,6 +287,8 @@ export class ComputerUseClient {
         },
       },
       computer_type: {
+        name: 'computer_type',
+        parallel: false,
         description: 'Type text using the keyboard',
         parameters: {
           type: 'object',
@@ -286,6 +303,8 @@ export class ComputerUseClient {
         },
       },
       computer_key: {
+        name: 'computer_key',
+        parallel: false,
         description: 'Press a key or key combination (e.g., "Enter", "Control+C")',
         parameters: {
           type: 'object',
@@ -300,6 +319,8 @@ export class ComputerUseClient {
         },
       },
       computer_scroll: {
+        name: 'computer_scroll',
+        parallel: false,
         description: 'Scroll the screen',
         parameters: {
           type: 'object',
@@ -319,6 +340,8 @@ export class ComputerUseClient {
         },
       },
       computer_execute: {
+        name: 'computer_execute',
+        parallel: false,
         description: 'Execute a shell command (requires approval)',
         parameters: {
           type: 'object',
@@ -337,23 +360,23 @@ export class ComputerUseClient {
 }
 
 /**
- * Create a simple approval prompt for CLI usage.
+ * Create an approval prompt for CLI usage. It asks about computer actions and
+ * about ordinary tool calls, so it also works with
+ * `getApprovalManager().onApprovalRequest(createCLIApprovalPrompt())`.
  */
-export function createCLIApprovalPrompt(): (action: ComputerAction) => Promise<boolean> {
-  return async (action: ComputerAction): Promise<boolean> => {
-    const readline = await import('readline');
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
+export function createCLIApprovalPrompt(
+  options?: Parameters<typeof createToolApprovalPrompt>[0]
+): (request: ComputerAction | ToolApprovalRequest, context?: { signal?: AbortSignal }) => Promise<boolean> {
+  return (request, context) => {
+    if ('toolName' in request) return createToolApprovalPrompt(options)(request, context);
+    const { type, params } = request;
+    const ask = createToolApprovalPrompt({
+      promptMessage: () => `\n⚠️  Approve action: ${type}${params ? `: ${JSON.stringify(params)}` : ''}? (y/n) `,
+      ...options,
+      // An answer about a computer action may also be piped in.
+      input: options?.input ?? process.stdin,
     });
-
-    return new Promise((resolve) => {
-      const actionDesc = `${action.type}${action.params ? `: ${JSON.stringify(action.params)}` : ''}`;
-      rl.question(`\n⚠️  Approve action: ${actionDesc}? (y/n) `, (answer) => {
-        rl.close();
-        resolve(answer.toLowerCase() === 'y' || answer.toLowerCase() === 'yes');
-      });
-    });
+    return ask({ requestId: '', toolInvocationId: '', toolName: type, input: params, timestamp: Date.now() }, context);
   };
 }
 
@@ -397,7 +420,7 @@ export async function createComputerUseAgent(options: {
 
   return new Agent({
     instructions: options.instructions || 'You are a computer use assistant. You can take screenshots, click, type, and execute commands to help the user.',
-    llm: options.model || 'gpt-4o',
+    llm: options.model || 'gpt-6-luna',
     tools: Object.values(computerTools),
   });
 }

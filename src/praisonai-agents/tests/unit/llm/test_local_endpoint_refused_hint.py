@@ -29,6 +29,7 @@ def _closed_url():
                          ids=["ollama", "openai_compatible"])
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 def test_refused_local_endpoint_is_not_retried_and_hints(monkeypatch, tmp_path, caplog, mode, model, start):
+    monkeypatch.setattr("openai._base_client.INITIAL_RETRY_DELAY", 0.001)  # the SDK's own retries, without the wait
     monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     url = _closed_url()

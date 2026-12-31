@@ -206,10 +206,12 @@ describe('createObservabilityAdapter', () => {
 
   it('should fallback to memory for unavailable external adapters', async () => {
     const { createObservabilityAdapter } = await import('../../src/observability/adapters');
-    // External adapters should fallback to memory if SDK not installed
+    // Without keys an adapter keeps its traces in memory and says that it is off.
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const name of Object.keys(process.env)) if (name.startsWith('LANGFUSE_')) delete process.env[name];
     const adapter = await createObservabilityAdapter('langfuse');
-    // Will be memory adapter since langfuse SDK not installed in test env
-    expect(['langfuse', 'memory']).toContain(adapter.name);
+    expect([adapter.name, adapter.isEnabled, warn.mock.calls.length]).toEqual(['langfuse', false, 1]);
+    warn.mockRestore();
   });
 });
 

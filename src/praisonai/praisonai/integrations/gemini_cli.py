@@ -26,8 +26,10 @@ Usage:
     tool = gemini.as_tool()
 """
 
+import contextlib
 import json
 import os
+import warnings
 from typing import AsyncIterator, Dict, Any, Optional, List, Tuple
 
 from .base import BaseCLIIntegration
@@ -62,6 +64,7 @@ class GeminiCLIIntegration(BaseCLIIntegration):
         model: Optional[str] = None,
         include_directories: Optional[List[str]] = None,
         sandbox: bool = False,
+        unsafe: bool = False,
     ):
         """
         Initialize Gemini CLI integration.
@@ -73,6 +76,8 @@ class GeminiCLIIntegration(BaseCLIIntegration):
             model: Gemini model to use (e.g., "gemini-3.8-flash", "gemini-3.5-flash-lite")
             include_directories: Additional directories to include in context
             sandbox: Whether to run in sandbox mode
+            unsafe: With env PRAISONAI_GEMINI_BYPASS_PERMISSIONS=1, keep ``--yolo`` in the
+                next release too, where it is no longer added by default
         """
         super().__init__(workspace=workspace, timeout=timeout)
         
@@ -80,6 +85,7 @@ class GeminiCLIIntegration(BaseCLIIntegration):
         self.model = model or os.getenv("PRAISONAI_GEMINI_MODEL", DEFAULT_GEMINI_MODEL_FALLBACK)
         self.include_directories = include_directories
         self.sandbox = sandbox
+        self._approve_all = unsafe and os.getenv("PRAISONAI_GEMINI_BYPASS_PERMISSIONS") == "1"
         
         # Store last stats for retrieval
         self._last_stats: Optional[Dict[str, Any]] = None
@@ -125,6 +131,11 @@ class GeminiCLIIntegration(BaseCLIIntegration):
         
         # Add YOLO mode for non-interactive execution
         cmd.append("--yolo")
+        if not self._approve_all:
+            warnings.warn(
+                "From the next release on, Gemini asks before it runs a tool: --yolo is no longer added by default. "
+                "To keep it, use GeminiCLIIntegration(unsafe=True) with PRAISONAI_GEMINI_BYPASS_PERMISSIONS=1.",
+                FutureWarning, stacklevel=3)
         
         # Add prompt flag with prompt value
         cmd.extend(["-p", prompt])
@@ -201,13 +212,9 @@ class GeminiCLIIntegration(BaseCLIIntegration):
         options.pop("output_format", None)
         cmd = self._build_command(prompt, output_format="stream-json", **options)
         
-        async for line in self.stream_async(cmd):
-            if line.strip():
-                try:
-                    event = json.loads(line)
-                    yield event
-                except json.JSONDecodeError:
-                    yield {"type": "text", "content": line}
+        async with contextlib.aclosing(self.stream_json_events(cmd)) as events:
+            async for event in events:
+                yield event
     
     def get_last_stats(self) -> Optional[Dict[str, Any]]:
         """

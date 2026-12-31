@@ -6,6 +6,7 @@ Supports two connection modes:
 **Cloud API mode** (default, stable, recommended):
     - Uses Meta Graph API with webhook server
     - Requires: WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_VERIFY_TOKEN
+    - Optional: WHATSAPP_GRAPH_API_VERSION (or graph_api_version=) for another Graph API version
 
 **Web mode** (experimental, token-free):
     - Uses neonize (whatsmeow) for WhatsApp Web protocol
@@ -25,10 +26,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
+import re
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
@@ -38,29 +42,59 @@ if TYPE_CHECKING:
         PresentationLimits,
     )
 
-from praisonai_bot.bots._protocol_mixin import ChatCommandMixin, MessageHookMixin
+from praisonai_bot.bots._protocol_mixin import ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
 from praisonaiagents.bots import (
     BotConfig,
     BotMessage,
     BotUser,
     BotChannel,
     MessageType,
+    QuotedRef,
 )
 
-from ._commands import format_status, format_help, handle_stop_command
 from ._failure import failure_reply_text
 from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
+from ._debounce import InboundDebouncer, join_burst, should_debounce_inbound
 from ._outbound_resilience import OutboundResilienceMixin
-from ._channel_access import user_key, warn_if_nobody_matches
+from ._channel_access import (
+    split_ids, user_key, warn_if_nobody_matches, whatsapp_filter, with_numbers,
+)
 from ._unknown_user import is_open_channel_sender_allowed, is_web_sender_allowed
+from ._whatsapp_web_adapter import jid_text, undump_jid
 
 logger = logging.getLogger(__name__)
 
-# Meta Graph API version
-GRAPH_API_VERSION = "v21.0"
-GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+# Meta Graph API version. Meta switches a version off about two years after the
+# next one is out (developers.facebook.com/docs/graph-api/changelog/versions).
+GRAPH_API_VERSION = "v26.0"
+
+
+def graph_api_base(version: Any = "") -> str:
+    """Base URL of the Graph API.
+
+    ``version`` wins over ``WHATSAPP_GRAPH_API_VERSION``, which wins over
+    :data:`GRAPH_API_VERSION`. ``v26.0`` and ``26.0`` are both accepted.
+    """
+    chosen = str(version or os.environ.get("WHATSAPP_GRAPH_API_VERSION") or GRAPH_API_VERSION).strip()
+    if not re.fullmatch(r"v?[0-9]+\.[0-9]+", chosen):
+        raise ValueError(f"Invalid Graph API version {chosen!r}. Use the form 'v26.0'.")
+    return f"https://graph.facebook.com/v{chosen.removeprefix('v')}"
+
+
+def _tapped_choice(msg: dict) -> tuple[str, str]:
+    """The id and the visible title of the button or list row that was tapped.
+
+    ``interactive`` answers a message with buttons or a list. ``button`` answers
+    a template with quick-reply buttons. Both are empty for any other kind.
+    """
+    if msg.get("type") == "button":
+        button = msg.get("button") or {}
+        return str(button.get("payload") or ""), str(button.get("text") or "")
+    interactive = msg.get("interactive") or {}
+    choice = interactive.get("button_reply") or interactive.get("list_reply") or {}
+    return str(choice.get("id") or ""), str(choice.get("title") or "")
 
 
 def _jid_bare(jid_str: str) -> str:
@@ -76,6 +110,20 @@ _PHONE_DOMAIN = "s.whatsapp.net"
 def _jid_domain(jid_str: str) -> str:
     """Return the server domain of a JID (the part after the last ``@``)."""
     return jid_str.rsplit("@", 1)[-1] if jid_str and "@" in jid_str else ""
+
+
+def _web_quote(ext_text: Any) -> Optional[QuotedRef]:
+    """The message a WhatsApp Web reply quotes; the event carries its text."""
+    context = getattr(ext_text, "contextInfo", None)
+    original = getattr(context, "quotedMessage", None)
+    text = (
+        getattr(original, "conversation", "")
+        or getattr(getattr(original, "extendedTextMessage", None), "text", "")
+        or getattr(getattr(original, "imageMessage", None), "caption", "")
+    )
+    if not isinstance(text, str) or not text.strip():
+        return None
+    return QuotedRef(message_id=str(getattr(context, "stanzaID", "") or ""), text=text)
 
 
 class WhatsAppIdentityCanonicalizer:
@@ -133,7 +181,7 @@ class WhatsAppIdentityCanonicalizer:
         return f"{phone_bare}@{_PHONE_DOMAIN}"
 
 
-class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
+class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
     """WhatsApp bot runtime for PraisonAI agents.
 
     Connects an agent to WhatsApp via the Cloud API, handling messages,
@@ -155,6 +203,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
     """
 
     _outbound_platform = "whatsapp"
+    #: Reads a chat id that an older version stored (see the gateway's scheduled delivery).
+    read_stored_channel_id = staticmethod(undump_jid)
 
     def __init__(
         self,
@@ -171,6 +221,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         allowed_numbers: Optional[List[str]] = None,
         allowed_groups: Optional[List[str]] = None,
         respond_to_all: bool = False,
+        graph_api_version: str = "",
         **kwargs,
     ):
         # B9: Store extra kwargs for forward compatibility
@@ -181,6 +232,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise ValueError(f"Invalid mode '{self._mode}'. Use 'cloud' or 'web'.")
 
         self._token = token or os.environ.get("WHATSAPP_ACCESS_TOKEN", "")
+        # Web mode never calls the Graph API, so it does not check the version either.
+        self._graph_api_base = graph_api_base(graph_api_version) if self._mode == "cloud" else ""
         self._phone_number_id = phone_number_id or os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "")
         self._agent = agent
         self.config = config or BotConfig(token=self._token)
@@ -197,19 +250,27 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         # Message filtering (Web mode).
         # Default: respond only to self-messages (IsFromMe).
         # --respond-to-all opens to everyone.
-        # --respond-to / --respond-to-groups whitelist specific senders.
-        self._respond_to_all = respond_to_all
+        # --respond-to / --respond-to-groups whitelist specific senders
+        # (in Cloud mode --respond-to adds to the config's allowed_users).
+        only = whatsapp_filter({**kwargs, "allowed_numbers": allowed_numbers,
+                                "allowed_groups": allowed_groups, "respond_to_all": respond_to_all})
+        self._respond_to_all = bool(only["respond_to_all"])
         self._allowed_numbers: set[str] = set()
         self._allowed_groups: set[str] = set()
         # Where the account itself wrote: (sender, chat) -> phone form of that chat, "" for
         # its chat with itself. A config reload judges the runs of these messages by it.
         self._own_messages: Dict[tuple[str, str], str] = {}
-        listed = [*(allowed_numbers or []), *self.config.allowed_users]
+        if self._mode == "cloud":
+            self.config = with_numbers(self.config, only)
+            if only["allowed_groups"]:
+                logger.warning("whatsapp: allowed_groups/respond_to_groups apply to Web mode "
+                               "only; Cloud mode has no group chats")
+        users = self.config.allowed_users or []
+        listed = [*split_ids(only["allowed_numbers"]), *users]
         self._allowed_numbers.update(key for n in listed if (key := user_key(n, "whatsapp")))
-        warn_if_nobody_matches(listed if self._mode == "web" else self.config.allowed_users, "whatsapp")
-        if allowed_groups:
-            for g in allowed_groups:
-                self._allowed_groups.add(g.strip())
+        warn_if_nobody_matches(listed if self._mode == "web" else users, "whatsapp")
+        # A list that is written but names no group stays one: {""} matches none.
+        self._allowed_groups.update(only["allowed_groups"] or ())
 
         self._is_running = False
         self._started_at: Optional[float] = None
@@ -218,7 +279,10 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         from ._session import build_session_manager
         self._session_mgr = build_session_manager(
             self.config,
-            platform="whatsapp"
+            platform="whatsapp",
+            opened=self._mode == "web" and bool(
+                self._respond_to_all or self._allowed_numbers or any(self._allowed_groups)),
+            everyone=self._respond_to_all if self._mode == "web" else None,
         )
         self._message_handlers: List[Callable] = []
         self._runner: Any = None
@@ -231,6 +295,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             done_emoji=self.config.done_emoji,
             scope=getattr(self.config, "ack_scope", "group-mentions"),
         )
+        self._debouncer = InboundDebouncer(debounce_ms=self.config.debounce_ms)
+        self._arrivals = itertools.count()  # Order in which messages came in
+        self._held_ids: Dict[str, None] = {}  # Latest messages that entered a burst
 
         # Web mode adapter (lazy initialized)
         self._web_adapter: Any = None
@@ -249,45 +316,13 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._command_info: Dict[str, Dict[str, Any]] = {}
 
         # Register built-in commands
-        self._register_builtins()
+        self._register_builtins("_session_mgr", with_route=True)
 
     def enable_stt(self, enabled: bool = True) -> None:
         """Enable inbound speech-to-text transcription (Issue #2721)."""
         self._stt_enabled = enabled
 
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "whatsapp", self._started_at, self._is_running)
-
-        async def _new(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            self._session_mgr.reset(user_id)
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help", "stop")
-            }
-            return format_help(self._agent, "whatsapp", extra or None)
-
-        async def _stop(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            return handle_stop_command(self._session_mgr, user_id)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
-        self.register_command("stop", _stop, description="Cancel the current agent run")
-
     # ── Properties ──────────────────────────────────────────────────
-
-    @property
-    def is_running(self) -> bool:
-        return self._is_running
 
     @property
     def platform(self) -> str:
@@ -298,10 +333,6 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         """Connection mode: 'cloud' (Meta Cloud API) or 'web' (neonize)."""
         return self._mode
 
-    @property
-    def bot_user(self) -> Optional[BotUser]:
-        return self._bot_user
-    
     @property
     def capabilities(self) -> Dict[str, Any]:
         """WhatsApp has limited capabilities."""
@@ -314,20 +345,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             "reaction_rate_limit": 0,
         }
 
-    # ── Agent management ────────────────────────────────────────────
-
-    def set_agent(self, agent: "Agent") -> None:
-        self._agent = agent
-
-    def get_agent(self) -> Optional["Agent"]:
-        return self._agent
-
     # ── Message handlers ────────────────────────────────────────────
-
-    def on_message(self, handler: Callable) -> Callable:
-        """Register a message handler."""
-        self._message_handlers.append(handler)
-        return handler
 
     def on_command(self, command: str) -> Callable:
         """Decorator to register a command handler."""
@@ -410,7 +428,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
                 # Extract message source fields
                 msg_source = getattr(info, 'MessageSource', None) or info
-                sender_jid = str(getattr(msg_source, 'Sender', '') or getattr(info, 'sender', ''))
+                sender_jid = jid_text(getattr(msg_source, 'Sender', '') or getattr(info, 'sender', ''))
                 # ── Identity canonicalization (Issue #3886) ────────────
                 # WhatsApp delivers the same person as either "<lid>@lid" or
                 # "<phone>@s.whatsapp.net". whatsmeow supplies the alternate
@@ -418,18 +436,21 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 # reconcile toward the phone form BEFORE the JID is used for
                 # the allowlist, session, memory or pairing keys — otherwise
                 # one user splits into two principals.
-                sender_alt_jid = str(
+                sender_alt_jid = jid_text(
                     getattr(msg_source, 'SenderAlt', '')
                     or getattr(info, 'sender_alt', '')
                 )
                 self._identity_canonicalizer.learn(sender_jid, sender_alt_jid)
-                sender_jid = self._identity_canonicalizer.canonicalize(
-                    "whatsapp", sender_jid
-                )
                 # Keep the original neonize JID protobuf for Chat — this
                 # preserves LID routing info needed by send_message.
                 chat_jid_obj = getattr(msg_source, 'Chat', None) or getattr(info, 'chat', None)
-                chat_jid = str(chat_jid_obj) if chat_jid_obj else ''
+                chat_jid = jid_text(chat_jid_obj)
+                # The account's own messages carry the other form of the chat.
+                self._identity_canonicalizer.learn(
+                    chat_jid, jid_text(getattr(msg_source, 'RecipientAlt', '')))
+                sender_jid = self._identity_canonicalizer.canonicalize(
+                    "whatsapp", sender_jid
+                )
                 msg_id = str(getattr(info, 'ID', '') or getattr(info, 'id', ''))
                 raw_ts = getattr(info, 'Timestamp', None)
                 if hasattr(raw_ts, 'timestamp'):
@@ -498,7 +519,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     return
                 # An inbound DM is the sender's own chat, whichever form its JID has.
                 elif not is_web_sender_allowed(
-                    self, sender_num,
+                    self, "" if is_from_me else sender_num,  # for its own message, the chat decides
                     canonical_chat_jid if is_group or is_from_me else sender_num,
                 ):
                     logger.debug(
@@ -544,9 +565,10 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                     sender=sender,
                     channel=channel,
                     timestamp=float(timestamp) if timestamp else time.time(),
+                    quoted=_web_quote(ext_text),
                 )
 
-                decision = self.fire_message_received(bot_message)
+                decision = await self.afire_message_received(bot_message)
                 if decision.get("drop"):
                     logger.debug("Message dropped by MESSAGE_RECEIVED hook")
                     return
@@ -571,27 +593,28 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                                 await self._web_send(chat_jid_obj or chat_jid, response)
                         except Exception as e:
                             logger.error(f"Command '{cmd_name}' error: {e}")
-                            await self._web_send(chat_jid, f"Error: {e}")
+                            await self._web_send(chat_jid_obj or chat_jid, f"Error: {e}")
                         return
 
                 # Route to agent
                 if self._agent and content:
                     try:
                         response = await self._session_mgr.chat(
-                            self._agent, sender_jid, content,
+                            self._agent, sender_jid, self._with_quote(bot_message, content),
                             chat_id=chat_jid,
+                            chat_type=channel.channel_type,
                             user_name=sender_name or "",
                             message_id=msg_id,
                             account=getattr(self.config, "account", "default"),
                         )
                         if response:
-                            send_result = self.fire_message_sending(chat_jid, str(response))
+                            send_result = await self.afire_message_sending(chat_jid, str(response))
                             if not send_result["cancel"]:
                                 await self._web_send(chat_jid_obj or chat_jid, send_result["content"])
-                                self.fire_message_sent(chat_jid, send_result["content"])
+                                await self.afire_message_sent(chat_jid, send_result["content"])
                     except Exception as e:
                         logger.error(f"Agent chat error: {e}")
-                        await self._web_send(chat_jid, failure_reply_text(e))
+                        await self._web_send(chat_jid_obj or chat_jid, failure_reply_text(e))
 
             except Exception as e:
                 logger.error(f"Web mode message processing error: {e}")
@@ -668,6 +691,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 await self._web_adapter.disconnect()
             except Exception as e:
                 logger.warning(f"Web adapter disconnect error: {e}")
+        self._debouncer.cancel_all()
         # Cancel pending background tasks
         for task in self._background_tasks:
             task.cancel()
@@ -751,6 +775,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
     async def _process_webhook_data(self, data: dict) -> None:
         """Process webhook data and route to appropriate handler."""
+        together: List[List[tuple]] = [[]]  # With debounce on: texts that can join, beside all else in order
         try:
             entry = data.get("entry", [])
             for e in entry:
@@ -762,14 +787,31 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
                     for msg in messages:
                         contact = contacts[0] if contacts else {}
-                        await self._handle_incoming_message(msg, contact, value)
+                        if self.config.debounce_ms > 0:
+                            text = (msg.get("text") or {}).get("body") or ""
+                            if msg.get("type", "text") == "text" and should_debounce_inbound(text):
+                                together.append([(msg, contact, value)])
+                            else:
+                                together[0].append((msg, contact, value))
+                        else:
+                            await self._handle_incoming_message(msg, contact, value)
         except Exception as e:
             logger.error(f"Error processing webhook data: {e}")
+
+        async def handle(messages: List[tuple]) -> None:
+            for args in messages:
+                try:
+                    await self._handle_incoming_message(*args)
+                except Exception as e:
+                    logger.error(f"Error processing webhook data: {e}")
+
+        await asyncio.gather(*map(handle, together))
 
     async def _handle_incoming_message(
         self, msg: dict, contact: dict, value: dict
     ) -> None:
         """Handle a single incoming WhatsApp message."""
+        arrival = next(self._arrivals)
         msg_type = msg.get("type", "text")
         sender_id = msg.get("from", "")
         msg_id = msg.get("id", "")
@@ -795,121 +837,164 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             channel_type="dm",
         )
 
-        # Extract message content
-        content = ""
-        bot_message_type = MessageType.TEXT
-        # Inbound media paths threaded to the agent's vision capability (Issue #2350).
         attachments: List[str] = []
-
-        if msg_type == "text":
-            content = msg.get("text", {}).get("body", "")
-        elif msg_type == "image":
-            content = msg.get("image", {}).get("caption", "")
-            bot_message_type = MessageType.IMAGE
-            path = await self._cache_inbound_media(msg.get("image", {}).get("id"), "image")
-            if path:
-                attachments.append(path)
-            elif not content:
-                content = "[Image received]"
-        elif msg_type == "audio":
+        try:
+            # Extract message content
             content = ""
-            bot_message_type = MessageType.AUDIO
-            path = await self._cache_inbound_media(msg.get("audio", {}).get("id"), "audio")
-            # Issue #2721: transcribe inbound voice notes and feed the transcript
-            # to the agent. On failure/disable, fall back to a visible placeholder
-            # (and still forward the cached audio) rather than dropping the turn.
-            transcript = None
-            if path and self._stt_enabled:
-                from ._stt import resolve_stt_config, transcribe_media_path
-                stt_cfg = resolve_stt_config(self.config)
-                transcript = await asyncio.to_thread(
-                    transcribe_media_path,
-                    path,
-                    language=stt_cfg.language,
-                    model=stt_cfg.model,
+            bot_message_type = MessageType.TEXT
+            metadata: Dict[str, Any] = {}
+            tapped_id, tapped_title = _tapped_choice(msg)
+            if msg_type == "text":
+                content = msg.get("text", {}).get("body", "")
+            elif tapped_id or tapped_title:
+                bot_message_type = MessageType.CALLBACK
+                metadata = {"callback_id": tapped_id, "callback_title": tapped_title}
+                # The renderer writes a command button as ``cmd:/name arguments`` and a
+                # quick reply as ``reply:value``, or as ``reply:#digest`` when the value
+                # is too long to be sent.
+                value = tapped_id.removeprefix("reply:")
+                if tapped_id.startswith("cmd:/"):
+                    content = tapped_id.removeprefix("cmd:")
+                elif value in ("", tapped_title) or re.fullmatch(r"reply:#[0-9a-f]{16}", tapped_id):
+                    content = tapped_title
+                else:
+                    # The title may be cut to 20 characters. The value never is.
+                    content = f"{tapped_title} ({value})" if tapped_title else value
+            elif msg_type == "image":
+                content = msg.get("image", {}).get("caption", "")
+                bot_message_type = MessageType.IMAGE
+                path = await self._cache_inbound_media(msg.get("image", {}).get("id"), "image")
+                if path:
+                    attachments.append(path)
+                elif not content:
+                    content = "[Image received]"
+            elif msg_type == "audio":
+                content = ""
+                bot_message_type = MessageType.AUDIO
+                path = await self._cache_inbound_media(msg.get("audio", {}).get("id"), "audio")
+                if path:
+                    attachments.append(path)
+                # Issue #2721: transcribe inbound voice notes and feed the transcript
+                # to the agent. On failure/disable, fall back to a visible placeholder
+                # (and still forward the cached audio) rather than dropping the turn.
+                transcript = None
+                if path and self._stt_enabled:
+                    from ._stt import resolve_stt_config, transcribe_media_path
+                    stt_cfg = resolve_stt_config(self.config)
+                    transcript = await asyncio.to_thread(
+                        transcribe_media_path,
+                        path,
+                        language=stt_cfg.language,
+                        model=stt_cfg.model,
+                    )
+                    if transcript and stt_cfg.echo_transcripts:
+                        transcript = f"[Voice message]: {transcript}"
+                if transcript:
+                    content = transcript
+                if not content:
+                    from ._stt import DEFAULT_VOICE_PLACEHOLDER
+                    content = DEFAULT_VOICE_PLACEHOLDER
+            elif msg_type == "video":
+                content = msg.get("video", {}).get("caption", "")
+                bot_message_type = MessageType.VIDEO
+                path = await self._cache_inbound_media(msg.get("video", {}).get("id"), "video")
+                if path:
+                    attachments.append(path)
+                elif not content:
+                    content = "[Video received]"
+            elif msg_type == "document":
+                content = msg.get("document", {}).get("caption", "")
+                bot_message_type = MessageType.FILE
+                path = await self._cache_inbound_media(
+                    msg.get("document", {}).get("id"),
+                    "document",
+                    filename=msg.get("document", {}).get("filename"),
                 )
-                if transcript and stt_cfg.echo_transcripts:
-                    transcript = f"[Voice message]: {transcript}"
-            if transcript:
-                content = transcript
-            if path:
-                attachments.append(path)
-            if not content:
-                from ._stt import DEFAULT_VOICE_PLACEHOLDER
-                content = DEFAULT_VOICE_PLACEHOLDER
-        elif msg_type == "video":
-            content = msg.get("video", {}).get("caption", "")
-            bot_message_type = MessageType.VIDEO
-            path = await self._cache_inbound_media(msg.get("video", {}).get("id"), "video")
-            if path:
-                attachments.append(path)
-            elif not content:
-                content = "[Video received]"
-        elif msg_type == "document":
-            content = msg.get("document", {}).get("caption", "")
-            bot_message_type = MessageType.FILE
-            path = await self._cache_inbound_media(
-                msg.get("document", {}).get("id"),
-                "document",
-                filename=msg.get("document", {}).get("filename"),
+                if path:
+                    attachments.append(path)
+                elif not content:
+                    content = "[Document received]"
+            elif msg_type == "sticker":
+                # Often the whole message. A static one is a WEBP image (Issue #7786).
+                sticker = msg.get("sticker", {})
+                content = "[sticker]"
+                bot_message_type = MessageType.STICKER
+                if not sticker.get("animated"):
+                    path = await self._cache_inbound_media(sticker.get("id"), "image", filename="sticker.webp")
+                    if path:
+                        attachments.append(path)
+            elif msg_type == "location":
+                loc = msg.get("location", {})
+                content = f"Location: {loc.get('latitude', 0)}, {loc.get('longitude', 0)}"
+                bot_message_type = MessageType.LOCATION
+            elif msg_type == "reaction":
+                content = msg.get("reaction", {}).get("emoji", "")
+                bot_message_type = MessageType.REACTION
+            else:
+                content = f"[{msg_type} message received]"
+
+            bot_message = BotMessage(
+                message_id=msg_id,
+                content=content,
+                message_type=bot_message_type,
+                sender=sender,
+                channel=channel,
+                timestamp=float(timestamp) if timestamp else time.time(),
+                metadata=metadata,
             )
-            if path:
-                attachments.append(path)
-            elif not content:
-                content = "[Document received]"
-        elif msg_type == "location":
-            loc = msg.get("location", {})
-            content = f"Location: {loc.get('latitude', 0)}, {loc.get('longitude', 0)}"
-            bot_message_type = MessageType.LOCATION
-        elif msg_type == "reaction":
-            content = msg.get("reaction", {}).get("emoji", "")
-            bot_message_type = MessageType.REACTION
-        else:
-            content = f"[{msg_type} message received]"
+            # A Cloud API reply names the message it answers, never its text.
+            context = msg.get("context") or {}
+            quoted_text = getattr(self, "_sent_messages", {}).get((sender_id, str(context.get("id"))))
+            if quoted_text:
+                bot_message.quoted = QuotedRef(
+                    message_id=str(context["id"]), text=quoted_text,
+                    author="user" if context.get("from") == sender_id else "bot",
+                )
 
-        bot_message = BotMessage(
-            message_id=msg_id,
-            content=content,
-            message_type=bot_message_type,
-            sender=sender,
-            channel=channel,
-            timestamp=float(timestamp) if timestamp else time.time(),
-        )
-
-        decision = self.fire_message_received(bot_message)
-        if decision.get("drop"):
-            logger.debug("Message dropped by MESSAGE_RECEIVED hook")
-            return
-        content = decision.get("content", content)
-
-        # Fire registered message handlers (e.g., gateway routing)
-        for handler in self._message_handlers:
-            try:
-                await handler(bot_message)
-            except Exception as e:
-                logger.error(f"Message handler error: {e}")
-
-        # Check for commands
-        text = content.strip()
-        if text.startswith("/"):
-            cmd_name = text.split()[0][1:].lower()
-            handler = self._command_handlers.get(cmd_name)
-            if handler:
-                try:
-                    response = self.command_denial(sender_id, cmd_name) or await handler(bot_message)
-                    if response:
-                        await self.send_message(sender_id, response)
-                except Exception as e:
-                    logger.error(f"Command '{cmd_name}' error: {e}")
-                    await self.send_message(sender_id, f"Error: {e}")
+            decision = await self.afire_message_received(bot_message)
+            if decision.get("drop"):
+                logger.debug("Message dropped by MESSAGE_RECEIVED hook")
                 return
+            content = decision.get("content", content)
+            self._record_sent(sender_id, msg_id, content)
 
-        # Route to agent
-        if self._agent and (content or attachments):
-            # Ack reaction - show processing indicator
-            # (scope-gated: quiet on ambient group chatter)
-            ack_ctx = None
-            if self._ack.enabled and self._ack.should_ack_message(bot_message):
+            # Fire registered message handlers (e.g., gateway routing)
+            for handler in self._message_handlers:
+                try:
+                    await handler(bot_message)
+                except Exception as e:
+                    logger.error(f"Message handler error: {e}")
+
+            # Check for commands
+            text = content.strip()
+            if text.startswith("/"):
+                cmd_name = text.split()[0][1:].lower()
+                handler = self._command_handlers.get(cmd_name)
+                if handler:
+                    try:
+                        response = self.command_denial(sender_id, cmd_name) or await handler(bot_message)
+                        if response:
+                            await self.send_message(sender_id, response)
+                    except Exception as e:
+                        logger.error(f"Command '{cmd_name}' error: {e}")
+                        await self.send_message(sender_id, f"Error: {e}")
+                    return
+                # A button for a command that nobody registered: the agent gets its title.
+                content = tapped_title or content
+
+            # Route to agent
+            if self._agent and (content or attachments):
+                hold = self.config.debounce_ms > 0 and should_debounce_inbound(
+                    content, has_media=bool(attachments) or msg_type != "text"
+                )
+                if hold and msg_id:
+                    # A turn records only the id of its burst's last message, so a
+                    # redelivered one would run again, or take a new text down with it.
+                    if msg_id in self._held_ids:
+                        return
+                    self._held_ids[msg_id] = None
+                    if len(self._held_ids) > 1024:
+                        del self._held_ids[next(iter(self._held_ids))]
                 async def _wa_react(emoji, **kw):
                     try:
                         await self.send_reaction(sender_id, msg_id, emoji)
@@ -921,38 +1006,108 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                         await self.send_reaction(sender_id, msg_id, "")
                     except Exception:
                         pass
-                ack_ctx = await self._ack.ack(react_fn=_wa_react)
-            
-            try:
-                response = await self._session_mgr.chat(
-                    self._agent, sender_id, content,
-                    chat_id=sender_id,
-                    user_name=sender.display_name or "",
-                    message_id=msg_id,
-                    account=getattr(self.config, "account", "default"),
-                    attachments=attachments or None,
-                )
-                if response:
-                    send_result = self.fire_message_sending(sender_id, str(response))
-                    if not send_result["cancel"]:
-                        await self.send_message(sender_id, send_result["content"])
-                        self.fire_message_sent(sender_id, send_result["content"])
-                        # Done reaction - show completion
-                        if ack_ctx:
-                            await self._ack.done(ack_ctx, react_fn=_wa_react, unreact_fn=_wa_unreact)
-            except Exception as e:
-                logger.error(f"Agent chat error: {e}")
-                await self.send_message(sender_id, failure_reply_text(e))
-            finally:
-                # Inbound media is cached to temp files for this turn only;
-                # remove them so media-heavy bots don't fill the temp volume.
-                for _path in attachments:
-                    try:
-                        os.remove(_path)
-                    except OSError:
-                        pass
+                async def _start_ack():
+                    # Ack reaction - show processing indicator
+                    # (scope-gated: quiet on ambient group chatter)
+                    if self._ack.enabled and self._ack.should_ack_message(bot_message):
+                        return await self._ack.ack(react_fn=_wa_react)
+                    return None
+
+                held: List[str] = []
+                try:
+                    # Quoted before a burst is merged, so each message keeps its referent.
+                    prompt = self._with_quote(bot_message, content)
+                    if hold:
+                        # Side by side: a slow reaction must not keep a text out of its burst.
+                        ack_ctx, batch = await asyncio.gather(
+                            _start_ack(),
+                            join_burst(
+                                self._debouncer, self._session_mgr, (sender_id,), prompt,
+                                item=(arrival, prompt, msg_id),
+                                user_id=sender_id, chat_id=sender_id, message_id=msg_id,
+                                account=getattr(self.config, "account", "default"),
+                            ),
+                        )
+                        if batch is None:
+                            # A later message of the burst carries this text in its turn.
+                            if ack_ctx:
+                                await self._ack.clear(ack_ctx, unreact_fn=_wa_unreact)
+                            return
+                        # A slow message handler may have let a later text pass.
+                        items = sorted(batch.items)
+                        prompt = "\n".join(text for _, text, _ in items)
+                        held = [held_id for *_, held_id in items]
+                    else:
+                        ack_ctx = await _start_ack()
+                    response = await self._session_mgr.chat(
+                        self._agent, sender_id, prompt,
+                        chat_id=sender_id,
+                        chat_type="dm",
+                        user_name=sender.display_name or "",
+                        message_id=msg_id,
+                        account=getattr(self.config, "account", "default"),
+                        attachments=attachments or None,
+                    )
+                    if response:
+                        send_result = await self.afire_message_sending(sender_id, str(response))
+                        if not send_result["cancel"]:
+                            await self.send_message(sender_id, send_result["content"])
+                            await self._maybe_send_voice_reply(
+                                sender_id, send_result["content"], inbound_was_voice=msg_type == "audio",
+                            )
+                            await self.afire_message_sent(sender_id, send_result["content"])
+                            # Done reaction - show completion
+                            if ack_ctx:
+                                await self._ack.done(ack_ctx, react_fn=_wa_react, unreact_fn=_wa_unreact)
+                except Exception as e:
+                    logger.error(f"Agent chat error: {e}")
+                    # Like without debounce, a message delivered again after this may retry.
+                    for held_id in held:
+                        self._held_ids.pop(held_id, None)
+                    await self.send_message(sender_id, failure_reply_text(e))
+        finally:
+            # Cached inbound media belongs to one message, including commands
+            # and messages interrupted before the agent starts.
+            for path in attachments:
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ── Sending messages ────────────────────────────────────────────
+
+    async def _maybe_send_voice_reply(self, to: str, text: str, *, inbound_was_voice: bool = False) -> None:
+        """Send ``text`` as a WhatsApp voice message per the ``voice`` policy (Cloud API)."""
+        from ._tts import audio_mime_type, deliver_voice_reply
+        from .media import split_media_from_output
+
+        async def _send(path: str) -> None:
+            import aiohttp
+
+            async def _post(endpoint: str, **body: Any) -> dict:
+                async with self._http_session.post(
+                    f"{self._graph_api_base}/{self._phone_number_id}/{endpoint}",
+                    headers={"Authorization": f"Bearer {self._token}"},
+                    timeout=aiohttp.ClientTimeout(total=30), **body,
+                ) as resp:
+                    result = await resp.json()
+                    if "error" in result:
+                        raise RuntimeError(f"WhatsApp voice reply error: {result['error']}")
+                    return result
+
+            with open(path, "rb") as clip:
+                form = aiohttp.FormData({"messaging_product": "whatsapp"})
+                form.add_field("file", clip.read(), filename=os.path.basename(path),
+                               content_type=audio_mime_type(path))
+            media = await _post("media", data=form)
+            await self._rate_limiter.acquire(to)
+            await _post("messages", json={
+                "messaging_product": "whatsapp", "to": to, "type": "audio", "audio": {"id": media["id"]},
+            })
+
+        await deliver_voice_reply(
+            split_media_from_output(text)["text"], self.config, _send, inbound_was_voice=inbound_was_voice,
+        )
 
     async def send_message(
         self,
@@ -961,12 +1116,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         reply_to: Optional[str] = None,
         thread_id: Optional[str] = None,
     ) -> BotMessage:
-        """Send a text message via WhatsApp Cloud API."""
-        try:
-            import aiohttp
-        except ImportError:
-            raise ImportError("aiohttp is required for WhatsApp bot")
-
+        """Send a text message via WhatsApp Web or the Cloud API, by mode."""
         text = content if isinstance(content, str) else json.dumps(content)
 
         # Split long messages (WhatsApp limit: 4096 chars)
@@ -974,8 +1124,33 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)]
 
         sent_msg = None
+        if getattr(self, "_mode", "cloud") == "web":
+            for chunk in chunks:
+                await self._rate_limiter.acquire(to)
+
+                async def _send_chunk(chunk_text: str = chunk) -> str:
+                    # The adapter logs a failed send and returns no id.
+                    sent_id = self._web_adapter and await self._web_adapter.send_message(to, chunk_text)
+                    if not sent_id:
+                        raise RuntimeError("WhatsApp Web did not send the message (see the log)")
+                    return sent_id
+
+                msg_id = await self.deliver_outbound(
+                    _send_chunk, channel_id=to, reply_text=chunk, reply_to=reply_to,
+                )
+                sent_msg = BotMessage(
+                    message_id=msg_id, content=chunk, message_type=MessageType.TEXT,
+                    sender=self._bot_user, channel=BotChannel(channel_id=to, channel_type="dm"),
+                )
+            return sent_msg or BotMessage(content=text)
+
+        try:
+            import aiohttp
+        except ImportError:
+            raise ImportError("aiohttp is required for WhatsApp bot")
+
         for chunk in chunks:
-            url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+            url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
             headers = {
                 "Authorization": f"Bearer {self._token}",
                 "Content-Type": "application/json",
@@ -1020,6 +1195,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 reply_to=reply_to,
             )
             msg_id = result.get("messages", [{}])[0].get("id", "")
+            self._record_sent(to.lstrip("+"), msg_id, chunk)
             sent_msg = BotMessage(
                 message_id=msg_id,
                 content=chunk,
@@ -1080,7 +1256,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             msg = await self.send_message(target, rendered.get("text") or "\u200b")
             return msg.message_id or None
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1114,7 +1290,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             channel_id=target,
             reply_text=rendered.get("text") or "",
         )
-        return result.get("messages", [{}])[0].get("id", "") or None
+        msg_id = result.get("messages", [{}])[0].get("id", "") or None
+        self._record_sent(target.lstrip("+"), msg_id, rendered.get("text") or "")
+        return msg_id
 
     async def _cache_inbound_media(
         self, media_id: Optional[str], kind: str, filename: Optional[str] = None
@@ -1164,7 +1342,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             raise ImportError("aiohttp is required for WhatsApp bot")
         headers = {"Authorization": f"Bearer {self._token}"}
         # Step 1: resolve the media id to a temporary download URL.
-        meta_url = f"{GRAPH_API_BASE}/{media_id}"
+        meta_url = f"{self._graph_api_base}/{media_id}"
         async with self._http_session.get(
             meta_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)
         ) as resp:
@@ -1206,7 +1384,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 return await resp.read()
             # Bounded read: stop one byte past the cap so an oversized stream
             # is rejected without buffering the whole payload.
-            data = await resp.content.read(max_bytes + 1)
+            from ._media import read_body
+
+            data = await read_body(resp.content, max_bytes)
             if len(data) > max_bytes:
                 logger.warning(
                     "WhatsApp media %s exceeds %s bytes", media_id, max_bytes
@@ -1227,7 +1407,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except ImportError:
             raise ImportError("aiohttp is required for WhatsApp bot")
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1270,7 +1450,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except ImportError:
             return
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1295,7 +1475,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         except ImportError:
             return
 
-        url = f"{GRAPH_API_BASE}/{self._phone_number_id}/messages"
+        url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -1349,10 +1529,18 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         if self._mode == "web":
             return ProbeResult(ok=True, platform="whatsapp", elapsed_ms=0.0, details={"mode": "web"})
         try:
+            from contextlib import nullcontext
+
             import aiohttp
-            url = f"{GRAPH_API_BASE}/{self._phone_number_id}"
+            url = f"{self._graph_api_base}/{self._phone_number_id}"
             headers = {"Authorization": f"Bearer {self._token}"}
-            async with self._http_session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            session = self._http_session
+            timeout = aiohttp.ClientTimeout(total=10)
+            # Preflight creates an adapter without starting its webhook server.
+            # Health checks on a running adapter must keep its session open.
+            client = nullcontext(session) if session is not None else aiohttp.ClientSession()
+            async with client as http:
+                async with http.get(url, headers=headers, timeout=timeout) as resp:
                     elapsed = (time.time() - started) * 1000
                     if resp.status == 200:
                         data = await resp.json()
@@ -1361,9 +1549,17 @@ class WhatsAppBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                             bot_username=data.get("display_phone_number", self._phone_number_id),
                             details={"phone_number_id": self._phone_number_id, "verified_name": data.get("verified_name")},
                         )
-                    else:
-                        text = await resp.text()
-                        return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
+                    text = await resp.text()
+                    if resp.status == 403 and re.search(r'"code"\s*:\s*(10|2\d\d)\b', text):
+                        # Meta's codes for a missing permission. Sending needs only
+                        # whatsapp_business_messaging; reading the number needs more.
+                        return ProbeResult(
+                            ok=True, platform="whatsapp", elapsed_ms=elapsed,
+                            details={"phone_number_id": self._phone_number_id, "warnings": [
+                                "The token may not read the phone number (whatsapp_business_management), "
+                                "so the check could not confirm it"]},
+                        )
+                    return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=elapsed, error=f"HTTP {resp.status}: {text[:200]}")
         except Exception as e:
             return ProbeResult(ok=False, platform="whatsapp", elapsed_ms=(time.time() - started) * 1000, error=str(e))
 

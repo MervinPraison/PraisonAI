@@ -4,14 +4,17 @@
  */
 
 import { CheckpointManager, createCheckpointManager, createFileCheckpointStorage } from '../features/checkpoints';
+import { cliPath } from '../runtime/local-store';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 let manager: CheckpointManager | null = null;
 
 function getManager(storagePath?: string): CheckpointManager {
   if (!manager) {
-    const storage = storagePath ? createFileCheckpointStorage(storagePath) : undefined;
-    manager = createCheckpointManager({ storage });
+    const storage = createFileCheckpointStorage(storagePath ?? cliPath('checkpoints'));
+    // What was saved here is only removed by `checkpoints delete`.
+    manager = createCheckpointManager({ storage, maxCheckpoints: 0 });
   }
   return manager;
 }
@@ -94,8 +97,7 @@ async function handleList(isJson: boolean, storagePath?: string): Promise<void> 
 async function handleGet(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
   const id = args[0];
   if (!id) {
-    console.error('Error: Checkpoint ID is required');
-    process.exit(1);
+    fail('Checkpoint ID is required', isJson);
   }
 
   const mgr = getManager(storagePath);
@@ -143,20 +145,27 @@ async function handleRestore(args: string[], isJson: boolean, storagePath?: stri
   if (isJson) {
     console.log(JSON.stringify({ success: true, restored: checkpoint }, null, 2));
   } else {
-    console.log(`✓ Restored checkpoint: ${checkpoint.id}`);
+    console.log(`✓ Read checkpoint: ${checkpoint.id}`);
     console.log(`  Name: ${checkpoint.name}`);
-    console.log(`  State keys: ${Object.keys(checkpoint.state).join(', ') || 'none'}`);
+    console.log(`  State: ${JSON.stringify(checkpoint.state, null, 2)}`);
   }
 }
 
 async function handleDelete(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
   const id = args[0];
   if (!id) {
-    console.error('Error: Checkpoint ID is required');
-    process.exit(1);
+    fail('Checkpoint ID is required', isJson);
   }
 
   const mgr = getManager(storagePath);
+  if (!(await mgr.get(id))) {
+    if (isJson) {
+      console.log(JSON.stringify({ success: false, error: 'Checkpoint not found' }));
+    } else {
+      console.error(`Checkpoint ${id} not found`);
+    }
+    process.exit(1);
+  }
   await mgr.delete(id);
 
   if (isJson) {
@@ -169,16 +178,14 @@ async function handleDelete(args: string[], isJson: boolean, storagePath?: strin
 async function handleExport(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
   const id = args[0];
   if (!id) {
-    console.error('Error: Checkpoint ID is required');
-    process.exit(1);
+    fail('Checkpoint ID is required', isJson);
   }
 
   const mgr = getManager(storagePath);
   const exported = await mgr.export(id);
 
   if (!exported) {
-    console.error(`Checkpoint ${id} not found`);
-    process.exit(1);
+    fail(`Checkpoint ${id} not found`, isJson);
   }
 
   console.log(exported);
@@ -187,8 +194,7 @@ async function handleExport(args: string[], isJson: boolean, storagePath?: strin
 async function handleImport(args: string[], isJson: boolean, storagePath?: string): Promise<void> {
   const jsonData = args[0];
   if (!jsonData) {
-    console.error('Error: JSON data is required');
-    process.exit(1);
+    fail('JSON data is required', isJson);
   }
 
   const mgr = getManager(storagePath);
@@ -209,13 +215,13 @@ function showHelp(isJson: boolean): void {
       create: 'Create a new checkpoint',
       list: 'List all checkpoints',
       get: 'Get checkpoint details',
-      restore: 'Restore from a checkpoint',
+      restore: 'Print the saved state of a checkpoint (the latest without an ID)',
       delete: 'Delete a checkpoint',
       export: 'Export checkpoint as JSON',
       import: 'Import checkpoint from JSON'
     },
     flags: {
-      '--storage': 'Path to checkpoint storage directory',
+      '--storage': 'Path to checkpoint storage directory (default: in the PraisonAI folder)',
       '--state': 'JSON state to save with checkpoint',
       '--session': 'Session ID to associate',
       '--metadata': 'JSON metadata',

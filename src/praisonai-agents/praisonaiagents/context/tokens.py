@@ -14,6 +14,7 @@ from typing import List, Dict, Any, Optional, Tuple
 
 
 # Token estimation constants (based on OpenAI tokenizer patterns)
+MESSAGE_ARRAY_OVERHEAD = 3
 ASCII_TOKENS_PER_CHAR = 0.25  # ~4 chars per token for ASCII
 NON_ASCII_TOKENS_PER_CHAR = 1.3  # CJK and other scripts are denser
 _INLINE_IMAGE_TYPES = ("image_url", "image")
@@ -404,7 +405,7 @@ def estimate_messages_tokens(
         total += estimate_message_tokens(msg, use_accurate)
     
     # Add overhead for message array structure
-    total += 3  # Array markers
+    total += MESSAGE_ARRAY_OVERHEAD  # Array markers
     
     return total
 

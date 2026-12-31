@@ -140,34 +140,14 @@ class SupabaseConversationStore(ConversationStore):
             )
     
     def create_session(self, session: ConversationSession) -> ConversationSession:
-        data = {
-            "session_id": session.session_id,
-            "user_id": session.user_id,
-            "agent_id": session.agent_id,
-            "name": session.name,
-            "state": session.state,
-            "metadata": session.metadata,
-            "created_at": session.created_at,
-            "updated_at": session.updated_at,
-        }
-        self._client.table(self.sessions_table).insert(data).execute()
+        self._client.table(self.sessions_table).insert(session.to_dict()).execute()
         return session
     
     def get_session(self, session_id: str) -> Optional[ConversationSession]:
         result = self._client.table(self.sessions_table).select("*").eq("session_id", session_id).execute()
         if not result.data:
             return None
-        row = result.data[0]
-        return ConversationSession(
-            session_id=row["session_id"],
-            user_id=row.get("user_id"),
-            agent_id=row.get("agent_id"),
-            name=row.get("name"),
-            state=row.get("state"),
-            metadata=row.get("metadata"),
-            created_at=row.get("created_at"),
-            updated_at=row.get("updated_at"),
-        )
+        return ConversationSession.from_dict(result.data[0])
     
     def update_session(self, session: ConversationSession) -> ConversationSession:
         data = {
@@ -202,33 +182,11 @@ class SupabaseConversationStore(ConversationStore):
         query = query.order("updated_at", desc=True).range(offset, offset + limit - 1)
         result = query.execute()
         
-        return [
-            ConversationSession(
-                session_id=row["session_id"],
-                user_id=row.get("user_id"),
-                agent_id=row.get("agent_id"),
-                name=row.get("name"),
-                state=row.get("state"),
-                metadata=row.get("metadata"),
-                created_at=row.get("created_at"),
-                updated_at=row.get("updated_at"),
-            )
-            for row in (result.data or [])
-        ]
+        return [ConversationSession.from_dict(row) for row in result.data or []]
     
     def add_message(self, session_id: str, message: ConversationMessage) -> ConversationMessage:
         message.session_id = session_id
-        data = {
-            "id": message.id,
-            "session_id": session_id,
-            "role": message.role,
-            "content": message.content,
-            "tool_calls": message.tool_calls,
-            "tool_call_id": message.tool_call_id,
-            "metadata": message.metadata,
-            "created_at": message.created_at,
-        }
-        self._client.table(self.messages_table).insert(data).execute()
+        self._client.table(self.messages_table).insert(message.to_dict()).execute()
         return message
     
     def get_messages(
@@ -248,21 +206,11 @@ class SupabaseConversationStore(ConversationStore):
             query = query.limit(limit)
         result = query.execute()
         
-        return [
-            ConversationMessage(
-                id=row["id"],
-                session_id=row["session_id"],
-                role=row["role"],
-                content=row.get("content", ""),
-                tool_calls=row.get("tool_calls"),
-                tool_call_id=row.get("tool_call_id"),
-                metadata=row.get("metadata"),
-                created_at=row.get("created_at"),
-            )
-            for row in (result.data or [])
-        ]
+        return [ConversationMessage.from_dict(row) for row in result.data or []]
     
     def delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:
+        if message_ids is not None and not message_ids:
+            return 0
         if message_ids:
             result = self._client.table(self.messages_table).delete().eq("session_id", session_id).in_("id", message_ids).execute()
         else:

@@ -10,6 +10,7 @@ import logging
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
+from ._ops import created_meanwhile
 from ._sql_base import _SQLConversationStoreBase
 from .base import validate_identifier
 
@@ -130,22 +131,6 @@ class PostgresConversationStore(_SQLConversationStoreBase):
         """Override to include schema prefix."""
         return f"{self.schema}.{self.table_prefix}messages"
     
-    @property
-    def _sessions_ddl(self) -> str:
-        """Sessions table DDL without schema creation."""
-        return f"""
-            CREATE TABLE IF NOT EXISTS {self.sessions_table} (
-                session_id  {self._id_type} PRIMARY KEY,
-                user_id     {self._id_type},
-                agent_id    {self._id_type},
-                name        {self._id_type},
-                state       {self._json_type},
-                metadata    {self._json_type},
-                created_at  {self._float_type},
-                updated_at  {self._float_type}
-            )
-        """
-    
     def _create_tables(self) -> None:
         """Create schema and tables."""
         def create_schema_and_tables(conn):
@@ -160,7 +145,13 @@ class PostgresConversationStore(_SQLConversationStoreBase):
             for index_sql in self._session_indexes + self._message_indexes:
                 self._execute(conn, index_sql)
         
-        self._execute_with_retry(self._run_with_conn, create_schema_and_tables)
+        try:
+            self._execute_with_retry(self._run_with_conn, create_schema_and_tables)
+        except Exception as e:
+            if not created_meanwhile(e):
+                raise
+            # The other process has committed, so everything exists now.
+            self._execute_with_retry(self._run_with_conn, create_schema_and_tables)
     
     def _connect(self) -> Any:
         """Establish PostgreSQL connection pool."""

@@ -37,6 +37,20 @@ export interface CostTracker {
   getSummary(): string;
 }
 
+/** Git in the current folder, or undefined when it is not a repository. */
+async function openGit({ write = false } = {}) {
+  const { createGitManager } = await import('./git-integration');
+  const git = createGitManager({ safe: !write });
+  return (await git.isRepo()) ? git : undefined;
+}
+
+async function gitDiff(): Promise<string> {
+  const git = await openGit();
+  if (!git) return 'This folder is not in a git repository';
+  const parts = [(await git.getDiff(true)).summary, (await git.getDiff(false)).summary];
+  return parts.filter((part) => part.trim()).join('\n') || 'No pending changes';
+}
+
 /**
  * Built-in slash commands
  */
@@ -175,16 +189,23 @@ const BUILTIN_COMMANDS: SlashCommand[] = [
     aliases: ['d'],
     description: 'Show pending changes',
     execute: async (_args, context) => {
-      const diff = context.settings?.pendingDiff || 'No pending changes';
+      const diff = context.settings?.pendingDiff || await gitDiff();
       context.onOutput?.(diff);
       return { success: true, message: diff };
     }
   },
   {
     name: 'commit',
-    description: 'Commit pending changes',
+    description: 'Commit the staged changes',
+    usage: '/commit [message]',
     execute: async (args, context) => {
       const message = args.join(' ') || 'Auto-commit';
+      const git = await openGit({ write: true });
+      if (!git) return { success: false, message: 'Nothing committed: this folder is not in a git repository' };
+      if (!(await git.getDiff(true)).summary.trim()) {
+        return { success: false, message: 'Nothing committed: no staged changes. Stage them with: git add <files>' };
+      }
+      await git.commit(message);
       context.onOutput?.(`Committed with message: ${message}`);
       context.settings = { ...context.settings, pendingDiff: null };
       return { success: true, message: `Committed: ${message}` };
@@ -232,7 +253,7 @@ const BUILTIN_COMMANDS: SlashCommand[] = [
     name: 'map',
     description: 'Show repository map',
     execute: async (_args, context) => {
-      const map = context.settings?.repoMap || 'Repository map not available. Run /map refresh to generate.';
+      const map = context.settings?.repoMap || await (await import('./repo-map')).getRepoTree(process.cwd(), 3);
       context.onOutput?.(map);
       return { success: true, message: map };
     }

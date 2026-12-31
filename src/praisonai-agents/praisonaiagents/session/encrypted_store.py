@@ -28,8 +28,9 @@ What it does NOT do, stated plainly rather than discovered later:
   design.
 """
 
+import copy
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..errors import PraisonAIError
 
@@ -55,6 +56,24 @@ def generate_session_key() -> str:
     """A new key, suitable for PRAISONAI_SESSION_KEY. Store it somewhere safe."""
     Fernet, _ = _load_fernet()
     return Fernet.generate_key().decode("ascii")
+
+
+class _if_store_has:
+    """A method that exists only when the wrapped store has it too.
+
+    Callers look for such a method and use another way without it, so a leaner
+    store must look as lean when it is wrapped.
+    """
+
+    def __init__(self, method: Callable):
+        self._method = method
+        self.__doc__ = method.__doc__
+
+    def __get__(self, instance: Any, owner: Any = None) -> Any:
+        if instance is None:
+            return self._method
+        getattr(instance._store, self._method.__name__)  # AttributeError when it is missing
+        return self._method.__get__(instance, owner)
 
 
 class EncryptedSessionStore:
@@ -174,41 +193,80 @@ class EncryptedSessionStore:
     def add_assistant_message(self, session_id: str, content: str, metadata: Optional[Dict[str, Any]] = None) -> bool:
         return self.add_message(session_id, "assistant", content, metadata)
 
+    @_if_store_has
     def upsert_partial_assistant_message(
         self, session_id: str, content: str, *, finalize: bool = False
     ) -> bool:
         # Streamed partial/finalized turns must be encrypted like any other
         # content; left to __getattr__ this would forward plaintext straight to
         # the inner store's disk write, defeating the encrypted store (Issue
-        # #5407). Only forward when the inner store actually supports it so a
-        # leaner wrapped store keeps raising the same AttributeError it would
-        # without the wrapper.
-        inner = getattr(self._store, "upsert_partial_assistant_message", None)
-        if inner is None:
-            raise AttributeError("upsert_partial_assistant_message")
-        return inner(session_id, self._encrypt(content), finalize=finalize)
+        # #5407). An empty text stays empty, so that the inner store can skip it.
+        return self._store.upsert_partial_assistant_message(
+            session_id, self._encrypt(content) if content else content, finalize=finalize
+        )
 
+    @_if_store_has
     def discard_partial_assistant_message(self, session_id: str) -> bool:
-        # No content crosses here, but forward explicitly so the capability is
-        # only advertised when the wrapped store really has it.
-        inner = getattr(self._store, "discard_partial_assistant_message", None)
-        if inner is None:
-            raise AttributeError("discard_partial_assistant_message")
-        return inner(session_id)
+        return self._store.discard_partial_assistant_message(session_id)
+
+    @_if_store_has
+    def append_compaction_checkpoint(
+        self, session_id: str, summary: str, *, metadata: Optional[Dict[str, Any]] = None, **kwargs: Any
+    ) -> bool:
+        # The recap of a long chat repeats its content.
+        if not (summary or "").strip():
+            return False
+        if metadata:
+            kwargs["metadata"] = self._encrypt_metadata(metadata)
+        return self._store.append_compaction_checkpoint(session_id, self._encrypt(summary), **kwargs)
+
+    @_if_store_has
+    def set_chat_history(self, session_id: str, messages: List[Dict[str, Any]]) -> bool:
+        encrypted = []
+        for message in messages:
+            row = dict(message)
+            row["content"] = self._encrypt(row.get("content") or "")
+            if row.get("metadata"):
+                row["metadata"] = self._encrypt_metadata(row["metadata"])
+            if row.get("tool_calls"):
+                row["tool_calls"] = self._encrypt_tool_calls(row["tool_calls"])
+            encrypted.append(row)
+        return self._store.set_chat_history(session_id, encrypted)
 
     def get_chat_history(self, session_id: str, max_messages: Optional[int] = None) -> List[Dict[str, Any]]:
         rows = self._store.get_chat_history(session_id, max_messages)
         return [self._decrypt_row(row) for row in rows or []]
 
+    @_if_store_has
     def get_working_history(self, session_id: str, *args: Any, **kwargs: Any):
         rows = self._store.get_working_history(session_id, *args, **kwargs)
         return [self._decrypt_row(row) for row in rows or []]
 
     def get_session(self, session_id: str) -> Any:
+        return self._decrypt_session(self._store.get_session(session_id))
+
+    def get_session_strict(self, session_id: str) -> Any:
+        """Decrypt the strict read, or retain the legacy backend's read semantics."""
+        from .protocols import StrictSessionReadProtocol
+
+        read = (
+            self._store.get_session_strict
+            if isinstance(self._store, StrictSessionReadProtocol)
+            else getattr(self._store, "get_session", None)
+        )
+        if not callable(read):
+            return None
+        return self._decrypt_session(read(session_id))
+
+    def _decrypt_session(self, session: Any) -> Any:
         # Session objects expose their turns as a list of message dicts/objects;
-        # decrypt those in place so callers see plaintext without the wrapper
-        # having to know the concrete session type.
-        session = self._store.get_session(session_id)
+        # decrypt a copy, since the store may keep this object in its cache and
+        # write it again.
+        session = copy.deepcopy(session)
+        checkpoint = getattr(session, "last_compaction", None)
+        if checkpoint is not None:
+            checkpoint.summary = self._decrypt(checkpoint.summary)
+            checkpoint.metadata = self._decrypt_metadata(checkpoint.metadata)
         messages = getattr(session, "messages", None)
         if isinstance(messages, list):
             for msg in messages:

@@ -6,6 +6,9 @@ import array
 import asyncio
 import base64
 import json
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 from praisonaiagents.agent.protocols import RealtimeSessionProtocol
@@ -47,6 +50,16 @@ class TestGeminiLiveSession:
         setup = transport.sent[0]["setup"]
         assert setup["contextWindowCompression"] == {"slidingWindow": {}}
         assert "sessionResumption" in setup
+
+    def test_default_address_model_and_audio_answers(self) -> None:
+        config = GeminiLiveConfig()
+        assert config.endpoint == (
+            "wss://generativelanguage.googleapis.com/ws/"
+            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        )
+        setup = GeminiLiveSession(transport=_FakeTransport()).build_setup_envelope()["setup"]
+        assert setup["model"] == "models/gemini-live-1"
+        assert setup["generationConfig"] == {"responseModalities": ["AUDIO"]}
 
     def test_resumption_handle_ttl_goaway_and_invalid_reset(self) -> None:
         now = [100.0]
@@ -107,14 +120,14 @@ class TestGeminiLiveSession:
             image_msgs = [
                 m for m in transport.sent
                 if "realtimeInput" in m
-                and m["realtimeInput"]["mediaChunks"][0]["mimeType"] == "image/jpeg"
+                and m["realtimeInput"].get("video", {}).get("mimeType") == "image/jpeg"
             ]
             assert len(image_msgs) == 2
 
             # Audio 48k -> 16k auto-resampling (960 samples -> 320 samples = 640 bytes)
             pcm_48k = array.array("h", [500] * 960).tobytes()
             await session.send_audio(pcm_48k, sample_rate=48000)
-            audio_chunk = transport.sent[-1]["realtimeInput"]["mediaChunks"][0]
+            audio_chunk = transport.sent[-1]["realtimeInput"]["audio"]
             assert audio_chunk["mimeType"] == "audio/pcm;rate=16000"
             assert len(base64.b64decode(audio_chunk["data"])) == 640
 
@@ -138,6 +151,65 @@ class TestGeminiLiveSession:
 
 
 class TestOpenAIRealtimeSession:
+    @pytest.mark.parametrize(
+        "config, beta",
+        [
+            ({}, False),
+            ({"model": "gpt-realtime-2.1"}, False),
+            ({"model": "gpt-4o-realtime-preview"}, True),
+            ({"endpoint": "wss://voice.example.com/v1/realtime", "model": "my-model"}, True),
+            ({"endpoint": "wss://openai.com.example.com/v1/realtime", "model": "my-model"}, True),
+            ({"endpoint": "wss://voice.example.com/v1/realtime"}, False),
+        ],
+    )
+    def test_ga_and_beta_wire_protocol(self, monkeypatch, config, beta) -> None:
+        connects = []
+
+        async def connect(url, additional_headers):
+            connects.append((url, additional_headers))
+            return _FakeTransport()
+
+        monkeypatch.setitem(sys.modules, "websockets", SimpleNamespace(connect=connect))
+        session = OpenAIRealtimeSession(OpenAIRealtimeConfig(api_key="sk-test", **config))
+        asyncio.run(session._open_websocket())
+        update = session.build_session_update()["session"]
+
+        url, headers = connects[0]
+        assert url.endswith(f"?model={session.config.model}")
+        assert headers["Authorization"] == "Bearer sk-test"
+        if beta:
+            assert headers["OpenAI-Beta"] == "realtime=v1"
+            assert update == {
+                "modalities": ["audio", "text"],
+                "voice": "alloy",
+                "input_audio_format": "pcm16",
+                "output_audio_format": "pcm16",
+            }
+        else:
+            assert "OpenAI-Beta" not in headers
+            pcm = {"type": "audio/pcm", "rate": 24000}
+            assert update == {
+                "type": "realtime",
+                "output_modalities": ["audio"],
+                "audio": {"input": {"format": pcm}, "output": {"format": pcm, "voice": "alloy"}},
+            }
+
+    @pytest.mark.parametrize("prefix", ["response.output_", "response."])
+    def test_ga_and_beta_server_events(self, prefix) -> None:
+        session = OpenAIRealtimeSession(transport=_FakeTransport())
+        received = []
+        session.on_event(received.append)
+
+        async def scenario() -> None:
+            await session.handle_server_event({"type": f"{prefix}audio.delta", "delta": "AAA="})
+            await session.handle_server_event({"type": f"{prefix}audio_transcript.delta", "delta": "hi"})
+            await session.handle_server_event({"type": f"{prefix}text.delta", "delta": "there"})
+
+        asyncio.run(scenario())
+        assert [(e.kind, e.audio_bytes or e.text) for e in received] == [
+            ("audio", b"\x00\x00"), ("text", "hi"), ("text", "there")
+        ]
+
     def test_ring_eviction_delete_barge_in_rollover_and_tools(self) -> None:
         now = [0.0]
         transport = _FakeTransport()

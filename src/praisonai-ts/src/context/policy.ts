@@ -22,7 +22,9 @@
 import { CompactionRoute, CompactionStrategy } from './compaction-types';
 import type { CompactionRouteType, CompactionStrategyType } from './compaction-types';
 import { FALLBACK_DEFAULT_MODEL } from '../llm/default-model';
+import { estimateMessagesTokens, estimateTokensHeuristic, estimateToolSchemaTokens } from './token-estimate';
 export { CompactionRoute, CompactionStrategy } from './compaction-types';
+export * from './token-estimate';
 export type { CompactionRouteType, CompactionStrategyType } from './compaction-types';
 
 // ============================================================================
@@ -64,9 +66,10 @@ export type ModelOverrides = Record<string, Record<string, any>>;
 // ============================================================================
 
 /**
- * Model context-window sizes. Python parity with `MODEL_LIMITS` in
- * context/budgeter.py. Insertion order matters for the partial-match
- * fallback in {@link getModelLimit}, exactly as it does in Python.
+ * Model context-window sizes, as in `MODEL_LIMITS` in Python's
+ * context/budgeter.py and in LiteLLM's table, which Python asks first.
+ * A name that is not listed gets the size of the longest entry it contains, so
+ * `claude-opus-5` also stands for the next small version of that family.
  */
 export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   // OpenAI -- gpt-6 family
@@ -75,10 +78,15 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   'gpt-6.2-sol': 922000,
   'gpt-6.2-astra': 922000,
   'gpt-6': 922000,
-  // OpenAI -- gpt-5 family (1M context window)
-  'gpt-5': 1047576,
-  'gpt-5-mini': 1047576,
-  'gpt-5-nano': 1047576,
+  // OpenAI -- gpt-5 family (input tokens: the window less the 128K that an answer may take)
+  'gpt-5': 272000,
+  'gpt-5-mini': 272000,
+  'gpt-5-nano': 272000,
+  'gpt-5.4': 922000,
+  'gpt-5.4-mini': 272000,
+  'gpt-5.4-nano': 272000,
+  'gpt-5.5': 922000,
+  'gpt-5.6': 922000,
   // OpenAI -- gpt-4.1 family (1M context window)
   'gpt-4.1': 1047576,
   'gpt-4.1-mini': 1047576,
@@ -94,9 +102,20 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   'o3-mini': 200000,
   'o3': 200000,
   'o4-mini': 200000,
-  // Anthropic
-  'claude-sonnet-5-5': 1000000,
+  // Anthropic -- one million tokens from Opus 4.6 and Sonnet 4.6 on
+  'claude-fable-5': 1000000,
+  'claude-mythos-5': 1000000,
+  'claude-opus-5': 1000000,
   'claude-opus-5-5': 1000000,
+  'claude-sonnet-5': 1000000,
+  'claude-sonnet-5-5': 1000000,
+  'claude-haiku-5': 1000000,
+  'claude-opus-4-8': 1000000,
+  'claude-opus-4-7': 1000000,
+  'claude-opus-4-6': 1000000,
+  'claude-sonnet-4-6': 1000000,
+  'claude-opus-4': 200000,
+  'claude-sonnet-4': 200000,
   'claude-haiku-4-5': 200000,
   'claude-3-5-sonnet': 200000,
   'claude-3-5-haiku': 200000,
@@ -104,8 +123,15 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   'claude-3-sonnet': 200000,
   'claude-3-haiku': 200000,
   // Google
+  'gemini-4': 1048576,
+  'gemini-3': 1048576,
   'gemini-3.8-flash': 1048576,
   'gemini-3.5-flash-lite': 1048576,
+  'gemini-2.5': 1048576,
+  // The picture model is far smaller: the lower of the sizes Google documents
+  'gemini-2.5-flash-image': 32768,
+  'gemini-flash': 1048576,
+  'gemini-pro-latest': 1048576,
   'gemini-2.0-flash': 1048576,
   'gemini-1.5-pro': 2097152,
   'gemini-1.5-flash': 1048576,
@@ -114,9 +140,8 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
 };
 
 /**
- * Default output reserves by model family. Python parity with
- * `OUTPUT_RESERVES` in context/budgeter.py (insertion order matters for the
- * substring match in {@link getOutputReserve}).
+ * Default output reserves by model family, as in `OUTPUT_RESERVES` in Python's
+ * context/budgeter.py. The longest entry that a name contains counts.
  */
 export const OUTPUT_RESERVES: Readonly<Record<string, number>> = {
   'gpt-6': 32768,
@@ -129,13 +154,34 @@ export const OUTPUT_RESERVES: Readonly<Record<string, number>> = {
   'gpt-3.5-turbo': 4096,
   'o3': 100000,
   'o4-mini': 100000,
+  'claude-fable-5': 32768,
+  'claude-mythos-5': 32768,
   'claude-sonnet-5': 32768,
   'claude-opus-5': 32768,
+  'claude-haiku-5': 32768,
+  'claude-opus-4': 16384,
+  'claude-sonnet-4': 16384,
   'claude-haiku-4-5': 16384,
   'claude-3': 8192,
   'gemini': 8192,
   'default': 8000,
 };
+
+/** The value of the longest entry that the model's name contains. */
+function closest(table: Readonly<Record<string, number>>, model: string): number {
+  let name = model.toLowerCase();
+  // OpenRouter writes `claude-opus-4.6` for `claude-opus-4-6`.
+  if (name.includes('claude')) name = name.replace(/\./g, '-');
+  let best = 'default';
+  let length = 0;
+  for (const key of Object.keys(table)) {
+    if (key !== 'default' && key.length > length && name.includes(key)) {
+      best = key;
+      length = key.length;
+    }
+  }
+  return table[best];
+}
 
 /**
  * Get the context-window limit for a model.
@@ -146,17 +192,7 @@ export const OUTPUT_RESERVES: Readonly<Record<string, number>> = {
  * @returns Context window size in tokens
  */
 export function getModelLimit(model: string): number {
-  if (Object.prototype.hasOwnProperty.call(MODEL_LIMITS, model)) {
-    return MODEL_LIMITS[model];
-  }
-  // Partial match (e.g., "gpt-4o-2024-05-13" matches "gpt-4o")
-  const modelLower = model.toLowerCase();
-  for (const [key, limit] of Object.entries(MODEL_LIMITS)) {
-    if (modelLower.includes(key) || modelLower.startsWith(key)) {
-      return limit;
-    }
-  }
-  return MODEL_LIMITS['default'];
+  return closest(MODEL_LIMITS, model);
 }
 
 /**
@@ -167,199 +203,7 @@ export function getModelLimit(model: string): number {
  * @returns Output reserve in tokens
  */
 export function getOutputReserve(model: string): number {
-  const modelLower = model.toLowerCase();
-  for (const [key, reserve] of Object.entries(OUTPUT_RESERVES)) {
-    if (modelLower.includes(key)) {
-      return reserve;
-    }
-  }
-  return OUTPUT_RESERVES['default'];
-}
-
-// ============================================================================
-// Token estimation (port of context/tokens.py heuristics)
-// ============================================================================
-
-/** ~4 chars per token for ASCII (Python: ASCII_TOKENS_PER_CHAR). */
-const ASCII_TOKENS_PER_CHAR = 0.25;
-/** CJK and other scripts are denser (Python: NON_ASCII_TOKENS_PER_CHAR). */
-const NON_ASCII_TOKENS_PER_CHAR = 1.3;
-
-/**
- * Estimate token count using the character-based heuristic.
- * Python parity with `estimate_tokens_heuristic(text)` in context/tokens.py.
- *
- * @param text - Text to estimate tokens for
- * @returns Estimated token count (0 for empty text, otherwise at least 1)
- */
-export function estimateTokensHeuristic(text: string | null | undefined): number {
-  if (!text) {
-    return 0;
-  }
-  let total = 0;
-  // Iterate by code point, as Python iterates a str.
-  for (const char of text) {
-    const codePoint = char.codePointAt(0) ?? 0;
-    total += codePoint <= 127 ? ASCII_TOKENS_PER_CHAR : NON_ASCII_TOKENS_PER_CHAR;
-  }
-  return Math.max(1, Math.floor(total));
-}
-
-/**
- * Serialise a value the way Python's `json.dumps(value)` does with default
- * arguments: `", "` / `": "` separators and `ensure_ascii=True`. Used so the
- * tool-schema token estimate matches Python's character count.
- */
-function pyJsonDumps(value: unknown): string {
-  if (value === null || value === undefined) {
-    return 'null';
-  }
-  if (typeof value === 'boolean') {
-    return value ? 'true' : 'false';
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      return value > 0 ? 'Infinity' : value < 0 ? '-Infinity' : 'NaN';
-    }
-    return String(value);
-  }
-  if (typeof value === 'string') {
-    // JSON.stringify handles quoting/escaping; then escape non-ASCII as \uXXXX
-    // (UTF-16 code units, matching Python's ensure_ascii surrogate pairs).
-    return JSON.stringify(value).replace(/[\u0080-\uffff]/g, (ch) => {
-      return '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0');
-    });
-  }
-  if (Array.isArray(value)) {
-    return '[' + value.map(pyJsonDumps).join(', ') + ']';
-  }
-  if (typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, v]) => typeof v !== 'function' && typeof v !== 'undefined')
-      .map(([k, v]) => pyJsonDumps(String(k)) + ': ' + pyJsonDumps(v));
-    return '{' + entries.join(', ') + '}';
-  }
-  // Functions/symbols are not JSON-serialisable in Python either.
-  throw new TypeError(`Object of type ${typeof value} is not JSON serializable`);
-}
-
-/**
- * Estimate tokens for a single chat message.
- * Python parity with `estimate_message_tokens(message, use_accurate=False)`
- * in context/tokens.py (heuristic mode only).
- *
- * @param message - Message dict with role, content, optional tool_calls, etc.
- * @returns Estimated token count
- */
-export function estimateMessageTokens(message: ContextMessage): number {
-  // Role overhead (~4 tokens for role markers)
-  let total = 4;
-
-  // Content
-  const content = message['content'] ?? '';
-  if (typeof content === 'string') {
-    total += estimateTokensHeuristic(content);
-  } else if (Array.isArray(content)) {
-    // Multi-part content (text, images, etc.)
-    for (const part of content) {
-      if (part !== null && typeof part === 'object' && !Array.isArray(part)) {
-        if ('text' in part) {
-          total += estimateTokensHeuristic(String(part['text']));
-        } else if ('type' in part) {
-          // Image or other media - estimate based on type
-          if (part['type'] === 'image_url') {
-            total += 85; // Base image token cost
-          } else {
-            total += estimateTokensHeuristic(pyJsonDumps(part));
-          }
-        }
-      } else {
-        total += estimateTokensHeuristic(String(part));
-      }
-    }
-  }
-
-  // Tool calls
-  if ('tool_calls' in message) {
-    const toolCalls = message['tool_calls'] ?? [];
-    if (Array.isArray(toolCalls)) {
-      for (const toolCall of toolCalls) {
-        if (toolCall !== null && typeof toolCall === 'object') {
-          // Function name and arguments
-          const func = toolCall['function'] ?? {};
-          total += estimateTokensHeuristic(String(func['name'] ?? ''));
-          total += estimateTokensHeuristic(String(func['arguments'] ?? ''));
-          total += 10; // Overhead for tool call structure
-        }
-      }
-    }
-  }
-
-  // Tool call ID (for tool responses)
-  if ('tool_call_id' in message) {
-    total += 10;
-  }
-
-  // Name field
-  if ('name' in message) {
-    total += estimateTokensHeuristic(message['name'] == null ? '' : String(message['name']));
-  }
-
-  return total;
-}
-
-/**
- * Estimate total tokens for a list of messages.
- * Python parity with `estimate_messages_tokens(messages, use_accurate=False)`
- * in context/tokens.py.
- *
- * @param messages - List of message dicts
- * @returns Total estimated token count
- */
-export function estimateMessagesTokens(messages: ContextMessage[] | null | undefined): number {
-  if (!messages || messages.length === 0) {
-    return 0;
-  }
-  let total = 0;
-  for (const msg of messages) {
-    total += estimateMessageTokens(msg);
-  }
-  // Add overhead for message array structure
-  total += 3; // Array markers
-  return total;
-}
-
-/**
- * Estimate tokens for tool/function schemas.
- * Python parity with `estimate_tool_schema_tokens(tools, use_accurate=False)`
- * in context/tokens.py.
- *
- * @param tools - List of tool definitions
- * @returns Estimated token count
- */
-export function estimateToolSchemaTokens(tools: ToolSchema[] | null | undefined): number {
-  if (!tools || tools.length === 0) {
-    return 0;
-  }
-  // Serialize tools to JSON and estimate
-  try {
-    return estimateTokensHeuristic(pyJsonDumps(tools));
-  } catch {
-    // Fallback: estimate per-tool
-    let total = 0;
-    for (const tool of tools) {
-      if (tool !== null && typeof tool === 'object') {
-        try {
-          total += estimateTokensHeuristic(pyJsonDumps(tool));
-        } catch {
-          total += 100;
-        }
-      } else {
-        total += 100; // Default estimate per tool
-      }
-    }
-    return total;
-  }
+  return closest(OUTPUT_RESERVES, model);
 }
 
 // ============================================================================
@@ -521,7 +365,7 @@ const LARGE_TOOL_OUTPUT_CHARS = 1000;
  * @example
  * ```ts
  * const policy = new ContextCompactionPolicy({ triggerAt: 0.85 });
- * const result = policy.computeContextBudget(messages, 'gpt-4o-mini');
+ * const result = policy.computeContextBudget(messages, 'gpt-6-luna');
  * if (result.needsAction) { ... }
  * ```
  */

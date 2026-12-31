@@ -113,11 +113,7 @@ class RecipeProvider(BaseProvider):
             )
         
         if result.get("error"):
-            return InvokeResult(
-                ok=False,
-                status="error",
-                error=result["error"].get("message", str(result["error"])),
-            )
+            return self._failed(result)
         
         data = result.get("data", {})
         return InvokeResult(
@@ -134,67 +130,20 @@ class RecipeProvider(BaseProvider):
         config: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Invoke a recipe endpoint with streaming."""
-        import json
-        import urllib.request
-        
         body = {
             "recipe": name,
             "input": input_data or {},
             "config": config or {},
         }
         
-        full_url = f"{self.base_url}/v1/recipes/stream"
-        
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        }
-        if self.api_key:
-            headers["X-API-Key"] = self.api_key
-        
-        data = json.dumps(body).encode("utf-8")
-        
-        try:
-            req = urllib.request.Request(full_url, data=data, headers=headers, method="POST")
-            
-            with urllib.request.urlopen(req, timeout=300) as response:
-                buffer = ""
-                for line in response:
-                    line = line.decode("utf-8")
-                    buffer += line
-                    
-                    if buffer.endswith("\n\n"):
-                        event_type = "message"
-                        event_data = ""
-                        
-                        for part in buffer.strip().split("\n"):
-                            if part.startswith("event:"):
-                                event_type = part[6:].strip()
-                            elif part.startswith("data:"):
-                                event_data = part[5:].strip()
-                        
-                        if event_data:
-                            try:
-                                yield {"event": event_type, "data": json.loads(event_data)}
-                            except json.JSONDecodeError:
-                                yield {"event": event_type, "data": event_data}
-                        
-                        buffer = ""
-                        
-        except Exception as e:
-            yield {"event": "error", "data": {"error": str(e)}}
+        yield from self._stream_or_error("POST", "/v1/recipes/stream", body)
     
     def health(self) -> HealthResult:
         """Check recipe server health."""
         result = self._make_request("GET", "/health")
         
         if result.get("error"):
-            return HealthResult(
-                healthy=False,
-                status="unhealthy",
-                provider_type=self.provider_type,
-                metadata={"error": result["error"].get("message", str(result["error"]))},
-            )
+            return self._unhealthy(result)
         
         data = result.get("data", {})
         return HealthResult(

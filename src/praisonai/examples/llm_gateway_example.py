@@ -45,7 +45,7 @@ def example_litellm_proxy():
         name="Code Assistant",
         role="Python Developer",
         goal="Help with Python programming",
-        llm="litellm-proxy/gpt-4",  # Use any model configured in your proxy
+        llm="litellm-proxy/gpt-6-luna",  # Use any model configured in your proxy
         instructions="You are an expert Python developer."
     )
     
@@ -96,11 +96,11 @@ def example_multi_agent_gateway():
         instructions="You excel at research and analysis."
     )
     
-    # Code agent using LiteLLM Proxy for GPT-4
+    # Code agent using LiteLLM Proxy for GPT-6 Luna
     code_agent = Agent(
         name="Coder",
         role="Software Engineer",
-        llm="litellm-proxy/gpt-4",
+        llm="litellm-proxy/gpt-6-luna",
         instructions="You are an expert programmer."
     )
     
@@ -170,7 +170,7 @@ def example_gateway_with_fallback():
     agent = Agent(
         name="Reliable Assistant",
         role="Assistant with Fallback",
-        llm="fallback/gpt-3.5-turbo",
+        llm="fallback/gpt-6-luna",
         instructions="You are a reliable assistant with automatic fallback."
     )
     

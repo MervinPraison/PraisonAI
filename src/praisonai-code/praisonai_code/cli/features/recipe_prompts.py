@@ -95,7 +95,7 @@ AVAILABLE TOOLS (Use exact names)
 # Hierarchical process documentation
 HIERARCHICAL_PROCESS_DOC = """
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-HIERARCHICAL PROCESS (CRITICAL - MUST PRESERVE)
+HIERARCHICAL PROCESS (only for recipes that already use it)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ## What is Hierarchical Process?
@@ -103,10 +103,10 @@ In hierarchical mode, a MANAGER agent validates each step's output before
 proceeding to the next step. If the manager rejects a step, the workflow
 stops with status='failed' and includes a failure_reason.
 
-## MANDATORY YAML Fields (NEVER REMOVE):
+## YAML Fields (KEEP them if the recipe has them, do NOT add them if it does not):
 ```yaml
 process: hierarchical
-manager_llm: gpt-4o-mini
+manager_llm: <the model the recipe already names>
 ```
 
 ## Why Hierarchical Matters:
@@ -142,16 +142,16 @@ SPECIALIZED AGENT TYPES
 
 ## AudioAgent - Text-to-Speech / Speech-to-Text
 - Use `agent: AudioAgent` in agent definition
-- TTS: llm: openai/tts-1 or openai/tts-1-hd
+- TTS: llm: openai/gpt-audio-1.5
 - STT: llm: openai/gpt-transcribe or groq/whisper-large-v3
 
 ## ImageAgent - Image Generation
 - Use `agent: ImageAgent` in agent definition
-- llm: openai/dall-e-3 or openai/dall-e-2
+- llm: openai/gpt-image-2.5-flare or openai/gpt-image-2.6-sunburst
 
 ## VideoAgent - Video Generation
 - Use `agent: VideoAgent` in agent definition
-- llm: openai/sora-2 or gemini/veo-3.1-generate-preview
+- llm: vertex_ai/veo-3.1-generate-001 (needs GOOGLE_APPLICATION_CREDENTIALS and VERTEXAI_PROJECT)
 
 ## OCRAgent - Text Extraction from Documents
 - Use `agent: OCRAgent` in agent definition

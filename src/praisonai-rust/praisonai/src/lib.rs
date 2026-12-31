@@ -83,6 +83,7 @@ pub mod telemetry;
 pub mod thinking;
 pub mod tools;
 pub mod trace;
+mod values;
 pub mod workflows;
 
 // Parity module - Python SDK feature parity
@@ -126,9 +127,9 @@ pub use hooks::{
     Hook, HookDecision, HookEvent, HookInput, HookOutcome, HookRegistry, HookResult, HookRunner,
 };
 pub use llm::{
-    AnthropicProvider, GeminiProvider, LlmConfig, LlmEvent, LlmEventStream, LlmProvider,
-    LlmRequest, LlmResponse, Message, MockLlmProvider, OpenAiProvider, OpenAiResponsesProvider,
-    OutputSchema, Role, ToolCall, Usage,
+    AnthropicProvider, GeminiProvider, ImageInput, LlmConfig, LlmEvent, LlmEventStream,
+    LlmProvider, LlmRequest, LlmResponse, Message, MockLlmProvider, OpenAiProvider,
+    OpenAiResponsesProvider, OutputSchema, Role, ToolCall, Usage,
 };
 pub use memory::{ConversationHistory, Memory, MemoryAdapter};
 pub use session::{
@@ -436,7 +437,8 @@ pub use parity::{
 
 // Note: The following Python SDK items have Rust equivalents:
 // - `AUTONOMY_PRESETS` - exported from presets module
-// - `RAGCitation` - exported as Citation from rag module  
+// - `RAGCitation` - an alias for `Citation` of the deep research types, not for
+//   the `Citation` that `RAG` returns: that one is `rag::Citation`
 // - `Workflow` - exported from parity module
 // - `loop` is a reserved keyword in Rust, use `loop_step` instead
 // - `config`, `db`, `obs`, `memory`, `tools`, `workflows` are modules in Python

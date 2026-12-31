@@ -22,7 +22,7 @@ def steward_main(
         Optional[List[str]],
         typer.Option("--allow-author", help="Allowed logins for review threads and directives. Repeat or use commas."),
     ] = None,
-    model: Optional[str] = typer.Option(None, "--model", "-m", help="Model name (e.g. gpt-4o-mini, ollama/llama3.2)"),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="Model name (e.g. gpt-6-luna, ollama/llama3.2)"),
 ):
     """Watch a pull request and fix failing checks, conflicts, and review threads. Never merges."""
     from praisonai_code.ship.flow import ShipRefused

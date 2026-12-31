@@ -621,6 +621,13 @@ def _unwrap_shell_wrapper(segment: str) -> Optional[List[ShellOp]]:
     return parse_command(inner, dialect=dialect)
 
 
+_REDIRECT_RE = re.compile(r"\d*(?:&?>>?\|?|<{1,3})&?")
+
+
+def _is_assignment(word: str) -> bool:
+    return "=" in word and word.split("=", 1)[0].isidentifier()
+
+
 def _basename(executable: str) -> str:
     """Return the basename of *executable* (``/bin/rm`` -> ``rm``)."""
     return executable.rsplit("/", 1)[-1]
@@ -943,6 +950,44 @@ def parse_command(cmd: str, *, dialect: str = DIALECT_POSIX) -> List[ShellOp]:
     except Exception:  # noqa: BLE001 - conservative: never weaken a rule on parse failure
         # Any unexpected failure must not weaken the rule: fall back.
         return [_fallback_op(cmd, dialect)]
+
+
+def variable_settings(cmd: str) -> List[str]:
+    """Return the simple commands in *cmd* that set variables, as they are written.
+
+    ``A=1 x``, ``env A=1 x``, ``sudo A=1 x`` and ``A=1`` alone. Any other argument
+    of ``env`` before the command counts too (``env -i x``). The variables are not
+    part of the operations that :func:`parse_command` returns.
+    """
+    found: List[str] = []
+    for segment in _split_simple_commands(cmd):
+        for inner in _extract_substitutions(segment):
+            found += variable_settings(inner)
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            words = segment.split()
+        while words:
+            name = _basename(words[0])
+            redirect = _REDIRECT_RE.match(words[0])
+            if redirect:
+                words = words[1 if redirect.end() < len(words[0]) else 2:]
+            elif _is_assignment(words[0]):
+                found.append(segment)
+                break
+            elif name in _POSIX_SHELLS and "-c" in words[1:-1]:
+                found += variable_settings(words[words.index("-c", 1) + 1])
+                break
+            elif name in _POSIX_PREFIX_WRAPPERS:
+                rest = _skip_wrapper_operands(name, words[1:])
+                skipped = words[1:len(words) - len(rest)]
+                if any(name == "env" or _is_assignment(w) for w in skipped):
+                    found.append(segment)
+                    break
+                words = rest
+            else:
+                break
+    return found
 
 
 def expand_nested_home(cmd: str, home: str) -> str:

@@ -5,7 +5,7 @@ Provides hook-based injection of training suggestions into agent prompts.
 This allows training data to be applied at runtime without modifying the Agent class.
 
 Usage:
-    from praisonai.train.agents import apply_training, remove_training
+    from praisonai_train.train.agents import apply_training, remove_training
     from praisonaiagents import Agent
     
     agent = Agent(name="assistant", instructions="Be helpful")
@@ -27,7 +27,8 @@ Usage:
 """
 
 import logging
-from typing import Optional, TYPE_CHECKING
+from typing import Any, Dict, Optional, TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 if TYPE_CHECKING:
     from praisonaiagents import Agent
@@ -39,6 +40,12 @@ logger = logging.getLogger(__name__)
 
 # Attribute name for storing hook ID on agent
 _TRAINING_HOOK_ATTR = "_training_hook_id"
+
+# TrainingHook default: guide every agent. None is the name of an unnamed agent.
+_EVERY_AGENT: Any = object()
+
+# hook registry -> {agent name: ID of the training hook that applies to it}
+_applied: "WeakKeyDictionary[Any, Dict[Optional[str], str]]" = WeakKeyDictionary()
 
 
 class TrainingHook:
@@ -62,14 +69,17 @@ class TrainingHook:
         # Hook is called automatically by the agent's hook system
     """
     
-    def __init__(self, profile: TrainingProfile):
+    def __init__(self, profile: TrainingProfile, agent_name: Optional[str] = _EVERY_AGENT):
         """
         Initialize the training hook.
         
         Args:
             profile: The training profile with suggestions to inject
+            agent_name: Only guide the agent with this name. Agents share one
+                hook registry by default. Without it, every agent is guided.
         """
         self.profile = profile
+        self.agent_name = agent_name
     
     def __call__(self, event):
         """
@@ -85,6 +95,10 @@ class TrainingHook:
         """
         # Lazy import to avoid circular dependencies
         from praisonaiagents.hooks import HookResult
+        
+        if (self.agent_name is not _EVERY_AGENT
+                and getattr(event, 'agent_name', None) != self.agent_name):
+            return HookResult.allow()
         
         # Build training guidance section
         guidance = self._build_guidance()
@@ -139,6 +153,10 @@ def apply_training(
     This function registers a hook that injects training suggestions
     into the agent's prompts at runtime.
     
+    Agents that share a hook registry (the default) are told apart by name. Agents
+    of one name, and all agents without a name, share the training applied last.
+    Give each agent its own name to train them separately.
+    
     Args:
         agent: The agent to apply training to
         session_id: Training session ID to load from
@@ -177,7 +195,8 @@ def apply_training(
             return False
     
     # Create the hook
-    hook = TrainingHook(profile)
+    name = getattr(agent, 'name', None)
+    hook = TrainingHook(profile, agent_name=name)
     
     # Get the hook registry from the agent
     try:
@@ -193,6 +212,14 @@ def apply_training(
             name=f"training_hook_{profile.session_id}",
             description=f"Training guidance from session {profile.session_id}",
         )
+        
+        # Training applied earlier to this agent, or to another one of the same
+        # name, is replaced, not added to
+        by_name = _applied.setdefault(registry, {})
+        for previous_id in {getattr(agent, _TRAINING_HOOK_ATTR, None), by_name.get(name)}:
+            if previous_id is not None:
+                registry.unregister(previous_id)
+        by_name[name] = hook_id
         
         # Store hook ID on agent for later removal
         setattr(agent, _TRAINING_HOOK_ATTR, hook_id)
@@ -218,7 +245,8 @@ def remove_training(agent: "Agent") -> bool:
         agent: The agent to remove training from
         
     Returns:
-        True if training was removed, False if no training was applied
+        True if training was removed, False if none was applied, or if another
+        agent of the same name has replaced it
         
     Example:
         remove_training(agent)
@@ -231,8 +259,11 @@ def remove_training(agent: "Agent") -> bool:
     
     try:
         registry = agent._hook_runner.registry
-        registry.unregister(hook_id)
+        removed = registry.unregister(hook_id)
         delattr(agent, _TRAINING_HOOK_ATTR)
+        if not removed:
+            logger.debug("Training was already replaced by another agent of this name")
+            return False
         logger.info(f"Removed training from agent '{agent.name}'")
         return True
     except Exception as e:

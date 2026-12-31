@@ -1,11 +1,11 @@
+import { importAISDK } from './import-ai';
+
 /**
  * Get AI SDK version if available
  */
 export async function getAISDKVersion(): Promise<string | null> {
   try {
-    // Use variable to prevent TypeScript from resolving at compile time
-    const moduleName = 'ai';
-    await import(moduleName);
+    await importAISDK();
     // AI SDK doesn't export version directly, so we check package.json.
     // A dynamic import rather than require(): a bare require() in this file
     // makes scripts/esm-shim.js prepend a top-level-await createRequire banner
@@ -19,7 +19,7 @@ export async function getAISDKVersion(): Promise<string | null> {
       // the grammar level (TS1324) yet emits the right thing -- `require(s)`
       // with the attribute dropped. The ESM build accepts it as-is.
       // @ts-ignore
-      const pkg = await import(pkgPath, { with: { type: 'json' } });
+      const pkg = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ pkgPath, { with: { type: 'json' } });
       return (pkg.default ?? pkg).version;
     } catch {
       return 'installed';

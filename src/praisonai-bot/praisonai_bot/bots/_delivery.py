@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from praisonaiagents.bots import BotProtocol, PlatformCapabilities
 
 from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
-from ._streaming import DraftStreamer, StreamingConfig, StreamingMode
 from ._rate_limit import RateLimiter
 from ._resilience import (
     BackoffPolicy,
@@ -42,15 +41,18 @@ RECOVERED_PREFIX = (
 def _annotate_recovered_payload(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
     """Prefix a recovered entry's textual content with ``RECOVERED_PREFIX``.
 
-    Only string ``content`` is labelled; non-text payloads are returned
-    unchanged so a media/structured send is never corrupted. Returns a new dict
-    so the persisted payload is untouched.
+    Only a string ``content`` (or ``text``, in the gateway's own outbox) is
+    labelled; non-text payloads are returned unchanged so a media/structured
+    send is never corrupted. So is a text whose split into messages is already
+    stored: it goes on after the last message that was confirmed. Returns a new
+    dict so the persisted payload is untouched.
     """
-    content = payload.get("content")
-    if not isinstance(content, str) or content.startswith(RECOVERED_PREFIX):
+    field = "content" if "content" in payload else "text"
+    content = payload.get(field)
+    if not isinstance(content, str) or content.startswith(RECOVERED_PREFIX) or "chunks" in payload:
         return payload
     annotated = dict(payload)
-    annotated["content"] = f"{RECOVERED_PREFIX}{content}"
+    annotated[field] = f"{RECOVERED_PREFIX}{content}"
     return annotated
 
 
@@ -93,7 +95,6 @@ class UnifiedDelivery:
         self.bot = bot
         self._capabilities: Optional["PlatformCapabilities"] = None
         self._rate_limiter: Optional[RateLimiter] = None
-        self._streamer: Optional[DraftStreamer] = None
         self._background_tasks: set[asyncio.Task] = set()
     
     @property
@@ -177,14 +178,6 @@ class UnifiedDelivery:
             List containing the final message
         """
         caps = self.capabilities
-        
-        if self._streamer is None:
-            config = StreamingConfig(
-                mode=StreamingMode.DRAFT,
-                min_interval=caps.edit_interval_ms / 1000.0,
-                min_delta=50,
-            )
-            self._streamer = DraftStreamer(self.bot, config)
         
         # Send initial placeholder
         message = await self.bot.send_message(

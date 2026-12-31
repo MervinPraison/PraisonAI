@@ -9,13 +9,19 @@ Implementation of CliBackendProtocol for Claude Code CLI following OpenClaw patt
 import os
 import json
 import asyncio
+import contextlib
 import subprocess
 import copy
 import logging
-from contextlib import suppress
 from typing import Optional, List, Dict, Any, AsyncIterator
 
+from ._process import communicate, end_async_process, ends_with_program, running
+
 logger = logging.getLogger(__name__)
+
+# One event is one line, with a whole message or tool result in it. asyncio allows 64 KB.
+MAX_LINE_BYTES = 64 * 1024 * 1024
+_STDERR_TAIL_MAX_BYTES = 100_000
 
 try:
     from praisonaiagents import CliBackendProtocol, CliBackendConfig, CliSessionBinding, CliBackendResult, CliBackendDelta
@@ -75,6 +81,15 @@ DEFAULT_CONFIG = CliBackendConfig(
     serialize=True,
     timeout_ms=300_000
 )
+
+
+async def _read_stderr_tail(stream: asyncio.StreamReader) -> bytearray:
+    """Drain stderr without retaining more than the last diagnostic bytes."""
+    tail = bytearray()
+    while chunk := await stream.read(8192):
+        tail.extend(chunk)
+        del tail[:-_STDERR_TAIL_MAX_BYTES]
+    return tail
 
 
 class ClaudeCodeBackend:
@@ -196,7 +211,9 @@ class ClaudeCodeBackend:
     async def stream(self, prompt: str, **kwargs) -> AsyncIterator[CliBackendDelta]:
         """Stream response deltas from Claude CLI."""
         cmd = self._build_command(prompt, output_format="stream-json", **kwargs)
-        process = None
+        process = errors = None
+        guard = contextlib.ExitStack()
+        finished = False
         
         try:
             process = await asyncio.create_subprocess_exec(
@@ -204,24 +221,27 @@ class ClaudeCodeBackend:
                 stdin=asyncio.subprocess.PIPE if self.config.input == "stdin" else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=self._get_env()
+                cwd=kwargs.get("cwd"),
+                env=self._get_env(),
+                start_new_session=True,
+                limit=MAX_LINE_BYTES,
             )
+            running.add(process)
+            guard.enter_context(ends_with_program(process))
+            # Read from the start: the CLI stops once the pipe is full.
+            errors = asyncio.create_task(_read_stderr_tail(process.stderr))
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.config.timeout_ms / 1000
             
             # Send prompt to stdin if needed
             if self.config.input == "stdin" and process.stdin is not None:
-                process.stdin.write(prompt.encode())
-                await process.stdin.drain()
+                # A CLI that ended without reading it says why in its output.
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    process.stdin.write(prompt.encode())
+                    await asyncio.wait_for(process.stdin.drain(), deadline - loop.time())
                 process.stdin.close()
             
-            # Stream with timeout protection
-            timeout_seconds = self.config.timeout_ms / 1000
-            start_time = asyncio.get_event_loop().time()
-            
-            async for line in self._read_lines(process.stdout):
-                # Check timeout on each iteration
-                if asyncio.get_event_loop().time() - start_time > timeout_seconds:
-                    raise TimeoutError(f"Claude CLI streaming timed out after {self.config.timeout_ms}ms")
-                
+            async for line in self._read_lines(process.stdout, deadline):
                 if line.strip():
                     try:
                         event = json.loads(line)
@@ -245,23 +265,22 @@ class ClaudeCodeBackend:
             try:
                 await asyncio.wait_for(process.wait(), timeout=5.0)  # Short final wait
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+                await end_async_process(process)
                 
             if process.returncode != 0:
-                stderr = await process.stderr.read()
-                error_msg = stderr.decode() if stderr else f"Process exited {process.returncode}"
+                # A child that is still running may hold it
+                stderr = await asyncio.wait_for(errors, deadline - loop.time())
+                error_msg = stderr.decode(errors="replace") if stderr else f"Process exited {process.returncode}"
                 yield CliBackendDelta(
                     type="error",
                     content=f"Claude CLI error: {error_msg}",
                     metadata={"return_code": process.returncode}
                 )
+            finished = True
                 
         except asyncio.TimeoutError:
-            # Kill the process if it's still running
             if process:
-                process.kill()
-                await process.wait()
+                await end_async_process(process)
             yield CliBackendDelta(
                 type="error",
                 content=f"Claude CLI streaming timed out after {self.config.timeout_ms}ms",
@@ -274,6 +293,18 @@ class ClaudeCodeBackend:
                 content=f"Stream error: {str(e)}",
                 metadata={"command": cmd}
             )
+        
+        finally:
+            # An error, a cancellation, or a caller that stopped reading. The CLI may
+            # have ended by itself, with a child that still holds its output.
+            try:
+                guard.close()
+                if errors is not None:
+                    errors.cancel()
+                    await asyncio.gather(errors, return_exceptions=True)
+            finally:
+                if process and not finished:
+                    await end_async_process(process)
     
     def _build_command(
         self,
@@ -353,21 +384,17 @@ class ClaudeCodeBackend:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
-            env=self._get_env()
+            env=self._get_env(),
+            start_new_session=True,
         )
         
         try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(stdin_data.encode() if stdin_data is not None else None),
+            stdout, stderr = await communicate(
+                process,
+                stdin_data.encode() if stdin_data is not None else None,
                 timeout=self.config.timeout_ms / 1000,
             )
-        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            if process.returncode is None:
-                with suppress(ProcessLookupError):
-                    process.kill()
-            await process.wait()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+        except asyncio.TimeoutError as exc:
             raise TimeoutError(f"Claude CLI timed out after {self.config.timeout_ms}ms") from exc
         
         if process.returncode != 0:
@@ -376,10 +403,11 @@ class ClaudeCodeBackend:
         
         return stdout.decode()
     
-    async def _read_lines(self, stream) -> AsyncIterator[str]:
-        """Read lines from async stream."""
+    async def _read_lines(self, stream, deadline: float) -> AsyncIterator[str]:
+        """Read lines from async stream, until ``deadline`` on the loop's clock."""
+        loop = asyncio.get_running_loop()
         while True:
-            line = await stream.readline()
+            line = await asyncio.wait_for(stream.readline(), deadline - loop.time())
             if not line:
                 break
             yield line.decode().rstrip('\n')

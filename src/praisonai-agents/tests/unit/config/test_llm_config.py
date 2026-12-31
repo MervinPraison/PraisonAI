@@ -80,8 +80,8 @@ def test_fallback_models_defensive_copy():
 
     original_list.append("gemini-pro")
 
-    assert agent.fallback_models == ["claude-3-5-sonnet", "gpt-4o-mini"]
-    assert "gemini-pro" not in agent.fallback_models
+    assert agent.fallback_models == ["anthropic/claude-3-5-sonnet", "gpt-4o-mini"]
+    assert "gemini/gemini-pro" not in agent.fallback_models
 
 
 def test_llm_config_serialization():

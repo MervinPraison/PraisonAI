@@ -24,16 +24,26 @@ logger = logging.getLogger(__name__)
 _STRUCTURAL_FIELDS = {"tools", "tasks", "role", "goal", "backstory"}
 
 # Explicit safety gates: an adapter that cannot honour them must not run.
-_SAFETY_FIELDS = frozenset({"approval", "guardrails"})
+_SAFETY_FIELDS = frozenset({"approval", "guardrail", "guardrails", "permissions"})
+
+
+def yaml_guardrail(details: Dict[str, Any]) -> Any:
+    """The guardrail of an agent or a task in YAML: ``guardrails``, else the older ``guardrail``."""
+    value = details.get("guardrails")
+    return value if value is not None else details.get("guardrail")
 
 
 def _is_active_gate(field: str, value: Any) -> bool:
     """True when dropping ``field`` would remove a real gate.
 
-    Disabled values (``approval: false``, ``guardrails: null``) and
-    auto-approve (``--trust`` -> backend ``auto``) gate nothing, so dropping
-    them is harmless. Unparseable approval config fails closed.
+    Disabled values (``approval: false``, ``guardrails: null``),
+    auto-approve (``--trust`` -> backend ``auto``) and ``permissions`` that only
+    allow gate nothing, so dropping them is harmless. Unparseable approval
+    config fails closed.
     """
+    if field == "permissions" and isinstance(value, dict):
+        actions = (rule.get("action") if isinstance(rule, dict) else rule for rule in value.values())
+        return any(str(action).strip().lower() != "allow" for action in actions)
     if field != "approval":
         return bool(value)
     try:
@@ -42,6 +52,23 @@ def _is_active_gate(field: str, value: Any) -> bool:
     except Exception:
         return True
     return spec.enabled and spec.backend not in ("auto", "none")
+
+
+def dropped_safety_fields(details: Dict[str, Any], supported: FrozenSet[str]) -> List[str]:
+    """Names of the active safety fields of an agent and its tasks that ``supported`` leaves out."""
+    # The two guardrail keys are one gate: ``guardrails: false`` switches both off.
+    gate = yaml_guardrail(details)
+    dropped = sorted(
+        f for f in _SAFETY_FIELDS - supported
+        if f in details and _is_active_gate(f, gate if f.startswith("guardrail") else details[f])
+    )
+    # An adapter that checks a task's guardrail lists "tasks.guardrails".
+    tasks = None if "tasks.guardrails" in supported else details.get("tasks")
+    dropped += [
+        f"tasks.{name}.guardrails" for name, task in (tasks.items() if isinstance(tasks, dict) else ())
+        if isinstance(task, dict) and yaml_guardrail(task)
+    ]
+    return dropped
 
 
 def warn_unsupported_fields(adapter: Any, spec_extras: Dict[str, Any]) -> None:
@@ -54,16 +81,14 @@ def warn_unsupported_fields(adapter: Any, spec_extras: Dict[str, Any]) -> None:
     feature set, so no warning is emitted there.
 
     Non-safety fields only warn. Explicit safety gates (``approval``,
-    ``guardrails``) fail closed: running with the gate silently dropped would
+    ``guardrails``, ``permissions``) fail closed: running with the gate silently dropped would
     execute tools the YAML author asked to be gated (safe by default).
     """
     supported = getattr(adapter, "SUPPORTED_YAML_FIELDS", frozenset())
     if not supported:
         return
     unhandled = set(spec_extras.keys()) - supported - _STRUCTURAL_FIELDS
-    dropped_safety = sorted(
-        f for f in unhandled & _SAFETY_FIELDS if _is_active_gate(f, spec_extras[f])
-    )
+    dropped_safety = dropped_safety_fields(spec_extras, supported)
     if dropped_safety:
         raise ValueError(
             f"framework={getattr(adapter, 'name', '?')!r} cannot enforce safety "

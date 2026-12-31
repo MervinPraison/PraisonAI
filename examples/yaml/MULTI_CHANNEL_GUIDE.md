@@ -99,11 +99,11 @@ See `multi-telegram-hermes-workforce.yaml` for a complete example.
    agents:
      cfo:
        instructions: "You are a CFO agent. Help with financial analysis..."
-       model: gpt-4o-mini
+       model: gpt-6-luna
      
      ops:
        instructions: "You are an ops agent. Help with system monitoring..."
-       model: gpt-4o-mini
+       model: gpt-6-luna
    ```
 
 ## Validation with Doctor

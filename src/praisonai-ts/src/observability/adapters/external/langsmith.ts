@@ -7,9 +7,10 @@
  * HTTP client. Until then (and if no key is configured) every span is recorded
  * in the in-memory adapter and nowhere else.
  *
- * Transport uses the `axios` dependency already shipped by this package, so no
- * new dependency and no vendor SDK is required. Run POST/PATCH requests are
- * queued and flushed asynchronously; the hot path never awaits vendor HTTP.
+ * Transport is the built-in `fetch`, so no dependency and no vendor SDK is
+ * required. Runs are sent in the background, one batch at a time, each with all
+ * that gathered while the one before was on its way; the hot path never awaits
+ * vendor HTTP.
  *
  * Configuration (secrets are read from the environment only, never logged):
  *   - LANGSMITH_API_KEY or LANGCHAIN_API_KEY  (required to deliver)
@@ -27,13 +28,35 @@ import type {
   ObservabilityToolConfig
 } from '../../types';
 import { MemoryObservabilityAdapter } from '../memory';
+import { setHidden } from '../../../utils/hidden';
+import { isLoopbackEndpoint } from '../../otlp/endpoint';
 
 const DEFAULT_ENDPOINT = 'https://api.smith.langchain.com';
 
+/** LangSmith takes up to 100 runs in a request. */
+const MAX_BATCH = 100;
+/** Batches kept while LangSmith is slower than the program, or cannot be reached. */
+const MAX_WAITING = 50;
+
 type HttpClient = {
-  post: (url: string, body: unknown, cfg?: unknown) => Promise<unknown>;
-  patch: (url: string, body: unknown, cfg?: unknown) => Promise<unknown>;
+  post: (url: string, body: unknown) => Promise<unknown>;
 };
+
+/** JSON client for the Runs API; an error status or 10 s without an answer rejects. */
+function createHttpClient(endpoint: string, apiKey: string): HttpClient {
+  const post = async (url: string, body: unknown): Promise<void> => {
+    const response = await fetch(endpoint + url, {
+      method: 'POST',
+      headers: { 'x-api-key': apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000)
+    });
+    // The answer is not used; dropping it frees the connection.
+    await response.body?.cancel();
+    if (!response.ok) throw new Error(`LangSmith answered with status ${response.status}`);
+  };
+  return { post };
+}
 
 /** Minimal shape of a LangSmith run payload we build from spans. */
 interface LangSmithRun {
@@ -46,8 +69,24 @@ interface LangSmithRun {
   start_time: string;
   end_time?: string;
   error?: string;
-  extra?: Record<string, unknown>;
+  inputs?: Record<string, unknown>;
+  outputs?: Record<string, unknown>;
+  extra?: { metadata?: Record<string, unknown>; events?: unknown[] };
   session_name?: string;
+}
+
+/** What is only known when a run ends. Sent as a whole: LangSmith replaces a field, it does not merge it. */
+type RunPatch = Pick<LangSmithRun, 'id' | 'trace_id' | 'dotted_order' | 'parent_run_id' | 'inputs' | 'outputs' | 'error' | 'extra' | 'end_time'>;
+
+/** Runs that go out in one request. */
+interface Batch {
+  post: Map<string, LangSmithRun>;
+  patch: RunPatch[];
+}
+
+/** LangSmith takes inputs and outputs as objects. */
+function asFields(value: unknown, key: string): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : { [key]: value };
 }
 
 /** LangSmith run_type values keyed by our SpanKind. */
@@ -68,19 +107,9 @@ function toRunType(kind: SpanKind): string {
   }
 }
 
+/** LangSmith reads six digits after the seconds: three of the clock, three of these. */
 function pad(n: number): string {
-  return n.toString().padStart(3, '0');
-}
-
-/** True for http://localhost, 127.0.0.0/8 and ::1 — the only safe plaintext hosts. */
-function isLoopbackEndpoint(url: string): boolean {
-  let host: string;
-  try {
-    host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  } catch {
-    return false;
-  }
-  return host === 'localhost' || host === '::1' || /^127\.\d+\.\d+\.\d+$/.test(host);
+  return (n % 1000).toString().padStart(3, '0');
 }
 
 /**
@@ -112,17 +141,24 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
   private endpoint: string = DEFAULT_ENDPOINT;
   private project?: string;
   private memory: MemoryObservabilityAdapter;
-  private config: ObservabilityToolConfig;
+  private config!: ObservabilityToolConfig;
 
+  /** The runs that have not ended. */
   private runs: Map<string, LangSmithRun> = new Map();
   private seqByTrace: Map<string, number> = new Map();
   private dottedBySpan: Map<string, string> = new Map();
+  private spansByTrace: Map<string, string[]> = new Map();
+  /** The batch that still takes runs: the last one waiting. */
+  private batch?: Batch;
+  private waiting = 0;
   private queue: Promise<void> = Promise.resolve();
   private deliveryErrors = 0;
+  /** Run updates that did not arrive, so far. */
+  failedDeliveries = 0;
 
   constructor(config?: ObservabilityToolConfig) {
-    this.config = config || { name: 'langsmith' };
-    this.memory = new MemoryObservabilityAdapter();
+    setHidden(this, { config: config || { name: 'langsmith' } });
+    this.memory = new MemoryObservabilityAdapter({ maxTraces: 100 });
   }
 
   async initialize(): Promise<void> {
@@ -165,21 +201,7 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
     this.project =
       this.config.projectId || process.env.LANGSMITH_PROJECT || process.env.LANGCHAIN_PROJECT;
 
-    try {
-      const axiosModule: any = await import('axios' as string);
-      const axios = axiosModule.default || axiosModule;
-      const instance = axios.create({
-        baseURL: this.endpoint,
-        timeout: 10000,
-        headers: { 'x-api-key': apiKey, 'Content-Type': 'application/json' }
-      });
-      this.client = instance as HttpClient;
-    } catch {
-      console.warn(
-        '[OBSERVABILITY] Failed to construct the LangSmith HTTP client; traces are recorded in memory only.'
-      );
-      this.client = null;
-    }
+    this.client = createHttpClient(this.endpoint, apiKey);
   }
 
   async shutdown(): Promise<void> {
@@ -196,20 +218,56 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
     return n;
   }
 
-  private enqueue(work: () => Promise<void>): void {
-    this.queue = this.queue.then(work).catch(() => {
-      // A rejected request must not break the chain (so later spans still try),
-      // but it must not vanish either: count it so flush() can report that not
-      // everything was delivered. The error is swallowed here only after being
-      // surfaced by the work function itself.
+  /** The batch to add to, or none when too much is waiting already. */
+  private openBatch(): Batch | undefined {
+    if (this.batch && this.batch.post.size + this.batch.patch.length < MAX_BATCH) return this.batch;
+    if (this.waiting >= MAX_WAITING) {
       this.deliveryErrors++;
-    });
+      return undefined;
+    }
+    const batch: Batch = (this.batch = { post: new Map(), patch: [] });
+    this.waiting++;
+    this.queue = this.queue.then(() => this.sendBatch(batch));
+    return batch;
   }
 
-  /** Drop a run's bookkeeping once it has ended so long processes stay bounded. */
-  private evict(runId: string): void {
+  private async sendBatch(batch: Batch): Promise<void> {
+    if (this.batch === batch) this.batch = undefined;
+    const { patch } = batch;
+    const post = [...batch.post.values()];
+    try {
+      await this.client?.post('/runs/batch', { post, patch });
+    } catch {
+      // Later batches still try, and flush() reports what was not delivered.
+      this.deliveryErrors += post.length + patch.length;
+    } finally {
+      this.waiting--;
+    }
+  }
+
+  /** Send what a run gained since it was posted, and drop it so that long processes stay bounded. */
+  private endRun(runId: string, status: SpanStatus | undefined, failure: string, attributes?: Record<string, unknown>): void {
+    const run = this.runs.get(runId);
+    if (!run) return;
+    if (attributes) this.addAttributes(run, attributes);
+    const { id, trace_id, dotted_order, parent_run_id, inputs, outputs, error, extra } = run;
+    const patch: RunPatch = {
+      id, trace_id, dotted_order, parent_run_id, inputs, outputs, extra,
+      error: error ?? (status === 'failed' ? failure : status === 'cancelled' ? 'cancelled' : undefined),
+      end_time: new Date().toISOString()
+    };
+    const batch = this.openBatch();
+    const unsent = batch?.post.get(id);
+    if (unsent) batch!.post.set(id, { ...unsent, ...patch });
+    else batch?.patch.push(patch);
     this.runs.delete(runId);
-    this.dottedBySpan.delete(runId);
+  }
+
+  private addAttributes(run: LangSmithRun, attributes: Record<string, unknown>): void {
+    const { input, output, ...metadata } = attributes;
+    if (input !== undefined) run.inputs = { ...run.inputs, ...asFields(input, 'input') };
+    if (output !== undefined) run.outputs = { ...run.outputs, ...asFields(output, 'output') };
+    run.extra = { ...run.extra, metadata: { ...run.extra?.metadata, ...metadata } };
   }
 
   startTrace(
@@ -242,7 +300,8 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
         }
       };
       this.runs.set(traceId, run);
-      this.enqueue(() => this.postRun(run));
+      this.spansByTrace.set(traceId, []);
+      this.post(run);
     }
 
     return {
@@ -255,17 +314,10 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
 
   endTrace(traceId: string, status?: SpanStatus): void {
     this.memory.endTrace(traceId, status);
-    const run = this.runs.get(traceId);
-    if (this.client && run) {
-      const patch: Partial<LangSmithRun> & { id: string } = {
-        id: run.id,
-        end_time: new Date().toISOString()
-      };
-      if (status === 'failed') patch.error = 'trace failed';
-      this.enqueue(() => this.patchRun(patch));
-      this.evict(traceId);
-      this.seqByTrace.delete(traceId);
-    }
+    this.endRun(traceId, status, 'trace failed');
+    for (const id of [traceId, ...(this.spansByTrace.get(traceId) ?? [])]) this.dottedBySpan.delete(id);
+    this.spansByTrace.delete(traceId);
+    this.seqByTrace.delete(traceId);
   }
 
   startSpan(traceId: string, name: string, kind: SpanKind, parentId?: string): SpanContext {
@@ -289,7 +341,8 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
         session_name: this.project
       };
       this.runs.set(spanId, run);
-      this.enqueue(() => this.postRun(run));
+      this.spansByTrace.get(traceId)?.push(spanId);
+      this.post(run);
     }
 
     const self = this;
@@ -301,31 +354,22 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
       },
       setAttributes(attributes: Record<string, unknown>): void {
         const run = self.runs.get(spanId);
-        if (self.client && run) {
-          self.enqueue(() =>
-            self.patchRun({ id: spanId, extra: { metadata: attributes } })
-          );
-        }
+        if (run) self.addAttributes(run, attributes);
       },
       setProviderMetadata(metadata: ProviderMetadata): void {
         const run = self.runs.get(spanId);
-        if (self.client && run) {
-          self.enqueue(() =>
-            self.patchRun({
-              id: spanId,
-              extra: {
-                metadata: {
-                  provider: metadata.provider,
-                  model: metadata.model,
-                  promptTokens: metadata.promptTokens,
-                  completionTokens: metadata.completionTokens,
-                  totalTokens: metadata.totalTokens,
-                  latencyMs: metadata.latencyMs
-                }
-              }
-            })
-          );
-        }
+        if (!run) return;
+        // The `ls_` names and `usage_metadata` are what LangSmith counts tokens and cost by.
+        self.addAttributes(run, { ...metadata, ls_provider: metadata.provider, ls_model_name: metadata.model, ls_model_type: 'chat' });
+        if (metadata.totalTokens === undefined) return;
+        run.outputs = {
+          ...run.outputs,
+          usage_metadata: {
+            input_tokens: metadata.promptTokens ?? 0,
+            output_tokens: metadata.completionTokens ?? 0,
+            total_tokens: metadata.totalTokens
+          }
+        };
       },
       recordError(error: Error): void {
         self.recordError(spanId, error);
@@ -338,41 +382,25 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
 
   endSpan(spanId: string, status?: SpanStatus, attributes?: Record<string, unknown>): void {
     this.memory.endSpan(spanId, status, attributes);
-    const run = this.runs.get(spanId);
-    if (this.client && run) {
-      const patch: Partial<LangSmithRun> & { id: string } = {
-        id: spanId,
-        end_time: new Date().toISOString()
-      };
-      if (attributes) patch.extra = { metadata: attributes };
-      if (status === 'failed') patch.error = 'span failed';
-      this.enqueue(() => this.patchRun(patch));
-      this.evict(spanId);
-    }
+    this.endRun(spanId, status, 'span failed', attributes);
   }
 
   addEvent(spanId: string, name: string, attributes?: Record<string, unknown>): void {
     this.memory.addEvent(spanId, name, attributes);
     const run = this.runs.get(spanId);
-    if (this.client && run) {
-      // LangSmith has no first-class "event" on a run, so we accumulate events
-      // on the run payload and patch them into extra.events where they are
-      // visible alongside the span. Without this the registry's events:true
-      // claim would be dishonest.
-      const extra = (run.extra = run.extra || {});
-      const events = ((extra as any).events = ((extra as any).events as unknown[]) || []);
-      events.push({ name, time: new Date().toISOString(), attributes: attributes || {} });
-      const snapshot = events.slice();
-      this.enqueue(() => this.patchRun({ id: spanId, extra: { events: snapshot } }));
+    if (run) {
+      // LangSmith has no first-class "event" on a run, so they are sent in
+      // extra.events when the run ends, where they are visible alongside the
+      // span. Without this the registry's events:true claim would be dishonest.
+      const event = { name, time: new Date().toISOString(), attributes: attributes || {} };
+      run.extra = { ...run.extra, events: [...(run.extra?.events ?? []), event] };
     }
   }
 
   recordError(spanId: string, error: Error): void {
     this.memory.recordError(spanId, error);
     const run = this.runs.get(spanId);
-    if (this.client && run) {
-      this.enqueue(() => this.patchRun({ id: spanId, error: error.message }));
-    }
+    if (run) run.error = error.message;
   }
 
   async flush(): Promise<void> {
@@ -391,22 +419,18 @@ export class LangSmithObservabilityAdapter implements ObservabilityAdapter {
       // delivered everything (bad key, network, 4xx/5xx). Surface it rather than
       // letting flush() imply a clean delivery.
       const failed = this.deliveryErrors;
+      this.failedDeliveries += failed;
       this.deliveryErrors = 0;
       console.warn(
         `[OBSERVABILITY] flush() on the "langsmith" adapter completed with ${failed} failed ` +
-          'run request(s): some traces were NOT delivered to LangSmith. Check the API key, endpoint ' +
+          'run update(s): some traces were NOT delivered to LangSmith. Check the API key, endpoint ' +
           'and network connectivity.'
       );
     }
   }
 
-  private async postRun(run: LangSmithRun): Promise<void> {
-    if (!this.client) return;
-    await this.client.post('/runs', run);
-  }
-
-  private async patchRun(patch: Partial<LangSmithRun> & { id: string }): Promise<void> {
-    if (!this.client) return;
-    await this.client.patch(`/runs/${patch.id}`, patch);
+  /** The run as it is now: what is added later goes with its end. */
+  private post(run: LangSmithRun): void {
+    this.openBatch()?.post.set(run.id, { ...run });
   }
 }

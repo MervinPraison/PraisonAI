@@ -2,7 +2,7 @@ import { Agent as SimpleAgent, SimpleAgentConfig } from './simple';
 import { AgentTeam as SimpleAgentTeam } from './team';
 import { Agent as TaskAgent, TaskAgentTeam, TaskAgentConfig } from './types';
 import { Task } from './types';
-import type { ChatCompletionTool } from 'openai/resources/chat/completions';
+import { resolveModelInput } from './features/model-input';
 
 export interface ProxyAgentConfig extends Partial<SimpleAgentConfig>, Partial<Omit<TaskAgentConfig, 'llm'>> {
   task?: Task;
@@ -20,6 +20,8 @@ export class Agent {
     
     // Auto-detect mode based on task presence
     if (config.task) {
+      const llm = resolveModelInput('llm', config.llm);
+      if (llm.provider) throw new TypeError('Agent llm: an Agent with a `task` takes a model name, not a model object.');
       const taskConfig: TaskAgentConfig = {
         name: config.name || 'TaskAgent',
         role: config.role || 'Assistant',
@@ -27,7 +29,7 @@ export class Agent {
         backstory: config.backstory || 'You are an AI assistant',
         verbose: config.verbose,
         // TaskAgent takes a model name; SimpleAgentConfig.llm may be an LLMConfig.
-        llm: typeof config.llm === 'string' ? config.llm : config.llm?.model,
+        llm: llm.name,
         markdown: config.markdown
       };
       this.taskAgent = new TaskAgent(taskConfig);

@@ -16,6 +16,7 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional, List, Type
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 
 @dataclass
@@ -131,8 +132,9 @@ def get_transport_type(target: str) -> str:
     
     # HTTP URLs
     if re.match(r'^https?://', target, re.IGNORECASE):
-        # Legacy SSE endpoint
-        if target.endswith('/sse'):
+        # Legacy SSE endpoint. Match on the path so a query string or
+        # fragment (``/sse?api_key=...``) does not hide it.
+        if urlsplit(target).path.endswith('/sse'):
             return "sse"
         # Default to Streamable HTTP
         return "http_stream"
@@ -199,44 +201,29 @@ class TransportRegistry:
 # Placeholder transport classes for registry
 # These are minimal implementations to satisfy the registry
 
-class StdioTransportPlaceholder(BaseTransport):
+class _PlaceholderTransport(BaseTransport):
+    async def connect(self): pass
+    async def send(self, message): pass
+    async def receive(self): return {}
+    async def close(self): pass
+    @property
+    def is_connected(self): return False
+
+
+class StdioTransportPlaceholder(_PlaceholderTransport):
     """Placeholder for stdio transport."""
-    async def connect(self): pass
-    async def send(self, message): pass
-    async def receive(self): return {}
-    async def close(self): pass
-    @property
-    def is_connected(self): return False
 
 
-class SSETransportPlaceholder(BaseTransport):
+class SSETransportPlaceholder(_PlaceholderTransport):
     """Placeholder for SSE transport."""
-    async def connect(self): pass
-    async def send(self, message): pass
-    async def receive(self): return {}
-    async def close(self): pass
-    @property
-    def is_connected(self): return False
 
 
-class HTTPStreamTransportPlaceholder(BaseTransport):
+class HTTPStreamTransportPlaceholder(_PlaceholderTransport):
     """Placeholder for HTTP Stream transport."""
-    async def connect(self): pass
-    async def send(self, message): pass
-    async def receive(self): return {}
-    async def close(self): pass
-    @property
-    def is_connected(self): return False
 
 
-class WebSocketTransportPlaceholder(BaseTransport):
+class WebSocketTransportPlaceholder(_PlaceholderTransport):
     """Placeholder for WebSocket transport."""
-    async def connect(self): pass
-    async def send(self, message): pass
-    async def receive(self): return {}
-    async def close(self): pass
-    @property
-    def is_connected(self): return False
 
 
 # Default registry instance

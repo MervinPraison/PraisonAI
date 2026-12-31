@@ -10,259 +10,177 @@ the lightweight protocols from the core SDK.
 """
 
 import os
-import re
-from dataclasses import asdict, fields, is_dataclass
-from typing import Any, Dict, List, Optional, Set, Type, Union
-from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
 
-try:
-    import yaml
-except ImportError:
-    yaml = None
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
-try:
-    from pydantic import BaseModel, Field, ValidationError
-    try:
-        # Pydantic V2
-        from pydantic import field_validator
-        PYDANTIC_V2 = True
-    except ImportError:
-        # Pydantic V1  
-        from pydantic import validator as field_validator
-        PYDANTIC_V2 = False
-except ImportError:
-    BaseModel = None
-    Field = None
-    ValidationError = None
-    field_validator = None
-    PYDANTIC_V2 = False
+from praisonaiagents.config.protocols import (
+    CliMapping,
+    ConfigMappingProtocol,  # noqa: F401 -- public name
+    ConfigSchemaProtocol,  # noqa: F401 -- public name
+    PrecedenceChain,
+    ValidationResult,
+)
+from praisonaiagents.rag.models import RAGConfig, RetrievalStrategy
 
-try:
-    from praisonaiagents.config.protocols import (
-        ConfigSchemaProtocol,
-        ConfigMappingProtocol,
-        ValidationResult,
-        CliMapping,
-        PrecedenceChain,
+PYDANTIC_V2 = True
+
+
+def build_knowledge_config(settings) -> Dict[str, Any]:
+    """Knowledge config of a RAG settings object."""
+    from praisonai_code.cli.configuration.paths import (
+        get_knowledge_store_path,
     )
-    from praisonaiagents.rag.models import RAGConfig, RetrievalStrategy
-except ImportError:
-    # Fallback when praisonaiagents not available
-    from dataclasses import dataclass
-    from typing import Protocol, runtime_checkable
-    from enum import Enum
-    
-    @dataclass
-    class ValidationResult:
-        is_valid: bool
-        errors: List[str]
-        warnings: List[str]
-        normalized: Optional[Dict[str, Any]]
-    
-    @dataclass
-    class CliMapping:
-        field_name: str
-        cli_flag: str
-        description: str
-        type_hint: type
-        default: Any = None
-        choices: Optional[List[str]] = None
-        env_var: Optional[str] = None
-    
-    @dataclass
-    class PrecedenceChain:
-        chain: List[str]
-        descriptions: Dict[str, str]
-    
-    @runtime_checkable
-    class ConfigSchemaProtocol(Protocol):
-        def validate(self, config: Dict[str, Any]) -> ValidationResult: ...
-        def get_cli_mapping(self) -> List[CliMapping]: ...
-        def get_precedence_chain(self) -> PrecedenceChain: ...
-        def normalize_config(self, config: Dict[str, Any]) -> Dict[str, Any]: ...
-    
-    @runtime_checkable
-    class ConfigMappingProtocol(Protocol):
-        def cli_to_python(self, cli_config: Dict[str, Any]) -> Dict[str, Any]: ...
-        def yaml_to_python(self, yaml_config: Dict[str, Any]) -> Dict[str, Any]: ...
-    
-    # Lightweight enum fallbacks
-    class RetrievalStrategy(Enum):
-        semantic = "semantic"
-        keyword = "keyword"
-        hybrid = "hybrid"
-    
-    # Placeholder for RAGConfig
-    @dataclass
-    class RAGConfig:
-        collection: str = "default"
 
-
-if BaseModel:
-    class UnifiedRAGSchema(BaseModel):
-        """
-        Unified RAG schema that serves as single source of truth.
-        
-        This Pydantic model provides:
-        - Schema validation for all three interfaces
-        - Auto-generation of CLI flags from field annotations
-        - Field mapping between CLI/YAML/Python naming conventions
-        - Strong validation with user-friendly error messages
-        """
-        
-        # Collection settings
-        collection: str = Field(
-            default="default",
-            description="Collection/index name for vector storage"
-        )
-        
-        # Retrieval settings
-        top_k: int = Field(
-            default=5,
-            ge=1,
-            le=100,
-            description="Number of documents to retrieve"
-        )
-        
-        hybrid: bool = Field(
-            default=False,
-            description="Enable hybrid retrieval (dense + sparse)"
-        )
-        
-        rerank: bool = Field(
-            default=False,
-            description="Enable reranking of retrieved results"
-        )
-        
-        min_score: float = Field(
-            default=0.0,
-            ge=0.0,
-            le=1.0,
-            description="Minimum relevance score threshold"
-        )
-        
-        # RAG settings
-        include_citations: bool = Field(
-            default=True,
-            description="Include source citations in responses"
-        )
-        
-        max_context_tokens: int = Field(
-            default=4000,
-            ge=100,
-            le=100000,
-            description="Maximum tokens for context window"
-        )
-        
-        # Vector store settings
-        vector_store_provider: str = Field(
-            default="chroma",
-            description="Vector store provider (chroma, pinecone, etc.)"
-        )
-        
-        vector_store_path: Optional[str] = Field(
-            default=None,
-            description="Path to vector store data"
-        )
-        
-        # Server settings
-        host: str = Field(
-            default="127.0.0.1",
-            description="Server host address"
-        )
-        
-        port: int = Field(
-            default=8080,
-            ge=1000,
-            le=65535,
-            description="Server port number"
-        )
-        
-        openai_compat: bool = Field(
-            default=False,
-            description="Enable OpenAI-compatible API endpoint"
-        )
-        
-        # LLM settings
-        model: Optional[str] = Field(
-            default=None,
-            description="LLM model to use (defaults to gpt-6-luna)"
-        )
-        
-        # Misc
-        verbose: bool = Field(
-            default=False,
-            description="Enable verbose output"
-        )
-        
-        if PYDANTIC_V2:
-            @field_validator('vector_store_provider')
-            @classmethod
-            def validate_provider(cls, v):
-                valid_providers = ['chroma', 'pinecone', 'weaviate', 'qdrant']
-                if v not in valid_providers:
-                    raise ValueError(f"Invalid provider '{v}'. Valid options: {', '.join(valid_providers)}")
-                return v
-            
-            @field_validator('model')
-            @classmethod  
-            def validate_model(cls, v):
-                if v is not None and not isinstance(v, str):
-                    raise ValueError("Model must be a string")
-                return v
-        else:
-            @field_validator('vector_store_provider')
-            def validate_provider(cls, v):
-                valid_providers = ['chroma', 'pinecone', 'weaviate', 'qdrant']
-                if v not in valid_providers:
-                    raise ValueError(f"Invalid provider '{v}'. Valid options: {', '.join(valid_providers)}")
-                return v
-            
-            @field_validator('model')
-            def validate_model(cls, v):
-                if v is not None and not isinstance(v, str):
-                    raise ValueError("Model must be a string")
-                return v
-        
-        def to_rag_config(self) -> 'RAGConfig':
-            """Convert to core SDK RAGConfig."""
-            # Map unified schema to core SDK format
-            strategy = RetrievalStrategy.HYBRID if self.hybrid else RetrievalStrategy.BASIC
-            
-            return RAGConfig(
-                top_k=self.top_k,
-                min_score=self.min_score,
-                max_context_tokens=self.max_context_tokens,
-                include_citations=self.include_citations,
-                retrieval_strategy=strategy,
-                rerank=self.rerank,
-                model=self.model,
-            )
-        
-        def to_knowledge_config(self) -> Dict[str, Any]:
-            """Convert to knowledge config format."""
-            from praisonai_code.cli.configuration.paths import (
-                get_knowledge_store_path,
-            )
-
-            path = self.vector_store_path or get_knowledge_store_path(self.collection)
-            
-            config = {
-                "vector_store": {
-                    "provider": self.vector_store_provider,
-                    "config": {
-                        "collection_name": self.collection,
-                        "path": path,
-                    }
-                }
+    path = settings.vector_store_path or get_knowledge_store_path(settings.collection)
+    
+    config = {
+        "vector_store": {
+            "provider": settings.vector_store_provider,
+            "config": {
+                "collection_name": settings.collection,
+                "path": path,
             }
-            
-            if self.hybrid:
-                config["retrieval"] = {
-                    "strategy": "hybrid",
-                }
-            
-            return config
+        }
+    }
+    
+    if settings.hybrid:
+        config["retrieval"] = {
+            "strategy": "hybrid",
+        }
+    
+    return config
+
+
+class UnifiedRAGSchema(BaseModel):
+    """
+    Unified RAG schema that serves as single source of truth.
+    
+    This Pydantic model provides:
+    - Schema validation for all three interfaces
+    - Auto-generation of CLI flags from field annotations
+    - Field mapping between CLI/YAML/Python naming conventions
+    - Strong validation with user-friendly error messages
+    """
+    
+    # Collection settings
+    collection: str = Field(
+        default="default",
+        description="Collection/index name for vector storage"
+    )
+    
+    # Retrieval settings
+    top_k: int = Field(
+        default=5,
+        ge=1,
+        le=100,
+        description="Number of documents to retrieve"
+    )
+    
+    hybrid: bool = Field(
+        default=False,
+        description="Enable hybrid retrieval (dense + sparse)"
+    )
+    
+    rerank: bool = Field(
+        default=False,
+        description="Enable reranking of retrieved results"
+    )
+    
+    min_score: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Minimum relevance score threshold"
+    )
+    
+    # RAG settings
+    include_citations: bool = Field(
+        default=True,
+        description="Include source citations in responses"
+    )
+    
+    max_context_tokens: int = Field(
+        default=4000,
+        ge=100,
+        le=100000,
+        description="Maximum tokens for context window"
+    )
+    
+    # Vector store settings
+    vector_store_provider: str = Field(
+        default="chroma",
+        description="Vector store provider (chroma, pinecone, etc.)"
+    )
+    
+    vector_store_path: Optional[str] = Field(
+        default=None,
+        description="Path to vector store data"
+    )
+    
+    # Server settings
+    host: str = Field(
+        default="127.0.0.1",
+        description="Server host address"
+    )
+    
+    port: int = Field(
+        default=8080,
+        ge=1000,
+        le=65535,
+        description="Server port number"
+    )
+    
+    openai_compat: bool = Field(
+        default=False,
+        description="Enable OpenAI-compatible API endpoint"
+    )
+    
+    # LLM settings
+    model: Optional[str] = Field(
+        default=None,
+        description="LLM model to use (defaults to gpt-6-luna)"
+    )
+    
+    # Misc
+    verbose: bool = Field(
+        default=False,
+        description="Enable verbose output"
+    )
+    
+    @field_validator('vector_store_provider')
+    @classmethod
+    def validate_provider(cls, v):
+        valid_providers = ['chroma', 'pinecone', 'weaviate', 'qdrant']
+        if v not in valid_providers:
+            raise ValueError(f"Invalid provider '{v}'. Valid options: {', '.join(valid_providers)}")
+        return v
+    
+    @field_validator('model')
+    @classmethod  
+    def validate_model(cls, v):
+        if v is not None and not isinstance(v, str):
+            raise ValueError("Model must be a string")
+        return v
+    
+    def to_rag_config(self) -> 'RAGConfig':
+        """Convert to core SDK RAGConfig."""
+        # Map unified schema to core SDK format
+        strategy = RetrievalStrategy.HYBRID if self.hybrid else RetrievalStrategy.BASIC
+        
+        return RAGConfig(
+            top_k=self.top_k,
+            min_score=self.min_score,
+            max_context_tokens=self.max_context_tokens,
+            include_citations=self.include_citations,
+            retrieval_strategy=strategy,
+            rerank=self.rerank,
+            model=self.model,
+        )
+    
+    def to_knowledge_config(self) -> Dict[str, Any]:
+        """Convert to knowledge config format."""
+        return build_knowledge_config(self)
 
 
 class RAGSchemaProvider:
@@ -274,7 +192,7 @@ class RAGSchemaProvider:
     """
     
     def __init__(self):
-        self.schema_class = UnifiedRAGSchema if BaseModel else None
+        self.schema_class = UnifiedRAGSchema
         
         # Field name mappings between interfaces
         self.yaml_to_python_map = {
@@ -322,22 +240,8 @@ class RAGSchemaProvider:
     
     def validate(self, config: Dict[str, Any]) -> ValidationResult:
         """Validate configuration using Pydantic schema."""
-        if not BaseModel:
-            # Fallback validation without Pydantic
-            return ValidationResult(
-                is_valid=True,
-                errors=[],
-                warnings=["Pydantic not available - validation limited"],
-                normalized=config
-            )
-        
         # Check for unknown fields first
-        known_fields = set()
-        if PYDANTIC_V2:
-            known_fields = set(self.schema_class.model_fields.keys())
-        else:
-            known_fields = set(self.schema_class.__fields__.keys())
-            
+        known_fields = set(self.schema_class.model_fields.keys())
         unknown_fields = set(config.keys()) - known_fields
         if unknown_fields:
             return ValidationResult(
@@ -350,11 +254,7 @@ class RAGSchemaProvider:
         try:
             # Create schema instance to validate
             schema_instance = self.schema_class(**config)
-            # Use model_dump for V2, dict() for V1
-            if PYDANTIC_V2:
-                normalized = schema_instance.model_dump()
-            else:
-                normalized = schema_instance.dict()
+            normalized = schema_instance.model_dump()
             
             return ValidationResult(
                 is_valid=True,
@@ -388,26 +288,9 @@ class RAGSchemaProvider:
         """Generate CLI mappings derived from schema fields."""
         mappings = []
         
-        if not BaseModel:
-            # Fallback without Pydantic
-            return self._get_fallback_cli_mapping()
-        
-        # Get field info - compatible with both Pydantic V1 and V2
-        if PYDANTIC_V2:
-            field_dict = self.schema_class.model_fields
-        else:
-            field_dict = self.schema_class.__fields__
-            
-        for field_name, field_info in field_dict.items():
+        for field_name, field_info in self.schema_class.model_fields.items():
             cli_flag = self._field_to_cli_flag(field_name)
             env_var = self._field_to_env_var(field_name)
-            try:
-                from pydantic_core import PydanticUndefinedType
-                default = field_info.default
-                if isinstance(default, PydanticUndefinedType):
-                    default = None
-            except ImportError:
-                default = field_info.default if hasattr(field_info, 'default') else None
             
             mapping = CliMapping(
                 field_name=field_name,
@@ -440,16 +323,10 @@ class RAGSchemaProvider:
         normalized = self._apply_field_mappings(config)
         
         # Apply defaults
-        if BaseModel:
-            try:
-                schema_instance = self.schema_class(**normalized)
-                # Use model_dump for V2, dict() for V1
-                if PYDANTIC_V2:
-                    return schema_instance.model_dump()
-                else:
-                    return schema_instance.dict()
-            except ValidationError:
-                pass  # Fall through to manual defaults
+        try:
+            return self.schema_class(**normalized).model_dump()
+        except ValidationError:
+            pass  # Fall through to manual defaults
         
         # Manual defaults as fallback
         defaults = {
@@ -482,28 +359,13 @@ class RAGSchemaProvider:
             "env_mappings": self.env_var_map,
         }
         
-        if BaseModel:
-            # Get field info - compatible with both Pydantic V1 and V2
-            if PYDANTIC_V2:
-                field_dict = self.schema_class.model_fields
-            else:
-                field_dict = self.schema_class.__fields__
-                
-            for field_name, field_info in field_dict.items():
-                # Handle field type - different between V1 and V2
-                if PYDANTIC_V2:
-                    field_type = str(field_info.annotation)
-                    field_default = field_info.default
-                else:
-                    field_type = str(field_info.type_)
-                    field_default = field_info.default
-                    
-                info["fields"][field_name] = {
-                    "type": field_type,
-                    "description": field_info.description,
-                    "default": field_default,
-                }
-                info["cli_mappings"][self._field_to_cli_flag(field_name)] = field_name
+        for field_name, field_info in self.schema_class.model_fields.items():
+            info["fields"][field_name] = {
+                "type": str(field_info.annotation),
+                "description": field_info.description,
+                "default": field_info.default,
+            }
+            info["cli_mappings"][self._field_to_cli_flag(field_name)] = field_name
         
         return info
     
@@ -571,35 +433,13 @@ class RAGSchemaProvider:
     
     def _get_python_type(self, field_info) -> type:
         """Extract Python type from Pydantic v2 field info."""
-        if not BaseModel:
-            return str
-            
-        # Handle field type - different between V1 and V2
-        if PYDANTIC_V2:
-            if hasattr(field_info, 'annotation'):
-                field_type = field_info.annotation
-                if hasattr(field_type, '__origin__'):
-                    # Handle Union types (like Optional)
-                    if field_type.__origin__ is Union:
-                        args = field_type.__args__
-                        # Return first non-None type
-                        for arg in args:
-                            if arg is not type(None):
-                                return arg
-                return field_type
-        else:
-            if hasattr(field_info, 'type_'):
-                field_type = field_info.type_
-                if hasattr(field_type, '__origin__'):
-                    # Handle Union types (like Optional)
-                    if field_type.__origin__ is Union:
-                        args = field_type.__args__
-                        # Return first non-None type
-                        for arg in args:
-                            if arg is not type(None):
-                                return arg
-                return field_type
-        return str
+        field_type = field_info.annotation
+        # Handle Union types (like Optional): return first non-None type
+        if getattr(field_type, '__origin__', None) is Union:
+            for arg in field_type.__args__:
+                if arg is not type(None):
+                    return arg
+        return field_type
     
     def _apply_field_mappings(self, config: Dict[str, Any], mapping: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         """Apply field name mappings."""
@@ -636,23 +476,6 @@ class RAGSchemaProvider:
         
         # String fields (default)
         return value
-    
-    def _get_fallback_cli_mapping(self) -> List[CliMapping]:
-        """Fallback CLI mapping without Pydantic."""
-        return [
-            CliMapping("collection", "collection", "Collection name", str, None),
-            CliMapping("top_k", "top-k", "Number of results", int, None),
-            CliMapping("hybrid", "hybrid", "Enable hybrid retrieval", bool, None),
-            CliMapping("rerank", "rerank", "Enable reranking", bool, None),
-            CliMapping("min_score", "min-score", "Minimum relevance score", float, None),
-            CliMapping("include_citations", "citations", "Include citations", bool, None),
-            CliMapping("max_context_tokens", "max-context", "Max context tokens", int, None),
-            CliMapping("vector_store_provider", "vector-store", "Vector store provider", str, None),
-            CliMapping("host", "host", "Server host", str, None),
-            CliMapping("port", "port", "Server port", int, None),
-            CliMapping("model", "model", "LLM model", str, None),
-            CliMapping("verbose", "verbose", "Verbose output", bool, None),
-        ]
 
 
 # Create global instance

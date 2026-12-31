@@ -14,31 +14,7 @@ resolvable by resume is also ``show``-able, ``export``-able and
 import os
 from pathlib import Path
 
-import pytest
-
 from praisonaiagents.session.store import DefaultSessionStore
-
-
-@pytest.fixture
-def project(tmp_path, monkeypatch):
-    """Run inside an isolated project dir with an isolated sessions home."""
-    monkeypatch.chdir(tmp_path)
-    # Point the core sessions home at a temp dir so project + global stores
-    # both resolve under this test's sandbox.
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praison_home"))
-    import praisonaiagents.paths as _paths
-
-    sessions_dir = tmp_path / "sessions"
-
-    def _fake_get_sessions_dir():
-        sessions_dir.mkdir(parents=True, exist_ok=True)
-        return sessions_dir
-
-    monkeypatch.setattr(_paths, "get_sessions_dir", _fake_get_sessions_dir)
-    monkeypatch.setattr(
-        "praisonaiagents.session.store.get_sessions_dir", _fake_get_sessions_dir
-    )
-    return tmp_path
 
 
 def _create_project_session(session_id: str, project_path=None) -> None:

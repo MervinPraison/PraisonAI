@@ -4,6 +4,7 @@ import asyncio
 import gc
 import gzip
 import logging
+import select
 import socket
 import sys
 import threading
@@ -30,7 +31,7 @@ class RawServer:
     """A loopback HTTP/1.1 server; ``reply(request)`` returns raw response bytes or None (hang)."""
 
     def __init__(self, reply):
-        self.reply, self.requests, self.peers = reply, [], []
+        self.reply, self.requests, self.peers, self.conns = reply, [], [], []
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(64)
@@ -45,6 +46,7 @@ class RawServer:
                 conn, peer = self.sock.accept()
             except OSError:
                 return
+            self.conns.append(conn)
             self.peers.append(peer)
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
@@ -146,6 +148,26 @@ def test_keep_alive_reuses_one_connection(server):
     assert len(srv.peers) == 2 and len(srv.requests) == 6
 
 
+def test_idle_socket_above_select_limit_can_be_reused():
+    import select
+    from types import SimpleNamespace
+
+    fcntl = pytest.importorskip("fcntl")
+    if not hasattr(select, "poll"):
+        pytest.skip("poll is unavailable")
+    local, peer = socket.socketpair()
+    with local, peer:
+        try:
+            fd = fcntl.fcntl(local, fcntl.F_DUPFD, 1024)
+        except OSError:
+            pytest.skip("process descriptor limit is too low")
+        with socket.socket(fileno=fd) as high:
+            conn = SimpleNamespace(sock=high)
+            assert _fast_transport._reusable(conn)
+            peer.close()
+            assert not _fast_transport._reusable(conn)
+
+
 def test_a_connection_the_server_closed_is_not_reused(server):
     srv = server(lambda r: ok(extra=b"connection: close\r\n") if len(srv.requests) == 1 else ok())
     t = FastTransport()
@@ -158,8 +180,10 @@ def test_idle_connection_closed_by_the_server_is_dropped(server):
     t = FastTransport()
     t.send("POST", srv.url, H, b"{}", (5, 5))
     (conn, _), = t._idle[("http", "127.0.0.1", srv.port, None, None)]
-    conn.sock.shutdown(socket.SHUT_RD)  # looks like a server FIN: readable at EOF
+    srv.conns[0].shutdown(socket.SHUT_RDWR)  # the server closes it, without having said so
+    assert select.select([conn.sock], [], [], 5)[0]  # its FIN has arrived
     assert t.send("POST", srv.url, H, b"{}", (5, 5))[0] == 200
+    assert len(srv.peers) == 2
 
 
 def test_pool_is_thread_safe(server):
@@ -332,20 +356,24 @@ def test_flag_alone_loads_the_builtin_transport(default_slot):
 
 
 def test_flag_off_loads_nothing(default_slot, monkeypatch):
-    monkeypatch.delenv("PRAISONAI_NATIVE")
+    monkeypatch.setenv("PRAISONAI_NATIVE", "0")
     assert _fast_client.get_llm_transport() is None
     assert _fast_client._transport is _fast_client._DEFAULT
 
 
-def test_missing_aiohttp_warns_once_and_uses_the_sdk(default_slot, monkeypatch, caplog):
+@pytest.mark.parametrize("asked", [True, False])
+def test_missing_aiohttp_uses_the_sdk_and_warns_only_who_asked(default_slot, monkeypatch, caplog, asked):
     import importlib.util
+    if not asked:
+        monkeypatch.delenv("PRAISONAI_NATIVE")
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "aiohttp" else real(name, *a))
     with caplog.at_level(logging.WARNING, logger=_fast_client.logger.name):
         assert _fast_client.get_llm_transport() is None
         assert _fast_client.get_llm_transport() is None
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1 and "aiohttp" in warnings[0].getMessage()
+    assert len(warnings) == asked
+    assert all("aiohttp" in w.getMessage() for w in warnings)
     from praisonaiagents.llm.openai_client import OpenAIClient
     import openai
     assert isinstance(OpenAIClient(api_key="k", base_url="http://127.0.0.1:9/v1").sync_client, openai.OpenAI)

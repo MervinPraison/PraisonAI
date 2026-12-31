@@ -1,5 +1,5 @@
 /**
- * Embed Command - Generate embeddings using AI SDK (preferred) or native provider
+ * Embed Command - Generate embeddings: OpenAI, Mistral and Voyage with the built-in client, others with the AI SDK
  * 
  * Subcommands:
  * - text: Embed a single text or multiple texts
@@ -9,7 +9,8 @@
 
 import { outputJson, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
-import { ERROR_CODES } from '../output/errors';
+import { ERROR_CODES, exitMissingArg } from '../output/errors';
+import type { EmbeddingBatchResult } from '../../llm/embeddings';
 
 // Simple success formatter for embed command
 function formatEmbedSuccess(data: any, meta?: any): { success: true; data: any; meta?: any } {
@@ -90,29 +91,19 @@ async function textCommand(args: string[], options: EmbedOptions, outputFormat: 
   }
 
   try {
-    const { embed, embedMany, getDefaultEmbeddingModel, isAISDKAvailable } = await import('../../llm');
+    const { embed, embedMany } = await import('../../llm');
     
     const startTime = Date.now();
-    const model = options.model || getDefaultEmbeddingModel(options.provider);
-    const aiSdkAvailable = await isAISDKAvailable();
-    
-    let result: { embeddings: number[][]; usage?: { tokens: number } };
+    const asked = { model: options.model, provider: options.provider, backend: options.backend };
+    let result: EmbeddingBatchResult;
     
     if (texts.length === 1) {
-      const single = await embed(texts[0], { 
-        model, 
-        backend: options.backend 
-      });
-      result = { 
-        embeddings: [single.embedding], 
-        usage: single.usage 
-      };
+      const { embedding, ...rest } = await embed(texts[0], asked);
+      result = { embeddings: [embedding], ...rest };
     } else {
-      result = await embedMany(texts, { 
-        model, 
-        backend: options.backend 
-      });
+      result = await embedMany(texts, asked);
     }
+    const { model, backend } = result;
     
     const duration = Date.now() - startTime;
     
@@ -122,7 +113,7 @@ async function textCommand(args: string[], options: EmbedOptions, outputFormat: 
         texts,
         embeddings: result.embeddings,
         model,
-        backend: aiSdkAvailable ? 'ai-sdk' : 'native',
+        backend,
         timestamp: new Date().toISOString(),
       };
       fs.writeFileSync(options.save, JSON.stringify(saveData, null, 2));
@@ -136,7 +127,7 @@ async function textCommand(args: string[], options: EmbedOptions, outputFormat: 
         count: result.embeddings.length,
       }, {
         model,
-        backend: aiSdkAvailable ? 'ai-sdk' : 'native',
+        backend,
         duration_ms: duration,
         tokens: result.usage?.tokens,
         saved_to: options.save,
@@ -144,7 +135,7 @@ async function textCommand(args: string[], options: EmbedOptions, outputFormat: 
     } else {
       await pretty.success(`Embedded ${texts.length} text(s)`);
       await pretty.info(`Model: ${model}`);
-      await pretty.info(`Backend: ${aiSdkAvailable ? 'AI SDK' : 'Native'}`);
+      await pretty.info(`Backend: ${backend === 'ai-sdk' ? 'AI SDK' : 'Native'}`);
       await pretty.info(`Dimensions: ${result.embeddings[0]?.length || 0}`);
       await pretty.info(`Duration: ${duration}ms`);
       if (result.usage?.tokens) {
@@ -194,16 +185,11 @@ async function fileCommand(args: string[], options: EmbedOptions, outputFormat: 
     }
     
     const content = fs.readFileSync(absolutePath, 'utf-8');
-    const { embed, getDefaultEmbeddingModel, isAISDKAvailable } = await import('../../llm');
+    const { embed } = await import('../../llm');
     
     const startTime = Date.now();
-    const model = options.model || getDefaultEmbeddingModel(options.provider);
-    const aiSdkAvailable = await isAISDKAvailable();
-    
-    const result = await embed(content, { 
-      model, 
-      backend: options.backend 
-    });
+    const result = await embed(content, { model: options.model, provider: options.provider, backend: options.backend });
+    const { model, backend } = result;
     
     const duration = Date.now() - startTime;
     
@@ -212,8 +198,11 @@ async function fileCommand(args: string[], options: EmbedOptions, outputFormat: 
       const saveData = {
         file: absolutePath,
         embedding: result.embedding,
+        // As `embed text --save` writes them, for `embed query --file`.
+        texts: [content],
+        embeddings: [result.embedding],
         model,
-        backend: aiSdkAvailable ? 'ai-sdk' : 'native',
+        backend,
         timestamp: new Date().toISOString(),
       };
       fs.writeFileSync(options.save, JSON.stringify(saveData, null, 2));
@@ -227,7 +216,7 @@ async function fileCommand(args: string[], options: EmbedOptions, outputFormat: 
         content_length: content.length,
       }, {
         model,
-        backend: aiSdkAvailable ? 'ai-sdk' : 'native',
+        backend,
         duration_ms: duration,
         tokens: result.usage?.tokens,
         saved_to: options.save,
@@ -235,7 +224,7 @@ async function fileCommand(args: string[], options: EmbedOptions, outputFormat: 
     } else {
       await pretty.success(`Embedded file: ${filePath}`);
       await pretty.info(`Model: ${model}`);
-      await pretty.info(`Backend: ${aiSdkAvailable ? 'AI SDK' : 'Native'}`);
+      await pretty.info(`Backend: ${backend === 'ai-sdk' ? 'AI SDK' : 'Native'}`);
       await pretty.info(`Dimensions: ${result.embedding.length}`);
       await pretty.info(`Content length: ${content.length} chars`);
       await pretty.info(`Duration: ${duration}ms`);
@@ -271,29 +260,24 @@ async function queryCommand(args: string[], options: EmbedOptions, outputFormat:
   }
   
   if (!dataFile) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide --file with embeddings data'));
-    } else {
-      await pretty.error('Please provide --file with embeddings data');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGS);
+    return exitMissingArg(outputFormat, 'Please provide --file with embeddings data');
   }
 
   try {
-    const { embed, cosineSimilarity, getDefaultEmbeddingModel } = await import('../../llm');
+    const { embed, cosineSimilarity } = await import('../../llm');
     
     // Load embeddings data
     const data = JSON.parse(fs.readFileSync(dataFile, 'utf-8'));
-    const texts: string[] = data.texts || [];
-    const embeddings: number[][] = data.embeddings || [];
+    const embeddings: number[][] = data.embeddings || (data.embedding ? [data.embedding] : []);
+    const texts: string[] = data.texts || (data.file ? [data.file] : []);
     
     if (embeddings.length === 0) {
       throw new Error('No embeddings found in data file');
     }
     
-    // Embed the query
-    const model = options.model || data.model || getDefaultEmbeddingModel(options.provider);
-    const queryResult = await embed(query, { model, backend: options.backend });
+    // Embed the query with the model that made the file, which names its own provider
+    const asked = !options.model && data.model ? { model: data.model } : { model: options.model, provider: options.provider };
+    const queryResult = await embed(query, { ...asked, backend: options.backend });
     
     // Calculate similarities
     const similarities = embeddings.map((emb, i) => ({
@@ -313,7 +297,7 @@ async function queryCommand(args: string[], options: EmbedOptions, outputFormat:
         query,
         results: topResults,
       }, {
-        model,
+        model: queryResult.model,
         total_embeddings: embeddings.length,
       }));
     } else {
@@ -341,9 +325,13 @@ async function modelsCommand(args: string[], options: EmbedOptions, outputFormat
     { provider: 'openai', model: 'text-embedding-3-small', dimensions: 1536, description: 'Fast, cost-effective' },
     { provider: 'openai', model: 'text-embedding-3-large', dimensions: 3072, description: 'Higher quality' },
     { provider: 'openai', model: 'text-embedding-ada-002', dimensions: 1536, description: 'Legacy model' },
-    { provider: 'google', model: 'text-embedding-004', dimensions: 768, description: 'Google embedding' },
+    { provider: 'google', model: 'gemini-embedding-2', dimensions: 3072, description: 'Google, latest' },
+    { provider: 'google', model: 'gemini-embedding-001', dimensions: 3072, description: 'Google, text only' },
     { provider: 'cohere', model: 'embed-english-v3.0', dimensions: 1024, description: 'Cohere English' },
     { provider: 'cohere', model: 'embed-multilingual-v3.0', dimensions: 1024, description: 'Cohere Multilingual' },
+    { provider: 'mistral', model: 'mistral-embed', dimensions: 1024, description: 'Mistral' },
+    { provider: 'voyage', model: 'voyage-4', dimensions: 1024, description: 'Voyage, latest' },
+    { provider: 'voyage', model: 'voyage-3', dimensions: 1024, description: 'Voyage, for --provider anthropic' },
   ];
   
   if (outputFormat === 'json') {

@@ -218,12 +218,11 @@ class CommandVerificationHook(BaseVerificationHook):
             VerificationResult
         """
         import subprocess
+        from .._process import run_command
         
         try:
-            result = subprocess.run(
+            result = run_command(
                 self.command,
-                capture_output=True,
-                text=True,
                 timeout=self.timeout_seconds,
                 cwd=self.cwd,
             )

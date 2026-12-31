@@ -116,6 +116,7 @@ class EditorOutput:
         args: Optional[Dict[str, Any]] = None,
         result: Optional[str] = None,
         duration: Optional[float] = None,
+        success: bool = True,
     ) -> None:
         """Display a tool call as a numbered step with emoji."""
         with self._lock:
@@ -131,6 +132,8 @@ class EditorOutput:
 
         # Format result for display
         display_result = self._format_result(result)
+        if not success and not (display_result or "").startswith("⚠"):
+            display_result = f"⚠ Failed: {str(result)[:80]}" if result else "⚠ Failed"
 
         self._add_block(BlockType.COMMAND, action, output=display_result)
         self._render_command(action, display_result)
@@ -153,7 +156,7 @@ class EditorOutput:
         """Display final agent output."""
         if self._use_rich:
             self._console.print()
-            self._console.print(content)
+            self._print_answer(self._safe_markup(content))
             self._console.print()
         else:
             print()
@@ -205,6 +208,10 @@ class EditorOutput:
         stream = getattr(self._console, "file", None)
         return _escape(safe_text(str(text), stream))
 
+    def _print_answer(self, markup: str) -> None:
+        """Print escaped model text; a pipe or file gets its lines unwrapped."""
+        self._console.print(markup, soft_wrap=not self._console.is_terminal)
+
     # ─────────────────────────────────────────────────────────────────────
     # Additional display methods (merged from CLI EditorDisplay)
     # ─────────────────────────────────────────────────────────────────────
@@ -222,7 +229,7 @@ class EditorOutput:
         self._add_block(BlockType.NARRATIVE, text)
         prefix = self._get_prefix(agent_name)
         if self._use_rich:
-            self._console.print(f"{self._safe_markup(prefix)}{self._safe_markup(text)}")
+            self._print_answer(f"{self._safe_markup(prefix)}{self._safe_markup(text)}")
         else:
             print(f"{prefix}{text}")
 
@@ -409,9 +416,9 @@ class EditorOutput:
                     if data.get('success') is True:
                         return f"✓ Created: {data['file_created']}" if data.get('file_created') else "✓ Success"
                     if data.get('success') is False:
-                        return f"⚠ Failed: {data.get('error', 'Unknown')[:80]}"
+                        return f"⚠ Failed: {str(data.get('error') or 'Unknown')[:80]}"
                     if data.get('error'):
-                        return f"⚠ {data['error'][:80]}"
+                        return f"⚠ {str(data['error'])[:80]}"
                     if data.get('stdout'):
                         first_line = data['stdout'].strip().split('\n')[0][:80]
                         return f"✓ {first_line}"
@@ -499,6 +506,7 @@ def enable_editor_output(
         tool_name: str = None,
         tool_input: dict = None,
         tool_output: str = None,
+        success: bool = True,
         **kwargs,
     ):
         if not _editor_output_enabled or _editor_output is None:
@@ -508,6 +516,7 @@ def enable_editor_output(
                 tool_name=tool_name,
                 args=tool_input,
                 result=str(tool_output)[:500] if tool_output else None,
+                success=success,
             )
 
     def on_interaction(

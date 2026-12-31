@@ -20,9 +20,14 @@
 
 // The agent loop itself.
 export { Agent } from './agent/simple';
+export type { EndedRun } from './agent/run-outcome';
+export type { Infer, Schema } from './tools/infer';
 export type {
   AgentEvent,
+  AgentOptions,
+  AgentRunOptions,
   AgentStreamOptions,
+  RunOptions,
   SimpleAgentConfig,
   StopReason,
 } from './agent/simple';
@@ -31,3 +36,9 @@ export type {
 // caller needs in order to avoid reaching for the Node originals.
 export { randomUUID } from './utils/uuid';
 export { getEnv } from './llm/openaiClientOptions';
+
+// What a run throws. `errors.ts` has more of them, and is larger.
+export { PraisonAIError, LLMError } from './errors-base';
+export type { AgentErrorKind } from './errors-base';
+export { ModelAnswerError } from './llm/answer-outcome';
+export { BudgetExceededError } from './tools/registry/types';

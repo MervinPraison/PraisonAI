@@ -1,0 +1,125 @@
+name: OpenAI package compatibility
+
+# praisonaiagents accepts every openai release from its minimum on, and its fast
+# path borrows private functions of that package. This run finds a release that
+# breaks it before a user does. It needs no key and calls no provider.
+
+on:
+  schedule:
+    - cron: '30 5 * * 1'  # Mondays, 05:30 UTC
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/openai-compat.yml'
+      - 'src/praisonai-agents/pyproject.toml'  # the oldest openai allowed
+      - 'src/praisonai-agents/praisonaiagents/llm/_fast_*.py'
+      - 'src/praisonai-agents/praisonaiagents/llm/openai_client.py'
+
+permissions:
+  contents: read
+
+env:
+  PRAISONAI_ALLOW_NETWORK: '0'
+  PRAISONAI_LIVE_TESTS: '0'
+  OPENAI_API_KEY: 'sk-not-a-real-key'
+
+jobs:
+  test:
+    name: openai ${{ matrix.openai }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # A pre-release may be broken for its own reasons.
+    continue-on-error: ${{ matrix.openai == 'pre-release' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {openai: minimum, python: '3.10'}
+          - {openai: newest, python: '3.13'}
+          - {openai: pre-release, python: '3.13'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the core and the openai version
+        env:
+          WANTED: ${{ matrix.openai }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          # Without litellm: it has its own range for openai.
+          pip install -e src/praisonai-agents pytest pytest-asyncio pytest-timeout
+          case "$WANTED" in
+            minimum)
+              version=$(sed -nE 's/^ *"openai>=([0-9.]+)",?$/\1/p' src/praisonai-agents/pyproject.toml)
+              [ -n "$version" ] || { echo "No openai minimum in pyproject.toml"; exit 1; }
+              pip install "openai==$version" ;;
+            newest) pip install --upgrade openai ;;
+            pre-release) pip install --upgrade --pre openai ;;
+          esac
+          # Not OPENAI_*: an unknown one sends every call to the openai package, and nothing is tested.
+          echo "TESTED_OPENAI=$(python -c 'import openai; print(openai.__version__)')" | tee -a "$GITHUB_ENV"
+      - name: Run the tests of the OpenAI clients
+        working-directory: src/praisonai-agents
+        run: |
+          set -euo pipefail
+          python -c 'from praisonaiagents.llm._fast_client import _env_reason; from praisonaiagents.llm._fast_transport import FastTransport; why = _env_reason(FastTransport()); assert why is None, f"fast path off: {why}"'
+          python -m pytest tests/unit/llm/test_fast_llm_path.py tests/unit/llm/test_fast_responses_path.py \
+            tests/unit/llm/test_fast_transport.py tests/unit/llm/test_openai_client_lifecycle.py \
+            -q --timeout=60 -rfEs | tee "$RUNNER_TEMP/tests.txt"
+      - name: Write down what failed
+        if: failure() && github.event_name == 'schedule' && matrix.openai != 'pre-release'
+        env:
+          WANTED: ${{ matrix.openai }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "The weekly check failed with \`openai==${TESTED_OPENAI:-unknown}\`: $RUN"
+            echo
+            echo '```'
+            grep -E '^(FAILED|ERROR)' "$RUNNER_TEMP/tests.txt" | cut -c1-300 | head -50 || echo "No test ran. See the log."
+            echo '```'
+          } > "$RUNNER_TEMP/openai-$WANTED.md"
+      - name: Hand it to the report job
+        if: failure() && github.event_name == 'schedule' && matrix.openai != 'pre-release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-openai-${{ matrix.openai }}
+          path: ${{ runner.temp }}/openai-${{ matrix.openai }}.md
+
+  # Apart from the tests, so that nothing they install runs with a token that can write.
+  report:
+    name: report a failure as an issue
+    needs: test
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: failed-openai-*
+          path: failed
+      - name: Open the issue, or add to it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # One file for each version that failed; a single artifact is unpacked without its folder.
+          find failed -name 'openai-*.md' | while read -r body; do
+            version=$(basename "$body" .md)
+            title="praisonaiagents fails with the ${version#openai-} openai package"
+            number=$(gh issue list --state open --limit 200 --json number,title \
+              --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body-file "$body"
+            else
+              gh issue create --title "$title" --body-file "$body"
+            fi
+          done

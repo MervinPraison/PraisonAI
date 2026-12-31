@@ -162,7 +162,7 @@ manager_agent = Agent(
     Your primary responsibility is to ensure all agents maintain focus on {domain} throughout the workflow.
     """,
     tools=[],
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     output=OutputConfig(markdown=True),
     memory=True,
 )
@@ -185,7 +185,7 @@ tool_agent = Agent(
     Remember: You are a specialist for {domain} only. No generic examples or other domains.
     """,
     tools=domain_tools,  # Use domain-aware tools
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     output=OutputConfig(markdown=True),
     memory=True,
 )
@@ -207,7 +207,7 @@ sr_pentester_agent = Agent(
     Your expertise is domain-specific to {domain}. All analysis must be relevant to this domain only.
     """,
     tools=[],
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     output=OutputConfig(markdown=True),
     memory=True,
 )
@@ -229,7 +229,7 @@ ciso_agent = Agent(
     Your strategic insights must be domain-specific to {domain}. No generic recommendations.
     """,
     tools=[],
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     output=OutputConfig(markdown=True),
     memory=True,
 )
@@ -264,7 +264,7 @@ agents = AgentTeam(
     agents=[manager_agent, tool_agent, sr_pentester_agent, ciso_agent],
     tasks=[tool_query_task, pentester_analysis_task, ciso_review_task],
     process="hierarchical",
-    manager_llm="gpt-4o-mini",
+    manager_llm="gpt-6-luna",
     memory={
         "backend": "sqlite",
         "config": {

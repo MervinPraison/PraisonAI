@@ -41,7 +41,7 @@ class UploadVisionModel:
         """Load configuration from yaml file."""
         with open(path, "r", encoding="utf-8") as file:
             self.config = yaml.safe_load(file)
-        print("DEBUG: Loaded config:", self.config)
+        print("DEBUG: Loaded config with the keys:", ", ".join(map(str, self.config)) if isinstance(self.config, dict) else type(self.config).__name__)
 
     def prepare_model(self):
         """Load the trained model for uploading."""
@@ -116,7 +116,7 @@ class UploadVisionModel:
 
         if target in ["all", "huggingface", "huggingface_gguf"]:
             push_card(self.config.get("final_model_dir") or self.config.get("output_dir")
-                      or "lora_vision_model", self.config["hf_model_name"])
+                      or "lora_vision_model", self.config["hf_model_name"], self.config)
             
         if target in ["all", "ollama"]:
             self.create_and_push_ollama_model()

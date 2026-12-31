@@ -4,6 +4,7 @@
  */
 
 import { FastContext, createFastContext, getQuickContext } from '../features/fast-context';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -38,8 +39,7 @@ function getContext(maxTokens?: number): FastContext {
 async function handleQuery(args: string[], options: Record<string, unknown>, isJson: boolean): Promise<void> {
   const query = args.join(' ');
   if (!query) {
-    console.error('Error: Query is required');
-    process.exit(1);
+    fail('Query is required', isJson);
   }
 
   const maxTokens = options['max-tokens'] as number | undefined;
@@ -69,16 +69,20 @@ async function handleQuery(args: string[], options: Record<string, unknown>, isJ
   }
 }
 
+/** Each command is a process of its own, so there is nothing to count or clear in the next one. */
+const NOT_KEPT = 'Nothing is kept between commands: the cache lives as long as one query. In a program, FastContext keeps it.';
+
 async function handleStats(isJson: boolean): Promise<void> {
   const fc = getContext();
   const stats = fc.getCacheStats();
 
   if (isJson) {
-    console.log(JSON.stringify({ success: true, stats }, null, 2));
+    console.log(JSON.stringify({ success: true, stats, persistent: false }, null, 2));
   } else {
     console.log('Fast Context Cache Stats:');
     console.log(`  Cache size: ${stats.size}`);
     console.log(`  Total hits: ${stats.totalHits}`);
+    console.log(NOT_KEPT);
   }
 }
 
@@ -88,9 +92,9 @@ async function handleClear(isJson: boolean): Promise<void> {
   fc.clearSources();
 
   if (isJson) {
-    console.log(JSON.stringify({ success: true, message: 'Cache and sources cleared' }));
+    console.log(JSON.stringify({ success: true, message: NOT_KEPT, persistent: false }));
   } else {
-    console.log('✓ Cache and sources cleared');
+    console.log(NOT_KEPT);
   }
 }
 

@@ -654,48 +654,42 @@ def cmd_engine_health(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -
     lock_fn = _hook(hooks, "_lockfile_fields", _lockfile_fields)
     srv = _hook(hooks, "server", server)
 
+    def _get_health(port: str) -> Any:
+        url = f"http://127.0.0.1:{port}/health"
+        return http_fn(url) if home is None else http_fn(url, home=home)
+
+    def _probe(port: str) -> Dict[str, Any]:
+        if _is_default_hook(http_fn, _http_json):
+            return _client.DesktopEngineClient(
+                port=int(port), token=_client.load_engine_token(home), home=home, timeout=3.0
+            ).probe_health(verify_auth=False)
+        raw_health = _get_health(port)
+        if not isinstance(raw_health, dict) or raw_health.get("ok") is not True:
+            raise _client.EngineClientError(
+                f"No healthy desktop engine found on 127.0.0.1:{port}.",
+                exit_code=_client.EXIT_NOT_FOUND,
+                code="unhealthy_engine",
+            )
+        if raw_health.get("version") != srv.PROTOCOL_VERSION:
+            raise _client.EngineClientError(
+                f"Engine protocol version mismatch: got {raw_health.get('version')!r}, expected {srv.PROTOCOL_VERSION}.",
+                exit_code=_client.EXIT_ERROR,
+                code="protocol_mismatch",
+            )
+        return raw_health
+
     fields: Dict[str, str] = {}
     health: Dict[str, Any] = {}
     port: Optional[str] = None
 
     if explicit_port is not None:
-        port_int = int(explicit_port)
-        port = str(port_int)
+        port = str(int(explicit_port))
         # Never mix an unrelated lockfile PID with an explicit --port target.
         fields = {}
-        if _is_default_hook(http_fn, _http_json):
-            try:
-                c_probe = _client.DesktopEngineClient(
-                    port=port_int, token=_client.load_engine_token(home), home=home, timeout=3.0
-                )
-                health = c_probe.probe_health(verify_auth=False)
-            except _client.EngineClientError as exc:
-                return _emit_error(exc, as_json=as_json)
-        else:
-            raw_health = (
-                http_fn(f"http://127.0.0.1:{port}/health")
-                if home is None
-                else http_fn(f"http://127.0.0.1:{port}/health", home=home)
-            )
-            if not isinstance(raw_health, dict) or raw_health.get("ok") is not True:
-                return _emit_error(
-                    _client.EngineClientError(
-                        f"No healthy desktop engine found on 127.0.0.1:{port}.",
-                        exit_code=_client.EXIT_NOT_FOUND,
-                        code="unhealthy_engine",
-                    ),
-                    as_json=as_json,
-                )
-            if raw_health.get("version") != srv.PROTOCOL_VERSION:
-                return _emit_error(
-                    _client.EngineClientError(
-                        f"Engine protocol version mismatch: got {raw_health.get('version')!r}, expected {srv.PROTOCOL_VERSION}.",
-                        exit_code=_client.EXIT_ERROR,
-                        code="protocol_mismatch",
-                    ),
-                    as_json=as_json,
-                )
-            health = raw_health
+        try:
+            health = _probe(port)
+        except _client.EngineClientError as exc:
+            return _emit_error(exc, as_json=as_json)
     elif not _is_default_hook(live_port_fn, _live_port):
         port = live_port_fn(home)
         if not port:
@@ -707,11 +701,7 @@ def cmd_engine_health(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -
                 ),
                 as_json=as_json,
             )
-        health = (
-            http_fn(f"http://127.0.0.1:{port}/health")
-            if home is None
-            else http_fn(f"http://127.0.0.1:{port}/health", home=home)
-        ) or {}
+        health = _get_health(port) or {}
         if not isinstance(health, dict) or health.get("ok") is not True:
             return _emit_error(
                 _client.EngineClientError(
@@ -757,39 +747,10 @@ def cmd_engine_health(args: Any, *, hooks: Optional[Mapping[str, Any]] = None) -
         assert lock.port is not None
         port = str(lock.port)
         fields = dict(lock.fields)
-        if _is_default_hook(http_fn, _http_json):
-            try:
-                c_probe = _client.DesktopEngineClient(
-                    port=lock.port, token=_client.load_engine_token(home), home=home, timeout=3.0
-                )
-                health = c_probe.probe_health(verify_auth=False)
-            except _client.EngineClientError as exc:
-                return _emit_error(exc, as_json=as_json)
-        else:
-            raw_health = (
-                http_fn(f"http://127.0.0.1:{port}/health")
-                if home is None
-                else http_fn(f"http://127.0.0.1:{port}/health", home=home)
-            )
-            if not isinstance(raw_health, dict) or raw_health.get("ok") is not True:
-                return _emit_error(
-                    _client.EngineClientError(
-                        f"No healthy desktop engine found on 127.0.0.1:{port}.",
-                        exit_code=_client.EXIT_NOT_FOUND,
-                        code="unhealthy_engine",
-                    ),
-                    as_json=as_json,
-                )
-            if raw_health.get("version") != srv.PROTOCOL_VERSION:
-                return _emit_error(
-                    _client.EngineClientError(
-                        f"Engine protocol version mismatch: got {raw_health.get('version')!r}, expected {srv.PROTOCOL_VERSION}.",
-                        exit_code=_client.EXIT_ERROR,
-                        code="protocol_mismatch",
-                    ),
-                    as_json=as_json,
-                )
-            health = raw_health
+        try:
+            health = _probe(port)
+        except _client.EngineClientError as exc:
+            return _emit_error(exc, as_json=as_json)
 
     auth_ok: Optional[bool] = None
     auth_error: Optional[str] = None

@@ -68,6 +68,11 @@ class RoomConfig:
         max_messages: Hard cap on messages per human-initiated activity.
         lead: Optional roster id that alone answers an unaddressed message and
             ``@``-mentions who else should reply (``None`` = everyone replies).
+        max_steps: Cap on the model and tool steps of each member turn.
+        permission_mode: ``"dont_ask"`` refuses every tool that would need
+            approval, ``"plan"`` allows only read-only tools. Both limits only
+            tighten a member's own setting (``None`` = no room limit). The host
+            applies them with ``Agent.clone_for_channel``; :class:`Room` does not.
     """
 
     name: str
@@ -76,6 +81,8 @@ class RoomConfig:
     max_rounds: int = 3
     max_messages: int = 20
     lead: Optional[str] = None
+    max_steps: Optional[int] = None
+    permission_mode: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -92,6 +99,19 @@ class RoomConfig:
             raise ValueError("max_rounds must be >= 1")
         if self.max_messages < 1:
             raise ValueError("max_messages must be >= 1")
+        # type(), because a bool is an int too
+        if self.max_steps is not None and (type(self.max_steps) is not int or self.max_steps < 1):
+            raise ValueError(f"RoomConfig {self.name!r}: max_steps must be an integer >= 1, got {self.max_steps!r}")
+        if self.permission_mode is not None:
+            from ..permissions.rules import PermissionMode
+
+            mode = PermissionMode.resolve(self.permission_mode)
+            if mode not in (PermissionMode.DONT_ASK, PermissionMode.PLAN):
+                raise ValueError(
+                    f"RoomConfig {self.name!r}: permission_mode must be 'dont_ask' or "
+                    f"'plan', got {self.permission_mode!r}"
+                )
+            self.permission_mode = mode.value
 
     def build_planner(self) -> RoomTurnPlannerProtocol:
         """Construct the planner this config selects."""
@@ -110,6 +130,8 @@ class RoomConfig:
             "max_rounds": self.max_rounds,
             "max_messages": self.max_messages,
             "lead": self.lead,
+            "max_steps": self.max_steps,
+            "permission_mode": self.permission_mode,
         }
 
     @classmethod
@@ -149,6 +171,8 @@ class RoomConfig:
             max_rounds=int(data.get("max_rounds", 3)),
             max_messages=int(data.get("max_messages", 20)),
             lead=None if data.get("lead") is None else str(data.get("lead")),
+            max_steps=data.get("max_steps"),
+            permission_mode=data.get("permission_mode"),
         )
 
 

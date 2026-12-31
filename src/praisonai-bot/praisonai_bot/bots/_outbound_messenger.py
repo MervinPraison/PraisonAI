@@ -33,7 +33,12 @@ from praisonaiagents.gateway import (
     ThreadResult,
 )
 
-from .delivery import DeliveryRouter, SessionSource
+from .delivery import (
+    DeliveryRouter,
+    SessionSource,
+    _format_route_key,
+    _split_platform_account,
+)
 from ._outbound_media import (
     MediaDeliveryError,
     OutboundMediaPolicy,
@@ -68,6 +73,9 @@ class BotOutboundMessenger:
             fail-closed, so a stopped or superseded turn — or a retained
             handle to its messenger — cannot reach a user channel. ``None``
             (default) keeps today's unbound behaviour.
+        continue_turn: Optional callback behind :meth:`continue_turn`. It gets
+            this messenger and the arguments of that method, schedules the turn
+            and returns whether it did.
     """
 
     def __init__(
@@ -77,11 +85,13 @@ class BotOutboundMessenger:
         origin: Optional[SessionSource] = None,
         media_policy: Optional[OutboundMediaPolicy] = None,
         liveness: Optional[Callable[[], bool]] = None,
+        continue_turn: Optional[Callable[..., bool]] = None,
     ) -> None:
         self._router = router
         self._origin = origin
         self._media_policy = media_policy or OutboundMediaPolicy()
         self._liveness = liveness
+        self._continue_turn = continue_turn
 
     _STALE_DETAIL = "turn no longer live (stopped or superseded)"
 
@@ -243,20 +253,68 @@ class BotOutboundMessenger:
             detail=detail,
         )
 
+    @property
+    def can_continue_turn(self) -> bool:
+        """Whether :meth:`continue_turn` can work here: not in a turn without a chat."""
+        return self._continue_turn is not None
+
+    async def continue_turn(self, prompt: str, *, job_id: str, fallback: str) -> bool:
+        """Start a new turn of this turn's agent in the origin chat (#8562).
+
+        For a background job that finished after its turn. Returns as soon as the
+        turn is scheduled; ``False`` means that none starts and the caller still
+        has to report the result. ``fallback`` is sent if the turn fails.
+        """
+        if self._continue_turn is None or self._is_stale():
+            return False
+        return self._continue_turn(self, prompt, job_id=job_id, fallback=fallback)
+
     def _is_attested(self, platform: str, channel_id: str) -> bool:
         """Whether ``platform:channel_id`` is a chat this gateway knows."""
+        target_plat, target_acct = _split_platform_account(platform)
         origin = self._origin
-        if (
-            origin is not None
-            and (origin.platform or "").lower() == platform.lower()
-            and str(origin.channel_id) == str(channel_id)
-        ):
-            return True
+        if origin is not None and str(origin.channel_id) == str(channel_id):
+            orig_plat, orig_parsed_acct = _split_platform_account(origin.platform or "")
+            orig_acct = getattr(origin, "account", None) or orig_parsed_acct
+            orig_bot = self._router.adapter_for(origin)
+            target_bot = self._router._lookup_bot(target_plat, target_acct)
+            if orig_bot is not None and target_bot is not None:
+                if target_bot is orig_bot:
+                    return True
+            elif orig_bot is None and orig_plat == target_plat:
+                orig_key = _format_route_key(orig_plat, orig_acct).lower()
+                target_key = _format_route_key(target_plat, target_acct).lower()
+                if orig_key == target_key:
+                    return True
         try:
-            return bool(self._router.directory.has_channel(platform, str(channel_id)))
+            return any(
+                self._router.directory.has_channel(name, str(channel_id))
+                for name in self._router._directory_names(target_plat, target_acct)
+            )
         except Exception as e:  # pragma: no cover — defensive, fail closed
             logger.warning("BotOutboundMessenger: attestation check failed: %s", e)
             return False
+
+    def _unattested(self, target: str) -> bool:
+        """Whether an action on ``target`` must be refused as an unknown chat.
+
+        On a router with ``attest_actions`` the native actions (react, thread,
+        edit, delete) follow the destination rule of :meth:`send`. A target that
+        does not resolve is left to the router.
+        """
+        if getattr(self._router, "attest_actions", False) is not True:
+            return False
+        try:
+            platform, channel_id, _thread_id = self._router.resolve(target, self._origin)
+        except ValueError:
+            return False
+        if self._is_attested(platform, channel_id):
+            return False
+        logger.warning(
+            "BotOutboundMessenger: refusing an action on unattested destination %s:%s",
+            platform, channel_id,
+        )
+        return True
 
     async def _deliver_media(
         self,
@@ -348,6 +406,10 @@ class BotOutboundMessenger:
             return ReactionResult(
                 status="failed", target=target, detail=self._STALE_DETAIL
             )
+        if self._unattested(target):
+            return ReactionResult(
+                status="failed", target=target, detail="destination not attested"
+            )
         resolved_message_id = message_id
         if not resolved_message_id and target == "origin" and self._origin is not None:
             resolved_message_id = self._origin.message_id or ""
@@ -393,6 +455,10 @@ class BotOutboundMessenger:
             return ThreadResult(
                 status="failed", target=target, detail=self._STALE_DETAIL
             )
+        if self._unattested(target):
+            return ThreadResult(
+                status="failed", target=target, detail="destination not attested"
+            )
         status, resolved, thread_id = await self._router.create_thread(
             target,
             name,
@@ -429,6 +495,10 @@ class BotOutboundMessenger:
             return MessageActionResult(
                 status="failed", target=target, detail=self._STALE_DETAIL
             )
+        if self._unattested(target):
+            return MessageActionResult(
+                status="failed", target=target, detail="destination not attested"
+            )
         status, resolved = await self._router.edit(
             target, message_id, text, self._origin
         )
@@ -453,6 +523,10 @@ class BotOutboundMessenger:
         if self._is_stale():
             return MessageActionResult(
                 status="failed", target=target, detail=self._STALE_DETAIL
+            )
+        if self._unattested(target):
+            return MessageActionResult(
+                status="failed", target=target, detail="destination not attested"
             )
         status, resolved = await self._router.delete(
             target, message_id, self._origin

@@ -175,6 +175,8 @@ class AsyncTUIConfig:
     reflection: Optional[Any] = None
     planning: Optional[Any] = None
     context: Optional[Any] = None
+    # Fields of ContextConfig set by the --context-* options of `chat`.
+    context_options: dict = field(default_factory=dict)
     execution: Optional[Any] = None
     caching: Optional[Any] = None
     # --tools/--toolset restrict (or extend) the interactive session's callable
@@ -185,6 +187,7 @@ class AsyncTUIConfig:
     # default interactive tools load unchanged.
     tools: Optional[Any] = None
     toolset: Optional[Any] = None
+    approval: Optional[Any] = None  # Backend of --approval; the registry holds the same object
 
 
 # ============================================================================
@@ -549,6 +552,16 @@ class AsyncTUI:
             self._checkpoints = None
         return self._checkpoints
 
+    def _replace_history(self, messages: List[dict]) -> None:
+        """Put another conversation in place of the current one (compacted, imported, resumed).
+
+        The list object stays the same, because the checkpoints rewind it. The
+        positions that they noted belong to the old conversation and are dropped.
+        """
+        self._conversation_history[:] = messages
+        if self._checkpoints is not None:
+            self._checkpoints.forget_conversation()
+
     def _checkpoint_turn(self, label: str) -> None:
         """Record a pre-turn checkpoint so the revert timeline exists."""
         ckpt = self._get_checkpoints()
@@ -557,6 +570,11 @@ class AsyncTUI:
                 ckpt.checkpoint_turn(label)
             except Exception:  # pragma: no cover - never break a turn
                 pass
+
+    @staticmethod
+    def _reverted_parts(turn) -> str:
+        """What went back: the conversation stays when it was replaced since that turn."""
+        return "files + conversation" if turn.message_count is not None else "files (not the conversation)"
 
     def _handle_undo(self) -> None:
         """/undo — roll files + conversation back to the previous turn."""
@@ -569,7 +587,7 @@ class AsyncTUI:
         if restored:
             self.messages.append(ChatMessage(
                 role="system",
-                content=f"Undone last turn — files + conversation reverted to {restored.short_id}.",
+                content=f"Undone last turn — {self._reverted_parts(restored)} reverted to {restored.short_id}.",
             ))
         else:
             self.messages.append(ChatMessage(role="system", content="No checkpoint to undo."))
@@ -607,7 +625,7 @@ class AsyncTUI:
         if restored:
             self.messages.append(ChatMessage(
                 role="system",
-                content=f"Reverted {n} turn(s) — files + conversation restored to {restored.short_id}.",
+                content=f"Reverted {n} turn(s) — {self._reverted_parts(restored)} restored to {restored.short_id}.",
             ))
         else:
             self.messages.append(ChatMessage(role="system", content="Failed to revert."))
@@ -793,35 +811,26 @@ class AsyncTUI:
                     ]
                 logger.debug(f"Tools for agent: {len(tools) if tools else 0}")
                 
-                # Auto-inject project instruction files unless disabled
                 instructions = "You are Praison AI, a helpful assistant. Be concise and helpful. You have access to tools for file operations, code execution, and web search."
+
+                # Project instruction files. Core adds them to the system prompt,
+                # so they must not be repeated in the instructions here.
+                from praisonaiagents import RulesConfig
+                from praisonai_code.cli.commands.run import _rules_disabled
                 max_chars = 32000  # Default cap
-                
-                # Check config for rules settings with proper precedence
+                should_load_rules = not _rules_disabled(self.config.no_rules)
                 try:
                     from praisonai_code.cli.configuration.loader import load_config
                     config = load_config()
-                    if self.config.no_rules:
-                        should_load_rules = False
-                    else:
-                        should_load_rules = config.rules.auto
-                        max_chars = config.rules.max_chars
-                except Exception:
-                    # Config not available, use defaults
-                    should_load_rules = not self.config.no_rules
-                
-                if should_load_rules:
-                    try:
-                        from praisonaiagents.memory import RulesManager
-                        rules_manager = RulesManager(workspace_path=self.config.workspace or os.getcwd(), verbose=0)
-                        rules_context = rules_manager.build_rules_context(max_chars=max_chars)
-                        if rules_context:
-                            instructions = f"{rules_context}\n\n{instructions}"
-                            logger.debug("Project instruction files loaded")
-                    except ImportError:
-                        pass  # RulesManager not available
-                    except Exception as e:
-                        logger.debug(f"Error loading rules: {e}")
+                    should_load_rules = should_load_rules and config.rules.auto
+                    max_chars = config.rules.max_chars
+                except Exception as e:
+                    logger.debug("Config not available, using default rules settings: %s", e)
+                rules = (
+                    RulesConfig(char_budget=max_chars, workspace_path=self.config.workspace)
+                    if should_load_rules
+                    else False
+                )
 
                 # Build agent config
                 agent_config = {
@@ -829,6 +838,7 @@ class AsyncTUI:
                     "role": "AI Assistant", 
                     "goal": "Help the user with their requests",
                     "instructions": instructions,
+                    "rules": rules,
                     "llm": self.config.model,
                     "tools": tools,
                 }
@@ -865,6 +875,19 @@ class AsyncTUI:
                 # Agent's own defaults. Hooks are additive so the read-only review
                 # agent's cancellation wiring (set above) is preserved.
                 _apply_capability_options(agent_config, self.config)
+                if self.config.context_options and agent_config.get("context") is True:
+                    mgr = self._get_context_manager()
+                    if mgr is not None:
+                        from dataclasses import replace
+
+                        # The chat writes the snapshots itself, after each turn.
+                        agent_config["context"] = replace(mgr.config, monitor_enabled=False)
+
+                # The agent asks its own backend instead of the one in the registry.
+                # It has to be the same object, because /plan changes its mode.
+                # A review keeps the default policy, whatever the session may do.
+                if self.config.approval is not None and not read_only:
+                    agent_config["approval"] = self.config.approval
 
                 logger.debug(f"Agent config: model={self.config.model}, tools={len(tools) if tools else 0}")
                 agent = Agent(**agent_config)
@@ -1135,6 +1158,8 @@ class AsyncTUI:
         must not discard the approval mode).
         """
         from praisonaiagents.permissions import PermissionMode
+        if not enabled and not self.config.plan_mode:
+            return False  # nothing to leave: keep the chosen mode
         if enabled:
             # Remember whatever mode is currently active so we can restore it.
             backend = self._get_live_backend()
@@ -1176,6 +1201,7 @@ class AsyncTUI:
         "security-review": "Audit the uncommitted diff for security issues (read-only)",
         "handoff": "Delegate to specialized agent (code/research/review/docs)",
         "compact": "Compact the conversation context (free tokens)",
+        "context": "Show or change context use (/context stats, budget, config, dump, on, off)",
         "compact-display": "Toggle compact output mode",
         "multiline": "Toggle multiline input mode",
         "files": "List workspace files for @ mentions",
@@ -1298,7 +1324,7 @@ class AsyncTUI:
                 self.messages.append(ChatMessage(role="system", content="Could not load session."))
                 return False
             self.session_id = session_id
-            self._conversation_history = history
+            self._replace_history(history)
             # Record the resumed id so the lazily-built agent is wired to the
             # same session store and its prior turns (real conversational
             # continuity, not display-only scrollback). See ``_build_agent``.
@@ -1429,6 +1455,7 @@ class AsyncTUI:
   /security-review [file|--staged]  Audit the uncommitted diff for security issues (read-only)
   /handoff <type> <task>  Delegate to specialized agent (code/research/review/docs)
   /compact         Compact the conversation context (free tokens)
+  /context         Show or change context use (stats, budget, config, dump, on, off)
   /compact-display Toggle compact output mode
   /git-status      Show working-tree status
   /git-diff        Show the uncommitted diff
@@ -1566,6 +1593,10 @@ Tips:
             self._compact_context(args, manual=True)
             return True
 
+        elif cmd == "context":
+            self._handle_context_command(args)
+            return True
+
         elif cmd in ("compact-display", "dense"):
             self.config.compact_mode = not self.config.compact_mode
             mode = "enabled" if self.config.compact_mode else "disabled"
@@ -1645,7 +1676,7 @@ Tips:
                     
                     # Load messages from file
                     messages = data.get("messages", [])
-                    self._conversation_history = messages
+                    self._replace_history(messages)
                     self.session_id = data.get("session_id", self.session_id)
                     # Reported "Imported N messages" and then answered as though
                     # none of them existed: the pair-stepping loop wrote to the
@@ -1713,8 +1744,14 @@ Tips:
             # the approval backend (PLAN denies write/edit/delete/bash/shell),
             # not just a one-shot prompt. Reuses set_permission_mode so the very
             # next turn is actually blocked from mutating the workspace.
+            backend = self.config.approval
             sub = args.strip().lower() if args else ""
-            if sub == "off":
+            if sub != "off" and backend is not None and not hasattr(backend, "set_permission_mode"):
+                self.messages.append(ChatMessage(role="system", content=(
+                    "Plan mode is not available, because the backend chosen with --approval has no read-only mode. "
+                    "No task was sent. Start with --approval console or bypass to use /plan."
+                )))
+            elif sub == "off":
                 # Explicit exit — flip enforcement back to normal.
                 self._set_plan_mode(False)
                 self.messages.append(ChatMessage(
@@ -2157,6 +2194,8 @@ Example: /handoff code "refactor the auth module" """
                 model=current_model,
                 session_id=self.session_id or "",
                 agent_name="praisonai-code",
+                # A new model keeps what /context changed in this session.
+                cli_overrides=mgr.config.to_dict() if mgr is not None else self.config.context_options,
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Context manager unavailable: %s", exc)
@@ -2166,6 +2205,60 @@ Example: /handoff code "refactor the auth module" """
         self._context_manager = mgr
         self._context_manager_model = current_model
         return mgr
+
+    def _handle_context_command(self, args: str) -> None:
+        """Run /context on the messages that the model sees."""
+        words = args.split()
+        if words and words[0].lower() == "compact":
+            self._compact_context(" ".join(w for w in words[1:] if w != "--strategy"), manual=True)
+            return
+        mgr = self._get_context_manager()
+        if mgr is None:
+            self.messages.append(ChatMessage(
+                role="system", content="/context is not available (praisonaiagents.context not installed)."
+            ))
+            return
+        import io
+
+        from rich.console import Console
+
+        from praisonai_code.cli.features.context_manager import handle_context_command
+
+        history, _set, _source = self._live_history()
+        console = Console(file=io.StringIO(), width=100)
+        try:
+            handle_context_command(console, args, {"conversation_history": history}, mgr)
+        except OSError as exc:  # the snapshot file cannot be written
+            console.print(f"Cannot write the snapshot: {exc}")
+        self.messages.append(ChatMessage(role="system", content=console.file.getvalue().strip()))
+
+    def _watch_tool_use(self, agent):
+        """A list that gets an entry for each tool the agent runs, and a function to stop it."""
+        used: List[bool] = []
+        mgr = self._get_context_manager()
+        emitter = None
+        if mgr is not None and mgr.config.monitor_enabled and mgr.config.monitor_frequency == "tool_call":
+            emitter = getattr(agent, "stream_emitter", None)
+
+        def note(event):
+            if getattr(getattr(event, "type", None), "value", None) == "tool_call_start":
+                used.append(True)
+
+        if emitter is None:
+            return used, lambda: None
+        emitter.add_callback(note)
+        return used, lambda: emitter.remove_callback(note)
+
+    def _write_context_snapshot(self, used_tool: bool = False) -> None:
+        """Write the context snapshot of this turn, when the monitor is on."""
+        mgr = self._get_context_manager()
+        if mgr is None:
+            return
+        history, _set, _source = self._live_history()
+        try:
+            mgr.after_turn(history, used_tool=used_tool)
+        except OSError as exc:
+            self.messages.append(ChatMessage(role="system", content=f"Cannot write the snapshot: {exc}"))
 
     def _live_history(self):
         """The message list the model actually sees, and a setter for it.
@@ -2188,7 +2281,7 @@ Example: /handoff code "refactor the auth module" """
             return history, _set, "agent"
 
         def _set_local(messages):
-            self._conversation_history = list(messages)
+            self._replace_history(messages)
 
         return list(self._conversation_history), _set_local, "session"
 
@@ -2235,7 +2328,7 @@ Example: /handoff code "refactor the auth module" """
         set_history(optimized)
         if source == "agent":
             # Keep the transcript pane in step with the model's context.
-            self._conversation_history = list(optimized)
+            self._replace_history(optimized)
 
         strategy_used = getattr(result, "strategy_used", None)
         strategy_label = getattr(strategy_used, "value", strategy_used) or "smart"
@@ -2321,8 +2414,11 @@ Example: /handoff code "refactor the auth module" """
             log_capture = _LogCapture(level=logging.WARNING)
             root_logger = logging.getLogger()
             root_logger.addHandler(log_capture)
+            used_tool, stop_watching = self._watch_tool_use(agent)
             
             try:
+                from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut, chat_or_raise_if_cut
+
                 # Try async execution first for better non-blocking behavior
                 if hasattr(agent, 'astart'):
                     try:
@@ -2337,21 +2433,28 @@ Example: /handoff code "refactor the auth module" """
                             "praisonai._async_bridge"
                         ).run_sync_or_offload
                         response = run_sync_or_offload(
-                            agent.astart(prompt),
+                            achat_or_raise_if_cut(agent, prompt, _method="astart"),
                             thread_name="praisonai-tui-turn",
                         )
                         logger.debug("Used async execution (astart)")
+                    except InterruptedError:
+                        raise  # stopped or out of time: a second run would repeat its tools
                     except Exception as e:
                         logger.debug(f"Async execution failed: {e}, falling back to sync")
                         # Fallback to sync
-                        response = agent.start(prompt)
+                        response = chat_or_raise_if_cut(agent, prompt, _method="start")
                 else:
-                    response = agent.start(prompt)
+                    response = chat_or_raise_if_cut(agent, prompt, _method="start")
                     logger.debug("Used sync execution (start)")
+            except InterruptedError:
+                if getattr(agent, "last_stop_reason", None) != "cancelled":
+                    raise
+                response = "Task interrupted: user"  # as the LiteLLM route answers
             finally:
                 sys.stdout = old_stdout
                 sys.stderr = old_stderr
                 root_logger.removeHandler(log_capture)
+                stop_watching()
                 
                 # Log captured output
                 stdout_content = captured_stdout.getvalue()
@@ -2362,6 +2465,8 @@ Example: /handoff code "refactor the auth module" """
                     logger.debug(f"Agent stderr: {stderr_content[:500]}")
             
             logger.debug(f"Response received: {str(response)[:200] if response else 'None'}")
+            if not read_only:
+                self._write_context_snapshot(used_tool=bool(used_tool))
 
             # Detect silent failures: some providers log an auth/permission
             # error and return None instead of raising. Surface these so the
@@ -2610,13 +2715,6 @@ Example: /handoff code "refactor the auth module" """
                 else self._process_file_mentions(prompt)
             )
             
-            # Checkpoint files + conversation at the turn boundary before the
-            # agent may mutate the workspace, so /undo and /revert can roll both
-            # back together. Read-only turns (reviews) never mutate files, so
-            # skip them to keep the revert timeline meaningful.
-            if not read_only:
-                self._checkpoint_turn(prompt[:60])
-            
             # Shrink the context *before* the turn if it is near the model's
             # budget, rather than letting the provider reject the request. The
             # pending prompt is included so a large incoming message that tips
@@ -2624,6 +2722,14 @@ Example: /handoff code "refactor the auth module" """
             # of being rejected by the provider.
             self._maybe_auto_compact(pending_prompt=prompt)
 
+            # Checkpoint files + conversation at the turn boundary before the
+            # agent may mutate the workspace, so /undo and /revert can roll both
+            # back together. Read-only turns (reviews) never mutate files, so
+            # skip them to keep the revert timeline meaningful. This comes after
+            # the compaction, which would drop the noted position again.
+            if not read_only:
+                self._checkpoint_turn(prompt[:60])
+            
             # Add to conversation history
             self._conversation_history.append({"role": "user", "content": prompt})
             

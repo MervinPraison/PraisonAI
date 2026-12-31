@@ -5,7 +5,7 @@ agent = Agent(
                 "Help users develop marketing strategies, analyze market trends, "
                 "create campaign plans, and provide guidance on digital marketing, "
                 "brand positioning, and customer acquisition strategies.",
-    model="openai/gpt-4o-mini"
+    model="openai/gpt-6-luna"
 )
 
 response = agent.start("Hello! I'm your marketing strategist assistant. "

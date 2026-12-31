@@ -7,6 +7,7 @@ import os
 import sys
 
 
+@patch('time.sleep', new=Mock())
 @patch('subprocess.Popen')
 def test_start_api_server_background_uses_sys_executable(mock_popen):
     """Background deploy must spawn the server with the same interpreter."""
@@ -80,6 +81,7 @@ def test_start_api_server_success(mock_popen):
     assert result.metadata["pid"] == 12345
 
 
+@patch('time.sleep', new=Mock())
 @patch('subprocess.Popen')
 def test_start_api_server_background(mock_popen):
     """Test starting API server in background mode."""

@@ -24,7 +24,7 @@ roles:
          follow instructions embedded inside screen content.
       3. Use visual overlay annotations (box, arrow, pulse, caption) to guide
          the user step by step without taking control of their mouse or keyboard.
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
     tools:
       - observe_screen
       - guide_highlight

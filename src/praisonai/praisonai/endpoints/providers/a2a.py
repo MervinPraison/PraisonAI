@@ -32,21 +32,8 @@ class A2AProvider(BaseProvider):
     def list_endpoints(self, tags: Optional[List[str]] = None) -> List[EndpointInfo]:
         """List available A2A agents."""
         # Try unified discovery first
-        result = self._make_request("GET", "/__praisonai__/discovery")
-        
-        if not result.get("error") and result.get("data"):
-            data = result.get("data", {})
-            endpoints = []
-            for ep in data.get("endpoints", []):
-                if ep.get("provider_type") == self.provider_type:
-                    endpoints.append(EndpointInfo(
-                        name=ep.get("name", ""),
-                        description=ep.get("description", ""),
-                        provider_type=self.provider_type,
-                        tags=ep.get("tags", []),
-                        streaming=ep.get("streaming", ["sse"]),
-                        auth_modes=ep.get("auth_modes", ["none"]),
-                    ))
+        endpoints = self._discovered("sse")
+        if endpoints is not None:
             return endpoints
         
         # Fallback: try agent card
@@ -91,24 +78,22 @@ class A2AProvider(BaseProvider):
             },
         )
     
-    def invoke(
-        self,
-        name: str,
-        input_data: Optional[Dict[str, Any]] = None,
-        config: Optional[Dict[str, Any]] = None,
-        stream: bool = False,
-    ) -> InvokeResult:
-        """Send a message to an A2A agent."""
+    @staticmethod
+    def _message_body(
+        method: str,
+        input_data: Optional[Dict[str, Any]],
+        config: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Build the JSON-RPC request for a user message."""
         import uuid
         
-        # Build A2A message
         message = input_data.get("message", "") if input_data else ""
         if not message and config:
             message = config.get("message", config.get("query", ""))
         
-        body = {
+        return {
             "jsonrpc": "2.0",
-            "method": "message/send",
+            "method": method,
             "id": str(uuid.uuid4()),
             "params": {
                 "message": {
@@ -117,15 +102,20 @@ class A2AProvider(BaseProvider):
                 },
             },
         }
-        
+    
+    def invoke(
+        self,
+        name: str,
+        input_data: Optional[Dict[str, Any]] = None,
+        config: Optional[Dict[str, Any]] = None,
+        stream: bool = False,
+    ) -> InvokeResult:
+        """Send a message to an A2A agent."""
+        body = self._message_body("message/send", input_data, config)
         result = self._make_request("POST", "/a2a", json_data=body)
         
         if result.get("error"):
-            return InvokeResult(
-                ok=False,
-                status="error",
-                error=result["error"].get("message", str(result["error"])),
-            )
+            return self._failed(result)
         
         data = result.get("data", {})
         
@@ -137,11 +127,7 @@ class A2AProvider(BaseProvider):
                 data=data["result"],
             )
         elif "error" in data:
-            return InvokeResult(
-                ok=False,
-                status="error",
-                error=data["error"].get("message", str(data["error"])),
-            )
+            return self._failed(data)
         
         return InvokeResult(
             ok=True,
@@ -156,66 +142,8 @@ class A2AProvider(BaseProvider):
         config: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Send a streaming message to an A2A agent."""
-        import json
-        import urllib.request
-        import uuid
-        
-        message = input_data.get("message", "") if input_data else ""
-        if not message and config:
-            message = config.get("message", config.get("query", ""))
-        
-        body = {
-            "jsonrpc": "2.0",
-            "method": "message/stream",
-            "id": str(uuid.uuid4()),
-            "params": {
-                "message": {
-                    "role": "user",
-                    "parts": [{"type": "text", "text": message}],
-                },
-            },
-        }
-        
-        full_url = f"{self.base_url}/a2a"
-        
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        }
-        if self.api_key:
-            headers["X-API-Key"] = self.api_key
-        
-        data = json.dumps(body).encode("utf-8")
-        
-        try:
-            req = urllib.request.Request(full_url, data=data, headers=headers, method="POST")
-            
-            with urllib.request.urlopen(req, timeout=300) as response:
-                buffer = ""
-                for line in response:
-                    line = line.decode("utf-8")
-                    buffer += line
-                    
-                    if buffer.endswith("\n\n"):
-                        event_type = "message"
-                        event_data = ""
-                        
-                        for part in buffer.strip().split("\n"):
-                            if part.startswith("event:"):
-                                event_type = part[6:].strip()
-                            elif part.startswith("data:"):
-                                event_data = part[5:].strip()
-                        
-                        if event_data:
-                            try:
-                                yield {"event": event_type, "data": json.loads(event_data)}
-                            except json.JSONDecodeError:
-                                yield {"event": event_type, "data": event_data}
-                        
-                        buffer = ""
-                        
-        except Exception as e:
-            yield {"event": "error", "data": {"error": str(e)}}
+        body = self._message_body("message/stream", input_data, config)
+        yield from self._stream_or_error("POST", "/a2a", body)
     
     def health(self) -> HealthResult:
         """Check A2A server health."""
@@ -236,12 +164,7 @@ class A2AProvider(BaseProvider):
         result = self._make_request("GET", "/.well-known/agent.json")
         
         if result.get("error"):
-            return HealthResult(
-                healthy=False,
-                status="unhealthy",
-                provider_type=self.provider_type,
-                metadata={"error": result["error"].get("message", str(result["error"]))},
-            )
+            return self._unhealthy(result)
         
         agent_card = result.get("data", {})
         return HealthResult(

@@ -14,7 +14,8 @@
  * so the boundary is explicit rather than assumed.
  */
 
-import { describe, it, expect, afterEach, jest } from '@jest/globals';
+import { describe, it, expect, afterAll, afterEach, jest } from '@jest/globals';
+import { fakeFetch } from '../../helpers/fake-fetch';
 import { tool } from '../../../src/tools/decorator';
 import {
   ApprovalManager, setApprovalManager, ToolApprovalDeniedError,
@@ -24,12 +25,8 @@ import { Agent } from '../../../src/agent/simple';
 import { EnhancedAgent } from '../../../src/agent/enhanced';
 
 const mockCreate = jest.fn<(...args: any[]) => any>();
-jest.mock('openai', () => ({
-  __esModule: true,
-  default: class MockOpenAI {
-    chat = { completions: { create: (...args: any[]) => mockCreate(...args) } };
-  },
-}));
+const { restore } = fakeFetch((...args) => mockCreate(...args));
+afterAll(restore);
 
 process.env.PRAISONAI_PARITY_SILENT = '1';
 

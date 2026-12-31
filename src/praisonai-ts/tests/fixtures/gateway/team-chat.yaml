@@ -1,0 +1,98 @@
+# AI team chat: four agents working as one team
+#
+# Try it in your browser first (no tokens needed):
+#   praisonai-bot dashboard --config team-chat.yaml
+#
+# Then run it in a Telegram group. Each agent posts as its own bot, so you
+# watch the team work turn by turn instead of reading one combined reply.
+# At 07:00 the team runs a fresh research task and the lead posts the briefing.
+#
+# Telegram setup:
+#   1. Create four bots with @BotFather and add all four to one group.
+#   2. Export TG_LEAD, TG_RESEARCHER, TG_WRITER, TG_CRITIC (bot tokens),
+#      TG_GROUP_ID (the group chat id) and TELEGRAM_ALLOWED_USERS.
+#   3. praisonai-bot gateway start --config team-chat.yaml
+#
+# Message the group with "@<lead bot> plan ..." to start a job. The lead
+# assigns work with @mentions; the others only speak when mentioned.
+
+gateway:
+  host: "127.0.0.1"
+  port: 8765
+
+agents:
+  lead:
+    instructions: >-
+      You lead a small team: researcher, writer and critic. Break the job into
+      steps and hand each step to one teammate with an @mention. When the work
+      is done, reply with a short summary of what was finished and what still
+      needs a human decision.
+    model: gpt-6-luna
+    max_budget: 0.50        # USD per copy of this member (its room and channel copies each count), resets on restart
+    max_execution_time: 120 # seconds per turn
+  researcher:
+    instructions: "Find the facts the lead asks for. Cite a source for each one."
+    model: gpt-6-luna
+    max_budget: 0.50
+    max_execution_time: 120
+  writer:
+    instructions: >-
+      Draft what the lead asks for. Never send anything to anyone outside this
+      group; post drafts here for the human to approve.
+    model: gpt-6-luna
+    max_budget: 0.50
+    max_execution_time: 120
+  critic:
+    instructions: "Check facts and drafts. Mention @writer with anything to fix."
+    model: gpt-6-luna
+    max_budget: 0.50
+    max_execution_time: 120
+
+channels:
+  lead:
+    platform: telegram
+    token: ${TG_LEAD}
+    group_policy: mention_only
+    allowed_users: ${TELEGRAM_ALLOWED_USERS}
+    routes:
+      group: room:team
+  researcher:
+    platform: telegram
+    token: ${TG_RESEARCHER}
+    group_policy: command_only
+    allowed_users: ${TELEGRAM_ALLOWED_USERS}
+  writer:
+    platform: telegram
+    token: ${TG_WRITER}
+    group_policy: command_only
+    allowed_users: ${TELEGRAM_ALLOWED_USERS}
+  critic:
+    platform: telegram
+    token: ${TG_CRITIC}
+    group_policy: command_only
+    allowed_users: ${TELEGRAM_ALLOWED_USERS}
+
+rooms:
+  team:
+    agents: [lead, researcher, writer, critic]
+    lead: lead              # only the lead answers an unaddressed message
+    voices:                 # member -> channel whose bot posts its turns
+      lead: lead
+      researcher: researcher
+      writer: writer
+      critic: critic
+    max_rounds: 4
+    max_messages: 20
+
+schedules:
+  morning-brief:
+    agent: room:team
+    cron: "0 7 * * *"     # a fresh run: it does not read the group's chat history
+    tz: Europe/London       # cron times are local to this zone
+    prompt: >-
+      Morning briefing. Research the three most important news items for
+      our work today, draft a short summary with a source for each, and
+      have it checked before posting.
+    deliver:
+      channel: lead
+      channel_id: ${TG_GROUP_ID}

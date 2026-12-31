@@ -22,6 +22,7 @@ from praisonaiagents._logging import get_logger
 from typing import Dict, Optional, Union
 
 from ..context.budgeter import MODEL_LIMITS as _CANONICAL_LIMITS
+from ..context.budgeter import closest_entry as _closest_entry
 from ..context.budgeter import litellm_model_info as _litellm_model_info
 
 logger = get_logger(__name__)
@@ -191,23 +192,16 @@ def get_context_length(
     # Normalize model name for lookup
     model_lower = model.lower()
     
-    # Direct lookup
-    if model_lower in DEFAULT_CONTEXT_LENGTHS:
-        return DEFAULT_CONTEXT_LENGTHS[model_lower]
-    
-    # Try partial matching for versioned models
+    # The exact or longest entry, as the budgeter matches names
+    limit = _closest_entry(DEFAULT_CONTEXT_LENGTHS, model_lower)
+    if limit:
+        return limit
+
+    # A short name of a known model, with or without a provider prefix
+    base_model = model_lower.split("/")[-1]
     for known_model, context_len in DEFAULT_CONTEXT_LENGTHS.items():
-        if known_model in model_lower or model_lower in known_model:
+        if base_model in known_model:
             return context_len
-    
-    # Check for provider prefixes (e.g., "openai/gpt-4o-mini")
-    if "/" in model:
-        base_model = model.split("/")[-1].lower()
-        if base_model in DEFAULT_CONTEXT_LENGTHS:
-            return DEFAULT_CONTEXT_LENGTHS[base_model]
-        for known_model, context_len in DEFAULT_CONTEXT_LENGTHS.items():
-            if known_model in base_model or base_model in known_model:
-                return context_len
     
     # Default fallback
     logger.debug(f"Unknown model '{model}', using default context length {DEFAULT_CONTEXT_LENGTH}")

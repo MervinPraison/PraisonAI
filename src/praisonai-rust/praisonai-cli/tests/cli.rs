@@ -74,9 +74,13 @@ fn last_message(request: &Value) -> String {
 async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io::Result<()> {
     let mut reader = BufReader::new(&mut stream);
     let mut length = 0;
+    let mut key = Value::Null;
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).await?;
+        if let Some(value) = line.strip_prefix("authorization: Bearer ") {
+            key = json!(value.trim());
+        }
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
             length = value.trim().parse().unwrap();
         }
@@ -86,10 +90,13 @@ async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io:
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).await?;
-    let request: Value = serde_json::from_slice(&body).unwrap();
+    let mut request: Value = serde_json::from_slice(&body).unwrap();
+    request["key"] = key;
     let message = last_message(&request);
     let reply = if message.contains("NUMBER") {
         r#"{"n": 5}"#.to_string()
+    } else if message.contains("NOTHING") {
+        " ".to_string()
     } else {
         format!("{} heard: {message}", text(&request["model"]))
     };
@@ -210,6 +217,8 @@ async fn logs_go_to_stderr_and_rust_log_decides_about_them() {
     let model = Model::start().await;
     let mut command = model.cli(&["hello"]);
     command.env("RUST_LOG", "trace");
+    // This one reads the certificates of the system, as users do.
+    command.env_remove("SSL_CERT_FILE");
     let output = finish(command.spawn().unwrap()).await;
     assert!(err(&output).contains("TRACE"), "{}", err(&output));
     assert!(!err(&output).contains('\u{1b}'), "colour codes in a pipe");
@@ -232,6 +241,10 @@ async fn a_prompt_that_fails_exits_with_1() {
     let output = finish(cli(&["hello"]).spawn().unwrap()).await;
     assert_eq!(output.status.code(), Some(1));
     assert!(err(&output).contains("OPENAI_API_KEY"));
+    // The words before `prompt` would be lost.
+    let output = model.run(&["explain", "-v", "prompt", "bye"]).await;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(err(&output).contains("before the subcommand"));
     let output = model.run(&["--modle", "x", "hello"]).await;
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(model.requests().len(), 1);
@@ -244,6 +257,21 @@ async fn a_cut_answer_warns_on_stderr() {
     assert!(output.status.success());
     assert_eq!(out(&output), "gpt-6-luna heard: CUT\n");
     assert!(err(&output).contains("cut off at the token limit"));
+}
+
+#[tokio::test]
+async fn no_answer_at_all_is_a_failure() {
+    let model = Model::start().await;
+    let output = model.run(&["CUT to NOTHING"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let told = err(&output);
+    assert!(told.contains("used up its tokens"), "{told}");
+    // A model that is done may say nothing, for example after a tool.
+    assert!(model.run(&["NOTHING"]).await.status.success());
+    let input = b"CUT to NOTHING\nlast\n";
+    let output = finish_with_input(&mut model.cli(&["chat"]), input).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(out(&output).ends_with("heard: last\n"), "{}", out(&output));
 }
 
 #[tokio::test]
@@ -307,6 +335,206 @@ async fn an_output_schema_gives_json_or_nothing_on_stdout() {
             err(&output)
         );
     }
+}
+
+#[tokio::test]
+async fn model_options_reach_the_request() {
+    let model = Model::start().await;
+    let options = ["--reasoning-effort", "low", "--max-tokens", "77"];
+    let file = File::new(TWO_AGENTS);
+    for command in [
+        &["hello"][..],
+        &["prompt", "hello"],
+        &["run", file.path()],
+        &["chat"],
+    ] {
+        model.requests.lock().unwrap().clear();
+        let args = [command, &options].concat();
+        let output = finish_with_input(&mut model.cli(&args), b"hello\n").await;
+        assert!(output.status.success(), "{args:?}: {}", err(&output));
+        let requests = model.requests.lock().unwrap();
+        assert!(!requests.is_empty(), "{args:?}");
+        for request in requests.iter() {
+            assert_eq!(request["reasoning_effort"], "low", "{args:?}");
+            // OpenAI's reasoning models know the limit by its newer name.
+            let limit = match text(&request["model"]).as_str() {
+                "gpt-6-luna" => &request["max_completion_tokens"],
+                _ => &request["max_tokens"],
+            };
+            assert_eq!(limit, 77, "{args:?}: {request}");
+        }
+    }
+
+    // Without them nothing is added.
+    model.requests.lock().unwrap().clear();
+    assert!(model.run(&["hello", "--http2"]).await.status.success());
+    let request = model.requests.lock().unwrap()[0].clone();
+    for name in ["reasoning_effort", "max_tokens", "max_completion_tokens"] {
+        assert!(request.get(name).is_none(), "{name}: {request}");
+    }
+
+    for options in [&options[..2], &options[2..], &["--http2"]] {
+        let output = model.run(&[&["jobs", "list"], options].concat()).await;
+        assert_eq!(output.status.code(), Some(2), "{options:?}");
+        assert!(
+            err(&output).contains("do not work with jobs"),
+            "{}",
+            err(&output)
+        );
+    }
+    assert_eq!(
+        model
+            .run(&["hello", "--max-tokens", "0"])
+            .await
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn the_config_file_names_the_model_and_the_server() {
+    let model = Model::start().await;
+    let folder = |name: &str, file: &str, content: &str| {
+        let name = format!("praisonai-cli-config-{}-{name}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let path = folder.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+        folder
+    };
+    let run = |home: &std::path::Path, project: &std::path::Path, args: &[&str]| {
+        let mut command = model.cli(args);
+        command.env("PRAISONAI_HOME", home).current_dir(project);
+        finish(command.spawn().unwrap())
+    };
+    let empty = folder("empty", "note.txt", "");
+
+    // The option, then the workflow file, then the config file.
+    let home = folder(
+        "model",
+        "config.toml",
+        "[defaults]\nmodel = \"from-file\"\n",
+    );
+    let output = run(&home, &empty, &["hello"]).await;
+    assert_eq!(out(&output), "from-file heard: hello\n", "{}", err(&output));
+    let output = run(&home, &empty, &["hello", "-v"]).await;
+    assert!(err(&output).contains("\"from-file\" comes from the config file"));
+    let output = run(&home, &empty, &["hello", "-m", "option"]).await;
+    assert_eq!(out(&output), "option heard: hello\n");
+    model.requests.lock().unwrap().clear();
+    let file = File::new(TWO_AGENTS);
+    assert!(run(&home, &empty, &["run", file.path()])
+        .await
+        .status
+        .success());
+    let models: Vec<_> = model.requests().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(models, ["from-file", "big"]);
+
+    // The server of the file goes before that of the environment, as in Python.
+    let other = Model::start().await;
+    let content = format!(
+        "[defaults]\nbase_url = \"{}\"\napi_key = \"k\"\n",
+        other.url
+    );
+    let server = folder("server", "config.toml", &content);
+    assert!(run(&server, &empty, &["hello"]).await.status.success());
+    assert_eq!(
+        other.requests(),
+        [("gpt-6-luna".to_string(), "hello".to_string())]
+    );
+    // It is for every model, also one that is chosen for a single command.
+    let output = run(&server, &empty, &["hello", "-m", "anthropic/claude-x"]).await;
+    assert_eq!(out(&output), "anthropic/claude-x heard: hello\n");
+
+    // An empty key means none, not the one of the environment.
+    let without = content.replace("\"k\"", "\"\"");
+    let keyless = folder("keyless", "config.toml", &without);
+    assert!(run(&keyless, &empty, &["hello"]).await.status.success());
+    let keys: Vec<_> = (other.requests.lock().unwrap().drain(..))
+        .map(|request| request["key"].clone())
+        .collect();
+    assert_eq!(keys, [json!("k"), json!("k"), Value::Null]);
+
+    // Nobody says which server a key alone is for.
+    let alone = folder("alone", "config.toml", "[defaults]\napi_key = \"k\"\n");
+    let output = run(&alone, &empty, &["hello"]).await;
+    assert!(output.status.success());
+    assert!(err(&output).contains("no base_url"), "{}", err(&output));
+    let last = model.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(last["key"], KEY, "{last}");
+
+    // A project can choose the model, but not where the key goes.
+    let project = folder(
+        "project",
+        ".praisonai/config.toml",
+        &format!("{content}model = \"p\"\n"),
+    );
+    let output = run(&home, &project, &["hello"]).await;
+    assert_eq!(out(&output), "p heard: hello\n");
+    assert!(
+        err(&output).contains("ignoring defaults.base_url"),
+        "{}",
+        err(&output)
+    );
+    assert!(other.requests().is_empty());
+
+    // A file that cannot be read is an error that names it. `jobs` does not read it.
+    let broken = folder("broken", "config.toml", "[defaults\n");
+    let output = run(&broken, &empty, &["hello"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(err(&output).contains("config.toml"), "{}", err(&output));
+    let jobs = ["jobs", "--base-url", "http://127.0.0.1:9", "list"];
+    let output = run(&broken, &empty, &jobs).await;
+    assert!(!err(&output).contains("config.toml"), "{}", err(&output));
+
+    for folder in [empty, home, server, keyless, alone, project, broken] {
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn images_go_along_with_a_single_prompt() {
+    let model = Model::start().await;
+    // The type comes from the content, not from the name.
+    let picture = File::new("GIF89a");
+    let web = "https://example.com/a.png";
+    for args in [
+        &["--image", picture.path(), "--image", web, "What is this?"][..],
+        &[
+            "prompt",
+            "What is this?",
+            "--image",
+            picture.path(),
+            "--image",
+            web,
+        ],
+    ] {
+        let output = model.run(args).await;
+        assert!(output.status.success(), "{args:?}: {}", err(&output));
+        let request = model.requests.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            request["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "What is this?"},
+                {"type": "image_url", "image_url": {"url": "data:image/gif;base64,R0lGODlh"}},
+                {"type": "image_url", "image_url": {"url": web}},
+            ])
+        );
+    }
+
+    let other = File::new("root:x:0:0");
+    for (args, code, expected) in [
+        (&["Hi", "--image", other.path()][..], 1, "is not a PNG"),
+        (&["Hi", "--image", "/no/such/file"], 1, "/no/such/file"),
+        (&["chat", "--image", web], 2, "single prompt"),
+        (&["--image", web], 2, "--image needs a prompt"),
+    ] {
+        let output = model.run(args).await;
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        assert!(err(&output).contains(expected), "{}", err(&output));
+    }
+    assert!(model.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -10,6 +10,8 @@ Provides unified cost calculation with:
 import sys
 from typing import Any, Dict, Optional
 
+from .. import _litellm_env  # noqa: F401  (before litellm loads a .env)
+
 # Fallback pricing per 1M tokens (used when litellm not available)
 # These are approximate and cover the most common models.
 # Optional "cache_read"/"cache_write" are multipliers of the input rate for
@@ -151,13 +153,15 @@ def _estimate_cost(
     cache_write_tokens: Optional[int],
 ) -> float:
     """Local cost estimate (fallback table, or litellm when requested)."""
-    usage = _get(response, "usage")
+    usage = _json(_get(response, "usage"))
     if cached_tokens is None:
-        cached_tokens = _usage_int(
-            _get(_get(usage, "prompt_tokens_details"), "cached_tokens")
-        ) or _usage_int(_get(usage, "cache_read_input_tokens"))
+        cached_tokens = _prompt_detail(usage, "cached_tokens") or _usage_int(
+            _get(usage, "cache_read_input_tokens")
+        )
     if cache_write_tokens is None:
-        cache_write_tokens = _usage_int(_get(usage, "cache_creation_input_tokens"))
+        cache_write_tokens = _prompt_detail(usage, "cache_write_tokens") or _usage_int(
+            _get(usage, "cache_creation_input_tokens")
+        )
 
     # Use fallback pricing by default (fast, no imports)
     # Only use litellm if explicitly requested (e.g., for --save CLI flag)
@@ -237,11 +241,24 @@ def _get(obj: Any, name: str) -> Any:
     return getattr(obj, name, None)
 
 
+def _json(obj: Any) -> Any:
+    """The JSON behind a fast-path view, where a missing field would load the openai SDK."""
+    raw = getattr(obj, "_raw", None)
+    return raw if isinstance(raw, dict) else obj
+
+
 def _usage_int(value: Any) -> int:
     """Coerce a usage counter to a non-negative int (0 for non-numeric)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
     return max(int(value), 0)
+
+
+def _prompt_detail(usage: Any, name: str) -> int:
+    """Read ``name`` from the prompt details (Chat Completions, then Responses API field)."""
+    return _usage_int(_get(_get(usage, "prompt_tokens_details"), name)) or _usage_int(
+        _get(_get(usage, "input_tokens_details"), name)
+    )
 
 
 def _extract_reported_cost(response: Any) -> Optional[float]:

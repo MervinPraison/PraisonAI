@@ -13,7 +13,7 @@ def example_tts():
     """Text-to-Speech example using AudioAgent."""
     from praisonaiagents import AudioAgent
     
-    agent = AudioAgent(llm="openai/tts-1")
+    agent = AudioAgent(llm="openai/gpt-audio-1.5")
     agent.speech("Hello, welcome to PraisonAI!", output="hello.mp3")
     print("Generated: hello.mp3")
 
@@ -31,9 +31,9 @@ def example_image():
     """Image generation example using ImageAgent."""
     from praisonaiagents import ImageAgent
     
-    agent = ImageAgent(llm="openai/dall-e-3")
-    result = agent.generate("A beautiful sunset over mountains")
-    print(f"Generated image: {result}")
+    agent = ImageAgent(llm="openai/gpt-image-2.5-flare")
+    agent.generate("A beautiful sunset over mountains").save("sunset.png")
+    print("Saved sunset.png")
 
 # Example 4: Multi-agent pipeline with mixed agent types via YAML
 def example_multi_agent_pipeline():
@@ -67,7 +67,7 @@ agents:
   
   artist:
     agent: ImageAgent
-    llm: openai/dall-e-3
+    llm: openai/gpt-image-2.5-flare
     role: Visual Artist
     goal: Create images based on research
 
@@ -118,7 +118,7 @@ agents:
   
   artist:
     agent: ImageAgent
-    llm: openai/dall-e-3
+    llm: openai/gpt-image-2.5-flare
     role: Artist
     goal: Create images
 

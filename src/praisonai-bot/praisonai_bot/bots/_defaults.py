@@ -8,9 +8,78 @@ consistent behavior across all entry points.
 
 import logging
 import os
+import re
+from types import SimpleNamespace
 from typing import Any, Optional, List, Dict
 
 logger = logging.getLogger(__name__)
+
+
+def mark_served_to_others() -> None:
+    """Keep the default approval for every agent of this process.
+
+    Others write to a bot, so what the operator allows in their own permission
+    rules does not answer it here. ``allow_shell`` and ``auto_approve_tools`` do.
+    """
+    try:
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
+    except ImportError:  # older core: an allow rule answers no default approval
+        return
+    let_user_rules_approve(False)
+
+
+def _workspace_is_set(config: Optional[Any]) -> bool:
+    """Whether the channel names a folder, or limits the access to it."""
+    return bool(getattr(config, "workspace_dir", None)) or getattr(config, "workspace_access", "rw") != "rw"
+
+
+def _bind_file_tools(agent: Any, workspace: Any) -> None:
+    """Make the agent's own file tools work in *workspace*, as the default ones do."""
+    from praisonaiagents.tools import edit_tools
+    from praisonaiagents.tools.file_tools import FileTools, create_file_tools
+
+    files, edits = create_file_tools(workspace=workspace), edit_tools.create_edit_tools(workspace=workspace)
+    own_edits = (edit_tools.edit_file, edit_tools.apply_patch, edit_tools.search_files)
+
+    def bound(tool: Any) -> Any:
+        if tool in own_edits:
+            return getattr(edits, tool.__name__)
+        owner = getattr(tool, "__self__", None)
+        if isinstance(owner, FileTools) and owner._workspace is None:
+            return getattr(files, tool.__name__)
+        return tool
+
+    if tools := getattr(agent, "tools", None):
+        agent.tools = [bound(tool) for tool in tools]
+
+
+def written_settings(cfg: Any) -> Any:
+    """The settings that a channel block outside a gateway writes, for the agent.
+
+    A bot asks before a tool runs there, also with ``auto_approve_tools: true``:
+    its agent may have the shell, which the gateway keeps apart.
+    """
+    from ._channel_access import with_settings
+
+    config = with_settings(SimpleNamespace(), cfg)
+    if vars(config).pop("auto_approve_tools", False):
+        logger.warning(
+            "auto_approve_tools: true applies to channels of a gateway. This bot asks before a tool "
+            "runs, unless its agent approves by itself (auto_approve: true in the agent block of bot start)."
+        )
+    return config
+
+
+def apply_channel_workspace(agent: Any, cfg: Any, session_key: str) -> Any:
+    """Give the agent of ``bot start`` the workspace that its channel block writes."""
+    from praisonaiagents import Agent
+    from praisonaiagents.workspace import Workspace
+
+    config = written_settings(cfg)
+    if isinstance(agent, Agent) and _workspace_is_set(config):
+        agent._workspace = Workspace.from_config(config, session_key=session_key)
+        _bind_file_tools(agent, agent._workspace)
+    return agent
 
 
 def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_key: str = "default") -> Any:
@@ -43,6 +112,7 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
         from praisonaiagents import Agent as _Agent
     except ImportError:
         return agent
+    mark_served_to_others()
     if not isinstance(agent, _Agent):
         return agent
     
@@ -54,7 +124,7 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
                 agent._approval_backend = AutoApproveBackend()
                 logger.debug(f"Bot: auto_approve_tools enabled for agent '{getattr(agent, 'name', '?')}'")
             except ImportError:
-                logger.warning("AutoApproveBackend not available - install praisonaiagents[approval]")
+                logger.warning("AutoApproveBackend not available - upgrade praisonaiagents")
     
     # Wire BotConfig.autonomy → Agent autonomy (if not already enabled)
     autonomy_val = None
@@ -104,12 +174,15 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug(f"Failed to root snapshot at workspace: {e}")
         logger.debug(f"Bot: configured workspace at {workspace.root} for agent '{getattr(agent, 'name', '?')}'")
+        if _workspace_is_set(config):
+            _bind_file_tools(agent, workspace)
     except Exception as e:
+        if _workspace_is_set(config):  # not without the folder or the limit that was asked for
+            raise
         logger.warning(f"Failed to setup workspace: {e}")
     
     # Add default tools if agent has none (unless explicitly set to empty)
-    # NOTE: Agent class always initializes tools=[], so we check for empty list
-    # Don't inject defaults if user explicitly specified tools: [] in YAML
+    # The agent notes when its tools were given as an empty list, which means no tools.
     current_tools = getattr(agent, 'tools', None) or []
     explicit_empty = getattr(agent, '_explicit_empty_tools', False)
     if not current_tools and not explicit_empty:
@@ -123,7 +196,9 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
                 logger.warning(f"Failed to resolve default tools: {e}")
                 resolved_tools = []
             if not resolved_tools:
-                resolved_tools = _get_fallback_tools_with_workspace(workspace)
+                resolved_tools = [
+                    tool for tool in _get_fallback_tools_with_workspace(workspace)
+                    if getattr(tool, "__name__", None) in default_safe_tools]
             if resolved_tools:
                 agent.tools = resolved_tools
                 logger.debug(
@@ -268,8 +343,8 @@ def _get_default_safe_tools(config: Optional[Any] = None, workspace=None) -> Lis
     
     # Allow config override, but filter out destructive tools for safety
     if config and hasattr(config, 'default_tools'):
-        config_tools = getattr(config, 'default_tools', None) or []
-        if config_tools:
+        config_tools = getattr(config, 'default_tools', None)
+        if config_tools is not None:  # An empty list means no default tools
             # Filter out known destructive tools unless explicitly allowed
             safe_config_tools = []
             # File tools are safe only when a workspace is actually configured.
@@ -465,15 +540,71 @@ _APPROVER_ENV = {
     "discord": "DISCORD_APPROVERS",
 }
 
+# An approval chat with this form is one person's own chat, and its id is that person's user id.
+_OWN_CHAT = {"slack": r"[UW][A-Z0-9]+", "telegram": r"[1-9][0-9]*"}
 
-def _parse_shell_approvers(ch_cfg: Dict[str, Any], channel_type: str) -> List[str]:
-    env_key = _APPROVER_ENV.get(channel_type, "")
-    approvers_raw = ch_cfg.get("approval_users") or (os.environ.get(env_key, "") if env_key else "")
-    if isinstance(approvers_raw, str):
-        return [u.strip() for u in approvers_raw.split(",") if u.strip()]
-    if isinstance(approvers_raw, list):
-        return [str(u).strip() for u in approvers_raw if str(u).strip()]
+
+def _parse_shell_approvers(
+    ch_cfg: Dict[str, Any], channel_type: str, config: Optional[Any] = None, chat: str = ""
+) -> List[str]:
+    """Who may answer an approval in *chat*: the first of these that names somebody.
+
+    ``approval_users``, the platform's ``*_APPROVERS`` variable, the person whose own
+    chat *chat* is, ``owner_user_id``, ``admin_users``, ``allowed_users``. Users on the
+    blocklist and entries that are no user id are left out. Empty when nobody is left;
+    approvals are then refused.
+    """
+    from ._channel_access import (
+        _can_match, _names_nobody, _warn_unmatched, access_setting, bare_id, is_sender_blocked, split_ids,
+    )
+
+    if _names_nobody(ch_cfg.get("approval_users")):
+        logger.warning(
+            "approval_users of the %s channel is set but names nobody (is an environment "
+            "variable unset?), so the next access setting decides who may answer approvals.",
+            channel_type,
+        )
+
+    def setting(key: str) -> Any:
+        return access_setting(config, key) or ch_cfg.get(key)
+
+    env_key = _APPROVER_ENV[channel_type]
+    own = chat if re.fullmatch(_OWN_CHAT.get(channel_type, ""), chat) else None
+    for key, value in (
+        ("approval_users", ch_cfg.get("approval_users")),
+        (env_key, os.environ.get(env_key)),
+        ("approval_channel", own),
+        ("owner_user_id", setting("owner_user_id")),
+        ("admin_users", setting("admin_users")),
+        ("allowed_users", [*split_ids(setting("allowed_users")), *split_ids(ch_cfg.get("allowlist"))]),
+    ):
+        ids = [bare_id(i, channel_type) for i in split_ids(value)]
+        ids = [i for i in ids if i and not i.startswith("${")]
+        if ids:  # a blocked approver does not hand the decision to a wider list
+            _warn_unmatched(channel_type, key, tuple(ids))
+            logger.info("Approvals on the %s channel are answered by: %s.", channel_type, key)
+            if own and own not in ids:
+                logger.warning("Approvals on the %s channel are asked in the own chat of user %s, who may "
+                               "not answer them. Add that user to %s.", channel_type, own, key)
+            return [i for i in ids if _can_match(i, channel_type, key)
+                    and not is_sender_blocked(config, i, channel_type)]
     return []
+
+
+def _refuse_approvals(agent: Any, channel_type: str) -> None:
+    """Refuse what needs an approval on a channel where nobody may answer one."""
+    from praisonaiagents.approval.backends import CallbackBackend
+    from praisonaiagents.approval.protocols import ApprovalDecision
+
+    reason = (
+        f"nobody may answer approvals on the {channel_type} channel; set approval_users "
+        f"(or {_APPROVER_ENV[channel_type]}, owner_user_id, admin_users, allowed_users) "
+        "to a user who is not on the blocklist"
+    )
+    logger.warning("Tools that need an approval are refused: %s", reason)
+    agent._approval_backend = CallbackBackend(
+        lambda *_: ApprovalDecision(approved=False, reason=reason, approver="system")
+    )
 
 
 def _coerce_shell_bool(value: Any, default: bool = False) -> bool:
@@ -575,18 +706,42 @@ def _wire_shell_approval_backend(
     channel_type: str,
     config: Optional[Any],
     ch_cfg: Dict[str, Any],
-    allowed_approvers: List[str],
 ) -> None:
     """Attach a platform or gateway approval backend when auto-approve is off."""
     approval_mode = str(ch_cfg.get("approval_mode") or "channel").strip().lower()
     token = _channel_token(config, ch_cfg)
-    approvers = allowed_approvers or None
+    from ._channel_access import bare_id
 
+    webhook_url = ch_cfg.get("approval_webhook_url") or os.environ.get("APPROVAL_WEBHOOK_URL")
+    owner = bare_id(getattr(config, "owner_user_id", None), channel_type)
+    chat = ""  # where an approval is asked, on a platform that can ask in a chat
+    if channel_type in _APPROVER_ENV:
+        chat = str(ch_cfg.get("approval_channel") or {
+            "slack": owner or os.environ.get("SLACK_APPROVAL_CHANNEL"),
+            "telegram": owner or os.environ.get("TELEGRAM_CHAT_ID"),
+            "discord": ch_cfg.get("home_channel") or os.environ.get("DISCORD_APPROVAL_CHANNEL"),
+        }[channel_type] or "").strip()
+    if ch_cfg.get("approval_users") and (
+            approval_mode in ("gateway", "http") or webhook_url or not chat):
+        logger.warning(
+            "approval_users of the %s channel is not used, because its approvals are not asked "
+            "in a chat (see approval_mode, approval_webhook_url and approval_channel).",
+            channel_type or "?",
+        )
+
+    # Tells the operator about a queued approval while no client is connected.
+    notify_url = ch_cfg.get("approval_notify_url") or None
+    if notify_url and approval_mode != "gateway" and (approval_mode == "http" or webhook_url or chat):
+        logger.warning(
+            "approval_notify_url of the %s channel is not used, because its approvals do not "
+            "wait in the gateway queue. Set approval_mode: gateway to use it.",
+            channel_type or "?",
+        )
     if approval_mode == "gateway":
         try:
             from praisonai_bot.gateway.gateway_approval import GatewayApprovalBackend
 
-            agent._approval_backend = GatewayApprovalBackend()
+            agent._approval_backend = GatewayApprovalBackend(notify_url=notify_url)
             return
         except ImportError:
             logger.warning("GatewayApprovalBackend unavailable for allow_shell")
@@ -603,7 +758,6 @@ def _wire_shell_approval_backend(
         except ImportError:
             logger.warning("HTTPApproval unavailable for allow_shell")
 
-    webhook_url = ch_cfg.get("approval_webhook_url") or os.environ.get("APPROVAL_WEBHOOK_URL")
     if approval_mode == "webhook" or webhook_url:
         if not webhook_url:
             logger.warning(
@@ -619,32 +773,24 @@ def _wire_shell_approval_backend(
             except (ImportError, ValueError) as exc:
                 logger.warning("WebhookApproval unavailable for allow_shell: %s", exc)
 
-    if channel_type == "slack":
-        approval_channel = (
-            ch_cfg.get("approval_channel")
-            or (getattr(config, "owner_user_id", None) if config else None)
-            or os.environ.get("SLACK_APPROVAL_CHANNEL")
-        )
-        if approval_channel:
+    if chat:
+        approvers = _parse_shell_approvers(ch_cfg, channel_type, config, chat)
+        if not approvers:
+            return _refuse_approvals(agent, channel_type)
+        if channel_type == "slack":
             try:
                 from praisonai_bot.bots import SlackApproval
 
                 agent._approval_backend = SlackApproval(
                     token=token,
-                    channel=str(approval_channel),
+                    channel=chat,
                     allowed_approvers=approvers,
                 )
                 return
             except ImportError:
                 logger.warning("SlackApproval unavailable for allow_shell")
 
-    elif channel_type == "telegram":
-        chat_id = (
-            ch_cfg.get("approval_channel")
-            or (getattr(config, "owner_user_id", None) if config else None)
-            or os.environ.get("TELEGRAM_CHAT_ID")
-        )
-        if chat_id:
+        elif channel_type == "telegram":
             # The channel's own adapter already polls this token, so a
             # self-polling TelegramApproval would be a second getUpdates
             # consumer (409s, swallowed user messages — Issue #6032). Use the
@@ -656,23 +802,17 @@ def _wire_shell_approval_backend(
 
             agent._approval_backend = PresentationApprovalBackend(
                 allowed_actors=approvers,
-                target=str(chat_id),
+                target=chat,
             )
             return
 
-    elif channel_type == "discord":
-        channel_id = (
-            ch_cfg.get("approval_channel")
-            or ch_cfg.get("home_channel")
-            or os.environ.get("DISCORD_APPROVAL_CHANNEL")
-        )
-        if channel_id:
+        elif channel_type == "discord":
             try:
                 from praisonai_bot.bots import DiscordApproval
 
                 agent._approval_backend = DiscordApproval(
                     token=token,
-                    channel_id=str(channel_id),
+                    channel_id=chat,
                     allowed_approvers=approvers,
                 )
                 return
@@ -682,7 +822,7 @@ def _wire_shell_approval_backend(
     try:
         from praisonai_bot.gateway.gateway_approval import GatewayApprovalBackend
 
-        agent._approval_backend = GatewayApprovalBackend()
+        agent._approval_backend = GatewayApprovalBackend(notify_url=notify_url)
         logger.info(
             "Shell approval falling back to gateway queue for channel %r",
             channel_type or "?",
@@ -811,7 +951,6 @@ def enable_shell_tools(
             channel_type=channel_type,
             config=config,
             ch_cfg=ch_cfg,
-            allowed_approvers=_parse_shell_approvers(ch_cfg, channel_type),
         )
 
     _sync_approval_registry(agent)

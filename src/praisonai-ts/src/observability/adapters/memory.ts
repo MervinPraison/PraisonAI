@@ -15,12 +15,15 @@ import type {
   AttributionContext,
   ProviderMetadata
 } from '../types';
+import { randomUUID } from '../../utils/uuid';
 
 /**
- * Generate a random ID
+ * A UUID that starts with the time (version 7), so that ids sort in the order
+ * they were made. LangSmith accepts only UUIDs, and recommends this version.
  */
 function generateId(): string {
-  return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+  const time = Date.now().toString(16).padStart(12, '0');
+  return `${time.slice(0, 8)}-${time.slice(8)}-7${randomUUID().slice(15)}`;
 }
 
 /**
@@ -83,8 +86,8 @@ class MemoryTraceContext implements TraceContext {
  * Stores all traces and spans in memory for development/testing
  */
 export class MemoryObservabilityAdapter implements ObservabilityAdapter {
-  readonly name = 'memory';
-  readonly isEnabled = true;
+  readonly name: string = 'memory';
+  readonly isEnabled: boolean = true;
   
   private traces: Map<string, TraceData> = new Map();
   private spans: Map<string, SpanData> = new Map();
@@ -121,6 +124,7 @@ export class MemoryObservabilityAdapter implements ObservabilityAdapter {
     if (this.traces.size >= this.maxTraces) {
       const oldestKey = this.traces.keys().next().value;
       if (oldestKey) {
+        for (const span of this.traces.get(oldestKey)!.spans) this.spans.delete(span.id);
         this.traces.delete(oldestKey);
       }
     }

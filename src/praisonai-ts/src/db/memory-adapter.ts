@@ -24,7 +24,7 @@ export class MemoryDbAdapter implements DbAdapter {
   // Session operations
   async createSession(session: DbSession): Promise<void> {
     this.sessions.set(session.id, session);
-    this.messages.set(session.id, []);
+    if (!this.messages.has(session.id)) this.messages.set(session.id, []);
   }
 
   async getSession(id: string): Promise<DbSession | null> {
@@ -39,13 +39,24 @@ export class MemoryDbAdapter implements DbAdapter {
   }
 
   async deleteSession(id: string): Promise<void> {
+    this.removeToolCalls(id);
+    for (const [traceId, trace] of this.traces) {
+      if (trace.sessionId !== id) continue;
+      this.traces.delete(traceId);
+      this.spans.delete(traceId);
+    }
+    for (const [runId, run] of this.runs) if (run.sessionId === id) this.runs.delete(runId);
     this.sessions.delete(id);
     this.messages.delete(id);
   }
 
+  private removeToolCalls(sessionId: string): void {
+    for (const [runId, run] of this.runs) if (run.sessionId === sessionId) this.toolCalls.delete(runId);
+  }
+
   async listSessions(limit = 100, offset = 0): Promise<DbSession[]> {
     const all = Array.from(this.sessions.values());
-    return all.slice(offset, offset + limit);
+    return limit > 0 ? all.slice(Math.max(0, offset), Math.max(0, offset) + limit) : [];
   }
 
   // Message operations
@@ -57,13 +68,13 @@ export class MemoryDbAdapter implements DbAdapter {
 
   async getMessages(sessionId: string, limit?: number): Promise<DbMessage[]> {
     const messages = this.messages.get(sessionId) || [];
-    if (limit) {
-      return messages.slice(-limit);
-    }
-    return messages;
+    if (limit == null) return messages;
+    return limit > 0 ? messages.slice(-limit) : [];
   }
 
+  /** Remove what was said: the messages, and the tool calls, which hold the same text. */
   async deleteMessages(sessionId: string): Promise<void> {
+    this.removeToolCalls(sessionId);
     this.messages.set(sessionId, []);
   }
 
@@ -86,7 +97,7 @@ export class MemoryDbAdapter implements DbAdapter {
 
   async listRuns(sessionId: string, limit = 100): Promise<DbRun[]> {
     const all = Array.from(this.runs.values()).filter(r => r.sessionId === sessionId);
-    return all.slice(-limit);
+    return limit > 0 ? all.slice(-limit) : [];
   }
 
   // Tool call operations

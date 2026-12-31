@@ -104,6 +104,7 @@ class DeliveryTarget:
     session_id: Optional[str] = None
     deliver: str = ""
     continuable: bool = True
+    account: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -116,6 +117,8 @@ class DeliveryTarget:
             d["session_id"] = self.session_id
         if self.deliver:
             d["deliver"] = self.deliver
+        if self.account:
+            d["account"] = self.account
         # Only persist when opting out — the default (True) is implied by
         # absence so existing serialised targets keep behaving unchanged.
         if not self.continuable:
@@ -131,6 +134,7 @@ class DeliveryTarget:
             session_id=d.get("session_id"),
             deliver=d.get("deliver", ""),
             continuable=d.get("continuable", True),
+            account=d.get("account"),
         )
 
     @classmethod
@@ -156,6 +160,9 @@ class DeliveryTarget:
 
         Returns:
             A :class:`DeliveryTarget`, or ``None`` when the token is empty.
+
+        Raises:
+            ValueError: A ``platform:chat_id`` token with an empty platform or chat.
         """
         if not token or not str(token).strip():
             return None
@@ -171,6 +178,12 @@ class DeliveryTarget:
             channel = parts[0]
             channel_id = parts[1] if len(parts) > 1 else ""
             thread_id = parts[2] if len(parts) > 2 and parts[2] else None
+            if not channel or not channel_id:
+                raise ValueError(
+                    f"Invalid delivery target '{token}': expected "
+                    "'<platform>:<chat_id>[:<thread_id>]', or '<platform>' alone "
+                    "for its home channel"
+                )
             return cls(
                 channel=channel,
                 channel_id=channel_id,

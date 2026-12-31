@@ -10,7 +10,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +174,7 @@ class WeaviateKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents."""
+        refuse_filters(filters, "Weaviate", "search")
         col = self._client.collections.get(collection)
         
         query = col.query.near_vector(
@@ -237,6 +238,7 @@ class WeaviateKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_filters(filters, "Weaviate", "delete")
         col = self._client.collections.get(collection)
         
         if ids:

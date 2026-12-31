@@ -8,6 +8,8 @@ Unit tests for the langextract observability integration, focusing on:
 - Lazy imports work properly
 """
 
+import sys
+
 import pytest
 import tempfile
 import time
@@ -296,6 +298,48 @@ class TestLangextractCLI:
                 render(Path("/nonexistent/workflow.yaml"))
 
 
+    @pytest.mark.parametrize("answer, status, exit_code", [
+        ("the result", None, 0),
+        ("Workflow failed: boom", "failed", 1),
+        ("", None, 1),
+    ])
+    def test_render_command_runs_the_workflow_file(self, tmp_path, monkeypatch, answer, status, exit_code):
+        """The file is run with its own framework, whatever ``sys.argv`` holds."""
+        from typer.testing import CliRunner
+
+        import praisonai
+        from praisonai.cli.commands.langextract import app
+        from praisonai.observability import LangextractSink
+
+        workflow, page = tmp_path / "agents.yaml", tmp_path / "out.html"
+        workflow.write_text("framework: autogen\n")
+        ran = []
+
+        class Result(str):
+            workflow_status = status
+
+        def fake_run(path, framework=None):
+            ran.append((path, framework))
+            return Result(answer)
+
+        monkeypatch.setitem(sys.modules, "langextract", Mock())
+        monkeypatch.setattr(praisonai, "run", fake_run, raising=False)
+        monkeypatch.setattr(
+            "praisonai_code.cli.legacy.praison_ai.PraisonAI.handle_direct_prompt",
+            lambda self, prompt: pytest.fail(f"sent to the model as a prompt: {prompt}"),
+        )
+        monkeypatch.setattr(LangextractSink, "close", lambda self: page.write_text("<html>"))
+        monkeypatch.setattr(LangextractSink, "bridge_context_events", lambda **kwargs: None)
+        monkeypatch.setattr("praisonaiagents.trace.protocol.set_default_emitter", lambda emitter: None)
+        monkeypatch.setattr(sys, "argv", ["praisonai", "langextract", "render", str(workflow)])
+
+        result = CliRunner().invoke(app, ["render", str(workflow), "-o", str(page), "--no-open"])
+
+        assert (result.exit_code, ran) == (exit_code, [(str(workflow), "autogen")]), result.output
+        assert answer in (result.stderr if exit_code else result.stdout)
+        assert page.exists()
+
+
 class TestLangextractObservabilitySetup:
     """Test CLI observability setup."""
 
@@ -378,7 +422,7 @@ class TestLangextractContextBridge:
             event_type=ContextEventType.TOOL_CALL_START,
             timestamp=2.0, session_id="s",
             agent_name="writer",
-            data={"tool_name": "search", "arguments": {"q": "x"}},
+            data={"tool_name": "search", "tool_args": {"q": "x"}},
         ))
         bridge.emit(ContextEvent(
             event_type=ContextEventType.TOOL_CALL_END,
@@ -436,6 +480,33 @@ class TestLangextractContextBridge:
             assert get_context_emitter() is previous_emitter
         finally:
             set_context_emitter(previous_emitter)
+
+
+def test_bridge_keeps_tool_arguments_and_errors():
+    """Driven by the real emitter, so the keys are the ones that agents write."""
+    from types import SimpleNamespace
+    from praisonai.observability import LangextractSink
+    from praisonaiagents.trace.context_events import ContextTraceEmitter
+
+    sink = LangextractSink()
+    emitter = ContextTraceEmitter(sink=sink.context_sink(), enabled=True)
+    emitter.agent_start("a", {"goal": "g"})
+    emitter.tool_call_start("a", "get_weather", {"city": "Paris"})
+    emitter.tool_call_end("a", "get_weather", "21C", 5)
+    emitter.tool_call_end("a", "get_weather", None, 5, "station offline")
+    emitter.llm_response("a", finish_reason="error", response_content="no quota")
+    emitter.agent_end("a", {"status": "failed"})
+
+    _, start, good, bad, llm, end = sink._events
+    assert start.tool_args == {"city": "Paris"}
+    assert (good.status, good.tool_result_summary) == ("ok", "21C")
+    assert (bad.status, bad.error_message) == ("error", "station offline")
+    assert (llm.event_type, llm.error_message) == ("error", "no quota")
+    assert end.status == "error"
+
+    lx = SimpleNamespace(data=SimpleNamespace(Extraction=lambda **fields: SimpleNamespace(**fields)))
+    shown = list(sink._events_to_extractions(lx, "g", sink._events))
+    assert [e.extraction_text for e in shown] == ["g", "get_weather", "21C", "station offline", "no quota"]
 
 
 if __name__ == "__main__":

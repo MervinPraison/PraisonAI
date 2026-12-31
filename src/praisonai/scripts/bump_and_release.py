@@ -616,6 +616,7 @@ def release(
         "src/praisonai-code/praisonai_code/__init__.py",
         "src/praisonai-code/uv.lock",
         "src/praisonai-bot/pyproject.toml",
+        "src/praisonai-bot/README.md",
         "src/praisonai-bot/praisonai_bot/_version.py",
         "src/praisonai-bot/uv.lock",
         "src/praisonai-train/pyproject.toml",

@@ -60,7 +60,7 @@ async def main():
     print("=" * 60)
     
     # Create handler with mock callback
-    handler = SamplingHandler(default_model="gpt-4o-mini")
+    handler = SamplingHandler(default_model="gpt-6-luna")
     handler.set_callback(mock_llm_callback)
     
     # 1. Basic sampling request

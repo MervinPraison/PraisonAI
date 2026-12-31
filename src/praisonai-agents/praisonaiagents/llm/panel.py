@@ -30,9 +30,10 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Union
 
+from ..errors import BudgetExceededError
 from ._model_middleware import adopt
 from .error_classifier import is_hook_failure
-from .llm import LLM, _bind_agent_request_limiter
+from .llm import LLM, _bind_agent_request_limiter, _share_usage_sink
 
 logger = logging.getLogger(__name__)
 
@@ -258,8 +259,9 @@ class PanelLLM(LLM):
 
     @contextmanager
     def _reference_turn(self, ref_llm):
-        """Run a reference with this turn's model hooks and cancel token."""
-        with adopt(ref_llm, self), _bind_agent_request_limiter(ref_llm, None, self._bound_cancel_token()):
+        """Run a reference with this turn's model hooks, usage count and cancel token."""
+        with adopt(ref_llm, self), _share_usage_sink(ref_llm, self), \
+                _bind_agent_request_limiter(ref_llm, None, self._bound_cancel_token()):
             yield
 
     def _run_references_sync(self, view: List[Dict[str, str]]) -> str:
@@ -280,7 +282,7 @@ class PanelLLM(LLM):
                     )
                 results.append((label, text if isinstance(text, str) else str(text)))
             except Exception as e:  # partial-failure tolerance
-                if is_hook_failure(e):
+                if isinstance(e, BudgetExceededError) or is_hook_failure(e):
                     raise
                 logger.warning(
                     "Panel reference '%s' failed: %s", model, type(e).__name__
@@ -307,7 +309,7 @@ class PanelLLM(LLM):
                     )
                 return (label, text if isinstance(text, str) else str(text))
             except Exception as e:  # partial-failure tolerance
-                if is_hook_failure(e):
+                if isinstance(e, BudgetExceededError) or is_hook_failure(e):
                     raise
                 logger.warning(
                     "Panel reference '%s' failed: %s", model, type(e).__name__

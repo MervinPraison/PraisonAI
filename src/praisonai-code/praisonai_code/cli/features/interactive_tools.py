@@ -30,6 +30,8 @@ Usage:
     tools = get_interactive_tools(disable=["lsp"])
 """
 
+import functools
+import inspect
 import logging
 import os
 import sys
@@ -272,7 +274,98 @@ def _load_basic_tools() -> Dict[str, Callable]:
     return tools
 
 
-def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
+def _bind_basic_tools(tools: Dict[str, Callable], workspace: str) -> None:
+    """Make the file tools and the shell in *tools* work in *workspace*.
+
+    They follow the process directory, which is not the workspace under
+    ``code --workspace <dir>`` or when an editor names another project folder.
+    The search and edit tools are bound to the workspace already.
+    """
+    from pathlib import Path
+
+    # Also when both are the same folder now: a search tool of another session
+    # can change the process directory while these tools run.
+    root = os.path.realpath(workspace)
+    named = os.path.abspath(workspace)  # as the user, and so a rule, may write it
+
+    names = [name for name in ("read_file", "write_file", "list_files") if name in tools]
+    try:
+        from praisonaiagents.tools.file_tools import create_file_tools
+        from praisonaiagents.workspace import Workspace
+
+        bound = create_file_tools(Workspace(root=Path(root)))
+        for name in names:
+            tools[name] = _reporting_root(getattr(bound, name), named)
+    except Exception as e:
+        logger.warning(f"File tools disabled: workspace containment unavailable: {e}")
+        for name in names:
+            del tools[name]
+
+    if "execute_command" in tools:
+        tools["execute_command"] = _command_in(tools["execute_command"], root)
+
+
+def _reporting_root(tool: Callable, root: str) -> Callable:
+    """Wrap *tool* so that rules judge its relative paths from *root*."""
+    @functools.wraps(tool)
+    def bound(*args, **kwargs):
+        return tool(*args, **kwargs)
+
+    bound.read_root = lambda: root
+    return bound
+
+
+def _command_in(run: Callable, root: str) -> Callable:
+    """Wrap the shell tool *run* so that it starts in *root*, not in the process directory."""
+    from praisonaiagents.tools.path_safety import start_folder
+
+    # The folder a call starts in. The agent's permission check asks for it too.
+    command_folder = functools.partial(start_folder, root)
+
+    @functools.wraps(run)
+    def execute_command(*args, **kwargs):
+        from praisonaiagents.approval import get_approval_registry
+
+        def flat(bound):
+            call = dict(bound.arguments)
+            call.update(call.pop("kwargs", {}))
+            return call
+
+        bound = inspect.signature(run).bind(*args, **kwargs)
+        asked = flat(bound)
+        bound.apply_defaults()
+        call = flat(bound)
+        call["cwd"] = command_folder(call["cwd"], call.get("env"))
+        # The shell checks the approval again with the folder filled in. It is
+        # the same call, so a user who approved it is not asked a second time.
+        registry = get_approval_registry()
+        if registry.is_already_approved("execute_command", asked):
+            registry.mark_approved("execute_command", call, scope_id=registry._active_scope.get(None))
+        return run(**call)
+
+    execute_command.command_folder = command_folder
+    return execute_command
+
+
+def configured_mcp_servers() -> List[dict]:
+    """The enabled MCP servers that the default tools of a session connect to.
+
+    The config is that of the *selected workspace*, not of the process cwd:
+    ``praisonai code --workspace project-b`` run from project A must load
+    project B's MCP servers. code.py sets the variable for ``--workspace``.
+    """
+    from pathlib import Path
+
+    from praisonai_code.cli.commands.run import _collect_mcp_servers_from_config
+    from praisonai_code.cli.configuration.resolver import resolve_config
+
+    workspace = os.environ.get("PRAISONAI_WORKSPACE") or os.environ.get("PRAISON_WORKSPACE")
+    return _collect_mcp_servers_from_config(resolve_config(cwd=Path(workspace) if workspace else None))
+
+
+def _load_mcp_tools(
+    verbose: bool = False, existing_tools: Optional[List[Callable]] = None
+) -> Dict[str, Callable]:
     """Load MCP tools for the interactive/code session.
 
     The code session built *zero* MCP tools -- ``mcp`` appeared nowhere in
@@ -286,36 +379,15 @@ def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
     """
     tools: Dict[str, Callable] = {}
     try:
-        from praisonai_code.cli.commands.run import (
-            _build_mcp_tools,
-            _collect_mcp_servers_from_config,
-        )
-        from praisonai_code.cli.configuration.resolver import resolve_config
+        from praisonai_code.cli.commands.run import _build_mcp_tools
     except ImportError as exc:
         logger.debug("MCP tools unavailable: %s", exc)
         return tools
 
-    # Resolve project config from the *selected workspace*, not the process cwd.
-    # ``praisonai code --workspace project-b`` run from project A must load
-    # project B's MCP servers, not A's. The workspace env var is set by code.py
-    # for the ``--workspace`` flag; fall back to cwd when unset.
-    from pathlib import Path
-
-    workspace = (
-        os.environ.get("PRAISONAI_WORKSPACE")
-        or os.environ.get("PRAISON_WORKSPACE")
-        or None
-    )
     try:
-        config = resolve_config(cwd=Path(workspace) if workspace else None)
+        servers = configured_mcp_servers()
     except Exception as exc:  # noqa: BLE001
         logger.debug("MCP config could not be resolved: %s", exc)
-        return tools
-
-    try:
-        servers = _collect_mcp_servers_from_config(config)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("MCP server collection failed: %s", exc)
         return tools
 
     # Project-declared servers were already checked by the resolver
@@ -329,7 +401,7 @@ def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
 
     try:
         mcp_tools = _build_mcp_tools(
-            env_mcp, env_mcp_env, servers, verbose=verbose
+            env_mcp, env_mcp_env, servers, verbose=verbose, existing_tools=existing_tools
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("MCP tools failed to load: %s", exc)
@@ -337,12 +409,8 @@ def _load_mcp_tools(verbose: bool = False) -> Dict[str, Callable]:
 
     for tool in mcp_tools or []:
         name = getattr(tool, "__name__", None) or getattr(tool, "name", None)
-        if not name:
-            continue
-        if name in tools:
-            logger.debug("Duplicate MCP tool name %r; keeping the first", name)
-            continue
-        tools[name] = tool
+        if name:
+            tools[name] = tool
 
     if tools:
         logger.debug("Loaded %d MCP tool(s): %s", len(tools), ", ".join(tools))
@@ -581,6 +649,8 @@ def _load_search_tools(config: ToolConfig) -> Dict[str, Callable]:
     except ImportError:
         logger.debug("ast_grep_search not available")
 
+    for tool in tools.values():
+        tool.read_root = lambda: root  # read rules judge relative paths from here
     return tools
 
 
@@ -637,7 +707,11 @@ def _load_edit_tools(config: ToolConfig) -> Dict[str, Callable]:
     if config.approval_mode == "auto":
         try:
             from praisonaiagents.approval import add_yaml_approved_tools
-            add_yaml_approved_tools(["edit_file", "apply_patch"])
+            try:
+                # The user's own ``ask`` rules still ask, as they do for the ACP tools.
+                add_yaml_approved_tools(["edit_file", "apply_patch"], unless_asked=True)
+            except TypeError:  # an older core
+                add_yaml_approved_tools(["edit_file", "apply_patch"])
         except ImportError:
             # Older core without the non-clobbering merge helper: fall back but
             # preserve every tool already approved in this context (not just the
@@ -775,9 +849,8 @@ def cleanup_runtime():
     try:
         loop = asyncio.get_event_loop()
         if loop.is_running():
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                pool.submit(asyncio.run, runtime.stop()).result(timeout=5)
+            from .agent_tools import _run_sync
+            _run_sync(runtime.stop(), timeout=5)
         else:
             loop.run_until_complete(runtime.stop())
     except Exception as e:
@@ -792,10 +865,15 @@ def _load_acp_tools(config: ToolConfig) -> Dict[str, Callable]:
     tools = {}
     
     try:
-        _, all_tools = _get_shared_runtime(config)
+        runtime, all_tools = _get_shared_runtime(config)
         
         for tool in all_tools:
             name = tool.__name__
+            if name == "acp_execute_command":
+                from praisonaiagents.tools.path_safety import start_folder
+
+                # The folder a call starts in, for the agent's permission check.
+                tool.command_folder = functools.partial(start_folder, os.path.realpath(runtime.config.workspace))
             if name.startswith("acp_"):
                 tools[name] = tool
         
@@ -814,11 +892,13 @@ def _load_lsp_tools(config: ToolConfig) -> Dict[str, Callable]:
     tools = {}
     
     try:
-        _, all_tools = _get_shared_runtime(config)
-        
+        runtime, all_tools = _get_shared_runtime(config)
+
         for tool in all_tools:
             name = tool.__name__
             if name.startswith("lsp_"):
+                # read rules judge relative paths from here
+                tool.read_root = lambda: os.path.abspath(runtime.config.workspace)
                 tools[name] = tool
         
         logger.debug(f"Loaded {len(tools)} LSP tools")
@@ -877,6 +957,7 @@ def get_interactive_tools(
     # Load basic tools (always available, no runtime needed)
     if config.enable_basic and not (disable and "basic" in disable):
         basic_tools = _load_basic_tools()
+        _bind_basic_tools(basic_tools, config.workspace)
         all_tools.update(basic_tools)
     
     # Load the human-in-the-loop clarify tool (gated on an interactive channel;
@@ -920,18 +1001,13 @@ def get_interactive_tools(
         and (groups is None or "mcp" in groups or "interactive" in groups)
     )
     if want_mcp:
-        mcp_tools = _load_mcp_tools()
-        if mcp_tools:
-            # Never let an MCP server shadow a built-in tool name.
-            for name, tool in mcp_tools.items():
-                if name in all_tools:
-                    logger.warning(
-                        "MCP server exposes %r, which collides with a built-in "
-                        "tool; keeping the built-in.", name
-                    )
-                    continue
-                all_tools[name] = tool
-                tool_names.add(name)
+        # An MCP server never replaces a built-in tool: a tool with a used name
+        # comes back as ``<server>_<tool>``.
+        mcp_tools = _load_mcp_tools(
+            existing_tools=[tool for name, tool in all_tools.items() if name in tool_names]
+        )
+        all_tools.update(mcp_tools)
+        tool_names.update(mcp_tools)
 
     # Filter to requested tools
     result = []

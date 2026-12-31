@@ -35,7 +35,7 @@ workflow = AgentFlow(
 )
 
 if __name__ == "__main__":
-    result = workflow.run("", llm="gpt-4o-mini", verbose=True)
+    result = workflow.run("", llm="gpt-6-luna", verbose=True)
     print("Workflow completed!")
     for step in result.get("steps", []):
         name = step.get("step", step.get("name", "unknown"))

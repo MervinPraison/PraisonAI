@@ -111,6 +111,11 @@ for an administrator password.
 If the app needs the WebView2 runtime and it is missing, the installer fetches
 it. Windows 11 and up-to-date Windows 10 already have it.
 
+Maintainers can check a build in CI with `tools/windows-install-smoke.ps1`. It
+runs the installer silently, starts the app with a ready Python environment,
+waits until the engine reports the expected version, and uninstalls the app. It
+does not check **Set up PraisonAI**, the button a clean machine shows first.
+
 ### Code signing & Windows 11 Smart App Control (honest status)
 
 - **Desktop shell & NSIS installer:** Official releases built with Azure
@@ -217,18 +222,21 @@ maps the picker size to an aspect ratio, and the engine waits for the result.
 ## Video generation
 
 The **Video** tab has a model picker. MiniMax video-01 (Replicate) is a preset,
-not the only option — SDK-capable providers (OpenAI Sora, Google Veo 3.1) are
-selectable once their key is set. Add the relevant key to the `.env` file inside
-the data folder above:
+not the only option — SDK-capable providers (Google Veo 3.1 on Vertex AI) are
+selectable once their key is set. Set the relevant key in the engine environment
+or in `~/.praisonai/.env`:
 
 | Key | Unlocks |
 |---|---|
 | `REPLICATE_API_TOKEN` | MiniMax video-01 |
-| `OPENAI_API_KEY` | Sora 2 |
-| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Veo 3.1 |
-| `YIR_API_KEY` | Seedance 2.0 Mini through Yir. Set it in the engine environment or `~/.praisonai/.env`. |
+| `GOOGLE_APPLICATION_CREDENTIALS` (path of a Google credentials file) and `VERTEXAI_PROJECT` | Veo 3.1 on Vertex AI, in Creative Studio too. Both are needed. |
+| `YIR_API_KEY` | Seedance 2.0 Mini through Yir |
+| `LOOPLING_API_KEY` | Seedance 2.6 Flash, Kling 4.0 and HappyWan through [loopling](https://loopling.ai/developers) |
 
 Models without a configured key appear disabled in the dropdown.
+
+loopling clips are 5 seconds, 720p, 16:9, with sound. Requests carry
+`"metadata": {"client": "praisonai"}`, which names the app and nothing about you.
 
 ## If it will not start
 

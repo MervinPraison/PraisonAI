@@ -89,6 +89,7 @@ def test_refused_connection_fails_fast(stub, mode, retry, host):
     stub.setenv("OPENAI_BASE_URL", url)
     stub.setenv("OPENAI_API_BASE", url)
     stub.delenv("OPENAI_MAX_RETRIES")  # even with the SDK's own retries on
+    stub.setattr("openai._base_client.INITIAL_RETRY_DELAY", 0.01)  # but not their waits
     kwargs = {} if retry is None else {"retry": retry}
     result, seconds, agent = _turn(mode, **kwargs)
     assert result is None and agent._last_error is not None

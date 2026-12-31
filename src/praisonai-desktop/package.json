@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test frontend/tests/*.test.mjs frontend/tests/*.test.ts",
-    "test:ci": "node --test $(ls frontend/tests/*.test.mjs frontend/tests/*.test.ts | grep -v lifecycle)"
+    "test:ci": "node --test --test-concurrency=4 $(ls frontend/tests/*.test.mjs frontend/tests/*.test.ts | grep -v lifecycle)"
   },
   "devDependencies": {
     "jsdom": "^30.0.1"

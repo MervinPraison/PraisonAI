@@ -57,3 +57,35 @@ def test_inside_paths_still_work(setup):
     orch, tmp = setup
     _run(orch, ao.ActionType.FILE_CREATE, "sub/new.txt", content="hi")
     assert (tmp / "workspace" / "sub" / "new.txt").read_text() == "hi"
+
+
+@pytest.mark.parametrize("prompt, target", [
+    ("create file README.md", "README.md"),
+    ("Edit file src/App.tsx", "src/App.tsx"),
+    ("delete file docs/CHANGELOG.md", "docs/CHANGELOG.md"),
+    ("run command: ls -A README.md", "ls -A README.md"),
+])
+def test_plan_keeps_the_case_of_the_target(setup, prompt, target):
+    orch, _ = setup
+    orch.runtime.config.approval_mode = "auto"
+    plan = asyncio.run(orch._create_fallback_plan(prompt, "p")).plan
+    assert plan.steps[0].target == target
+
+
+def test_file_tools_act_on_the_path_they_were_given(tmp_path):
+    """Words, spaces and capitals in a path never select another file or action."""
+    from praisonai_code.cli.features.agent_tools import create_agent_centric_tools
+    from praisonai_code.cli.features.interactive_runtime import InteractiveRuntime, RuntimeConfig
+
+    tools = {tool.__name__: tool for tool in create_agent_centric_tools(InteractiveRuntime(
+        RuntimeConfig(workspace=str(tmp_path), lsp_enabled=False, approval_mode="auto")))}
+    names = {"README.md", "Makefile", "my notes.txt", "create_user.py", "CHANGELOG.md"}
+    for name in names:
+        tools["acp_create_file"](name, "old")
+    assert {path.name for path in tmp_path.iterdir()} == names
+    for name in names:
+        tools["acp_edit_file"](name, "new")
+        assert (tmp_path / name).read_text() == "new"
+        tools["acp_delete_file"](name)
+        assert not (tmp_path / name).exists()
+    assert not list(tmp_path.iterdir())

@@ -56,7 +56,9 @@ def test_pause_and_edit_from_other_instance_survive(open_store):
     assert current.last_run_at == job.last_run_at
 
 
-def test_loop_does_not_resurrect_removed_job(open_store):
+def test_loop_does_not_resurrect_removed_job(open_store, monkeypatch):
+    clock = [time.time()]
+    monkeypatch.setattr("praisonaiagents.scheduler.runner.time.time", lambda: clock[0])
     store = open_store()
     store.add(_job())
     fired = []
@@ -68,7 +70,7 @@ def test_loop_does_not_resurrect_removed_job(open_store):
     loop = ScheduleLoop(on_trigger=on_trigger, store=store)
     for _ in range(3):
         loop.fire_due()
-        time.sleep(1.05)
+        clock[0] += 1.05
     assert len(fired) == 1
     assert open_store().list() == []
 

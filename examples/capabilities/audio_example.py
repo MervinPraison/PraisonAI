@@ -16,7 +16,7 @@ print("  print(result.text)")
 
 print("\n=== Text-to-Speech ===")
 print("To generate speech, use:")
-print("  audio_data = speech('Hello world', model='tts-1', voice='alloy')")
+print("  audio_data = speech('Hello world', model='openai/gpt-audio-1.5', voice='alloy')")
 print("  # Save to file or play")
 
 print("\nNote: These operations require audio files or generate audio output.")

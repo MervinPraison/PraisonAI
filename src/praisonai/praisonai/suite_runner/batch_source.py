@@ -14,7 +14,10 @@ from pathlib import Path
 from typing import List, Optional
 
 from .models import RunItem
-from .discovery import FileDiscovery, get_pythonpath_for_dev
+from .discovery import (  # noqa: F401
+    AGENT_PATTERN, AGENTS_PATTERN, DIRECTIVE_PATTERN, INPUT_PATTERN, WORKFLOW_PATTERN,
+    FileDiscovery, create_script_item, get_pythonpath_for_dev,
+)
 
 
 # Import detection patterns - matches 'from praisonai...' or 'import praisonai...'
@@ -22,15 +25,6 @@ PRAISONAI_IMPORT_PATTERN = re.compile(
     r'^(?:from|import)\s+praisonai(?:agents)?\b',
     re.MULTILINE
 )
-
-# Agent-centric detection patterns (reused from examples_source)
-AGENT_PATTERN = re.compile(r'\bAgent\s*\(')
-AGENTS_PATTERN = re.compile(r'\b(?:Agents|PraisonAIAgents)\s*\(')
-WORKFLOW_PATTERN = re.compile(r'\bWorkflow\s*\(')
-
-# Directive parsing regex (reused from examples_source)
-DIRECTIVE_PATTERN = re.compile(r'^#\s*praisonai:\s*(\w+)=(.+)$', re.MULTILINE)
-INPUT_PATTERN = re.compile(r'\binput\s*\(')
 
 # Test file patterns to exclude by default
 TEST_FILE_PATTERNS = {'test_*.py', '*_test.py', 'conftest.py'}
@@ -213,7 +207,7 @@ class BatchSource:
         if self.groups:
             filtered_files = []
             for path in files:
-                group = self._get_group_for_path(path)
+                group = FileDiscovery.get_group_for_path(path, self.root)
                 if group in self.groups:
                     filtered_files.append(path)
             files = filtered_files
@@ -256,89 +250,11 @@ class BatchSource:
         
         return items
     
-    def _get_group_for_path(self, path: Path) -> str:
-        """Get group name for a file path."""
-        try:
-            rel_path = path.relative_to(self.root)
-            if len(rel_path.parts) > 1:
-                return rel_path.parts[0]
-            return "root"
-        except ValueError:
-            return "unknown"
-    
     def _create_item(self, path: Path, content: str) -> RunItem:
         """Create RunItem from file."""
-        group = self._get_group_for_path(path)
-        rel_path = path.relative_to(self.root).as_posix()
-        item_id = rel_path.replace('/', '__').replace('.py', '')
-        
-        # Parse directives from first 30 lines
-        lines = content.split('\n')[:30]
-        header = '\n'.join(lines)
-        
-        skip = False
-        skip_reason = None
-        timeout = None
-        require_env = []
-        xfail = None
-        
-        for match in DIRECTIVE_PATTERN.finditer(header):
-            key, value = match.group(1), match.group(2).strip()
-            
-            if key == 'skip':
-                skip = value.lower() in ('true', '1', 'yes')
-                if skip:
-                    skip_reason = "skip=true directive"
-            elif key == 'timeout':
-                try:
-                    timeout = int(value)
-                except ValueError:
-                    pass
-            elif key == 'require_env':
-                require_env = [k.strip() for k in value.split(',') if k.strip()]
-            elif key == 'xfail':
-                xfail = value
-        
-        # Detect interactive input() calls
-        is_interactive = bool(INPUT_PATTERN.search(content))
-        if is_interactive and not skip:
-            skip = True
-            skip_reason = "Interactive script (contains input())"
-        
-        # Detect agent-centric usage
-        uses_agent = bool(AGENT_PATTERN.search(content))
-        uses_agents = bool(AGENTS_PATTERN.search(content))
-        uses_workflow = bool(WORKFLOW_PATTERN.search(content))
-        
-        # Detect server scripts
-        is_server = self._is_server_script(content)
-        
-        # Determine runnable status
-        runnable = not skip
-        runnable_decision = "runnable" if runnable else (skip_reason or "skipped")
-        
-        return RunItem(
-            item_id=item_id,
-            suite="batch",
-            group=group,
-            source_path=path,
-            block_index=0,
-            language="python",
-            code=content,
-            script_path=path,  # Run directly
-            runnable=runnable,
-            runnable_decision=runnable_decision,
-            skip=skip,
-            skip_reason=skip_reason,
-            timeout=timeout,
-            require_env=require_env,
-            xfail=xfail,
-            is_interactive=is_interactive,
-            uses_agent=uses_agent,
-            uses_agents=uses_agents,
-            uses_workflow=uses_workflow,
-            is_server=is_server,
-        )
+        item = create_script_item(path, self.root, content, "batch", "script")
+        item.is_server = self._is_server_script(content)
+        return item
     
     def get_groups(self) -> List[str]:
         """Get available groups (directories containing matching files)."""

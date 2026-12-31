@@ -147,7 +147,7 @@ def _atomic_write_text(path, content_writer):
             existing_mode = os.stat(path).st_mode
         except OSError:
             existing_mode = None
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             content_writer(f)
             f.flush()
             os.fsync(f.fileno())  # durability before rename
@@ -229,6 +229,8 @@ from ._framework_availability import is_available
 
 def _get_litellm():
     """Lazy load litellm module."""
+    import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
+
     result = lazy_get("litellm", lambda: __import__("litellm"))
     if result is None:
         raise ImportError("Install with: pip install litellm")
@@ -1417,7 +1419,8 @@ class AutoGenerator(BaseAutoGenerator):
         import yaml
         try:
             # Load existing agents.yaml
-            with open(self.agent_file, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(self.agent_file) as f:
                 existing_data = _yaml_safe_load(f)
 
             if not existing_data:
@@ -2037,7 +2040,8 @@ Respond with:
         """
         import yaml
         try:
-            with open(self.workflow_file, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(self.workflow_file) as f:
                 existing_data = _yaml_safe_load(f)
 
             if not existing_data:

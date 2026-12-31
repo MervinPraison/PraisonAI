@@ -11,11 +11,11 @@ import time
 from praisonaiagents._logging import get_logger
 from typing import Optional, Any, List, Tuple
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import IntEnum
 
 logger = get_logger(__name__)
 
-class MessagePriority(Enum):
+class MessagePriority(IntEnum):
     """Message priority levels."""
     LOW = 1
     NORMAL = 5

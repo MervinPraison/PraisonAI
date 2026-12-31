@@ -1,5 +1,6 @@
 """Edges of the tool gates that must hold on execute_tool and execute_tool_async."""
 import asyncio
+import copy
 import time
 from types import SimpleNamespace
 
@@ -119,6 +120,26 @@ def test_after_tool_context_reaches_a_result_that_is_sent_as_text(mode):
     assert value.output == "report"
 
 
+@both
+@pytest.mark.parametrize("value", [DeferredToolResult(handle_id="h1"), "text", {"a": 1}, [1]],
+                         ids=["deferred", "text", "dict", "list"])
+def test_the_loop_guard_notice_fits_the_type_of_the_result(mode, value):
+    def lookup():
+        """Look something up."""
+        return copy.copy(value)
+
+    agent = _agent(lookup)
+    assert [_call(agent, mode) for _ in range(2)] == [value, value]
+    result = _call(agent, mode)  # the guard warns from the third call on
+    if isinstance(value, DeferredToolResult):
+        assert result.handle_id == "h1" and result.note.startswith(f"{value.note}\n\n[loop-guard] ")
+    elif isinstance(value, str):
+        assert result.startswith("text\n\n[loop-guard] ")
+    else:
+        assert result.pop("_loop_guard")["action"] == "warn"
+        assert result == (value if isinstance(value, dict) else {"value": value})
+
+
 def test_a_call_that_the_loop_guard_blocks_is_not_counted_as_executed(monkeypatch):
     from praisonaiagents.escalation.loop_guard import GuardAction
     calls = []
@@ -160,6 +181,7 @@ def test_a_long_external_error_is_classified_before_it_is_cut(monkeypatch, mode,
         calls.append(1)
         return {"error": error}
 
+    monkeypatch.setattr("praisonaiagents.tools.retry.RetryPolicy.get_delay_ms", lambda self, attempt: 1)
     monkeypatch.setattr("praisonaiagents.tools.trust._is_tool_external", lambda name: True)
     agent = _agent(lookup, tool_config=ToolConfig(output_limit=1000, output_direction=direction))
     result = _call(agent, mode)
@@ -216,7 +238,8 @@ def test_after_tool_sees_a_call_the_middleware_gave_up_on():
     assert len(seen) == 1 and "timed out" in seen[0]
 
 
-def test_a_call_the_middleware_gave_up_on_is_not_tried_again():
+def test_a_call_the_middleware_gave_up_on_is_not_tried_again(monkeypatch):
+    monkeypatch.setattr("praisonaiagents.tools.retry.RetryPolicy.get_delay_ms", lambda self, attempt: 1)
     calls = []
 
     async def lookup() -> dict:
@@ -234,7 +257,7 @@ def test_a_call_the_middleware_gave_up_on_is_not_tried_again():
 
     async def run():
         result = await agent.execute_tool_async("lookup", {})
-        await asyncio.sleep(3)  # time for a retry
+        await asyncio.sleep(0.5)  # time for a retry
         return result
 
     assert asyncio.run(run())["timeout"] is True

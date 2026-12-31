@@ -17,7 +17,7 @@ dataset (89 tasks) can be scored by dropping the `task_names` filter in
 export PYTHONPATH=.
 harbor run -d terminal-bench/terminal-bench-2-1 \
   --agent "examples.terminal_bench.praisonai_code_agent:PraisonAICodeAgent" \
-  -m openai/gpt-4o-mini \
+  -m openai/gpt-6-luna \
   --ae OPENAI_API_KEY=$OPENAI_API_KEY \
   --agent-setup-timeout-multiplier 4 \
   -n 1 \

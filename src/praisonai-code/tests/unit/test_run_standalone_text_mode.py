@@ -15,9 +15,11 @@ import json
 import sys
 import types
 
+import click.testing
 import pytest
 
 import typer
+import typer.testing
 
 from praisonai_code.cli.commands import run as run_cmd
 from praisonai_code.cli.output.console import OutputMode
@@ -40,6 +42,7 @@ class _RecordingOutput:
         self.errors = []
         self.events = []
         self.mode = mode
+        self.event_stream = None
 
     @property
     def is_json_mode(self):
@@ -52,7 +55,7 @@ class _RecordingOutput:
     def emit_event(self, event_type, message=None, data=None, agent_id=None):
         self.events.append((event_type, data))
         if self.mode == OutputMode.STREAM_JSON:
-            print(json.dumps({"event": event_type, "data": data}), flush=True)
+            print(json.dumps({"event": event_type, "data": data}), file=self.event_stream, flush=True)
 
     def emit_start(self, message=None, data=None):
         # Mirror the real controller: the canonical ``run.start`` is framed only
@@ -99,6 +102,8 @@ def _install_fake_praisonai(monkeypatch):
 
         def handle_direct_prompt(self, prompt):
             captured["prompt"] = prompt
+            # Real ``handle_direct_prompt`` owns stdout; ``run.py`` must not echo again.
+            print("wrapper answer")
             return "wrapper answer"
 
     fake_main = types.ModuleType("praisonai_code.cli.main")
@@ -205,7 +210,7 @@ def test_memory_flag_is_honoured_in_process(standalone, monkeypatch):
 
 
 def test_wrapper_installed_text_run_still_delegates(monkeypatch, capsys):
-    """With the wrapper installed, a text run delegates exactly as before."""
+    """With the wrapper installed, a text run delegates; stdout is only from the wrapper."""
     monkeypatch.setattr(
         "praisonai_code._wrapper_bridge.wrapper_available", lambda: True
     )
@@ -219,7 +224,7 @@ def test_wrapper_installed_text_run_still_delegates(monkeypatch, capsys):
 
     assert captured["prompt"] == "hi"
     assert "prompt" not in agent_started  # the in-process Agent was not used
-    assert "wrapper answer" in capsys.readouterr().out
+    assert capsys.readouterr().out.count("wrapper answer") == 1
 
 
 def test_structured_actions_run_unchanged(standalone, monkeypatch):
@@ -832,3 +837,118 @@ def test_stream_approval_rejects_single_document_json(standalone):
     )
     assert result.exit_code == 1
     assert "requires stream-json output" in result.output
+
+
+@pytest.fixture
+def ndjson_run(standalone, monkeypatch):
+    """Run the real Typer command with a fake agent that prints and may fail."""
+    from typer.testing import CliRunner
+
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda *a, **k: "gpt-4o",
+    )
+
+    def _run(*options, fails=False):
+        class _NoisyAgent:
+            def __init__(self, **config):
+                pass
+
+            def start(self, prompt):
+                print("noise")
+                if fails:
+                    raise RuntimeError("refused")
+                return "agent answer"
+
+        monkeypatch.setattr("praisonaiagents.Agent", _NoisyAgent)
+        result = CliRunner().invoke(run_cmd.app, [*options, "--no-save", "hi"])
+        # The controller is process-wide: the next run must start neutral again.
+        assert (standalone.mode, standalone.event_stream) == (OutputMode.TEXT, None)
+        return result
+
+    return _run
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_an_ndjson_run_prints_only_events_on_stdout(ndjson_run, fails):
+    seen = {}
+    for mode in ("stream-json", "jsonl"):
+        result = ndjson_run("--output", mode, fails=fails)
+        assert result.exit_code == int(fails), result.output
+        seen[mode] = [json.loads(line)["event"] for line in result.stdout.splitlines()]
+        assert "noise" in result.stderr
+        assert ("refused" in result.stderr) == fails
+    assert seen["jsonl"] == seen["stream-json"]
+    assert seen["jsonl"][:2] == ["start", "run.start"]
+
+
+def test_a_profiled_prompt_keeps_its_answer_on_stdout(ndjson_run):
+    assert "agent answer" in ndjson_run("--profile", "--output", "stream-json").stdout
+
+
+def test_a_profiled_custom_command_prints_only_events_on_stdout(ndjson_run, tmp_path, monkeypatch):
+    """--profile has no effect on a command, so its answer is an event too."""
+    monkeypatch.chdir(tmp_path)
+    commands = tmp_path / ".praisonai" / "commands"
+    commands.mkdir(parents=True)
+    (commands / "greet.md").write_text("Say hello.\n")
+    result = ndjson_run("--command", "greet", "--profile", "--output", "jsonl")
+    assert result.exit_code == 0, result.output
+    assert "noise" in result.stderr
+    assert "agent.message" in [json.loads(line)["event"] for line in result.stdout.splitlines()]
+
+
+def test_an_ndjson_run_never_opens_the_session_picker(ndjson_run, monkeypatch):
+    from praisonai_code.cli.commands import session
+
+    monkeypatch.setattr(session, "_pick_session", lambda *a: pytest.fail("picker"))
+    # Newer typer versions have their own copy of click's runner.
+    stream = getattr(typer.testing, "_NamedTextIOWrapper", click.testing._NamedTextIOWrapper)
+    monkeypatch.setattr(stream, "isatty", lambda self: True, raising=False)
+    result = ndjson_run("--pick", "--output", "jsonl")
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("mode", ["stream-json", "jsonl"])
+def test_named_agent_run_prints_only_events_on_stdout(ndjson_run, monkeypatch, mode):
+    monkeypatch.setattr(
+        "praisonai_code.cli.features.custom_definitions.load_agent_from_name",
+        lambda name: {"name": name},
+    )
+    result = ndjson_run("--agent", "researcher", "--output", mode)
+    assert result.exit_code == 0, result.output
+    assert "noise" in result.stderr
+    frames = [json.loads(line) for line in result.stdout.splitlines()]
+    events = [frame["event"] for frame in frames]
+    assert events[:2] == ["start", "run.start"]
+    assert frames[1]["data"]["target"] == "hi"
+    assert "agent.message" in events
+    assert "run.result" in events
+
+
+@pytest.mark.parametrize(
+    "options, output_format",
+    [
+        ({}, None),  # the wrapper's own display shows the answer
+        ({"output_mode": "silent"}, "silent"),
+        ({"output_mode": "plain", "verbose": True}, "silent"),
+    ],
+)
+def test_wrapper_run_passes_the_output_mode_on(monkeypatch, options, output_format):
+    monkeypatch.setattr(
+        "praisonai_code._wrapper_bridge.wrapper_available", lambda: True
+    )
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *a, **k: False)
+    monkeypatch.setattr(run_cmd, "get_output_controller", _RecordingOutput)
+    captured = {}
+    _install_fake_praisonai(monkeypatch)
+    fake = sys.modules["praisonai_code.cli.main"].PraisonAI
+    monkeypatch.setattr(
+        fake, "handle_direct_prompt",
+        lambda self, prompt: captured.setdefault("args", self.args) and "wrapper answer",
+    )
+
+    run_cmd._run_prompt("hi", no_save=True, **options)
+
+    assert captured["args"].output_format == output_format
+    assert not (output_format and captured["args"].verbose)

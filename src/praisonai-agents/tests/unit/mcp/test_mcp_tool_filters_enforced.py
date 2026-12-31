@@ -79,3 +79,13 @@ def test_mcp_tool_output_is_fenced_as_external():
     finally:
         agent.close()
         EXTERNAL_TOOL_NAMES.discard("read_notes")
+
+
+@pytest.mark.parametrize("kind", [list, tuple, set, frozenset, lambda servers: servers[0]])
+def test_a_server_is_found_in_any_collection_of_tools(kind):
+    from praisonaiagents import Agent
+
+    agent = Agent(name="vf-mcp", instructions="x")
+    agent.tools = kind([_stdio_mcp()])
+    assert agent._find_mcp_tool("read_notes").__name__ == "read_notes"
+    assert agent._find_mcp_tool("other") is None

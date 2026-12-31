@@ -14,7 +14,7 @@ analyzer = Agent(
     name="Analyzer",
     role="Data Analyst",
     goal="Analyze and summarize data",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 # Custom handler functions
@@ -53,7 +53,7 @@ workflow = AgentFlow(
         # Step 4: Function - formats output
         format_output
     ],
-    llm="gpt-4o-mini",  # Used for action-based steps
+    llm="gpt-6-luna",  # Used for action-based steps
 )
 
 if __name__ == "__main__":

@@ -6,13 +6,13 @@
  * 
  * @example Basic usage
  * ```typescript
- * import { createAISDKBackend, registerAISDKProviders } from 'praisonai';
+ * import { createAISDKBackend, registerAISDKProviders } from 'praisonai/llm/providers/ai-sdk';
  * 
  * // Register AI SDK providers (one-time)
  * registerAISDKProviders();
  * 
  * // Create a backend for any supported provider
- * const backend = createAISDKBackend('anthropic/claude-3-5-sonnet');
+ * const backend = createAISDKBackend('anthropic/claude-sonnet-5-5');
  * const result = await backend.generateText({ messages: [...] });
  * ```
  */
@@ -97,6 +97,7 @@ import {
   createAISDKBackend as createAISDKBackendImpl,
 } from './backend';
 import { registerCustomProvider } from './provider-map';
+import { importAISDK } from './import-ai';
 
 /**
  * Get the AISDKBackend class
@@ -114,8 +115,8 @@ export function getAISDKBackendClass(): typeof AISDKBackendClass {
  * 
  * @example
  * ```typescript
- * const backend = createAISDKBackend('openai/gpt-4o');
- * const backend = createAISDKBackend('anthropic/claude-3-5-sonnet');
+ * const backend = createAISDKBackend('openai/gpt-6-luna');
+ * const backend = createAISDKBackend('anthropic/claude-sonnet-5-5');
  * const backend = createAISDKBackend('google/gemini-2.0-flash');
  * ```
  */
@@ -137,13 +138,14 @@ export { AISDKBackend } from './backend';
  * 
  * @example
  * ```typescript
- * import { registerAISDKProviders, createProvider } from 'praisonai';
+ * import { createProvider } from 'praisonai';
+ * import { registerAISDKProviders } from 'praisonai/llm/providers/ai-sdk';
  * 
  * // Register all AI SDK providers
  * registerAISDKProviders();
  * 
  * // Now you can use AI SDK providers via createProvider
- * const provider = createProvider('aisdk:anthropic/claude-3-5-sonnet');
+ * const provider = createProvider('aisdk:anthropic/claude-sonnet-5-5');
  * ```
  */
 export function registerAISDKProviders(
@@ -165,9 +167,7 @@ export function registerAISDKProviders(
  */
 export async function isAISDKAvailable(): Promise<boolean> {
   try {
-    // Use variable to prevent TypeScript from resolving at compile time
-    const moduleName = 'ai';
-    await import(moduleName);
+    await importAISDK();
     return true;
   } catch {
     return false;

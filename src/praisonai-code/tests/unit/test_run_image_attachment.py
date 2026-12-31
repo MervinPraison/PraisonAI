@@ -96,6 +96,18 @@ def test_multiple_images_are_comma_joined(monkeypatch):
     assert captured["args"].image == "a.png,b.png"
 
 
+def test_wrapper_delegation_does_not_reprint_result(monkeypatch, capsys):
+    """``handle_direct_prompt`` already prints; ``run`` must not echo again."""
+    output = _RecordingOutput()
+    monkeypatch.setattr(run_cmd, "get_output_controller", lambda: output)
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *a, **k: False)
+    _install_fake_praisonai(monkeypatch)
+
+    run_cmd._run_prompt("hello", no_save=True)
+
+    assert capsys.readouterr().out == ""
+
+
 def test_text_only_run_leaves_image_none(monkeypatch):
     """A run without `--image` keeps `args.image` None (unchanged behaviour).
 

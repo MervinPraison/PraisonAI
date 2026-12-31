@@ -14,11 +14,46 @@ Commands:
 import argparse
 import json
 import logging
+import os
 import shutil
 import sys
+import tempfile
+from pathlib import Path
 from typing import List
 
 logger = logging.getLogger(__name__)
+
+
+def write_client_config(path: str, config: dict) -> None:
+    """Put ``config`` into the settings file ``path`` and keep what is there.
+
+    The file usually belongs to another program, such as Claude Desktop, and
+    holds the user's other servers and settings.
+    """
+    target = Path(path).expanduser()
+    text = target.read_text(encoding="utf-8") if target.exists() else ""
+    try:
+        settings = json.loads(text) if text.strip() else {}
+    except ValueError as exc:
+        raise ValueError(f"{path} is not valid JSON, so it was not changed: {exc}") from exc
+    for section, servers in config.items():
+        if not isinstance(settings, dict) or not isinstance(settings.get(section, {}), dict):
+            raise ValueError(f"{path} has an unexpected structure, so it was not changed")
+        # "server" describes one server, the other sections hold one entry per server.
+        settings[section] = servers if section == "server" else {**settings.get(section, {}), **servers}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Written beside the file and moved over it, so a failed write keeps the old settings.
+    target = Path(os.path.realpath(target))  # a linked settings file stays a link
+    mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+    handle, temporary = tempfile.mkstemp(dir=target.parent, suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(json.dumps(settings, indent=2, ensure_ascii=False))
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
 
 
 class RecipeMCPCLI:
@@ -129,6 +164,23 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
 """
         self._print_rich(help_text)
     
+    def _supports_unicode(self) -> bool:
+        """Return True when stdout can encode status symbols.
+
+        On Windows consoles using a legacy code page (e.g. cp1252) writing
+        Unicode symbols like the U+2713 check mark raises UnicodeEncodeError.
+        Detect that up front so callers can fall back to ASCII markers.
+        """
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        if encoding.lower().replace("-", "") in ("utf8", "utf16", "utf32"):
+            return True
+        for symbol in ("\u2713", "\u2717", "\u25cb"):
+            try:
+                symbol.encode(encoding, errors="strict")
+            except (UnicodeEncodeError, LookupError):
+                return False
+        return True
+
     def _print_rich(self, text: str) -> None:
         """Print with rich formatting if available."""
         try:
@@ -149,11 +201,15 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
     
     def _print_success(self, message: str) -> None:
         """Print success message."""
+        mark = "\u2713" if self._supports_unicode() else "[OK]"
         try:
             from rich import print as rprint
-            rprint(f"[green]✓ {message}[/green]")
+            from rich.markup import escape
+            # Escape the marker so Rich renders "[OK]" literally instead of
+            # trying to parse it as a (invalid) markup tag.
+            rprint(f"[green]{escape(mark)} {escape(message)}[/green]")
         except ImportError:
-            print(f"✓ {message}")
+            print(f"{mark} {message}")
     
     def _print_json(self, data: dict) -> None:
         """Print JSON output."""
@@ -180,8 +236,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         # Configure logging
         log_levels = {
@@ -260,8 +316,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from praisonai_mcp._wrapper_bridge import wrapper_callable
@@ -330,8 +386,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .recipe_adapter import RecipeMCPAdapter
@@ -405,8 +461,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         # Default to showing all if nothing specified
         show_all = not (parsed.tools or parsed.resources or parsed.prompts or parsed.metadata)
@@ -489,6 +545,35 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
             return "praisonai-mcp", ["serve-recipe", recipe_name, "--transport", "stdio"]
         return "praisonai", ["mcp", "serve-recipe", recipe_name, "--transport", "stdio"]
 
+    def _server_entry(self, args, stdio: tuple) -> dict:
+        """How a client reaches the server: the stdio (command, args), or the HTTP address."""
+        if args.transport == "stdio":
+            return {"command": stdio[0], "args": stdio[1]}
+        return {"url": f"http://{args.host}:{args.port}/mcp", "transport": "http-stream"}
+
+    def _client_config(self, client: str, name: str, server: dict) -> dict:
+        """The config file content of ``client`` for one server."""
+        if client == "generic":
+            return {"server": {"name": name, **server}}
+        return {"mcp.servers" if client == "vscode" else "mcpServers": {name: server}}
+
+    def _output_config(self, config: dict, output, title: str) -> int:
+        """Write a config to the file ``output``, or print it under ``title``."""
+        config_json = json.dumps(config, indent=2)
+        
+        if output:
+            try:
+                write_client_config(output, config)
+            except (OSError, ValueError) as exc:
+                self._print_error(str(exc))
+                return self.EXIT_ERROR
+            self._print_success(f"Config written to {output}")
+        else:
+            self._print_rich(f"\n[bold]{title}:[/bold]\n")
+            print(config_json)
+            print()
+        return self.EXIT_SUCCESS
+
     def cmd_config_generate_recipe(self, args: List[str]) -> int:
         """Generate client config for recipe MCP server."""
         parser = argparse.ArgumentParser(prog="praisonai mcp config-generate-recipe")
@@ -502,60 +587,13 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
-        # Generate config
-        if parsed.transport == "stdio":
-            command, cmd_args = self._stdio_recipe_command(parsed.recipe_name)
-            server_config = {
-                "command": command,
-                "args": cmd_args,
-            }
-        else:
-            server_config = {
-                "url": f"http://{parsed.host}:{parsed.port}/mcp",
-                "transport": "http-stream",
-            }
-        
-        if parsed.client == "claude-desktop":
-            config = {
-                "mcpServers": {
-                    parsed.recipe_name: server_config
-                }
-            }
-        elif parsed.client in ("cursor", "windsurf"):
-            config = {
-                "mcpServers": {
-                    parsed.recipe_name: server_config
-                }
-            }
-        elif parsed.client == "vscode":
-            config = {
-                "mcp.servers": {
-                    parsed.recipe_name: server_config
-                }
-            }
-        else:  # generic
-            config = {
-                "server": {
-                    "name": parsed.recipe_name,
-                    **server_config
-                }
-            }
-        
-        config_json = json.dumps(config, indent=2)
-        
-        if parsed.output:
-            with open(parsed.output, 'w') as f:
-                f.write(config_json)
-            self._print_success(f"Config written to {parsed.output}")
-        else:
-            self._print_rich(f"\n[bold]{parsed.client} Configuration for {parsed.recipe_name}:[/bold]\n")
-            print(config_json)
-            print()
-        
-        return self.EXIT_SUCCESS
+        server = self._server_entry(parsed, self._stdio_recipe_command(parsed.recipe_name))
+        config = self._client_config(parsed.client, parsed.recipe_name, server)
+        return self._output_config(config, parsed.output,
+                                   f"{parsed.client} Configuration for {parsed.recipe_name}")
     
     def cmd_auth(self, args: List[str]) -> int:
         """Handle auth subcommands."""
@@ -587,8 +625,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .auth.api_key import APIKeyAuth
@@ -636,8 +674,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .auth.api_key import APIKeyAuth
@@ -670,8 +708,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             import asyncio
@@ -728,8 +766,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .tasks import get_task_manager, TaskState
@@ -771,8 +809,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             from .tasks import get_task_manager
@@ -812,8 +850,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         
         try:
             parsed = parser.parse_args(args)
-        except SystemExit:
-            return self.EXIT_ERROR
+        except SystemExit as exc:
+            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         try:
             import asyncio

@@ -75,6 +75,11 @@ export interface BotConfigOptions {
   /** respond_all, mention_only, command_only, observe */
   groupPolicy?: string;
   defaultTools?: string[];
+  /**
+   * False: no tool runs without a question. The bot asks in the chat where it can and somebody may approve (see
+   * `approvals`). Everywhere else it takes only an agent that asks by itself (`approval`, or autonomy 'suggest') or
+   * has no tools. Default: true.
+   */
   autoApproveTools?: boolean;
   debounceMs?: number;
   ackEmoji?: string;

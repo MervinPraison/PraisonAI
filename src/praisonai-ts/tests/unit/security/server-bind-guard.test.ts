@@ -106,7 +106,10 @@ describe('N8N webhook listener bind guard', () => {
 // ── every listen site uses the shared guard ─────────────────────────────────
 
 /** Files that start a server but legitimately do not call the guard. */
-const EXEMPT: Record<string, string> = {};
+const EXEMPT: Record<string, string> = {
+  'agent/video.ts': 'listens to a sound track; it starts no server',
+  'integrations/slack.ts': 'starts the server of bots/http.ts, which checks the signature of every request',
+};
 
 const LISTEN_SITE = /(\.listen\s*\(|createServer\s*\(|new\s+WebSocketServer\s*\()/;
 
@@ -120,7 +123,7 @@ function listenSites(dir: string): string[] {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) out.push(...listenSites(full));
     else if (entry.name.endsWith('.ts') && LISTEN_SITE.test(stripComments(fs.readFileSync(full, 'utf8')))) {
-      out.push(path.relative(SRC, full));
+      out.push(path.relative(SRC, full).split(path.sep).join('/'));
     }
   }
   return out;

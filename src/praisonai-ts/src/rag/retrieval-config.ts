@@ -16,6 +16,7 @@
  * Python parity with RetrievalPolicy enum.
  */
 export const RetrievalPolicy = {
+  AUTO: 'auto',
   ALWAYS: 'always',
   ON_DEMAND: 'on_demand',
   SMART: 'smart',

@@ -73,11 +73,21 @@ DANGEROUS_PATTERNS = [
     
     # Memory/performance
     (r"while\s+True:", "Infinite loop (potential DoS)", "medium"),
-    # First "for", then first "in" after it: each is found once per line.
-    (r"^(?=(.*?for))\1(?=(.*?in))\2.*range\s*\(\s*[0-9]{6,}", "Large range iteration", "low"),
+    (r"for.*in.*range\s*\(\s*[0-9]{6,}", "Large range iteration", "low"),
     (r"list\s*\(\s*range\s*\(\s*[0-9]{6,}", "Large list creation", "low"),
     (r"\*\s*[0-9]{6,}", "Large data multiplication", "low"),
 ]
+
+
+def _in_line(pattern: str, line: str) -> bool:
+    """``re.search`` for one line, with the parts around ``.*`` found in order so the line is read once."""
+    pos = 0
+    for part in pattern.split(".*"):
+        found = re.compile(part, re.IGNORECASE).search(line, pos)
+        if not found:
+            return False
+        pos = found.end()
+    return True
 
 
 def check_code_safety(code: str, language: str = "python") -> List[SecurityWarning]:
@@ -115,7 +125,7 @@ def _check_python_patterns(code: str) -> List[SecurityWarning]:
     
     for i, line in enumerate(lines, 1):
         for pattern, message, severity in DANGEROUS_PATTERNS:
-            if re.search(pattern, line, re.IGNORECASE):
+            if _in_line(pattern, line):
                 warnings.append(SecurityWarning(
                     pattern=pattern,
                     message=message,
@@ -170,7 +180,7 @@ def _check_bash_patterns(code: str) -> List[SecurityWarning]:
     
     for i, line in enumerate(lines, 1):
         for pattern, message, severity in bash_patterns:
-            if re.search(pattern, line, re.IGNORECASE):
+            if _in_line(pattern, line):
                 warnings.append(SecurityWarning(
                     pattern=pattern,
                     message=message,
@@ -196,7 +206,7 @@ def _check_generic_patterns(code: str) -> List[SecurityWarning]:
     
     for i, line in enumerate(lines, 1):
         for pattern, message, severity in generic_patterns:
-            if re.search(pattern, line, re.IGNORECASE):
+            if _in_line(pattern, line):
                 warnings.append(SecurityWarning(
                     pattern=pattern,
                     message=message,

@@ -20,6 +20,16 @@ _EXTRA_HINTS = {
     "novita": 'pip install "praisonai-sandbox[novita]"',
 }
 
+# Backend -> (import name of its package, environment variable with its key)
+_BACKEND_NEEDS = {
+    "e2b": ("e2b_code_interpreter", "E2B_API_KEY"),
+    "novita": ("novita_sandbox", "NOVITA_API_KEY"),
+    "daytona": ("daytona_sdk", "DAYTONA_API_KEY"),
+    "modal": ("modal", None),
+    "ssh": ("asyncssh", None),
+    "sandlock": ("sandlock", None),
+}
+
 
 def sandbox_package_available() -> bool:
     import importlib.util
@@ -60,6 +70,54 @@ def sandbox_install_hint(sandbox_type: str) -> str:
     if key == "local":
         key = "subprocess"
     return _EXTRA_HINTS.get(key, _INSTALL_HINT)
+
+
+def _package_installed(import_name: str) -> bool:
+    """Look for a package without importing it."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(import_name) is not None
+    except ValueError:  # already imported, but without a __spec__
+        return True
+
+
+def backend_package_installed(name: str) -> bool:
+    """Whether the package a built-in backend needs is installed.
+
+    False for a name that is not in the table: nothing is known about it.
+    """
+    needs = _BACKEND_NEEDS.get(name.lower())
+    return needs is not None and _package_installed(needs[0])
+
+
+def sandbox_setup_hint(name: str) -> str:
+    """Say what an unavailable backend is missing: the first thing to fix.
+
+    Names an environment variable, never its value.
+    """
+    import os
+    import shutil
+
+    key = name.lower()
+    if key in ("local", "subprocess") or not sandbox_package_available():
+        return sandbox_install_hint(key)
+    if key == "docker":
+        if shutil.which("docker") is None:
+            return "install Docker"
+        return "start Docker (check with: docker info)"
+    if key not in _BACKEND_NEEDS:
+        return "see the setup notes of the plugin that provides it"
+    if not backend_package_installed(key):
+        return sandbox_install_hint(key)
+    env_var = _BACKEND_NEEDS[key][1]
+    if env_var and not os.environ.get(env_var, "").strip():
+        return f"set {env_var}"
+    if key == "sandlock":
+        # It also refuses a working folder that holds a blocked path like ~/.ssh.
+        return "needs Linux with Landlock support, run from a project folder (not / or home)"
+    # Installed and configured, but it does not load: install it again.
+    return sandbox_install_hint(key)
 
 
 def optional_sandbox_attr(module_name: str, attr: str, default: T | None = None) -> Any | T | None:

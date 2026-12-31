@@ -12,7 +12,9 @@ Provides two distinct image capabilities:
 import os
 import base64
 import logging
+from dataclasses import dataclass
 from typing import Any, Dict, Tuple, List, Optional
+from urllib.parse import urlsplit
 from .base import FlagHandler
 
 logger = logging.getLogger(__name__)
@@ -20,16 +22,17 @@ logger = logging.getLogger(__name__)
 # Supported image extensions for vision/description
 SUPPORTED_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.tiff'}
 
-# Default vision-capable models (gpt-4o has better vision support than gpt-4o-mini)
-DEFAULT_VISION_MODEL = "gpt-4o"
+# Default vision-capable model. The ``openai/`` prefix lets LiteLLM resolve the
+# provider even when its bundled model map does not list this id yet.
+DEFAULT_VISION_MODEL = "openai/gpt-6-luna"
 
 # Default image generation models
 DEFAULT_IMAGE_GEN_MODEL = "gpt-image-2.5-flare"
-SUPPORTED_IMAGE_GEN_MODELS = [
-    'gpt-image-2.5-flare', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst',
-    'gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5',
-    'chatgpt-image-latest', 'dall-e-2', 'dall-e-3'
-]
+SUPPORTED_IMAGE_GEN_MODELS = ['gpt-image-2.5-flare', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst']
+# Switched off by OpenAI in 2026.
+_ENDED_IMAGE_GEN_MODELS = {
+    'gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5', 'chatgpt-image-latest', 'dall-e-2', 'dall-e-3'
+}
 
 
 def _resolve_image_gen_model(model: str) -> str:
@@ -40,11 +43,20 @@ def _resolve_image_gen_model(model: str) -> str:
     return model
 
 
+@dataclass(frozen=True)
+class VisionResult:
+    """Image description outcome for CLI callers that report structured status."""
+
+    model: Optional[str] = None
+    text: Optional[str] = None
+    error: Optional[str] = None
+
+
 class ImageHandler(FlagHandler):
     """
     Handler for --image flag (Image Description/Vision).
     
-    Describes/analyzes existing images using vision-capable LLMs like GPT-4o.
+    Describes/analyzes existing images using vision-capable LLMs like GPT-6 Luna.
     This is for understanding what's IN an image, not generating new images.
     
     Example:
@@ -68,6 +80,7 @@ class ImageHandler(FlagHandler):
     def check_dependencies(self) -> Tuple[bool, str]:
         """Check if litellm is available for vision."""
         try:
+            import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
             import litellm
             return True, ""
         except ImportError:
@@ -143,98 +156,59 @@ class ImageHandler(FlagHandler):
             config["use_vision"] = True
         return config
     
-    def describe_image(self, prompt: str, image_path: str, llm = None) -> str:
-        """
-        Describe an image using vision-capable LLM.
-        
-        Args:
-            prompt: The prompt/question about the image
-            image_path: Path to the image file
-            llm: Optional LLM model name (must be vision-capable), can be string or dict
-            
-        Returns:
-            Description of the image
-        """
-        valid, msg = self.validate_image_path(image_path)
-        if not valid:
-            return f"Error: {msg}"
-        
-        available, dep_msg = self.check_dependencies()
-        if not available:
-            return f"Error: {dep_msg}"
-        
-        import litellm
-        
-        # Handle llm being a dict (from agent_config) or string
+    def _describe_images(self, prompt, image_paths, llm, subject, *, log_failure=False) -> VisionResult:
         if isinstance(llm, dict):
-            model = llm.get('model', DEFAULT_VISION_MODEL)
+            model = llm.get("model", DEFAULT_VISION_MODEL)
         else:
             model = llm or DEFAULT_VISION_MODEL
-        
-        try:
-            # Build message with image
-            content = [
-                {"type": "text", "text": prompt},
-                self._build_image_content(image_path)
-            ]
-            
-            response = litellm.completion(
-                model=model,
-                messages=[{"role": "user", "content": content}]
-            )
-            
-            return response.choices[0].message.content
-            
-        except Exception as e:
-            logger.error(f"Error describing image: {e}")
-            return f"Error describing image: {e}"
-    
-    def describe_multiple_images(self, prompt: str, image_paths: List[str], llm = None) -> str:
-        """
-        Describe multiple images using vision-capable LLM.
-        
-        Args:
-            prompt: The prompt/question about the images
-            image_paths: List of paths to image files
-            llm: Optional LLM model name, can be string or dict
-            
-        Returns:
-            Description of the images
-        """
+
         for path in image_paths:
-            valid, msg = self.validate_image_path(path)
+            valid, message = self.validate_image_path(path)
             if not valid:
-                return f"Error: {msg}"
-        
-        available, dep_msg = self.check_dependencies()
+                return VisionResult(model=model, error=f"Error: {message}")
+
+        available, message = self.check_dependencies()
         if not available:
-            return f"Error: {dep_msg}"
-        
+            return VisionResult(model=model, error=f"Error: {message}")
+
+        import praisonaiagents.agent  # noqa: F401  (installs the project .env policy)
         import litellm
-        
-        # Handle llm being a dict (from agent_config) or string
-        if isinstance(llm, dict):
-            model = llm.get('model', DEFAULT_VISION_MODEL)
-        else:
-            model = llm or DEFAULT_VISION_MODEL
-        
+
         try:
-            # Build message with all images
             content = [{"type": "text", "text": prompt}]
-            for path in image_paths:
-                content.append(self._build_image_content(path))
-            
+            content.extend(self._build_image_content(path) for path in image_paths)
             response = litellm.completion(
                 model=model,
-                messages=[{"role": "user", "content": content}]
+                messages=[{"role": "user", "content": content}],
             )
-            
-            return response.choices[0].message.content
-            
-        except Exception as e:
-            logger.error(f"Error describing images: {e}")
-            return f"Error describing images: {e}"
-    
+            return VisionResult(model=model, text=response.choices[0].message.content)
+        except Exception as exc:
+            error = f"Error describing {subject}: {exc}"
+            if log_failure:
+                logger.error("%s", error)
+            return VisionResult(model=model, error=error)
+
+    def describe_image(self, prompt: str, image_path: str, llm=None) -> Optional[str]:
+        """Describe one image and preserve the legacy string error format."""
+        outcome = self._describe_images(prompt, [image_path], llm, "image", log_failure=True)
+        return outcome.error if outcome.error is not None else outcome.text
+
+    def describe_multiple_images(self, prompt: str, image_paths: List[str], llm=None) -> Optional[str]:
+        """Describe several images and preserve the legacy string error format."""
+        outcome = self._describe_images(prompt, image_paths, llm, "images", log_failure=True)
+        return outcome.error if outcome.error is not None else outcome.text
+
+    def execute_result(self, prompt: str, image_path: str, llm=None) -> VisionResult:
+        """Describe images and distinguish provider or validation errors from answer text."""
+        if not prompt:
+            return VisionResult(error="Error: No prompt provided")
+        if not image_path:
+            return VisionResult(error="Error: No image path provided")
+        if "," in image_path:
+            paths = [path.strip() for path in image_path.split(",")]
+            return self._describe_images(prompt, paths, llm, "images")
+        return self._describe_images(prompt, [image_path], llm, "image")
+
     def execute(self, prompt: str = None, image_path: str = None, llm: str = None, **kwargs) -> str:
         """
         Execute image description (vision).
@@ -265,12 +239,12 @@ class ImageGenerateHandler(FlagHandler):
     """
     Handler for --image-generate flag (Image Generation).
     
-    Generates NEW images from text prompts using DALL-E or similar models.
+    Generates NEW images from text prompts using GPT Image or similar models.
     This is for CREATING images, not analyzing existing ones.
     
     Example:
         praisonai "A sunset over mountains" --image-generate
-        praisonai "A cat wearing a hat" --image-generate --llm dall-e-3
+        praisonai "A cat wearing a hat" --image-generate --llm gpt-image-2.6-sunburst
     """
     
     @property
@@ -307,7 +281,7 @@ class ImageGenerateHandler(FlagHandler):
         
         Args:
             prompt: Text description of the image to generate
-            llm: Image generation model (dall-e-3, dall-e-2, etc.)
+            llm: Image generation model (gpt-image-2.5-flare, gpt-image-2.6-sunburst, etc.)
             output_path: Optional path to save the generated image
             
         Returns:
@@ -324,7 +298,12 @@ class ImageGenerateHandler(FlagHandler):
         
         # Validate model is supported for generation (accept optional openai/ prefix)
         bare_model = model.split("/", 1)[1] if model.startswith("openai/") else model
-        if bare_model not in SUPPORTED_IMAGE_GEN_MODELS:
+        # A later ``gpt-image-*`` needs no entry here: OpenAI refuses a name that it does not have.
+        # A server of the caller's own may still serve an ended name.
+        base_url = os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE") or ""
+        own_server = urlsplit(base_url).hostname not in (None, "api.openai.com")
+        ended = bare_model in _ENDED_IMAGE_GEN_MODELS
+        if not (own_server if ended else bare_model.startswith('gpt-image-')):
             return {
                 "error": f"Invalid model: '{model}'. Supported image generation models: {', '.join(SUPPORTED_IMAGE_GEN_MODELS)}"
             }

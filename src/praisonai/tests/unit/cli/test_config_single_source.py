@@ -220,7 +220,9 @@ class TestRunWiringConverters:
 
         assert _permissions_from_config(cfg) is None
 
-    def test_permissions_from_config_skips_invalid_action(self):
+    def test_permissions_from_config_stops_on_an_invalid_action(self):
+        import pytest
+
         from praisonai.cli.commands.run import _permissions_from_config
 
         cfg = SimpleNamespace(
@@ -231,8 +233,8 @@ class TestRunWiringConverters:
                 ]
             }
         )
-        result = _permissions_from_config(cfg)
-        assert result == {"bash:git *": "allow"}
+        with pytest.raises(ValueError, match="bash:evil .*exfiltrate"):
+            _permissions_from_config(cfg)
 
     def test_collect_mcp_servers_handles_non_dict(self):
         from praisonai.cli.commands.run import _collect_mcp_servers_from_config

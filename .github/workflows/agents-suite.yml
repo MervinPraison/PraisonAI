@@ -40,10 +40,14 @@ jobs:
           # is how a gate silently stops gating.
           python -m pytest tests/ --collect-only -q --disable-warnings
 
-  unit:
-    name: praisonai-agents unit tests
+  native:
+    # The unit job runs the core's own OpenAI client (the default). This one runs the
+    # openai package path, which PRAISONAI_NATIVE=0 selects.
+    name: praisonai-agents unit tests, fast path off
     runs-on: ubuntu-latest
-    timeout-minutes: 40  # the suite takes about 24 minutes
+    timeout-minutes: 20
+    env:
+      PRAISONAI_NATIVE: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,20 +55,62 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install
+      - name: Install UV
         run: |
-          set -euo pipefail
-          python -m pip install --upgrade pip
-          pip install pytest pytest-asyncio pytest-timeout pytest-rerunfailures aiofiles psutil
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install
+        run: uv pip install --system pytest pytest-asyncio pytest-timeout pytest-rerunfailures pytest-xdist aiofiles psutil
       - uses: ./.github/actions/install-monorepo-packages
         with:
+          use-uv: "true"
           agents-extras: ".[llm,knowledge]"
+      - name: Remove the wrapper's build copy
+        run: rm -rf src/praisonai/build
+      - name: Run the unit suite with PRAISONAI_NATIVE=0
+        working-directory: src/praisonai-agents
+        run: |
+          set -euo pipefail
+          tests=(tests/unit/)
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then  # the parts that send requests; all on main
+            tests=(tests/unit/llm/ tests/unit/agent/ tests/unit/contract/)
+          fi
+          python -m pytest "${tests[@]}" -q -p no:randomly --timeout=120 \
+            --disable-warnings -m "not perf" -n 4 --dist loadfile
+
+  unit:
+    name: praisonai-agents unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20  # the suite takes about 6 minutes
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install UV
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install
+        run: uv pip install --system pytest pytest-asyncio pytest-timeout pytest-rerunfailures pytest-xdist aiofiles psutil
+      - uses: ./.github/actions/install-monorepo-packages
+        with:
+          use-uv: "true"
+          agents-extras: ".[llm,knowledge,api]"
+      - name: Remove the wrapper's build copy
+        # Guard tests scan src/praisonai; uv leaves a second copy in build/.
+        run: rm -rf src/praisonai/build
       - name: Run the unit suite
         working-directory: src/praisonai-agents
         run: |
           set -euo pipefail
+          # Fail if a variable of this job would quietly send every call to the openai package.
+          python -c 'from praisonaiagents.llm._fast_client import _env_reason; from praisonaiagents.llm._fast_transport import FastTransport; why = _env_reason(FastTransport()); assert why is None, f"fast path off: {why}"'
+          # One worker per runner core; a file's tests stay together on one worker.
           python -m pytest tests/unit/ -q -p no:randomly --timeout=120 \
-            --disable-warnings -m "not perf"
+            --disable-warnings -m "not perf" -n 4 --dist loadfile --durations=25
           # Wall-clock timing tests (marker ``perf``) run on their own, serially,
           # with one retry: a single descheduled sample is noise, two in a row
           # is a real slowdown.

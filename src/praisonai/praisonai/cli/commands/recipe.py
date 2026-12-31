@@ -4,7 +4,11 @@ Recipe command group for PraisonAI CLI.
 Provides recipe management commands.
 """
 
+from typing import Optional
+
 import typer
+
+from praisonai_code.cli.commands._forward import forward_commands
 
 app = typer.Typer(help="Recipe management")
 
@@ -25,6 +29,35 @@ def _run_recipe_handler(args: list) -> None:
     exit_code = handle_recipe_command(args)
     if exit_code:
         raise typer.Exit(exit_code)
+
+
+_REGISTRY = {"--registry": "URL|PATH", "--token": "TOKEN"}
+_OUTPUT = {"--output": "PATH", "-o": "PATH"}
+
+# (name, arguments, help, {option: name of its value, or "" for a switch})
+COMMANDS = (
+    ("list", "", "List available recipes.",
+     {**_REGISTRY, "--tags": "A,B", "--source": "SOURCE", "--offline": "", "--json": ""}),
+    ("search", "QUERY", "Search recipes by name, description or tag.", {**_REGISTRY, "--offline": "", "--json": ""}),
+    ("init", "NAME", "Create a recipe folder.", _OUTPUT),
+    ("validate", "RECIPE", "Validate a recipe.", {"--offline": "", "--json": ""}),
+    ("test", "RECIPE", "Validate a recipe and start it without calling a model.",
+     {"--verbose": "", "-v": "", "--json": ""}),
+    ("pack", "RECIPE", "Pack a recipe into a bundle.", {**_OUTPUT, "--json": ""}),
+    ("unpack", "BUNDLE", "Unpack a bundle.", {**_OUTPUT, "--json": ""}),
+    ("publish", "BUNDLE|FOLDER", "Publish a recipe to a registry.", {**_REGISTRY, "--force": "", "--json": ""}),
+    ("pull", "NAME[@VERSION]", "Get a recipe from a registry.", {**_REGISTRY, **_OUTPUT, "--json": ""}),
+    ("export", "RUN_ID", "Write a past run to a file.", {**_OUTPUT, "--json": ""}),
+    ("replay", "FILE", "Run the recipe of an exported run again.", {"--compare": "", "--json": ""}),
+    ("sbom", "RECIPE", "List the software parts of a recipe (SBOM).",
+     {"--format": "cyclonedx|spdx", **_OUTPUT, "--json": ""}),
+    ("audit", "RECIPE", "Check the dependencies of a recipe.", {"--strict": "", "--json": ""}),
+    ("sign", "BUNDLE --key PRIVATE_KEY", "Sign a bundle.", {"--key": "FILE", **_OUTPUT, "--json": ""}),
+    ("verify", "BUNDLE --key PUBLIC_KEY", "Check the signature of a bundle.",
+     {"--key": "FILE", "--signature": "FILE", "--json": ""}),
+    ("policy", "show [FILE]|init|validate FILE", "Show, create or check a policy file.", {**_OUTPUT, "--json": ""}),
+)
+forward_commands(app, _run_recipe_handler, COMMANDS)
 
 
 @app.command("create")
@@ -65,15 +98,34 @@ def recipe_create(
     _run_recipe_handler(args)
 
 
-@app.command("list")
-def recipe_list():
-    """List available recipes."""
-    _run_recipe_handler(['list'])
+def _read_input_file(path: str) -> str:
+    """Return the JSON object in ``path`` as text for ``--input``."""
+    import json
+    from pathlib import Path
+
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(f"cannot read '{path}' as JSON: {exc}", param_hint="--input-file")
+    if not isinstance(data, dict):
+        raise typer.BadParameter(f"'{path}' must hold a JSON object", param_hint="--input-file")
+    return json.dumps(data)
 
 
 @app.command("run")
 def recipe_run(
     name: str = typer.Argument(..., help="Recipe name"),
+    text: str = typer.Argument(None, metavar="[INPUT]", help="Input text, same as --input"),
+    input_data: str = typer.Option(None, "--input", "-i", help="Input: a text, a file path or a JSON object"),
+    input_file: str = typer.Option(None, "--input-file", help="File with a JSON object to use as input"),
+    config: str = typer.Option(None, "--config", "-c", help="JSON object with settings of the recipe"),
+    session: str = typer.Option(None, "--session", help="Session ID, to find the run again"),
+    stream: bool = typer.Option(False, "--stream", help="Print events while the recipe runs"),
+    export: str = typer.Option(None, "--export", help="Write the run to this file"),
+    offline: bool = typer.Option(False, "--offline", help="Do not download recipes"),
+    allow_dangerous_tools: bool = typer.Option(
+        False, "--allow-dangerous-tools", help="Allow tools that are denied by default, such as a shell"
+    ),
     model: str = typer.Option(None, "--model", "-m", help="LLM model to use"),
     var: list[str] = typer.Option(None, "--var", help="Variable override (key=value), can be used multiple times"),
     save: bool = typer.Option(False, "--save", "-s", help="Save replay trace for debugging"),
@@ -92,10 +144,29 @@ def recipe_run(
     Examples:
         praisonai recipe run ai-url-blog-generator --var url="https://example.com/article"
         praisonai recipe run ai-dynamic-blog-generator --var topic="LangGraph 0.3" --var style="coding"
+        praisonai recipe run support-reply --input '{"ticket": "T-123"}'
         praisonai recipe run ai-wordpress-post-generator --save --verbose
         praisonai recipe run ai-topic-gatherer --save --name my-test-run --var topic="AI"
     """
+    if sum(value is not None for value in (text, input_data, input_file)) > 1:
+        raise typer.BadParameter("give the input only once", param_hint="--input")
+    if input_file is not None:
+        input_data = _read_input_file(input_file)
+
     args = ['run', name]
+    for option, value in (
+        ('--input', text if text is not None else input_data),
+        ('--config', config),
+        ('--session', session),
+        ('--export', export),
+    ):
+        if value is not None:
+            args.extend([option, value])
+    for option, given in (
+        ('--stream', stream), ('--offline', offline), ('--allow-dangerous-tools', allow_dangerous_tools)
+    ):
+        if given:
+            args.append(option)
     if model:
         args.extend(['--model', model])
     if var:
@@ -143,7 +214,13 @@ def recipe_runs(
         praisonai recipe runs
         praisonai recipe runs ai-url-blog-generator
         praisonai recipe runs ai-url-blog-generator --status failed --limit 10
+        praisonai recipe runs stats
+        praisonai recipe runs cleanup
     """
+    if name in ("stats", "cleanup"):
+        _run_recipe_handler(['runs', name, *(['--json'] if json_output else [])])
+        return
+
     from rich.console import Console
     from rich.table import Table
 
@@ -195,6 +272,7 @@ def recipe_runs(
 def recipe_info(
     name: str = typer.Argument(..., help="Recipe name"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show full YAML content"),
+    json_output: bool = typer.Option(False, "--json", help="Output in JSON format"),
 ):
     """Show detailed information about a recipe.
     
@@ -204,12 +282,17 @@ def recipe_info(
         praisonai recipe info image-to-blog-generator
         praisonai recipe info url-to-blog-generator --verbose
     """
+    if json_output:
+        _run_recipe_handler(['info', name, '--json'])
+        return
+
     from pathlib import Path
     from rich.console import Console
     from rich.table import Table
     from rich.panel import Panel
     from rich.syntax import Syntax
     import yaml
+    from praisonaiagents.utils.text_file import open_text, read_text
     
     console = Console()
     
@@ -253,7 +336,7 @@ def recipe_info(
     # Load agents.yaml
     yaml_path = recipe_path / "agents.yaml"
     try:
-        with open(yaml_path) as f:
+        with open_text(yaml_path) as f:
             config = yaml.safe_load(f)
     except Exception as e:
         console.print(f"[red]❌ Error loading recipe: {e}[/red]")
@@ -333,9 +416,7 @@ def recipe_info(
     # Full YAML if verbose
     if verbose:
         console.print("\n[bold]Full YAML:[/bold]")
-        with open(yaml_path) as f:
-            yaml_content = f.read()
-        syntax = Syntax(yaml_content, "yaml", theme="monokai", line_numbers=True)
+        syntax = Syntax(read_text(yaml_path), "yaml", theme="monokai", line_numbers=True)
         console.print(syntax)
     
     # Path
@@ -553,13 +634,13 @@ def recipe_optimize(
 @app.command("serve")
 def recipe_serve(
     recipe: str = typer.Argument(None, help="Recipe name or path to serve (optional, serves all if not specified)"),
-    host: str = typer.Option("127.0.0.1", "--host", "-h", help="Server host"),
-    port: int = typer.Option(8765, "--port", "-p", help="Server port"),
+    host: str = typer.Option(None, "--host", "-h", help="Server host (default: 127.0.0.1)"),
+    port: int = typer.Option(None, "--port", "-p", help="Server port (default: 8765)"),
     reload: bool = typer.Option(False, "--reload", "-r", help="Enable hot reload"),
-    workers: int = typer.Option(1, "--workers", "-w", help="Number of worker processes"),
+    workers: int = typer.Option(None, "--workers", "-w", help="Number of worker processes (default: 1)"),
     config: str = typer.Option(None, "--config", "-c", help="Path to serve.yaml config file"),
     api_key: str = typer.Option(None, "--api-key", help="API key for authentication"),
-    cors: str = typer.Option("*", "--cors", help="CORS origins (comma-separated or *)"),
+    cors: str = typer.Option(None, "--cors", help="CORS origins, comma-separated or * (default: *)"),
     metrics: bool = typer.Option(False, "--metrics", help="Enable /metrics endpoint"),
     admin: bool = typer.Option(False, "--admin", help="Enable /admin endpoints"),
 ):
@@ -583,7 +664,52 @@ def recipe_serve(
     print("\n\033[93m⚠ DEPRECATION WARNING:\033[0m", file=sys.stderr)
     print("\033[93m'praisonai recipe serve' is deprecated and will be removed in a future version.\033[0m", file=sys.stderr)
     print("\033[93mPlease use 'praisonai serve recipe' instead.\033[0m\n", file=sys.stderr)
-    
+
+    start_recipe_server(
+        recipe=recipe,
+        host=host,
+        port=port,
+        reload=reload,
+        workers=workers,
+        config=config,
+        api_key=api_key,
+        cors=cors,
+        metrics=metrics,
+        admin=admin,
+    )
+
+
+def start_recipe_server(
+    recipe: Optional[str] = None,
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    reload: bool = False,
+    workers: Optional[int] = None,
+    config: Optional[str] = None,
+    api_key: Optional[str] = None,
+    cors: Optional[str] = None,
+    metrics: bool = False,
+    admin: bool = False,
+) -> None:
+    """Run the REST server for recipes (`praisonai serve recipe` and `praisonai recipe serve`).
+
+    An option that is None is taken from the environment, then from the config file, then from the default.
+    """
+    import sys
+
+    from praisonai.recipe.serve import load_config
+
+    try:
+        serve_config = load_config(config)
+    except FileNotFoundError as exc:
+        print(f"\n\033[91mError:\033[0m {exc}", file=sys.stderr)
+        raise typer.Exit(1)
+    host = host or serve_config.get("host") or "127.0.0.1"
+    if port is None:
+        port = serve_config.get("port")
+    port = 8765 if port is None else int(port)
+    workers = int(workers or serve_config.get("workers") or 1)
+
     print("🚀 Starting recipe server...")
     print(f"   Host: {host}")
     print(f"   Port: {port}")
@@ -597,16 +723,7 @@ def recipe_serve(
         print(f"   Workers: {workers}")
 
     try:
-        from praisonai.recipe.serve import (
-            SUPPORTED_AUTH_TYPES,
-            load_config,
-            serve,
-        )
-        
-        # Load config from file if provided
-        serve_config = {}
-        if config:
-            serve_config = load_config(config)
+        from praisonai.recipe.serve import SUPPORTED_AUTH_TYPES, serve
 
         auth_mode = serve_config.get("auth", "none")
         supported_auth_modes = SUPPORTED_AUTH_TYPES - {"none"}
@@ -624,8 +741,8 @@ def recipe_serve(
         if api_key:
             serve_config["api_key"] = api_key
             serve_config["auth"] = "api-key"
-        if cors:
-            serve_config["cors_origins"] = cors
+        if cors or "cors_origins" not in serve_config:
+            serve_config["cors_origins"] = cors or "*"
         if metrics:
             serve_config["enable_metrics"] = True
         if admin:
@@ -649,6 +766,8 @@ def recipe_serve(
             workers=workers,
         )
         
+    except typer.Exit:
+        raise
     except ImportError as e:
         print(f"❌ Missing dependency: {e}")
         print("   Install with: pip install praisonai[api]")

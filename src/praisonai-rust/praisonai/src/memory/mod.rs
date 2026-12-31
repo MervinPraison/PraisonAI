@@ -373,7 +373,8 @@ fn in_memory_problem(config: &MemoryConfig) -> Option<String> {
         ))
     } else if config.use_long_term {
         Some(format!(
-            "in-process memory has no long-term memory; {INSTEAD}"
+            "in-process memory has no long-term memory; {INSTEAD}. The agent itself \
+             uses the history only, so store and search long-term memory yourself"
         ))
     } else {
         None

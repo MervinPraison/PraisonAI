@@ -138,6 +138,14 @@ describe('Knowledge store / search / scope', () => {
     expect(k.history(other.id)).toEqual([]);
   });
 
+  it('add keeps the letters of a text as they are given', async () => {
+    const k = new Knowledge();
+    const { metadata } = await k.add('  Order ABC-42 ships to Anna ');
+    expect(metadata.results).toMatchObject([{ memory: 'Order ABC-42 ships to Anna' }]);
+    expect(k.getAll().results.map((r) => r.text)).toEqual(['Order ABC-42 ships to Anna']);
+    expect((await k.search('order abc-42')).results).toHaveLength(1);
+  });
+
   it('normalizeContent strips and lowercases like Python', () => {
     expect(new Knowledge().normalizeContent('  Hello World  ')).toBe('hello world');
   });
@@ -160,7 +168,7 @@ describe('Knowledge store / search / scope', () => {
 });
 
 describe('Knowledge add (files)', () => {
-  it('stores a text file as one normalised memory with file metadata', async () => {
+  it('stores a text file as written, with file metadata', async () => {
     const f = write('notes.txt', '  Hello FILE  ');
     const k = new Knowledge();
     const r = await k.add(f, { userId: 'u1' });
@@ -168,7 +176,7 @@ describe('Knowledge add (files)', () => {
     expect(r.metadata.results).toHaveLength(1);
     expect(r.metadata.relations).toEqual([]);
     const item = k.get(r.id)!;
-    expect(item.text).toBe('hello file');
+    expect(item.text).toBe('Hello FILE');
     expect(item.metadata.filename).toBe('notes.txt');
     expect(item.metadata.file_type).toBe('txt');
     expect(item.filename).toBe('notes.txt');
@@ -179,7 +187,7 @@ describe('Knowledge add (files)', () => {
     const f = write('via-store.txt', 'From store');
     const k = new Knowledge();
     const r = await k.store(f);
-    expect(k.get(r.id)?.text).toBe('from store');
+    expect(k.get(r.id)?.text).toBe('From store');
   });
 
   it('processes directories and arrays, skipping unsupported and failing files', async () => {
@@ -197,6 +205,50 @@ describe('Knowledge add (files)', () => {
     const r2 = await k2.add([path.join(tmpDir, 'a.md'), 'raw text with no extension']);
     expect(r2.metadata.results).toHaveLength(2);
     expect(r2.metadata.results[1].memory).toBe('raw text with no extension');
+  });
+
+  it('splits a long text file, in batches for the embedding service', async () => {
+    const embedBatch = jest.fn(async (texts: string[]) => texts.map(() => [1, 0]));
+    const k = new Knowledge({ embeddingProvider: { embed: async () => [1, 0], embedBatch }, chunker: { chunk_size: 100 } });
+    const sentences = Array.from({ length: 400 }, (_, i) => `Item ${i} costs ${i}.50 EUR.`);
+    const r = await k.add(write('long.md', sentences.join(' ')));
+    const chunks = r.metadata.results.map((entry: { memory: string }) => entry.memory);
+    expect(chunks.length).toBeGreaterThan(100);
+    expect(embedBatch.mock.calls.flatMap(([texts]) => texts)).toEqual(chunks);
+    expect(embedBatch).toHaveBeenCalledTimes(Math.ceil(chunks.length / 100));
+    expect(chunks.every((chunk: string) => chunk.length <= 100 && chunk.endsWith('EUR.'))).toBe(true);
+    for (const sentence of sentences) expect(chunks.some((chunk: string) => chunk.includes(sentence))).toBe(true);
+  });
+
+  it('keeps no part of a file when the embedding service fails halfway', async () => {
+    let calls = 0;
+    const embedBatch = async (texts: string[]) => {
+      if (++calls === 2) throw new Error('quota used up');
+      return texts.map(() => [1, 0]);
+    };
+    const k = new Knowledge({ embeddingProvider: { embed: async () => [1, 0], embedBatch }, chunker: { chunk_size: 20 } });
+    await expect(k.add(write('long.md', Array.from({ length: 200 }, (_, i) => `Words, part ${i}. `).join('')))).rejects.toThrow('quota used up');
+    expect(k.getAll().results).toEqual([]);
+  });
+
+  it('does not take a text that ends in a file name for a file', async () => {
+    const k = new Knowledge();
+    await k.add(write('guide.md', 'All limits are listed in limits.txt'));
+    expect(k.getAll().results[0].text).toBe('All limits are listed in limits.txt');
+    expect((await k.store('See limits.txt', { isContent: true })).success).toBe(true);
+  });
+
+  it('lists the files of a folder that it left out', async () => {
+    write('a.md', 'A doc');
+    const empty = write('empty.txt', ' ');
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const { metadata } = await new Knowledge().add(tmpDir);
+    expect(metadata.results).toHaveLength(1);
+    expect(metadata.errors).toEqual([{ file: empty, error: expect.stringContaining('Empty text file') }]);
+  });
+
+  it('refuses an unknown chunker type', async () => {
+    await expect(new Knowledge({ chunker: { type: 'sentense' } }).add(write('a.md', 'x'))).rejects.toThrow(/Unknown chunking strategy "sentense".*sentence/);
   });
 
   it('throws for a missing file and for an empty text file', async () => {
@@ -251,13 +303,72 @@ describe('Knowledge index', () => {
     expect(forced.filesSkipped).toBe(0);
   });
 
-  it('stores a file with an unsupported extension as its own path text (Python quirk, knowledge.py:588)', async () => {
-    const f = write('src/c.py', 'print(1)');
+  it('reads a file with an unlisted extension as text', async () => {
+    write('src/c.py', 'print(1)');
     const k = new Knowledge();
     const r = await k.index(tmpDir);
     expect(r.filesIndexed).toBe(1);
     expect(r.errors).toEqual([]);
-    expect((await k.getAll()).results[0].text).toBe(f.toLowerCase());
+    expect((await k.getAll()).results[0].text).toBe('print(1)');
+  });
+
+  it('add() of a folder leaves out what index() keeps in it', async () => {
+    write('a.md', 'alpha');
+    const k = new Knowledge();
+    await k.index(tmpDir, { userId: 'u1' });
+    const added = await k.add(tmpDir);
+    expect((added.metadata.results as unknown[]).length).toBe(1);
+  });
+
+  it('indexes a folder for each user, and keeps the texts of the others', async () => {
+    write('a.md', 'alpha');
+    const k = new Knowledge();
+    const count = async (userId: string) => (await k.search('alpha', { userId })).results.length;
+
+    await k.index(tmpDir, { userId: 'alice' });
+    expect((await k.index(tmpDir, { userId: 'bob' })).filesIndexed).toBe(1);
+    expect([await count('alice'), await count('bob')]).toEqual([1, 1]);
+
+    expect((await k.index(tmpDir, { userId: 'alice' })).filesSkipped).toBe(1);
+    await k.index(tmpDir, { userId: 'bob', force: true });
+    expect([await count('alice'), await count('bob')]).toEqual([1, 1]);
+
+    write('a.md', 'alpha again');
+    await k.index(tmpDir, { userId: 'bob' });
+    await k.index(tmpDir, { userId: 'alice' });
+    expect((await k.getAll()).results.map((r) => r.text)).toEqual(['alpha again', 'alpha again']);
+  });
+
+  it('indexes unchanged files again in a store that does not hold them, as after a restart', async () => {
+    write('a.md', 'alpha');
+    write('b.md', 'bravo');
+    expect((await new Knowledge().index(tmpDir)).filesIndexed).toBe(2);
+
+    const restarted = new Knowledge();
+    expect(await restarted.index(tmpDir)).toMatchObject({ filesIndexed: 2, filesSkipped: 0 });
+    expect((await restarted.search('bravo')).results[0].text).toBe('bravo');
+    expect(await restarted.index(tmpDir)).toMatchObject({ filesIndexed: 0, filesSkipped: 2 });
+    expect(restarted.getAll().results).toHaveLength(2);
+  });
+
+  it('removes the text of deleted files, and force does not store a file twice', async () => {
+    write('a.md', 'alpha');
+    const gone = write('b.md', 'bravo');
+    const k = new Knowledge();
+    await k.index(tmpDir);
+    fs.unlinkSync(gone);
+    await k.index(tmpDir);
+    expect(k.getAll().results.map((r) => r.text)).toEqual(['alpha']);
+    await k.index(tmpDir, { force: true });
+    expect(k.getAll().results.map((r) => r.text)).toEqual(['alpha']);
+  });
+
+  it('is not a success when a file could not be indexed', async () => {
+    write('a.md', 'alpha');
+    write('empty.md', ' ');
+    const r = await new Knowledge().index(tmpDir);
+    expect(r).toMatchObject({ success: false, filesIndexed: 1 });
+    expect(r.errors).toEqual([expect.stringContaining('Empty text file')]);
   });
 
   it('indexes a single file and keeps state beside it', async () => {

@@ -137,6 +137,29 @@ NVIDIA_NIM_ALIASES = {
 }
 
 
+def require_local_server_address(params: dict) -> None:
+    """Raise when a request for a self-hosted server does not say where it runs.
+
+    litellm sends such a request to api.openai.com. The address counts wherever
+    litellm looks for it: the call, its settings or the environment.
+    """
+    model = str(params.get("model") or "")
+    provider = model.split("/", 1)[0]
+    if provider not in ("hosted_vllm", "lm_studio") or params.get("base_url") or params.get("api_base"):
+        return
+    import litellm
+    _, routed_to, _, address = litellm.get_llm_provider(model=model)
+    # A LiteLLM proxy that is on for every model serves this one too.
+    if routed_to != provider or address or litellm.api_base:
+        return
+    if provider == "lm_studio" and (os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE")):
+        return
+    raise ValueError(
+        f"{model} runs on your own server, but no address is set. "
+        f"Pass base_url= or set {provider.upper()}_API_BASE."
+    )
+
+
 def to_litellm_nvidia_nim(model: str) -> Optional[str]:
     """Map a user-facing ``nvidia/...`` id to litellm's ``nvidia_nim/...`` route.
 
@@ -244,6 +267,33 @@ def resolve_provider(model_name: str) -> Optional[str]:
             return provider
 
     return None
+
+
+# Bare names that OpenAI never serves -> the prefix that selects their own provider.
+_OWN_PROVIDER_PREFIXES = (("claude-", "anthropic/"), ("gemini-", "gemini/"))
+
+
+def own_provider_model_name(model):
+    """``claude-...`` -> ``anthropic/claude-...``, ``gemini-...`` -> ``gemini/gemini-...``.
+
+    For an agent without ``base_url=``: such a bare name would otherwise be sent
+    to OpenAI. Everything else is returned unchanged, also when
+    ``OPENAI_BASE_URL`` (or ``OPENAI_API_BASE``) names another server, because
+    OpenAI-compatible gateways take bare Claude and Gemini names.
+    """
+    if not isinstance(model, str) or "/" in model or "@" in model:
+        return model
+    lower = model.lower()
+    for start, prefix in _OWN_PROVIDER_PREFIXES:
+        if lower.startswith(start):
+            from .openai_client import _env_base_url, _is_openai_url
+            return prefix + model if _is_openai_url(_env_base_url()) else model
+    return model
+
+
+def names_own_route(settings) -> bool:
+    """True when LLM settings name an endpoint, sign-in or provider of their own."""
+    return any(settings.get(key) for key in ('auth', 'base_url', 'api_base', 'provider', 'custom_llm_provider'))
 
 
 def _resolve_agent_provider(model_name: str) -> Optional[str]:

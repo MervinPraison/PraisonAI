@@ -33,173 +33,7 @@ class DebugHandler:
         
         debug_subparsers = debug_parser.add_subparsers(dest="debug_command", help="Debug subcommands")
         
-        # debug interactive
-        interactive_parser = debug_subparsers.add_parser(
-            "interactive",
-            help="Run single interactive turn non-interactively",
-            description="Execute one interactive turn with full LSP/ACP pipeline"
-        )
-        interactive_parser.add_argument(
-            "-p", "--prompt",
-            type=str,
-            required=True,
-            help="Prompt to execute"
-        )
-        interactive_parser.add_argument(
-            "--lsp",
-            action="store_true",
-            default=True,
-            help="Enable LSP (default: enabled)"
-        )
-        interactive_parser.add_argument(
-            "--no-lsp",
-            action="store_true",
-            help="Disable LSP"
-        )
-        interactive_parser.add_argument(
-            "--acp",
-            action="store_true",
-            default=True,
-            help="Enable ACP (default: enabled)"
-        )
-        interactive_parser.add_argument(
-            "--no-acp",
-            action="store_true",
-            help="Disable ACP"
-        )
-        interactive_parser.add_argument(
-            "--approval",
-            type=str,
-            choices=["manual", "auto", "scoped"],
-            default="auto",
-            help="Approval mode (default: auto for debug)"
-        )
-        interactive_parser.add_argument(
-            "--workspace", "-w",
-            type=str,
-            default=".",
-            help="Workspace root directory"
-        )
-        interactive_parser.add_argument(
-            "--json",
-            action="store_true",
-            help="Output JSON trace"
-        )
-        interactive_parser.add_argument(
-            "--trace-file",
-            type=str,
-            help="Save trace to file"
-        )
-        interactive_parser.add_argument(
-            "--timeout",
-            type=float,
-            default=60.0,
-            help="Timeout in seconds"
-        )
-        interactive_parser.add_argument(
-            "--model",
-            type=str,
-            help="LLM model to use"
-        )
-        interactive_parser.set_defaults(func=DebugHandler.handle_interactive)
-        
-        # debug lsp
-        lsp_parser = debug_subparsers.add_parser(
-            "lsp",
-            help="Direct LSP probes",
-            description="Probe LSP server directly"
-        )
-        lsp_subparsers = lsp_parser.add_subparsers(dest="lsp_command", help="LSP subcommands")
-        
-        # debug lsp status
-        lsp_status = lsp_subparsers.add_parser("status", help="Show LSP status")
-        lsp_status.add_argument("--workspace", "-w", type=str, default=".")
-        lsp_status.add_argument("--json", action="store_true")
-        lsp_status.set_defaults(func=DebugHandler.handle_lsp_status)
-        
-        # debug lsp symbols
-        lsp_symbols = lsp_subparsers.add_parser("symbols", help="List symbols in file")
-        lsp_symbols.add_argument("file", type=str, help="File path")
-        lsp_symbols.add_argument("--workspace", "-w", type=str, default=".")
-        lsp_symbols.add_argument("--json", action="store_true")
-        lsp_symbols.set_defaults(func=DebugHandler.handle_lsp_symbols)
-        
-        # debug lsp definition
-        lsp_def = lsp_subparsers.add_parser("definition", help="Get definition location")
-        lsp_def.add_argument("location", type=str, help="file:line:col")
-        lsp_def.add_argument("--workspace", "-w", type=str, default=".")
-        lsp_def.add_argument("--json", action="store_true")
-        lsp_def.set_defaults(func=DebugHandler.handle_lsp_definition)
-        
-        # debug lsp references
-        lsp_refs = lsp_subparsers.add_parser("references", help="Get references")
-        lsp_refs.add_argument("location", type=str, help="file:line:col")
-        lsp_refs.add_argument("--workspace", "-w", type=str, default=".")
-        lsp_refs.add_argument("--json", action="store_true")
-        lsp_refs.set_defaults(func=DebugHandler.handle_lsp_references)
-        
-        # debug lsp diagnostics
-        lsp_diag = lsp_subparsers.add_parser("diagnostics", help="Get diagnostics")
-        lsp_diag.add_argument("file", type=str, nargs="?", help="File path (optional)")
-        lsp_diag.add_argument("--all", action="store_true", help="Get all diagnostics")
-        lsp_diag.add_argument("--workspace", "-w", type=str, default=".")
-        lsp_diag.add_argument("--json", action="store_true")
-        lsp_diag.set_defaults(func=DebugHandler.handle_lsp_diagnostics)
-        
-        # debug acp
-        acp_parser = debug_subparsers.add_parser(
-            "acp",
-            help="Direct ACP probes",
-            description="Probe ACP server directly"
-        )
-        acp_subparsers = acp_parser.add_subparsers(dest="acp_command", help="ACP subcommands")
-        
-        # debug acp status
-        acp_status = acp_subparsers.add_parser("status", help="Show ACP status")
-        acp_status.add_argument("--workspace", "-w", type=str, default=".")
-        acp_status.add_argument("--json", action="store_true")
-        acp_status.set_defaults(func=DebugHandler.handle_acp_status)
-        
-        # debug acp plan
-        acp_plan = acp_subparsers.add_parser("plan", help="Create action plan")
-        acp_plan.add_argument("-p", "--prompt", type=str, required=True)
-        acp_plan.add_argument("--workspace", "-w", type=str, default=".")
-        acp_plan.add_argument("--json", action="store_true")
-        acp_plan.set_defaults(func=DebugHandler.handle_acp_plan)
-        
-        # debug acp apply
-        acp_apply = acp_subparsers.add_parser("apply", help="Apply action plan")
-        acp_apply.add_argument("-p", "--prompt", type=str, required=True)
-        acp_apply.add_argument("--approval", type=str, choices=["manual", "auto", "scoped"], default="auto")
-        acp_apply.add_argument("--workspace", "-w", type=str, default=".")
-        acp_apply.add_argument("--json", action="store_true")
-        acp_apply.set_defaults(func=DebugHandler.handle_acp_apply)
-        
-        # debug trace
-        trace_parser = debug_subparsers.add_parser(
-            "trace",
-            help="Trace record/replay/diff",
-            description="Manage trace recordings"
-        )
-        trace_subparsers = trace_parser.add_subparsers(dest="trace_command", help="Trace subcommands")
-        
-        # debug trace record
-        trace_record = trace_subparsers.add_parser("record", help="Record session trace")
-        trace_record.add_argument("-o", "--output", type=str, required=True, help="Output file")
-        trace_record.set_defaults(func=DebugHandler.handle_trace_record)
-        
-        # debug trace replay
-        trace_replay = trace_subparsers.add_parser("replay", help="Replay recorded trace")
-        trace_replay.add_argument("file", type=str, help="Trace file to replay")
-        trace_replay.add_argument("--json", action="store_true")
-        trace_replay.set_defaults(func=DebugHandler.handle_trace_replay)
-        
-        # debug trace diff
-        trace_diff = trace_subparsers.add_parser("diff", help="Compare two traces")
-        trace_diff.add_argument("file1", type=str, help="First trace file")
-        trace_diff.add_argument("file2", type=str, help="Second trace file")
-        trace_diff.add_argument("--json", action="store_true")
-        trace_diff.set_defaults(func=DebugHandler.handle_trace_diff)
+        _add_debug_commands(debug_subparsers)
     
     @staticmethod
     def handle_interactive(args: argparse.Namespace) -> int:
@@ -388,11 +222,11 @@ class DebugHandler:
     @staticmethod
     def handle_lsp_definition(args: argparse.Namespace) -> int:
         """Handle debug lsp definition command."""
-        return asyncio.run(DebugHandler._run_lsp_definition(args))
+        return asyncio.run(DebugHandler._run_lsp_locations(args, "lsp_get_definition", "definitions"))
     
     @staticmethod
-    async def _run_lsp_definition(args: argparse.Namespace) -> int:
-        """Run LSP definition query."""
+    async def _run_lsp_locations(args: argparse.Namespace, query: str, key: str) -> int:
+        """Run an LSP query about one location; ``key`` names the found places in the output."""
         from .interactive_runtime import create_runtime
         
         # Parse location
@@ -412,13 +246,13 @@ class DebugHandler:
         try:
             await runtime.start()
             
-            definitions = await runtime.lsp_get_definition(file_path, line, col)
+            found = await getattr(runtime, query)(file_path, line, col)
             result = {
                 "file": file_path,
                 "line": line,
                 "col": col,
-                "definitions": definitions,
-                "count": len(definitions) if definitions else 0,
+                key: found,
+                "count": len(found) if found else 0,
                 "lsp_used": runtime.lsp_ready
             }
             
@@ -431,45 +265,7 @@ class DebugHandler:
     @staticmethod
     def handle_lsp_references(args: argparse.Namespace) -> int:
         """Handle debug lsp references command."""
-        return asyncio.run(DebugHandler._run_lsp_references(args))
-    
-    @staticmethod
-    async def _run_lsp_references(args: argparse.Namespace) -> int:
-        """Run LSP references query."""
-        from .interactive_runtime import create_runtime
-        
-        # Parse location
-        parts = args.location.split(":")
-        if len(parts) != 3:
-            print("Error: Location must be in format file:line:col", file=sys.stderr)
-            return 1
-        
-        file_path, line, col = parts[0], int(parts[1]), int(parts[2])
-        
-        runtime = create_runtime(
-            workspace=args.workspace,
-            lsp=True,
-            acp=False
-        )
-        
-        try:
-            await runtime.start()
-            
-            references = await runtime.lsp_get_references(file_path, line, col)
-            result = {
-                "file": file_path,
-                "line": line,
-                "col": col,
-                "references": references,
-                "count": len(references) if references else 0,
-                "lsp_used": runtime.lsp_ready
-            }
-            
-            DebugHandler._output_result(result, args.json)
-            return 0
-            
-        finally:
-            await runtime.stop()
+        return asyncio.run(DebugHandler._run_lsp_locations(args, "lsp_get_references", "references"))
     
     @staticmethod
     def handle_lsp_diagnostics(args: argparse.Namespace) -> int:
@@ -689,14 +485,8 @@ def setup_debug_subparser(subparsers) -> None:
     DebugHandler.setup_subparser(subparsers)
 
 
-def run_debug_command(args: List[str]) -> int:
-    """Run debug command from CLI."""
-    parser = argparse.ArgumentParser(
-        prog="praisonai debug",
-        description="Debug and test interactive coding assistant flows"
-    )
-    subparsers = parser.add_subparsers(dest="debug_command", help="Debug subcommands")
-    
+def _add_debug_commands(subparsers) -> None:
+    """Add the interactive, lsp, acp and trace commands."""
     # debug interactive
     interactive_parser = subparsers.add_parser(
         "interactive",
@@ -801,6 +591,17 @@ def run_debug_command(args: List[str]) -> int:
     trace_diff.add_argument("file2", type=str, help="Second trace file")
     trace_diff.add_argument("--json", action="store_true")
     trace_diff.set_defaults(func=DebugHandler.handle_trace_diff)
+
+
+def run_debug_command(args: List[str]) -> int:
+    """Run debug command from CLI."""
+    parser = argparse.ArgumentParser(
+        prog="praisonai debug",
+        description="Debug and test interactive coding assistant flows"
+    )
+    subparsers = parser.add_subparsers(dest="debug_command", help="Debug subcommands")
+    
+    _add_debug_commands(subparsers)
     
     parsed = parser.parse_args(args)
     if hasattr(parsed, 'func'):

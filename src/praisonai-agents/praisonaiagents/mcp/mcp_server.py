@@ -16,13 +16,43 @@ Usage:
 """
 
 import asyncio
+import functools
 import inspect
+import sys
 from praisonaiagents._logging import get_logger
 from typing import Any, Callable, Dict, List, Optional
 
 from .mcp_utils import function_to_mcp_schema
 
 logger = get_logger(__name__)
+
+def _hide_injected_params(func: Callable) -> Callable:
+    """``func`` without its ``Injected[...]`` parameters, which no client can send.
+
+    They are filled on each call, as in an agent run.
+    """
+    from ..tools.injected import get_injected_params, inject_into_plain_callable
+
+    hidden = get_injected_params(func)
+    if not hidden:
+        return func
+
+    if inspect.iscoroutinefunction(func):
+        @functools.wraps(func)
+        async def call(**kwargs):
+            return await func(**inject_into_plain_callable(func, kwargs))
+    else:
+        @functools.wraps(func)
+        def call(**kwargs):
+            return func(**inject_into_plain_callable(func, kwargs))
+
+    # Names in postponed annotations belong to the module of ``func``.
+    signature = inspect.signature(func, eval_str=True)
+    call.__signature__ = signature.replace(
+        parameters=[p for name, p in signature.parameters.items() if name not in hidden]
+    )
+    return call
+
 
 class ToolsMCPServer:
     """MCP Server that exposes Python functions as MCP tools.
@@ -183,8 +213,20 @@ class ToolsMCPServer:
         mcp = FastMCP(self.name)
         
         # Register each tool with FastMCP
+        refused = []
         for func in self.tools:
-            self._register_tool_with_fastmcp(mcp, func)
+            try:
+                self._register_tool_with_fastmcp(mcp, func)
+            except Exception as e:
+                # FastMCP refuses a parameter that has no JSON form. The other
+                # tools must stay reachable.
+                refused.append(e)
+                logger.warning(
+                    "Tool %r is not offered over MCP: %s",
+                    getattr(func, "__name__", func), e,
+                )
+        if refused and len(refused) == len(self.tools):
+            raise ValueError(f"MCP server {self.name!r} has no tool to offer: {refused[0]}") from refused[0]
         
         return mcp
     
@@ -202,19 +244,9 @@ class ToolsMCPServer:
             docstring = inspect.getdoc(func)
             description = docstring.split('\n')[0] if docstring else tool_name
         
-        # Create wrapper that preserves signature
-        if asyncio.iscoroutinefunction(func):
-            @mcp.tool(name=tool_name, description=description)
-            async def tool_wrapper(**kwargs):
-                return await func(**kwargs)
-        else:
-            @mcp.tool(name=tool_name, description=description)
-            def tool_wrapper(**kwargs):
-                return func(**kwargs)
-        
-        # Copy signature for proper schema generation
-        tool_wrapper.__signature__ = inspect.signature(func)
-        tool_wrapper.__annotations__ = getattr(func, '__annotations__', {})
+        # Register the function itself: FastMCP reads the parameters from its
+        # signature at this moment, and awaits it when it is asynchronous.
+        mcp.add_tool(_hide_injected_params(func), name=tool_name, description=description, structured_output=False)
     
     def run(self, transport: str = "stdio") -> None:
         """Run the MCP server.
@@ -233,10 +265,25 @@ class ToolsMCPServer:
         """Run the MCP server using stdio transport."""
         mcp = self.get_fastmcp()
         
-        print(f"🚀 Starting MCP server '{self.name}' with stdio transport")
-        print(f"🛠️  Available tools: {', '.join(self.get_tool_names())}")
-        
-        mcp.run()
+        # stdout carries the protocol
+        print(f"🚀 Starting MCP server '{self.name}' with stdio transport", file=sys.stderr)
+        print(f"🛠️  Available tools: {', '.join(self.get_tool_names())}", file=sys.stderr)
+
+        import asyncio
+        import contextlib
+        from mcp.server.stdio import stdio_server
+
+        async def serve() -> None:
+            async with stdio_server() as (read_stream, write_stream):
+                # The transport holds the real stdout now. Whatever a tool prints
+                # goes to stderr, as stdout carries protocol messages only.
+                with contextlib.redirect_stdout(sys.stderr):
+                    server = mcp._mcp_server
+                    await server.run(
+                        read_stream, write_stream, server.create_initialization_options()
+                    )
+
+        asyncio.run(serve())
     
     def run_sse(
         self,
@@ -386,14 +433,16 @@ def launch_tools_mcp_server(
     # Load and register tools by name
     if tool_names:
         from praisonaiagents import tools as praison_tools
+        from praisonaiagents.tools.resolver import get_builtin_tool
         
         for tool_name in tool_names:
             if hasattr(praison_tools, tool_name):
-                tool_func = getattr(praison_tools, tool_name)
-                if callable(tool_func):
+                tool_func = get_builtin_tool(tool_name)
+                # register_tool() needs a name, which a tool object like clarify has not.
+                if callable(tool_func) and hasattr(tool_func, "__name__"):
                     server.register_tool(tool_func)
                 else:
-                    logger.warning(f"Tool '{tool_name}' is not callable")
+                    logger.warning(f"Tool '{tool_name}' cannot be served, it is not a function")
             else:
                 logger.warning(f"Tool '{tool_name}' not found in praisonaiagents.tools")
     

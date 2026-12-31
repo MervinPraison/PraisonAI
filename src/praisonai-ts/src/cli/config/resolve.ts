@@ -4,6 +4,8 @@
 
 import { loadConfig } from './load';
 import { loadEnvConfig } from '../runtime/env';
+import { EXIT_CODES } from '../spec/cli-spec';
+import { createError, ERROR_CODES } from '../output/errors';
 import { FullConfig, ProfileConfig, DEFAULT_CONFIG } from './schema';
 
 export interface ResolvedConfig {
@@ -14,10 +16,28 @@ export interface ResolvedConfig {
 
 export interface ResolveOptions {
   configPath?: string;
+  /** The same, as the option of a command is called. */
+  config?: string;
   profile?: string;
   model?: string;
   verbose?: boolean;
   stream?: boolean;
+}
+
+/** The profile that `--profile` names, which must exist, or else PRAISONAI_PROFILE. */
+function chooseProfile(profiles: Record<string, ProfileConfig> = {}, named: unknown, fromEnv?: string): ProfileConfig {
+  const name = named || fromEnv;
+  if (!name) return {};
+  if (typeof name === 'string' && Object.prototype.hasOwnProperty.call(profiles, name)) return profiles[name];
+  const known = Object.keys(profiles).join(', ');
+  const choice = known ? `The config file has: ${known}` : 'No config file with profiles was found';
+  if (named) {
+    const message = typeof name === 'string' ? `Unknown profile: ${name}` : '--profile needs a name';
+    throw createError(ERROR_CODES.INVALID_PROFILE, `${message}. ${choice}.`, EXIT_CODES.INVALID_ARGUMENTS);
+  }
+  // Set for every folder, and not each has a config file with this profile.
+  console.error(`[WARN] PRAISONAI_PROFILE names an unknown profile, which is not used: ${name}. ${choice}.`);
+  return {};
 }
 
 /**
@@ -30,17 +50,13 @@ export interface ResolveOptions {
  */
 export function resolveConfig(options: ResolveOptions = {}): ResolvedConfig {
   // Load base config from files
-  const fileConfig = loadConfig({ configPath: options.configPath });
+  const fileConfig = loadConfig({ configPath: options.configPath ?? options.config });
   
   // Load env config
   const envConfig = loadEnvConfig();
   
   // Get profile config if specified
-  let profileConfig: ProfileConfig = {};
-  const profileName = options.profile || envConfig.profile;
-  if (profileName && fileConfig.profiles?.[profileName]) {
-    profileConfig = fileConfig.profiles[profileName];
-  }
+  const profileConfig = chooseProfile(fileConfig.profiles, options.profile, envConfig.profile);
   
   // Resolve with precedence
   const resolved: ResolvedConfig = {

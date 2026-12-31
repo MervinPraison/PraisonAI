@@ -6,7 +6,7 @@ with fail-fast validation, aggregated errors, and cross-reference checking.
 """
 
 from enum import Enum
-from typing import Optional, Dict, List, Any, Union
+from typing import Optional, Dict, List, Any, Literal, Union
 from pydantic import BaseModel, Field, field_validator, model_validator
 import re
 
@@ -119,8 +119,10 @@ class AgentConfig(BaseModel):
     planning_tools: Optional[List[str]] = Field(default=None, description="Planning tools")
     planning: Optional[bool] = Field(default=False, description="Enable planning mode")
     autonomy: Optional[int] = Field(default=0, ge=0, le=10, description="Autonomy level (0-10)")
-    guardrails: Optional[List[str]] = Field(default=None, description="Guardrails to apply")
+    guardrails: Optional[Union[Literal[False], str, List[str]]] = Field(default=None, description="What the agent's answer must meet, in plain text (false: no check)")
+    guardrail: Optional[Union[Literal[False], str, List[str]]] = Field(default=None, description="Alias for guardrails, which wins if both are set")
     approval: Optional[Union[bool, Dict[str, Any], ApprovalConfig]] = Field(default=None, description="Approval configuration")
+    permissions: Optional[Dict[str, Any]] = Field(default=None, description="Permission rules for this agent (pattern -> allow, deny or ask)")
     skills: Optional[List[str]] = Field(default=None, description="Skills the agent has")
     reflection: Optional[bool] = Field(default=False, description="Enable reflection")
     handoff: Optional[Union[Dict[str, Any], HandoffConfig]] = Field(default=None, description="Handoff configuration")
@@ -255,6 +257,8 @@ class TaskConfig(BaseModel):
     output_file: Optional[str] = Field(default=None, description="Output file path")
     async_execution: Optional[bool] = Field(default=False, description="Execute asynchronously")
     condition: Optional[str] = Field(default=None, description="Condition for task execution")
+    guardrails: Optional[Union[Literal[False], str]] = Field(default=None, description="What the task's output must meet, in plain text (false: no check)")
+    guardrail: Optional[Union[Literal[False], str]] = Field(default=None, description="Alias for guardrails, which wins if both are set")
     
     @field_validator('agent')
     @classmethod
@@ -395,6 +399,9 @@ class YAMLConfig(BaseModel):
     # Tools
     tools: Optional[List[str]] = Field(default=None, description="Global tools")
     toolsets: Optional[List[str]] = Field(default=None, description="Global toolsets")
+    
+    # Permission rules
+    permissions: Optional[Dict[str, Any]] = Field(default=None, description="Permission rules for every agent (pattern -> allow, deny or ask)")
     
     # Global config
     config: Optional[GlobalConfig] = Field(default=None, description="Global configuration")

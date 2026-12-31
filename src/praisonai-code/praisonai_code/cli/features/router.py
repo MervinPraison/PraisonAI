@@ -7,11 +7,11 @@ Usage: praisonai "Complex task" --router
 Supports custom model configuration from agents.yaml/workflow.yaml:
 
 models:
-  gpt-4o-mini:
+  gpt-6-luna:
     provider: openai
     complexity: [simple, moderate]
-    cost_per_1k: 0.00075
-    capabilities: [text, function-calling]
+    cost_per_1k: 0.0003
+    capabilities: [text, vision, function-calling]
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -40,6 +40,8 @@ class ModelProfile:
     supports_tools: bool = True
     supports_streaming: bool = True
     strengths: Optional[List[str]] = None
+    # False keeps a retiring model known (cost, profile) but never auto-selected.
+    auto_select: bool = True
 
 
 class RouterHandler(FlagHandler):
@@ -56,20 +58,38 @@ class RouterHandler(FlagHandler):
     # Default model tiers for routing (used when no custom models configured)
     # Note: Use full model names for API compatibility
     DEFAULT_MODEL_TIERS = {
-        'simple': ['gpt-4o-mini', 'anthropic/claude-haiku-4-5-20251001', 'gemini/gemini-3.5-flash-lite'],
-        'medium': ['gpt-4o', 'anthropic/claude-sonnet-5-5', 'gemini/gemini-3.8-flash'],
+        'simple': ['gpt-6-luna', 'anthropic/claude-haiku-4-5-20251001', 'gemini/gemini-3.5-flash-lite'],
+        'medium': ['gpt-6-luna', 'anthropic/claude-sonnet-5-5', 'gemini/gemini-3.8-flash'],
         'complex': ['gpt-6.2-sol', 'anthropic/claude-opus-5-5', 'gpt-6.1-terra'],
     }
     
     # Default model profiles
     DEFAULT_MODELS: List[ModelProfile] = [
         ModelProfile(
+            name="gpt-6-luna",
+            provider="openai",
+            complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
+            cost_per_1k_tokens=0.0003,  # Average of $0.10 input, $0.50 output per 1M
+            capabilities=["text", "vision", "function-calling"],
+            context_window=1050000
+        ),
+        ModelProfile(
+            name="gpt-6.2-sol",
+            provider="openai",
+            complexity_range=(TaskComplexity.COMPLEX, TaskComplexity.VERY_COMPLEX),
+            cost_per_1k_tokens=0.006,  # Average of $2 input, $10 output per 1M
+            capabilities=["text", "vision", "function-calling"],
+            context_window=1050000
+        ),
+        # OpenAI retires gpt-4o and gpt-4o-mini on Jan 14, 2027
+        ModelProfile(
             name="gpt-4o-mini",
             provider="openai",
             complexity_range=(TaskComplexity.SIMPLE, TaskComplexity.MODERATE),
             cost_per_1k_tokens=0.00075,
             capabilities=["text", "function-calling"],
-            context_window=128000
+            context_window=128000,
+            auto_select=False
         ),
         ModelProfile(
             name="gpt-4o",
@@ -77,7 +97,8 @@ class RouterHandler(FlagHandler):
             complexity_range=(TaskComplexity.MODERATE, TaskComplexity.COMPLEX),
             cost_per_1k_tokens=0.0075,
             capabilities=["text", "vision", "function-calling"],
-            context_window=128000
+            context_window=128000,
+            auto_select=False
         ),
         ModelProfile(
             name="anthropic/claude-haiku-4-5-20251001",
@@ -222,7 +243,7 @@ class RouterHandler(FlagHandler):
             if filtered:
                 models = filtered
         
-        selected = models[0] if models else 'gpt-4o-mini'
+        selected = models[0] if models else 'gpt-6-luna'
         
         self.print_status(f"🎯 Task complexity: {complexity}", "info")
         self.print_status(f"🤖 Selected model: {selected}", "success")
@@ -247,12 +268,14 @@ class RouterHandler(FlagHandler):
         # Get all models that support this complexity level
         candidates = []
         for name, profile in self._custom_models.items():
+            if not profile.auto_select:
+                continue
             min_c, max_c = profile.complexity_range
             if min_c.value <= task_complexity.value <= max_c.value:
                 candidates.append(profile)
         
         if not candidates:
-            return 'gpt-4o-mini'
+            return 'gpt-6-luna'
         
         # Filter by provider if specified
         if preferred_provider:
@@ -269,7 +292,7 @@ class RouterHandler(FlagHandler):
         # Sort by cost (cheapest first)
         candidates.sort(key=lambda m: m.cost_per_1k_tokens)
         
-        return candidates[0].name if candidates else 'gpt-4o-mini'
+        return candidates[0].name if candidates else 'gpt-6-luna'
     
     def apply_to_agent_config(self, config: Dict[str, Any], flag_value: Any) -> Dict[str, Any]:
         """
@@ -311,7 +334,7 @@ class RouterHandler(FlagHandler):
             Selected model name
         """
         if not prompt:
-            return 'gpt-4o-mini'  # Default
+            return 'gpt-6-luna'  # Default
         
         return self.select_model(prompt, provider)
     
@@ -389,6 +412,8 @@ class RouterHandler(FlagHandler):
         }
         
         for name, profile in self._custom_models.items():
+            if not profile.auto_select:
+                continue
             min_c, max_c = profile.complexity_range
             
             if min_c.value <= TaskComplexity.SIMPLE.value <= max_c.value:

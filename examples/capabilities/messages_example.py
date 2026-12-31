@@ -10,8 +10,12 @@ from praisonai.capabilities import messages_create, count_tokens
 print("=== Messages Create ===")
 result = messages_create(
     messages=[{"role": "user", "content": "What is the meaning of life? Answer briefly."}],
-    model="gpt-4o-mini",  # Works with any model via LiteLLM
-    max_tokens=100,
+    model="openai/gpt-6-luna",  # Works with any model via LiteLLM
+    max_tokens=None,
+    max_completion_tokens=100,
+    # gpt-6-luna reasons by default, and hidden reasoning counts towards the limit
+    reasoning_effort="none",
+    allowed_openai_params=["reasoning_effort"],
     system="You are a philosophical assistant."
 )
 print(f"Message ID: {result.id}")
@@ -28,6 +32,6 @@ result = count_tokens(
         {"role": "system", "content": "You are a helpful assistant."},
         {"role": "user", "content": "Hello, how are you today?"}
     ],
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 print(f"Token count: {result.input_tokens}")

@@ -1,9 +1,15 @@
 """Regression tests for MCP.shutdown() joining the runner thread (issue #5074)."""
 
+import os
+import signal
+import subprocess
+import sys
 import threading
 import time
 
 from unittest.mock import MagicMock
+
+import pytest
 
 
 def _dead_runner():
@@ -126,3 +132,30 @@ def test_runner_stop_defaults_join_timeout_to_operation_timeout():
 
     assert runner.queue.get_nowait() is None
     runner.join.assert_called_once_with(timeout=7)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses /bin/sh as the server")
+def test_no_server_is_left_when_the_program_exits_after_a_startup_timeout(tmp_path):
+    """A server that ignores the end of its input is stopped before the exit."""
+    pytest.importorskip("mcp")
+    pid_file = tmp_path / "pid"
+    program = f"""
+from praisonaiagents.mcp import MCP
+try:
+    MCP("/bin/sh", args=["-c", "echo $$ > '{pid_file}'; exec sleep 120"], timeout=3)
+except TimeoutError:
+    print("timed out")
+"""
+    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=100)
+    assert result.stdout.strip() == "timed out", result.stderr
+    pid = int(pid_file.read_text())
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    try:
+        assert not state or state.startswith("Z")  # a zombie has ended
+    finally:
+        if state and not state.startswith("Z"):
+            os.kill(pid, signal.SIGKILL)

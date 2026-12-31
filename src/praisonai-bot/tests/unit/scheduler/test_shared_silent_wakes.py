@@ -339,7 +339,26 @@ async def test_shared_wake_persists_the_answer_after_a_tool_call(scenario):
         message["role"] == "tool" and "latest data" in str(message["content"])
         for message in worker.requests[-1].messages
     ), worker.requests[-1].messages
-    assert_transcript(agent, ["prior question", "prior answer", job.message, "new result"])
+    # The tool call and its result are kept in front of the answer.
+    assert_transcript(
+        agent, ["prior question", "prior answer", job.message, "", '"latest data"', "new result"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_silent_wake_leaves_no_tool_call_behind(scenario):
+    def read_update() -> str:
+        """Read the current update."""
+        return "latest data"
+
+    agent, _, executor, delivered, _ = scenario(
+        [ScriptedModel.tool_call("read_update"), "NO_REPLY"], tools=[read_update],
+    )
+    result = await executor._execute_one(Job(delivery=Delivery()))
+
+    assert result.status == "succeeded"
+    assert delivered == []
+    assert_transcript(agent, ["prior question", "prior answer"])
 
 
 @pytest.mark.asyncio
@@ -700,3 +719,40 @@ async def test_cli_wake_preserves_visible_history_and_resume_state(
     assert [binding.is_resume for binding in bindings] == [False, True]
     assert delivered == ([] if wake_reply == "NO_REPLY" else [wake_reply])
     assert [message["content"] for message in agent.chat_history] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["main", "isolated"])
+@pytest.mark.parametrize("reason", ["timeout", "cancelled", None])
+async def test_a_job_whose_turn_was_cut_has_failed(scenario, monkeypatch, target, reason):
+    """LiteLLM replies with a notice when a limit or a cancel ends a turn; the native route raises."""
+    from praisonaiagents.agent.tool_execution import _active_turn_cancel
+
+    agent, _, executor, delivered, runner = scenario([])
+    notice = f"Task interrupted: {reason or 'timeout'}"
+
+    def respond(self, *args, **kwargs):
+        if reason:  # else the model's own answer reads like the notice
+            _active_turn_cancel.get()[2]["notice"] = notice
+        return notice
+
+    monkeypatch.setattr(Agent, "_custom_llm_get_response", respond)
+    result = await executor._execute_one(Job(delivery=Delivery(), session_target=target))
+
+    if reason is None:
+        assert (result.status, delivered) == ("succeeded", [notice])
+        return
+    assert (result.status, result.error, delivered) == ("failed", notice, [])
+    assert runner.mark_run.call_args.kwargs["status"] == "failed"
+    if target == "main":  # and the shared conversation does not keep the notice
+        assert_transcript(agent, ["prior question", "prior answer"])
+
+
+@pytest.mark.asyncio
+async def test_an_older_core_without_the_turn_record_still_runs_jobs(scenario, monkeypatch):
+    from praisonaiagents.agent import chat_mixin
+
+    _, _, executor, delivered, _ = scenario(["update"])
+    monkeypatch.delattr(chat_mixin, "record_turns")
+    assert (await executor._execute_one(Job(delivery=Delivery(), session_target="isolated"))).status == "succeeded"
+    assert delivered == ["update"]

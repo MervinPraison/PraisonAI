@@ -33,7 +33,7 @@ def _resolve_model(model: Optional[str], config: Any) -> Dict[str, Optional[str]
         return {"value": configured, "source": "config:agent.model"}
     from .model_resolver import explain_default_model
 
-    value, source = explain_default_model()
+    value, source = explain_default_model(use_recent=False)
     return {"value": value, "source": source}
 
 
@@ -48,6 +48,7 @@ def resolve_effective_config(
     deny: Optional[List[str]] = None,
     permissions: Optional[str] = None,
     permission_default: Optional[str] = None,
+    mcp: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Return the effective configuration a ``run`` with these options would use.
 
@@ -69,7 +70,7 @@ def resolve_effective_config(
         "model": _resolve_model(model, config),
         "tools": _requested_tools(tools, toolset),
         "permissions": {"mode": approval or "default", "rules": rules or {}},
-        "mcp_servers": [server.get("name") for server in servers],
+        "mcp_servers": [server.get("name") for server in servers] + (["--mcp"] if mcp else []),
         "session": {"mode": "new", "id": None},
         "config_sources": list(getattr(config, "sources", None) or []),
         "paths": {

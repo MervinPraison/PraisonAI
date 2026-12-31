@@ -6,8 +6,8 @@ import { AutoAgents, createAutoAgents } from '../../auto';
 import { resolveConfig } from '../config/resolve';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { COMMANDS, EXIT_CODES } from '../spec/cli-spec';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
 
 export interface AutoOptions {
   model?: string;
@@ -33,6 +33,13 @@ export async function execute(args: string[], options: AutoOptions): Promise<voi
     process.exit(EXIT_CODES.INVALID_ARGUMENTS);
   }
 
+  const patterns = COMMANDS.auto.flags?.find(({ name }) => name === 'pattern')?.enum ?? [];
+  if (options.pattern !== undefined && !patterns.includes(options.pattern)) {
+    const given = typeof options.pattern === 'string' ? `Unknown pattern: ${options.pattern}` : '--pattern needs a value';
+    await exitWithError(outputFormat, `${given}. Use one of: ${patterns.join(', ')}`,
+      { code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
+  }
+
   const startTime = Date.now();
 
   try {
@@ -43,7 +50,8 @@ export async function execute(args: string[], options: AutoOptions): Promise<voi
     const autoAgents = createAutoAgents({
       llm: config.model,
       pattern: options.pattern as any,
-      verbose: options.verbose
+      ...(options.agents !== undefined && { maxAgents: Number(options.agents) }),
+      verbose: options.verbose && outputFormat !== 'json'
     });
 
     const result = await autoAgents.generate(topic);

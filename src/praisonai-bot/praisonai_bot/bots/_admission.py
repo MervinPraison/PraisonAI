@@ -88,6 +88,11 @@ class _RssSampler:
                 return proc.memory_info().rss / (1024.0 * 1024.0)
             except Exception:  # pragma: no cover — defensive
                 self._psutil_proc = None
+        try:  # Linux: the memory in use now. The peak below never goes down again.
+            with open("/proc/self/statm", encoding="ascii") as statm:
+                return int(statm.read().split()[1]) * resource.getpagesize() / (1024.0 * 1024.0)
+        except (OSError, ValueError, IndexError, AttributeError):
+            pass
         if resource is None:  # Windows / no stdlib ``resource`` and no psutil.
             return None
         try:
@@ -116,6 +121,9 @@ class AdmissionRejected(Exception):
         super().__init__(message)
         self.message = message
         self.retry_after = retry_after
+
+
+PAUSED_MESSAGE = "The operator has paused new work here. Please try again later."
 
 
 class _TurnSlot:
@@ -257,8 +265,12 @@ class AdmissionGate:
         resource_policy: Optional[object] = None,
         resource_sampler: Optional[object] = None,
         rate_limit_policy: Optional[object] = None,
+        estop: Optional[object] = None,
     ):
         self._policy = policy
+        # The operator's pause (a core ``EmergencyStopProtocol``): while it is
+        # engaged no turn starts, and running turns finish.
+        self._estop = estop
         # Issue #6215: optional per-identity request-rate ceiling (a core
         # ``RateLimitPolicyProtocol``, e.g. ``SlidingWindowRateLimitPolicy``)
         # checked before a turn is admitted, keyed by the caller's rate key
@@ -338,7 +350,14 @@ class AdmissionGate:
         """
         if self._policy is not None and self._max > 0:
             return True
-        return self._resource_enabled or self._rate_limit_enabled
+        return (
+            self._resource_enabled or self._rate_limit_enabled or self._estop is not None
+        )
+
+    def _refuse_if_paused(self) -> None:
+        if self._estop is not None and self._estop.is_engaged():
+            self.rejected += 1
+            raise AdmissionRejected(PAUSED_MESSAGE)
 
     @property
     def in_flight(self) -> int:
@@ -408,6 +427,7 @@ class AdmissionGate:
             yield
             return
 
+        self._refuse_if_paused()
         await self._check_rate_limit(rate_key or session_id)
 
         # Issue #5168: the scope key is the caller-supplied session_id (the
@@ -497,6 +517,15 @@ class AdmissionGate:
                 if scope:
                     self._dec_scope(self._scope_queued, scope)
 
+        if waited:  # a pause, or memory over the limit, may have come while queued
+            try:
+                self._refuse_if_paused()
+                if self._resource_decide() is AdmissionDecision.REJECT:
+                    self.rejected += 1
+                    raise AdmissionRejected()
+            except AdmissionRejected:
+                self._release(sem)
+                raise
         self._take_slot(scope)
         self.admitted += 1
         # Issue #5912: lend the slot back while the turn is parked on a human
@@ -528,7 +557,7 @@ class AdmissionGate:
         identity = session_id or "-"
         try:
             if isinstance(pol, SharedRateLimitPolicy):
-                # A SQLite transaction may wait for another process to release its lock.
+                # The store call blocks: a SQLite lock wait or a Redis round trip.
                 decision = await asyncio.to_thread(pol.check, identity=identity, scope="ingress", now=now)
             else:
                 decision = pol.check(identity=identity, scope="ingress", now=now)
@@ -704,14 +733,14 @@ _RATE_PRUNE_INTERVAL = 5.0
 
 
 class SharedRateLimitPolicy:
-    """Per-identity request budget shared by workers on one host (#7061).
+    """Per-identity request budget shared by gateway processes (#7061).
 
-    Implements core's ``RateLimitPolicyProtocol`` over a shared
-    :class:`~praisonai_bot.bots._delivery_control_store.DeliveryControlStore`,
-    so ``per_user_per_minute`` is one budget per user across all workers that
-    point at the same SQLite file instead of one budget per process. The
-    caller's ``now`` (a per-process monotonic clock) is ignored in favour of
-    wall-clock time, which all processes agree on.
+    Implements core's ``RateLimitPolicyProtocol`` over a store from
+    :func:`build_admission_store`, so ``per_user_per_minute`` is one budget per
+    user across all workers on the same SQLite file, or all replicas on the
+    same Redis, instead of one budget per process. The caller's ``now`` (a
+    per-process monotonic clock) is ignored: the SQLite store gets wall-clock
+    time and the Redis store uses the TTL of its keys.
     """
 
     def __init__(
@@ -750,13 +779,16 @@ def build_admission_store(admission_cfg: object) -> Optional[object]:
     (or the shorthand ``{store: "<path>"}``) returns a
     :class:`DeliveryControlStore` on that file; use the same local file for workers
     on one host. SQLite WAL does not support multi-host network filesystems.
+    ``{store: {backend: redis, url: "redis://..."}}`` returns a
+    :class:`RedisAdmissionStore` for replicas on different hosts. Redis is not
+    contacted here, and its errors leave out the URL: it can hold a password.
     A failed store check rejects the turn until storage recovers.
     """
     if admission_cfg is None:
         return None
     if not isinstance(admission_cfg, dict):
         raise ValueError(
-            f"gateway.admission must be a mapping, got {admission_cfg!r}"
+            f"gateway.admission must be a mapping, got {type(admission_cfg).__name__}"
         )
     unknown = set(admission_cfg) - {"store"}
     if unknown:
@@ -768,17 +800,49 @@ def build_admission_store(admission_cfg: object) -> Optional[object]:
         store_cfg = {"backend": "sqlite", "path": store_cfg}
     if not isinstance(store_cfg, dict):
         raise ValueError(
-            f"gateway.admission.store must be a mapping or path, got {store_cfg!r}"
+            "gateway.admission.store must be a mapping or path, "
+            f"got {type(store_cfg).__name__}"
         )
     backend = str(store_cfg.get("backend", "sqlite")).lower()
+    if backend == "redis":
+        url = store_cfg.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("gateway.admission.store.url is required for redis")
+        try:
+            import redis
+        except ImportError:
+            raise ValueError(
+                "gateway.admission.store with backend redis needs the redis package. "
+                'Install with: pip install "praisonai-bot[gateway]"'
+            ) from None
+        try:
+            client = redis.Redis.from_url(
+                url.strip(),
+                decode_responses=True,
+                socket_timeout=0.5,
+                socket_connect_timeout=0.5,
+            )
+        except Exception:
+            # The parser's own message can quote the password, so it is dropped.
+            raise ValueError(
+                "gateway.admission.store.url is not a valid Redis URL"
+            ) from None
+        from ._redis_admission_store import RedisAdmissionStore
+
+        return RedisAdmissionStore(client)
     if backend != "sqlite":
         raise ValueError(
-            f"gateway.admission.store.backend {backend!r} is not supported; "
-            "use 'sqlite' with a path on local storage shared by workers on one host"
+            "gateway.admission.store.backend is not supported; use 'sqlite' with a "
+            "path on local storage shared by workers on one host, or 'redis' with a url for replicas on different hosts"
         )
     path = store_cfg.get("path")
     if not isinstance(path, str) or not path.strip():
         raise ValueError("gateway.admission.store.path is required for sqlite")
+    if path.strip().lower().startswith(("redis://", "rediss://")):
+        # SQLite would create a folder named after the password.
+        raise ValueError(
+            "gateway.admission.store: a Redis URL needs {backend: redis, url: ...}"
+        )
     from sqlite3 import Error as SQLiteError
 
     from ._delivery_control_store import DeliveryControlStore
@@ -799,8 +863,8 @@ def build_rate_limit_policy(
     silently disables the budget the operator asked for.
 
     With a shared ``store`` (see :func:`build_admission_store`) the budget is
-    enforced across every replica using that store (#7061); without one it is
-    the in-process ``SlidingWindowRateLimitPolicy`` as before.
+    enforced across every worker or replica using that SQLite file or Redis
+    (#7061); without one it is the in-process ``SlidingWindowRateLimitPolicy`` as before.
     """
     value = per_user_per_minute
     if value is None:
@@ -843,6 +907,7 @@ def build_admission_gate(
     max_concurrent_runs_per_scope: int = 0,
     per_user_per_minute: int = 0,
     admission_store: Optional[object] = None,
+    estop: Optional[object] = None,
 ) -> Optional[AdmissionGate]:
     """Construct an :class:`AdmissionGate` from config, or return ``None``.
 
@@ -865,7 +930,10 @@ def build_admission_gate(
     start per minute; ``0`` (the default) leaves ingress unlimited. Over the cap
     the turn is refused with a ``retry_after`` hint before any work starts.
     ``admission_store`` (Issue #7061, from :func:`build_admission_store`) makes
-    that budget shared across local workers; ``None`` keeps it in-process.
+    that budget shared across workers or replicas; ``None`` keeps it in-process.
+
+    ``estop`` is the operator's pause (``gateway.control``): while it is engaged
+    the gate refuses every new turn.
     """
     # Raises ValueError on a negative / non-integer value (fail fast).
     rate_limit_policy = build_rate_limit_policy(
@@ -884,11 +952,12 @@ def build_admission_gate(
         if no_ceiling:
             # No concurrency ceiling: build a resource-only gate when a
             # resource policy is supplied, else no gate (legacy behaviour).
-            if resource_policy is not None or rate_limit_policy is not None:
+            if any(p is not None for p in (resource_policy, rate_limit_policy, estop)):
                 return AdmissionGate(
                     None,
                     resource_policy=resource_policy,
                     rate_limit_policy=rate_limit_policy,
+                    estop=estop,
                 )
             return None
         try:
@@ -902,5 +971,6 @@ def build_admission_gate(
             max_concurrent_runs_per_scope=max_concurrent_runs_per_scope,
         )
     return AdmissionGate(
-        policy, resource_policy=resource_policy, rate_limit_policy=rate_limit_policy
+        policy, resource_policy=resource_policy, rate_limit_policy=rate_limit_policy,
+        estop=estop,
     )

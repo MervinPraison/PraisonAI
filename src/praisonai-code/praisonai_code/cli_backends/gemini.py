@@ -7,9 +7,11 @@ import copy
 import logging
 import os
 import subprocess
-from typing import AsyncIterator, List, Optional
+from typing import AsyncIterator, List, Optional, Tuple
 
 from ._errors import called_process_error_message
+from ._process import communicate
+from ._sessions import ToolSessions, json_objects, reported_error, with_option
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,7 @@ class GeminiBackend:
                 auto-approve every tool call and skip folder trust
         """
         self.config = copy.deepcopy(config if config is not None else DEFAULT_CONFIG)
+        self._sessions = ToolSessions()
 
         # Bypass requires both the explicit flag and the env opt-in
         if unsafe and os.getenv("PRAISONAI_GEMINI_BYPASS_PERMISSIONS") == "1":
@@ -78,7 +81,7 @@ class GeminiBackend:
         try:
             content = await self._execute_subprocess(cmd, cwd=kwargs.get("cwd"))
             return CliBackendResult(
-                content=content.strip(),
+                content=self._sessions.remember(session, self._read_reply(content)),
                 session_id=session.session_id if session else None,
                 metadata={"command": cmd},
             )
@@ -111,20 +114,30 @@ class GeminiBackend:
         system_prompt: Optional[str] = None,
         **kwargs,
     ) -> List[str]:
-        cmd = [self.config.command, *self.config.args]
+        # Only the JSON output names the session.
+        cmd = [self.config.command, *with_option(self.config.args, "--output-format", "json")]
 
         model = kwargs.get("model")
         if model:
             cmd.extend(["-m", str(model)])
 
-        if session and session.session_id and getattr(session, "is_resume", False):
-            cmd.extend(["--resume", session.session_id])
+        tool_id = self._sessions.to_resume(session)
+        if tool_id:
+            cmd.extend(["--resume", tool_id])
 
         if system_prompt:
             prompt = f"{system_prompt}\n\n{prompt}"
 
         cmd.extend(["-p", prompt])
         return cmd
+
+    @staticmethod
+    def _read_reply(output: str) -> Tuple[str, Optional[str]]:
+        """The answer and the session id of a JSON reply."""
+        for reply in json_objects(output):
+            if "response" in reply or "session_id" in reply:
+                return reply.get("response") or "", reply.get("session_id")
+        return output, None  # not the JSON reply: plain text
 
     async def _execute_subprocess(self, cmd: List[str], cwd: Optional[str] = None) -> str:
         process = await asyncio.create_subprocess_exec(
@@ -133,19 +146,16 @@ class GeminiBackend:
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd or os.getcwd(),
             env=self._get_env(),
+            start_new_session=True,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(),
-                timeout=self.config.timeout_ms / 1000,
-            )
+            stdout, stderr = await communicate(process, timeout=self.config.timeout_ms / 1000)
         except asyncio.TimeoutError as exc:
-            process.kill()
-            await process.wait()
             raise TimeoutError(f"Gemini CLI timed out after {self.config.timeout_ms}ms") from exc
 
         if process.returncode != 0:
-            error_msg = stderr.decode() if stderr else f"Exit code {process.returncode}"
+            error_msg = reported_error(stdout.decode()) or (
+                stderr.decode() if stderr else f"Exit code {process.returncode}")
             raise subprocess.CalledProcessError(process.returncode, cmd, stderr=error_msg)
 
         return stdout.decode()

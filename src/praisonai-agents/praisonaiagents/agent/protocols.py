@@ -10,11 +10,11 @@ This enables:
 These protocols are lightweight and have zero performance impact.
 """
 from typing import Protocol, runtime_checkable, Optional, Any, AsyncIterator, Callable, Dict, List
-from enum import Enum
+from enum import IntEnum
 from dataclasses import dataclass
 
 
-class SteeringPriority(Enum):
+class SteeringPriority(IntEnum):
     """Priority levels for steering messages."""
     LOW = 1
     NORMAL = 5
@@ -553,17 +553,19 @@ class AgentSteeringProtocol(Protocol):
     allowing real-time message injection during execution.
     """
     
-    def steer(self, message: str, priority: int = 5) -> str:
+    def steer(self, message: str, priority: int = 5, *, source: Optional[str] = None) -> str:
         """
         Send a steering message to the agent during execution.
-        
+
         This can be called while the agent is running to provide
         real-time guidance or course corrections.
-        
+
         Args:
             message: The steering message
             priority: Message priority (higher = more urgent)
-            
+            source: Name of the outside system the message comes from, if it
+                is external data instead of user guidance
+
         Returns:
             Message ID for tracking
         """

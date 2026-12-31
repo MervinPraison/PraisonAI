@@ -109,8 +109,8 @@ describe('Cost Tracker', () => {
     const tracker = createCostTracker();
     const cost = tracker.calculateCost('gpt-4o', 1000, 1000);
     
-    // gpt-4o: input $0.005/1k, output $0.015/1k
-    const expected = (1000 / 1000) * 0.005 + (1000 / 1000) * 0.015;
+    // gpt-4o: input $0.0025/1k, output $0.01/1k
+    const expected = (1000 / 1000) * 0.0025 + (1000 / 1000) * 0.01;
     expect(cost).toBeCloseTo(expected);
   });
 
@@ -143,6 +143,13 @@ describe('Cost Tracker', () => {
     expect(formatCost(0.001234)).toBe('$0.001234');
     expect(formatCost(0.05)).toBe('$0.0500');
     expect(formatCost(1.5)).toBe('$1.50');
+  });
+
+  test.each([
+    ['gpt-6.3-astra', 48], ['openai/gpt-6-sol', 12], ['claude-fable-5-2', 48], ['claude-opus-5-6', 24], ['claude-haiku-5-5', 0.6],
+    ['gemini-4-carbon', 24], ['gpt-4o-mini-2024-07-18', 0.75], ['gpt-4.1', 10], ['claude-sonnet-4-5-20250929', 18], ['unheard-of', 3],
+  ])('%s costs $%d for a million tokens each way', (model, dollars) => {
+    expect(new CostTracker().calculateCost(model, 1e6, 1e6)).toBeCloseTo(dollars);
   });
 
   test('MODEL_PRICING has expected models', () => {

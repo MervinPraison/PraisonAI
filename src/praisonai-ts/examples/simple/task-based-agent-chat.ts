@@ -25,15 +25,12 @@ The blog post should:
 4. Include tips for meal planning and preparation
 5. End with a conclusion encouraging healthy eating habits
 
-Here are the recipes to write about:
-{previous_result}
-
 Format your response in markdown.`,
   name: "BlogAgent",
   verbose: true
 });
 
-// Create PraisonAIAgents instance with tasks
+// Create PraisonAIAgents instance with tasks. The second agent gets the recipes with its task.
 const agents = new PraisonAIAgents({
   agents: [recipeAgent, blogAgent],
   tasks: [

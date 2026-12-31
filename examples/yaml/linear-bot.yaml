@@ -16,7 +16,7 @@ agent:
     5. Create GitHub pull requests when code changes are needed
     
     Focus on being helpful, thorough, and providing clear updates.
-  llm: gpt-4o-mini
+  llm: gpt-6-luna
   tools:
     - linear_search_issues
     - linear_get_issue

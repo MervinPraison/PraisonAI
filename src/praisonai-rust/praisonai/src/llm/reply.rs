@@ -292,8 +292,13 @@ fn is_object(text: &str) -> bool {
         && serde_json::from_str::<serde_json::Map<String, Value>>(text).is_ok()
 }
 
-pub(super) fn invalid(message: impl Into<String>) -> LlmFailure {
+pub(crate) fn invalid(message: impl Into<String>) -> LlmFailure {
     LlmFailure::new(LlmErrorKind::InvalidResponse, message)
+}
+
+/// The request cannot work and is not sent.
+pub(super) fn refused(message: impl Into<String>) -> LlmFailure {
+    LlmFailure::new(LlmErrorKind::InvalidRequest, message)
 }
 
 fn first_choice(body: &Value) -> Option<&Value> {

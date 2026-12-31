@@ -39,6 +39,8 @@ def import_api_server(monkeypatch):
 
     stub.PraisonAI = _DummyPraisonAI
     monkeypatch.setitem(sys.modules, "praisonai", stub)
+    # The server marks its process as served to others; later tests must not see it.
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._approve", True)
 
     def _load(env=None):
         if env:

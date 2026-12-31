@@ -35,6 +35,20 @@ def test_rate_limit_with_retry_after_parks_past_window():
     assert hold == now + 3600 + 60
 
 
+def test_the_header_of_the_wrapped_provider_error_counts():
+    """A failed turn keeps an error of the core, with the provider's error as its cause."""
+    failed = RuntimeError("429 rate limit, try again in 2 seconds")
+    failed.__cause__ = _RateLimited(3600)
+    assert quota_hold_from_failure(failed, 1000.0, slack_seconds=60.0) == 1000.0 + 3600 + 60
+
+
+def test_the_headers_that_litellm_keeps_count():
+    failed, cause = RuntimeError("429 rate limit"), RuntimeError("429 rate limit")
+    cause.litellm_response_headers = {"retry-after": "3600"}
+    failed.__cause__, cause.__cause__ = cause, failed  # a loop must not hang either
+    assert quota_hold_from_failure(failed, 1000.0, slack_seconds=60.0) == 1000.0 + 3600 + 60
+
+
 def test_retry_after_parsed_from_message_string():
     now = 500.0
     hold = quota_hold_from_failure(

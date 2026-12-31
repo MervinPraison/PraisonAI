@@ -10,7 +10,7 @@ existing ``length_truncated`` outcome is surfaced unchanged.
 """
 
 import warnings
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 CONTINUE_PROMPT = (
     "Your previous response was cut off by the output token limit. "
@@ -62,6 +62,44 @@ class OutputContinuation:
         if not self.text:
             return text
         return self.text + (text or "")
+
+
+def is_cut(chunk_or_response: Any) -> bool:
+    """True when a chat response, or the last chunk of a stream, says that the token limit cut it."""
+    from ..agent.run_outcome import classify_finish_reason
+    choices = getattr(chunk_or_response, "choices", None)
+    return bool(choices) and classify_finish_reason(
+        getattr(choices[0], "finish_reason", None)) == "length_truncated"
+
+
+def continue_cut_stream(
+    stream: Any, messages: List[Dict[str, Any]], continuation: OutputContinuation,
+    send: Callable[[List[Dict[str, Any]]], Any], close: Callable[[Any], None],
+) -> Iterator[Any]:
+    """Yield the chunks of ``stream``, then those of its continuations while the token limit cuts the answer.
+
+    The reader sees one long stream. ``send(messages)`` opens the next one, or returns None to
+    stop. ``close(stream)`` must not raise. An answer that calls a tool is never continued.
+    """
+    messages = list(messages)
+    while True:
+        text, cut, calls_tool = [], False, False
+        try:
+            for chunk in stream:
+                if getattr(chunk, "choices", None):
+                    delta = chunk.choices[0].delta
+                    if getattr(delta, "content", None):
+                        text.append(delta.content)
+                    calls_tool = calls_tool or bool(getattr(delta, "tool_calls", None))
+                    cut = cut or is_cut(chunk)
+                yield chunk
+        finally:
+            close(stream)
+        if not continuation.take(messages, "".join(text), cut and not calls_tool):
+            return
+        stream = send(messages)
+        if stream is None:
+            return
 
 
 def is_structured(response_format: Any) -> bool:

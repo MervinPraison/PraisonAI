@@ -1,0 +1,132 @@
+## Default values for the praisonai-gateway chart.
+## Reuses the official GHCR image; no new build pipeline required.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/mervinpraison/praisonai
+  # Pin to a released tag in production (e.g. "4.6.157"). Defaults to Chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+## Command/args used to start the gateway inside the container.
+command:
+  - praisonai
+  - gateway
+  - start
+  - --host
+  - 0.0.0.0
+
+## Contents of gateway.yaml. The gateway needs it: without a config it stops at
+## start. Stored in a ConfigMap, so refer to secrets as ${NAME} and pass them
+## through `env`. Example:
+##   config:
+##     agents:
+##       assistant: { instructions: "You are a helpful assistant." }
+##     channels:
+##       telegram: { token: "${TELEGRAM_BOT_TOKEN}" }
+##     gateway:
+##       allowed_origins: ["https://agents.example.com"]
+config: {}
+
+## Keep the gateway's state (sessions, message journal, outbound queue, pairings)
+## on a PersistentVolumeClaim, so a replacement pod continues the conversations.
+## One state folder belongs to one gateway process: the chart refuses to render
+## this together with replicaCount above 1 or autoscaling.
+persistence:
+  enabled: false
+  ## Use a claim you created yourself. Empty: the chart creates
+  ## "<fullname>-state", which `helm uninstall` leaves in place.
+  existingClaim: ""
+  ## Empty: the default StorageClass of the cluster.
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+  ## ~/.praisonai of the user in the container. The official image runs as root;
+  ## for another user change this and set podSecurityContext.fsGroup.
+  mountPath: /root/.praisonai
+
+## Seconds Kubernetes waits before it kills a stopping pod. null: 30, or
+## config.gateway.drain_timeout plus 15 if that is more. Set it yourself when the
+## drain timeout is a ${NAME} or a --drain-timeout in `command`, which the chart
+## cannot read.
+terminationGracePeriodSeconds: null
+
+## Gateway authentication (GATEWAY_AUTH_TOKEN).
+## For security the chart refuses to render when auth is enabled with ingress
+## exposed but no token/secret is provided.
+auth:
+  enabled: true
+  ## Preferred: reference an existing Kubernetes Secret you created out-of-band.
+  ##   kubectl create secret generic praisonai-gateway-auth \
+  ##     --from-literal=GATEWAY_AUTH_TOKEN="$(openssl rand -hex 16)"
+  existingSecret: ""
+  secretKey: GATEWAY_AUTH_TOKEN
+  ## Alternatively pass a token inline (NOT recommended for GitOps). If set and
+  ## existingSecret is empty, the chart creates a Secret for you.
+  token: ""
+
+## Extra environment variables (e.g. OPENAI_API_KEY). Prefer valueFrom secretKeyRef.
+## Example:
+##   env:
+##     - name: OPENAI_API_KEY
+##       valueFrom:
+##         secretKeyRef:
+##           name: praisonai-llm
+##           key: OPENAI_API_KEY
+env: []
+
+service:
+  type: ClusterIP
+  port: 8765
+
+ingress:
+  enabled: false
+  className: nginx
+  ## WebSocket-friendly annotations for NGINX ingress. Adjust for Traefik/others.
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  hosts:
+    - host: agents.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+## Kubernetes liveness/readiness probes hit the gateway /health endpoint.
+probes:
+  enabled: true
+  path: /health
+
+resources: {}
+  # limits:
+  #   cpu: 500m
+  #   memory: 512Mi
+  # requests:
+  #   cpu: 250m
+  #   memory: 256Mi
+
+## Optional Horizontal Pod Autoscaler. NOTE: before scaling beyond 1 replica set
+## config.gateway.turn_lock ({ backend: redis, url: "${REDIS_URL}" }) so two pods
+## never run one session at the same time, and enable sticky sessions. Sessions
+## are kept on each pod, so a pod that stops loses its own WebSocket sessions.
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 3
+  targetCPUUtilizationPercentage: 80
+
+serviceAccount:
+  create: true
+  name: ""
+
+podAnnotations: {}
+podSecurityContext: {}
+securityContext: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

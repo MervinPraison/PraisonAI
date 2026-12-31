@@ -167,6 +167,18 @@ def test_approval_config_fields_are_copied():
     assert a._permission_manager is None
 
 
+@pytest.mark.parametrize("make", [lambda **kw: ApprovalConfig(**kw), dict])
+@pytest.mark.parametrize("value, mode", [
+    ("bypass", PermissionMode.BYPASS), ("yolo", PermissionMode.BYPASS),
+    ("bypass_permissions", PermissionMode.BYPASS), ("PLAN", PermissionMode.PLAN),
+    ("dont-ask", PermissionMode.DONT_ASK), ("unknown", None), (None, None),
+])
+def test_permission_mode_field_takes_the_same_names_as_approval(make, value, mode):
+    a = _agent(approval=make(permission_mode=value))
+    assert a._permission_mode is mode
+    assert a._is_bypass_mode() is (mode is PermissionMode.BYPASS)
+
+
 def test_dict_is_read_as_approval_config():
     b = object()
     a = _agent(approval={"backend": b, "all_tools": True, "timeout": 5})
@@ -247,25 +259,40 @@ def test_permissions_dict_builds_a_manager_for_this_agent(tmp_path):
     assert [(r.pattern, r.action) for r in mgr.get_rules()] == [("lookup", PermissionAction.DENY)]
 
 
-def test_permissions_list_keeps_only_rule_objects():
+def test_permissions_list_takes_only_rule_objects():
     rule = PermissionRule(pattern="lookup", action=PermissionAction.DENY)
-    mgr = _agent(approval={"permissions": [rule, "junk"]})._permission_manager
-    assert mgr.get_rules() == [rule]
+    assert _agent(approval={"permissions": [rule]})._permission_manager.get_rules() == [rule]
+    with pytest.raises(ValueError, match="must hold PermissionRule objects, got 'junk'"):
+        _agent(approval={"permissions": [rule, "junk"]})
 
 
-@pytest.mark.parametrize("permissions, has_manager", [({}, False), ([], False), ("junk", True)])
-def test_other_permissions_values(permissions, has_manager):
-    mgr = _agent(approval={"permissions": permissions})._permission_manager
-    assert (mgr is not None) is has_manager
-    assert mgr is None or mgr.get_rules() == []
+def test_rules_and_session_approvals_end_with_their_agent():
+    saved = PermissionManager()
+    kept = PermissionRule(pattern="read:*", action=PermissionAction.ALLOW)
+    saved.add_rule(kept)
+    rules = [kept, PermissionRule(pattern="send_email", action=PermissionAction.ALLOW, priority=9),
+             PermissionRule(pattern="lookup", action=PermissionAction.DENY)]
+    mgr = _agent(approval={"permissions": rules})._permission_manager
+    assert [r.pattern for r in mgr.get_rules()] == ["send_email", "read:*", "read:*", "lookup"]
+    mgr.approve("bash:ls", True, scope="session")
+    mgr.approve("bash:pwd", True, scope="always")
+    mgr.add_rule(PermissionRule(pattern="web:*", action=PermissionAction.ASK))  # saves the store
+    later = PermissionManager()
+    assert [r.pattern for r in later.get_rules()] == ["read:*", "web:*"]
+    assert not later.check("bash:ls", "a").approved and later.check("bash:pwd", "a").approved
 
 
-def test_manager_failure_is_not_fatal(monkeypatch):
+@pytest.mark.parametrize("permissions", [{}, []])
+def test_empty_permissions_need_no_manager(permissions):
+    assert _agent(approval={"permissions": permissions})._permission_manager is None
+
+
+def test_rules_that_cannot_be_applied_stop_the_agent(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("no")
     monkeypatch.setattr("praisonaiagents.permissions.PermissionManager.__init__", boom)
-    a = _agent(approval={"permissions": {"lookup": "deny"}})
-    assert a._permission_manager is None and a._perm_deny == NONE
+    with pytest.raises(ValueError, match="could not be applied"):
+        _agent(approval={"permissions": {"lookup": "deny"}})
 
 
 # --- deny rules: hidden from the schema and blocked at call time ---------------

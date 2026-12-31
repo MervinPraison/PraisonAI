@@ -14,6 +14,13 @@ from praisonaiagents._logging import get_logger
 logger = get_logger(__name__)
 
 
+def _next_delay(attempt: int, backoff: float, max_backoff: float, jitter_factor: float) -> float:
+    """Seconds to wait after a failed attempt (0 is the first): exponential, capped, then jittered."""
+    delay = min(backoff * (2 ** attempt), max_backoff)
+    jitter_range = delay * jitter_factor
+    return max(0.0, delay + random.uniform(-jitter_range, jitter_range))
+
+
 def retry_with_backoff(
     retries: int = 3,
     backoff_in_seconds: float = 1.0,
@@ -48,15 +55,7 @@ def retry_with_backoff(
                         )
                         raise
 
-                    # Calculate exponential backoff
-                    delay = backoff_in_seconds * (2 ** attempt)
-                    delay = min(delay, max_backoff_in_seconds)
-
-                    # Add random jitter
-                    jitter_range = delay * jitter_factor
-                    delay = delay + random.uniform(-jitter_range, jitter_range)
-                    delay = max(0.0, delay)
-                    
+                    delay = _next_delay(attempt, backoff_in_seconds, max_backoff_in_seconds, jitter_factor)
                     attempt += 1
                     logger.warning(
                         f"Transient error '{e.__class__.__name__}' in '{func.__name__}'. "
@@ -99,15 +98,7 @@ def async_retry_with_backoff(
                         )
                         raise
 
-                    # Calculate exponential backoff
-                    delay = backoff_in_seconds * (2 ** attempt)
-                    delay = min(delay, max_backoff_in_seconds)
-
-                    # Add random jitter
-                    jitter_range = delay * jitter_factor
-                    delay = delay + random.uniform(-jitter_range, jitter_range)
-                    delay = max(0.0, delay)
-                    
+                    delay = _next_delay(attempt, backoff_in_seconds, max_backoff_in_seconds, jitter_factor)
                     attempt += 1
                     logger.warning(
                         f"Transient async error '{e.__class__.__name__}' in '{func.__name__}'. "

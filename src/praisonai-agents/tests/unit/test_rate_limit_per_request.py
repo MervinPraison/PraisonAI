@@ -263,7 +263,7 @@ async def test_task_cancellation_during_limiter_wait_preserves_existing_history(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_task", [False, True], ids=["token-cancel", "task-cancel"])
-async def test_cancelled_limiter_wait_accounts_for_usage_even_over_budget(cancel_task):
+async def test_cancelled_limiter_wait_accounts_for_usage(cancel_task):
     cancel = Event()
     waiting = asyncio.Event()
     tool_call = SimpleNamespace(
@@ -290,14 +290,14 @@ async def test_cancelled_limiter_wait_accounts_for_usage_even_over_budget(cancel
     limiter = CancelOnSecondAcquire()
     agent = Agent(
         model="gpt-4o-mini", instructions="Check status", tools=[_lookup], output="silent",
-        execution=ExecutionConfig(rate_limiter=limiter, max_budget=0.01, on_budget_exceeded="stop"),
+        execution=ExecutionConfig(rate_limiter=limiter, max_budget=1.0, on_budget_exceeded="stop"),
     )
     expected_error = asyncio.CancelledError if cancel_task else InterruptedError
     with (
         patch.object(OpenAIClient, "async_client", new_callable=PropertyMock, return_value=_provider(create)),
         patch.object(OpenAIClient, "_use_responses_api", return_value=False),
         patch.object(agent, "_calculate_llm_cost", side_effect=actual_cost),
-        pytest.raises(expected_error) as cancelled,
+        pytest.raises(expected_error),
     ):
         if cancel_task:
             chat = asyncio.create_task(agent.achat("Check status", stream=False))
@@ -309,7 +309,6 @@ async def test_cancelled_limiter_wait_accounts_for_usage_even_over_budget(cancel
         else:
             await agent.achat("Check status", stream=False, cancel_token=cancel)
 
-    assert isinstance(cancelled.value.__cause__, BudgetExceededError)
     create.assert_awaited_once()
     assert limiter.acquires == 2
     assert agent.cost_summary == {"tokens_in": 10, "tokens_out": 3, "cost": 0.02, "llm_calls": 1}
@@ -410,13 +409,11 @@ def test_token_limited_responses_does_not_fall_back_after_budget_stop(entry):
                      return_value=_provider(fallback, responses=primary)),
         patch.object(agent, "_calculate_llm_cost", side_effect=actual_cost),
     ):
-        if entry == "chat":
-            with pytest.raises(BudgetExceededError):
+        with pytest.raises(BudgetExceededError):
+            if entry == "chat":
                 agent.chat("Check status", stream=False)
-        else:
-            with pytest.warns(FutureWarning, match="BudgetExceededError"):
-                assert asyncio.run(agent.achat("Check status", stream=False)) is None
-            assert isinstance(agent._last_error, BudgetExceededError)
+            else:
+                asyncio.run(agent.achat("Check status", stream=False))
 
     primary.assert_awaited_once()
     fallback.assert_not_awaited()

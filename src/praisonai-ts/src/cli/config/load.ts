@@ -5,7 +5,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { CONFIG_FILES } from '../spec/cli-spec';
-import { FullConfig, validateConfig, DEFAULT_CONFIG } from './schema';
+import { FullConfig, mergeConfigs, validateConfig, DEFAULT_CONFIG } from './schema';
+import { loadEnvConfig } from '../runtime/env';
+import { parseYamlDocument } from '../../workflows/yaml-parser';
 
 export interface LoadConfigOptions {
   configPath?: string;
@@ -65,86 +67,10 @@ function parseConfigFile(filePath: string): unknown {
   }
   
   if (ext === '.yaml' || ext === '.yml') {
-    // Simple YAML parsing for basic config
-    // For complex YAML, we'd need a proper parser
-    return parseSimpleYaml(content);
+    return parseYamlDocument(content) ?? {};
   }
   
   throw new Error(`Unsupported config file format: ${ext}`);
-}
-
-/**
- * Simple YAML parser for basic key-value configs
- * Handles: strings, booleans, numbers, simple objects
- */
-function parseSimpleYaml(content: string): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  const lines = content.split('\n');
-  let currentObject: Record<string, unknown> | null = null;
-  let currentKey: string | null = null;
-  let baseIndent = 0;
-  
-  for (const line of lines) {
-    // Skip empty lines and comments
-    if (!line.trim() || line.trim().startsWith('#')) {
-      continue;
-    }
-    
-    const indent = line.search(/\S/);
-    const trimmed = line.trim();
-    
-    // Check for key: value pattern
-    const colonIndex = trimmed.indexOf(':');
-    if (colonIndex === -1) continue;
-    
-    const key = trimmed.slice(0, colonIndex).trim();
-    const value = trimmed.slice(colonIndex + 1).trim();
-    
-    if (indent === 0) {
-      // Top-level key
-      if (value === '' || value === '{}') {
-        // Start of nested object
-        currentObject = {};
-        currentKey = key;
-        baseIndent = indent;
-        result[key] = currentObject;
-      } else {
-        result[key] = parseYamlValue(value);
-        currentObject = null;
-        currentKey = null;
-      }
-    } else if (currentObject !== null && indent > baseIndent) {
-      // Nested key
-      if (value === '' || value === '{}') {
-        // Nested object within nested object
-        const nestedObj: Record<string, unknown> = {};
-        currentObject[key] = nestedObj;
-        // For simplicity, we only support one level of nesting in profiles
-      } else {
-        currentObject[key] = parseYamlValue(value);
-      }
-    }
-  }
-  
-  return result;
-}
-
-function parseYamlValue(value: string): string | number | boolean {
-  // Remove quotes
-  if ((value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))) {
-    return value.slice(1, -1);
-  }
-  
-  // Boolean
-  if (value === 'true') return true;
-  if (value === 'false') return false;
-  
-  // Number
-  const num = Number(value);
-  if (!isNaN(num) && value !== '') return num;
-  
-  return value;
 }
 
 /**
@@ -162,9 +88,19 @@ export function loadConfigFile(filePath: string): FullConfig {
   }
 }
 
+/** A file that nobody named on this command line must not stop the command, but is not left out silently either. */
+function loadFoundConfig(filePath: string): Partial<FullConfig> {
+  try {
+    return loadConfigFile(filePath);
+  } catch (error) {
+    console.error(`[WARN] ${(error as Error).message}. This file is not used.`);
+    return {};
+  }
+}
+
 /**
  * Load config with resolution order:
- * 1. Explicit config path
+ * 1. Explicit config path, or PRAISONAI_CONFIG
  * 2. Project config (current dir and parents)
  * 3. User config (~/.praisonai.yaml)
  * 4. Defaults
@@ -174,40 +110,16 @@ export function loadConfig(options: LoadConfigOptions = {}): FullConfig {
   
   // User config
   const userConfigPath = findUserConfigFile();
-  if (userConfigPath) {
-    try {
-      configs.push(loadConfigFile(userConfigPath));
-    } catch {
-      // Ignore user config errors
-    }
-  }
+  if (userConfigPath) configs.push(loadFoundConfig(userConfigPath));
   
   // Project config
   const cwd = options.cwd || process.cwd();
   const projectConfigPath = findConfigFile(cwd);
-  if (projectConfigPath) {
-    try {
-      configs.push(loadConfigFile(projectConfigPath));
-    } catch {
-      // Ignore project config errors
-    }
-  }
+  if (projectConfigPath && projectConfigPath !== userConfigPath) configs.push(loadFoundConfig(projectConfigPath));
   
   // Explicit config path
-  if (options.configPath) {
-    configs.push(loadConfigFile(options.configPath));
-  }
+  const configPath = options.configPath ?? loadEnvConfig().configPath;
+  if (configPath) configs.push(loadConfigFile(configPath));
   
-  // Merge all configs
-  const result: FullConfig = { ...DEFAULT_CONFIG };
-  for (const config of configs) {
-    if (config.model !== undefined) result.model = config.model;
-    if (config.verbose !== undefined) result.verbose = config.verbose;
-    if (config.stream !== undefined) result.stream = config.stream;
-    if (config.profiles !== undefined) {
-      result.profiles = { ...result.profiles, ...config.profiles };
-    }
-  }
-  
-  return result;
+  return mergeConfigs(...configs);
 }

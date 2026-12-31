@@ -2,11 +2,14 @@
  * Skills command - Manage agent skills
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
 import { SkillManager, createSkillManager, Skill } from '../../skills';
 import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { printCommandHelp } from '../output/help';
 
 export interface SkillsOptions {
   verbose?: boolean;
@@ -20,8 +23,13 @@ export async function execute(args: string[], options: SkillsOptions): Promise<v
   const outputFormat = options.json ? 'json' : (options.output || 'pretty');
 
   try {
-    const searchPath = actionArgs[0] || '.';
-    const manager = createSkillManager({ paths: [searchPath] });
+    const searchPath = action === 'list' || action === 'discover' ? actionArgs[0] : undefined;
+    if (searchPath && !fs.existsSync(searchPath)) return await exitWithError(outputFormat, `Folder not found: ${searchPath}`);
+    // A folder that is named is the only one searched.
+    const manager = createSkillManager(searchPath
+      ? { paths: [searchPath], includeProject: false, includeUser: false }
+      : { paths: ['.', './skills'] });
+    if (action === 'list' || action === 'info') await manager.discover();
 
     switch (action) {
       case 'list':
@@ -61,7 +69,7 @@ async function listSkills(manager: SkillManager, outputFormat: string): Promise<
   } else {
     await pretty.heading('Available Skills');
     if (skills.length === 0) {
-      await pretty.info('No skills loaded');
+      await pretty.info('No skills found');
       await pretty.dim('Run "praisonai-ts skills discover <path>" to discover skills');
     } else {
       for (const skill of skills) {
@@ -124,9 +132,10 @@ async function validateSkill(manager: SkillManager, args: string[], outputFormat
 
   try {
     // Load the skill first, then validate
-    const skill = await manager.loadSkill(skillPath);
+    const skill = await manager.loadSkill(fs.statSync(skillPath).isDirectory() ? path.join(skillPath, 'SKILL.md') : skillPath);
     const result = manager.validate(skill);
     
+    if (!result.valid) process.exitCode = EXIT_CODES.RUNTIME_ERROR;
     if (outputFormat === 'json') {
       outputJson(formatSuccess({
         valid: result.valid,
@@ -202,7 +211,7 @@ async function showHelp(outputFormat: string): Promise<void> {
   const help = {
     command: 'skills',
     subcommands: [
-      { name: 'list', description: 'List loaded skills' },
+      { name: 'list', description: 'List skills in ./skills, .praison/skills and .claude/skills' },
       { name: 'discover <path>', description: 'Discover skills in directory' },
       { name: 'validate <path>', description: 'Validate a skill' },
       { name: 'info <name>', description: 'Show skill information' },
@@ -210,14 +219,5 @@ async function showHelp(outputFormat: string): Promise<void> {
     ]
   };
 
-  if (outputFormat === 'json') {
-    outputJson(formatSuccess(help));
-  } else {
-    await pretty.heading('Skills Command');
-    await pretty.plain('Manage agent skills\n');
-    await pretty.plain('Subcommands:');
-    for (const cmd of help.subcommands) {
-      await pretty.plain(`  ${cmd.name.padEnd(20)} ${cmd.description}`);
-    }
-  }
+  await printCommandHelp(outputFormat, help, { heading: 'Skills Command', description: 'Manage agent skills\n', width: 20 });
 }

@@ -19,6 +19,23 @@ pub(super) const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 /// Default OpenAI-compatible API base URL.
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
+/// The runtime (`None`: outside of one), and the settings of the client.
+type ClientKey = (Option<tokio::runtime::Id>, (Duration, bool));
+
+static CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<ClientKey, reqwest::Client>>> =
+    once_cell::sync::Lazy::new(Mutex::default);
+
+/// Drops the clients of a runtime when that ends. Tokio has no call that tells,
+/// but it drops the tasks of a runtime then, so one of them holds this.
+struct ForgetClients(tokio::runtime::Id);
+
+impl Drop for ForgetClients {
+    fn drop(&mut self) {
+        let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+        clients.retain(|key, _| key.0 != Some(self.0));
+    }
+}
+
 /// Shared HTTP client for the current Tokio runtime and connect timeout.
 ///
 /// `reqwest::Client` holds a connection pool and TLS configuration; building
@@ -40,12 +57,9 @@ pub(crate) fn http_client(
     connect_timeout: Duration,
     http2: bool,
 ) -> reqwest::Result<reqwest::Client> {
-    type Key = (Option<tokio::runtime::Id>, Duration, bool);
-    static CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<Key, reqwest::Client>>> =
-        once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
-
-    let runtime = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
-    let key = (runtime, connect_timeout, http2);
+    let handle = tokio::runtime::Handle::try_current().ok();
+    let runtime = handle.as_ref().map(|h| h.id());
+    let key = (runtime, (connect_timeout, http2));
     if let Some(c) = CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(c.clone());
     }
@@ -61,7 +75,18 @@ pub(crate) fn http_client(
         .redirect(same_server_only())
         .build()?;
     let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(client_for(&mut clients, key, built))
+    let first = clients.keys().all(|known| known.0 != runtime);
+    let client = client_for(&mut clients, key, built);
+    // Unlock first: a runtime that is ending drops a new task at once.
+    drop(clients);
+    if let (true, Some(handle)) = (first, handle) {
+        let forget = ForgetClients(handle.id());
+        handle.spawn(async move {
+            let _forget = forget;
+            std::future::pending::<()>().await
+        });
+    }
+    Ok(client)
 }
 
 /// Follow redirects within one server only. On the way to another one, reqwest
@@ -103,18 +128,20 @@ pub(super) fn unfollowed_redirect(response: &Response) -> Option<LlmFailure> {
     Some(LlmFailure::new(LlmErrorKind::InvalidResponse, message))
 }
 
-/// At most this many clients are cached. Runtimes that have ended
-/// leave entries behind, so the map is cleared when it fills; live runtimes
-/// then build a new client on their next request (in-flight clones stay valid).
+/// At most this many clients are cached for one runtime, each with other
+/// settings. Then they are dropped, and it builds new ones on its next requests
+/// (in-flight clones stay valid). Other runtimes keep theirs.
 const MAX_CACHED_CLIENTS: usize = 32;
 
-fn client_for<K: std::hash::Hash + Eq>(
-    clients: &mut HashMap<K, reqwest::Client>,
-    key: K,
+fn client_for<R: std::hash::Hash + Eq + Copy, S: std::hash::Hash + Eq>(
+    clients: &mut HashMap<(R, S), reqwest::Client>,
+    key: (R, S),
     built: reqwest::Client,
 ) -> reqwest::Client {
-    if !clients.contains_key(&key) && clients.len() >= MAX_CACHED_CLIENTS {
-        clients.clear();
+    let runtime = key.0;
+    let cached = clients.keys().filter(|known| known.0 == runtime).count();
+    if !clients.contains_key(&key) && cached >= MAX_CACHED_CLIENTS {
+        clients.retain(|known, _| known.0 != runtime);
     }
     clients.entry(key).or_insert(built).clone()
 }
@@ -153,11 +180,16 @@ pub(crate) static OPENAI: Service = Service {
     host: "api.openai.com",
 };
 
+/// A variable of the process environment.
+pub(super) fn from_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 impl Service {
     /// The explicit base URL, else the one from the environment, else the
     /// service's own, without a trailing `/`.
     pub fn base_url(&self, explicit: Option<&str>) -> String {
-        self.base_url_with(explicit, |name| std::env::var(name).ok())
+        self.base_url_with(explicit, from_env)
     }
 
     fn base_url_with(
@@ -170,14 +202,8 @@ impl Service {
         url.trim().trim_end_matches('/').to_string()
     }
 
-    /// Whether a base URL is set, in code or in the environment, even if it is
-    /// the default one.
-    pub fn has_base_url(&self, explicit: Option<&str>) -> bool {
-        let env = |name: &str| std::env::var(name).ok();
-        self.configured_url_with(explicit, env).is_some()
-    }
-
-    fn configured_url_with(
+    /// The base URL that is set, in code or in the environment, if any.
+    pub fn configured_url_with(
         &self,
         explicit: Option<&str>,
         env: impl Fn(&str) -> Option<String>,
@@ -194,7 +220,7 @@ impl Service {
         let key = match explicit {
             Some(key) => key.to_string(),
             None => (self.key_env.iter())
-                .filter_map(|name| std::env::var(name).ok())
+                .filter_map(|name| from_env(name))
                 .find(|key| !key.trim().is_empty())?,
         };
         Some(key.trim().to_string()).filter(|key| !key.is_empty())
@@ -425,15 +451,40 @@ mod tests {
     #[test]
     fn one_cached_client_per_runtime_and_bounded() {
         let mut map = std::collections::HashMap::new();
-        client_for(&mut map, 1, reqwest::Client::new());
-        client_for(&mut map, 1, reqwest::Client::new());
+        client_for(&mut map, (1, 1), reqwest::Client::new());
+        client_for(&mut map, (1, 1), reqwest::Client::new());
         assert_eq!(map.len(), 1);
-        client_for(&mut map, 2, reqwest::Client::new());
+        client_for(&mut map, (2, 1), reqwest::Client::new());
         assert_eq!(map.len(), 2);
-        for k in 3..=MAX_CACHED_CLIENTS + 1 {
-            client_for(&mut map, k, reqwest::Client::new());
+        for k in 2..=MAX_CACHED_CLIENTS + 1 {
+            client_for(&mut map, (2, k), reqwest::Client::new());
         }
         assert!(map.len() <= MAX_CACHED_CLIENTS);
+        assert!(map.contains_key(&(1, 1)), "of another runtime");
+    }
+
+    #[test]
+    fn a_runtime_keeps_its_clients_until_it_ends() {
+        let new_runtime = || {
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            builder.enable_all().build().unwrap()
+        };
+        let caches = |runtime: &tokio::runtime::Runtime| {
+            runtime.block_on(async { http_client(DEFAULT_CONNECT_TIMEOUT, false).unwrap() });
+        };
+        let cached = |id| {
+            let clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+            clients.keys().any(|key| key.0 == Some(id))
+        };
+        let runtime = new_runtime();
+        caches(&runtime);
+        let others: Vec<_> = (0..=MAX_CACHED_CLIENTS).map(|_| new_runtime()).collect();
+        others.iter().for_each(caches);
+        let ids: Vec<_> = others.iter().map(|other| other.handle().id()).collect();
+        assert!(cached(runtime.handle().id()) && ids.iter().all(|id| cached(*id)));
+        drop(others);
+        assert!(!ids.iter().any(|id| cached(*id)));
+        assert!(cached(runtime.handle().id()));
     }
 
     #[tokio::test]

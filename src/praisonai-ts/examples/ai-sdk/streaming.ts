@@ -4,19 +4,20 @@
  * Demonstrates streaming text generation using the AI SDK backend.
  * 
  * Usage:
- *   npx ts-node examples/ai-sdk/streaming.ts
+ *   npm install ai @ai-sdk/openai        # Node 18 and 20: ai@6 @ai-sdk/openai@3
+ *   npx tsx examples/ai-sdk/streaming.ts
  * 
  * Required environment variables:
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 async function main() {
   console.log('AI SDK Streaming Example\n');
 
   // Create a backend for OpenAI
-  const backend = createAISDKBackend('openai/gpt-4o-mini', {
+  const backend = createAISDKBackend('openai/gpt-6-luna', {
     timeout: 60000,
   });
 
@@ -30,8 +31,7 @@ async function main() {
       { role: 'system', content: 'You are a helpful assistant.' },
       { role: 'user', content: 'Write a short poem about programming.' }
     ],
-    temperature: 0.8,
-    maxTokens: 200,
+    maxTokens: 1000,
     onToken: (token) => {
       // This callback is called for each token
       process.stdout.write(token);

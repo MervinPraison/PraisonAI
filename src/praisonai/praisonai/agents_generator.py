@@ -70,6 +70,23 @@ def _list_to_dict(entries: list, prefix: str, kind: str, strict: bool | None = N
     return normalized
 
 
+def _agent_with_defaults(agent_name: str, agent_config: Optional[dict]) -> dict:
+    """Copy of an entry under ``agents:`` with ``role``, ``goal`` and ``backstory`` filled in.
+
+    Used by the run and by ``praisonai validate``, so that both accept the same files.
+    """
+    filled = dict(agent_config) if agent_config else {}
+    if 'instructions' in filled and 'backstory' not in filled:
+        filled['backstory'] = filled['instructions']
+    if 'role' not in filled:
+        filled['role'] = str(agent_name).replace('_', ' ').title()
+    if 'goal' not in filled:
+        filled['goal'] = filled.get('backstory', 'Complete the assigned task')
+    if 'backstory' not in filled:
+        filled['backstory'] = f'You are a {filled["role"]}'
+    return filled
+
+
 def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
     """Normalise list-format agents/tasks YAML to dict format expected by merge/run.
 
@@ -312,6 +329,15 @@ class _TimeoutBoundTool:
     call would silently execute nothing. Keeping the type identity preserves the
     old in-place behaviour for every consumer while still isolating executors.
     """
+
+    def __getattribute__(self, name):
+        # The proxy subclasses the tool's class, so class-level defaults such as
+        # ``BaseTool.parameters = None`` would hide what the tool set on itself.
+        if name not in ("run", "_run"):
+            inner = object.__getattribute__(self, "__dict__").get("_inner")
+            if name in getattr(inner, "__dict__", ()):
+                return getattr(inner, name)
+        return super().__getattribute__(name)
 
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "_inner"), name)
@@ -617,15 +643,24 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
     return wrapped
 
 
+def _cli_backend_name(config):
+    """What a message calls a ``cli_backend`` value: its id, without the overrides."""
+    if isinstance(config, dict):
+        return config.get("id")
+    return config if isinstance(config, str) else type(config).__name__
+
+
 def _resolve_yaml_cli_backend(cli_backend_config, logger):
     """Resolve a YAML ``cli_backend`` field to a CliBackendProtocol instance."""
     if cli_backend_config is None:
         return None
+    from praisonaiagents.config.trust import check_file_cli_backend
+    check_file_cli_backend(cli_backend_config)  # outside the try: its error names the setting
     try:
         from praisonai.cli_backends import resolve_cli_backend_config
         return resolve_cli_backend_config(cli_backend_config)
     except (ImportError, ValueError, TypeError) as exc:
-        logger.warning("Failed to resolve cli_backend %r: %s", cli_backend_config, exc)
+        logger.warning("Failed to resolve cli_backend %r: %s", _cli_backend_name(cli_backend_config), exc)
         return None
 
 
@@ -646,7 +681,7 @@ class AgentsGenerator:
             config_list (list): A list of configurations for the agents.
             log_level (int, optional): The logging level to use. Defaults to logging.INFO.
             agent_callback (callable, optional): A callback function to be executed after each agent step.
-            task_callback (callable, optional): A callback function to be executed after each tool run.
+            task_callback (callable, optional): A callback function to be executed after each task or workflow step.
             agent_yaml (str, optional): The content of the YAML file. Defaults to None.
             tools (dict, optional): A dictionary containing the tools to be used for the agents. Defaults to None.
             cli_config (dict, optional): CLI configuration to override YAML settings. Defaults to None.
@@ -661,7 +696,7 @@ class AgentsGenerator:
             config_list (list): A list of configurations for the agents.
             log_level (int): The logging level to use.
             agent_callback (callable, optional): A callback function to be executed after each agent step.
-            task_callback (callable, optional): A callback function to be executed after each tool run.
+            task_callback (callable, optional): A callback function to be executed after each task or workflow step.
             tools (dict): A dictionary containing the tools to be used for the agents.
         """
         # Wire the built-in readers/retrievers/rerankers into the core-SDK
@@ -969,7 +1004,7 @@ class AgentsGenerator:
         for key in agent_level_fields:
             if key not in cli_config:
                 continue
-            # Workflow validation reads the CLI value separately. Copying the
+            # _build_yaml_workflow reads the CLI value separately. Copying the
             # parser default into each agent fabricates a YAML timeout.
             if key == 'tool_timeout' and self._is_workflow_yaml(config):
                 continue
@@ -1029,41 +1064,57 @@ class AgentsGenerator:
                 agent_overrides['handoff'] = handoff_config
         
         # Handle approval configuration using unified spec
-        approval_fields = ['trust', 'approval', 'approve_all_tools', 'approval_timeout', 'approve_level']
-        if any(field in cli_config for field in approval_fields):
-            from ._approval_spec import ApprovalSpec
-            
-            # Create a mock args object for CLI parsing
-            class MockArgs:
-                def __init__(self, cli_config):
-                    for field in approval_fields:
-                        setattr(self, field, cli_config.get(field))
-                    self.guardrail = cli_config.get('guardrail')
-            
-            spec = ApprovalSpec.from_cli(MockArgs(cli_config))
-            if spec.enabled:
-                agent_overrides['approval'] = spec.to_dict()
-                if cli_config.get('permissions_config'):
-                    agent_overrides['approval']['permissions'] = dict(cli_config['permissions_config'])
-            
+        from ._approval_spec import cli_approval, permission_rules, with_file_mode
+        approval = cli_approval(cli_config)
+
         # Handle guardrail separately
         if 'guardrail' in cli_config:
             agent_overrides['guardrails'] = cli_config['guardrail']
         
-        if agent_overrides:
+        if agent_overrides or approval:
             # Apply to all agents in the config
             roles = config.get('roles', {})
             agents = config.get('agents', {})
             
+            # CLI approval replaces the file's approval settings, not its rules.
+            if approval:
+                blocks = [(agent_config, with_file_mode(approval, agent_config.get('approval')))
+                          for agent_config in (*roles.values(), *agents.values())]
+                for name, agent_config in (*roles.items(), *agents.items()):
+                    declared = agent_config.get('approval')
+                    if isinstance(declared, dict) and declared.get('permissions'):
+                        inline = permission_rules(declared['permissions'], f"{name}.approval.permissions")
+                        own = permission_rules(agent_config.get('permissions'), f"{name}.permissions")
+                        # The first rule that matches decides, so the inline ones stay first.
+                        agent_config['permissions'] = {**inline, **own, **inline}
+                for agent_config, block in blocks:
+                    agent_config['approval'] = block
+
+            def merged(agent_config, field, value):
+                """A retry policy is merged by field: one flag keeps the rest of the YAML policy."""
+                own = agent_config.get(field)
+                if field == 'tool_retry_policy' and isinstance(own, dict) and isinstance(value, dict):
+                    return {**own, **value}
+                return value
+
+            # Values that the user did not type give way to the file.
+            defaults = cli_config.get('_defaults') or ()
+
             # Apply to 'roles' section (canonical format)
             for role_name, role_config in roles.items():
                 for field, value in agent_overrides.items():
+                    if field in defaults and role_config.get(field) is not None:
+                        continue
+                    value = merged(role_config, field, value)
                     role_config[field] = value
                     self.logger.debug(f"CLI override for role {role_name}: {field} = {value}")
             
             # Apply to 'agents' section (backward compatibility)
             for agent_name, agent_config in agents.items():
                 for field, value in agent_overrides.items():
+                    if field in defaults and agent_config.get(field) is not None:
+                        continue
+                    value = merged(agent_config, field, value)
                     agent_config[field] = value
                     self.logger.debug(f"CLI override for agent {agent_name}: {field} = {value}")
 
@@ -1093,18 +1144,7 @@ class AgentsGenerator:
                 # wins; only agents-only entries are promoted.
                 if agent_name in config['roles']:
                     continue
-                role_config = dict(agent_config) if agent_config else {}
-                # Convert 'instructions' to 'backstory' if present
-                if 'instructions' in role_config and 'backstory' not in role_config:
-                    role_config['backstory'] = role_config['instructions']
-                # Ensure required fields have defaults
-                if 'role' not in role_config:
-                    role_config['role'] = agent_name.replace('_', ' ').title()
-                if 'goal' not in role_config:
-                    role_config['goal'] = role_config.get('backstory', 'Complete the assigned task')
-                if 'backstory' not in role_config:
-                    role_config['backstory'] = f'You are a {role_config["role"]}'
-                config['roles'][agent_name] = role_config
+                config['roles'][agent_name] = _agent_with_defaults(agent_name, agent_config)
             # Drop the shorthand bucket so validators and the executor agree.
             del config['agents']
 
@@ -1129,6 +1169,23 @@ class AgentsGenerator:
         # not rejected just because it is absent from the process default.
         from .framework_adapters.validators import assert_framework_available
         assert_framework_available(adapter.name, registry=self._adapter_registry)
+        if config.get('permissions'):  # adapters report the per-agent fields themselves
+            from .framework_adapters.base import warn_unsupported_fields
+            warn_unsupported_fields(adapter, {'role': '*', 'permissions': config['permissions']})
+        # An external adapter that declares no fields cannot be taken to check a guardrail.
+        if adapter.name != 'praisonai' and not getattr(adapter, 'SUPPORTED_YAML_FIELDS', None):
+            from .framework_adapters.base import dropped_safety_fields
+            gated = [
+                field
+                for section in ('roles', 'agents')
+                for details in (config.get(section) or {}).values() if isinstance(details, dict)
+                for field in dropped_safety_fields(details, frozenset()) if 'guardrail' in field
+            ]
+            if gated:
+                raise ValueError(
+                    f"framework={adapter.name!r} cannot enforce safety field(s) {sorted(set(gated))}. "
+                    "Use framework: praisonai, or remove the field(s) to run ungated."
+                )
         
         # Validate cli_backend compatibility
         self._validate_cli_backend_compatibility(config, adapter.name, adapter=adapter)
@@ -1206,6 +1263,12 @@ class AgentsGenerator:
                 tools_dict[name] = tool
             else:
                 self.logger.warning(f"Ignoring non-tool entry in tools: {tool!r}")
+
+        if self._is_strict():
+            # An injected tool can replace a YAML tool that failed to instantiate.
+            from .tool_resolver import _yaml_tool_names
+            if failed := sorted(_yaml_tool_names(config) - tools_dict.keys()):
+                raise ValueError("\n".join(map(self.tool_resolver.describe_unresolved, failed)))
 
         # Enforce tool_timeout from CLI/YAML at the wrapper layer so the field is
         # not silently dropped. The timeout stack (_wrap_tool_with_timeout) is
@@ -1344,6 +1407,11 @@ class AgentsGenerator:
     def _declared_agent_timeout(entity):
         """Return a numeric ``tool_timeout``, including an explicit zero."""
         v = entity.get("tool_timeout") if isinstance(entity, dict) else None
+        if isinstance(v, str):  # "300" passes the check of the file as a number
+            try:
+                v = float(v)
+            except ValueError:
+                return None
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v)
         return None
@@ -1359,17 +1427,23 @@ class AgentsGenerator:
         avoids both the old "tightest wins for everyone" downgrade and forcing a
         lone declared budget onto agents that never asked for one (greptile P1).
         """
-        cli_timeout = (self.cli_config or {}).get("tool_timeout")
+        cli_config = self.cli_config or {}
+        cli_timeout = cli_config.get("tool_timeout")
+        default = None
         if isinstance(cli_timeout, (int, float)) and not isinstance(cli_timeout, bool):
-            return float(cli_timeout)
+            if "tool_timeout" not in (cli_config.get("_defaults") or ()):
+                return float(cli_timeout)
+            default = float(cli_timeout)  # only for agents that declare nothing
 
         entities = {**(config.get("roles") or {}), **(config.get("agents") or {})}
         if not entities:
-            return None
+            return default
 
         values = set()
         for entity in entities.values():
             t = self._declared_agent_timeout(entity)
+            if t is None:
+                t = default
             if t is None:
                 # An agent without a declared budget must not inherit another
                 # agent's timeout via the shared-dict wrap. Defer entirely to the
@@ -1419,54 +1493,27 @@ class AgentsGenerator:
         return resolver
 
     # Mirror the legacy CLI's --tool-timeout argparse default so the workflow
-    # validation can tell an implicit default apart from a user request.
+    # path can tell an implicit default apart from a user request.
     _CLI_TOOL_TIMEOUT_DEFAULT = 60
 
-    def _resolve_explicit_workflow_tool_timeout(self, config):
-        """Resolve a tool_timeout the user *explicitly* requested, else ``None``.
+    def _explicit_cli_tool_timeout(self):
+        """Return the ``--tool-timeout`` the user really passed, else ``None``.
 
-        The workflow path cannot enforce per-tool timeouts, so it fails fast on
-        a requested one. But the legacy CLI always injects its --tool-timeout
-        argparse default into ``cli_config`` (see direct_prompt.py), so a plain
-        ``_resolve_effective_tool_timeout`` would flag every ordinary workflow
-        run. Here a per-agent/role YAML timeout always counts as explicit; a CLI
-        value counts when explicitly supplied, including --tool-timeout 60.
-        Older callers without the marker retain the value-based check.
-        The per-agent/role resolution is delegated to
-        ``_resolve_effective_tool_timeout`` so both paths share one source of
-        truth and its override warnings still fire.
+        The legacy CLI always puts its argparse default (60) in ``cli_config``,
+        so that value counts only when the CLI marked it as explicit. Callers
+        without the marker are judged by the value alone.
         """
-        # A per-agent/role YAML timeout is always an explicit request. Resolve it
-        # from config alone (ignoring the always-injected CLI default) via the
-        # shared effective resolver, so the tightest-value warning still fires.
-        cli_timeout = (self.cli_config or {}).get("tool_timeout")
-        cli_explicit = (
-            isinstance(cli_timeout, (int, float))
-            and not isinstance(cli_timeout, bool)
-            and (
-                self.cli_config.get("_tool_timeout_explicit")
-                or float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
-            )
-        )
-        if cli_explicit:
+        cli_config = self.cli_config or {}
+        cli_timeout = cli_config.get("tool_timeout")
+        if not isinstance(cli_timeout, (int, float)) or isinstance(cli_timeout, bool):
+            return None
+        if (
+            cli_config.get("_tool_timeout_explicit")
+            or float(cli_timeout) != float(self._CLI_TOOL_TIMEOUT_DEFAULT)
+        ):
             return float(cli_timeout)
-
-        # No user-changed CLI value: fall back to a YAML-declared timeout, if any.
-        # Temporarily mask the injected CLI default so the effective resolver
-        # reports only what the YAML declared.
-        saved_cli_config = self.cli_config
-        try:
-            if isinstance(self.cli_config, dict) and "tool_timeout" in self.cli_config:
-                self.cli_config = {
-                    k: v for k, v in self.cli_config.items() if k != "tool_timeout"
-                }
-            declared = self._resolve_effective_tool_timeout(config)
-        finally:
-            self.cli_config = saved_cli_config
-        if declared and declared > 0:
-            return float(declared)
         return None
-    
+
     def _select_framework(self, framework: str, config: Dict[str, Any]) -> Any:
         """Select and resolve the appropriate framework adapter.
         
@@ -1657,8 +1704,11 @@ class AgentsGenerator:
             # and tests can distinguish "no such file" from "no result".
             # Downgrading it to a print (returning None) made every public
             # entry point return a silent None for a missing file.
-            with open(self.agent_file, 'r') as f:
+            from praisonaiagents.utils.text_file import open_text
+            with open_text(self.agent_file) as f:
                 config = _yaml_safe_load(f)
+        from praisonaiagents.config.trust import check_file_model_addresses
+        check_file_model_addresses(config)  # here for every framework adapter
 
         # Pass the per-run strictness so YAML normalization and the downstream
         # ConfigValidator agree within one run (multi-tenant isolation). See
@@ -1673,15 +1723,8 @@ class AgentsGenerator:
 
     def _is_workflow_yaml(self, config):
         """Check if configuration is workflow mode YAML."""
-        process_type = config.get('process', 'sequential')
-        has_steps = 'steps' in config
-        has_workflow_config = 'workflow' in config
-        workflow_type = config.get('type')
-        return (
-            process_type == 'workflow'
-            or (has_steps and has_workflow_config)
-            or workflow_type in {'job', 'hybrid'}
-        )
+        from .config.validator import runs_as_workflow
+        return runs_as_workflow(config)
 
     def _validate_adapter_cli_capabilities(self, adapter) -> None:
         """Reject CLI modes an adapter would otherwise silently ignore."""
@@ -1994,54 +2037,49 @@ class AgentsGenerator:
             registry.resolve_or_default(workflow_framework),
         )
 
-        # The framework-level check above passes for 'praisonai' because the
-        # sequential/hierarchical adapter does support cli_backend — but
-        # workflow YAMLs run through YAMLWorkflowParser, which builds agents
-        # natively and has no cli_backend wiring. Fail fast instead of
-        # silently executing on the native LLM path with different tools,
-        # credentials, and workspace behavior than the declared backend.
+        # YAMLWorkflowParser does not read cli_backend (core cannot resolve
+        # backend ids), so collect the agents that name one here and give each
+        # its backend once the parser has built it.
         workflow_entities = {
             **(config.get('roles') or {}),
             **(config.get('agents') or {}),
         }
         cli_backend_entities = sorted(
-            name
-            for name, details in workflow_entities.items()
-            if isinstance(details, dict) and details.get('cli_backend')
+            (
+                name
+                for name, details in workflow_entities.items()
+                if isinstance(details, dict) and details.get('cli_backend') is not None
+            ),
+            key=str,
         )
-        if cli_backend_entities:
+        # The CLI runs its own tools on this machine, so it would silently
+        # escape the sandbox the file asks for ('run_on' is the old spelling).
+        if cli_backend_entities and (
+            config.get('tools_run_on', config.get('run_on')) is not None
+        ):
             raise ValueError(
-                f"cli_backend (declared by: {', '.join(cli_backend_entities)}) is not "
-                "supported for 'process: workflow' YAMLs; the workflow engine runs "
-                "agents natively. Remove cli_backend or convert to a "
-                "sequential/hierarchical process."
+                f"cli_backend (declared by: {', '.join(map(str, cli_backend_entities))}) "
+                "cannot be combined with tools_run_on: the CLI runs its tools on "
+                "this machine, not in the sandbox. Remove one of the two fields."
             )
+        for name in cli_backend_entities:
+            # Specialised agents (ImageAgent, AudioAgent, ...) call their own
+            # media or research APIs and would never use the backend.
+            agent_type = workflow_entities[name].get('agent')
+            if agent_type:
+                raise ValueError(
+                    f"Agent {name!r} sets both cli_backend and agent: {agent_type}. "
+                    "Specialised agents do not support cli_backend; remove one "
+                    "of the two fields."
+                )
 
-        # tool_timeout is enforced by _wrap_tool_with_timeout on the
-        # sequential/hierarchical path via tools_dict. The native workflow engine
-        # resolves its own tools by name, so that wrapper hook does not apply
-        # here. Fail fast rather than accepting the field and silently ignoring
-        # it, mirroring _validate_workflow_cli_capabilities which already
-        # refuses --resume/--session/--fork and --output stream-json on this
-        # path. A warn-only no-op left the same CLI+YAML surface with silently
-        # different execution semantics gated on the process: value.
-        #
-        # Only an *explicit* request is rejected: the legacy CLI always injects
-        # its --tool-timeout argparse default (60) into cli_config, so treating
-        # that implicit value as a user request would break every ordinary
-        # workflow YAML run. We therefore ignore the bare CLI default and only
-        # fail on a per-agent/role YAML tool_timeout or an explicit CLI value.
-        # The per-agent/role resolution is delegated to
-        # _resolve_effective_tool_timeout so the sequential/hierarchical and
-        # workflow paths share one source of truth.
-        explicit_timeout = self._resolve_explicit_workflow_tool_timeout(config)
-        if explicit_timeout and explicit_timeout > 0:
-            raise ValueError(
-                f"tool_timeout={explicit_timeout} is not supported for "
-                "'process: workflow' YAMLs; per-tool timeouts are only enforced "
-                "on the sequential/hierarchical path. Either remove tool_timeout "
-                "or convert to a sequential/hierarchical process."
-            )
+        # The parser gives each agent its own YAML tool_timeout. As on the
+        # sequential path, an explicit --tool-timeout wins over the YAML value.
+        cli_timeout = self._explicit_cli_tool_timeout()
+        if cli_timeout is not None:
+            for details in workflow_entities.values():
+                if isinstance(details, dict):
+                    details['tool_timeout'] = cli_timeout
 
         # Pass model from config_list to workflow as default_llm
         if self.config_list and self.config_list[0].get('model'):
@@ -2054,10 +2092,35 @@ class AgentsGenerator:
         # Convert config back to YAML string for parser
         # Note: YAMLWorkflowParser handles 'roles' to 'agents' conversion internally
         import yaml as yaml_module
-        yaml_content = yaml_module.dump(config, default_flow_style=False)
+        yaml_content = yaml_module.dump(config, default_flow_style=False, sort_keys=False)
 
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
+        # Recipes that the workflow includes are parsed while it runs.
+        workflow._tool_timeout = cli_timeout
+
+        for name in cli_backend_entities:
+            cli_backend_config = workflow_entities[name]['cli_backend']
+            backend = _resolve_yaml_cli_backend(cli_backend_config, self.logger)
+            if backend is None:
+                # Fail closed, as on the sequential path: the native LLM path
+                # would use other tools, credentials, and billing.
+                raise ValueError(
+                    f"Agent {name!r} requests cli_backend={_cli_backend_name(cli_backend_config)!r} "
+                    "but it could not be resolved. Install praisonai-code and use "
+                    "an id from 'praisonai backends', or remove the cli_backend field."
+                )
+            agent = parser._agents.get(name)
+            if agent is None:
+                raise ValueError(
+                    f"Agent {name!r} requests cli_backend={_cli_backend_name(cli_backend_config)!r} "
+                    "but the workflow does not define it. When a file has both "
+                    "'agents' and 'roles', only 'agents' is used."
+                )
+            agent._cli_backend = agent._resolve_cli_backend(backend)
+
+        from ._approval_spec import apply_workflow_approvals, cli_approval
+        apply_workflow_approvals(workflow, cli_approval(self.cli_config or {}))
 
         # ``praisonai replay rerun``: reuse recorded step outputs (no-op otherwise).
         from .replay._hook import apply_rerun_seed
@@ -2067,6 +2130,57 @@ class AgentsGenerator:
         input_data = config.get('input', config.get('topic', ''))
 
         return workflow, input_data
+
+    def _attach_workflow_callbacks(self, workflow):
+        """Make ``agent_callback`` / ``task_callback`` fire for a workflow file.
+
+        ``task_callback`` runs after each step that reports ``on_step_complete``
+        (core does not for patterns such as ``parallel``), ``agent_callback``
+        after each model call of the file's own agents, not of included recipes.
+        """
+        task_callback = getattr(self, 'task_callback', None)
+        if task_callback:
+            from praisonaiagents.output.models import TaskOutput
+            from praisonaiagents.workflows.workflow_configs import WorkflowHooksConfig
+
+            hooks = workflow._hooks_config = workflow._hooks_config or WorkflowHooksConfig()
+            earlier = hooks.on_step_complete
+
+            # Exactly two parameters: core gives a hook that takes three the old
+            # hierarchical arguments. Core logs what it raises; the run goes on.
+            def on_step_complete(step_name, result):
+                try:
+                    if earlier:
+                        earlier(step_name, result)
+                finally:
+                    name = str(step_name)  # YAML reads ``name: 1`` as a number
+                    outcome = task_callback(TaskOutput(description=name, raw=result.raw, agent=name))
+                    if inspect.isawaitable(outcome):  # as for Task.callback
+                        from praisonaiagents.utils.async_bridge import run_coroutine_from_any_context
+                        run_coroutine_from_any_context(outcome)
+
+            hooks.on_step_complete = on_step_complete
+
+        agent_callback = getattr(self, 'agent_callback', None)
+        if agent_callback:
+            from praisonaiagents.hooks.middleware import as_step_hook
+
+            step_hook = as_step_hook(agent_callback)
+            prepare = getattr(workflow, '_prepare_step_agent', None)
+
+            def add_step_hook(agent):
+                agent._hooks = [*(getattr(agent, '_hooks', None) or []), step_hook]
+                agent._middleware_manager = None  # built from _hooks on first use
+
+            def prepare_step_agent(agent):
+                if prepare:
+                    prepare(agent)
+                add_step_hook(agent)
+
+            for agent in workflow._collect_agents():
+                add_step_hook(agent)
+            # Agents that action-only steps build while the workflow runs.
+            workflow._prepare_step_agent = prepare_step_agent
 
     @staticmethod
     def _finalise_workflow_result(result):
@@ -2090,6 +2204,7 @@ class AgentsGenerator:
         """
         import asyncio
         workflow, input_data = await asyncio.to_thread(self._build_yaml_workflow, config)
+        self._attach_workflow_callbacks(workflow)
 
         self.logger.info(f"Starting async YAML workflow with topic: {input_data}")
 
@@ -2115,6 +2230,7 @@ class AgentsGenerator:
             str: Result of the workflow execution
         """
         workflow, input_data = self._build_yaml_workflow(config)
+        self._attach_workflow_callbacks(workflow)
 
         self.logger.debug(f"Running workflow: {workflow.name}")
         # Isolate this sync run's sync→async work onto its own loop+thread,

@@ -8,7 +8,7 @@ BaseEnvironment interface. The agent uses Harbor's exec() as a bash tool.
 Usage:
     harbor run -d terminal-bench/terminal-bench-2 \
         --agent-import-path examples.terminal_bench.praisonai_external_agent:PraisonAIExternalAgent \
-        --model openai/gpt-4o-mini \
+        --model openai/gpt-6-luna \
         --ae OPENAI_API_KEY=$OPENAI_API_KEY
 
 Architecture:
@@ -149,7 +149,7 @@ class PraisonAIExternalAgent(BaseAgent):
                     "   Keep calling bash_tool until the test PASSES or you have exhausted all approaches."
                 ),
                 tools=[bash_tool],
-                model=self.model_name or "openai/gpt-4o-mini",
+                model=self.model_name or "openai/gpt-6-luna",
                 execution=TB_EXECUTION,
             )
 
@@ -215,7 +215,7 @@ if __name__ == "__main__":
     print("PraisonAI External Agent for Terminal-Bench 2.0")
     print("Usage: harbor run -d terminal-bench/terminal-bench-2 \\")
     print("  --agent-import-path examples.terminal_bench.praisonai_external_agent:PraisonAIExternalAgent \\")
-    print("  --model openai/gpt-4o-mini")
+    print("  --model openai/gpt-6-luna")
     print()
     print("Dependencies:")
     print("  pip install harbor praisonaiagents")

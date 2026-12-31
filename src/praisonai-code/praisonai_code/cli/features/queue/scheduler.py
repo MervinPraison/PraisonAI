@@ -388,6 +388,7 @@ class QueueScheduler:
                 max_retries=original.max_retries,
                 parent_run_id=original.run_id,
                 config=original.config.copy(),
+                chat_history=list(original.chat_history or ()),
             )
         
         # Submit outside lock to avoid deadlock

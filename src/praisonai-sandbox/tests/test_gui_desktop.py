@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import praisonai_sandbox
+from praisonaiagents.sandbox import SandboxStatus
 from praisonai_sandbox.gui_desktop import (
     DockerGuiSandbox,
     GuiDesktopConfig,
@@ -414,3 +415,32 @@ def test_lume_vm_sandbox_api_url_validation_and_http_lifecycle():
     assert calls[1] == ("POST", "/lume/vms/clone", {"name": "vm-http-1", "newName": "vm-http-fork"})
     assert calls[2][:2] == ("POST", "/lume/vms/vm-http-1/stop")
 
+
+@pytest.mark.parametrize("make,what", [
+    (lambda: DockerGuiSandbox(container_name="gui-slow"), "GUI sandbox command"),
+    (lambda: LumeVmSandbox("vm-slow"), "Lume VM command"),
+])
+def test_run_command_time_limit_failure_and_exit_code(make, what):
+    sb = make()
+    sb._is_running = True
+    slow = _make_fake_proc(None)
+    slow.communicate = AsyncMock(side_effect=asyncio.TimeoutError)
+    ended = _make_fake_proc(3, stdout=b"out\xff", stderr=b"err")
+
+    async def _run():
+        with patch("asyncio.create_subprocess_exec",
+                   new=AsyncMock(side_effect=[slow, OSError("no such program"), ended])) as spawn:
+            return [await sb.run_command("x", timeout=2.5) for _ in range(3)], spawn.call_args_list
+
+    (late, failed, done), calls = asyncio.run(_run())
+    assert (late.status, late.error, late.duration_seconds, late.exit_code) == (
+        SandboxStatus.TIMEOUT, f"{what} timed out after 2.5s", 2.5, None)
+    slow.kill.assert_called_once_with()
+    slow.wait.assert_awaited_once_with()
+    assert (failed.status, failed.error) == (SandboxStatus.FAILED, "no such program")
+    assert (done.status, done.exit_code, done.stdout, done.stderr, done.error) == (
+        SandboxStatus.COMPLETED, 3, "out\ufffd", "err", None)
+    for result in (late, failed, done):
+        assert result.execution_id and result.started_at <= result.completed_at
+    for call in calls:
+        assert call.kwargs == {"stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE}

@@ -16,7 +16,7 @@ import {
   unregisterToolPlace,
   type ToolPlaceLike,
 } from '../../../../src/agent/features/placement';
-import { checkCodeSafety } from '../../../../src/agent/features/sandbox';
+import { checkCodeSafety, formatWarnings } from '../../../../src/agent/features/sandbox';
 import { SteeringPriority } from '../../../../src/agent/features/message-steering';
 import { registerRuntime, unregisterRuntime } from '../../../../src/runtime';
 import { registerAuthProvider, resetAuthProviders } from '../../../../src/llm';
@@ -27,7 +27,7 @@ const mockLlm = {
   textQueue: [] as any[],
 };
 
-jest.mock('../../../../src/llm/openai', () => ({
+jest.mock('../../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string, opts: any) => {
     mockLlm.calls.push({ method: 'construct', args: [model, opts] });
     const next = (queue: any[], fallback: any) => {
@@ -125,7 +125,7 @@ describe('Agent: backend and runOn', () => {
   });
 
   it('rejects an unregistered runOn instead of running locally and billing the wrong place', () => {
-    expect(() => new Agent({ instructions: 'x', ...quiet, runOn: 'anthropic' }))
+    expect(() => new Agent({ instructions: 'x', ...quiet, runOn: 'elsewhere' }))
       .toThrow(/not a known managed runtime/);
   });
 
@@ -185,7 +185,7 @@ describe('Agent: toolsRunOn', () => {
   it('rejects an unregistered place at construction rather than running tools locally', () => {
     // 'docker' used to be unregistered and was the example here; it is a real
     // place now (compute providers), so this uses a name that genuinely is not.
-    expect(() => new Agent({ instructions: 'x', ...quiet, toolsRunOn: 'e2b' }))
+    expect(() => new Agent({ instructions: 'x', ...quiet, toolsRunOn: 'elsewhere' }))
       .toThrow(/not a known place/);
   });
 });
@@ -487,14 +487,23 @@ describe('Agent: sandbox', () => {
     expect(warnings[0].lineNumber).toBe(1);
   });
 
+  it('the note under the warnings does not promise that a subprocess isolates', () => {
+    const warnings = checkCodeSafety('eval(x)');
+    expect(formatWarnings(warnings, 'subprocess')).toMatch(/can reach your files/);
+    expect(formatWarnings(warnings, 'subprocess')).not.toMatch(/real isolation/);
+    expect(formatWarnings(warnings, 'docker')).toMatch(/sandbox provides real isolation/);
+  });
+
   it('the pre-check is language-aware', () => {
     expect(checkCodeSafety('rm -rf /', 'bash').map((w) => w.severity)).toContain('critical');
     expect(checkCodeSafety('rm -rf /', 'python')).toEqual([]);
+    // The example of the documentation: the import is on a line of its own.
+    expect(checkCodeSafety('import os\nos.system("ls")')).toMatchObject([{ severity: 'high', lineNumber: 2 }]);
   });
 
   it('rejects an unregistered sandbox type instead of running locally', async () => {
-    const agent = new Agent({ instructions: 'x', ...quiet, sandbox: { sandboxType: 'docker' } });
-    await expect(agent.executeCode('print(1)')).rejects.toThrow(/No sandbox runner is registered for "docker"/);
+    const agent = new Agent({ instructions: 'x', ...quiet, sandbox: { sandboxType: 'elsewhere' } });
+    await expect(agent.executeCode('print(1)')).rejects.toThrow(/No sandbox runner is registered for "elsewhere"/);
   });
 
   it('runs the child in the configured workingDir and persists files between calls', async () => {

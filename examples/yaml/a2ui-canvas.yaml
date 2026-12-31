@@ -14,6 +14,6 @@ agent:
     You are a helpful assistant. When the user asks for UI elements
     (buttons, cards, forms), call send_a2ui_messages with valid A2UI v0.9 JSON.
     Use surface id "main" unless told otherwise.
-  llm: gpt-4o-mini
+  llm: gpt-6-luna
   tools:
     - send_a2ui_messages

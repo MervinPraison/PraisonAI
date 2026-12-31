@@ -27,24 +27,24 @@ agents:
       steps and hand each step to one teammate with an @mention. When the work
       is done, reply with a short summary of what was finished and what still
       needs a human decision.
-    model: gpt-4o-mini
+    model: gpt-6-luna
     max_budget: 0.50        # USD per copy of this member (its room and channel copies each count), resets on restart
     max_execution_time: 120 # seconds per turn
   researcher:
     instructions: "Find the facts the lead asks for. Cite a source for each one."
-    model: gpt-4o-mini
+    model: gpt-6-luna
     max_budget: 0.50
     max_execution_time: 120
   writer:
     instructions: >-
       Draft what the lead asks for. Never send anything to anyone outside this
       group; post drafts here for the human to approve.
-    model: gpt-4o-mini
+    model: gpt-6-luna
     max_budget: 0.50
     max_execution_time: 120
   critic:
     instructions: "Check facts and drafts. Mention @writer with anything to fix."
-    model: gpt-4o-mini
+    model: gpt-6-luna
     max_budget: 0.50
     max_execution_time: 120
 

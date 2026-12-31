@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use super::endpoint::{read_whole, timed_out, Deadline, Endpoint};
 use super::failure::{failure_from_error, find_error, redact, sanitize, ResponseMeta};
 use super::http::{reply_too_large, transport_failure, Service, MAX_REPLY_BYTES};
+use super::reply::refused;
 use super::retry::with_retries;
 use super::{
     events_from_response, LlmConfig, LlmEvent, LlmEventStream, LlmRequest, LlmResponse, Role,
@@ -65,7 +66,82 @@ pub(super) trait Wire: Send + Sync + 'static {
     /// Read a complete reply. `may_be_empty`: the model is answering tool
     /// results and may have nothing to add.
     fn read(body: &[u8], may_be_empty: bool) -> Result<LlmResponse, LlmFailure>;
+
+    /// Whether the API holds the answer to the schema of `request`.
+    fn supports_output_schema(_config: &LlmConfig, _request: &LlmRequest<'_>) -> bool {
+        true
+    }
 }
+
+/// `LlmProvider` for a struct around a [`Driver`]. The documentation in front of
+/// `supports_output_schema`, if any, says when the API takes a schema.
+macro_rules! impl_provider {
+    ($provider:ident { $(#[$when:meta])* supports_output_schema }) => {
+        #[async_trait::async_trait]
+        impl $crate::llm::LlmProvider for $provider {
+            async fn chat(
+                &self,
+                messages: &[$crate::llm::Message],
+                tools: Option<&[$crate::tools::ToolDefinition]>,
+            ) -> $crate::error::Result<$crate::llm::LlmResponse> {
+                let request = $crate::llm::LlmRequest::new(messages, tools);
+                self.respond(request).await
+            }
+
+            /// The text of [`chat_events`](crate::LlmProvider::chat_events), piece by piece.
+            ///
+            /// Tool calls are not text, so a reply that only calls tools gives an
+            /// empty stream here. Use `chat_events` when tools are offered.
+            async fn chat_stream(
+                &self,
+                messages: &[$crate::llm::Message],
+                tools: Option<&[$crate::tools::ToolDefinition]>,
+            ) -> $crate::error::Result<
+                Box<dyn futures::Stream<Item = $crate::error::Result<String>> + Send + Unpin>,
+            > {
+                let events = self.chat_events(messages, tools).await?;
+                Ok($crate::llm::text_of(events))
+            }
+
+            /// Returns once the first event has arrived. Failures before that point
+            /// are retried and returned here; later ones end the stream with an error.
+            async fn chat_events(
+                &self,
+                messages: &[$crate::llm::Message],
+                tools: Option<&[$crate::tools::ToolDefinition]>,
+            ) -> $crate::error::Result<$crate::llm::LlmEventStream> {
+                let request = $crate::llm::LlmRequest::new(messages, tools);
+                self.respond_events(request).await
+            }
+
+            async fn respond(
+                &self,
+                request: $crate::llm::LlmRequest<'_>,
+            ) -> $crate::error::Result<$crate::llm::LlmResponse> {
+                self.0.respond(request).await
+            }
+
+            /// Returns once the first event has arrived. Failures before that point
+            /// are retried and returned here; later ones end the stream with an error.
+            async fn respond_events(
+                &self,
+                request: $crate::llm::LlmRequest<'_>,
+            ) -> $crate::error::Result<$crate::llm::LlmEventStream> {
+                self.0.respond_events(request).await
+            }
+
+            $(#[$when])*
+            fn supports_output_schema(&self, request: &$crate::llm::LlmRequest<'_>) -> bool {
+                self.0.supports_output_schema(request)
+            }
+
+            fn model(&self) -> &str {
+                &self.0.config.model
+            }
+        }
+    };
+}
+pub(super) use impl_provider;
 
 /// Builds up a reply from stream events.
 pub(super) trait StreamReader: Send + 'static {
@@ -128,6 +204,10 @@ pub(super) struct Call<'a, W> {
 
 impl<W: Wire> Call<'_, W> {
     pub fn body(&self) -> Result<Value, LlmFailure> {
+        let mut messages = self.request.messages.iter();
+        if messages.any(|m| m.role != Role::User && !m.images.is_empty()) {
+            return Err(refused("only a user message can have images"));
+        }
         W::body(self.config, self.request, &self.endpoint, self.stream)
     }
 }
@@ -178,6 +258,11 @@ impl<W: Wire> Driver<W> {
         })
         .await;
         events.map_err(|failure| call.endpoint.sanitize(failure).into())
+    }
+
+    /// See [`Wire::supports_output_schema`].
+    pub fn supports_output_schema(&self, request: &LlmRequest<'_>) -> bool {
+        W::supports_output_schema(&self.config, request)
     }
 
     /// Check the settings. Fails before any network use.
@@ -489,7 +574,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::llm::{LlmProvider, Message, OpenAiProvider};
+    use crate::llm::test_server::{Reply, TestServer};
+    use crate::llm::{
+        AnthropicProvider, GeminiProvider, ImageInput, LlmProvider, Message, OpenAiProvider,
+        OpenAiResponsesProvider, OutputSchema,
+    };
+    use crate::tools::ToolDefinition;
 
     /// Whether this is a request with all of its body.
     fn is_whole(request: &[u8]) -> bool {
@@ -537,6 +627,143 @@ mod tests {
             let events: Vec<_> = events.await.unwrap().collect().await;
             assert!(matches!(events.last(), Some(Ok(LlmEvent::Completed(_)))));
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Each provider, set up for a server of its own.
+    async fn providers() -> Vec<(TestServer, Box<dyn LlmProvider>)> {
+        let mut all: Vec<(TestServer, Box<dyn LlmProvider>)> = Vec::new();
+        for index in 0..4 {
+            // Only the requests matter here, so the replies need not be right.
+            let replies = [(); 2].map(|()| Reply::json(serde_json::json!({})));
+            let server = TestServer::start(replies).await;
+            let config = LlmConfig::new("m").api_key("k").base_url(&server.base_url);
+            let config = config.max_retries(0);
+            let provider: Box<dyn LlmProvider> = match index {
+                0 => Box::new(OpenAiProvider::new(config)),
+                1 => Box::new(OpenAiResponsesProvider::new(config)),
+                2 => Box::new(AnthropicProvider::new(config)),
+                _ => Box::new(GeminiProvider::new(config)),
+            };
+            all.push((server, provider));
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn each_api_gets_images_in_its_own_form() {
+        use serde_json::json;
+        let data = ImageInput::bytes(b"\x89PNG\r\n\x1a\n").unwrap();
+        let web = "https://example.com/a.png";
+        let messages = [Message::user("What is this?").with_images([data])];
+        let on_the_web = [Message::user("").with_images([ImageInput::url(web).unwrap()])];
+        let uri = "data:image/png;base64,iVBORw0KGgo=";
+        let expected = [
+            (
+                "/messages/0/content",
+                json!([{"type": "text", "text": "What is this?"},
+                       {"type": "image_url", "image_url": {"url": uri}}]),
+                json!([{"type": "image_url", "image_url": {"url": web}}]),
+            ),
+            (
+                "/input/0/content",
+                json!([{"type": "input_text", "text": "What is this?"},
+                       {"type": "input_image", "image_url": uri}]),
+                json!([{"type": "input_image", "image_url": web}]),
+            ),
+            (
+                "/messages/0/content",
+                json!([{"type": "image", "source": {
+                            "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                       {"type": "text", "text": "What is this?"}]),
+                json!([{"type": "image", "source": {"type": "url", "url": web}}]),
+            ),
+            (
+                "/contents/0/parts",
+                json!([{"text": "What is this?"},
+                       {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]),
+                Value::Null,
+            ),
+        ];
+        for ((server, provider), (path, with_data, with_url)) in
+            providers().await.into_iter().zip(expected)
+        {
+            let _ = provider.chat(&messages, None).await;
+            let refused = provider.chat(&on_the_web, None).await.unwrap_err();
+            let requests = server.requests();
+            assert_eq!(requests[0].body.pointer(path), Some(&with_data), "{path}");
+            match requests.get(1) {
+                Some(request) => assert_eq!(request.body.pointer(path), Some(&with_url)),
+                None => {
+                    assert_eq!(with_url, Value::Null, "{refused}");
+                    assert!(
+                        refused.to_string().contains("ImageInput::load"),
+                        "{refused}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn images_of_others_than_the_user_are_refused() {
+        let image = ImageInput::url("https://example.com/a.png").unwrap();
+        let messages = [
+            Message::user("Hi"),
+            Message::assistant("Look").with_images([image]),
+            Message::user("And?"),
+        ];
+        for (server, provider) in providers().await {
+            let error = provider.chat(&messages, None).await.unwrap_err();
+            assert!(error.to_string().contains("only a user message"), "{error}");
+            assert!(server.requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn each_api_says_which_output_schemas_it_enforces() {
+        let known = OutputSchema::new(
+            "known",
+            serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}}),
+        );
+        let circular = OutputSchema::new("circular", serde_json::json!({"$ref": "#"}));
+        let unknown = OutputSchema::new("unknown", serde_json::json!({"not": {}}));
+        let tools = [ToolDefinition {
+            name: "t".into(),
+            description: "d".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let offers = |provider: &dyn LlmProvider| {
+            let plain = LlmRequest::new(&[], None);
+            let beside_tools = LlmRequest::new(&[], Some(&tools));
+            let requests = [
+                plain,
+                beside_tools,
+                plain.with_output(&known),
+                beside_tools.with_output(&known),
+                LlmRequest::new(&[], Some(&[])).with_output(&known),
+                plain.with_output(&circular),
+                plain.with_output(&unknown),
+            ];
+            requests.map(|request| provider.supports_output_schema(&request))
+        };
+        let model = LlmConfig::new;
+        assert_eq!(offers(&OpenAiProvider::new(model("m"))), [true; 7]);
+        assert_eq!(offers(&OpenAiResponsesProvider::new(model("m"))), [true; 7]);
+        assert_eq!(
+            offers(&AnthropicProvider::new(model("claude-opus-5-6"))),
+            [true, true, true, true, true, false, false]
+        );
+        assert_eq!(
+            offers(&GeminiProvider::new(model("gemini-3-pro"))),
+            [true, true, true, true, true, true, false]
+        );
+        // Before Gemini 3 not beside tools, also under a name with a prefix.
+        for old in ["gemini-2.5-pro", "gemini/gemini-2.5-pro"] {
+            assert_eq!(
+                offers(&GeminiProvider::new(model(old))),
+                [true, false, true, false, true, true, false]
+            );
         }
     }
 }

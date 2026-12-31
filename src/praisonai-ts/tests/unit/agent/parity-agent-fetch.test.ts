@@ -55,6 +55,7 @@ describe('OpenAI-compatible request body extras', () => {
       verbose: false,
       stream: false,
       fetch: fakeFetch,
+      baseURL: 'https://gateway.example/v1', // OpenAI itself refuses the field on gpt-4o
       reasoningEffort: 'high',
       llm: { model: 'gpt-4o-mini', maxTokens: 123 },
     });

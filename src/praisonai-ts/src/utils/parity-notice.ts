@@ -76,7 +76,8 @@ export function unhonouredCount(): number {
 
 const seen = new Set<string>();
 
-function silenced(): boolean {
+/** Whether PRAISONAI_PARITY_SILENT turns these notices off. */
+export function silenced(): boolean {
   const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
   return env?.PRAISONAI_PARITY_SILENT === '1' || env?.PRAISONAI_PARITY_SILENT === 'true';
 }
@@ -86,14 +87,19 @@ function silenced(): boolean {
  * honoured by the TypeScript implementation. Warns once per (surface, option).
  */
 export function notYetHonoured(surface: string, option: string, detail?: string): void {
+  sayOnce(surface, option, `is accepted for parity with the Python SDK but is not yet honoured in TypeScript.${detail ? ` ${detail}` : ''}`);
+}
+
+/** The same for an option that works, only not beside the others that were given. `why` is a sentence. */
+export function hasNoEffect(surface: string, option: string, why: string): void {
+  sayOnce(surface, option, `has no effect here. ${why}`);
+}
+
+function sayOnce(surface: string, option: string, what: string): void {
   const key = `${surface}.${option}`;
   if (seen.has(key)) return;
   seen.add(key);
-  if (silenced()) return;
-  const extra = detail ? ` ${detail}` : '';
-  console.warn(
-    `[praisonai] ${surface}: option "${option}" is accepted for parity with the Python SDK but is not yet honoured in TypeScript.${extra}`
-  );
+  if (!silenced()) console.warn(`[praisonai] ${surface}: option "${option}" ${what}`);
 }
 
 /** Every (surface, option) pair reported so far, as "Surface.option" keys. */
@@ -104,4 +110,17 @@ export function unhonouredOptions(): string[] {
 /** Test helper: forget previously reported keys so warnings fire again. */
 export function resetParityNotices(): void {
   seen.clear();
+}
+
+/** The settings that are not in `known`, which is in camelCase; the snake_case of a known one counts as known. */
+export function unknownFields(value: Record<string, unknown>, known: readonly string[]): Record<string, unknown> {
+  const camel = (key: string) => key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !known.includes(camel(key))));
+}
+
+/** Say which settings of an option nothing reads, a misspelled one for example. */
+export function warnUnknownFields(option: string, value: Record<string, unknown>, known: readonly string[]): void {
+  const unknown = Object.keys(unknownFields(value, known));
+  if (unknown.length === 0 || silenced()) return;
+  console.warn(`[praisonai] ${option}: nothing reads ${unknown.join(', ')}. Valid fields: ${known.join(', ')}`);
 }

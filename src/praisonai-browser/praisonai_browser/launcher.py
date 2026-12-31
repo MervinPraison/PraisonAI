@@ -4,6 +4,7 @@ Enables running browser agent from CLI without manual sidepanel interaction.
 """
 
 import asyncio
+import json
 import logging
 import os
 import platform
@@ -81,6 +82,35 @@ def find_extension_path() -> Optional[str]:
             return os.path.abspath(candidate)
     
     return None
+
+
+def count_extensions(health: dict) -> int:
+    """How many Chrome extensions the bridge's /health reply reports.
+
+    ``connections`` also counts command line clients, so it is used only for
+    older bridges that do not report ``extension_connections``.
+    """
+    extensions = health.get("extension_connections")
+    return health.get("connections", 0) if extensions is None else extensions
+
+
+INCOMPATIBLE_EXTENSION = (
+    "The connected Chrome extension is not compatible with this bridge. "
+    "Update the extension or use --engine cdp."
+)
+
+
+def extension_state(health: dict) -> str:
+    """``none``, ``incompatible``, ``unverified`` or ``compatible`` for a /health reply.
+
+    With several extensions the best one counts. A bridge that does not report
+    the ``extensions`` list yet gives ``unverified``.
+    """
+    if count_extensions(health) < 1:
+        return "none"
+    listed = health.get("extensions")
+    found = [e.get("compatibility") for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
+    return next((s for s in ("compatible", "unverified", "incompatible") if s in found), "unverified")
 
 
 class BrowserLauncher:
@@ -184,15 +214,18 @@ class BrowserLauncher:
         import websockets
         import aiohttp
         
+        usable = ("compatible", "unverified")
+        health_timeout = aiohttp.ClientTimeout(total=2)
+
         # Check if extension is already connected
         async def check_existing_connection():
-            """Check if an extension is already connected to server."""
+            """Check if a usable extension is already connected to server."""
             try:
                 async with aiohttp.ClientSession() as session:
-                    async with session.get(f"http://localhost:{self.server_port}/health") as resp:
+                    async with session.get(f"http://localhost:{self.server_port}/health", timeout=health_timeout) as resp:
                         if resp.status == 200:
                             data = await resp.json()
-                            return data.get("connections", 0) >= 1
+                            return extension_state(data) in usable
             except Exception:
                 pass
             return False
@@ -248,39 +281,48 @@ class BrowserLauncher:
         import aiohttp
         
         async def wait_for_extension(max_wait=25):
-            """Poll /health until 1+ connections (extension)."""
+            """Poll /health until a usable extension is connected; return the last state."""
             health_url = f"http://localhost:{self.server_port}/health"
+            state = "none"
             start = time.time()
             while time.time() - start < max_wait:
                 try:
                     async with aiohttp.ClientSession() as session:
-                        async with session.get(health_url) as resp:
+                        async with session.get(health_url, timeout=health_timeout) as resp:
                             if resp.status == 200:
                                 data = await resp.json()
-                                connections = data.get("connections", 0)
-                                logger.debug(f"Server connections: {connections}")
-                                if connections >= 1:  # Just need extension connected
-                                    return True
+                                logger.debug(f"Bridge health: {data}")
+                                state = extension_state(data)
+                                if state in usable:
+                                    break
                 except Exception:
                     pass
                 await asyncio.sleep(0.5)
-            return False
-        
+            return state
+
         # Give Chrome time to start, then wait for extension
         await asyncio.sleep(5)  # Initial Chrome startup
-        extension_connected = await wait_for_extension()
-        if not extension_connected:
-            logger.warning("Extension did not connect in time, proceeding anyway")
-        
+        state = await wait_for_extension()
+        if state not in usable:
+            error = INCOMPATIBLE_EXTENSION if state == "incompatible" else (
+                f"No Chrome extension connected to the bridge on port {self.server_port} in time. "
+                "Check that the bridge is running and the extension is loaded."
+            )
+            logger.error(error)
+            return {"status": "error", "goal": goal, "error": error}
+
         # Connect to the bridge server and send goal
         ws_url = f"ws://localhost:{self.server_port}/ws"
         
         try:
             async with websockets.connect(ws_url, ping_interval=30) as ws:
                 # Start session - server will broadcast to extension
-                await ws.send(
-                    f'{{"type": "start_session", "goal": "{goal}", "model": "{self.model}"}}'
-                )
+                await ws.send(json.dumps({
+                    "type": "start_session",
+                    "goal": goal,
+                    "model": self.model,
+                    "max_steps": self.max_steps,
+                }))
                 
                 start_time = time.time()
                 session_id = None
@@ -288,7 +330,6 @@ class BrowserLauncher:
                 while time.time() - start_time < timeout:
                     try:
                         message = await asyncio.wait_for(ws.recv(), timeout=10)
-                        import json
                         data = json.loads(message)
                         
                         if data.get("type") == "status":

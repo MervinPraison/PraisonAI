@@ -4,19 +4,20 @@
  * Demonstrates basic text generation using the AI SDK backend.
  * 
  * Usage:
- *   npx ts-node examples/ai-sdk/basic-chat.ts
+ *   npm install ai @ai-sdk/openai        # Node 18 and 20: ai@6 @ai-sdk/openai@3
+ *   npx tsx examples/ai-sdk/basic-chat.ts
  * 
  * Required environment variables:
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
 
 async function main() {
   console.log('AI SDK Basic Chat Example\n');
 
   // Create a backend for OpenAI
-  const backend = createAISDKBackend('openai/gpt-4o-mini', {
+  const backend = createAISDKBackend('openai/gpt-6-luna', {
     timeout: 30000,
     maxRetries: 2,
   });
@@ -30,8 +31,7 @@ async function main() {
       { role: 'system', content: 'You are a helpful assistant.' },
       { role: 'user', content: 'What is the capital of France? Answer in one sentence.' }
     ],
-    temperature: 0.7,
-    maxTokens: 100,
+    maxTokens: 1000,
   });
 
   console.log('Response:', result.text);

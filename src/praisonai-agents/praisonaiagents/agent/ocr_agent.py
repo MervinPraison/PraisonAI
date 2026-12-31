@@ -88,8 +88,10 @@ class OCRAgent(_MediaAgentHelpers):
             ocr: OCR configuration
             verbose: Verbosity level for output
         """
-        from ..utils.model_alias import resolve_model_name
-        llm = resolve_model_name(llm, model, "OCRAgent")
+        from ..utils.model_alias import resolve_model_connection
+        llm, base_url, api_key = resolve_model_connection(
+            llm, model, "OCRAgent", base_url, api_key
+        )
         
         self.name = name or "OCRAgent"
         self.instructions = instructions
@@ -121,7 +123,6 @@ class OCRAgent(_MediaAgentHelpers):
             try:
                 import litellm
                 litellm.telemetry = False
-                litellm.success_callback = []
                 self._litellm = litellm
             except ImportError:
                 raise ImportError(

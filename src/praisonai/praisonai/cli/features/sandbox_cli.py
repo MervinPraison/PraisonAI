@@ -28,6 +28,36 @@ def _ensure_backends():
 class SandboxHandler:
     """Handler for sandbox CLI commands."""
     
+    def _open_sandbox(self, sandbox_type: str, image: str):
+        """Return a new sandbox, or None (with the error printed) if a package is missing.
+        
+        Exits with code 2 when the backend is not available.
+        """
+        try:
+            from praisonai_sandbox._registry import SandboxRegistry
+            
+            registry = SandboxRegistry.default()
+            try:
+                sandbox_class = registry.resolve(sandbox_type)
+            except ValueError as e:
+                # Don't silently downgrade. Fail loud, give a fix-it hint.
+                print(
+                    f"Error: sandbox '{sandbox_type}' is unavailable: {e}\n"
+                    f"Available: {registry.list_names()}\n"
+                    f"To install the optional backend:  pip install praisonai-sandbox[{sandbox_type}] "
+                    f"or pip install \"praisonai[sandbox]\"\n"
+                    f"Or explicitly choose another sandbox:  --sandbox-type subprocess"
+                )
+                sys.exit(2)
+            
+            # Pass image parameter only for Docker sandbox
+            if sandbox_type == "docker":
+                return sandbox_class(image=image)
+            return sandbox_class()
+        except ImportError as e:
+            print(f"Error: {e}")
+            return None
+    
     def run(
         self,
         code: Optional[str] = None,
@@ -47,44 +77,21 @@ class SandboxHandler:
         """
         if not code and not file:
             print("Error: Provide code via --code or --file")
-            return
+            sys.exit(2)
         
         _ensure_backends()
         
         if file:
             if not os.path.exists(file):
                 print(f"Error: File not found: {file}")
-                return
+                sys.exit(1)
             with open(file, "r") as f:
                 code = f.read()
         
-        try:
-            from praisonaiagents.sandbox import ResourceLimits
-            
-            from praisonai_sandbox._registry import SandboxRegistry
-            
-            registry = SandboxRegistry.default()
-            try:
-                sandbox_class = registry.resolve(sandbox_type)
-            except ValueError as e:
-                # Don't silently downgrade. Fail loud, give a fix-it hint.
-                print(
-                    f"Error: sandbox '{sandbox_type}' is unavailable: {e}\n"
-                    f"Available: {registry.list_names()}\n"
-                    f"To install the optional backend:  pip install praisonai-sandbox[{sandbox_type}] "
-                    f"or pip install \"praisonai[sandbox]\"\n"
-                    f"Or explicitly choose another sandbox:  --sandbox-type subprocess"
-                )
-                sys.exit(2)
-            
-            # Pass image parameter only for Docker sandbox
-            if sandbox_type == "docker":
-                sandbox = sandbox_class(image=image)
-            else:
-                sandbox = sandbox_class()
-        except ImportError as e:
-            print(f"Error: {e}")
-            return
+        sandbox = self._open_sandbox(sandbox_type, image)
+        if sandbox is None:
+            sys.exit(1)
+        from praisonaiagents.sandbox import ResourceLimits
         
         limits = ResourceLimits(timeout_seconds=timeout)
         
@@ -105,7 +112,9 @@ class SandboxHandler:
                     if result.error:
                         print(f"Error: {result.error}")
                 
-                return result.exit_code or 0
+                if result.status.value == "timeout":
+                    return 124
+                return result.exit_code or (0 if result.status.value == "completed" else 1)
             finally:
                 await sandbox.stop()
         
@@ -125,33 +134,10 @@ class SandboxHandler:
             image: Docker image to use
         """
         _ensure_backends()
-        try:
-            from praisonaiagents.sandbox import ResourceLimits
-            
-            from praisonai_sandbox._registry import SandboxRegistry
-            
-            registry = SandboxRegistry.default()
-            try:
-                sandbox_class = registry.resolve(sandbox_type)
-            except ValueError as e:
-                # Don't silently downgrade. Fail loud, give a fix-it hint.
-                print(
-                    f"Error: sandbox '{sandbox_type}' is unavailable: {e}\n"
-                    f"Available: {registry.list_names()}\n"
-                    f"To install the optional backend:  pip install praisonai-sandbox[{sandbox_type}] "
-                    f"or pip install \"praisonai[sandbox]\"\n"
-                    f"Or explicitly choose another sandbox:  --sandbox-type subprocess"
-                )
-                sys.exit(2)
-            
-            # Pass image parameter only for Docker sandbox
-            if sandbox_type == "docker":
-                sandbox = sandbox_class(image=image)
-            else:
-                sandbox = sandbox_class()
-        except ImportError as e:
-            print(f"Error: {e}")
-            return
+        sandbox = self._open_sandbox(sandbox_type, image)
+        if sandbox is None:
+            sys.exit(1)
+        from praisonaiagents.sandbox import ResourceLimits
         
         print(f"Starting {sandbox_type} sandbox shell...")
         print("Type 'exit' or Ctrl+D to quit")
@@ -206,10 +192,8 @@ class SandboxHandler:
 
             manager = SandboxManager(SandboxConfig.subprocess())
             for name, info in sorted(manager.get_available_types().items()):
-                if info.get("available"):
-                    print(f"  {name}: Available")
-                    continue
+                state = "Available" if info.get("available") else "Unavailable"
                 hint = "; ".join(info.get("requires") or [])
-                print(f"  {name}: Unavailable" + (f" ({hint})" if hint else ""))
+                print(f"  {name}: {state}" + (f" ({hint})" if hint else ""))
         except ImportError as exc:
             print(f"  Error: {exc}")

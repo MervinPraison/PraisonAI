@@ -7,12 +7,14 @@ Provides serverless code execution on Modal's cloud platform.
 from __future__ import annotations
 
 import logging
+import shlex
 import sys
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Union
 
 from praisonaiagents.sandbox import (
+    SandboxConfig,
     SandboxResult,
     SandboxStatus,
     ResourceLimits,
@@ -86,15 +88,21 @@ class ModalSandbox:
         image: Optional[str] = None,
         timeout: int = 300,
         app_name: Optional[str] = None,
+        config: Optional[SandboxConfig] = None,
     ):
         """Initialize the Modal sandbox.
         
         Args:
-            gpu: GPU type ("T4", "A10G", "A100", etc.)
+            gpu: GPU name as Modal spells it ("T4", "A10G", "A100:2", etc.)
             image: Docker image to use as base
             timeout: Maximum execution time in seconds
             app_name: Optional Modal app name
+            config: Only its security policy is read: Modal applies none, so a
+                policy with limits is refused here
         """
+        from ._enforce import require_remote_enforceable
+
+        require_remote_enforceable("ModalSandbox", config)
         self.gpu = gpu
         # Default to the RUNNING interpreter's Python. A serialized function
         # is pickled locally and unpickled in the image, so the two Pythons
@@ -140,22 +148,20 @@ class ModalSandbox:
             self._app = modal.App(self.app_name)
             
             # Configure image
+            image = _modal_base_image(self.image)
             if self.gpu:
-                gpu_config = modal.gpu.T4() if self.gpu.upper() == "T4" else \
-                           modal.gpu.A10G() if self.gpu.upper() == "A10G" else \
-                           modal.gpu.A100() if self.gpu.upper() == "A100" else \
-                           modal.gpu.T4()  # Default fallback
-                           
-                image = _modal_base_image(self.image).pip_install("torch", "numpy")
-            else:
-                image = _modal_base_image(self.image)
-                gpu_config = None
+                image = image.pip_install("torch", "numpy")
             
             # Create function for code execution
             @self._app.function(
                 image=image,
-                gpu=gpu_config,
-                timeout=self.timeout,
+                # The name goes to Modal as it is. Modal refuses a name that it
+                # does not know, so nobody pays for another card by mistake.
+                gpu=self.gpu or None,
+                # Longer than one run may take, so a run that hits its limit
+                # is still reported as a timeout, with what it printed.
+                # Modal takes at most a day.
+                timeout=max(self.timeout, min(self.timeout + 10, 86400)),
                 # Modal renamed these on 2025-02-24 and the old spellings now
                 # raise rather than warn, so `run_in="modal"` failed before the
                 # sandbox was ever built. Both names are passed through a
@@ -166,7 +172,13 @@ class ModalSandbox:
                 serialized=True,
                 **_modal_scaling_kwargs(),
             )
-            def execute_code(code: str, language: str = "python", env_vars: Dict[str, str] = None):
+            def execute_code(
+                code: str,
+                language: str = "python",
+                env_vars: Dict[str, str] = None,
+                timeout: Optional[int] = None,
+                cwd: Optional[str] = None,
+            ):
                 """Execute code in Modal environment."""
                 import logging
                 import subprocess
@@ -214,8 +226,11 @@ class ModalSandbox:
                         cmd,
                         capture_output=True,
                         text=True,
-                        timeout=execution_timeout,
+                        # The function itself ends after execution_timeout, so a
+                        # longer limit for one run can't be kept.
+                        timeout=min(timeout or execution_timeout, execution_timeout),
                         env=execution_env,
+                        cwd=cwd or None,
                     )
 
                     return {
@@ -223,11 +238,18 @@ class ModalSandbox:
                         "stdout": result.stdout,
                         "stderr": result.stderr,
                     }
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as e:
+                    # What was printed so far is None or bytes, even with text=True
+                    def as_text(output):
+                        if isinstance(output, bytes):
+                            return output.decode("utf-8", "replace")
+                        return output or ""
+
                     return {
                         "exit_code": TIMEOUT_EXIT_CODE,
-                        "stdout": "",
-                        "stderr": "Execution timed out",
+                        "stdout": as_text(e.stdout),
+                        "stderr": as_text(e.stderr),
+                        "error": f"Execution timed out after {e.timeout}s",
                     }
                 except Exception as e:
                     return {
@@ -290,9 +312,10 @@ class ModalSandbox:
         Args:
             code: Code to execute
             language: Programming language (python, bash, etc.)
-            limits: Resource limits (timeout used from limits)
+            limits: Resource limits. Only timeout_seconds is used, up to the
+                timeout of the constructor
             env: Environment variables
-            working_dir: Working directory (not used in serverless)
+            working_dir: Working directory in the container
             
         Returns:
             Execution result
@@ -308,13 +331,22 @@ class ModalSandbox:
             result = await self._function.remote.aio(
                 code=code,
                 language=language,
-                env_vars=env or {}
+                env_vars=env or {},
+                timeout=limits.timeout_seconds if limits else None,
+                cwd=working_dir,
             )
             
             completed_at = time.time()
             duration = completed_at - started_at
             
-            status = SandboxStatus.COMPLETED if result["exit_code"] == 0 else SandboxStatus.FAILED
+            # Only a time limit sets "error". A script may end with code 124 too.
+            error = result.get("error")
+            if error:
+                status = SandboxStatus.TIMEOUT
+            elif result["exit_code"] == 0:
+                status = SandboxStatus.COMPLETED
+            else:
+                status = SandboxStatus.FAILED
             
             return SandboxResult(
                 execution_id=execution_id,
@@ -322,6 +354,7 @@ class ModalSandbox:
                 exit_code=result["exit_code"],
                 stdout=result["stdout"],
                 stderr=result["stderr"],
+                error=error,
                 duration_seconds=duration,
                 started_at=started_at,
                 completed_at=completed_at,
@@ -398,7 +431,7 @@ class ModalSandbox:
     ) -> SandboxResult:
         """Run a shell command on Modal platform."""
         if isinstance(command, list):
-            command = " ".join(command)
+            command = shlex.join(command)
         
         return await self.execute(command, "bash", limits, env, working_dir)
     

@@ -759,7 +759,8 @@ class ShellTools:
             return None
         return getattr(state, 'cancel_event', None)
 
-    def _kill_process_tree(self, process):
+    @staticmethod
+    def _kill_process_tree(process):
         """Kill a child process and its descendants (best-effort).
 
         Uses psutil to reach the whole tree when available, falling back to

@@ -31,7 +31,7 @@ async def main():
     sandboxed = SandboxedAgent(
         compute="e2b",  # tool execution runs in E2B cloud
         config=SandboxedAgentConfig(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             system="You are a concise coding assistant.",
             name="E2BRuntimeAgent",
         ),

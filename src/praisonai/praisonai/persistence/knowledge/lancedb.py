@@ -8,9 +8,21 @@ Install: pip install lancedb
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument
+from .base import KnowledgeStore, KnowledgeDocument, refuse_ids_with_filters, validate_identifier
+from .base import metadata_from_text, metadata_to_text
 
 logger = logging.getLogger(__name__)
+
+
+def _quote(value: Any) -> str:
+    """A value as a SQL string literal: a quote inside it is doubled."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _where(filters: Dict[str, Any]) -> str:
+    return " AND ".join(
+        f"{validate_identifier(k, 'filter name')} = {_quote(v)}" for k, v in filters.items()
+    )
 
 
 class LanceDBKnowledgeStore(KnowledgeStore):
@@ -59,6 +71,7 @@ class LanceDBKnowledgeStore(KnowledgeStore):
             pa.field("content_hash", pa.string()),
             pa.field("created_at", pa.float64()),
             pa.field("vector", pa.list_(pa.float32(), dimension)),
+            pa.field("metadata", pa.string()),
         ])
         
         self._db.create_table(name, schema=schema)
@@ -89,12 +102,28 @@ class LanceDBKnowledgeStore(KnowledgeStore):
             self._tables[name] = self._db.open_table(name)
         return self._tables[name]
     
+    def _add_metadata_column(self, name: str) -> bool:
+        """Add the metadata column to a table made before it existed. Returns False if that fails."""
+        table = self._get_table(name)
+        if "metadata" in table.schema.names:
+            return True
+        try:
+            table.add_columns({"metadata": "cast('' as string)"})
+        except Exception as e:
+            # Another program may have added it: open the newest version and look again.
+            self._tables.pop(name, None)
+            if "metadata" not in self._get_table(name).schema.names:
+                logger.warning(f"Metadata is not saved, because {name} has no metadata column: {e}")
+                return False
+        return True
+    
     def insert(
         self,
         collection: str,
         documents: List[KnowledgeDocument]
     ) -> List[str]:
         """Insert documents."""
+        with_metadata = self._add_metadata_column(collection)
         table = self._get_table(collection)
         
         data = []
@@ -103,13 +132,16 @@ class LanceDBKnowledgeStore(KnowledgeStore):
             if doc.embedding is None:
                 raise ValueError(f"Document {doc.id} has no embedding")
             
-            data.append({
+            row = {
                 "id": doc.id,
                 "content": doc.content,
                 "content_hash": doc.content_hash or "",
                 "created_at": doc.created_at,
                 "vector": doc.embedding,
-            })
+            }
+            if with_metadata:
+                row["metadata"] = metadata_to_text(doc.metadata)
+            data.append(row)
             ids.append(doc.id)
         
         table.add(data)
@@ -123,6 +155,11 @@ class LanceDBKnowledgeStore(KnowledgeStore):
         """Insert or update documents."""
         # LanceDB doesn't have native upsert, delete then insert
         ids = [doc.id for doc in documents]
+        for doc in documents:  # fail before anything is deleted
+            if doc.embedding is None:
+                raise ValueError(f"Document {doc.id} has no embedding")
+            metadata_to_text(doc.metadata)
+        self._add_metadata_column(collection)
         self.delete(collection, ids)
         return self.insert(collection, documents)
     
@@ -140,8 +177,7 @@ class LanceDBKnowledgeStore(KnowledgeStore):
         query = table.search(query_embedding).limit(limit)
         
         if filters:
-            where_clauses = [f"{k} = '{v}'" for k, v in filters.items()]
-            query = query.where(" AND ".join(where_clauses))
+            query = query.where(_where(filters))
         
         results = query.to_pandas()
         
@@ -154,7 +190,7 @@ class LanceDBKnowledgeStore(KnowledgeStore):
                 id=row["id"],
                 content=row["content"],
                 embedding=None,
-                metadata={},
+                metadata=metadata_from_text(row.get("metadata")),
                 content_hash=row.get("content_hash"),
                 created_at=row.get("created_at", 0),
             )
@@ -170,7 +206,7 @@ class LanceDBKnowledgeStore(KnowledgeStore):
         """Get documents by IDs."""
         table = self._get_table(collection)
         
-        id_list = ", ".join([f"'{i}'" for i in ids])
+        id_list = ", ".join(_quote(i) for i in ids)
         results = table.search().where(f"id IN ({id_list})").to_pandas()
         
         documents = []
@@ -179,7 +215,7 @@ class LanceDBKnowledgeStore(KnowledgeStore):
                 id=row["id"],
                 content=row["content"],
                 embedding=list(row["vector"]) if "vector" in row else None,
-                metadata={},
+                metadata=metadata_from_text(row.get("metadata")),
                 content_hash=row.get("content_hash"),
                 created_at=row.get("created_at", 0),
             )
@@ -194,15 +230,15 @@ class LanceDBKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_ids_with_filters(ids, filters)
         table = self._get_table(collection)
         
         if ids:
-            id_list = ", ".join([f"'{i}'" for i in ids])
+            id_list = ", ".join(_quote(i) for i in ids)
             table.delete(f"id IN ({id_list})")
             return len(ids)
         elif filters:
-            where_clauses = [f"{k} = '{v}'" for k, v in filters.items()]
-            table.delete(" AND ".join(where_clauses))
+            table.delete(_where(filters))
             return -1
         return 0
     

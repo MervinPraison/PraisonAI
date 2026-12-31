@@ -3,6 +3,9 @@
  * For persistent storage of sessions, messages, and runs
  */
 
+import { setHidden } from '../utils/hidden';
+import { optionalImport } from '../utils/optional-import';
+
 export interface PostgresConfig {
   connectionString?: string;
   host?: string;
@@ -36,9 +39,14 @@ export class NeonPostgresAdapter implements PostgresAdapter {
       const { host, port, database, user, password, ssl } = config;
       this.connectionString = `postgres://${user}:${password}@${host}:${port || 5432}/${database}${ssl ? '?sslmode=require' : ''}`;
     }
+    setHidden(this, { connectionString: this.connectionString });
   }
 
   async query<T = any>(sql: string, params?: any[]): Promise<T[]> {
+    return (await this.send(sql, params)).rows || [];
+  }
+
+  private async send(sql: string, params?: any[]): Promise<{ rows?: any[]; rowCount?: number | null }> {
     // Neon's serverless driver posts to `https://${host}/sql`. Derive the host
     // via the URL API — the previous replace/split produced `https:/sql` for
     // any connection string with a database path, so every request failed.
@@ -61,24 +69,44 @@ export class NeonPostgresAdapter implements PostgresAdapter {
       throw new Error(`PostgreSQL error: ${response.status} - ${error}`);
     }
 
-    const data = await response.json();
-    return data.rows || [];
+    return response.json();
   }
 
   async execute(sql: string, params?: any[]): Promise<{ rowCount: number }> {
-    const rows = await this.query(sql, params);
-    return { rowCount: rows.length };
+    const { rows, rowCount } = await this.send(sql, params);
+    return { rowCount: rowCount ?? rows?.length ?? 0 };
   }
 
+  /**
+   * Run `fn` in one transaction: all of its statements count, or none does.
+   * Send them through the client that `fn` gets. Each HTTP request is a session of
+   * its own, so this opens a connection to the database, with the `pg` package.
+   */
   async transaction<T>(fn: (client: PostgresAdapter) => Promise<T>): Promise<T> {
-    await this.execute('BEGIN');
+    // @ts-ignore -- optional peer dependency
+    const pg: any = await optionalImport<any>('pg', () => import('pg'), { neededBy: 'NeonPostgresAdapter.transaction()' });
+    const connection = new (pg.Client ?? pg.default.Client)({ connectionString: this.connectionString });
+    // The statement that fails reports it; without a listener it ends the process.
+    connection.on('error', () => undefined);
+    const client: PostgresAdapter = {
+      query: async (sql, params) => (await connection.query(sql, params)).rows,
+      execute: async (sql, params) => ({ rowCount: (await connection.query(sql, params)).rowCount ?? 0 }),
+      transaction: async () => { throw new Error('A transaction is open already: use its client.'); },
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      isConnected: () => true,
+    };
     try {
-      const result = await fn(this);
-      await this.execute('COMMIT');
+      await connection.connect();
+      await connection.query('BEGIN');
+      const result = await fn(client);
+      // After a failed statement PostgreSQL answers COMMIT with a rollback, and no error.
+      const { command } = await connection.query('COMMIT');
+      if (command !== 'COMMIT') throw new Error('The transaction was rolled back, because a statement in it failed.');
       return result;
-    } catch (error) {
-      await this.execute('ROLLBACK');
-      throw error;
+    } finally {
+      // Ends the transaction too, when it is still open.
+      await connection.end().catch(() => undefined);
     }
   }
 
@@ -133,14 +161,29 @@ export class MemoryPostgresAdapter implements PostgresAdapter {
     
     // Handle WHERE clause
     const whereMatch = sql.match(/where\s+(\w+)\s*=\s*\$(\d+)/i);
+    let result = rows;
     if (whereMatch && params) {
       const field = whereMatch[1];
       const paramIndex = parseInt(whereMatch[2]) - 1;
       const value = params[paramIndex];
-      return rows.filter(row => row[field] === value);
+      result = rows.filter(row => row[field] === value);
     }
-    
-    return rows;
+
+    // ORDER BY and LIMIT, as a real database would. Equal or missing values
+    // keep insertion order (newest last), so DESC still gives the last rows.
+    const order = sql.match(/order\s+by\s+(\w+)(?:\s+(asc|desc))?/i);
+    if (order) {
+      const dir = order[2]?.toLowerCase() === 'desc' ? -1 : 1;
+      result = result.map((row, i) => ({ row, i })).sort((a, b) => {
+        const [l, r] = [a.row[order[1]], b.row[order[1]]];
+        const c = l === r || l === undefined || r === undefined ? 0 : l < r ? -1 : 1;
+        return (c || a.i - b.i) * dir;
+      }).map(({ row }) => row);
+    }
+    const limit = sql.match(/\blimit\s+(\d+)/i);
+    if (limit) result = result.slice(0, Number(limit[1]));
+
+    return result;
   }
 
   private handleInsert(sql: string, params?: any[]): any[] {
@@ -240,7 +283,7 @@ export class MemoryPostgresAdapter implements PostgresAdapter {
 export class PostgresSessionStorage {
   private db: PostgresAdapter;
   private tableName: string;
-  private initialized: boolean = false;
+  private tables?: Promise<void>;
 
   constructor(db: PostgresAdapter, tableName: string = 'sessions') {
     this.db = db;
@@ -248,9 +291,19 @@ export class PostgresSessionStorage {
   }
 
   async init(): Promise<void> {
-    if (this.initialized) return;
+    this.tables ??= this.createTables().catch((error) => {
+      this.tables = undefined;
+      throw error;
+    });
+    await this.tables;
+  }
 
-    await this.db.execute(`
+  private async createTables(): Promise<void> {
+    // Of two programs that start together on an empty database, the second one fails in spite
+    // of IF NOT EXISTS, and then finds the table. Any other failure repeats.
+    const create = (sql: string) => this.db.execute(sql).catch(() => this.db.execute(sql));
+
+    await create(`
       CREATE TABLE IF NOT EXISTS ${this.tableName} (
         id TEXT PRIMARY KEY,
         data JSONB NOT NULL,
@@ -259,7 +312,7 @@ export class PostgresSessionStorage {
       )
     `);
 
-    await this.db.execute(`
+    await create(`
       CREATE TABLE IF NOT EXISTS ${this.tableName}_messages (
         id TEXT PRIMARY KEY,
         session_id TEXT NOT NULL REFERENCES ${this.tableName}(id),
@@ -269,8 +322,6 @@ export class PostgresSessionStorage {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
-
-    this.initialized = true;
   }
 
   async createSession(id: string, data: Record<string, any> = {}): Promise<void> {
@@ -318,12 +369,17 @@ export class PostgresSessionStorage {
   }
 
   async getMessages(sessionId: string, limit?: number): Promise<any[]> {
+    if (limit != null && !(limit > 0)) return [];
     await this.init();
-    let sql = `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at ASC`;
-    if (limit) {
-      sql += ` LIMIT ${limit}`;
+    if (!limit) {
+      return this.db.query(
+        `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at ASC`, [sessionId]);
     }
-    return this.db.query(sql, [sessionId]);
+    // The last N, back in the order they were said, as the other adapters give.
+    const rows = await this.db.query(
+      `SELECT * FROM ${this.tableName}_messages WHERE session_id = $1 ORDER BY created_at DESC LIMIT ${Math.trunc(limit)}`,
+      [sessionId]);
+    return rows.reverse();
   }
 }
 

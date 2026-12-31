@@ -18,6 +18,7 @@ Storage Structure:
 
 import os
 import json
+import re
 import time
 import sys
 import hashlib
@@ -26,6 +27,7 @@ from praisonaiagents._logging import get_logger
 from praisonaiagents.utils._cjk import CJK_RUN_RE, cjk_terms
 from praisonaiagents.utils.safe_path import safe_child
 import threading
+import unicodedata
 import weakref
 from collections import Counter
 from pathlib import Path
@@ -46,31 +48,107 @@ _store_locks = weakref.WeakValueDictionary()
 _store_locks_guard = threading.Lock()
 
 
+class _StoreLock:
+    """Reentrant lock on one store, held against other threads and other processes."""
+
+    def __init__(self, path):
+        from ..session.store import FileLock
+        self._thread_lock = threading.RLock()
+        self._file_lock = FileLock(str(path / ".store"))
+        self._timeout = self._file_lock.timeout
+        self.depth = 0
+
+    def acquire(self):
+        self._thread_lock.acquire()
+        try:
+            if not self.depth:
+                # A lock file that stays busy or cannot be opened is logged. The call
+                # then goes on without it, and the next one waits only briefly.
+                self._file_lock.timeout = self._timeout if self._file_lock.acquire() else 0.1
+            self.depth += 1
+        except BaseException:
+            self._thread_lock.release()
+            raise
+
+    def release(self):
+        self.depth -= 1
+        try:
+            if not self.depth:
+                self._file_lock.release()
+        finally:
+            self._thread_lock.release()
+
+
 def _shared_store_lock(path):
     """Share in-process transactions for instances targeting the same store."""
     key = os.path.normcase(str(path.resolve()))
     with _store_locks_guard:
         lock = _store_locks.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = _StoreLock(path)
             _store_locks[key] = lock
         return lock
 
 
-def _match_terms(text: str) -> Set[str]:
-    """Whitespace words, plus character bigrams of Han, kana and Hangul runs.
+# Two texts have no word in common because of the endings of "she'll", "we're" and "I've",
+# or because "won't" and "can't" start with "won" and "can".
+_CONTRACTION_RE = re.compile("(?:\\b\\w*n't|'(?:ll|re|ve))$")
+
+
+def _without_punctuation(word: str) -> Set[str]:
+    """``word`` without the punctuation around it, and its parts of two or more characters.
+
+    "alice?" gives "alice", "alice's" gives "alice's" and "alice", "c++?" gives "c++".
+    """
+    marks = {c for c in word if unicodedata.category(c)[0] in "PS"}
+    # The marks at the end of "C++" and "C#" are part of the name.
+    core = word.lstrip("".join(marks)).rstrip("".join(marks - {"+", "#"}))
+    parts = "".join(" " if c in marks else c for c in _CONTRACTION_RE.sub("", core)).split()
+    return {core, *(part for part in parts if len(part) > 1)} - {""}
+
+
+def _match_terms(text: str, as_written: bool = False) -> Set[str]:
+    """Whitespace words with and without punctuation, plus bigrams of Han, kana and Hangul runs.
+
+    A question ends in "?" and a fact in ".", so "alice?" has to match "alice"
+    and "alice:". The word as written stays a term.
+    ``as_written`` leaves out the words without punctuation.
 
     Korean attaches particles to words ("서울에") and Chinese and Japanese use
     no spaces, so a query word is usually only part of a written word. The
     bigrams let "서울" match "서울에" and "東京" match "東京に住んでいる".
-    Text without those scripts yields exactly ``set(text.split())``.
+    Text without punctuation and those scripts yields exactly ``set(text.split())``.
     """
+    if not as_written:
+        text = text.replace("\u2019", "'")  # typed and typeset text use different apostrophes
     terms: Set[str] = set()
     for word in text.split():
         terms.add(word)
+        if not as_written and not word.isalnum():
+            terms.update(_without_punctuation(word))
         for run in CJK_RUN_RE.findall(word):
             terms.update(cjk_terms(run))
     return terms
+
+
+class _Transaction:
+    """``with memory._lock:`` holds the store and first loads what others wrote to it."""
+
+    def __init__(self, memory, store_lock):
+        self._memory = weakref.ref(memory)
+        self._store_lock = store_lock
+
+    def __enter__(self):
+        self._store_lock.acquire()
+        try:
+            if self._store_lock.depth == 1:
+                self._memory()._load_changed()
+        except BaseException:
+            self._store_lock.release()
+            raise
+
+    def __exit__(self, *exc_info):
+        self._store_lock.release()
 
 
 @dataclass
@@ -211,10 +289,11 @@ class FileMemory:
         self.summaries_file = self.user_path / "summaries.json"
         
         # Load or create config
+        self._loaded_files: Dict[Path, Any] = {}
         self.config = self._load_config(config)
         
-        # Initialize thread-safe memory stores with lock for in-memory data protection
-        self._lock = _shared_store_lock(self.user_path)
+        # Every access to the stores below goes through this lock
+        self._lock = _Transaction(self, _shared_store_lock(self.user_path))
         self._short_term: List[MemoryItem] = []
         self._long_term: List[MemoryItem] = []
         self._entities: Dict[str, EntityItem] = {}
@@ -276,6 +355,8 @@ class FileMemory:
                 return data
         except (json.JSONDecodeError, IOError) as e:
             self._log(f"Error reading {filepath}: {e}", logging.WARNING)
+            if isinstance(e, OSError):
+                self._loaded_files.pop(filepath, None)  # not read: try again at the next access
             return default if default is not None else []
 
     
@@ -471,22 +552,33 @@ class FileMemory:
     
     def _load_all(self):
         """Load all memory data from files."""
-        # Load short-term
-        short_data = self._read_json(self.short_term_file, [])
-        self._short_term = [MemoryItem.from_dict(item) for item in short_data]
-        
-        # Load long-term
-        long_data = self._read_json(self.long_term_file, [])
-        self._long_term = [MemoryItem.from_dict(item) for item in long_data]
-        
-        # Load entities
-        entities_data = self._read_json(self.entities_file, {})
-        self._entities = {k: EntityItem.from_dict(v) for k, v in entities_data.items()}
-        
-        # Load summaries
-        self._summaries = self._read_json(self.summaries_file, [])
-        
-        self._log(f"Loaded {len(self._short_term)} short-term, {len(self._long_term)} long-term, {len(self._entities)} entities")
+        self._loaded_files.clear()
+        with self._lock:
+            self._log(f"Loaded {len(self._short_term)} short-term, {len(self._long_term)} long-term, {len(self._entities)} entities")
+    
+    def _load_changed(self):
+        """Load each file that changed since this instance last read it (lock held)."""
+        if self._changed(self.short_term_file):
+            self._short_term = [MemoryItem.from_dict(item) for item in self._read_json(self.short_term_file, [])]
+        if self._changed(self.long_term_file):
+            self._long_term = [MemoryItem.from_dict(item) for item in self._read_json(self.long_term_file, [])]
+        if self._changed(self.entities_file):
+            entities_data = self._read_json(self.entities_file, {})
+            self._entities = {k: EntityItem.from_dict(v) for k, v in entities_data.items()}
+        if self._changed(self.summaries_file):
+            self._summaries = self._read_json(self.summaries_file, [])
+    
+    def _changed(self, filepath: Path) -> bool:
+        """Whether ``filepath`` is not the version seen last; remembers the current one."""
+        try:
+            stat = filepath.stat()
+            version = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        except FileNotFoundError:
+            version = None
+        if filepath in self._loaded_files and self._loaded_files[filepath] == version:
+            return False
+        self._loaded_files[filepath] = version
+        return True
     
     def _save_short_term(self):
         """Save short-term memory to file."""
@@ -928,6 +1020,7 @@ class FileMemory:
         query: str,
         memory_types: Optional[List[str]] = None,
         limit: int = 10,
+        as_written: bool = False,
         **kwargs
     ) -> List[Dict[str, Any]]:
         """
@@ -937,6 +1030,7 @@ class FileMemory:
             query: Search query
             memory_types: List of types to search (short_term, long_term, entity, episodic)
             limit: Maximum results
+            as_written: Compare words with the punctuation next to them
             **kwargs: Accepted and ignored, as in the other search methods. This
                 store is one directory per instance and does not filter by user
             
@@ -948,7 +1042,7 @@ class FileMemory:
         
         results = []
         query_lower = query.lower()
-        query_words = _match_terms(query_lower)
+        query_words = _match_terms(query_lower, as_written)
         single_cjk = {
             word for word in query_words
             if len(word) == 1 and CJK_RUN_RE.fullmatch(word)
@@ -963,7 +1057,7 @@ class FileMemory:
                 return 1.0
             
             # Word overlap
-            text_words = _match_terms(text_lower)
+            text_words = _match_terms(text_lower, as_written)
             overlap = len(query_words & text_words)
             if single_cjk:
                 # Stored runs have bigrams, so check singleton query terms directly.
@@ -1403,8 +1497,8 @@ class FileMemory:
         Returns:
             Number of memories deleted
         """
-        # Search for matching memories
-        results = self.search(query, memory_types=memory_types, limit=limit)
+        # A deleted memory is gone, so match strictly: "Alice's birthday" must not take "Alice: ..."
+        results = self.search(query, memory_types=memory_types, limit=limit, as_written=True)
         
         # Extract IDs and delete
         deleted = 0
@@ -1769,7 +1863,9 @@ Summary:"""
         limit = self.config["short_term_limit"]
         threshold = int(limit * threshold_percent)
         
-        if len(self._short_term) >= threshold:
+        with self._lock:
+            used = len(self._short_term)
+        if used >= threshold:
             return self.compress(llm_func=llm_func, max_items=int(limit * 0.3))
         
         return None

@@ -62,3 +62,8 @@ export {
   type AutoMemoryConfig, type AutoMemoryPolicy, type AutoMemoryContext,
   type VectorStoreAdapter, type KnowledgeBaseAdapter
 } from './auto-memory';
+
+// Tiered stores and the facts found by `autoMemory`
+export { SqliteMemoryAdapter, type SqliteMemoryConfig } from './sqlite-memory';
+export { MongodbMemoryAdapter, type MongodbMemoryConfig } from './mongodb-memory';
+export { AutoMemoryExtractor, extractFacts, rememberFacts, type ExtractedFact, type FactExtractorOptions } from './facts';

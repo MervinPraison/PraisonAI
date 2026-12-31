@@ -57,13 +57,13 @@ PROFILES = {
                      install_repeats=1, single_n=200, tool_n=100, flow_n=30, warmup=20,
                      conc_levels="1,4,16,32", conc_per_slot=25, soak_n=3000, history_turns=200,
                      first_task_runs=10, container=False, static=True, vulns=True, rust=True, npm=True),
-    # Native fast path: B (today's path) vs C (same checkout, PRAISONAI_NATIVE=1), with a B/B noise repeat.
+    # Fast path: B (the default) vs C (same checkout, PRAISONAI_NATIVE=0, openai SDK), with a C/C noise repeat (C is the baseline).
     "native": dict(frameworks="praisonaiagents-B,praisonaiagents-C,openai-direct", rounds=7,
                    pyperf="--processes 8 --values 3 --warmups 1", startup_rounds=3,
                    install_repeats=1, single_n=100, tool_n=50, flow_n=20, warmup=10,
                    conc_levels="1,4,16,32", conc_per_slot=25, soak_n=1000, history_turns=100,
                    first_task_runs=20, container=False, static=False, vulns=False, rust=False, npm=False,
-                   aa="praisonaiagents-B"),
+                   aa="praisonaiagents-C"),
     # Release check: more repeats, containers, more pyperf processes.
     "full": dict(frameworks="all", rounds=7, pyperf="--processes 8 --values 3 --warmups 1", startup_rounds=5,
                  install_repeats=3, single_n=500, tool_n=200, flow_n=50, warmup=50,
@@ -225,7 +225,7 @@ def env_with(extra: dict | None = None, proxy_port: int | None = None) -> dict:
     e = dict(os.environ)
     e.update(BENCH_ENV)
     for k in [k for k in e if k.upper().startswith("PRAISONAI_NATIVE")]:
-        del e[k]  # only a target's own "env" may switch the native path on
+        del e[k]  # only a target's own "env" may switch the native path off
     e.pop("PYTHONDONTWRITEBYTECODE", None)
     for k in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
         e.pop(k, None)
@@ -366,7 +366,7 @@ class PythonTarget:
         self.repo = Path(spec.get("repo") or REPO)  # another local checkout with --checkout
         self.install = [s.replace("{repo}", str(self.repo)) for s in spec["install"]]
         self.adapter = HERE / "adapters" / spec["adapter"]
-        self.target_env = dict(spec.get("env") or {})  # per-target settings, e.g. PRAISONAI_NATIVE=1 for C
+        self.target_env = dict(spec.get("env") or {})  # per-target settings, e.g. PRAISONAI_NATIVE=0 for C
         self.result: dict = {"id": self.id, "label": spec["label"], "group": spec.get("group"),
                              "install_spec": spec["install"], "metrics": {}, "workloads": {},
                              "notes": [], "errors": []}

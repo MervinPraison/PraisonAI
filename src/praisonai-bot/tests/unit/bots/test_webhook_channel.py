@@ -272,6 +272,17 @@ async def test_handler_returns_500_on_dispatch_failure(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_handler_does_not_ask_for_a_retry_after_a_tool_ran(monkeypatch):
+    monkeypatch.setenv("PRAISONAI_INSECURE_WEBHOOKS", "true")
+    bot = _make_bot(monkeypatch)
+    error = RuntimeError("agent boom")
+    error._turn_used_tools = True
+    bot._session_mgr.chat.side_effect = error
+    resp = await bot._handle_webhook(_FakeRequest(json.dumps(_event()["payload"]).encode(), {}))
+    assert resp.status == 200
+
+
+@pytest.mark.asyncio
 async def test_dispatch_uses_delivery_header_as_message_id(monkeypatch):
     monkeypatch.setenv("PRAISONAI_INSECURE_WEBHOOKS", "true")
     bot = _make_bot(monkeypatch)
@@ -465,3 +476,15 @@ def test_start_single_channel_remounts_shared_webhook(monkeypatch):
     gw._maybe_mount_shared_webhook("billing", replacement)
     assert gw._webhook_channels["billing"] is replacement
     assert replacement._shared_mounted is True
+
+
+@pytest.mark.asyncio
+async def test_an_event_during_a_restart_is_sent_again_by_the_sender(monkeypatch):
+    from praisonai_bot.bots._session import RESTART_NOTICE
+
+    monkeypatch.setenv("PRAISONAI_INSECURE_WEBHOOKS", "true")
+    bot = _make_bot(monkeypatch)
+    bot._session_mgr.chat.return_value = RESTART_NOTICE
+
+    response = await bot._handle_webhook(_FakeRequest(json.dumps(_event()["payload"]).encode(), {}))
+    assert response.status == 500

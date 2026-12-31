@@ -289,6 +289,45 @@ class ContextCompactor:
             # Remember the size we gave up at, so growth can release the guard.
             self._low_savings_tokens = original_tokens
     
+    def _apply_strategy(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Run the configured strategy, for every strategy but LLM_SUMMARIZE."""
+        if self.strategy == CompactionStrategy.SLIDING:
+            return self._sliding_window(messages)
+        if self.strategy == CompactionStrategy.SUMMARIZE:
+            return self._summarize(messages)
+        if self.strategy == CompactionStrategy.SMART:
+            return self._smart_compact(messages)
+        if self.strategy == CompactionStrategy.PRUNE:
+            return self._prune(messages)
+        return self._truncate(messages)
+
+    def _finish(
+        self,
+        messages: List[Dict[str, Any]],
+        compacted: List[Dict[str, Any]],
+        original_tokens: int,
+        tool_results_pruned: int,
+    ) -> tuple[List[Dict[str, Any]], CompactionResult]:
+        """Build the result of a compaction and record what it saved."""
+        compacted_tokens = self.count_total_tokens(compacted)
+        
+        result = CompactionResult(
+            original_tokens=original_tokens,
+            compacted_tokens=compacted_tokens,
+            messages_removed=len(messages) - len(compacted),
+            messages_kept=len(compacted),
+            strategy_used=self.strategy,
+            tool_results_pruned=tool_results_pruned,
+            previous_summary_reused=getattr(self, '_used_previous_summary', False),
+            summary=self._extract_summary_text(compacted),
+        )
+        result.calculate_savings_pct()
+        
+        # Update anti-thrashing tracking based on actual results
+        self._record_savings_outcome(result.savings_pct, original_tokens)
+        
+        return compacted, result
+
     def compact(
         self,
         messages: List[Dict[str, Any]],
@@ -318,17 +357,7 @@ class ContextCompactor:
         if early_result is not None:
             return early_msgs, early_result
         
-        if self.strategy == CompactionStrategy.TRUNCATE:
-            compacted = self._truncate(processed_messages)
-        elif self.strategy == CompactionStrategy.SLIDING:
-            compacted = self._sliding_window(processed_messages)
-        elif self.strategy == CompactionStrategy.SUMMARIZE:
-            compacted = self._summarize(processed_messages)
-        elif self.strategy == CompactionStrategy.SMART:
-            compacted = self._smart_compact(processed_messages)
-        elif self.strategy == CompactionStrategy.PRUNE:
-            compacted = self._prune(processed_messages)
-        elif self.strategy == CompactionStrategy.LLM_SUMMARIZE:
+        if self.strategy == CompactionStrategy.LLM_SUMMARIZE:
             if self.llm_summarize_fn:
                 # Route through the canonical sync-to-async bridge so the
                 # user-configured LLM summariser runs identically whether or not
@@ -356,26 +385,9 @@ class ContextCompactor:
             else:
                 compacted = self._llm_summarize(processed_messages, focus_topic)
         else:
-            compacted = self._truncate(processed_messages)
+            compacted = self._apply_strategy(processed_messages)
         
-        compacted_tokens = self.count_total_tokens(compacted)
-        
-        result = CompactionResult(
-            original_tokens=original_tokens,
-            compacted_tokens=compacted_tokens,
-            messages_removed=len(messages) - len(compacted),
-            messages_kept=len(compacted),
-            strategy_used=self.strategy,
-            tool_results_pruned=tool_results_pruned,
-            previous_summary_reused=getattr(self, '_used_previous_summary', False),
-            summary=self._extract_summary_text(compacted),
-        )
-        result.calculate_savings_pct()
-        
-        # Update anti-thrashing tracking based on actual results
-        self._record_savings_outcome(result.savings_pct, original_tokens)
-        
-        return compacted, result
+        return self._finish(messages, compacted, original_tokens, tool_results_pruned)
 
     async def compact_async(
         self,
@@ -403,39 +415,12 @@ class ContextCompactor:
         if early_result is not None:
             return early_msgs, early_result
         
-        if self.strategy == CompactionStrategy.TRUNCATE:
-            compacted = self._truncate(processed_messages)
-        elif self.strategy == CompactionStrategy.SLIDING:
-            compacted = self._sliding_window(processed_messages)
-        elif self.strategy == CompactionStrategy.SUMMARIZE:
-            compacted = self._summarize(processed_messages)
-        elif self.strategy == CompactionStrategy.SMART:
-            compacted = self._smart_compact(processed_messages)
-        elif self.strategy == CompactionStrategy.PRUNE:
-            compacted = self._prune(processed_messages)
-        elif self.strategy == CompactionStrategy.LLM_SUMMARIZE:
+        if self.strategy == CompactionStrategy.LLM_SUMMARIZE:
             compacted = await self._llm_summarize_async(processed_messages, focus_topic)
         else:
-            compacted = self._truncate(processed_messages)
+            compacted = self._apply_strategy(processed_messages)
         
-        compacted_tokens = self.count_total_tokens(compacted)
-        
-        result = CompactionResult(
-            original_tokens=original_tokens,
-            compacted_tokens=compacted_tokens,
-            messages_removed=len(messages) - len(compacted),
-            messages_kept=len(compacted),
-            strategy_used=self.strategy,
-            tool_results_pruned=tool_results_pruned,
-            previous_summary_reused=getattr(self, '_used_previous_summary', False),
-            summary=self._extract_summary_text(compacted),
-        )
-        result.calculate_savings_pct()
-        
-        # Update anti-thrashing tracking based on actual results
-        self._record_savings_outcome(result.savings_pct, original_tokens)
-        
-        return compacted, result
+        return self._finish(messages, compacted, original_tokens, tool_results_pruned)
 
     def _extract_summary_text(self, compacted: List[Dict[str, Any]]) -> str:
         """Surface the summary text produced by summarizing strategies.
@@ -1088,26 +1073,14 @@ class ContextCompactor:
             out.append(m)
         return out
 
-    def _llm_summarize(self, messages: List[Dict[str, Any]], focus_topic: str = "") -> List[Dict[str, Any]]:
-        """
-        Use LLM to summarize older messages with iterative support.
-        
-        Supports iterative summarization - if we have a previous summary,
-        we only summarize the new messages since that summary.
-        Also includes anti-injection framing when configured.
-        
-        Args:
-            messages: List of messages to compact
-            focus_topic: Optional topic to focus on during summarization
-        """
+    def _summary_split(
+        self, messages: List[Dict[str, Any]]
+    ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Split messages into (system, to summarize, recent) for an LLM_SUMMARIZE pass."""
         self._used_previous_summary = False
-        result = []
-        summary_written = False
         
         # Keep system messages
         system_msgs, other_msgs = self._split_preserved_system(messages)
-        
-        result.extend(system_msgs)
         
         # Keep recent messages, snapping the boundary so tool_calls/result
         # pairs are never split across the recent/older divide.
@@ -1131,15 +1104,55 @@ class ContextCompactor:
             messages_since_summary = total_original_messages - self._previous_summary_global_idx
             new_older_messages = max(0, messages_since_summary - keep)
             if new_older_messages > 0:
-                to_summarize = other_msgs[-messages_since_summary:recent_cut]
+                older = other_msgs[-messages_since_summary:recent_cut]
             else:
-                to_summarize = []
+                older = []
             self._used_previous_summary = True
         else:
             # Fresh summary: summarize all older messages (kept in sync with the
             # snapped recent boundary so a tool pair is never split)
-            to_summarize = other_msgs[:recent_cut]
+            older = other_msgs[:recent_cut]
             self._used_previous_summary = False
+        
+        return system_msgs, older, recent
+
+    @staticmethod
+    def _naive_summary(older: List[Dict[str, Any]], reason: str) -> List[Dict[str, Any]]:
+        """Return the fallback summary as one message, or none without any content."""
+        summary_parts = []
+        for msg in older:
+            role = msg.get("role", "unknown")
+            content = str(msg.get("content", ""))
+            if content:
+                summary_parts.append(f"[{role}]: {content[:150]}...")
+        
+        if not summary_parts:
+            return []
+        return [{
+            "role": "system",
+            "content": (
+                f"[Compacted conversation history - {reason}]\n"
+                + "\n".join(summary_parts[:10])
+            ),
+            "_compacted": True,
+            "_original_count": len(older),
+            "_fallback": True,
+        }]
+
+    def _llm_summarize(self, messages: List[Dict[str, Any]], focus_topic: str = "") -> List[Dict[str, Any]]:
+        """
+        Use LLM to summarize older messages with iterative support.
+        
+        Supports iterative summarization - if we have a previous summary,
+        we only summarize the new messages since that summary.
+        Also includes anti-injection framing when configured.
+        
+        Args:
+            messages: List of messages to compact
+            focus_topic: Optional topic to focus on during summarization
+        """
+        result, to_summarize, recent = self._summary_split(messages)
+        summary_written = False
         
         if to_summarize or self._previous_summary:
             # Build summary content
@@ -1222,45 +1235,8 @@ class ContextCompactor:
             messages: List of messages to compact
             focus_topic: Optional topic to focus on during summarization
         """
-        self._used_previous_summary = False
-        result = []
+        result, older, recent = self._summary_split(messages)
         summary_written = False
-        
-        # Keep system messages
-        system_msgs, other_msgs = self._split_preserved_system(messages)
-        
-        result.extend(system_msgs)
-        
-        # Keep recent messages, snapping the boundary so tool_calls/result
-        # pairs are never split across the recent/older divide.
-        # Keep at least the newest message even when preserve_recent=0.
-        keep = max(self.preserve_recent, 1)
-        if len(other_msgs) > keep:
-            recent_cut = self._snap_to_pair_boundary(
-                other_msgs, len(other_msgs) - keep
-            )
-        else:
-            recent_cut = 0
-        recent = other_msgs[recent_cut:]
-        
-        # Determine what to summarize based on iterative settings
-        total_original_messages = len(messages)
-        if (self.config.enable_iterative_summary and 
-            self._previous_summary and 
-            total_original_messages > self._previous_summary_global_idx):
-            # Iterative: summarize only new messages since previous summary
-            messages_since_summary = total_original_messages - self._previous_summary_global_idx
-            new_older_messages = max(0, messages_since_summary - keep)
-            if new_older_messages > 0:
-                older = other_msgs[-messages_since_summary:recent_cut]
-            else:
-                older = []
-            self._used_previous_summary = True
-        else:
-            # Fresh summary: summarize all older messages (kept in sync with the
-            # snapped recent boundary so a tool pair is never split)
-            older = other_msgs[:recent_cut]
-            self._used_previous_summary = False
         
         if older and self.llm_summarize_fn:
             try:
@@ -1327,47 +1303,10 @@ class ContextCompactor:
             except Exception as e:
                 # Fallback to naive summarization if LLM call fails
                 logger.warning(f"LLM summarization failed, falling back to naive: {e}")
-                summary_parts = []
-                for msg in older:
-                    role = msg.get("role", "unknown")
-                    content = str(msg.get("content", ""))
-                    if content:
-                        # Extract key information
-                        summary_parts.append(f"[{role}]: {content[:150]}...")
-                
-                if summary_parts:
-                    summary = (
-                        "[Compacted conversation history - LLM summarization failed]\n"
-                        + "\n".join(summary_parts[:10])
-                    )
-                    result.append({
-                        "role": "system",
-                        "content": summary,
-                        "_compacted": True,
-                        "_original_count": len(older),
-                        "_fallback": True,
-                    })
+                result.extend(self._naive_summary(older, "LLM summarization failed"))
         elif older:
             # Fallback to naive summarization if no LLM function
-            summary_parts = []
-            for msg in older:
-                role = msg.get("role", "unknown")
-                content = str(msg.get("content", ""))
-                if content:
-                    summary_parts.append(f"[{role}]: {content[:150]}...")
-            
-            if summary_parts:
-                summary = (
-                    "[Compacted conversation history - no LLM function]\n"
-                    + "\n".join(summary_parts[:10])
-                )
-                result.append({
-                    "role": "system",
-                    "content": summary,
-                    "_compacted": True,
-                    "_original_count": len(older),
-                    "_fallback": True,
-                })
+            result.extend(self._naive_summary(older, "no LLM function"))
         
         result.extend(recent)
         if summary_written:

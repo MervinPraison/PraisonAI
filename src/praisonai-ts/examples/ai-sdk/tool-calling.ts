@@ -4,14 +4,15 @@
  * Demonstrates tool calling using the AI SDK backend.
  * 
  * Usage:
- *   npx ts-node examples/ai-sdk/tool-calling.ts
+ *   npm install ai @ai-sdk/openai        # Node 18 and 20: ai@6 @ai-sdk/openai@3
+ *   npx tsx examples/ai-sdk/tool-calling.ts
  * 
  * Required environment variables:
  *   OPENAI_API_KEY - Your OpenAI API key
  */
 
-import { createAISDKBackend } from '../../src/llm/providers/ai-sdk';
-import type { ToolDefinition, Message } from '../../src/llm/providers/types';
+import { createAISDKBackend } from 'praisonai/llm/providers/ai-sdk';
+import type { ToolDefinition, Message } from 'praisonai/llm/providers/types';
 
 // Define tools
 const tools: ToolDefinition[] = [
@@ -75,7 +76,7 @@ function executeTool(name: string, args: Record<string, unknown>): string {
 async function main() {
   console.log('AI SDK Tool Calling Example\n');
 
-  const backend = createAISDKBackend('openai/gpt-4o-mini', {
+  const backend = createAISDKBackend('openai/gpt-6-luna', {
     timeout: 30000,
   });
 

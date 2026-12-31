@@ -42,7 +42,8 @@ They also run around the requests a turn makes for itself: self-reflection, a se
 planner model, an LLM guardrail, learning, the goal judge, panel references. The engine reads those
 replies, so there a hook may change or answer the request, but not edit the reply. A hook
 that answers for the model, such as a cache, should let these through: they have
-``request.context.metadata["internal"]`` set.
+``request.context.metadata["internal"]`` set. ``after_model`` gets its request's context as
+``response.context``.
 
 A reply that stops at the output limit and is continued is made of several requests, so
 ``after_model`` runs for each part. After a tool call, a streamed turn on the LiteLLM route
@@ -155,9 +156,10 @@ def _resolve(value: Any) -> Any:
 
 
 def _require(hook: Callable, value: Any) -> Any:
-    """Fail on a model hook that forgot to return what it was given."""
+    """Fail on a hook that forgot to return what it was given."""
     if value is None:
-        raise TypeError(f"Model middleware {getattr(hook, '__name__', hook)!r} returned None")
+        raise TypeError(f"Hook {getattr(hook, '__name__', hook)!r} returned None; "
+                        "it must return the request or response that it received")
     return value
 
 
@@ -660,13 +662,15 @@ class MiddlewareManager:
     def run_before_tool(self, request: ToolRequest) -> ToolRequest:
         """Run all before_tool hooks."""
         for hook in self._categorized['before_tool']:
-            request = _resolve(hook(request))
+            request = _require(hook, _resolve(hook(request)))
         return request
     
     def run_after_tool(self, response: ToolResponse) -> ToolResponse:
         """Run all after_tool hooks (in reverse order)."""
         for hook in reversed(self._categorized['after_tool']):
-            response = _resolve(hook(response))
+            result = _resolve(hook(response))
+            # The tool has run: a hook that only looks leaves its result as it is.
+            response = response if result is None else result
         return response
     
     def execute_model_call(

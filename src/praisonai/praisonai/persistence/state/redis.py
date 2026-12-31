@@ -7,15 +7,15 @@ Install: pip install redis
 
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Iterable, Optional
 
-from .base import StateStore
+from ._redis_base import _RedisStateStoreBase
 from ...storage import RedisStorageAdapter
 
 logger = logging.getLogger(__name__)
 
 
-class RedisStateStore(StateStore):
+class RedisStateStore(_RedisStateStoreBase):
     """
     Redis-based state store for fast key-value operations.
     
@@ -74,10 +74,6 @@ class RedisStateStore(StateStore):
         
         logger.info("Redis state store initialized")
     
-    def _key(self, key: str) -> str:
-        """Add prefix to key."""
-        return f"{self.prefix}{key}"
-    
     def get(self, key: str) -> Optional[Any]:
         """Get a value by key."""
         data = self._adapter.load(key)
@@ -112,96 +108,8 @@ class RedisStateStore(StateStore):
         """Delete a key."""
         return self._adapter.delete(key)
     
-    def exists(self, key: str) -> bool:
-        """Check if a key exists."""
-        return self._client.exists(self._key(key)) > 0
-    
-    def keys(self, pattern: str = "*") -> List[str]:
-        """List keys matching pattern.
-
-        Uses a non-blocking cursor SCAN instead of the O(N) ``KEYS`` command so
-        a single read never stalls other clients on the single-threaded server.
-        """
-        full_pattern = self._key(pattern)
-        prefix_len = len(self.prefix)
-        result = []
-        for k in self._client.scan_iter(match=full_pattern, count=500):
-            if isinstance(k, bytes):
-                k = k.decode('utf-8', 'replace')
-            result.append(k[prefix_len:] if k.startswith(self.prefix) else k)
-        return result
-    
-    def scan_prefix(self, prefix: str, batch: int = 500) -> List[str]:
-        """Return keys under ``prefix`` using a non-blocking cursor SCAN.
-
-        Unlike ``keys()`` (which maps to Redis ``KEYS`` and is O(N) over the
-        whole keyspace, blocking the single-threaded server), this iterates the
-        keyspace in bounded batches so a "recent runs" read never stalls other
-        clients on the same instance.
-        """
-        match = f"{self.prefix}{prefix}*"
-        prefix_len = len(self.prefix)
-        out: List[str] = []
-        for k in self._client.scan_iter(match=match, count=batch):
-            if isinstance(k, bytes):
-                k = k.decode("utf-8", "replace")
-            out.append(k[prefix_len:] if k.startswith(self.prefix) else k)
-        return out
-
-    def ttl(self, key: str) -> Optional[int]:
-        """Get remaining TTL in seconds."""
-        result = self._client.ttl(self._key(key))
-        if result < 0:  # -1 = no TTL, -2 = key doesn't exist
-            return None
-        return result
-    
-    def expire(self, key: str, ttl: int) -> bool:
-        """Set TTL on existing key."""
-        return self._client.expire(self._key(key), ttl)
-    
-    def hget(self, key: str, field: str) -> Optional[Any]:
-        """Get a field from a hash."""
-        value = self._client.hget(self._key(key), field)
-        if value is None:
-            return None
-        try:
-            return json.loads(value)
-        except (json.JSONDecodeError, TypeError):
-            return value
-    
-    def hset(self, key: str, field: str, value: Any) -> None:
-        """Set a field in a hash."""
-        if not isinstance(value, str):
-            value = json.dumps(value)
-        self._client.hset(self._key(key), field, value)
-    
-    def hgetall(self, key: str) -> Dict[str, Any]:
-        """Get all fields from a hash."""
-        data = self._client.hgetall(self._key(key))
-        result = {}
-        for k, v in data.items():
-            # Handle bytes keys
-            field_key = k.decode('utf-8') if isinstance(k, bytes) else k
-            # Handle bytes values
-            field_val = v
-            if isinstance(field_val, bytes):
-                try:
-                    field_val = json.loads(field_val.decode('utf-8'))
-                except (json.JSONDecodeError, ValueError):
-                    field_val = field_val.decode('utf-8')
-            else:
-                try:
-                    field_val = json.loads(field_val)
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            result[field_key] = field_val
-        return result
-    
-    def hdel(self, key: str, *fields: str) -> int:
-        """Delete fields from a hash."""
-        if not fields:
-            return 0
-        return self._client.hdel(self._key(key), *fields)
+    def _scan(self, match: str, count: int) -> Iterable[Any]:
+        return self._client.scan_iter(match=match, count=count)
     
     def incr(self, key: str, amount: int = 1) -> int:
         """Increment a counter."""

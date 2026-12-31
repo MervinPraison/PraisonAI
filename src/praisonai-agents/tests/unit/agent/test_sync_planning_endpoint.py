@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, PropertyMock
 import pytest
 
 from praisonaiagents import Agent, PlanningConfig
+from praisonaiagents.llm.model_providers import own_provider_model_name
 from praisonaiagents.llm.openai_client import OpenAIClient
 
 
@@ -252,7 +253,7 @@ def test_start_planning_resolves_model_connection(
         def __init__(self, **kwargs):
             self.params = kwargs
 
-        def get_response(self, prompt):
+        def get_response(self, prompt, **kwargs):
             assert "build a thing" in prompt
             planning_params.append(self.params)
             return plan
@@ -288,7 +289,10 @@ def test_start_planning_resolves_model_connection(
 
     assert agent.start("build a thing", stream=False) == "checked source"
     (params,) = planning_params
-    assert params["model"] == (planning_model or owner_model)
+    expected = planning_model or owner_model
+    if use_tools:  # an Agent plans here, and it adds the provider to a bare Claude name
+        expected = own_provider_model_name(expected)
+    assert params["model"] == expected
     if inherits_connection:
         assert params["base_url"] == "http://127.0.0.1:9/v1"
         assert params["api_key"] == "sk-planning-test"

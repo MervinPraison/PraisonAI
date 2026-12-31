@@ -43,7 +43,7 @@ export { LOOP_INDEX_VAR, isLoopTask, loopTaskConfigs } from './task-loop';
 export { buildMultimodalContent, videoNote } from './task-messages';
 export type { ImageFileSystem, MessageContentPart } from './task-messages';
 
-export { buildTaskOutput, cleanJsonOutput, resolveOutputConfig } from './task-output';
+export { buildTaskOutput, checkedTaskOutput, cleanJsonOutput, resolveOutputConfig } from './task-output';
 export type { ResolvedOutputConfig } from './task-output';
 
 export { runTaskHandler } from './task-handler';

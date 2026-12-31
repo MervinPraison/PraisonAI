@@ -8,7 +8,9 @@ Spec: https://github.com/google/A2UI
 from __future__ import annotations
 
 import importlib.util
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
+
+from praisonaiagents.ui.protocols import A2UI_LEGACY_MIME_TYPE, a2ui_mime_type_for, is_a2ui_mime_type
 
 
 _A2UI_INSTALL_HINT = (
@@ -34,12 +36,14 @@ class _LocalA2uiPart:
     """Part shape used when the A2A helper module is not installed.
 
     ``a2ui-agent-sdk`` 0.12 moved ``a2ui.a2a`` into a separate package.
-    ``send_a2ui_messages`` only reads ``root.data`` and ``root.metadata``.
     """
 
-    def __init__(self, data: Dict[str, Any]) -> None:
-        self.data = data
-        self.metadata = {"mimeType": "application/json+a2ui"}
+    def __init__(self, data: Union[Dict[str, Any], List[Dict[str, Any]]]) -> None:
+        messages = data if isinstance(data, list) else data.get("messages", [data])
+        mime_type = a2ui_mime_type_for(messages)
+        # Since v0.9 the data is the list of messages. v0.8 has one message per part.
+        self.data = data if mime_type == A2UI_LEGACY_MIME_TYPE else messages
+        self.metadata = {"mimeType": mime_type}
         self.root = self
 
 
@@ -57,19 +61,25 @@ def _a2a_parts():
     return _import(parts) if spec is not None else None
 
 
-def create_a2ui_part(a2ui_data: Dict[str, Any]) -> Any:
-    """Wrap A2UI payload for A2A transport (MIME: application/json+a2ui)."""
+def create_a2ui_part(a2ui_data: Union[Dict[str, Any], List[Dict[str, Any]]]) -> Any:
+    """Wrap A2UI payload for A2A transport."""
     parts = _a2a_parts()
+    local = _LocalA2uiPart(a2ui_data)
     if parts is None:
-        return _LocalA2uiPart(a2ui_data)
-    return parts.create_a2ui_part(a2ui_data)
+        return local
+    # This helper builds a part of A2A 0.3, whose data must be an object.
+    part = parts.create_a2ui_part({"messages": local.data} if isinstance(local.data, list) else local.data)
+    metadata = getattr(getattr(part, "root", part), "metadata", None)
+    if isinstance(metadata, dict):  # the SDK's label differs between its releases for the same messages
+        metadata["mimeType"] = local.metadata["mimeType"]
+    return part
 
 
 def is_a2ui_part(part: Any) -> bool:
     """Return True if an A2A part contains A2UI data."""
     root = getattr(part, "root", part)
     metadata = getattr(root, "metadata", None) or {}
-    if isinstance(metadata, dict) and metadata.get("mimeType") == "application/json+a2ui":
+    if isinstance(metadata, dict) and is_a2ui_mime_type(metadata.get("mimeType")):
         return True
     parts = _a2a_parts()
     if parts is None:

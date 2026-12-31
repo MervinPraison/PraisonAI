@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import warnings
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .doctor_protocol import Finding
 from .health_check import (
@@ -13,6 +13,28 @@ from .health_check import (
     HealthCheckResult,
     HealthRepairResult,
 )
+
+
+def _failed_result(
+    check_id: str,
+    what: str,
+    exc: Exception,
+    findings: Sequence[Finding] = (),
+    repair: Any = None,
+) -> HealthCheckResult:
+    """Build the result of a check whose detect or repair raised ``exc``."""
+    return HealthCheckResult(
+        check_id=check_id,
+        findings=list(findings),
+        residual_findings=[*findings, Finding(
+            rule_id=check_id,
+            severity="error",
+            message=f"{what}: {exc}",
+            context={"error": str(exc)},
+        )],
+        repair=repair if isinstance(repair, HealthRepairResult) else None,
+        error=str(exc),
+    )
 
 
 class HealthCheckRegistry:
@@ -82,17 +104,7 @@ class HealthCheckRegistry:
             try:
                 findings = list(check.detect(context))
             except Exception as exc:
-                results.append(HealthCheckResult(
-                    check_id=check_id,
-                    findings=[],
-                    residual_findings=[Finding(
-                        rule_id=check_id,
-                        severity="error",
-                        message=f"Health check failed: {exc}",
-                        context={"error": str(exc)},
-                    )],
-                    error=str(exc),
-                ))
+                results.append(_failed_result(check_id, "Health check failed", exc))
                 continue
 
             repair: Optional[HealthRepairResult] = None
@@ -109,20 +121,8 @@ class HealthCheckRegistry:
                         )
                     residual = list(check.detect(context))
                 except Exception as exc:
-                    residual = list(findings) + [Finding(
-                        rule_id=check_id,
-                        severity="error",
-                        message=f"Health check repair failed: {exc}",
-                        context={"error": str(exc)},
-                    )]
-                    results.append(HealthCheckResult(
-                        check_id=check_id,
-                        findings=findings,
-                        residual_findings=residual,
-                        repair=(
-                            repair if isinstance(repair, HealthRepairResult) else None
-                        ),
-                        error=str(exc),
+                    results.append(_failed_result(
+                        check_id, "Health check repair failed", exc, findings, repair
                     ))
                     continue
 
@@ -159,17 +159,7 @@ class HealthCheckRegistry:
             try:
                 findings = list(await _call(check, "adetect", "detect", context))
             except Exception as exc:
-                results.append(HealthCheckResult(
-                    check_id=check_id,
-                    findings=[],
-                    residual_findings=[Finding(
-                        rule_id=check_id,
-                        severity="error",
-                        message=f"Health check failed: {exc}",
-                        context={"error": str(exc)},
-                    )],
-                    error=str(exc),
-                ))
+                results.append(_failed_result(check_id, "Health check failed", exc))
                 continue
 
             repair: Optional[HealthRepairResult] = None
@@ -192,20 +182,8 @@ class HealthCheckRegistry:
                         await _call(check, "adetect", "detect", context)
                     )
                 except Exception as exc:
-                    residual = list(findings) + [Finding(
-                        rule_id=check_id,
-                        severity="error",
-                        message=f"Health check repair failed: {exc}",
-                        context={"error": str(exc)},
-                    )]
-                    results.append(HealthCheckResult(
-                        check_id=check_id,
-                        findings=findings,
-                        residual_findings=residual,
-                        repair=(
-                            repair if isinstance(repair, HealthRepairResult) else None
-                        ),
-                        error=str(exc),
+                    results.append(_failed_result(
+                        check_id, "Health check repair failed", exc, findings, repair
                     ))
                     continue
 

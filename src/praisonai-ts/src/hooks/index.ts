@@ -7,6 +7,7 @@
 // HooksManager - Cascade hooks for operations
 export {
     HooksManager,
+    HOOK_EVENTS,
     createHooksManager,
     createLoggingHooks,
     createValidationHooks,

@@ -9,19 +9,19 @@ fact3 = "The year the first Josinga was released is 2007"
 fact_agent = Agent(
     name="Fact Agent",
     instructions="You are a fact agent, you store and retrieve facts in memory",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 research_agent = Agent(
     name="Research Agent",
     instructions="You are a research analyst, you research and document key points about topics",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 blog_agent = Agent(
     name="Blog Agent",
     instructions="You are a blog writer, you write a blog post about the research",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 fact_task = Task(

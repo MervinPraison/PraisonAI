@@ -27,6 +27,7 @@ Usage:
     tool = claude.as_tool()
 """
 
+import contextlib
 import inspect
 import json
 import logging
@@ -316,13 +317,9 @@ class ClaudeCodeIntegration(BaseCLIIntegration):
         options.pop("output_format", None)
         cmd = self._build_command(prompt, output_format="stream-json", **options)
         
-        async for line in self.stream_async(cmd):
-            if line.strip():
-                try:
-                    event = json.loads(line)
-                    yield event
-                except json.JSONDecodeError:
-                    yield {"type": "text", "content": line}
+        async with contextlib.aclosing(self.stream_json_events(cmd)) as events:
+            async for event in events:
+                yield event
     
     def reset_session(self):
         """Reset the session state (deprecated - use continue_session=False in calls)."""

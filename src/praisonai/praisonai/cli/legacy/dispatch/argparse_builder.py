@@ -278,13 +278,13 @@ def build_argument_parser(in_test_env: bool):
                       help="Timeout in seconds for each tool call (default: 60)")
 
     # Tool retry policy - handle transient failures with exponential backoff
-    parser.add_argument("--tool-retry-attempts", type=int, default=3,
-                      help="Maximum retry attempts for tool failures (default: 3)")
-    parser.add_argument("--tool-retry-delay", type=int, default=1000,
+    parser.add_argument("--tool-retry-attempts", type=int, default=None,
+                      help="How often a tool that fails is tried in all; 1 means no retry (default: 3)")
+    parser.add_argument("--tool-retry-delay", type=int, default=None,
                       help="Initial retry delay in milliseconds (default: 1000)")
-    parser.add_argument("--tool-retry-backoff", type=float, default=2.0,
+    parser.add_argument("--tool-retry-backoff", type=float, default=None,
                       help="Retry backoff multiplier (default: 2.0)")
-    parser.add_argument("--tool-retry-on", type=str, default="timeout,rate_limit,connection_error",
+    parser.add_argument("--tool-retry-on", type=str, default=None,
                       help="Error types to retry (comma-separated, default: timeout,rate_limit,connection_error)")
 
     # Tool Approval - control tool execution approval
@@ -363,6 +363,7 @@ def build_argument_parser(in_test_env: bool):
     # Agent Scheduler - for schedule command
     parser.add_argument("--interval", dest="schedule_interval", type=str, help="Schedule interval (e.g., 'hourly', '*/30m', 'daily')")
     parser.add_argument("--schedule-max-retries", dest="schedule_max_retries", type=int, help="Maximum retry attempts for scheduled execution")
+    parser.add_argument("--deliver", dest="schedule_deliver", type=str, help="Chat target for each scheduled result (e.g., 'telegram:123456')")
     parser.add_argument("--timeout", type=int, help="Maximum execution time per run in seconds")
     parser.add_argument('--max-cost', type=float, help='Maximum total cost budget in USD')
     parser.add_argument('--daemon', action='store_true', help=argparse.SUPPRESS)  # Hidden flag for daemon mode
@@ -392,10 +393,45 @@ def build_argument_parser(in_test_env: bool):
     else:
         args, unknown_args = parser.parse_known_args()
     _normalize_max_tokens(args)
+    _report_options_without_effect(args)
     args._tool_timeout_explicit = getattr(args, "tool_timeout", None) is not None
     if not args._tool_timeout_explicit:
         args.tool_timeout = 60
+    # As for --tool-timeout: a default must not replace a policy set in YAML.
+    retry_defaults = {"tool_retry_attempts": 3, "tool_retry_delay": 1000, "tool_retry_backoff": 2.0,
+                      "tool_retry_on": "timeout,rate_limit,connection_error"}
+    args._tool_retry_explicit = {flag for flag in retry_defaults if getattr(args, flag, None) is not None}
+    for flag in retry_defaults.keys() - args._tool_retry_explicit:
+        setattr(args, flag, retry_defaults[flag])
     return args, unknown_args, special_commands
+
+
+# Accepted options that no code reads, with what to use instead.
+_OPTIONS_WITHOUT_EFFECT = {
+    "research": 'run praisonai research "your question" instead',
+    "auto_approve_plan": "this command never waits for approval of a plan",
+    "configurable_model": "use --model to choose the model",
+    "llm_provider": "name the provider in the model: --model <provider>/<model>",
+    "ollama_model": "use --model ollama/<name>",
+    "ollama_host": "set the environment variable OLLAMA_API_BASE",
+}
+# These work for a prompt. An agent file sets them for each agent.
+_PROMPT_ONLY_OPTIONS = {
+    "temperature": "set it in the agent file, under llm",
+    "rpm": "set max_rpm on the agent in the file",
+    "tpm": "it is available for a prompt only",
+}
+
+
+def _report_options_without_effect(args) -> None:
+    """Say on stderr which of the given options do nothing in this run."""
+    options = dict(_OPTIONS_WITHOUT_EFFECT)
+    if str(getattr(args, "command", None) or "").lower().endswith((".yaml", ".yml")):
+        options.update(_PROMPT_ONLY_OPTIONS)
+    for name, hint in options.items():
+        value = getattr(args, name, None)
+        if value is not None and value is not False:
+            print(f"Warning: --{name.replace('_', '-')} has no effect here: {hint}.", file=sys.stderr)
 
 
 def _normalize_max_tokens(args) -> None:

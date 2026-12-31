@@ -7,6 +7,8 @@ Provides content moderation functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict
 
+from ._request import call_kwargs
+
 
 @dataclass
 class ModerationResult:
@@ -16,6 +18,36 @@ class ModerationResult:
     category_scores: Dict[str, float] = field(default_factory=dict)
     model: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _to_results(
+    response: Any, model: str, metadata: Optional[Dict[str, Any]]
+) -> List[ModerationResult]:
+    results = []
+    if hasattr(response, 'results'):
+        for item in response.results:
+            categories = {}
+            category_scores = {}
+            
+            if hasattr(item, 'categories'):
+                for cat_name in dir(item.categories):
+                    if not cat_name.startswith('_'):
+                        categories[cat_name] = getattr(item.categories, cat_name, False)
+            
+            if hasattr(item, 'category_scores'):
+                for cat_name in dir(item.category_scores):
+                    if not cat_name.startswith('_'):
+                        category_scores[cat_name] = getattr(item.category_scores, cat_name, 0.0)
+            
+            results.append(ModerationResult(
+                flagged=getattr(item, 'flagged', False),
+                categories=categories,
+                category_scores=category_scores,
+                model=model,
+                metadata=metadata or {},
+            ))
+    
+    return results
 
 
 def moderate(
@@ -47,50 +79,13 @@ def moderate(
         ...     print("Content flagged!")
     """
     import litellm
-    
-    call_kwargs = {
-        'input': input,
-        'model': model,
-        'timeout': timeout,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
-    
-    response = litellm.moderation(**call_kwargs)
-    
-    results = []
-    if hasattr(response, 'results'):
-        for item in response.results:
-            categories = {}
-            category_scores = {}
-            
-            if hasattr(item, 'categories'):
-                for cat_name in dir(item.categories):
-                    if not cat_name.startswith('_'):
-                        categories[cat_name] = getattr(item.categories, cat_name, False)
-            
-            if hasattr(item, 'category_scores'):
-                for cat_name in dir(item.category_scores):
-                    if not cat_name.startswith('_'):
-                        category_scores[cat_name] = getattr(item.category_scores, cat_name, 0.0)
-            
-            results.append(ModerationResult(
-                flagged=getattr(item, 'flagged', False),
-                categories=categories,
-                category_scores=category_scores,
-                model=model,
-                metadata=metadata or {},
-            ))
-    
-    return results
+
+    response = litellm.moderation(**call_kwargs(
+        {'input': input, 'model': model, 'timeout': timeout},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs, metadata,
+    ))
+    return _to_results(response, model, metadata)
 
 
 async def amoderate(
@@ -108,47 +103,10 @@ async def amoderate(
     See moderate() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'input': input,
-        'model': model,
-        'timeout': timeout,
-    }
-    
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
-    
-    response = await litellm.amoderation(**call_kwargs)
-    
-    results = []
-    if hasattr(response, 'results'):
-        for item in response.results:
-            categories = {}
-            category_scores = {}
-            
-            if hasattr(item, 'categories'):
-                for cat_name in dir(item.categories):
-                    if not cat_name.startswith('_'):
-                        categories[cat_name] = getattr(item.categories, cat_name, False)
-            
-            if hasattr(item, 'category_scores'):
-                for cat_name in dir(item.category_scores):
-                    if not cat_name.startswith('_'):
-                        category_scores[cat_name] = getattr(item.category_scores, cat_name, 0.0)
-            
-            results.append(ModerationResult(
-                flagged=getattr(item, 'flagged', False),
-                categories=categories,
-                category_scores=category_scores,
-                model=model,
-                metadata=metadata or {},
-            ))
-    
-    return results
+
+    response = await litellm.amoderation(**call_kwargs(
+        {'input': input, 'model': model, 'timeout': timeout},
+        {'api_key': api_key, 'api_base': api_base},
+        kwargs, metadata,
+    ))
+    return _to_results(response, model, metadata)

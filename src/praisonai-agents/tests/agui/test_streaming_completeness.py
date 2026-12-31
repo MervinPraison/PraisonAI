@@ -30,11 +30,19 @@ def _event(event_type: StreamEventType) -> StreamEvent:
     )
 
 
+def _buffer_for(event_type: StreamEventType) -> EventBuffer:
+    """TOOL_CALL_END is sent for a call that is still open on the wire."""
+    buffer = EventBuffer()
+    if event_type is StreamEventType.TOOL_CALL_END:
+        buffer.open_tool_call("call-1", "f", "m1")
+    return buffer
+
+
 def test_every_event_type_has_a_declared_disposition():
     undeclared = [
         t.name
         for t in StreamEventType
-        if not stream_event_to_agui_events(_event(t), "m1", EventBuffer())
+        if not stream_event_to_agui_events(_event(t), "m1", _buffer_for(t))
         and t not in NOT_WIRE_VISIBLE
     ]
     assert not undeclared, (
@@ -83,8 +91,8 @@ def test_tool_call_delta_id_survives_id_less_chunks():
     buffer = EventBuffer()
 
     start = StreamEvent(
-        type=StreamEventType.TOOL_CALL_START,
-        tool_call={"id": "call-42", "name": "f", "arguments": {}},
+        type=StreamEventType.DELTA_TOOL_CALL,
+        tool_call={"index": 0, "id": "call-42", "name": "f", "arguments": ""},
     )
     (start_out := stream_event_to_agui_events(start, "m1", buffer))
     assert any(getattr(e, "tool_call_id", None) == "call-42" for e in start_out)

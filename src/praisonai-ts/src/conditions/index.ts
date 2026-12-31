@@ -9,6 +9,9 @@
  * - Condition evaluation
  */
 
+import { evaluateWhen } from '../agent/engine/conditions';
+import { matchesRegex } from '../utils/matches-regex';
+
 // ============================================================================
 // Condition Protocol
 // ============================================================================
@@ -56,7 +59,7 @@ export class DictCondition implements ConditionProtocol {
       if (typeof expectedValue === 'function') {
         results.push(expectedValue(actualValue));
       } else if (expectedValue instanceof RegExp) {
-        results.push(expectedValue.test(String(actualValue)));
+        results.push(matchesRegex(expectedValue, actualValue));
       } else {
         results.push(actualValue === expectedValue);
       }
@@ -152,7 +155,8 @@ export class ExpressionCondition implements ConditionProtocol {
       return Boolean(context[expr]);
     }
     
-    return false;
+    // `contains`, `in` and `{{ }}`, as in a workflow. What cannot be read is false, with a warning.
+    return !/^\w+$/.test(expr) && evaluateWhen(expr, context);
   }
 
   evaluate(context: Record<string, any>): boolean {

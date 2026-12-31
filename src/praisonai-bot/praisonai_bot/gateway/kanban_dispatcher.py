@@ -15,6 +15,7 @@ import signal
 import subprocess
 import threading
 import time
+import weakref
 from typing import Dict, Any, List, Optional
 
 from .._guarded_subprocess import _kill_process_group, run_guarded
@@ -219,6 +220,10 @@ class KanbanDispatcher:
         # parent advances its children to 'ready' on the next tick.
         self._promote_ready(store)
         
+        if _new_work_is_paused():
+            logger.info("Kanban tasks are waiting: the operator has paused new work")
+            return 0
+
         # Check how many slots we have available
         available_slots = self.max_concurrent - len(self.running_tasks)
         if available_slots <= 0:
@@ -825,6 +830,13 @@ class KanbanDispatcher:
                 'PRAISONAI_KANBAN_BOARD': task.board,
                 'PRAISONAI_KANBAN_WORKER': self.worker_id,
             })
+            # The operator's `allow` rules answer on their command line, not for a card
+            # that someone wrote to a bot for (see `apply_user_permissions`).
+            env.pop('PRAISONAI_KANBAN_SERVED', None)
+            made_for_others = getattr(store, 'made_for_others', None)
+            if os.environ.get('PRAISONAI_KANBAN_ALLOW_RULES', '').strip().lower() not in ('1', 'true', 'yes', 'on') and (
+                    made_for_others is None or made_for_others(task.id)):
+                env['PRAISONAI_KANBAN_SERVED'] = '1'
 
             # Opt-in per-task worktree isolation. Default keeps today's shared
             # cwd so nothing regresses.
@@ -870,6 +882,9 @@ class KanbanDispatcher:
                 process = subprocess.Popen(
                     cmd,
                     env=env,
+                    # `run` adds piped input to its prompt, and an approval
+                    # question would read it: not from the gateway's stdin.
+                    stdin=subprocess.DEVNULL,
                     stdout=log_handle,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -920,13 +935,11 @@ class KanbanDispatcher:
                 "-m",
                 "praisonai_code",
                 "run",
-                "--prompt",
                 f'Task: {task.title}\n\nDetails: {task.body}',
             ]
         return [
             runner,
             "run",
-            "--prompt",
             f'Task: {task.title}\n\nDetails: {task.body}',
         ]
     
@@ -1216,6 +1229,35 @@ def _wait_quiet(process: subprocess.Popen, timeout: float) -> None:
 
 
 # Global dispatcher management functions
+
+# The pause of each gateway in this process, for as long as that gateway holds it.
+_emergency_stops: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def add_emergency_stop(estop: Any) -> None:
+    """Hold kanban tasks too while this gateway's pause is on."""
+    _emergency_stops.add(estop)
+
+
+def remove_emergency_stop(estop: Any) -> None:
+    """Forget the pause of a gateway that no longer uses it."""
+    _emergency_stops.discard(estop)
+
+
+def _new_work_is_paused() -> bool:
+    """Whether the operator holds new tasks.
+
+    A dispatcher in another process than the gateway reads the same pause file
+    from ``PRAISONAI_KANBAN_PAUSE_FILE``.
+    """
+    if any(estop.is_engaged() for estop in list(_emergency_stops)):
+        return True
+    path = os.environ.get('PRAISONAI_KANBAN_PAUSE_FILE', '').strip()
+    if not path:
+        return False
+    from praisonaiagents.gateway.protocols import FileEmergencyStop
+
+    return FileEmergencyStop(path).is_engaged()
 
 async def start_kanban_dispatcher(max_concurrent: int = 3, poll_interval: float = 5.0):
     """

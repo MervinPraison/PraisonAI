@@ -208,7 +208,7 @@ class RAGConfig:
     retrieval_strategy: RetrievalStrategy = RetrievalStrategy.BASIC
     rerank: bool = False
     rerank_top_k: int = 3
-    model: Optional[str] = None  # LLM model to use, defaults to gpt-4o-mini
+    model: Optional[str] = None  # LLM model to use, defaults to gpt-6-luna
     template: str = """Answer the question based on the context below.
 
 Context:
@@ -230,6 +230,7 @@ Answer:"""
             "retrieval_strategy": self.retrieval_strategy.value,
             "rerank": self.rerank,
             "rerank_top_k": self.rerank_top_k,
+            "model": self.model,
             "template": self.template,
             "system_prompt": self.system_prompt,
             "stream": self.stream,
@@ -250,6 +251,7 @@ Answer:"""
             retrieval_strategy=strategy,
             rerank=data.get("rerank", False),
             rerank_top_k=data.get("rerank_top_k", 3),
+            model=data.get("model"),
             template=data.get("template", cls.template),
             system_prompt=data.get("system_prompt"),
             stream=data.get("stream", False),

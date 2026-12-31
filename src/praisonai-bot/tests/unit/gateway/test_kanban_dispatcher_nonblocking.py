@@ -28,7 +28,8 @@ def slow_git(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    state = {"active": 0, "max_active": 0, "calls": [], "threads": set()}
+    state = {"active": 0, "max_active": 0, "calls": [], "threads": set(),
+             "slow": lambda cmd: True}
     lock = threading.Lock()
 
     def fake(cmd, *, timeout=None, cwd=None, **kw):
@@ -38,7 +39,8 @@ def slow_git(tmp_path, monkeypatch):
             state["calls"].append(" ".join(cmd[:3]))
             state["threads"].add(threading.get_ident())
         try:
-            time.sleep(GIT_DELAY)
+            if state["slow"](cmd):
+                time.sleep(GIT_DELAY)
             if list(cmd[1:3]) == ["worktree", "add"]:
                 os.makedirs(cmd[3], exist_ok=True)
             out = {"rev-parse": "main\n", "rev-list": "0\n"}.get(cmd[1], "")
@@ -57,6 +59,7 @@ async def test_dispatch_does_not_block_event_loop(slow_git):
     store.create_task({"id": "w1", "title": "isolated", "status": "ready",
                        "workspace_kind": "worktree"})
     d = _Stub(max_concurrent=1)
+    slow_git["slow"] = lambda cmd: False         # only the threads matter here
     event_loop_thread = threading.get_ident()
 
     assert await d.dispatch_once() == 1          # spawn: rev-parse + worktree add
@@ -82,8 +85,11 @@ async def test_cancel_during_worktree_prep_cleans_up(slow_git):
     store.create_task({"id": "w1", "title": "isolated", "status": "ready",
                        "workspace_kind": "worktree"})
     d = _Stub(max_concurrent=1)
+    slow_git["slow"] = lambda cmd: cmd[1:3] == ["worktree", "add"]
     t = asyncio.create_task(d.dispatch_once())
-    await asyncio.sleep(GIT_DELAY + 0.1)         # inside `git worktree add`
+    while "git worktree add" not in slow_git["calls"] and not t.done():
+        await asyncio.sleep(0.01)
+    assert slow_git["active"] == 1               # inside `git worktree add`
     t.cancel()
     with pytest.raises(asyncio.CancelledError):
         await t
@@ -96,28 +102,37 @@ async def test_cancel_during_worktree_prep_cleans_up(slow_git):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
-async def test_shutdown_terminates_worker_descendants(tmp_path, monkeypatch):
+async def test_shutdown_terminates_worker_descendants(tmp_path, monkeypatch, is_gone):
     monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
-    marker = tmp_path / "survived"
+    marker, pid_file = tmp_path / "survived", tmp_path / "pid"
 
     class _Spawner(kd.KanbanDispatcher):
         def _build_execution_command(self, task):
             # Worker exits on SIGTERM, but its child ignores SIGTERM and
             # would leave a marker if it outlived shutdown.
             return ["sh", "-c",
-                    f"(trap '' TERM; sleep 1; touch {marker}) & wait"]
+                    "(trap '' TERM; sleep 1; touch \"$1\") & echo $! > \"$2\"; wait",
+                    "sh", str(marker), str(pid_file)]
 
     class _Task:
         id, board, title, body = "t1", "default", "t1", ""
 
     d = _Spawner()
     assert await d._spawn_worker(_Task(), store=None)
-    await asyncio.sleep(0.2)
+    deadline = time.monotonic() + 10
+    while not (pid_file.exists() and pid_file.read_text().strip()):
+        assert time.monotonic() < deadline, "the worker did not start"
+        await asyncio.sleep(0.01)
+    descendant = int(pid_file.read_text())
+    await asyncio.sleep(0.2)                     # let it start ignoring SIGTERM
 
     # Skip the 30 s graceful window; go straight to force-terminate.
     ticks = itertools.count(step=1000)
     monkeypatch.setattr(kd, "time", types.SimpleNamespace(time=lambda: next(ticks)))
     await d._shutdown()
 
-    await asyncio.sleep(1.5)
+    # A descendant that no longer exists cannot leave the marker.
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and not is_gone(descendant):
+        await asyncio.sleep(0.02)
     assert not marker.exists(), "worker's descendant survived shutdown"

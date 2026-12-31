@@ -49,24 +49,25 @@ const getTime = {
   }
 };
 
-// Make the functions globally available
-// The agent will automatically find and use these functions
-(global as any).get_weather = async function(location: string) {
+// The functions the agent runs, by tool name
+const toolFunctions = {
+  get_weather: async ({ location }: { location: string }) => {
     console.log(`Getting weather for ${location}...`);
     return `${Math.floor(Math.random() * 30)}°C`;
-};
-
-(global as any).get_time = async function(location: string) {
+  },
+  get_time: async ({ location }: { location: string }) => {
     console.log(`Getting time for ${location}...`);
     const now = new Date();
     return `${now.getHours()}:${now.getMinutes()}`;
+  }
 };
 
 // Create an agent with both weather and time tools
 const agent = new Agent({ 
   instructions: `You provide the current weather and time for requested locations.`,
   name: "WeatherTimeAgent",
-  tools: [getWeather, getTime]
+  tools: [getWeather, getTime],
+  toolFunctions
 });
 
 // Start the agent with a prompt that will trigger multiple tool calls

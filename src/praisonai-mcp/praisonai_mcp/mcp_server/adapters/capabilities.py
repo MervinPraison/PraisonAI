@@ -38,12 +38,12 @@ def register_capability_tools() -> None:
     @register_tool("praisonai.audio.speech")
     def audio_speech(
         text: str,
-        model: str = "tts-1",
+        model: Optional[str] = None,
         voice: str = "alloy",
     ) -> str:
         """Convert text to speech."""
         speech = _cap("speech")
-        result = speech(text=text, model=model, voice=voice)
+        result = speech(text=text, voice=voice, **({"model": model} if model else {}))
         return f"Audio generated: {result}"
     
     # Image tools

@@ -8,6 +8,7 @@ for maintainability.
 
 import os
 import inspect
+import itertools
 from praisonaiagents._logging import get_logger
 import threading
 import contextvars
@@ -33,6 +34,8 @@ _live_turn_owners: "Dict[int, list]" = {}
 
 # Agents currently inside an ``ephemeral()`` block in this context. Persistence
 # is skipped for them so ephemeral turns never reach the DB / session store.
+# Each entry is ``(agent, block)``; ``block`` is a list that holds one item while
+# the block is open, so that work it started can tell later that it has ended.
 _ephemeral_agents: "contextvars.ContextVar[tuple]" = contextvars.ContextVar(
     "praisonai_ephemeral_agents", default=()
 )
@@ -99,8 +102,31 @@ def _exchange_spans(history: list) -> list:
         i = j
     return spans
 
+
+def _complete_exchanges(history: list) -> list:
+    """Leave out tool exchanges that a store did not keep whole.
+
+    A store that refuses a tool result, or drops the call ids, would otherwise
+    hand back messages that providers reject on every later turn.
+    """
+    kept = []
+    for start, end in _exchange_spans(history):
+        first = history[start]
+        if first.get("role") == "tool":
+            if kept and kept[-1].get("role") == "assistant" and not (
+                    kept[-1].get("content") or kept[-1].get("tool_calls")):
+                kept.pop()  # its call, stored without the call fields
+            continue
+        calls = {call.get("id") for call in first.get("tool_calls") or ()}
+        if calls <= {msg.get("tool_call_id") for msg in history[start + 1:end]}:
+            kept.extend(history[start:end])
+    return kept
+
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
+from .message_steering import without_events
+
+from ..llm._helpers import _put_deferred_result
 
 logger = get_logger(__name__)
 
@@ -112,6 +138,17 @@ from collections import OrderedDict
 
 if TYPE_CHECKING:
     pass
+
+
+def _uses_built_in(store, *names) -> bool:
+    """True if the store has the SDK's own version of these methods, not an override.
+
+    ``functools.wraps`` copies ``__module__`` to an override, but not ``__globals__``.
+    """
+    return all(
+        getattr(getattr(store, name), "__globals__", {}).get("__name__", "").startswith("praisonaiagents.session.")
+        for name in names
+    )
 
 
 class MemoryMixin:
@@ -183,7 +220,7 @@ class MemoryMixin:
             if owned is not None:
                 owned.append(msg)
 
-    def _add_to_chat_history_if_not_duplicate(self, role, content) -> Optional[dict]:
+    def _add_to_chat_history_if_not_duplicate(self, role, content, prompt=None, *, staging=False) -> Optional[dict]:
         """Thread-safe method to add messages to chat history only if not duplicate.
         
         Atomically checks for duplicate and adds message under the same lock to prevent TOCTOU races.
@@ -191,6 +228,8 @@ class MemoryMixin:
         Args:
             role: Message role ("user", "assistant", "system") 
             content: Message content
+            prompt: What the model gets for this message, if that is more than the text.
+                Its images are kept with the message, for the next requests.
             
         Returns:
             The message that was added, or None if it is a duplicate of the last one
@@ -200,10 +239,19 @@ class MemoryMixin:
             if (self.chat_history and 
                 self.chat_history[-1].get("role") == role and 
                 self.chat_history[-1].get("content") == content):
-                return None
+                # Another turn's staged prompt can still disappear on rollback.
+                if not staging or id(self.chat_history[-1]) not in _live_turn_message_ids():
+                    return None
             
             # Not a duplicate, add the message
             msg = {"role": role, "content": content}
+            if isinstance(prompt, list):
+                from .attachments import forget_old_images, remember_images, resolve_attachment_model_name
+                msg = remember_images(msg, prompt, resolve_attachment_model_name(self))
+                if type(msg) is not dict:
+                    # Before this turn, which may fail: finished turns decide what is too old.
+                    live = _live_turn_message_ids()
+                    forget_old_images([m for m in self.chat_history if id(m) not in live])
             self.chat_history.append(msg)
             owned = _active_turn_owned.get()
             if owned is not None:
@@ -214,14 +262,21 @@ class MemoryMixin:
         """Remove a stream's own user message (None: it added none)."""
         self._remove_from_chat_history((prompt,))
 
+    def _retain_history(self, kept):
+        """Under _history_lock, keep a subsequence and its saved prefix."""
+        if hasattr(self, "_auto_save_last_index"):
+            saved = {id(m) for m in self.chat_history[:self._auto_save_last_index]}
+            self._auto_save_last_index = sum(id(m) in saved for m in kept)
+        self.chat_history[:] = kept
+
     def _remove_from_chat_history(self, messages):
         """Remove the entries a stream added, by identity.
 
         Everything else stays: another turn, or a deferred tool result, may have
         added messages since, even one with the same text.
         """
-        own = {id(message) for message in messages}
         with self._history_lock:
+            own = {id(message) for message in messages}
             self.chat_history[:] = [m for m in self.chat_history if id(m) not in own]
 
     def _truncate_chat_history(self, length):
@@ -236,7 +291,7 @@ class MemoryMixin:
                 if start < length < end:
                     length = start
                     break
-            self.chat_history = self.chat_history[:length]
+            self._retain_history(self.chat_history[:length])
 
     def _begin_turn_tracking(self):
         """Start recording the messages appended by the current turn.
@@ -341,6 +396,7 @@ class MemoryMixin:
             self.chat_history = []
             # Reset auto-save index to prevent stale index causing message loss
             self._auto_save_last_index = 0
+            self._auto_save_tail = {}
             # A new conversation starts a fresh tool-loop window: identical tool
             # calls in earlier, independent conversations are not a loop.
             if getattr(self, "_loop_detector_history", None):
@@ -369,11 +425,8 @@ class MemoryMixin:
                 if start < cut < end:
                     cut = end
                     break
-            deleted_count = cut
-            self.chat_history = self.chat_history[cut:]
-            # Reset auto-save index to match new history length
-            self._auto_save_last_index = len(self.chat_history)
-            return deleted_count
+            self._retain_history(self.chat_history[cut:])
+            return cut
 
     def delete_history(self, index: int) -> bool:
         """
@@ -397,17 +450,8 @@ class MemoryMixin:
             for start, end in _exchange_spans(self.chat_history):
                 if start <= index < end:
                     break
-            try:
-                del self.chat_history[start:end]
-                # Adjust auto-save index if deletion affects saved range
-                if hasattr(self, '_auto_save_last_index'):
-                    self._auto_save_last_index = min(
-                        self._auto_save_last_index,
-                        len(self.chat_history)
-                    )
-                return True
-            except IndexError:
-                return False
+            self._retain_history(self.chat_history[:start] + self.chat_history[end:])
+            return True
 
     def delete_history_matching(self, pattern: str) -> int:
         """
@@ -434,15 +478,8 @@ class MemoryMixin:
                     needle in str(m.get("content") or "").lower() for m in unit
                 ):
                     kept.extend(unit)
-            self.chat_history = kept
-            deleted_count = original_len - len(self.chat_history)
-            # Adjust auto-save index if deletion affects saved range
-            if deleted_count > 0 and hasattr(self, '_auto_save_last_index'):
-                self._auto_save_last_index = min(
-                    self._auto_save_last_index,
-                    len(self.chat_history)
-                )
-            return deleted_count
+            self._retain_history(kept)
+            return original_len - len(kept)
 
     def get_history_size(self) -> int:
         """Get the current number of messages in chat history."""
@@ -477,8 +514,10 @@ class MemoryMixin:
         # block's snapshot still holds everything that predates it.
         with self._history_lock:
             snapshot_ids = {id(m) for m in self.chat_history}
+            pictures = [(m, m.images) for m in self.chat_history if getattr(m, "images", None)]
 
-        eph_token = _ephemeral_agents.set(_ephemeral_agents.get() + (self,))
+        block = [True]
+        eph_token = _ephemeral_agents.set(_ephemeral_agents.get() + ((self, block),))
         try:
             yield
         finally:
@@ -486,17 +525,46 @@ class MemoryMixin:
             live_ids = _live_turn_message_ids()
             keep_ids = snapshot_ids | live_ids
             with self._history_lock:
+                block.clear()  # a deferred result that comes later is dropped
                 self.chat_history[:] = [
                     m for m in self.chat_history if id(m) in keep_ids
                 ]
+                for message, images in pictures:  # newer ones in the block may have replaced them
+                    message.images = images
 
     def _is_ephemeral(self) -> bool:
         """True while this agent is inside an ``ephemeral()`` block."""
-        return any(a is self for a in _ephemeral_agents.get())
+        return any(agent is self for agent, _ in _ephemeral_agents.get())
+
+    def _deferred_result_sink(self):
+        """Where this turn's deferred tool results go: the history, but not once its ``ephemeral()`` block has ended."""
+        blocks = [block for agent, block in _ephemeral_agents.get() if agent is self]
+        if not blocks:
+            return self._append_deferred_tool_message
+
+        def append(message, note, call=None):
+            with self._history_lock:
+                if not all(blocks):
+                    return
+                if call is None:
+                    # Not through _append_deferred_tool_message: it also writes the session file.
+                    _put_deferred_result(self.chat_history, message, note)
+                else:  # owned by no turn, so the end of the block removes it
+                    self.chat_history.extend((call, message))
+
+        return append
 
     def _memory_writes_disabled(self) -> bool:
         """True for eval copies and inside ``ephemeral()``: recall works, writes do not."""
         return bool(getattr(self, "_memory_read_only", False)) or self._is_ephemeral()
+
+    def _call_db(self, name, *args, **kwargs):
+        """Call a method of the db adapter from sync code; an ``async def`` one runs to its end."""
+        result = getattr(self._db, name)(*args, **kwargs)
+        if inspect.iscoroutine(result):
+            from ..utils.async_bridge import run_on_adapter_loop
+            result = run_on_adapter_loop(result)
+        return result
 
     def _init_db_session(self):
         """Initialize DB session if db adapter is provided (lazy, first chat only)."""
@@ -508,7 +576,8 @@ class MemoryMixin:
                 return
             self._ensure_db_session_id()
             try:
-                history = self._db.on_agent_start(
+                history = self._call_db(
+                    "on_agent_start",
                     agent_name=self.name,
                     session_id=self._session_id,
                     user_id=self.user_id,
@@ -698,16 +767,27 @@ class MemoryMixin:
                     n = len(self.chat_history)
                     if n and list(map(key, history[-n:])) == list(map(key, self.chat_history)):
                         history = history[:-n]  # those turns were already stored
+                    history = _complete_exchanges(history)
                     # The store returns LLM-shaped dicts (to_llm_message), so
                     # keep tool_calls / tool_call_id intact (#6217).
-                    self.chat_history[:0] = [dict(msg) for msg in history]
-                    # Restored turns already live in the auto-save session:
+                    # Restored turns that already live in the auto-save session:
                     # move the cursor past them so they are not re-appended.
-                    auto_save = getattr(self, "auto_save", None)
-                    if auto_save and auto_save == self._session_id:
-                        self._auto_save_last_index = (
-                            getattr(self, "_auto_save_last_index", 0) + len(history)
-                        )
+                    auto_save, saved = getattr(self, "auto_save", None), 0
+                    if auto_save == self._session_id:
+                        saved = len(history)
+                    elif auto_save:  # a copy, which may lack turns made while it was off
+                        turns = list(map(key, history))
+                        copy = list(map(key, self._session_store.get_chat_history(auto_save) or []))
+
+                        def matching(end):
+                            """How many turns up to ``end`` are the last ones of the copy."""
+                            pairs = zip(reversed(turns[:end]), reversed(copy))
+                            return sum(1 for _ in itertools.takewhile(lambda pair: pair[0] == pair[1], pairs))
+                        saved = max(range(len(turns), -1, -1), key=matching)
+                        if matching(saved) < max(1, min(2, len(copy), saved)):
+                            saved = 0
+                    self.chat_history[:0] = [dict(msg) for msg in history]
+                    self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + saved
                     logger.info(f"Restored session {self._session_id} with {len(history)} messages from JSON store")
             self._session_resume_pending = False
         except OSError as e:
@@ -740,7 +820,7 @@ class MemoryMixin:
         kwargs = self._prepare_db_run(input_content)
         try:
             if hasattr(self._db, "on_run_start"):
-                self._db.on_run_start(**kwargs)
+                self._call_db("on_run_start", **kwargs)
         except Exception as exc:
             logger.warning(f"Failed to start run: {exc}")
 
@@ -777,7 +857,7 @@ class MemoryMixin:
             return
         try:
             if hasattr(self._db, "on_run_end"):
-                self._db.on_run_end(**kwargs)
+                self._call_db("on_run_end", **kwargs)
         except Exception as exc:
             logger.warning(f"Failed to end run: {exc}")
         finally:
@@ -839,7 +919,7 @@ class MemoryMixin:
         if self._db is not None:
             try:
                 if role == "user":
-                    self._db.on_user_message(self._session_id, content)
+                    self._call_db("on_user_message", self._session_id, content)
                 elif role == "assistant":
                     # Faithful transcript: carry any tool calls the assistant
                     # requested so a resumed DB session replays them, matching
@@ -847,19 +927,19 @@ class MemoryMixin:
                     # ``on_assistant_message`` fall back to the text-only
                     # ``on_agent_message`` so behaviour is unchanged for them.
                     if tool_calls and hasattr(self._db, "on_assistant_message"):
-                        self._db.on_assistant_message(
-                            self._session_id, content, tool_calls=tool_calls
+                        self._call_db(
+                            "on_assistant_message", self._session_id, content, tool_calls=tool_calls
                         )
                     else:
-                        self._db.on_agent_message(self._session_id, content)
+                        self._call_db("on_agent_message", self._session_id, content)
                 elif role == "tool":
                     # Persist the tool-result turn linked to its call id so the
                     # resumed message list interleaves results in order (#3089).
                     # Adapters without ``on_tool_message`` keep the prior
                     # behaviour of dropping the raw tool turn (text-only).
                     if hasattr(self._db, "on_tool_message"):
-                        self._db.on_tool_message(
-                            self._session_id, content, tool_call_id=tool_call_id
+                        self._call_db(
+                            "on_tool_message", self._session_id, content, tool_call_id=tool_call_id
                         )
             except Exception as e:
                 logger.warning(f"Failed to persist message to DB: {e}")
@@ -867,39 +947,78 @@ class MemoryMixin:
             return True
         
         # Fall back to session store (JSON-based)
-        if self._session_store is not None and self._session_id is not None:
-            try:
-                if role == "user":
-                    self._session_store.add_user_message(self._session_id, content)
-                elif role == "assistant":
-                    # Faithful transcript: carry any tool calls the assistant
-                    # requested so resume replays them (Issue #3089). Falls back
-                    # to a plain text turn for stores predating the tool fields.
-                    if tool_calls:
-                        self._add_message_with_tool_fields(
-                            "assistant", content, tool_calls=tool_calls
-                        )
-                    else:
-                        self._session_store.add_assistant_message(
-                            self._session_id, content
-                        )
-                elif role == "tool":
-                    # Persist the tool-result turn linked to its call id so the
-                    # resumed message list interleaves results in order (#3089).
-                    self._add_message_with_tool_fields(
-                        "tool", content, tool_call_id=tool_call_id
-                    )
-                # Keep auto_save index in sync when per-turn persist shares session_id
-                if self.auto_save and self.auto_save == self._session_id:
-                    with self._history_lock:
-                        self._auto_save_last_index = (
-                            getattr(self, "_auto_save_last_index", 0) + 1
-                        )
+        return self._store_messages([{
+            "role": role, "content": content,
+            "tool_calls": tool_calls, "tool_call_id": tool_call_id,
+        }])
+
+    def _persist_messages(self, messages):
+        """Persist one reply's messages in order, as one write where the store allows."""
+        if self._db is None and not self._is_ephemeral():
+            return self._store_messages(messages)
+        for message in messages:
+            self._persist_message(
+                message["role"], message.get("content") or "",
+                tool_calls=message.get("tool_calls"), tool_call_id=message.get("tool_call_id"),
+            )
+
+    def _store_messages(self, messages):
+        """Add messages and the run stats to the session store; True if they were written."""
+        store, session_id = self._session_store, self._session_id
+        if store is None or session_id is None:
+            return False
+        # A custom store, or a subclass with its own add_message, sees every message.
+        bulk = hasattr(type(store), "_append_messages") and _uses_built_in(
+            store, "add_message", "add_user_message", "add_assistant_message", "update_session_metadata")
+        saved = failed = 0  # saved: up to and including the last message written
+        try:
+            if bulk:
+                if self._save_with_usage(
+                    lambda usage: store._append_messages(session_id, messages, self._session_stats(), usage)
+                ):
+                    saved = len(messages)
+                elif messages and "_staged_at" in messages[0]:
+                    return False  # Already handled as a single failed exchange.
+        except Exception as e:
+            logger.warning(f"Failed to persist messages in one write: {e}")
+        if not saved:
+            # One message that cannot be written must not cost the others.
+            for position, message in enumerate(messages, 1):
+                try:
+                    # Older stores return None on success.
+                    if self._store_message(store, message) is not False:
+                        saved = position
+                        continue
+                except Exception as e:
+                    logger.warning(f"Failed to persist message to session store: {e}")
+                if "_staged_at" in message:
+                    return False  # Never write a reply without its prompt.
+                failed += 1
+            if saved:
                 self._persist_session_stats()
-                return True
-            except Exception as e:
-                logger.warning(f"Failed to persist message to session store: {e}")
-        return False
+        # Keep auto_save index in sync when per-turn persist shares session_id. It passes
+        # a message that failed before a later one was written: retried, it would land after it.
+        if saved and self.auto_save and self.auto_save == session_id:
+            with self._history_lock:
+                self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + saved
+        return not failed
+
+    def _store_message(self, store, message):
+        """Add one message; tool calls and results stay linked for resume (Issue #3089)."""
+        role, content = message["role"], message.get("content") or ""
+        if role == "tool":
+            return self._add_message_with_tool_fields(role, content, tool_call_id=message.get("tool_call_id"))
+        elif role == "user":
+            # SessionStoreProtocol asks only for add_message.
+            add = getattr(store, "add_user_message", None)
+            return add(self._session_id, content) if add else store.add_message(self._session_id, role, content)
+        elif role == "assistant" and message.get("tool_calls"):
+            return self._add_message_with_tool_fields(role, content, tool_calls=message["tool_calls"])
+        elif role == "assistant":
+            add = getattr(store, "add_assistant_message", None)
+            return add(self._session_id, content) if add else store.add_message(self._session_id, role, content)
+        elif role == "system":
+            return self._add_message_with_tool_fields(role, content)
 
     def _async_db_message_hook(self, role, tool_calls, tool_call_id):
         if role == "user":
@@ -988,7 +1107,19 @@ class MemoryMixin:
             upsert = getattr(store, "upsert_partial_assistant_message", None)
             if upsert is not None:
                 try:
-                    upsert(session_id, content, finalize=True)
+                    saved = upsert(session_id, content, finalize=True)
+                    # The reply ends chat_history: move the auto_save index past it, or auto-save
+                    # stores it again. A refused write is left for auto-save.
+                    if content and saved is not False and self.auto_save and self.auto_save == session_id:
+                        with self._history_lock:
+                            # Late results of deferred tools are only in chat_history so far.
+                            # A clear or a rollback since then took some out again.
+                            present = {id(m) for m in self.chat_history}
+                            late = [m for m in getattr(self, "_late_results", ()) if id(m) in present]
+                            self._late_results = []
+                            self._auto_save_last_index = len(self.chat_history) - len(late)
+                        if late:
+                            self._store_messages(late)
                     self._persist_session_stats()
                     return
                 except Exception as e:
@@ -1007,7 +1138,7 @@ class MemoryMixin:
         store = getattr(self, "_session_store", None)
         session_id = getattr(self, "_session_id", None)
         self._partial_persist_last = 0.0
-        if store is None or session_id is None:
+        if store is None or session_id is None or self._is_ephemeral():
             return
         discard = getattr(store, "discard_partial_assistant_message", None)
         if discard is None:
@@ -1032,10 +1163,9 @@ class MemoryMixin:
         if session_id is None:
             session_id = self._session_id
         if tool_fields and self._store_supports_tool_fields(add_message):
-            add_message(session_id, role, content, **tool_fields)
-            return
+            return add_message(session_id, role, content, **tool_fields)
         # Legacy store: preserve the turn as plain text so resume still sees it.
-        add_message(session_id, role, content)
+        return add_message(session_id, role, content)
 
     def _store_supports_tool_fields(self, add_message) -> bool:
         """Return True if ``add_message`` accepts the tool keyword fields."""
@@ -1067,19 +1197,56 @@ class MemoryMixin:
         if not hasattr(store, "update_session_metadata"):
             return
         try:
+            if hasattr(store, "add_session_usage") and _uses_built_in(
+                store, "add_session_usage", "update_session_metadata"
+            ):
+                self._save_with_usage(
+                    lambda usage: store.add_session_usage(session_id, **usage, **self._session_stats())
+                )
+                return
+            # A custom store gets the totals of this agent, as before.
             summary = getattr(self, "cost_summary", {}) or {}
-            llm = getattr(self, "llm", None)
-            model = str(llm) if llm is not None else None
             store.update_session_metadata(
-                session_id,
-                model=model,
+                session_id, **self._session_stats(), cost=summary.get("cost", 0),
                 total_tokens=summary.get("tokens_in", 0) + summary.get("tokens_out", 0),
-                cost=summary.get("cost", 0),
-                source=getattr(self, "_session_source", "chat"),
-                agent_id=getattr(self, "agent_id", None) or getattr(self, "_agent_id", None),
             )
         except Exception as e:
             logger.debug(f"Session stats persist skipped: {e}")
+
+    def _save_with_usage(self, write) -> bool:
+        """Call ``write(usage)`` with the tokens and cost that no session has yet.
+
+        They are claimed first, so two threads cannot both add them, and given
+        back when ``write`` does not return True. ``write`` lowers ``usage`` to
+        what it saved.
+        """
+        totals = self._usage_totals
+        with self._cost_lock:
+            tokens, cost = totals["in"] + totals["out"], totals["cost"]
+            saved_tokens, saved_cost = totals.get("saved", (0, 0.0))
+            totals["saved"] = (tokens, cost)
+        claimed = {"total_tokens": tokens - saved_tokens, "cost": cost - saved_cost}
+        usage, written = dict(claimed), False
+        try:
+            written = bool(write(usage))
+        finally:
+            kept = usage if written else dict.fromkeys(claimed, 0)
+            if kept != claimed:
+                with self._cost_lock:
+                    tokens, cost = totals["saved"]
+                    totals["saved"] = (
+                        tokens - claimed["total_tokens"] + kept["total_tokens"],
+                        cost - claimed["cost"] + kept["cost"],
+                    )
+        return written
+
+    def _session_stats(self) -> dict:
+        llm = getattr(self, "llm", None)
+        return {
+            "model": str(llm) if llm is not None else None,
+            "source": getattr(self, "_session_source", "chat"),
+            "agent_id": getattr(self, "agent_id", None) or getattr(self, "_agent_id", None),
+        }
 
     def _bind_channel_session(self, session_id: str) -> None:
         """Bind a fresh channel clone before it opens any conversation state."""
@@ -1118,6 +1285,10 @@ class MemoryMixin:
         if not self._auto_memory or not self._memory_instance or self._memory_writes_disabled():
             return
 
+        from ..session.provenance import JOB_TURN_NOTE
+        if JOB_TURN_NOTE in str(user_message):
+            return  # a sub-agent's text states no facts about the user
+
         try:
             from ..memory.auto_memory import AutoMemory
             # Lazy-create AutoMemory wrapper on first use
@@ -1144,6 +1315,10 @@ class MemoryMixin:
             {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
         )
 
+    #: False for a helper agent that writes facts to a memory with its tools: its
+    #: own work order and answer are not something to remember.
+    _persists_turns = True
+
     def _persist_memory_turn(self, user_message: str, assistant_response: str):
         """Persist a raw conversation turn to the memory store.
 
@@ -1166,7 +1341,8 @@ class MemoryMixin:
         (AGENTS.md §4.5). On the sync path (no running loop) it writes inline.
         """
         memory = getattr(self, "_memory_instance", None)
-        if memory is None or not assistant_response or self._memory_writes_disabled():
+        if (memory is None or not assistant_response or not self._persists_turns
+                or self._memory_writes_disabled()):
             return
         long_store = getattr(memory, "store_long_term", None) or getattr(memory, "add_long_term", None)
         short_store = getattr(memory, "store_short_term", None) or getattr(memory, "add_short_term", None)
@@ -1208,6 +1384,28 @@ class MemoryMixin:
             logger.debug(f"Memory turn persistence scheduling failed: {e}")
             _do_store()
 
+    def _recent_learning_messages(self):
+        """The user's message and the final answer, without the tool traffic and outside events between."""
+        recent = []
+        for message in reversed(self.chat_history):
+            if message.get("role") == "tool" or message.get("tool_calls"):
+                continue
+            content = message.get("content")
+            if message.get("role") == "user" and isinstance(content, str):
+                own = without_events(self, content)
+                if own != content:
+                    if own in ("", "[steering]"):
+                        continue
+                    message = {**message, "content": own}
+            recent.append(message)
+            if len(recent) == 2:
+                break
+        return recent[::-1]
+
+    def _ask_learning_model(self, prompt: str) -> str:
+        """Ask what to learn: ``LearnConfig(llm=...)`` or this agent's model, at this agent's endpoint."""
+        return self._ask_helper_model(prompt, model=getattr(self._learn_config, 'llm', None) or self.llm)
+
     def _process_auto_learning(self):
         """Process auto-learning extraction after agent response.
         
@@ -1231,15 +1429,12 @@ class MemoryMixin:
                 learn_manager = self._memory_instance.learn
             if learn_manager:
                 try:
-                    recent_messages = self.chat_history[-2:] if len(self.chat_history) >= 2 else self.chat_history
+                    recent_messages = self._recent_learning_messages()
                     if recent_messages:
                         # Use same extraction as AGENTIC, but don't auto-store
-                        with self._bind_model_middleware():
-                            result = learn_manager.process_conversation(
-                                messages=recent_messages,
-                                llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                                extract_only=True,
-                            )
+                        result = learn_manager.process_conversation(
+                            messages=recent_messages, llm=self._ask_learning_model, extract_only=True,
+                        )
                         # Move extracted items to pending queue
                         if result:
                             for p in result.get("persona", []):
@@ -1270,13 +1465,9 @@ class MemoryMixin:
         
         try:
             # Process recent conversation (last 2 messages: user + assistant)
-            recent_messages = self.chat_history[-2:] if len(self.chat_history) >= 2 else self.chat_history
+            recent_messages = self._recent_learning_messages()
             if recent_messages:
-                with self._bind_model_middleware():
-                    learn_manager.process_conversation(
-                        messages=recent_messages,
-                        llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                    )
+                learn_manager.process_conversation(messages=recent_messages, llm=self._ask_learning_model)
         except Exception as e:
             logger.warning("Auto-learning extraction failed for agent %s: %s", getattr(self, "name", None), e)
 
@@ -1344,43 +1535,65 @@ class MemoryMixin:
             self._auto_save_lock = lock
         with lock:
             try:
-                # Filter out history markers before saving
-                clean_history = [
-                    {k: v for k, v in msg.items() if k != "_from_history"}
-                    for msg in self.chat_history
-                ]
-                
-                # Issue 1 FIX: Only save NEW messages since last save
-                # Track last saved index to avoid duplicates
-                last_saved = getattr(self, '_auto_save_last_index', 0)
-                new_messages = clean_history[last_saved:]
-                
-                if not new_messages:
-                    return  # Nothing new to save
-                
-                # G-1 FIX: Use SessionStore for conversation history persistence
-                # This maintains clean separation: Memory = facts, SessionStore = turns
+                with self._history_lock:
+                    last_saved = getattr(self, "_auto_save_last_index", 0)
+                    history = list(self.chat_history)
+                    live = _live_turn_message_ids() if self._session_store is not None and self._db is None else set()
+                    # Deferred results that the position counts but no save has written.
+                    late = {id(m) for m in getattr(self, "_late_results", ())}
+                    written_late = set()
+
                 if self._session_store is not None:
-                    # Persist only NEW messages to SessionStore
-                    for msg in new_messages:
+                    shared = self.auto_save == self._session_id
+                    # Shared writes advance by the number of committed messages.
+                    # Count in that same order so a pending prompt cannot hide
+                    # an unsaved nudge after a completed turn.
+                    if shared and live:
+                        history = [msg for msg in history if id(msg) not in live]
+                    saved_tail = getattr(self, "_auto_save_tail", {})
+                    cursor = len(history)
+                    for index, msg in enumerate(history):
+                        if id(msg) in live:
+                            cursor = min(cursor, index)
+                            continue
+                        if (index < last_saved and id(msg) not in late) or id(msg) in saved_tail:
+                            continue
                         tool_fields = {
                             k: msg[k]
                             for k in ("tool_calls", "tool_call_id")
                             if msg.get(k) is not None
                         }
                         # Persist tool fields so resumed tool turns stay valid (#6217)
-                        self._add_message_with_tool_fields(
+                        written = self._add_message_with_tool_fields(
                             msg.get("role", "user"),
                             msg.get("content") or "",
                             session_id=self.auto_save,
                             **tool_fields,
                         )
-                    # Update last saved index
-                    self._auto_save_last_index = len(clean_history)
-                    logger.debug(f"Auto-saved {len(new_messages)} new messages to SessionStore: {self.auto_save}")
+                        if written is False:
+                            # Do not append a reply after a rejected prompt.
+                            cursor = min(cursor, index)
+                            break
+                        if id(msg) in late:
+                            written_late.add(id(msg))
+                        if index >= cursor:
+                            saved_tail[id(msg)] = msg
+                    # Rollback can shift indices. Retain references only for
+                    # archived messages beyond a still-unwritten gap.
+                    self._auto_save_tail = {
+                        id(msg): msg for msg in history[cursor:] if id(msg) in saved_tail
+                    }
+                    if not shared or cursor > last_saved:
+                        self._auto_save_last_index = cursor
+                    if written_late:
+                        with self._history_lock:
+                            self._late_results = [m for m in self._late_results if id(m) not in written_late]
                 elif self._memory_instance and hasattr(self._memory_instance, 'save_session'):
                     # Fallback to Memory.save_session() for backward compatibility
                     # Memory.save_session() replaces entire history, so no duplicate issue
+                    if len(history) <= last_saved:
+                        return
+                    clean_history = [{k: v for k, v in msg.items() if k != "_from_history"} for msg in history]
                     self._memory_instance.save_session(
                         name=self.auto_save,
                         conversation_history=clean_history,

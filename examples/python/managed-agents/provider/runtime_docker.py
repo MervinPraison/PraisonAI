@@ -37,7 +37,7 @@ async def main():
     sandboxed = SandboxedAgent(
         compute="docker",  # tool execution runs in a local Docker container
         config=SandboxedAgentConfig(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             system="You are a concise coding assistant.",
             name="DockerRuntimeAgent",
         ),

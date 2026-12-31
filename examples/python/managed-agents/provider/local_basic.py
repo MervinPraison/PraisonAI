@@ -1,4 +1,4 @@
-"""Local agent — basic local execution with gpt-4o-mini.
+"""Local agent — basic local execution with gpt-6-luna.
 
 No external infrastructure needed. Runs the agent loop locally.
 Uses the new canonical LocalAgent class for clarity.
@@ -9,7 +9,7 @@ from praisonai.integrations import LocalAgent, LocalAgentConfig
 # Create a local agent (runs locally, no managed runtime)
 managed = LocalAgent(
     config=LocalAgentConfig(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         system="You are a helpful assistant. Be concise.",
         name="LocalAgent",
     ),

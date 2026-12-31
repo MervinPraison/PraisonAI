@@ -9,5 +9,5 @@ mode: web
 agent:
   name: "WhatsApp Web Assistant"
   instructions: "You are a helpful AI assistant on WhatsApp."
-  llm: "gpt-4o-mini"
+  llm: "gpt-6-luna"
   memory: true

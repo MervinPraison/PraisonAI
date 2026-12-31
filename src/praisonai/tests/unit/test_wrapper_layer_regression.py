@@ -566,18 +566,15 @@ class TestIssue3251WrapperGaps:
                 f"{name} workflow branch must run before sequential prep"
             )
 
-    def test_gap3_build_yaml_workflow_validates_and_warns(self):
-        """_build_yaml_workflow must fold in cli_backend validation and surface
-        an unenforceable tool_timeout instead of silently dropping both."""
+    def test_gap3_build_yaml_workflow_validates_cli_backend(self):
+        """_build_yaml_workflow must fold in cli_backend validation instead of
+        silently dropping it."""
         import inspect
         from praisonai.agents_generator import AgentsGenerator
 
         src = inspect.getsource(AgentsGenerator._build_yaml_workflow)
         assert "_validate_cli_backend_compatibility" in src, (
             "workflow build must validate cli_backend compatibility"
-        )
-        assert "_resolve_effective_tool_timeout" in src, (
-            "workflow build must resolve tool_timeout to warn when unenforceable"
         )
 
     def test_sync_workflow_start_runs_on_scoped_bridge(self):

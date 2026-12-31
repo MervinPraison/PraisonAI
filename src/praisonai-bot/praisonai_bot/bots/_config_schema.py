@@ -360,7 +360,7 @@ class TtsConfigSchema(BaseModel):
     """
     enabled: bool = False
     mode: str = "off"  # off | always | match_inbound
-    model: Optional[str] = None  # Optional TTS model override (default tts-1)
+    model: Optional[str] = None  # Optional TTS model override (default openai/gpt-audio-1.5)
     voice: Optional[str] = None  # Optional voice name (e.g. "alloy")
     speed: Optional[float] = None  # Optional speaking-rate multiplier
     format: str = "ogg"  # Voice-note native formats: ogg/opus
@@ -409,6 +409,16 @@ class DeliveryTargetSchema(BaseModel):
     # the core's continuable behaviour so a reply in the same chat resumes.
     continuable: bool = True
 
+    @field_validator("channel_id", "thread_id", mode="before")
+    @classmethod
+    def coerce_channel_id(cls, value):
+        # YAML reads a numeric chat id (``channel_id: -1001234567890``) or
+        # topic id (``thread_id: 42``) as an int; the schedule loader accepts
+        # both.
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
+
 
 class ScheduleConfigSchema(BaseModel):
     """Schema for a declarative recurring agent→channel delivery (Issue #4913).
@@ -446,6 +456,17 @@ class ScheduleConfigSchema(BaseModel):
         description="Skip a busy session's slot and count it toward the run limit, including one-shot jobs.",
     )
     idle_threshold_seconds: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("every", mode="before")
+    @classmethod
+    def coerce_every(cls, value):
+        # ``every: 3600`` is read by YAML as an int; the schedule loader takes
+        # it as a raw number of seconds.
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value < 1:
+                raise ValueError("every must be at least 1 second")
+            return str(value)
+        return value
 
     @field_validator("tz")
     @classmethod
@@ -523,6 +544,15 @@ def _coerce_owner_user_id(v):
     return text or None
 
 
+# Ids as a list, a comma-separated string or one number.
+_IdList = str | int | list[str | int] | None
+
+
+def _is_number(v) -> bool:
+    """An int from YAML, but not a bool (``True`` is an int in Python)."""
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 class ChannelConfigSchema(BaseModel):
     """Schema for a single channel configuration.
 
@@ -553,7 +583,10 @@ class ChannelConfigSchema(BaseModel):
     # resolver and the resolved value is registered for log redaction.
     token: Union[str, Dict[str, Any]] = ""
     app_token: Optional[Union[str, Dict[str, Any]]] = None  # For Slack Socket Mode
-    mode: str = "poll"  # poll | ws | webhook | hybrid
+    mode: str = Field(
+        default="poll",
+        description='One of poll, ws, webhook or hybrid. For WhatsApp: cloud (the default there) or web.',
+    )
     group_policy: str = "mention_only"  # respond_all, mention_only, command_only, observe (record unmentioned msgs as context)
     system_prompt_hint: Optional[str] = Field(
         default=None,
@@ -574,14 +607,17 @@ class ChannelConfigSchema(BaseModel):
     blocklist: List[str] = Field(default_factory=list)
     allowed_users: List[str] = Field(default_factory=list)  # Changed to List for consistency
     # Inbound admission policy for users not on the allowlist (Issue #2855 /
-    # #5093): "deny" (default, silently drop), "pair" (route through pairing),
-    # or "allow" (open DMs). Declared here so both the gateway and the
-    # ``praisonai bot start`` CLI wire it into BotConfig from the same field.
+    # #5093): "deny" (default, silently drop), "pair" (route through pairing;
+    # Telegram, Discord and Slack only), or "allow" (open DMs). Declared here so
+    # both the gateway and the ``praisonai bot start`` CLI wire it into BotConfig
+    # from the same field.
     unknown_user_policy: Optional[str] = None
     owner_user_id: Optional[str] = None  # Owner user ID for pairing approvals
-    admin_users: Optional[str] = None  # Comma-separated list of admin user IDs
-    user_allowed_commands: Optional[str] = None  # Comma-separated list of allowed commands
-    routes: Dict[str, str] = Field(default_factory=dict)  # Context -> agent_id mapping
+    # Admin user IDs and allowed commands, stored as a comma-separated string.
+    admin_users: _IdList = None
+    user_allowed_commands: _IdList = None
+    # Context -> agent_id mapping. A webhook channel takes a list of event filters.
+    routes: Union[Dict[str, str], List[Dict[str, Any]]] = Field(default_factory=dict)
     routing: Optional[Dict[str, str]] = None  # Alias for routes
     bindings: List[Dict[str, Any]] = Field(default_factory=list)  # Priority-ordered route bindings (Issue #2225)
     webhook_url: Optional[str] = None
@@ -591,7 +627,7 @@ class ChannelConfigSchema(BaseModel):
     # no per-channel port collision. Setting an explicit port keeps the legacy
     # standalone-server behaviour (backward-compatible opt-out).
     webhook_port: Optional[int] = None
-    streaming: Optional[StreamingConfigSchema] = None
+    streaming: Optional[Union[bool, StreamingConfigSchema]] = None  # a bool becomes a block below
     home_channel: Optional[str] = None  # Default channel for this platform
     aliases: Dict[str, str] = Field(default_factory=dict)  # Friendly name -> channel_id mapping
     outbound_resilience: Optional[OutboundResilienceSchema] = None
@@ -610,12 +646,14 @@ class ChannelConfigSchema(BaseModel):
     # Inbound speech-to-text (Issue #2721): when a user sends a voice note,
     # adapters transcribe it and feed the transcript to the agent. On by
     # default; set ``stt.enabled: false`` to opt out.
-    stt: Optional[SttConfigSchema] = None
+    # ``stt: false`` is short for ``stt: {enabled: false}``.
+    stt: Optional[Union[bool, SttConfigSchema]] = None
     # Outbound voice reply (Issue #3623): when enabled, the gateway synthesises
     # the agent's reply and delivers it as a native voice note (the symmetric
     # counterpart to ``stt``). Off by default; ``voice.mode`` selects always vs.
     # match_inbound. ``tts`` is accepted as an alias via ``extra="allow"``.
-    voice: Optional[TtsConfigSchema] = None
+    # ``voice: true`` is short for ``voice: {enabled: true, mode: always}``.
+    voice: Optional[Union[bool, TtsConfigSchema]] = None
 
     # Shell execution opt-in for inbound channel bots (Slack/Telegram/etc.)
     allow_shell: bool = False
@@ -626,10 +664,14 @@ class ChannelConfigSchema(BaseModel):
     # approval unless the operator acknowledges the exposure here.
     auto_approve_shell_acknowledge_exposed: bool = False
     approval_channel: Optional[str] = None
-    approval_users: Optional[Union[str, List[str]]] = None
+    approval_users: _IdList = None
     # channel (default) | gateway | http | webhook
     approval_mode: Optional[str] = None
     approval_webhook_url: Optional[str] = None
+    approval_notify_url: Optional[str] = Field(
+        default=None,
+        description='URL that gets a JSON POST when an approval waits in the gateway queue, such as a phone push relay.',
+    )
     approval_http_host: Optional[str] = None
     approval_http_port: Optional[int] = None
     
@@ -648,12 +690,45 @@ class ChannelConfigSchema(BaseModel):
     @classmethod
     def validate_mode(cls, v: str) -> str:
         allowed = {"poll", "ws", "webhook", "hybrid"}
-        if v not in allowed:
+        # "cloud" and "web" are for WhatsApp only: ``_check_platform_mode`` decides.
+        if v not in allowed and v.strip().lower() not in ("cloud", "web"):
             raise ValueError(
-                f"Invalid mode '{v}'. Must be one of: {', '.join(sorted(allowed))}"
+                f"Invalid mode '{v}'. Must be one of: {', '.join(sorted(allowed))}, "
+                "or for WhatsApp: cloud, web"
             )
         return v
-    
+
+    @model_validator(mode="after")
+    def check_mode_of_named_platform(self):
+        if self.platform:  # else ``GatewayConfigSchema`` sets it and then checks
+            self._check_platform_mode()
+        return self
+
+    def _check_platform_mode(self) -> None:
+        """WhatsApp runs in mode "cloud" or "web"; no other platform has these."""
+        from ._channel_access import whatsapp_mode
+
+        if self.platform.lower() == "whatsapp":
+            mode = whatsapp_mode(vars(self))
+            if mode not in ("cloud", "web"):
+                raise ValueError(f"Invalid whatsapp_mode '{self.whatsapp_mode}'. Must be cloud or web")
+            self.mode = self.whatsapp_mode = mode
+        elif self.mode.strip().lower() in ("cloud", "web"):
+            raise ValueError(
+                f"Invalid mode '{self.mode}' for {self.platform}. "
+                "Must be one of: hybrid, poll, webhook, ws"
+            )
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_type_webhook(cls, data):
+        """``type: webhook`` is the documented spelling of ``platform: webhook``."""
+        from ._channel_access import channel_platform
+
+        if isinstance(data, dict) and channel_platform("", data) == "webhook":
+            data = {**data, "platform": "webhook"}
+        return data
+
     @model_validator(mode="before")
     @classmethod
     def deny_when_user_list_names_nobody(cls, data):
@@ -663,6 +738,16 @@ class ChannelConfigSchema(BaseModel):
         if isinstance(data, dict) and (policy := written_policy(data)):
             data = {**data, "unknown_user_policy": policy}
         return data
+
+    @field_validator("streaming", mode="before")
+    @classmethod
+    def read_streaming_switch(cls, v: Any) -> Any:
+        """``streaming: true`` is short for ``mode: draft``, ``false`` for ``mode: off``."""
+        if isinstance(v, (str, int)):  # a string comes from ``${STREAMING}``
+            word = str(v).strip().lower()  # the words Pydantic reads as a bool
+            v = (True if word in ("1", "true", "t", "yes", "y", "on")
+                 else False if word in ("0", "false", "f", "no", "n", "off", "") else v)
+        return {"mode": "draft" if v else "off"} if isinstance(v, bool) else v
 
     @field_validator("allowlist", "blocklist", "allowed_users", mode="before")
     @classmethod
@@ -681,9 +766,28 @@ class ChannelConfigSchema(BaseModel):
         """
         if isinstance(v, str):
             return [item.strip() for item in v.split(",") if item.strip()]
+        # YAML reads an unquoted Telegram/Discord/WhatsApp id as an int.
+        if _is_number(v):
+            return [str(v)]
+        if isinstance(v, list):
+            return [str(item) if _is_number(item) else item for item in v]
         return v
 
-    @field_validator("admin_users", "user_allowed_commands", mode="before")
+    @field_validator("home_channel", "approval_channel", "phone_number_id", mode="before")
+    @classmethod
+    def coerce_numeric_id(cls, v):
+        """Accept an unquoted numeric chat or phone number id from YAML."""
+        return str(v) if _is_number(v) else v
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def coerce_numeric_alias_targets(cls, v):
+        """Accept ``aliases: {ops: -1001234567890}`` with an unquoted id."""
+        if isinstance(v, dict):
+            return {k: str(t) if _is_number(t) else t for k, t in v.items()}
+        return v
+
+    @field_validator("admin_users", "user_allowed_commands", "approval_users", mode="before")
     @classmethod
     def join_list(cls, v):
         """Accept a YAML list or an unquoted number, not just a comma string."""
@@ -757,26 +861,6 @@ class ChannelConfigSchema(BaseModel):
             return ""
         return result.value
     
-    @field_validator("unknown_user_policy")
-    @classmethod
-    def validate_unknown_user_policy(cls, v: str) -> str:
-        """Fail-closed on an unknown access policy selector (Issue #5092).
-
-        The runtime ``BotConfig`` rejects anything outside deny/allow/pair, so
-        a typo (``alow``/``dney``) must be caught at load time here rather than
-        passing schema validation, being reported as ``deny`` by the startup
-        banner, and then silently disabling the channel when ``BotConfig`` is
-        constructed later.
-        """
-        allowed = {"deny", "allow", "pair"}
-        normalized = (v or "deny").strip().lower()
-        if normalized not in allowed:
-            raise ValueError(
-                f"Invalid unknown_user_policy '{v}'. Must be one of: "
-                f"{', '.join(sorted(allowed))}"
-            )
-        return normalized
-
     @field_validator("group_policy")
     @classmethod
     def validate_group_policy(cls, v: str) -> str:
@@ -844,25 +928,22 @@ class ChannelConfigSchema(BaseModel):
         if not self.allowed_users and not self.allowlist and not self.blocklist:
             policy = (self.unknown_user_policy or "deny").lower()
             if policy == "allow":
+                chats = getattr(self, "allowed_channels", None) not in (None, [])
                 logger.warning(
                     "Channel has no user restrictions (allowed_users/allowlist/blocklist) "
-                    "and unknown_user_policy=allow. Bot will respond to EVERYONE. "
-                    "Consider adding allowed_users for security."
+                    "and unknown_user_policy=allow. Bot will respond to %s. "
+                    "Consider adding allowed_users for security.",
+                    "everyone in the chats in allowed_channels" if chats else "EVERYONE",
                 )
             elif policy == "pair":
                 logger.info(
                     "Channel has no allowed_users and unknown_user_policy=pair. "
-                    "Unknown users must complete pairing before the bot replies."
+                    "Where the channel has pairing, unknown users must be paired before "
+                    "the agent answers them."
                 )
-            else:  # deny (the validated default)
-                logger.warning(
-                    "Channel has no allowed_users and unknown_user_policy=deny. "
-                    "DMs from users not in allowed_users (and not already paired) "
-                    "are dropped and the bot responds to NOBODY new. Set "
-                    "unknown_user_policy=allow or add allowed_users to let users "
-                    "through."
-                )
-            
+            elif self.platform:  # else ``GatewayConfigSchema`` sets it and then reports
+                self._report_unanswered()
+
         # Warn about respond_all in production
         if self.group_policy == "respond_all":
             logger.warning(
@@ -870,6 +951,24 @@ class ChannelConfigSchema(BaseModel):
                 "Consider 'mention_only' for better security."
             )
         return self
+
+    def _report_unanswered(self) -> None:
+        """Log that the default policy drops messages, on a platform where it does."""
+        from ._channel_access import access_note
+
+        if (
+            self.allowed_users or self.allowlist or self.blocklist
+            or self.unknown_user_policy in ("allow", "pair")
+            or access_note(self, self.platform.lower())  # the adapter says who is answered
+        ):
+            return
+        logger.warning(
+            "Channel has no allowed_users and unknown_user_policy=deny. "
+            "DMs from users not in allowed_users (and not already paired) "
+            "are dropped and the bot responds to NOBODY new. Set "
+            "unknown_user_policy=allow or add allowed_users to let users "
+            "through."
+        )
 
     def apply_channel_descriptor(self, descriptor: Any) -> "ChannelConfigSchema":
         """Wire plugin-declared config fields from a channel descriptor.
@@ -960,6 +1059,103 @@ class OperatorGrantSchema(BaseModel):
     agents: Optional[List[str]] = None
 
 
+class TokenGrantSchema(BaseModel):
+    """Per-token entry under ``gateway.auth.tokens``."""
+    model_config = ConfigDict(extra="forbid")
+
+    token: str
+    scopes: Optional[List[str]] = None  # none: the token cannot sign in
+    agents: Optional[List[str]] = None
+
+
+class TrustedProxyAuthSchema(BaseModel):
+    """Trusted-proxy operator auth policy under ``gateway.auth.trusted_proxy`` (#8279)."""
+    model_config = ConfigDict(extra="forbid")
+
+    identity_header: str = "X-Operator-Id"
+    scopes_by_user: Dict[str, Union[List[str], OperatorGrantSchema]] = Field(
+        default_factory=dict
+    )
+    allow_unlisted: bool = False
+    default_scopes: List[str] = Field(default_factory=list)
+
+    @field_validator("allow_unlisted", mode="before")
+    @classmethod
+    def _strict_allow_unlisted(cls, v: Any) -> bool:
+        if v is None:
+            return False
+        if not isinstance(v, bool):
+            raise ValueError("trusted_proxy.allow_unlisted must be a boolean")
+        return v
+
+    @field_validator("default_scopes", mode="before")
+    @classmethod
+    def _strict_default_scopes(cls, v: Any) -> Any:
+        if v is None:
+            return []
+        if isinstance(v, str) or not isinstance(v, (list, tuple)):
+            raise ValueError("trusted_proxy.default_scopes must be a list of scope names")
+        return list(v)
+
+
+class GatewayAuthSchema(BaseModel):
+    """Typed schema for ``gateway.auth`` (tokens and trusted_proxy)."""
+    model_config = ConfigDict(extra="forbid")
+
+    tokens: Optional[List[TokenGrantSchema]] = None
+    trusted_proxy: Optional[TrustedProxyAuthSchema] = None
+
+
+class GatewayExecutorLimitsSchema(BaseModel):
+    """Limits of one turn in its own process (``gateway.executor.limits``)."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    wall_seconds: Optional[float] = Field(
+        None, gt=0, description="End the process of a turn after this time.",
+    )
+    memory_mb: Optional[int] = Field(
+        None, gt=0, description="Address space of the process, and of each program it starts. This is more than the memory they use. Not applied on Windows and macOS.",
+    )
+
+
+class GatewayExecutorSchema(BaseModel):
+    """Where the turns of WebSocket sessions run (``gateway.executor``)."""
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["in_process", "subprocess"]
+    limits: Optional[GatewayExecutorLimitsSchema] = None
+
+
+class GatewayPreflightSchema(BaseModel):
+    """``gateway.preflight``: the checks that ``gateway start`` runs first."""
+    model_config = ConfigDict(extra="forbid")
+
+    strict: Optional[bool] = None
+    verify_turn: Optional[bool] = None
+    verify_turn_prompt: Optional[str] = None
+    verify_turn_timeout: Optional[float] = Field(None, gt=0)
+
+
+class RedisSchema(BaseModel):
+    """``gateway.push.redis``: the Redis server that several gateways share."""
+    model_config = ConfigDict(extra="forbid")
+
+    url: Optional[str] = None
+    host: Optional[str] = None
+    port: Optional[int] = Field(None, ge=1, le=65535)
+    db: Optional[int] = Field(None, ge=0)
+    password: Optional[str] = None
+    prefix: Optional[str] = None
+
+
+class PushSchema(BaseModel):
+    """``gateway.push``. No code starts the rest of the push service yet, so
+    only ``redis`` is accepted."""
+    model_config = ConfigDict(extra="forbid")
+
+    redis: Optional[RedisSchema] = None
+
+
 class GatewayServerSchema(BaseModel):
     """Typed schema for the ``gateway:`` server block (issue #3050).
 
@@ -986,7 +1182,7 @@ class GatewayServerSchema(BaseModel):
     cors_origins: Optional[List[str]] = None
     allowed_origins: Optional[List[str]] = None
     auth_token: Optional[str] = None
-    auth: Optional[Dict[str, Any]] = None
+    auth: Optional[GatewayAuthSchema] = None
     # Issue #6253: token -> [scopes] or {scopes: [...], agents: [...]}.
     auth_scopes: Optional[Dict[str, Union[List[str], OperatorGrantSchema]]] = None
     max_connections: Optional[int] = Field(None, ge=0)
@@ -996,6 +1192,10 @@ class GatewayServerSchema(BaseModel):
     reconnect_timeout: Optional[int] = Field(None, ge=0)
     # Per-turn wall-clock ceiling (#3467). 0 = disabled (default).
     per_turn_timeout: Optional[float] = Field(None, ge=0)
+    # Process isolation of a turn (#8580). Unset = in_process.
+    executor: Optional[GatewayExecutorSchema] = Field(
+        None, description="With kind subprocess, each turn of a WebSocket session runs in a new process that can be killed alone. Such a turn has no live token stream, denies tools that need approval and does not run hooks added in Python. The limits apply only to it. Set max_concurrent_runs to bound the number of processes. Read when the gateway starts.",
+    )
     ssl_cert: Optional[str] = None
     ssl_key: Optional[str] = None
     max_buffered_bytes: Optional[int] = Field(None, ge=0)
@@ -1007,8 +1207,9 @@ class GatewayServerSchema(BaseModel):
     # Per-user inbound request budget (#6215). 0 = unlimited (default).
     per_user_per_minute: Optional[int] = Field(None, ge=0)
     # Shared admission state (#7061): ``{store: {backend: sqlite, path: ...}}``
+    # or ``{store: {backend: redis, url: ...}}``
     admission: Optional[Dict[str, Any]] = Field(
-        None, description="Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+        None, description="Share per_user_per_minute across workers on one host using a local SQLite file, or across replicas on different hosts using Redis. Store errors temporarily reject new turns.",
     )
     preauth_max_connections_per_ip: Optional[int] = Field(None, ge=0)
     max_unauthorized_frames: Optional[int] = Field(None, ge=0)
@@ -1039,14 +1240,35 @@ class GatewayServerSchema(BaseModel):
     # (TurnLockConfig / EmergencyStopConfig); declared here so ``extra="forbid"``
     # accepts the documented ``gateway.turn_lock`` / ``gateway.control`` blocks.
     turn_lock: Optional[Dict[str, Any]] = None
+    # Shared by the turn lock, the webhook duplicate check and the sign-in limits.
+    push: Optional[PushSchema] = None
     control: Optional[Dict[str, Any]] = None
     # Crash/shutdown forensics (#2436)
     forensics: Optional[Dict[str, Any]] = None
+    # Blocks that the gateway runtime reads from this section. One missing here
+    # makes ``gateway start`` refuse a documented setting (``extra="forbid"``).
+    session: Optional[Dict[str, Any]] = None
+    watchdog: Optional[Union[bool, str, Dict[str, Any]]] = None
+    lifecycle: Optional[Dict[str, Any]] = None
+    preflight: Optional[GatewayPreflightSchema] = None
+    logging: Optional[Dict[str, Any]] = None
+    # Publish trace events of each WebSocket and channel turn on the default
+    # EventBus (#8577). Read at start: a change needs a restart.
+    tracing: Optional[bool] = None
+    hooks_idempotency: Optional[Union[str, Dict[str, Any]]] = None
+    max_concurrent_runs_per_scope: Optional[int] = Field(None, ge=0)
+    max_rss_mb: Optional[float] = Field(
+        None, ge=0, allow_inf_nan=False,
+        description="Memory limit of the gateway process in MiB. New turns are refused above it. Above 90% of it they wait for a running turn to end, if max_concurrent_runs is set too. 0 = no limit.",
+    )
+    revoke_on_secret_rotation: Optional[bool] = None
     # Hooks may be nested under ``gateway:`` for grouping
     hooks: Optional[List["HookSchema"]] = None
     # Outbound lifecycle sinks (#6140): shell commands run on core hook events
     # (event JSON on stdin) — the config-only counterpart to inbound ``hooks``.
     hooks_outbound: Optional[List["OutboundHookSchema"]] = None
+    # Installed program that gives the gateway a public address (#8519)
+    tunnel: Optional[Literal["cloudflared", "ngrok"]] = None
 
     @field_validator("overflow_policy")
     @classmethod
@@ -1169,10 +1391,6 @@ class OutboundHookSchema(BaseModel):
 GatewayServerSchema.model_rebuild()
 
 
-# Ids as a list, a comma-separated string or one number.
-_IdList = str | int | list[str | int] | None
-
-
 class GatewayConfigSchema(BaseModel):
     """Unified schema for gateway.yaml/bot.yaml configuration.
     
@@ -1201,6 +1419,9 @@ class GatewayConfigSchema(BaseModel):
     allowed_channels: _IdList = None
     admin_users: _IdList = None
     user_allowed_commands: _IdList = None
+    respond_to: _IdList = None  # these three: WhatsApp
+    respond_to_groups: _IdList = None
+    respond_to_all: Optional[Union[bool, str]] = None
 
     # Set by the single-bot migration when a top-level ``platform:`` was
     # declared. Credential-presence autofill uses it to refuse to bring up any
@@ -1219,7 +1440,7 @@ class GatewayConfigSchema(BaseModel):
     # Named sender sets referenced from channel allow/block lists as
     # ``group:<name>`` (Issue #5775); expanded by the gateway loader.
     # Built-in generics keep the published union order independent of typing's cache.
-    access_groups: dict[str, str | list[str]] | None = None
+    access_groups: dict[str, str | int | list[str | int]] | None = None
 
     # Credential-presence auto-enablement (Issue #4779). When true (default),
     # the gateway auto-registers a channel for any known platform whose
@@ -1254,7 +1475,8 @@ class GatewayConfigSchema(BaseModel):
     # (``agents:``/``roster:``, ``max_rounds``, ``max_messages``, ``lead``) is
     # parsed by core ``RoomConfig.from_dict`` and bound like an agent via
     # ``room:<name>``. ``voices: {member: channel}`` posts each member's turn
-    # through that channel's bot.
+    # through that channel's bot. ``max_steps`` and ``permission_mode``
+    # (``dont_ask`` or ``plan``) limit every member turn and only tighten.
     rooms: Optional[Dict[str, Dict[str, Any]]] = None
 
     # Downstream MCP tool servers (Issue #6004). Each ``mcp_servers.<name>``
@@ -1282,12 +1504,11 @@ class GatewayConfigSchema(BaseModel):
     ) -> Optional[Dict[str, Dict[str, Any]]]:
         """Reject an unbuildable room at load time, naming it (Issue #5768)."""
         if v:
-            from praisonaiagents.rooms import RoomConfig
-            from ._room import _validate_routing, _validate_voices
+            from ._room import _room_config, _validate_routing, _validate_voices
 
             for name, data in v.items():
                 try:
-                    config = RoomConfig.from_dict(str(name), data or {})
+                    config = _room_config(name, data)
                     _validate_routing((data or {}).get("routing", "mentions"))
                     _validate_voices(config.name, (data or {}).get("voices"), config.roster)
                 except (TypeError, ValueError) as e:
@@ -1391,6 +1612,16 @@ class GatewayConfigSchema(BaseModel):
             }
             self._explicit_single_platform = declared_platform
 
+        else:
+            from ._channel_access import top_level_access
+
+            if ignored := top_level_access(vars(self)):
+                logger.warning(
+                    "Ignoring top-level %s: with `channels:` or `platforms:`, access "
+                    "settings belong under each channel (channels.<name>.<setting>).",
+                    ", ".join(ignored),
+                )
+
         # Migrate BotOS platforms format to channels
         if self.platforms and not self.channels:
             for platform_name, platform_config in self.platforms.items():
@@ -1475,14 +1706,25 @@ class GatewayConfigSchema(BaseModel):
 
                     ids = expand_access_groups(ids, self.access_groups)
                     setattr(channel, key, ids)
+                    if key == "blocklist":
+                        continue  # a group without members blocks nobody
                     channel.unknown_user_policy = (
                         written_policy({**vars(channel), key: ids or [""]}) or None
                     )
 
         # Set platform if not explicitly set
         for name, channel in self.channels.items():
-            if not channel.platform:
-                channel.platform = name
+            unnamed = not channel.platform
+            channel.platform = channel.platform or name
+            if isinstance(channel.routes, list) and channel.platform.lower() != "webhook":
+                raise ValueError(
+                    f"channel '{name}': 'routes' must map a context to an agent, "
+                    "for example {default: assistant}. Only a webhook channel "
+                    "takes a list"
+                )
+            channel._check_platform_mode()
+            if unnamed:
+                channel._report_unanswered()
 
         # Fail fast on route/binding targets that don't name a declared agent
         # (Issue #3468). A one-character typo in ``routes``/``routing`` or a
@@ -1517,15 +1759,19 @@ class GatewayConfigSchema(BaseModel):
     def _default_agent_id(self) -> str:
         """Resolve the agent id to route auto-enabled channels to (#4779).
 
-        Prefers an explicit ``routing.default``; then the first declared
-        ``agents:`` key; then the single-bot ``agent`` name; falling back to
-        ``"assistant"`` (the default agent name). This mirrors how a
-        hand-written channel's ``routes.default`` would name its agent.
+        Prefer a declared ``routing.default``, then an agent named ``default`` and
+        the first declared ``agents:`` key. Single-bot configs use their agent
+        name or fall back to ``"assistant"``.
         """
-        if self.routing and self.routing.default:
-            return self.routing.default
+        default = self.routing.default if self.routing else ""
+        declared_room = (
+            default.startswith("room:")
+            and default.removeprefix("room:") in (self.rooms or {})
+        )
+        if default and (not self.agents or default in self.agents or declared_room):
+            return default
         if self.agents:
-            return next(iter(self.agents))
+            return "default" if "default" in self.agents else next(iter(self.agents))
         if self.agent and getattr(self.agent, "name", None):
             return self.agent.name
         return "assistant"
@@ -1766,7 +2012,24 @@ class GatewayConfigSchema(BaseModel):
             return f"valid agents: {valid}"
 
         for ch_name, channel in self.channels.items():
-            routes = dict(channel.routes or {})
+            if isinstance(channel.routes, list):
+                routes = {
+                    str(number): route.get("agent")
+                    for number, route in enumerate(channel.routes, 1)
+                }
+                named = {
+                    target
+                    for target in (*routes.values(), *(channel.routing or {}).values())
+                    if target is not None
+                }
+                if len(named) > 1:
+                    raise ValueError(
+                        f"channel '{ch_name}' names more than one agent in its "
+                        f"routes ({', '.join(sorted(map(str, named)))}); a webhook "
+                        "channel runs one agent, so use one channel for each agent"
+                    )
+            else:
+                routes = dict(channel.routes or {})
             if channel.routing:
                 routes.update(channel.routing)
             for slot, target in routes.items():
@@ -2076,9 +2339,9 @@ def load_and_validate_gateway_yaml(path: str, apply_env_substitution: bool = Tru
     load_env_file = import_code_module("praisonai_code.cli.utils.env_utils").load_env_file
     load_env_file()
     
-    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._config_compose import load_config_to_run
 
-    raw = load_composed_yaml(path) or {}
+    raw = load_config_to_run(path) or {}
 
     return validate_gateway_config(raw, apply_env_substitution)
 

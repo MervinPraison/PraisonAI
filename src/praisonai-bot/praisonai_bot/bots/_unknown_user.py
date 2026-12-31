@@ -13,11 +13,13 @@ from praisonaiagents.bots.pairing_types import PairingReply, UnknownUserPolicy
 from praisonai_bot.gateway.pairing import PairingStore
 
 from ._channel_access import (
-    access_setting,
+    bare_id,
     chat_key,
+    denies_unknown,
     is_direct_chat,
     is_listed,
     is_sender_blocked,
+    split_ids,
     user_key,
 )
 
@@ -62,8 +64,14 @@ class BotContext:
 
 
 def _is_restricted(config: Any) -> bool:
-    """Whether the operator chose who may write: a user list or a written ``deny``."""
-    return bool(config.allowed_users or access_setting(config, "deny_unknown_users"))
+    """Whether the operator chose who may write: a user list or a written ``deny``.
+
+    ``pair`` counts too: the channels that ask here have no pairing prompt, so
+    they admit the owner and users who are already paired.
+    """
+    return bool(
+        config.allowed_users or denies_unknown(config)
+        or getattr(config, "unknown_user_policy", None) == "pair")
 
 
 def _is_paired(adapter: Any, user_id: str) -> bool:
@@ -91,11 +99,13 @@ def is_chat_allowed(adapter: Any, user_id: Any, channel_id: Any) -> bool:
     return (
         _is_restricted(config)
         and is_direct_chat(user_id, channel_id, platform)
-        and (is_listed(user_id, config.allowed_users, platform) or _is_paired(adapter, str(user_id)))
+        and (is_listed(user_id, config.allowed_users or [], platform) or _is_paired(adapter, str(user_id)))
     )
 
 
-def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
+def is_sender_allowed(
+    adapter: Any, user_id: Any, channel_id: Any = "", username: Any = None
+) -> bool:
     """Silent form of the inbound allow-list, for button taps and slash commands.
 
     Makes the decision the message pipeline makes (channel allow-list,
@@ -108,7 +118,7 @@ def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
     config = adapter.config
     uid = str(user_id or "")
     platform = getattr(adapter, "platform", "")
-    if not uid or is_sender_blocked(config, uid, platform):
+    if not uid or is_sender_blocked(config, uid, platform, username):
         return False
     owner = getattr(config, "owner_user_id", None)
     if owner and is_listed(uid, [owner], platform):
@@ -117,18 +127,20 @@ def is_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
         return False
     if config.is_explicitly_allowed(uid):
         return True
-    if platform in ("whatsapp", "signal") and is_listed(uid, config.allowed_users, platform):
+    if is_listed(uid, split_ids(getattr(config, "allowed_users", None)), platform):
         return True
-    if platform == "signal" and any(user_key(i, platform) for i in config.allowed_users):
-        return False  # a Signal user list is complete: pairing and the policy add nobody
-    return _is_paired(adapter, uid) or getattr(config, "unknown_user_policy", "deny") == "allow"
+    if getattr(config, "unknown_user_policy", "deny") == "allow":
+        return True
+    if platform == "signal" and any(user_key(i, platform) for i in config.allowed_users or []):
+        return False  # a Signal user list is complete: pairing adds nobody
+    return _is_paired(adapter, uid)
 
 
 def is_open_channel_sender_allowed(adapter: Any, user_id: Any, channel_id: Any = "") -> bool:
     """``is_sender_allowed`` for a channel that is open until the operator restricts it.
 
-    ``allowed_users`` or a written ``unknown_user_policy: deny`` restricts who may
-    write, ``allowed_channels`` restricts where.
+    ``allowed_users`` or a written ``unknown_user_policy`` of ``deny`` or ``pair``
+    restricts who may write, ``allowed_channels`` restricts where.
     """
     if _is_restricted(adapter.config):
         return is_sender_allowed(adapter, user_id, channel_id)
@@ -202,6 +214,11 @@ class UnknownUserHandler:
         # This would be set by the specific bot implementation
         channel_type = getattr(message, '_channel_type', 'unknown')
         
+        # ``allowed_users`` entries that are not a plain id (``telegram:1``).
+        allowed = split_ids(getattr(bot_ctx.config, 'allowed_users', None))
+        if is_listed(user_id, allowed, channel_type):
+            return True
+
         # Check if user is already paired
         if bot_ctx.pairing_store.is_paired(user_id, channel_type):
             return True  # User is approved, let message through
@@ -265,7 +282,7 @@ class UnknownUserHandler:
             # Send approval DM to owner with inline buttons
             try:
                 message_id = await bot_ctx.adapter.send_approval_dm(
-                    owner_user_id=owner_user_id,
+                    owner_user_id=bare_id(owner_user_id, channel_type),
                     user_name=user_name,
                     code=code,
                     channel=channel_type,

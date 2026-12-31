@@ -71,6 +71,74 @@ def resolve_memory_flush_config(
     return config
 
 
+def _offer_to_memory(agent: Any, messages: List[Dict[str, Any]], names: tuple) -> tuple:
+    """Return ``(hook, new messages, keys, told)`` for the first of ``names`` the provider has.
+
+    Every request starts from the whole history, so each turn drops the same old
+    messages again; a provider that stores what it gets must see them once.
+    """
+    from ..memory.protocols import AgentMemoryLifecycleProtocol
+
+    nothing = (None, [], [], set())
+    memory = getattr(agent, "_memory_instance", None)
+    if memory is None or not messages or agent._memory_writes_disabled():
+        return nothing
+    hook = next((
+        getattr(memory, name) for name in names if callable(getattr(memory, name, None))
+        # A provider that inherits the protocol has its empty default.
+        and getattr(type(memory), name, None) is not getattr(AgentMemoryLifecycleProtocol, name)
+    ), None)
+    if hook is None:
+        return nothing
+    from ..memory.scope import get_memory_user_id
+
+    user = get_memory_user_id(getattr(agent, "_memory_config", None))
+    provider, told = getattr(agent, "_pre_compress_told", (None, None))
+    if provider is not memory:
+        told = set()
+        agent._pre_compress_told = (memory, told)
+    fresh, keys = [], []
+    for message in messages:
+        key = hash((user, *(str(message.get(k)) for k in ("role", "content", "tool_calls", "tool_call_id"))))
+        if key not in told:
+            fresh.append(message)
+            keys.append(key)
+    return (hook, fresh, keys, told) if fresh else nothing
+
+
+def tell_memory_sync(agent: Any, messages: List[Dict[str, Any]]) -> None:
+    """Call the memory provider's ``on_pre_compress``; an error only logs a warning."""
+    try:
+        hook, fresh, keys, told = _offer_to_memory(
+            agent, messages, ("on_pre_compress", "aon_pre_compress"))
+        if hook is None:
+            return
+        pending = hook(fresh)
+        if inspect.iscoroutine(pending):
+            from ..utils.async_bridge import run_coroutine_from_any_context
+
+            run_coroutine_from_any_context(pending)
+        told.update(keys)
+    except Exception as exc:  # noqa: BLE001 - compaction goes on
+        logger.warning("Memory on_pre_compress hook failed; continuing compaction: %s", exc)
+
+
+async def tell_memory(agent: Any, messages: List[Dict[str, Any]]) -> None:
+    """Like ``tell_memory_sync``, without blocking the event loop."""
+    try:
+        hook, fresh, keys, told = _offer_to_memory(
+            agent, messages, ("aon_pre_compress", "on_pre_compress"))
+        if hook is None:
+            return
+        if inspect.iscoroutinefunction(hook):
+            await hook(fresh)
+        else:
+            await asyncio.to_thread(hook, fresh)
+        told.update(keys)
+    except Exception as exc:  # noqa: BLE001 - compaction goes on
+        logger.warning("Memory on_pre_compress hook failed; continuing compaction: %s", exc)
+
+
 def _message_text(message: Dict[str, Any]) -> str:
     content = message.get("content", "")
     if isinstance(content, str):
@@ -267,7 +335,7 @@ def create_memory_flush_agent(
     from ..tools.memory import search_memory, store_memory
 
     llm = config.llm or getattr(parent_agent, "llm", None)
-    return Agent(
+    child = Agent(
         name=f"{getattr(parent_agent, 'name', 'agent')}-memory-flush",
         instructions=(
             "Extract only stable, user-provided facts and preferences from the "
@@ -288,6 +356,10 @@ def create_memory_flush_agent(
         execution=ExecutionConfig(context_compaction=False, max_steps=3),
         output=OutputConfig(verbose=False, stream=False),
     )
+    # Only what the model stores with the tool is a fact. The turn itself is the
+    # work order with the transcript.
+    child._persists_turns = False
+    return child
 
 
 def _prepare_flush(

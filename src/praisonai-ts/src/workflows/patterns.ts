@@ -28,7 +28,10 @@
  * ```
  */
 
+import { evaluateWhen, nestedValue, valueText } from '../agent/engine/conditions';
+import { isSchema } from '../schema/to-json-schema';
 import type { StepResult, WorkflowContext, Task } from './index';
+import type { Task as TeamTask } from '../agent/types';
 import type { Loop } from './loop';
 import type { Repeat } from './repeat';
 
@@ -64,10 +67,12 @@ export interface AgentLikeStep {
 export interface IncludableWorkflow {
   name?: string;
   id?: string;
-  run(input: any, options?: { variables?: Record<string, any>; includeChain?: Set<unknown> }): Promise<{
+  run(input: any, options?: { variables?: Record<string, any>; includeChain?: Set<unknown>; signal?: AbortSignal }): Promise<{
     output: any;
     results: StepResult[];
     context: WorkflowContext;
+    /** Where it waits for an answer. The flow around it then waits there too. */
+    paused?: FlowPause;
   }>;
 }
 
@@ -78,12 +83,14 @@ export interface IncludableWorkflow {
  */
 export type FlowStep =
   | Task
+  | TeamTask
   | Loop
   | Repeat
   | If
   | Parallel
   | Route
   | Include
+  | Pause
   | AgentLikeStep
   | ((input: any, context: WorkflowContext) => any);
 
@@ -159,28 +166,42 @@ export class Route {
  * Execute multiple steps concurrently and combine their outputs.
  *
  * Failure strategies (Python parity):
- * - `partial_ok` (default): keep going; failed branches contribute `null`
+ * - `partial_ok` (default): run every branch, and go on without an agent that gave no answer: it is `null` in
+ *   `parallel_outputs` and left out of the combined text. As everywhere in a flow, a function or `Task` that throws
+ *   still ends the flow once the other branches are done, unless it may fail:
+ *   `new Task({ name, execute, onError: 'skip' })`. When no branch has an answer, the flow ends too
  * - `fail_fast`: stop scheduling new branches and throw on the first failure
  * - `fail_all`: wait for every branch, then throw if any failed
  *
- * Python: Parallel(steps, max_workers=None, on_failure="partial_ok")
+ * Python: Parallel(steps, max_workers=None, on_failure="partial_ok", timeout=None)
  */
 export class Parallel {
   readonly steps: FlowStep[];
   /** Cap on concurrent branches. `null` = min(DEFAULT_MAX_PARALLEL_WORKERS, steps.length). */
   readonly maxWorkers: number | null;
   readonly onFailure: ParallelOnFailure;
+  /** Milliseconds the whole block may take before it throws. `null` = no limit. (Python counts in seconds.) */
+  readonly timeout: number | null;
 
-  constructor(steps: FlowStep[], maxWorkers: number | null = null, onFailure: ParallelOnFailure = 'partial_ok') {
+  constructor(
+    steps: FlowStep[],
+    maxWorkers: number | null = null,
+    onFailure: ParallelOnFailure = 'partial_ok',
+    timeout: number | null = null
+  ) {
     if (!PARALLEL_ON_FAILURE_MODES.includes(onFailure)) {
       throw new Error(
         `Invalid onFailure='${onFailure}'. Must be one of ${JSON.stringify(PARALLEL_ON_FAILURE_MODES)}. ` +
         'See Parallel docstring for semantics.'
       );
     }
+    if (timeout !== null && !(timeout > 0)) {
+      throw new Error(`Invalid timeout=${timeout}. Must be a positive number of milliseconds, or null for no limit.`);
+    }
     this.steps = steps ?? [];
     this.maxWorkers = maxWorkers;
     this.onFailure = onFailure;
+    this.timeout = timeout;
   }
 }
 
@@ -244,9 +265,8 @@ export function getRecipeResolver(): RecipeResolver | null {
 // ============================================================================
 
 /**
- * Conditional branching. Evaluates `condition` (a string with `{{var}}`
- * placeholders) against the workflow variables and runs `thenSteps` or
- * `elseSteps`.
+ * Conditional branching. Evaluates `condition` against the workflow variables
+ * and runs `thenSteps` or `elseSteps`. The `{{ }}` can be left out: `score > 80`.
  *
  * Supported condition formats (see {@link evaluateWorkflowCondition}):
  * - Numeric comparison: "{{var}} > 80", "{{var}} >= 50", "{{var}} < 10"
@@ -270,6 +290,67 @@ export class If {
 }
 
 // ============================================================================
+// Pause
+// ============================================================================
+
+export interface PauseConfig {
+  /** The name of the step. The data that comes in is found under it: `context.get('check')`, `{{check.ok}}`. */
+  name: string;
+  /**
+   * What is asked, for the person or program that answers. A text may hold `{{previous_output}}`,
+   * `{{input}}` and variables. Default: what the step is given, as text.
+   */
+  message?: string | ((input: any, context: WorkflowContext) => string | Promise<string>);
+  /** What the data must look like: a zod schema, another Standard Schema or a JSON Schema. Default: any plain data. */
+  output?: unknown;
+}
+
+/** The pause at which a flow waits. */
+export interface FlowPause {
+  /** Name of the pause step. */
+  step: string;
+  message: string;
+  /** Tells this pause from every other one, for example those of the other rounds of a loop. */
+  id: string;
+}
+
+/** A step at which the flow stops until `flow.answer(data, input)` brings the data. */
+export class Pause {
+  readonly name: string;
+  readonly message: PauseConfig['message'];
+  readonly output?: unknown;
+
+  constructor({ name, message, output }: PauseConfig) {
+    if (typeof name !== 'string' || !name) throw new TypeError('pause() needs a name.');
+    if (output !== undefined && !isSchema(output)) {
+      throw new TypeError(`The output of the pause "${name}" must be a zod schema, another Standard Schema or a JSON Schema.`);
+    }
+    this.name = name;
+    this.message = message;
+    this.output = output;
+  }
+}
+
+/**
+ * A step that waits for a person or for something outside, also for days. The run ends there with
+ * `paused`; {@link AgentFlow.answer} goes on, in any process that has the same `cache`. The data
+ * is the output of the step. The flow needs a `cache`, or the steps before it would run again.
+ *
+ * @example
+ * ```typescript
+ * const flow = new AgentFlow({
+ *   name: 'invoice', cache: new FileStepCache('invoice-42.json'),
+ *   steps: [draft, pause({ name: 'check', message: (text) => `Send this?\n${text}`, output: z.object({ ok: z.boolean() }) }), send],
+ * });
+ * const first = await flow.start('invoice 42');   // { paused: { step: 'check', message: 'Send this?…', id }, output: undefined, … }
+ * const done = await flow.answer({ ok: true }, 'invoice 42');
+ * ```
+ */
+export function pause(config: PauseConfig): Pause {
+  return new Pause(config);
+}
+
+// ============================================================================
 // Convenience factories (Python: route(), parallel(), include(), when(), if_())
 // ============================================================================
 
@@ -282,9 +363,10 @@ export function routePattern(routes: Record<string, FlowStep[]>, defaultSteps: F
 export function parallelPattern(
   steps: FlowStep[],
   maxWorkers: number | null = null,
-  onFailure: ParallelOnFailure = 'partial_ok'
+  onFailure: ParallelOnFailure = 'partial_ok',
+  timeout: number | null = null
 ): Parallel {
-  return new Parallel(steps, maxWorkers, onFailure);
+  return new Parallel(steps, maxWorkers, onFailure, timeout);
 }
 
 /** Include another recipe or workflow as a step. Python: include(recipe=None, workflow=None, input=None) */
@@ -313,130 +395,22 @@ export function if_(condition: string, thenSteps: FlowStep[], elseSteps: FlowSte
 export const ifStep = if_;
 
 // ============================================================================
-// Condition evaluation (port of praisonaiagents/conditions/evaluator.py)
+// Conditions and variables
 // ============================================================================
 
-function getNestedValue(varPath: string, vars: Record<string, any>): any {
-  let value: any = vars;
-  for (const part of varPath.split('.')) {
-    if (value !== null && typeof value === 'object') {
-      value = value[part];
-    } else {
-      return undefined;
-    }
-  }
-  return value;
-}
-
-function stringifyValue(value: any): string {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (typeof value === 'object') {
-    try {
-      return JSON.stringify(value);
-    } catch {
-      return String(value);
-    }
-  }
-  return String(value);
-}
-
 /**
- * Evaluate a workflow condition string with `{{var}}` substitution.
+ * Evaluate a condition written as text: `{{score}} > 80`, `score > 80`,
+ * `{{kind}} == bug`, `{{answer}} contains yes`, `{{premium}}`. What cannot be
+ * read is `false`.
  *
  * Python: praisonaiagents.conditions.evaluator.evaluate_condition(condition, variables, previous_output)
- *
- * Returns `false` (fail-safe) when the condition cannot be evaluated.
  */
 export function evaluateWorkflowCondition(
   condition: string,
   variables: Record<string, any>,
   previousOutput: any = null
 ): boolean {
-  if (typeof condition !== 'string') return false;
-  let substituted = condition;
-
-  // {{previous_output}} first, before general substitution.
-  if (previousOutput !== null && previousOutput !== undefined) {
-    substituted = substituted.split('{{previous_output}}').join(stringifyValue(previousOutput));
-  }
-
-  const placeholderPattern = /\{\{([^}]+)\}\}/g;
-  const matches: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = placeholderPattern.exec(substituted)) !== null) {
-    matches.push(m[1]);
-  }
-
-  for (const rawName of matches) {
-    if (rawName === 'previous_output') continue;
-    const varName = rawName.trim();
-    const value = varName.includes('.')
-      ? getNestedValue(varName, variables ?? {})
-      : (variables ?? {})[varName];
-    substituted = substituted.split(`{{${rawName}}}`).join(stringifyValue(value));
-  }
-
-  // Only the *template* decides whether this is a comparison; a substituted
-  // value that happens to look like one ("5 < 3") must not be parsed as such.
-  const templateHasComparison = /(>=|<=|==|!=|>|<)/.test(condition);
-  const trimmed = substituted.trim();
-
-  try {
-    if (templateHasComparison) {
-      if (/^[<>=]/.test(trimmed)) {
-        // Missing left operand (variable was undefined).
-        return false;
-      }
-
-      const numeric = trimmed.match(/^(-?\d+(?:\.\d+)?)\s*(>=|<=|==|!=|>|<)\s*(-?\d+(?:\.\d+)?)$/);
-      if (numeric) {
-        const left = parseFloat(numeric[1]);
-        const op = numeric[2];
-        const right = parseFloat(numeric[3]);
-        switch (op) {
-          case '>': return left > right;
-          case '>=': return left >= right;
-          case '<': return left < right;
-          case '<=': return left <= right;
-          case '==': return left === right;
-          case '!=': return left !== right;
-        }
-      }
-
-      const stringEq = trimmed.match(/^(.+?)\s*(==|!=)\s*(.+)$/);
-      if (stringEq) {
-        const left = stringEq[1].trim();
-        const right = stringEq[3].trim();
-        return stringEq[2] === '==' ? left === right : left !== right;
-      }
-    }
-
-    if (substituted.includes(' in ')) {
-      const idx = substituted.indexOf(' in ');
-      const needle = substituted.slice(0, idx).trim();
-      const haystack = substituted.slice(idx + 4).trim();
-      return haystack.toLowerCase().includes(needle.toLowerCase());
-    }
-
-    if (substituted.includes(' contains ')) {
-      const idx = substituted.indexOf(' contains ');
-      const haystack = substituted.slice(0, idx).trim();
-      const needle = substituted.slice(idx + 10).trim();
-      return haystack.toLowerCase().includes(needle.toLowerCase());
-    }
-
-    const lower = trimmed.toLowerCase();
-    if (lower === 'true') return true;
-    if (lower === 'false') return false;
-
-    // A comparison template that matched no comparison format above: fail safe.
-    if (templateHasComparison) return false;
-
-    return trimmed.length > 0;
-  } catch {
-    return false;
-  }
+  return evaluateWhen(condition, variables, previousOutput);
 }
 
 /**
@@ -455,17 +429,17 @@ export function substituteWorkflowVariables(
   return template.replace(/\{\{([^}]+)\}\}/g, (placeholder, rawName: string) => {
     const name = rawName.trim();
     if (name === 'previous_output') {
-      if (previousOutput !== null && previousOutput !== undefined) return stringifyValue(previousOutput);
-      if (vars.previous_output !== undefined) return stringifyValue(vars.previous_output);
+      if (previousOutput !== null && previousOutput !== undefined) return valueText(previousOutput);
+      if (vars.previous_output !== undefined) return valueText(vars.previous_output);
       return placeholder;
     }
     if (name === 'input') {
-      if (input !== null && input !== undefined) return stringifyValue(input);
-      if (vars.input !== undefined) return stringifyValue(vars.input);
+      if (input !== null && input !== undefined) return valueText(input);
+      if (vars.input !== undefined) return valueText(vars.input);
       return placeholder;
     }
-    const value = name.includes('.') ? getNestedValue(name, vars) : vars[name];
-    return value === undefined ? placeholder : stringifyValue(value);
+    const value = name.includes('.') ? nestedValue(name, vars) : vars[name];
+    return value === undefined ? placeholder : valueText(value);
   });
 }
 

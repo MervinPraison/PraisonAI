@@ -84,7 +84,7 @@ def example_with_custom_llm():
     result = subprocess.run([
         "praisonai", "agents", "run",
         "--agent", "coder:Developer:execute_command",
-        "--llm", "gpt-4o-mini",
+        "--llm", "gpt-6-luna",
         "--task", "Write a simple hello world Python script"
     ], capture_output=True, text=True)
     

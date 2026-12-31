@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import signal
 import sys
 import tempfile
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Union
+from dataclasses import replace
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from praisonaiagents.sandbox import (
     SandboxConfig,
@@ -24,6 +26,34 @@ from praisonaiagents.sandbox import (
 from praisonaiagents.sandbox.config import SecurityPolicy
 
 logger = logging.getLogger(__name__)
+
+
+async def _kill_group(proc) -> None:
+    """Kill the whole process group, not just the leader."""
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:  # the group is gone, or is not ours
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    await _drain_and_wait(proc)
+
+
+async def _drain_and_wait(proc) -> None:
+    """Wait for a killed process, reading what is left in its pipes."""
+    # Drain first: before Python 3.12 wait() also waits for the pipes to close,
+    # which never happens while unread output has paused them.
+    pipes = (getattr(proc, "stdout", None), getattr(proc, "stderr", None))
+    drain = asyncio.gather(*(pipe.read() for pipe in pipes if isinstance(pipe, asyncio.StreamReader)))
+    try:
+        await asyncio.wait_for(drain, 0.5)
+    except asyncio.TimeoutError:  # a child that left the group still holds them open
+        proc._transport.close()
+    await proc.wait()
 
 
 class SubprocessSandbox:
@@ -312,6 +342,18 @@ class SubprocessSandbox:
         working_dir: Optional[str] = None,
     ) -> SandboxResult:
         """Execute code in the sandbox."""
+        return await self._run_script(code, language, (), limits, env, working_dir)
+    
+    async def _run_script(
+        self,
+        code: str,
+        language: str,
+        args: Sequence[str],
+        limits: Optional[ResourceLimits],
+        env: Optional[Dict[str, str]],
+        working_dir: Optional[str] = None,
+    ) -> SandboxResult:
+        """Write *code* to a script and run it with *args*."""
         if not self._is_running:
             await self.start()
         
@@ -325,9 +367,16 @@ class SubprocessSandbox:
         policy = self.config.security_policy
         if language == "bash":
             # A bash script is a command: same screen as run_command().
-            policy_error = self._validate_command_against_policy(["bash", "-c", code], policy)
+            policy_error = self._validate_command_against_policy(
+                ["bash", "-c", code, *args], policy)
         else:  # anything that is not bash runs under the Python interpreter
             policy_error = self._validate_code_against_policy(code, "python", policy)
+            if args and not policy_error:
+                # A path in an argument counts like a path in the code.
+                policy_error = self._validate_command_against_policy(
+                    ["python", *args],
+                    replace(policy, blocked_commands=[], allowed_commands=[],
+                            allow_subprocess=True))
         if policy_error:
             return SandboxResult(
                 execution_id=execution_id,
@@ -349,6 +398,7 @@ class SubprocessSandbox:
             cmd = ["bash", code_file]
         else:
             cmd = [python_exe, code_file]
+        cmd.extend(args)
         
         # Build environment based on security policy instead of copying host environment
         process_env = self._build_child_env(self.config.security_policy, env)
@@ -400,16 +450,7 @@ class SubprocessSandbox:
                     completed_at=completed_at,
                 )
             except asyncio.TimeoutError:
-                # Kill the whole process group, not just the leader
-                try:
-                    if os.name == "posix":
-                        import signal
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    else:
-                        proc.kill()
-                except (ProcessLookupError, PermissionError, OSError):
-                    proc.kill()
-                await proc.wait()
+                await _kill_group(proc)
                 
                 return SandboxResult(
                     execution_id=execution_id,
@@ -419,6 +460,9 @@ class SubprocessSandbox:
                     started_at=started_at,
                     completed_at=time.time(),
                 )
+            except asyncio.CancelledError:
+                await _kill_group(proc)
+                raise
         except Exception as e:
             return SandboxResult(
                 execution_id=execution_id,
@@ -449,7 +493,10 @@ class SubprocessSandbox:
         with open(file_path, "r") as f:
             code = f.read()
         
-        return await self.execute(code, limits=limits, env=env)
+        language = "bash" if os.fspath(file_path).endswith((".sh", ".bash")) else "python"
+        return await self._run_script(
+            code, language, [str(arg) for arg in args or ()], limits, env
+        )
     
     async def run_command(
         self,
@@ -537,16 +584,7 @@ class SubprocessSandbox:
                     completed_at=completed_at,
                 )
             except asyncio.TimeoutError:
-                # Kill the whole process group, not just the leader
-                try:
-                    if os.name == "posix":
-                        import signal
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    else:
-                        proc.kill()
-                except (ProcessLookupError, PermissionError, OSError):
-                    proc.kill()
-                await proc.wait()
+                await _kill_group(proc)
                 
                 return SandboxResult(
                     execution_id=execution_id,
@@ -556,6 +594,9 @@ class SubprocessSandbox:
                     started_at=started_at,
                     completed_at=time.time(),
                 )
+            except asyncio.CancelledError:
+                await _kill_group(proc)
+                raise
         except Exception as e:
             return SandboxResult(
                 execution_id=execution_id,

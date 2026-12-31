@@ -7,6 +7,7 @@
 
 import { Worker } from 'node:worker_threads';
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
+import { timerDelay } from '../../utils/timers';
 
 export const CODE_MODE_METADATA: ToolMetadata = {
   id: 'code-mode',
@@ -27,16 +28,17 @@ export const CODE_MODE_METADATA: ToolMetadata = {
     code: true,
   },
   packageName: 'praisonai', // Built-in
+  needsPackage: false,
 };
 
 export interface CodeModeConfig {
-  /** Allowed tools that can be imported */
+  /** Not used: the code can import nothing. */
   allowedTools?: string[];
   /** Blocked tools that cannot be imported */
   blockedTools?: string[];
   /** Enable network access (default: false) */
   allowNetwork?: boolean;
-  /** Allowed file paths (glob patterns) */
+  /** Not used: the code sees no real files, only the `files` it is given. */
   allowedPaths?: string[];
   /** Execution timeout in ms (default: 30000) */
   timeoutMs?: number;
@@ -132,12 +134,13 @@ try {
   }));
 }`;
 
-async function runCodeWorker(setup: string, source: string, timeoutMs: number): Promise<unknown> {
+async function runCodeWorker(setup: string, source: string, timeoutMs: number, maxMemoryMb: number): Promise<unknown> {
   const worker = new Worker(CODE_WORKER_SOURCE, {
     eval: true,
     workerData: { setup, source },
     env: {},
     execArgv: [],
+    resourceLimits: { maxOldGenerationSizeMb: maxMemoryMb },
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -145,7 +148,7 @@ async function runCodeWorker(setup: string, source: string, timeoutMs: number): 
       worker.once('message', resolve);
       worker.once('error', reject);
       worker.once('exit', () => reject(new Error('Code execution failed')));
-      timer = setTimeout(() => reject(new Error('Execution timeout')), timeoutMs);
+      timer = setTimeout(() => reject(new Error('Execution timeout')), timerDelay(timeoutMs));
     });
   } finally {
     clearTimeout(timer);
@@ -256,6 +259,7 @@ export function codeMode(config?: CodeModeConfig): PraisonTool<CodeModeInput, Co
           buildSetupSource(JSON.stringify(env || {}), JSON.stringify(files || {})),
           `__praisonSettle((async function() { ${code} })());`,
           settings.timeoutMs,
+          settings.maxMemoryMb,
         );
         const state = typeof raw === 'string' ? JSON.parse(raw) : null;
         if (!state || typeof state !== 'object') return fail('Code execution failed');

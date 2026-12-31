@@ -43,7 +43,7 @@ def test_default_continues_and_warns_once():
     assert len(notices) == 1
     assert "max_tokens limits each call" in notices[0]
     assert "up to 3" in notices[0]
-    assert out == "part1 part2 part3 part4"
+    assert out == "part1 part2 part3 part4 "  # as the model wrote it, spaces included
     assert len(calls) == 4  # documented default: up to 3 continuations
     assert all(c.get("max_tokens") == 20 for c in calls)
 
@@ -53,4 +53,4 @@ def test_opt_out_makes_max_tokens_a_ceiling():
         warnings.simplefilter("error", UserWarning)
         out, calls = _run(output_continuation=False)
     assert [c["max_tokens"] for c in calls] == [20]
-    assert out == "part1"
+    assert out == "part1 "

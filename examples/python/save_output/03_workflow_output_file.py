@@ -20,7 +20,7 @@ workflow_config = {
         "writer": {
             "role": "Content Writer",
             "goal": "Create engaging content",
-            "llm": "gpt-4o-mini"
+            "llm": "gpt-6-luna"
         }
     },
     "steps": [

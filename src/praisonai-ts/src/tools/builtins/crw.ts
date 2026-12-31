@@ -6,8 +6,8 @@
  * Reuses @mendable/firecrawl-js pointed at the fastCRW API.
  */
 
-import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
-import { MissingDependencyError, MissingEnvVarError } from '../registry/types';
+import type { ToolMetadata, PraisonTool } from '../registry/types';
+import { crawlSite, scrapePage } from './firecrawl';
 
 /** Default fastCRW cloud base URL. Override via CRW_API_URL for self-host. */
 const DEFAULT_CRW_API_URL = 'https://fastcrw.com/api';
@@ -25,7 +25,7 @@ export const CRW_METADATA: ToolMetadata = {
     yarn: 'yarn add @mendable/firecrawl-js',
     bun: 'bun add @mendable/firecrawl-js',
   },
-  docsSlug: 'tools/crw',
+  docsSlug: 'tools/firecrawl',
   capabilities: {
     crawl: true,
     extract: true,
@@ -34,6 +34,8 @@ export const CRW_METADATA: ToolMetadata = {
 };
 
 export interface CrwScrapeConfig {
+  /** Default: the variable CRW_API_KEY. */
+  apiKey?: string;
   formats?: ('markdown' | 'html' | 'rawHtml' | 'links' | 'screenshot')[];
   onlyMainContent?: boolean;
   includeTags?: string[];
@@ -42,6 +44,8 @@ export interface CrwScrapeConfig {
 }
 
 export interface CrwCrawlConfig {
+  /** Default: the variable CRW_API_KEY. */
+  apiKey?: string;
   limit?: number;
   maxDepth?: number;
   includePaths?: string[];
@@ -62,6 +66,10 @@ export interface CrwScrapeResult {
   content: string;
   markdown?: string;
   html?: string;
+  /** The page as it was sent, before fastCRW cleaned it. */
+  rawHtml?: string;
+  /** Address of the picture. */
+  screenshot?: string;
   links?: string[];
   metadata?: Record<string, unknown>;
 }
@@ -74,27 +82,7 @@ export interface CrwCrawlResult {
   }>;
 }
 
-async function loadCrwPackage() {
-  if (!process.env.CRW_API_KEY) {
-    throw new MissingEnvVarError(
-      CRW_METADATA.id,
-      'CRW_API_KEY',
-      CRW_METADATA.docsSlug
-    );
-  }
-
-  try {
-    return await import('@mendable/firecrawl-js');
-  } catch {
-    throw new MissingDependencyError(
-      CRW_METADATA.id,
-      CRW_METADATA.packageName,
-      CRW_METADATA.install,
-      CRW_METADATA.requiredEnv,
-      CRW_METADATA.docsSlug
-    );
-  }
-}
+const apiUrl = () => process.env.CRW_API_URL || DEFAULT_CRW_API_URL;
 
 /**
  * Create a fastCRW Scrape tool.
@@ -128,28 +116,7 @@ export function crwScrape(config?: CrwScrapeConfig): PraisonTool<CrwScrapeInput,
       },
       required: ['url'],
     },
-    execute: async (input: CrwScrapeInput, context?: ToolExecutionContext): Promise<CrwScrapeResult> => {
-      const pkg = await loadCrwPackage();
-
-      // fastCRW is Firecrawl-compatible: reuse the Firecrawl client with a custom apiUrl
-      const FirecrawlApp = (pkg as Record<string, unknown>).default || pkg;
-      if (typeof FirecrawlApp === 'function') {
-        const app = new (FirecrawlApp as new (options: { apiKey: string; apiUrl: string }) => {
-          scrapeUrl: (url: string, options?: CrwScrapeConfig) => Promise<{ data?: { markdown?: string; html?: string; links?: string[]; metadata?: Record<string, unknown> } }>;
-        })({ apiKey: process.env.CRW_API_KEY!, apiUrl: process.env.CRW_API_URL || DEFAULT_CRW_API_URL });
-
-        const result = await app.scrapeUrl(input.url, config);
-        return {
-          content: result.data?.markdown || '',
-          markdown: result.data?.markdown,
-          html: result.data?.html,
-          links: result.data?.links,
-          metadata: result.data?.metadata,
-        };
-      }
-
-      return { content: '' };
-    },
+    execute: async (input) => scrapePage(CRW_METADATA, input.url, config, apiUrl()),
   };
 }
 
@@ -185,27 +152,7 @@ export function crwCrawl(config?: CrwCrawlConfig): PraisonTool<CrwCrawlInput, Cr
       },
       required: ['url'],
     },
-    execute: async (input: CrwCrawlInput, context?: ToolExecutionContext): Promise<CrwCrawlResult> => {
-      const pkg = await loadCrwPackage();
-
-      const FirecrawlApp = (pkg as Record<string, unknown>).default || pkg;
-      if (typeof FirecrawlApp === 'function') {
-        const app = new (FirecrawlApp as new (options: { apiKey: string; apiUrl: string }) => {
-          crawlUrl: (url: string, options?: CrwCrawlConfig) => Promise<{ data?: Array<{ url: string; markdown?: string }> }>;
-        })({ apiKey: process.env.CRW_API_KEY!, apiUrl: process.env.CRW_API_URL || DEFAULT_CRW_API_URL });
-
-        const result = await app.crawlUrl(input.url, config);
-        return {
-          pages: (result.data || []).map(page => ({
-            url: page.url,
-            content: page.markdown || '',
-            markdown: page.markdown,
-          })),
-        };
-      }
-
-      return { pages: [] };
-    },
+    execute: async (input) => crawlSite(CRW_METADATA, input.url, config, apiUrl()),
   };
 }
 

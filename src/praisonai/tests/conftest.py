@@ -1,10 +1,15 @@
 import pytest
 import os
+import socketserver
 import sys
 import asyncio
 import warnings
 import gc
 from unittest.mock import Mock, patch
+
+# ``shutdown()`` returns only after ``serve_forever`` finishes its current poll,
+# 0.5 seconds by default, and every test with a local stub server waits for it.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
 
 
 
@@ -97,6 +102,22 @@ def cleanup_async_resources():
     # Scan newly allocated objects. The automatic collector handles older
     # generations without rescanning the entire suite's live heap per test.
     gc.collect(0)
+
+
+@pytest.fixture(autouse=True)
+def _keep_registered_secrets_per_test():
+    """Forget the secrets a test registered, or they mask later tests' output.
+
+    The registry is process-wide: a key such as ``test`` would mask that
+    word in every log that follows.
+    """
+    def registry():
+        return getattr(sys.modules.get("praisonaiagents.secrets"), "redaction_values", set())
+
+    before = set(registry())
+    yield
+    registry().intersection_update(before)
+
 
 # Correct paths for src/praisonai/tests/conftest.py
 # Go up 3 levels to reach root (tests -> praisonai -> src -> root)
@@ -304,3 +325,13 @@ def pytest_report_teststatus(report, config):
         if category:
             return category, short, f"{report.outcome.upper()} ({duration:.4f}s)"
     return None
+
+
+@pytest.fixture(autouse=True)
+def _keep_user_rules_approval_per_test():
+    """Undo ``let_user_rules_approve(False)``, which a server sets for its whole process."""
+    from praisonaiagents.permissions import user_rules
+
+    before = user_rules.user_rules_approve()
+    yield
+    user_rules.let_user_rules_approve(before)

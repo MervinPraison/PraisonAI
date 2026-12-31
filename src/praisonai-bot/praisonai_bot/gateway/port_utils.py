@@ -6,13 +6,14 @@ Provides utilities to check if ports are in use and manage single-instance locks
 
 from __future__ import annotations
 
+import base64
 import os
+import re
 import socket
 import sys
 import time
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 def is_port_in_use(host: str = "127.0.0.1", port: int = 8765) -> bool:
@@ -132,6 +133,11 @@ def is_process_running(pid: Optional[int]) -> bool:
         return False
 
 
+# Kernel locks by (PID, path); a forked child inherits this but not the locks.
+# The file must stay open: the kernel drops the lock when it is closed.
+_kernel_locks: Dict[Tuple[int, str], Any] = {}
+
+
 class GatewayPIDLock:
     """Manages PID lock file for single-instance gateway enforcement."""
     
@@ -146,6 +152,7 @@ class GatewayPIDLock:
             lock_name: Override the lock file name (used by the state lock)
         """
         self.lock_dir = lock_dir or Path.home() / ".praisonai"
+        self.ssl_cert = ""  # certificate file; set before ``acquire_lock`` to serve HTTPS
         # Make lock file specific to host and port to allow multiple instances
         safe_host = host.replace(":", "_").replace(".", "_")
         self.lock_file = self.lock_dir / (lock_name or f"gateway-{safe_host}-{port}.pid")
@@ -161,25 +168,48 @@ class GatewayPIDLock:
         Returns:
             True if lock acquired successfully, False if conflict
         """
-        # Serialise check-then-claim across processes so two simultaneous
-        # starts can never both observe "no live holder" and both win.
-        with self._claim_guard():
-            return self._acquire_locked(host, port)
+        # The kernel lock is held until ``release_lock`` or the end of the process.
+        # It lets only one of several simultaneous starts win, and it also works
+        # between containers that share the folder, where a PID says nothing.
+        if not self._acquire_kernel_lock():
+            return False
+        acquired = False
+        try:
+            acquired = self._acquire_locked(host, port)
+        finally:
+            if not acquired:
+                self._release_kernel_lock()
+        return acquired
 
-    @contextmanager
-    def _claim_guard(self):
-        """Hold an OS advisory lock on a sidecar file for the claim (POSIX)."""
+    def _kernel_lock_key(self) -> Tuple[int, str]:
+        return os.getpid(), os.path.realpath(self.lock_file) + ".guard"
+
+    def _acquire_kernel_lock(self) -> bool:
+        """Lock a sidecar file (POSIX). False if another process holds the lock."""
+        key = self._kernel_lock_key()
+        if key in _kernel_locks:
+            return True
         try:
             import fcntl
-        except ImportError:  # Windows: exclusive link() below still applies
-            yield
-            return
-        guard = open(self.lock_file.with_name(self.lock_file.name + ".guard"), "a")
+        except ImportError:  # Windows: the PID check and link() still apply
+            return True
+        guard = open(key[1], "a")
         try:
-            fcntl.flock(guard, fcntl.LOCK_EX)
-            yield
-        finally:
-            guard.close()  # closing drops the flock
+            # ``lockf``, not ``flock``: a forked child must not keep the lock.
+            fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            guard.close()
+            return False
+        except OSError:  # file system without locks: only the PID check applies
+            guard.close()
+            return True
+        _kernel_locks[key] = guard
+        return True
+
+    def _release_kernel_lock(self) -> None:
+        guard = _kernel_locks.pop(self._kernel_lock_key(), None)
+        if guard is not None:
+            guard.close()
 
     def _acquire_locked(self, host: str, port: int) -> bool:
         current_pid = os.getpid()
@@ -192,23 +222,27 @@ class GatewayPIDLock:
                     lines = lock_content.split('\n')
                     if lines:
                         existing_pid = int(lines[0])
-                        if existing_pid == current_pid:
-                            # Re-acquire by the same process (in-process restart).
-                            return True
                         existing_create_time = None
                         if len(lines) >= 5 and lines[4]:
                             try:
                                 existing_create_time = float(lines[4])
                             except ValueError:
                                 existing_create_time = None
-                        
+
+                        if (existing_pid == current_pid
+                                and self._create_time_matches(existing_pid, existing_create_time)):
+                            # Re-acquire by the same process (in-process restart).
+                            # A container's gateway is always PID 1, so a lock that a
+                            # killed one left on a volume can carry our PID too.
+                            return True
+
                         # A recycled PID must not be mistaken for the original
                         # holder: if the fingerprint no longer matches, the
                         # original process is gone even though the number is live.
                         if (self._is_process_running(existing_pid)
                                 and self._create_time_matches(existing_pid, existing_create_time)):
                             return False  # Lock held by active process
-                        
+
                         # Process dead or recycled PID, remove stale lock
                         self._remove_stale_lock()
             except (ValueError, OSError):
@@ -220,6 +254,11 @@ class GatewayPIDLock:
         create_time = _process_create_time(current_pid)
         create_time_line = "" if create_time is None else repr(create_time)
         lock_content = f"{current_pid}\n{host}\n{port}\n{int(time.time())}\n{create_time_line}\n"
+        if self.ssl_cert:
+            # The certificate itself: its file may be renewed while this process
+            # still serves the one it started with.
+            found = re.search(rb"-----BEGIN CERTIFICATE-----([^-]+)", Path(self.ssl_cert).read_bytes())
+            lock_content += (b"".join(found[1].split()).decode() if found else "?") + "\n"
         # Exclusive claim: write a private temp file, then hard-link it into
         # place. ``link`` fails if the lock already exists, so a racing claimant
         # can never overwrite a live holder (unlike rename/replace).
@@ -251,6 +290,7 @@ class GatewayPIDLock:
                 self.lock_file.unlink()
         except OSError:
             pass
+        self._release_kernel_lock()  # last, so the next owner's file is not removed
     
     def get_lock_info(self) -> Optional[dict]:
         """Get information about the current lock.
@@ -287,6 +327,7 @@ class GatewayPIDLock:
                 'port': port,
                 'timestamp': timestamp,
                 'create_time': create_time,
+                'ssl_cert': lines[5] if len(lines) >= 6 else "",
                 # Alive AND still the process we recorded: a recycled PID is not
                 # the original gateway even though the number is running.
                 'is_running': (self._is_process_running(pid)
@@ -350,6 +391,68 @@ def state_lock(state_dir: Optional[Path] = None, host: str = "127.0.0.1",
     """
     return GatewayPIDLock(lock_dir=state_dir or resolve_state_dir(), host=host,
                           port=port, lock_name="gateway.state.pid")
+
+
+def tls_files(config) -> Tuple[Optional[str], Optional[str]]:
+    """The certificate and key files the gateway serves HTTPS with, or two ``None``.
+
+    Raises ``ValueError`` when only one is set or the pair cannot be loaded.
+    """
+    cert, key = (os.path.abspath(os.path.expanduser(str(path))) if path else None
+                 for path in (getattr(config, "ssl_cert", None), getattr(config, "ssl_key", None)))
+    if not cert and not key:
+        return None, None
+    if not (cert and key):
+        raise ValueError(
+            "gateway: ssl_cert and ssl_key must both be set to serve HTTPS; "
+            f"{'ssl_key' if cert else 'ssl_cert'} is missing or empty.")
+    import ssl
+
+    try:
+        # The password callback keeps OpenSSL from prompting on the terminal.
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password=lambda: "")
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"gateway: cannot serve HTTPS with ssl_cert {cert} and ssl_key {key}: {exc}") from exc
+    return cert, key
+
+
+def _on_this_machine(host: str) -> bool:
+    """Whether *host* is an address of this machine: only those can be bound."""
+    try:
+        family, *_, address = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM)[0]
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.bind(address)
+    except (OSError, UnicodeError):
+        return False
+    return True
+
+
+def local_endpoint(host: str, port: int) -> tuple:
+    """Scheme and extra ``urlopen`` arguments to reach the gateway running here on *port*.
+
+    A gateway that serves HTTPS keeps its certificate in its lock. The TLS
+    context trusts that one certificate, whatever host name it was issued for, so a
+    local request also works with a self-signed one.
+    """
+    cert = ""
+    if resolve_state_dir().is_dir():
+        for lock in (GatewayPIDLock(host=host, port=port), state_lock()):
+            info = lock.get_lock_info() or {}
+            if info.get("is_running") and info.get("port") == port:
+                cert = cert or info.get("ssl_cert", "")
+    if not cert or not _on_this_machine(host):
+        return "http", {}
+    import ssl
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    try:
+        context.load_verify_locations(cadata=base64.b64decode(cert))
+    except (OSError, ValueError):
+        pass  # not readable: the request then fails with a certificate error
+    return "https", {"context": context}
 
 
 def format_state_collision_error(state_dir: Path, lock_info: Optional[dict] = None) -> str:

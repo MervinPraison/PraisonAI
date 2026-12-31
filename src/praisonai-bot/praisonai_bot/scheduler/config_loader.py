@@ -51,9 +51,12 @@ def _schedule_expr(spec: Dict[str, Any]) -> str:
     if spec.get("at"):
         return f"at:{spec['at']}"
     every = str(spec.get("every", "")).strip()
-    # Bare intervals like "24h" become the "*/24h" interval grammar; a raw
-    # integer (seconds) is passed through unchanged.
-    if every and not every.startswith("*/") and not every.isdigit():
+    # A raw integer is a number of seconds. Map it to the "*/Ns" grammar so the
+    # parser rejects 0 instead of reading a bare "0" as midnight.
+    if every.isdigit():
+        return f"*/{every}s"
+    # Bare intervals like "24h" become the "*/24h" interval grammar.
+    if every and not every.startswith("*/"):
         return f"*/{every}"
     return every
 
@@ -77,10 +80,14 @@ def schedule_job_from_config(job_key: str, spec: Dict[str, Any]):
     def _target(key: str) -> Optional[DeliveryTarget]:
         deliver = spec.get(key)
         if isinstance(deliver, dict) and deliver.get("channel"):
+            thread_id = deliver.get("thread_id")
+            if isinstance(thread_id, int) and not isinstance(thread_id, bool):
+                # YAML reads ``thread_id: 42`` as an int; DeliveryTarget takes a str.
+                thread_id = str(thread_id)
             return DeliveryTarget(
                 channel=deliver["channel"],
                 channel_id=str(deliver.get("channel_id", "") or ""),
-                thread_id=deliver.get("thread_id"),
+                thread_id=thread_id,
                 session_id=deliver.get("session_id"),
                 continuable=deliver.get("continuable", True),
             )

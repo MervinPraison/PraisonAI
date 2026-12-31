@@ -2,6 +2,8 @@
  * Knowledge Base (RAG) - Retrieval Augmented Generation
  */
 
+import type { EntrySearch, ExcerptCache } from '../search/entries';
+
 export interface Document {
   id: string;
   content: string;
@@ -12,6 +14,8 @@ export interface Document {
 export interface SearchResult {
   document: Document;
   score: number;
+  /** The best passages of a long document, unless it holds the whole query as typed. */
+  excerpt?: string;
 }
 
 export interface EmbeddingProvider {
@@ -21,6 +25,7 @@ export interface EmbeddingProvider {
 
 export interface KnowledgeBaseConfig {
   embeddingProvider?: EmbeddingProvider;
+  /** Least similarity of a result when there is an embedding provider. Default: none, the best `maxResults` are returned. */
   similarityThreshold?: number;
   maxResults?: number;
 }
@@ -32,11 +37,15 @@ export class KnowledgeBase {
   private documents: Map<string, Document> = new Map();
   private embeddingProvider?: EmbeddingProvider;
   private similarityThreshold: number;
+  /** Filled on the first search. */
+  private finder?: EntrySearch<Document>;
+  private readonly excerpts: ExcerptCache = new Map();
   private maxResults: number;
 
   constructor(config: KnowledgeBaseConfig = {}) {
     this.embeddingProvider = config.embeddingProvider;
-    this.similarityThreshold = config.similarityThreshold ?? 0.7;
+    // No fixed cut-off: a good match scores 0.3 with one embedding model and 0.8 with another.
+    this.similarityThreshold = config.similarityThreshold ?? Number.MIN_VALUE;
     this.maxResults = config.maxResults ?? 5;
   }
 
@@ -88,71 +97,17 @@ export class KnowledgeBase {
   }
 
   /**
-   * Search for similar documents
+   * The documents that answer `query` best, best first: by meaning with an
+   * embedding provider, by the words of the query without one.
    */
   async search(query: string, limit?: number): Promise<SearchResult[]> {
-    const maxResults = limit ?? this.maxResults;
-    
-    if (!this.embeddingProvider) {
-      // Fallback to simple text matching
-      return this.textSearch(query, maxResults);
-    }
-
-    const queryEmbedding = await this.embeddingProvider.embed(query);
-    const results: SearchResult[] = [];
-
-    for (const doc of this.documents.values()) {
-      if (doc.embedding) {
-        const score = this.cosineSimilarity(queryEmbedding, doc.embedding);
-        if (score >= this.similarityThreshold) {
-          results.push({ document: doc, score });
-        }
-      }
-    }
-
-    return results
-      .sort((a, b) => b.score - a.score)
-      .slice(0, maxResults);
-  }
-
-  /**
-   * Simple text-based search fallback
-   */
-  private textSearch(query: string, limit: number): SearchResult[] {
-    const queryLower = query.toLowerCase();
-    const results: SearchResult[] = [];
-
-    for (const doc of this.documents.values()) {
-      const contentLower = doc.content.toLowerCase();
-      if (contentLower.includes(queryLower)) {
-        const score = queryLower.length / contentLower.length;
-        results.push({ document: doc, score: Math.min(score * 10, 1) });
-      }
-    }
-
-    return results
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
-  }
-
-  /**
-   * Calculate cosine similarity between two vectors
-   */
-  private cosineSimilarity(a: number[], b: number[]): number {
-    if (a.length !== b.length) return 0;
-    
-    let dotProduct = 0;
-    let normA = 0;
-    let normB = 0;
-    
-    for (let i = 0; i < a.length; i++) {
-      dotProduct += a[i] * b[i];
-      normA += a[i] * a[i];
-      normB += b[i] * b[i];
-    }
-    
-    const denominator = Math.sqrt(normA) * Math.sqrt(normB);
-    return denominator === 0 ? 0 : dotProduct / denominator;
+    const { EntrySearch, excerptOf } = await import('../search/entries');
+    this.finder ??= new EntrySearch<Document>({ embedder: this.embeddingProvider, lowest: this.similarityThreshold });
+    const hits = await this.finder.search(() => this.documents.values(), query, limit ?? this.maxResults);
+    return hits.map(({ item, score, exact }) => {
+      const excerpt = exact ? undefined : excerptOf(item.content, query, this.excerpts);
+      return excerpt === undefined ? { document: item, score } : { document: item, score, excerpt };
+    });
   }
 
   /**
@@ -183,7 +138,7 @@ export class KnowledgeBase {
     if (results.length === 0) return '';
     
     return results
-      .map((r, i) => `[${i + 1}] ${r.document.content}`)
+      .map((r, i) => `[${i + 1}] ${r.excerpt ?? r.document.content}`)
       .join('\n\n');
   }
 }

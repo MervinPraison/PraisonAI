@@ -120,6 +120,12 @@ class SecurityAudit:
     
     def _check_yaml_configs(self, path: str) -> None:
         """Check YAML configurations for security issues."""
+        try:
+            from praisonaiagents.utils.text_file import open_text
+        except ModuleNotFoundError as exc:
+            if exc.name != "praisonaiagents.utils.text_file":
+                raise
+            open_text = open
         for root, dirs, files in os.walk(path):
             dirs[:] = [d for d in dirs if not d.startswith(".")]
             for f in files:
@@ -127,7 +133,7 @@ class SecurityAudit:
                     file_path = os.path.join(root, f)
                     try:
                         import yaml
-                        with open(file_path, "r") as fp:
+                        with open_text(file_path) as fp:
                             config = yaml.safe_load(fp)
                         
                         if config and isinstance(config, dict):

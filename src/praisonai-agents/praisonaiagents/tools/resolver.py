@@ -13,11 +13,14 @@ import difflib
 import importlib.util
 import logging
 import os
+from types import ModuleType
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 _praisonai_tools_available: Optional[bool] = None
+# Tools of praisonai-tools that exist but could not be loaded -> why
+_load_errors: Dict[str, str] = {}
 
 
 class ToolResolutionError(ValueError, PraisonAIError):
@@ -27,6 +30,22 @@ class ToolResolutionError(ValueError, PraisonAIError):
         self.unknown = unknown
         self.suggestions = suggestions
         super().__init__(_format_unknown(unknown, suggestions))
+
+
+def get_builtin_tool(name: str) -> Any:
+    """Return ``praisonaiagents.tools.<name>``, or raise ``AttributeError``.
+
+    ``web_search`` and ``clarify`` are tools and also the submodules that define
+    them. Once Python has imported the submodule, it hides the tool on the
+    package, so ask the package's lazy loader again. Names of whole modules,
+    like ``file_tools`` and ``jira_tools``, still give the module.
+    """
+    import praisonaiagents.tools as agent_tools
+
+    tool = getattr(agent_tools, name)
+    if isinstance(tool, ModuleType) and callable(getattr(tool, name, None)):
+        return agent_tools.__getattr__(name)
+    return tool
 
 
 def resolve_tool_name(name: str) -> Optional[Any]:
@@ -46,9 +65,7 @@ def resolve_tool_name(name: str) -> Optional[Any]:
         from . import TOOL_MAPPINGS
 
         if name in TOOL_MAPPINGS:
-            import praisonaiagents.tools as agent_tools
-
-            return getattr(agent_tools, name)
+            return get_builtin_tool(name)
     except AttributeError as exc:
         logger.warning("Tool %r exists in TOOL_MAPPINGS but failed to load: %s", name, exc)
         return None
@@ -63,14 +80,21 @@ def resolve_tool_name(name: str) -> Optional[Any]:
     if _praisonai_tools_available:
         try:
             import praisonai_tools
-
-            tool = getattr(praisonai_tools, name, None)
-            if tool is not None:
-                return tool
-        except Exception:
+        except Exception as exc:
             # A partially installed / broken praisonai_tools can raise more than
             # ImportError (AttributeError, SyntaxError, ...). Never crash resolution.
             _praisonai_tools_available = False
+            logger.warning("praisonai-tools cannot be loaded: %s", str(exc) or repr(exc))
+            return None
+
+        try:
+            tool = getattr(praisonai_tools, name, None)
+        except Exception as exc:
+            # Only this tool fails, mostly because its optional package is missing.
+            _load_errors[name] = str(exc) or repr(exc)
+            return None
+        _load_errors.pop(name, None)
+        return tool
 
     return None
 
@@ -118,6 +142,10 @@ def _closest_names(name: str, limit: int = 3) -> List[str]:
 def _format_unknown(unknown: List[str], suggestions: Dict[str, List[str]]) -> str:
     parts = []
     for name in unknown:
+        reason = _load_errors.get(name)
+        if reason:
+            parts.append("Tool {!r} cannot be loaded: {}".format(name, reason))
+            continue
         near = suggestions.get(name) or []
         if near:
             hint = " Did you mean {}?".format(" or ".join(repr(s) for s in near))

@@ -24,8 +24,8 @@ use proc_macro::TokenStream;
 /// The `#[tool]` attribute macro for defining tools.
 ///
 /// Turns a free function, `async` or not, into a tool that agents can use. The
-/// function stays callable; the tool is a unit struct named after it:
-/// `search_web` gives `SearchWebTool`.
+/// function stays callable; the tool is a unit struct named after the tool:
+/// `search_web` gives `SearchWebTool`, and `name = "find"` gives `FindTool`.
 ///
 /// # Attributes
 ///

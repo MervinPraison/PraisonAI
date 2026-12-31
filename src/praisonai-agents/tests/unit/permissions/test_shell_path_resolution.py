@@ -1,6 +1,7 @@
 """Shell rules and the executor agree on which path a command names."""
 
 import asyncio
+import os
 import tempfile
 import types
 from pathlib import Path
@@ -14,6 +15,7 @@ from praisonaiagents.permissions import (
     PermissionManager,
     PermissionResult,
     PermissionRule,
+    PersistentApproval,
 )
 from praisonaiagents.tools.shell_tools import execute_command
 
@@ -49,7 +51,7 @@ def box(tmp_path, monkeypatch):
 
 
 def denied(pm, tool="execute_command", **arguments):
-    agent = types.SimpleNamespace(_permission_manager=pm, name="assistant")
+    agent = types.SimpleNamespace(_permission_manager=pm, _deny_manager=lambda: pm, name="assistant")
     return ToolExecutionMixin._check_permission_manager_deny(agent, tool, arguments) is not None
 
 
@@ -538,3 +540,91 @@ def test_the_work_for_many_directories_is_bounded(box, monkeypatch, words, refus
     pm = box.manager(("bash:*", ALLOW), ("external_dir:*", DENY), workspace=True)
     few, many = calls(50), calls(200)
     assert many <= 4 * few
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_rules_are_not_spelled_again_for_every_check(box, monkeypatch, workspace):
+    from praisonaiagents.permissions import manager as module
+
+    pm = box.manager(("bash:*", ALLOW), workspace=workspace)
+    pm._rules[:0] = [
+        PermissionRule(pattern=f"{kind}/d{i}/*", action=DENY)
+        for i in range(50) for kind in ("bash:cat ~", "bash:cat $HOME", "write:.", "bash:rm /x")
+    ]
+    pm.check("bash:cat sub/a")
+    seen = []
+    real = module._resolve_shell_words
+    monkeypatch.setattr(module, "_resolve_shell_words", lambda *args: seen.append(args) or real(*args))
+    assert pm.check("bash:cat sub/b").action == ALLOW
+    assert pm.check("bash:cat ~/d7/x").action == DENY
+    assert len(seen) < 10
+
+
+def test_a_spelled_rule_follows_its_surroundings(box, monkeypatch):
+    pm = box.manager(("bash:cat ~/private/*", DENY), ("bash:cat $HOME/private/*", DENY))
+    rule, other = pm._rules
+    first, second = f"bash:cat {box.home}/private/note", f"bash:cat {box.outside}/private/note"
+    for home, yes, no in [(box.home, first, second), (box.outside, second, first)] * 2:
+        monkeypatch.setenv("HOME", home)
+        monkeypatch.setenv("USERPROFILE", home)
+        for enabled in (rule, other):
+            rule.enabled, other.enabled = enabled is rule, enabled is other
+            assert pm.check(yes).action == DENY
+            assert pm.check(no).action != DENY
+    rule.enabled, rule.pattern = True, "bash:cat ~/public"  # changed in place
+    assert pm.check("bash:cat $HOME/public").action == DENY
+    rule.action = ALLOW
+    assert pm.check("bash:cat $HOME/public").action != DENY
+    pm.remove_rule(other.id)
+    assert pm.check(second).action != DENY
+
+
+def test_a_kept_spelling_belongs_to_the_home_it_was_asked_for(box, monkeypatch):
+    from praisonaiagents.permissions import manager as module
+
+    for name in ("HOME", "USERPROFILE"):  # changed by another thread meanwhile
+        monkeypatch.setenv(name, box.outside)
+    module._respell_cached.cache_clear()
+    for pattern, expected in [("~/a", "/a"), ("~", ""), ("--f=~/a/../b", None), ("x~/a", None)]:
+        spelled = module._respell_cached(f"bash:cat {pattern}", box.home, ())
+        assert box.outside not in spelled
+        if expected is not None:
+            assert spelled == f"bash:cat {box.home}{expected}"
+
+
+def test_kept_spellings_hold_only_the_variables_that_rules_name(box, monkeypatch):
+    from praisonaiagents.permissions import manager as module
+
+    monkeypatch.setenv("PRAISONAI_SHELL_ENV_ALLOWLIST", "FOLDER,INNER,UNRELATED")
+    monkeypatch.setenv("FOLDER", box.outside)
+    monkeypatch.setenv("INNER", box.outside)
+    monkeypatch.setenv("UNRELATED", "value-of-unrelated")
+    seen = []
+    real = module._first_texts
+    monkeypatch.setattr(module, "_first_texts", lambda *args: seen.append(args) or real(*args))
+    pm = box.manager(("bash:cat $FOLDER/*", DENY))
+    command = f"bash:cat {box.outside}/x"
+    assert pm.check(command).action == DENY
+    assert "FOLDER" in str(seen) and "value-of-unrelated" not in str(seen)
+    monkeypatch.setenv("FOLDER", "$INNER")  # a value that names another variable
+    assert pm.check(command).action == DENY
+
+
+@pytest.mark.skipif(os.name == "nt", reason="reads the POSIX user database")
+def test_a_rule_for_a_user_added_later(box, monkeypatch):
+    users = {}
+    monkeypatch.setattr("pwd.getpwnam", users.__getitem__)
+    pm = box.manager(("bash:cat ~late/*", DENY))
+    command = f"bash:cat {box.outside}/x"
+    assert pm.check(command).action != DENY
+    users["late"] = types.SimpleNamespace(pw_dir=box.outside)
+    assert pm.check(command).action == DENY
+
+
+def test_a_derived_refusal_covers_the_bare_command_in_any_spelling(box):
+    pm = box.manager()
+    pm._approvals.append(PersistentApproval(
+        pattern="bash:~/tool run *", approved=False, scope="session", derived=True,
+    ))
+    assert pm.check("bash:$HOME/tool run").action == DENY
+    assert pm.check("bash:$HOME/tool walk").action != DENY

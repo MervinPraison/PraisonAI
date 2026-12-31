@@ -143,25 +143,33 @@ class RunPolicy:
         return str(tool)
 
     def is_tool_allowed(self, tool: Any) -> bool:
-        """Return ``True`` if ``tool`` may be used in an unattended run."""
-        name = self._tool_name(tool)
-        if name in self.denied_toolsets:
-            return False
-        if self.allowed_toolsets is not None and name not in self.allowed_toolsets:
-            return False
-        return True
+        """Return ``True`` if ``tool`` may be used in an unattended run.
+
+        Names are compared as for a gateway route, see core's ``ToolPolicy``.
+        """
+        from praisonaiagents.gateway.protocols import ToolPolicy
+
+        return ToolPolicy(
+            allow_tools=self.allowed_toolsets, deny_tools=self.denied_toolsets
+        ).is_tool_allowed(tool)
 
     def filter_tools(self, tools: Optional[List[Any]]) -> List[Any]:
-        """Return a copy of ``tools`` with denied/disallowed tools removed."""
+        """Return a copy of ``tools`` with denied/disallowed tools removed.
+
+        An MCP server stands for its tools: it stays with those that are allowed,
+        without any that it adds later.
+        """
         if not tools:
             return []
         kept: List[Any] = []
         removed: List[str] = []
         for tool in tools:
-            if self.is_tool_allowed(tool):
-                kept.append(tool)
-            else:
-                removed.append(self._tool_name(tool))
+            is_server = hasattr(type(tool), "limited_to")
+            members = list(tool) if is_server else [tool]
+            denied = [self._tool_name(t) for t in members if not self.is_tool_allowed(t)]
+            removed.extend(denied)
+            if len(denied) < len(members):
+                kept.append(tool.limited_to(self.is_tool_allowed) if is_server else tool)
         if removed:
             logger.info(
                 "RunPolicy removed %d tool(s) for unattended run: %s",

@@ -8,9 +8,10 @@ Implementations are provided by the wrapper layer.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from enum import Enum
 from praisonaiagents._logging import get_logger
+from ._factory_registry import SingletonFactoryRegistry
 
 logger = get_logger(__name__)
 
@@ -87,38 +88,15 @@ class QueryEngineProtocol(Protocol):
         """Async version of query."""
         ...
 
-class QueryEngineRegistry:
+class QueryEngineRegistry(SingletonFactoryRegistry[QueryEngineProtocol]):
     """Registry for query engines."""
     
-    _instance: Optional["QueryEngineRegistry"] = None
-    
-    def __new__(cls) -> "QueryEngineRegistry":
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._engines: Dict[str, Callable[..., QueryEngineProtocol]] = {}
-        return cls._instance
-    
-    def register(self, name: str, factory: Callable[..., QueryEngineProtocol]) -> None:
-        """Register a query engine factory."""
-        self._engines[name] = factory
-    
-    def get(self, name: str, **kwargs) -> Optional[QueryEngineProtocol]:
-        """Get a query engine by name."""
-        if name in self._engines:
-            try:
-                return self._engines[name](**kwargs)
-            except Exception as e:
-                logger.warning(f"Failed to initialize query engine '{name}': {e}")
-                return None
-        return None
+    _kind = "query engine"
+    _logger = logger
     
     def list_engines(self) -> List[str]:
         """List all registered engine names."""
-        return list(self._engines.keys())
-    
-    def clear(self) -> None:
-        """Clear all registered engines."""
-        self._engines.clear()
+        return self._names()
 
 def get_query_engine_registry() -> QueryEngineRegistry:
     """Get the global query engine registry instance."""

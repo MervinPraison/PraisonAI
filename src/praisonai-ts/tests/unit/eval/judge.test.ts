@@ -131,7 +131,8 @@ REASONING: Invalid score`;
       const response = 'This is not a valid response format';
 
       const result = parseJudgeResponse(response, 'test', null, null, 7.0);
-      expect(result.score).toBe(5.0); // Default
+      expect(result.score).toBe(1); // The lowest: no score is never a pass
+      expect(result.passed).toBe(false);
       expect(result.reasoning).toBe('Unable to parse response');
     });
   });

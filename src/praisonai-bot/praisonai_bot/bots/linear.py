@@ -32,10 +32,10 @@ from praisonaiagents.bots import (
     MessageType,
 )
 
-from ._commands import format_status, format_help
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
+from ._unknown_user import is_open_channel_sender_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -116,30 +116,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._command_info: Dict[str, Dict[str, Any]] = {}
 
         # Register built-in commands
-        self._register_builtins()
-
-    def _register_builtins(self) -> None:
-        """Register built-in /status, /new, /help commands."""
-
-        async def _status(msg):
-            return format_status(self._agent, "linear", self._started_at, self._is_running)
-
-        async def _new(msg):
-            user_id = msg.sender.user_id if msg.sender else "unknown"
-            self._session_mgr.reset(user_id)
-            return "Session reset. Send a message to start a new conversation."
-
-        async def _help(msg):
-            extra = {
-                name: info.get("description", "")
-                for name, info in self._command_info.items()
-                if name not in ("status", "new", "help")
-            }
-            return format_help(self._agent, "linear", extra or None)
-
-        self.register_command("status", _status, description="Show bot status and info")
-        self.register_command("new", _new, description="Reset conversation session")
-        self.register_command("help", _help, description="Show this help message")
+        self._register_builtins("_session_mgr")
 
     # ── Properties ──────────────────────────────────────────────────
 
@@ -332,7 +309,16 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             if not session_id or not issue_data:
                 logger.warning("Missing session or issue data")
                 return
-                
+
+            # Unset when an automation or another agent opened the session.
+            creator = data.get("creator") or {}
+            user_id = str(data.get("creatorId") or creator.get("id") or "")
+            if not self._is_admitted(user_id, issue_data):
+                logger.warning(
+                    "Linear: no answer to user %s: the access settings of this channel do not admit them.",
+                    user_id or "(unknown)")
+                return
+
             # Create bot message from issue
             issue_id = issue_data.get("id", "")
             issue_title = issue_data.get("title", "")
@@ -347,13 +333,20 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
                 content=message_text,
                 message_type=MessageType.TEXT,
                 channel=BotChannel(channel_id=issue_id, name=f"Issue {issue_data.get('identifier', '')}"),
-                sender=BotUser(user_id="linear-system", display_name="Linear"),
+                sender=BotUser(user_id=user_id or "linear-system", display_name=creator.get("name") or "Linear"),
                 timestamp=time.time(),
                 metadata={"issue": issue_data, "session_id": session_id}
             )
             
             # Process with agent
             await self._handle_agent_message(bot_message)
+
+    def _is_admitted(self, user_id: str, issue: Dict[str, Any]) -> bool:
+        """Whether the access settings admit the user. ``allowed_channels`` lists issues or teams."""
+        team, name = issue.get("team") or {}, str(issue.get("identifier") or "")
+        places = [issue.get("id"), name, issue.get("teamId"), team.get("id"),
+                  team.get("key") or name.rpartition("-")[0]]  # "ENG-7" is an issue of the team "ENG"
+        return any(is_open_channel_sender_allowed(self, user_id, place) for place in list(filter(None, places)) or [""])
 
     async def _handle_comment(self, body: Dict[str, Any]) -> None:
         """Handle Comment events."""
@@ -385,11 +378,16 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
 
             # Send response back to Linear
             if response and message.metadata:
+                issue_id = message.metadata.get("issue", {}).get("id", "")
+                send_result = await self.afire_message_sending(issue_id, str(response))
+                if send_result["cancel"]:
+                    return
                 await self._send_comment(
-                    issue_id=message.metadata.get("issue", {}).get("id", ""),
-                    comment=response,
+                    issue_id=issue_id,
+                    comment=send_result["content"],
                     session_id=session_id,
                 )
+                await self.afire_message_sent(issue_id, send_result["content"])
 
         except Exception as e:
             logger.error(f"Error processing agent message: {e}")
@@ -418,35 +416,30 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             logger.warning(f"Could not fetch bot user: {e}")
 
     async def _send_comment(self, issue_id: str, comment: str, session_id: Optional[str] = None) -> None:
-        """Send a comment to a Linear issue."""
+        """Send a comment to a Linear issue. A failure is only logged."""
         try:
-            mutation = """mutation($input: CommentCreateInput!) {
-              commentCreate(input: $input) {
-                success
-                comment { id url }
-              }
-            }"""
-            
-            variables = {
-                "input": {
-                    "issueId": issue_id,
-                    "body": comment
-                }
-            }
-            
-            data = await self._gql_query(mutation, variables)
-            
-            if data.get("commentCreate", {}).get("success"):
-                logger.info(f"Comment posted to issue {issue_id}")
-                
-                # Optionally update agent session status
-                if session_id:
-                    await self._update_agent_session(session_id, "response", comment)
-            else:
-                logger.error("Failed to post comment to Linear")
-                
+            await self._post_comment(issue_id, comment)
+
+            # Optionally update agent session status
+            if session_id:
+                await self._update_agent_session(session_id, "response", comment)
         except Exception as e:
             logger.error(f"Error sending comment: {e}")
+
+    async def _post_comment(self, issue_id: str, comment: str) -> None:
+        """Post a comment to a Linear issue; raises when Linear did not take it."""
+        mutation = """mutation($input: CommentCreateInput!) {
+          commentCreate(input: $input) {
+            success
+            comment { id url }
+          }
+        }"""
+        data = await self._gql_query(
+            mutation, {"input": {"issueId": issue_id, "body": comment}}
+        )
+        if not ((data or {}).get("commentCreate") or {}).get("success"):
+            raise RuntimeError("Linear did not accept the comment")
+        logger.info(f"Comment posted to issue {issue_id}")
 
     async def _update_agent_session(self, session_id: str, activity_type: str, content: str) -> None:
         """Update agent session with activity."""
@@ -528,7 +521,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
             # the reply in the outbound DLQ on permanent failure instead of
             # dropping it.
             await self.deliver_outbound(
-                lambda: self._send_comment(channel_id, text),
+                lambda: self._post_comment(channel_id, text),
                 channel_id=channel_id,
                 reply_text=text,
                 thread_id=thread_id,

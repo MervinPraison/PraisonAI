@@ -327,3 +327,24 @@ def test_plain_injected_cache_keys_on_function_not_bound_method():
         inj.inject_into_plain_callable(LookupTool()._run, {"query": "q"})
     assert len(inj._plain_injected_cache) == before + 1
     assert LookupTool.__dict__["_run"] in inj._plain_injected_cache
+
+
+def test_a_turn_list_names_the_tools_it_holds(monkeypatch):
+    """``run`` in a turn's list is that function, not the agent's own tool of another name."""
+    from praisonaiagents import Agent, tool
+    from praisonaiagents.tools import registry
+
+    monkeypatch.setattr(registry, "_global_registry", registry.ToolRegistry())  # ``@tool`` registers there
+
+    @tool(name="deploy")
+    def run():
+        """Deploy."""
+
+    def other():
+        """Another tool."""
+    other.__name__ = "run"
+
+    agent = Agent(name="a", instructions="i", tools=[run])
+    assert agent._turn_tool_names([other]) == agent._turn_tool_names([[other]]) == {"run"}
+    assert agent._turn_tool_names([run]) == {"deploy"}
+    assert agent._turn_tool_names(["run"]) == {"run", "deploy"}

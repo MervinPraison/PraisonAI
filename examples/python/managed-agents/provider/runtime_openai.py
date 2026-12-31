@@ -21,7 +21,7 @@ except ImportError as e:
 managed = ManagedAgent(
     provider="openai",
     config=LocalManagedConfig(
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
         system="You are a concise assistant. One-sentence answers.",
         name="OpenAIRuntimeAgent",
     ),

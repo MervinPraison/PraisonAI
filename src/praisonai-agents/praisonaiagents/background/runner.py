@@ -6,7 +6,9 @@ Manages background task execution.
 
 import asyncio
 import threading
+from weakref import ref
 from contextlib import asynccontextmanager, nullcontext
+from functools import partial, wraps
 from praisonaiagents._logging import get_logger
 from typing import Optional, List, Dict, Any, Callable, Iterable, Union
 from datetime import datetime
@@ -17,6 +19,7 @@ from .config import BackgroundConfig
 logger = get_logger(__name__)
 
 _TASK_ID_SPACE = 1 << 32
+_CANCEL_GRACE_SECONDS = 1.0
 
 
 def _safe_on_complete(
@@ -46,6 +49,73 @@ def _signal_stop(task: "BackgroundTask") -> None:
     stop = getattr(task, "_stop_signal", None)
     if stop is not None:
         stop.set()
+
+
+def _post_to_loop(loop, callback, *args):
+    try:
+        loop.call_soon_threadsafe(callback, *args)
+    except RuntimeError:
+        if not loop.is_closed():
+            raise
+
+
+async def _join_tasks(tasks: List[BackgroundTask], *, cancel: bool = False) -> bool:
+    """Wait for the batch, returning False if a pending task's loop stopped."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _CANCEL_GRACE_SECONDS if cancel else None
+    local, remote, registered = [], [], []
+    changed = asyncio.Event()
+    # The owner may stop before it can detach a waiter.
+    observer_ref, changed_ref = ref(loop), ref(changed)
+
+    def notify(_):
+        observer, event = observer_ref(), changed_ref()
+        if observer is not None and event is not None:
+            _post_to_loop(observer, event.set)
+
+    stopped = False
+    try:
+        for task in tasks:
+            future = task._future
+            if future is None or (future.done() and task.is_completed):
+                continue
+            owner = future.get_loop()
+            if owner is loop:
+                if cancel:
+                    task._cancel_execution_once()
+                local.append(future)
+                continue
+            remote.append(task)
+            if owner.is_running():
+                _post_to_loop(owner, future.add_done_callback, notify)
+                registered.append(future)
+                if cancel:
+                    _post_to_loop(owner, task._cancel_execution_once)
+
+        # Completion wakes us immediately. A stopped loop cannot send that signal.
+        waiting = remote
+        while waiting:
+            pending = [t for t in waiting if not t._future.done() or not t.is_completed]
+            waiting = [t for t in pending if t._future.get_loop().is_running()]
+            stopped = stopped or len(waiting) != len(pending)
+            if stopped and not cancel:
+                return False
+            interval = 0.1 if deadline is None else min(0.1, deadline - loop.time())
+            if not waiting or interval <= 0:
+                break
+            changed.clear()
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        for future in registered:
+            if not future.done():
+                _post_to_loop(future.get_loop(), future.remove_done_callback, notify)
+    if local:
+        # A pre-start cancellation publishes its status in a done callback.
+        await asyncio.wait(local, timeout=None if deadline is None else max(0, deadline - loop.time()))
+    return not stopped
 
 
 class BackgroundRunner:
@@ -209,6 +279,8 @@ class BackgroundRunner:
         async def execute():
             nonlocal execution_started
             execution_started = True
+            from ..agent.tool_execution import leave_turn
+            leave_turn()  # it outlives the turn that submitted it
             # The semaphore acquisition is inside the ``try`` so cancellation
             # while queued (waiting for a slot) still routes through the
             # ``CancelledError`` handler and fires ``on_complete`` — matching
@@ -285,22 +357,21 @@ class BackgroundRunner:
         task_name = name or f"agent_{getattr(agent, 'name', 'unknown')}"
         
         # Determine the method to call
-        if hasattr(agent, 'start'):
-            func = agent.start
-        elif hasattr(agent, 'chat'):
-            func = agent.chat
-        elif hasattr(agent, 'run'):
-            func = agent.run
-        else:
+        method = next((m for m in ('start', 'chat', 'run') if hasattr(agent, m)), None)
+        if method is None:
             raise ValueError("Agent must have start(), chat(), or run() method")
+        func = getattr(agent, method)
 
         from ..agent.agent import Agent
 
         stop = None
         scope = nullcontext()
         if isinstance(agent, Agent):
-            from ..agent.chat_mixin import _stop_scope
+            from ..agent.chat_mixin import _achat_or_raise, _chat_or_raise, _stop_scope
 
+            # A failed model call returns None: raise it, so that the task fails.
+            call = _achat_or_raise if asyncio.iscoroutinefunction(func) else _chat_or_raise
+            func = wraps(func)(partial(call, agent, _method=method))
             stop = threading.Event()
             scope = _stop_scope(stop)
 
@@ -358,30 +429,30 @@ class BackgroundRunner:
     async def wait_all(self, timeout: Optional[float] = None) -> List[BackgroundTask]:
         """
         Wait for all tasks to complete.
+
+        A timeout requests cancellation, including an immediate request for
+        a timeout of zero or less. Tasks get up to one second to clean up,
+        so tasks that suppress cancellation can still be running on return.
         
         Args:
             timeout: Maximum time to wait
             
         Returns:
-            List of completed tasks
+            Snapshot of the tracked tasks
         """
-        with self._tasks_lock:
-            futures = [t._future for t in self._tasks.values() if t._future]
-        
-        if not futures:
-            with self._tasks_lock:
-                return list(self._tasks.values())
-        
+        tasks = self.tasks
+        finished = False
         try:
-            await asyncio.wait_for(
-                asyncio.gather(*futures, return_exceptions=True),
-                timeout=timeout
-            )
+            if timeout is None or timeout > 0:
+                finished = await asyncio.wait_for(_join_tasks(tasks), timeout)
         except asyncio.TimeoutError:
             pass
-        
-        with self._tasks_lock:
-            return list(self._tasks.values())
+        finally:
+            if not finished:
+                finished = await _join_tasks(tasks, cancel=True)
+        if not finished:
+            raise ValueError("Background task event loop stopped while waiting")
+        return self.tasks
     
     def clear_completed(self):
         """Remove completed tasks from tracking."""

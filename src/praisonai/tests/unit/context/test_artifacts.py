@@ -334,24 +334,26 @@ class TestFileSystemArtifactStore:
             loaded = loaded[0]
         assert loaded == {"password": "[REDACTED]"}
 
-    def test_store_works_with_a_core_without_redact_content(self, tmp_path, monkeypatch):
-        """An older praisonaiagents has no redact_content(); secrets are still masked."""
-        import runpy
-        from praisonai.context import artifact_store
-        from praisonaiagents.context import artifacts
+    @pytest.mark.parametrize("content,stored", [
+        (b"found gho_" + b"a1B2" * 9 + b" here", b"found [REDACTED] here"),
+        (f"caf\u00e9 password={'x1' * 4}\r\n".encode(), "caf\u00e9 password=[REDACTED]\r\n".encode()),
+        (b"\x89PNG\xff password=" + b"x1" * 4, b"\x89PNG\xff password=" + b"x1" * 4),
+    ])
+    def test_text_in_bytes_is_redacted_and_binary_is_kept(self, temp_store, content, stored):
+        from praisonaiagents.context.artifacts import ArtifactMetadata
 
-        monkeypatch.delattr(artifacts, "redact_content")
-        patterns = [r'(password|token)["\']?\s*[:=]\s*["\']?[\w\-]+', "("]
-        store = runpy.run_path(artifact_store.__file__, run_name="praisonai.context.older_core")[
-            "FileSystemArtifactStore"](str(tmp_path), artifacts.QueueConfig(secret_patterns=patterns))
-        metadata = artifacts.ArtifactMetadata(agent_id="agent1", run_id="run1")
+        ref = temp_store.store(content, ArtifactMetadata(agent_id="agent1", run_id="run1"))
+        assert temp_store.load(ref) == stored
 
-        assert store.load(store.store({"id": 1, "tokens": 5}, metadata)) == {"id": 1, "tokens": 5}
-        fake = "x1" * 4
-        for content in (f"password={fake} x", {"password": fake}, {"token": 5}):
-            loaded = store.load(store.store(content, metadata))
-            assert "[REDACTED]" in str(loaded) and fake not in str(loaded)
-        assert store.load(store.store(f"password={fake} x".encode(), metadata)) == b"[REDACTED] x"
+    def test_configured_patterns_are_used(self, tmp_path):
+        from praisonai.context import FileSystemArtifactStore
+        from praisonaiagents.context.artifacts import ArtifactMetadata, QueueConfig
+
+        config = QueueConfig(secret_patterns=[r"ACCT-\d+", "("])  # the invalid one is skipped
+        store = FileSystemArtifactStore(str(tmp_path), config)
+        metadata = ArtifactMetadata(agent_id="agent1", run_id="run1")
+        for content, stored in (("for ACCT-12 x", "for [REDACTED] x"), (b"ACCT-12 x", b"[REDACTED] x")):
+            assert store.load(store.store(content, metadata)) == stored
 
 
 class TestOutputQueue:

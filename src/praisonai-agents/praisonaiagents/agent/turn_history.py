@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
-from .turn_lock import serial_turn
+from .turn_lock import _bind_turn_id, serial_turn
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -19,13 +19,17 @@ def chat_with_transcript_filter(
 
     Tools still run and usage is recorded while producing the reply. The filter
     controls whether the resulting turn becomes part of the shared conversation.
-    A failed chat's recorded error is raised to the caller before any commit.
+    A failed chat's recorded error is raised to the caller before any commit, and
+    so is a turn that a limit or a cancel cut.
     """
+    from .chat_mixin import _chat_or_raise_if_cut
+
     agent._init_db_session()
     agent._init_session_store()
     fork = agent._fork_history()
-    # The outer call owns the source Agent's synchronous turn lock.
-    fork.__dict__.pop("_turn_lock", None)
+    if agent._is_ephemeral():  # the fork is another object: tell it that nothing is stored
+        fork._is_ephemeral = agent._is_ephemeral
+    add_result = agent._deferred_result_sink()
     owned = []
     writes = []
     deferred = []
@@ -49,12 +53,18 @@ def chat_with_transcript_filter(
         if not fork._is_ephemeral():
             writes.append(partial(write, *args, **kwargs))
 
-    def append_deferred(message):
+    def defer_messages(messages):
+        # A filtered prompt becomes visible only when this fork commits.
+        if messages and "_staged_at" in messages[0]:
+            messages = [{**messages[0], "_staged_at": None}, *messages[1:]]
+        defer(agent._persist_messages, messages)
+
+    def append_deferred(*result):
         with agent._auto_save_lock:
             if committed is None:
-                deferred.append(message)
+                deferred.append(result)
             elif committed:
-                agent._append_to_chat_history(message)
+                add_result(*result)
 
     def checkpoint(result, messages=None, compacted=None, captured=None, compactor=None):
         # Passing a message snapshot keeps the default store's anchoring check
@@ -80,6 +90,7 @@ def chat_with_transcript_filter(
     fork._budget_cost = agent._budget_cost
     fork._cli_backend_session_state = agent._cli_backend_session_state
     fork._persist_message = partial(defer, agent._persist_message)
+    fork._persist_messages = defer_messages
     fork._persist_compaction_checkpoint = checkpoint
     fork._persist_assistant_delta = noop
     fork._discard_partial_assistant_turn = noop
@@ -92,15 +103,16 @@ def chat_with_transcript_filter(
         # tracking scope. Collect both scopes on the staging fork.
         token = fork._begin_turn_tracking()
         try:
-            reply = fork.chat(message, **kwargs)
-            if reply is None:
-                if fork._last_error is not None:
-                    raise fork._last_error
-                return None
-            if not should_commit(reply):
-                return reply
-            for effect in after_agent:
-                effect()
+            with _bind_turn_id(fork):  # the effects below still belong to the fork's turn
+                reply = _chat_or_raise_if_cut(fork, message, **kwargs)
+                if reply is None:
+                    if fork._last_error is not None:
+                        raise fork._last_error
+                    return None
+                if not should_commit(reply):
+                    return reply
+                for effect in after_agent:
+                    effect()
         finally:
             fork._end_turn_tracking(token)
 
@@ -111,7 +123,8 @@ def chat_with_transcript_filter(
                 write()
             with agent._history_lock:
                 agent.chat_history.extend(messages)
-                agent.chat_history.extend(deferred)
+                for result in deferred:
+                    add_result(*result)
             committed = True
         agent._auto_save_session()
         return reply

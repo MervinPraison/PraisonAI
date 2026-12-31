@@ -27,11 +27,11 @@ MALFORMED_CALL_LIMIT: int = 3
 class GeminiLiveConfig:
     """Configuration for :class:`GeminiLiveSession`."""
 
-    model: str = "models/gemini-2.5-flash-native-audio-preview-09-2025"
+    model: str = "models/gemini-live-1"
     api_key: Optional[str] = None
     endpoint: str = (
         "wss://generativelanguage.googleapis.com/ws/"
-        "google.ai.generativelanguage.v1beta.BidiGenerateContent"
+        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     )
     system_instruction: str = ""
     tools: Tuple[Dict[str, Any], ...] = ()
@@ -167,6 +167,7 @@ class GeminiLiveSession:
         resumption: Dict[str, Any] = {"handle": handle} if handle else {}
         setup: Dict[str, Any] = {
             "model": self.config.model,
+            "generationConfig": {"responseModalities": ["AUDIO"]},
             "contextWindowCompression": {"slidingWindow": {}},
             "sessionResumption": resumption,
         }
@@ -203,38 +204,66 @@ class GeminiLiveSession:
                 logger.warning("Failed to release modifiers on disconnect: %s", exc)
 
     async def _open_websocket(self) -> Any:
+        """Connect with the key in a header, as Google's own client does.
+
+        An error of the libraries can hold the address and the request headers,
+        so a failure is raised as a new one, without the original attached.
+        """
         api_key = self.config.api_key or os.environ.get("GEMINI_API_KEY") or ""
-        url = f"{self.config.endpoint}?key={api_key}" if api_key else self.config.endpoint
+        url, headers = self.config.endpoint, ({"x-goog-api-key": api_key} if api_key else {})
+        problem, status = "", None
+        try:
+            websockets = self._websockets()
+            if websockets is not None:
+                # websockets 14 renamed the argument.
+                major = int(str(getattr(websockets, "__version__", "14")).split(".")[0])
+                name = "additional_headers" if major >= 14 else "extra_headers"
+                # Its debug log prints the headers of the request.
+                quiet = logging.getLogger(f"{__name__}.websockets")
+                quiet.setLevel(logging.INFO)
+                self._transport = await websockets.connect(url, logger=quiet, **{name: headers})
+            else:
+                import aiohttp
+
+                session = aiohttp.ClientSession()
+                try:
+                    ws = await session.ws_connect(url, headers=headers)
+                except BaseException:
+                    await session.close()
+                    raise
+                self._transport = _AiohttpWSAdapter(session, ws, aiohttp.WSMsgType)
+        except (ImportError, asyncio.CancelledError):
+            self.state = "disconnected"
+            raise
+        except Exception as exc:
+            self.state = "disconnected"
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            status = status or getattr(exc, "status_code", None) or getattr(exc, "status", None)
+            problem = f"HTTP {status}" if status else type(exc).__name__
+        if problem:
+            # Google answers a wrong key with 400, 401 or 403.
+            hint = " Check the api_key setting or GEMINI_API_KEY." if status in (400, 401, 403) else ""
+            raise ConnectionError(f"Gemini Live did not accept the connection ({problem}).{hint}")
+        self._owns_transport = True
+        return self._transport
+
+    @staticmethod
+    def _websockets() -> Any:
+        """The ``websockets`` package, or ``None`` when only ``aiohttp`` is installed."""
         try:
             import websockets  # type: ignore
 
-            ws = await websockets.connect(url)
-            self._transport = ws
-            self._owns_transport = True
-            return ws
+            return websockets
         except ImportError:
             pass
-
         try:
-            import aiohttp
+            import aiohttp  # noqa: F401
         except ImportError as exc:
-            self.state = "disconnected"
             raise ImportError(
                 "websockets or aiohttp is required for live Gemini connections. "
                 "Install with: pip install websockets"
             ) from exc
-
-        session = aiohttp.ClientSession()
-        try:
-            ws = await session.ws_connect(url)
-        except Exception:
-            await session.close()
-            self.state = "disconnected"
-            raise
-        adapter = _AiohttpWSAdapter(session, ws, aiohttp.WSMsgType)
-        self._transport = adapter
-        self._owns_transport = True
-        return adapter
+        return None
 
     async def _close_transport(self) -> None:
         if self._transport is not None:
@@ -533,12 +562,10 @@ class GeminiLiveSession:
         await self._send_json(
             {
                 "realtimeInput": {
-                    "mediaChunks": [
-                        {
-                            "mimeType": f"audio/pcm;rate={target}",
-                            "data": base64.b64encode(payload_bytes).decode("ascii"),
-                        }
-                    ]
+                    "audio": {
+                        "mimeType": f"audio/pcm;rate={target}",
+                        "data": base64.b64encode(payload_bytes).decode("ascii"),
+                    }
                 }
             }
         )
@@ -584,12 +611,10 @@ class GeminiLiveSession:
             await self._send_json(
                 {
                     "realtimeInput": {
-                        "mediaChunks": [
-                            {
-                                "mimeType": mime_type,
-                                "data": encoded,
-                            }
-                        ]
+                        "video": {
+                            "mimeType": mime_type,
+                            "data": encoded,
+                        }
                     }
                 }
             )

@@ -43,6 +43,19 @@ def test_older_records_without_a_user(memory_type, caplog):
     assert "name no user" in caplog.text
 
 
+@pytest.mark.parametrize("memory_type", ["long", "short"])
+def test_a_named_session_looks_for_records_without_a_user_once(memory_type, caplog, monkeypatch):
+    getattr(Session(session_id="S").memory, f"store_{memory_type}_term")("apple pie recipe")
+    session = Session(session_id="S", user_id="ann")
+    name, searches = f"search_{memory_type}_term", []
+    search = getattr(session.memory, name)
+    monkeypatch.setattr(session.memory, name, lambda query, **kw: searches.append(kw) or search(query, **kw))
+    for _ in range(3):
+        assert _texts(session, "apple", memory_type) == []
+    assert [kw.get("user_id") for kw in searches] == ["ann", None, "ann", "ann"]
+    assert caplog.text.count("name no user") == 1
+
+
 def test_user_named_only_in_the_memory_config():
     """The session keeps the default user, and finds what either of them stored."""
     session = Session(session_id="S", memory_config={"user_id": "alice"})

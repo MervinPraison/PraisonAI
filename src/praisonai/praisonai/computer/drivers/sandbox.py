@@ -11,7 +11,6 @@ import base64
 import importlib
 import logging
 import shlex
-import struct
 import threading
 import time
 import uuid
@@ -26,9 +25,13 @@ from praisonaiagents.computer.protocols import (
     NormPoint,
 )
 from praisonai.computer.drivers.base import BaseComputerDriver
+from praisonai.computer.drivers.base import _parse_png_dimensions as _parse_png_size
 from praisonai.computer.privacy import redact_a11y_tree
 
 logger = logging.getLogger(__name__)
+
+# Asks for the window at a pixel of the guest and puts its pointer back.
+XDOTOOL_WINDOW_AT = "mousemove --sync {x} {y} getmouselocation --shell mousemove restore"
 
 _T = TypeVar("_T")
 
@@ -98,13 +101,6 @@ def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
     if error_box:
         raise error_box[0]
     return result_box[0]
-
-
-def _parse_png_size(png_bytes: bytes) -> Tuple[int, int]:
-    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
-        w, h = struct.unpack(">II", png_bytes[16:24])
-        return int(w), int(h)
-    return 0, 0
 
 
 def _map_xdotool_key(token: str) -> str:
@@ -421,24 +417,45 @@ class SandboxComputerDriver(BaseComputerDriver):
                     return (pid_val, name_val)
                 return (None, "")
 
-            cmd = (
-                "wid=$(xdotool getactivewindow 2>/dev/null) && "
-                'echo "$(xdotool getwindowpid "$wid" 2>/dev/null)|$(xdotool getwindowname "$wid" 2>/dev/null)"'
-            )
-            res = _run_coro_sync(sb.run_command(cmd, timeout=5.0))
+            return self._x11_label("wid=$(xdotool getactivewindow 2>/dev/null)")
+        except Exception as exc:
+            logger.debug("Sandbox frontmost_app query failed: %s", exc)
+        return (None, "")
+
+    def _x11_label(self, set_wid: str) -> Tuple[Optional[int], str]:
+        """Process id and name of the guest's X11 window that ``set_wid`` puts in ``$wid``."""
+        cmd = (
+            f"{set_wid} && "
+            'echo "$(xdotool getwindowpid "$wid" 2>/dev/null)|$(xdotool getwindowname "$wid" 2>/dev/null)"'
+        )
+        try:
+            res = _run_coro_sync(self._sandbox.run_command(cmd, timeout=5.0))
             if getattr(res, "exit_code", 1) == 0 and "|" in res.stdout:
                 pid_s, name_s = res.stdout.strip().split("|", 1)
                 return (int(pid_s) if pid_s.strip().isdigit() else None, name_s.strip())
         except Exception as exc:
-            logger.debug("Sandbox frontmost_app query failed: %s", exc)
+            logger.debug("Sandbox window query failed: %s", exc)
         return (None, "")
+
+    @property
+    def window_at_is_guess(self) -> bool:
+        """A macOS guest only names the app in front, not the window at a point."""
+        return self._sandbox is not None and self._is_macos_guest(self._sandbox)
 
     def window_at(
         self,
         point: NormPoint,
         display_id: Optional[str] = None,
     ) -> Tuple[Optional[int], str]:
-        return self.frontmost_app()
+        """The window under ``point`` in the guest; ``(None, "")`` when it cannot be told."""
+        if self._sandbox is None or self.window_at_is_guess:
+            return self.frontmost_app()
+        gx, gy = self.layout().norm_to_global_point(point)
+        where = XDOTOOL_WINDOW_AT.format(x=int(round(gx)), y=int(round(gy)))
+        res = self._x11_label(f"wid=$(xdotool {where} 2>/dev/null | sed -n s/^WINDOW=//p); [ -n \"$wid\" ]")
+        front = self.frontmost_app()
+        # A menu of the app in front is a window of its own, with its own name.
+        return front if res[0] is not None and res[0] == front[0] else res
 
     def close(self) -> None:
         if self._sandbox is not None and self.auto_stop and (self._owns_sandbox or self._started):

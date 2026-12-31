@@ -72,8 +72,8 @@ def test_context_command_uses_same_fallback(monkeypatch, base_url):
 @pytest.mark.parametrize(
     ("env", "model", "expected"),
     [
-        # Without --model the command fills in its own deep-research default.
-        ({}, None, "o4-mini-deep-research"),
+        ({}, None, DEFAULT_MODEL),
+        ({"MODEL_NAME": "chosen-model"}, None, "chosen-model"),
         ({"MODEL_NAME": "chosen-model"}, "chosen-flag", "chosen-flag"),
     ],
 )
@@ -82,6 +82,7 @@ def test_research_gathering_agent_uses_the_requested_model(monkeypatch, env, mod
         monkeypatch.setenv(name, value)
     agent = Mock()
     researcher = Mock()
+    researcher.DEFAULT_OPENAI_MODEL = "research-default"
     researcher.return_value.research.return_value = SimpleNamespace(report="done", citations=[])
     for name, value in {
         "Agent": agent, "Task": Mock(), "AgentTeam": Mock(), "DeepResearchAgent": researcher,
@@ -93,6 +94,7 @@ def test_research_gathering_agent_uses_the_requested_model(monkeypatch, env, mod
     subcommand_handlers.handle_research_command(None, "topic", model=model, tools_path="search")
 
     assert agent.call_args.kwargs["llm"] == expected
+    researcher.assert_called_once_with(model=model or "research-default")
 
 
 @pytest.mark.parametrize(

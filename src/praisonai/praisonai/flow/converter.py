@@ -51,7 +51,8 @@ class YAMLToLangflowConverter:
         
         # Extract metadata from parsed YAML for direct access
         yaml_file = Path(yaml_path)
-        with open(yaml_file, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_file) as f:
             import yaml
             raw_yaml = yaml.safe_load(f)
         
@@ -104,9 +105,17 @@ class YAMLToLangflowConverter:
                 agents_dict[agent_name] = agent
             agents_data = agents_dict
         
+        # Agents without a model of their own run on the workflow's, if it names one
+        workflow_config = raw_yaml.get('workflow')
+        if not isinstance(workflow_config, dict):
+            workflow_config = {}
+        workflow_llm = workflow_config.get('llm') or workflow_config.get('default_llm')
+        
         # Create agent nodes
         agent_nodes = []
         for agent_id, agent_config in agents_data.items():
+            if workflow_llm and not agent_config.get('llm'):
+                agent_config = {**agent_config, 'llm': workflow_llm}
             node = self._create_agent_node(agent_id, agent_config)
             nodes.append(node)
             agent_nodes.append(node)
@@ -138,7 +147,9 @@ class YAMLToLangflowConverter:
             "goal": {"value": agent_config.get('goal', '')},
             "backstory": {"value": agent_config.get('backstory', '')},
             "instructions": {"value": agent_config.get('instructions', '')},
-            "llm": {"value": agent_config.get('llm', 'openai/gpt-4o-mini')},
+            # Blank when the YAML names no model: the node then runs on the SDK
+            # default, as the YAML does, and the export leaves the model out again.
+            "llm": {"value": agent_config.get('llm') or ''},
             "tools": {"value": agent_config.get('tools', [])},
             "memory": {"value": agent_config.get('memory', False)},
             "allow_delegation": {"value": agent_config.get('allow_delegation', False)},
@@ -187,7 +198,7 @@ class YAMLToLangflowConverter:
         
         # Add manager LLM for hierarchical process
         if process == 'hierarchical':
-            manager_llm = raw_yaml.get('manager_llm', 'openai/gpt-4o')
+            manager_llm = raw_yaml.get('manager_llm', 'openai/gpt-6-luna')
             template["manager_llm"] = {"value": manager_llm}
         
         # Add variables if present
@@ -328,7 +339,7 @@ class YAMLToLangflowConverter:
             if 'llm' in role_config:
                 llm_config = role_config['llm']
                 if isinstance(llm_config, dict):
-                    agent['llm'] = llm_config.get('model', 'openai/gpt-4o-mini')
+                    agent['llm'] = llm_config.get('model') or ''
                 else:
                     agent['llm'] = llm_config
             
@@ -462,7 +473,8 @@ class LangflowToYAMLConverter:
     def _is_non_default_value(self, field: str, value: Any) -> bool:
         """Check if value is different from default to avoid cluttering YAML."""
         defaults = {
-            "llm": "openai/gpt-4o-mini",
+            # No "llm": a model shown on a node was chosen there, and leaving it
+            # out would mean the SDK default, which the environment can change.
             "memory": False,
             "allow_delegation": False,
             "allow_code_execution": False,

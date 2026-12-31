@@ -8,7 +8,9 @@
  */
 process.env.PRAISONAI_PARITY_SILENT = '1';
 
-import { Agent, AgentTeam } from '../../../src/agent';
+import { Agent, AgentTeam, Task } from '../../../src/agent';
+import { planTasks } from '../../../src/agent/team-planning';
+import { Memory } from '../../../src/memory/memory';
 import { resetParityNotices } from '../../../src/utils/parity-notice';
 
 /**
@@ -29,7 +31,7 @@ const answer = (model: string, prompt: string): string => {
 
 const lastMessage = (messages: any[]): string => messages[messages.length - 1]?.content ?? '';
 
-jest.mock('../../../src/llm/openai', () => ({
+jest.mock('../../../src/llm/openai-service', () => ({
   OpenAIService: jest.fn().mockImplementation((model: string) => ({
     model,
     generateText: jest.fn(async (prompt: string) => answer(model, prompt)),
@@ -75,6 +77,30 @@ describe('AgentTeam memory', () => {
     // as the assistant turn (Python parity: the task's memory callback).
     expect(store.add).toHaveBeenCalledTimes(2);
     expect(store.add.mock.calls[1]?.[0]).toBe(results[0]);
+  });
+
+  it('a prompt that was asked often does not push out what was learned', async () => {
+    const memory = new Memory();
+    await memory.add('summarise whales: they migrate in winter', 'assistant');
+    for (let i = 0; i < 12; i++) await memory.add('summarise whales', 'user', { userId: 'praison' });
+    await team(memory).start();
+    const [prompt] = promptsFor('member-model');
+    expect(prompt).toContain('• summarise whales: they migrate in winter');
+    expect(prompt).not.toContain('• summarise whales\n');
+    expect(prompt).not.toMatch(/• summarise whales$/);
+  });
+
+  it('keeps what it found when the store refuses to give more', async () => {
+    const found = [{ content: 'whales migrate', role: 'assistant' }, ...Array(9).fill({ content: 'summarise whales', role: 'user' })];
+    const store = {
+      search: jest.fn(async (_query: string, limit = 5) => {
+        if (limit > 20) throw new Error('at most 20 results');
+        return found.slice(0, limit).map((entry) => ({ entry, score: 1 }));
+      }),
+      add: jest.fn(async () => undefined),
+    };
+    await team(store).start();
+    expect(promptsFor('member-model')[0]).toContain('• whales migrate');
   });
 
   it('control: without memory nothing is recalled and nothing is stored', async () => {
@@ -205,8 +231,7 @@ describe('AgentTeam execution', () => {
   };
 
   it('sets the retry ceiling from a preset, an object, or the Python default', async () => {
-    // "fast" is max_retries 2 in Python, lifted to the floor of 3.
-    expect(await attemptsWith('fast')).toBe(3);
+    expect(await attemptsWith('fast')).toBe(2);
     expect(await attemptsWith({ maxRetries: 7 })).toBe(7);
     expect(await attemptsWith(undefined)).toBe(5); // control: the Python default
   });
@@ -272,6 +297,17 @@ describe('AgentTeam planning', () => {
     expect(results).toHaveLength(2);
     expect(team.getPlan()?.steps.map((s) => s.description)).toEqual(['Gather sources', 'Draft the answer']);
     expect(team.getTodoList()?.getCompleted()).toHaveLength(2);
+  });
+
+  it('a plan step waits between two tries as long as the task it replaces', () => {
+    const agent = new Agent({ name: 'one', instructions: 'a', llm: 'member-model', ...quiet });
+    const task = new Task({ name: 't', description: 'research', agent, retryDelay: 10, maxRetryDelay: 15 });
+    const plan = { steps: [{ id: 's1', description: 'Gather sources', dependencies: [], metadata: { agent: 'one' } }] } as any;
+    // A task given as a string has no settings of its own.
+    for (const originals of [[{ task, agent }], [{ agent }, { task, agent }]]) {
+      const [step] = planTasks(plan, [agent], originals, (config) => new Task(config));
+      expect([step.retryDelay, step.maxRetryDelay]).toEqual([10, 15]);
+    }
   });
 
   it('control: without planning the original task runs and no planner is asked', async () => {

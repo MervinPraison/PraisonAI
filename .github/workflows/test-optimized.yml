@@ -49,9 +49,8 @@ env:
 jobs:
   # ============================================
   # SMOKE TESTS - Fast unit tests, no network
-  # Measured 16 Nov 2026 over 28 passing runs: 10-15.5 min (install ~3-5,
-  # smoke tests ~4-7, standalone package smokes ~2.5-3.5). At 16 min the job
-  # was cancelled at its own limit on main and PRs alike; 25 leaves headroom.
+  # Each package is also checked in an environment of its own, holding only
+  # that package and its dependencies.
   # ============================================
   smoke:
     runs-on: ubuntu-latest
@@ -65,21 +64,16 @@ jobs:
       with:
         python-version: '3.11'
     
-    - name: Cache pip packages
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/pip
-        key: ${{ runner.os }}-pip-smoke-${{ hashFiles('**/pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-pip-smoke-
-          ${{ runner.os }}-pip-
+    - name: Install UV
+      run: |
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
     
     - name: Install minimal dependencies
-      run: |
-        pip install --upgrade pip
-        pip install pytest pytest-asyncio pytest-timeout prompt_toolkit
+      run: uv pip install --system pytest pytest-asyncio pytest-timeout prompt_toolkit
     - uses: ./.github/actions/install-monorepo-packages
       with:
+        use-uv: "true"
         agents-extras: ".[all]"
         wrapper-extras: ".[chat,code]"
     
@@ -135,8 +129,11 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-code-standalone
-        /tmp/praisonai-code-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-code
+        # --no-sources: tool.uv.sources names a non-editable praisonaiagents, which
+        # clashes with the editable one here. Same in the standalone steps below.
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-code-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-code-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-code
         /tmp/praisonai-code-standalone/bin/python -c "
         import praisonai_code
         from praisonai_code.cli.configuration.resolver import ConfigResolver
@@ -212,8 +209,9 @@ jobs:
     - name: Standalone praisonai-bot smoke (C9)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-bot-standalone
-        /tmp/praisonai-bot-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-bot
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-bot-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-bot-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-bot
         /tmp/praisonai-bot-standalone/bin/python -c "
         from praisonai_bot._version import __version__ as pkg_version
         import praisonai_bot
@@ -240,8 +238,9 @@ jobs:
     - name: Standalone praisonai-train smoke (C10)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-train-standalone
-        /tmp/praisonai-train-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-train
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-train-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-train-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-train
         /tmp/praisonai-train-standalone/bin/python -c "
         import sys
         from praisonai_train._version import __version__ as pkg_version
@@ -259,13 +258,14 @@ jobs:
         import praisonai_train.cli.commands.train as train_cmd
         print('train command module imports ok', train_cmd.app)
         "
-        bash "$GITHUB_WORKSPACE/scripts/check_c10_train_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" train
 
     - name: Standalone praisonai-browser smoke (C11)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-browser-standalone
-        /tmp/praisonai-browser-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-browser
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-browser-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-browser-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-browser
         /tmp/praisonai-browser-standalone/bin/python -c "
         import sys
         from praisonai_browser._version import __version__ as pkg_version
@@ -278,15 +278,16 @@ jobs:
         print('browser standalone ok', praisonai_browser.__version__, server_cls.__name__)
         "
         /tmp/praisonai-browser-standalone/bin/praisonai-browser --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c11_browser_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" browser
         python -m pytest src/praisonai-browser/tests -q -m "not network"
 
     # Core Tests runs the MCP server, sandbox, and deployment suites.
     - name: Standalone praisonai-mcp smoke (C12)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-mcp-standalone
-        /tmp/praisonai-mcp-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-mcp
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-mcp-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-mcp-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-mcp
         /tmp/praisonai-mcp-standalone/bin/python -c "
         import sys
         from praisonai_mcp._version import __version__ as pkg_version
@@ -297,13 +298,14 @@ jobs:
         print('mcp standalone ok', praisonai_mcp.__version__)
         "
         /tmp/praisonai-mcp-standalone/bin/praisonai-mcp --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c12_mcp_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" mcp
 
     - name: Standalone praisonai-sandbox smoke (C13)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-sandbox-standalone
-        /tmp/praisonai-sandbox-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-sandbox
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-sandbox-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-sandbox-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-sandbox
         /tmp/praisonai-sandbox-standalone/bin/python -c "
         from praisonai_sandbox._version import __version__ as pkg_version
         import praisonai_sandbox
@@ -313,13 +315,14 @@ jobs:
         print('sandbox standalone ok', praisonai_sandbox.__version__)
         "
         /tmp/praisonai-sandbox-standalone/bin/praisonai-sandbox --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c13_sandbox_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" sandbox
 
     - name: Standalone praisonai-deploy smoke (C14)
       run: |
         set -euo pipefail
-        python -m venv /tmp/praisonai-deploy-standalone
-        /tmp/praisonai-deploy-standalone/bin/pip install -q -e src/praisonai-agents -e src/praisonai-deploy
+        uv venv -q --python "$(command -v python)" /tmp/praisonai-deploy-standalone
+        uv pip install -q --no-sources --python /tmp/praisonai-deploy-standalone/bin/python \
+          -e src/praisonai-agents -e src/praisonai-deploy
         /tmp/praisonai-deploy-standalone/bin/python -c "
         from praisonai_deploy._version import __version__ as pkg_version
         import praisonai_deploy
@@ -328,7 +331,7 @@ jobs:
         print('deploy standalone ok', praisonai_deploy.__version__)
         "
         /tmp/praisonai-deploy-standalone/bin/praisonai-deploy --help
-        bash "$GITHUB_WORKSPACE/scripts/check_c14_deploy_imports.sh"
+        bash "$GITHUB_WORKSPACE/scripts/check_c10_c14_imports.sh" deploy
 
     - name: Audit hybrid module imports (C8 full stack)
       run: python scripts/audit_hybrid_modules.py
@@ -357,21 +360,16 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
     
-    - name: Cache pip packages
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/pip
-        key: ${{ runner.os }}-pip-main-${{ hashFiles('**/pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-pip-main-
-          ${{ runner.os }}-pip-
+    - name: Install UV
+      run: |
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
     
     - name: Install dependencies
-      run: |
-        pip install --upgrade pip
-        pip install pytest pytest-asyncio pytest-timeout pytest-cov pytest-xdist
+      run: uv pip install --system pytest pytest-asyncio pytest-timeout pytest-cov pytest-xdist
     - uses: ./.github/actions/install-monorepo-packages
       with:
+        use-uv: "true"
         agents-extras: ".[all]"
         wrapper-extras: ".[crewai,autogen,ui,chat]"
     - name: Install the TypeScript parser for parity fixtures

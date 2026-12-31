@@ -99,14 +99,15 @@ class FileTools:
         Raises:
             ValueError: If path contains suspicious patterns
         """
+        # Expand ~ to user home directory FIRST (before any validation)
+        if filepath.startswith('~'):
+            filepath = os.path.expanduser(filepath)
+        
         # If workspace is configured, use workspace validation
         if self._workspace is not None:
             return str(self._workspace.resolve(filepath))
         
         # Fallback to basic validation (when workspace=None)
-        # Expand ~ to user home directory FIRST (before any validation)
-        if filepath.startswith('~'):
-            filepath = os.path.expanduser(filepath)
         
         # Check for path traversal attempts BEFORE normalization
         # We check the original input for '..' to catch traversal attempts
@@ -221,6 +222,7 @@ class FileTools:
         """
         safe_path = None
         try:
+            self._require_workspace_access(write=False)
             # Validate path to prevent traversal attacks
             safe_path = self._validate_path(filepath)
             # Serialise with concurrent writers on this path so the read does
@@ -372,14 +374,18 @@ class FileTools:
         """
         List files in a directory with optional pattern matching.
         
+        Without a pattern the folders in it are listed too, with type "directory".
+        A folder that the read rules refuse is left out.
+        
         Args:
             directory: Directory path
-            pattern: Optional glob pattern (e.g., "*.txt")
+            pattern: Optional glob pattern (e.g., "*.txt"); matches files only
             
         Returns:
             List[Dict]: List of file information dictionaries
         """
         try:
+            self._require_workspace_access(write=False)
             # Validate directory path
             safe_dir = self._validate_path(directory)
             path = Path(safe_dir)
@@ -394,19 +400,21 @@ class FileTools:
             else:
                 files = path.iterdir()
 
-            from .path_safety import is_within_root
+            from .path_safety import is_within_root, may_read
 
             result = []
             for file in files:
                 # A glob through an in-root symlink must not list outside files
-                if file.is_file() and is_within_root(str(file), safe_dir):
+                is_folder = not pattern and file.is_dir() and may_read(str(file))
+                if (is_folder or file.is_file()) and is_within_root(str(file), safe_dir):
                     stat = file.stat()
                     result.append({
                         'name': file.name,
                         'path': str(file),
                         'size': stat.st_size,
                         'modified': stat.st_mtime,
-                        'created': stat.st_ctime
+                        'created': stat.st_ctime,
+                        **({'type': 'directory'} if is_folder else {}),
                     })
             return result
         except Exception as e:
@@ -425,6 +433,7 @@ class FileTools:
             Dict: File information including size, dates, etc.
         """
         try:
+            self._require_workspace_access(write=False)
             # Validate file path
             safe_path = self._validate_path(filepath)
             path = Path(safe_path)
@@ -591,11 +600,15 @@ class FileTools:
             dest_dir = os.path.dirname(safe_path) or "."
             os.makedirs(dest_dir, exist_ok=True)
 
-            # Download into a temp file next to the destination and only
-            # replace the destination on success, so a failed or oversized
-            # download never clobbers an existing file.
+            # Download into a private (0600) temp file next to the destination
+            # and only replace the destination on success, so a failed or
+            # oversized download never clobbers an existing file and partial
+            # data is never readable by other users. Short fixed-length name so
+            # long destination names don't hit the filename length limit.
             import tempfile
-            fd, tmp_path = tempfile.mkstemp(dir=dest_dir, suffix=".part")
+            from ..utils.atomic_io import set_replacement_mode
+            fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".dl-", suffix=".part")
+            mode = None
             try:
                 with os.fdopen(fd, "wb") as f, \
                         safe_stream(url, timeout=timeout, allow_local=False) as response:
@@ -613,11 +626,16 @@ class FileTools:
                         if progress_callback and total_size:
                             progress_callback(downloaded, total_size)
 
+                    if downloaded <= max_bytes:
+                        mode = set_replacement_mode(f, safe_path)
+
                 if downloaded > max_bytes:
                     return {
                         "success": False, "path": "", "size": 0,
                         "error": f"Download exceeds {max_bytes} bytes"
                     }
+                if mode is not None:
+                    os.chmod(tmp_path, mode)
                 os.replace(tmp_path, safe_path)
             finally:
                 if os.path.exists(tmp_path):

@@ -18,8 +18,10 @@ import collections.abc as _cabc
 import contextvars
 import dataclasses
 import enum
+import functools
 import inspect
 import logging
+import re
 import types
 import weakref
 from typing import Any, Union, Literal, get_origin, get_args, get_type_hints, Callable, Dict, Optional, Set, Tuple
@@ -296,7 +298,9 @@ def fix_array_schemas(schema: Dict[str, Any]) -> Dict[str, Any]:
 def get_parameter_requirements(sig: inspect.Signature, param_name: str) -> bool:
     """Determine if a parameter is required based on its signature.
     
-    A parameter is required if it has no default value, unless it's Optional.
+    A parameter is required if it has no default value. ``Optional[T]``
+    only says the value may be ``None``; without a default the call still
+    fails when the argument is left out, so it stays required.
     
     Args:
         sig: Function signature
@@ -309,21 +313,7 @@ def get_parameter_requirements(sig: inspect.Signature, param_name: str) -> bool:
     if not param:
         return False
     
-    # Parameter with default is not required
-    if param.default is not inspect.Parameter.empty:
-        return False
-    
-    # Check if the type annotation indicates optional
-    if param.annotation is not inspect.Parameter.empty:
-        origin = get_origin(param.annotation)
-        if origin is Union:
-            args = get_args(param.annotation)
-            # Optional[T] is Union[T, None]
-            if type(None) in args:
-                return False
-    
-    # No default and not optional = required
-    return True
+    return param.default is inspect.Parameter.empty
 
 
 _DEFAULT_TYPES = (bool, int, float, str, list, dict)
@@ -473,6 +463,135 @@ def _parse_docstring_args(docstring: Optional[str]) -> Dict[str, str]:
     return param_descriptions
 
 
+def _refused_by_openai(function: Any) -> Optional[str]:
+    """Why OpenAI would refuse the whole request over this declared tool, or None."""
+    if not isinstance(function, dict):
+        return None
+    name, parameters = function.get("name"), function.get("parameters")
+    if not (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)):
+        return "its name may only have letters, digits, '_' and '-', up to 64 of them"
+    if parameters and not (isinstance(parameters, dict) and parameters.get("type") == "object"):
+        return 'its parameters must be a JSON schema with "type": "object"'
+    return None
+
+
+def _offered_name(tool: Any) -> Optional[str]:
+    """The name under which *tool*, of any supported kind, is offered to the model."""
+    from .base import BaseTool
+
+    if isinstance(tool, dict):
+        function = tool.get("function")
+        return (function if isinstance(function, dict) else tool).get("name")
+    name = getattr(tool, "name", None)
+    if isinstance(tool, BaseTool):
+        return name
+    if isinstance(getattr(tool, "__original_name__", None), str):
+        name = getattr(tool, "__name__", name)  # an MCP tool goes by the name with its server's prefix
+    if isinstance(name, str) and name:
+        return name
+    return getattr(tool, "__name__", None) if callable(tool) else None
+
+
+# An object with one of these describes or runs itself as a tool.
+_TOOL_METHODS = ("to_openai_tool", "get_schema", "run", "_run", "as_tools")
+# Settings that the Agent reads from the tool object itself.
+_TOOL_SETTINGS = ("check_availability", "input_guardrails", "output_guardrails", "restart_safe",
+                  "idempotent", "retry_policy", "to_model_output")
+
+
+def _named_function(tool: Any) -> Any:
+    """*tool* itself, or a named function that calls it when it is a callable without a usable name.
+
+    That is a ``functools.partial``, an object with ``__call__`` or a lambda. Arguments that a
+    partial binds are not in the signature, and a call that passes one is refused.
+    Tool objects, partials of them and callables without a readable signature stay as they are.
+    """
+    if (not callable(tool) or getattr(tool, "name", None)
+            or getattr(tool, "__name__", None) not in (None, "", "<lambda>")):
+        return tool
+    inner, fixed = tool, set()
+    while isinstance(inner, functools.partial):
+        fixed.update(inner.keywords)
+        inner = inner.func
+    # A partial of a tool object, or of its run(), would lose the tool's approval, guardrails and retry policy.
+    runs = getattr(inner, "__self__", None) if getattr(inner, "__name__", None) in ("run", "_run") else None
+    if hasattr(runs, "get_schema") or any(
+            hasattr(level, method) for level in (tool, inner) for method in _TOOL_METHODS):
+        return tool
+    # Logged instead of the tool: the repr of a partial shows the values it binds.
+    name = getattr(inner, "__name__", None) or type(inner).__name__
+    try:
+        signature = inspect.signature(tool)
+        if inner is not tool:  # those bound by position are gone from it already
+            fixed.update(inspect.signature(inner).parameters.keys() - signature.parameters.keys())
+    except (TypeError, ValueError) as e:
+        logger.debug("Tool %r has no readable signature: %s", name, e)
+        return tool
+
+    if inspect.isclass(inner):
+        owner, doc = inner.__init__, inner.__doc__
+    else:
+        owner = inner if hasattr(inner, "__name__") else type(inner).__call__
+        doc = owner.__doc__ or inner.__doc__
+    try:
+        # Unlike inspect.get_annotations(), this also resolves the name in Optional["Item"].
+        annotations = get_type_hints(owner, include_extras=True)
+    except Exception as e:  # noqa: BLE001 - evaluates the author's text; the signature has the raw ones
+        logger.debug("Could not resolve the type hints of tool %r: %s", name, e)
+        annotations = {}
+    # The model names every argument, also one that the callable takes by position only.
+    by_position = any(p.kind is p.POSITIONAL_ONLY for p in signature.parameters.values())
+    signature = signature.replace(parameters=[
+        p.replace(annotation=annotations.get(p.name, p.annotation),
+                  kind=p.POSITIONAL_OR_KEYWORD if p.kind is p.POSITIONAL_ONLY else p.kind)
+        for p in signature.parameters.values() if p.name not in fixed
+    ])
+
+    def checked(args, kwargs):
+        given = signature.bind(*args, **kwargs)
+        if by_position:
+            given.apply_defaults()  # one that is left out would end the arguments by position
+            args, kwargs = given.args, given.kwargs
+        if not fixed:
+            return args, kwargs
+        # bind() lets these through when the function takes **kwargs. Approval reads "Action=" as "action".
+        from ..approval.utils import match_name
+        bound = {match_name(name) for name in fixed}
+        for name in kwargs:
+            if name not in signature.parameters and match_name(name) in bound:
+                raise TypeError(f"got an unexpected keyword argument {name!r}")
+        return args, kwargs
+
+    if inspect.iscoroutinefunction(owner):
+        async def call(*args, **kwargs):
+            args, kwargs = checked(args, kwargs)
+            return await tool(*args, **kwargs)
+    else:
+        def call(*args, **kwargs):
+            args, kwargs = checked(args, kwargs)
+            return tool(*args, **kwargs)
+
+    function = getattr(inner, "__func__", inner)
+    if inspect.isfunction(function):
+        vars(call).update(vars(function))  # as functools.wraps() does
+        vars(call).pop("approval_actions", None)  # read behind __wrapped__, where a partial shows the action it binds
+    call.__name__ = call.__qualname__ = "lambda_tool" if name == "<lambda>" else name
+    call.__doc__ = doc
+    call.__signature__ = signature
+    call.__annotations__ = {
+        p.name: p.annotation for p in signature.parameters.values() if p.annotation is not p.empty}
+    call.__wrapped__ = tool  # approval reads the tool behind a function from here
+    call._names_a_callable = True  # see _tool_fingerprint()
+    call._bound_arguments = fixed
+    for setting in _TOOL_SETTINGS:
+        value = getattr(tool, setting, None)
+        if value is None:
+            value = getattr(inner, setting, None)
+        if value is not None:
+            setattr(call, setting, value)
+    return call
+
+
 def build_tool_definition(
     func: Callable,
     function_name: Optional[str] = None,
@@ -496,6 +615,27 @@ def build_tool_definition(
     Returns:
         dict: The tool definition, or None if ``func`` is not callable.
     """
+    # Use the declared schema when the tool supplies a distinct name or computes
+    # its schema at runtime instead of exposing the wrapped function signature.
+    if (
+        not inspect.isclass(func)
+        and hasattr(func, "get_schema")
+        and (
+            getattr(func, "name", None) != getattr(func, "__name__", None)
+            or _has_dynamic_tool_schema((func,))
+        )
+    ):
+        tool_def = func.get_schema()
+        function = tool_def.get("function") if isinstance(tool_def, dict) else None
+        problem = _refused_by_openai(function)
+        if problem:
+            logger.warning("Tool %r is not offered to the model: %s.", getattr(func, "name", None), problem)
+            return None
+        if fix_array_items and isinstance(function, dict):
+            parameters = fix_array_schemas(function.get("parameters"))
+            tool_def = {**tool_def, "function": {**function, "parameters": parameters}}
+        return tool_def
+
     # Unwrap Langchain and CrewAI tool classes
     if inspect.isclass(func) and hasattr(func, 'run') and not hasattr(func, '_run'):
         original_func = func
@@ -580,6 +720,36 @@ def build_tool_definition(
     }
 
 
+def first_of_each_name(definitions: list, owner: Any) -> list:
+    """Keep the first definition of each function name: a call can reach only that tool.
+
+    Logs one warning per ``owner`` and name, unless the later definition is the same.
+    """
+    first, kept = {}, []
+    for definition in definitions:
+        function = definition.get("function") if isinstance(definition, dict) else None
+        name = function.get("name") if isinstance(function, dict) else None
+        if name not in first:
+            if name:
+                first[name] = function
+            kept.append(definition)
+            continue
+        warned = vars(owner).setdefault("_duplicate_tool_names", set())
+        if function != first[name] and name not in warned:
+            warned.add(name)
+            logger.warning(
+                "Two different tools are called %r. The model is offered the first one only: %r. "
+                "The other one is left out: %r. Rename one of them. For an MCP server, "
+                "MCP(...).with_tool_prefix('name') does it.",
+                name, _summary(first[name]), _summary(function))
+    return kept
+
+
+def _summary(function: Dict[str, Any]) -> str:
+    """The start of a tool's description, for a log line."""
+    return str(function.get("description") or "")[:80]
+
+
 def _tool_fingerprint(tool: Any) -> str:
     """Content-based fingerprint for one tool entry (see ``tools_cache_key``)."""
     if isinstance(tool, (dict, list)):
@@ -592,9 +762,11 @@ def _tool_fingerprint(tool: Any) -> str:
         return "d:" + hashlib.sha1(blob.encode()).hexdigest()
     if isinstance(tool, str):
         return f"s:{tool}"
-    if isinstance(tool, types.FunctionType):
+    if isinstance(tool, types.FunctionType) and not hasattr(tool, "_names_a_callable"):
         # Called every turn for every tool: reuse the fingerprint until the
         # function's code, docstring, defaults or annotations are replaced.
+        # Not for a function of _named_function(): the stamp would keep the object
+        # it wraps, and an Agent which that object refers to, alive for good.
         stamp = tuple(getattr(tool, a, None) for a in _FUNCTION_STAMP_ATTRS)
         cached = _function_fingerprints.get(tool)
         if cached is not None and all(x is y for x, y in zip(cached[0], stamp)):
@@ -621,7 +793,63 @@ def _callable_fingerprint(tool: Any) -> str:
         sig = ""
     name = getattr(tool, "__qualname__", None) or type(tool).__qualname__
     doc = inspect.getdoc(tool) or ""
+    if hasattr(tool, "get_schema"):  # instances of one tool class can differ
+        doc += repr([getattr(tool, a, None) for a in ("name", "description", "parameters")])
     return f"c:{getattr(tool, '__module__', '')}.{name}:{id(tool)}:{sig}:{hash(doc)}"
+
+
+def _has_dynamic_tool_schema(tools: _cabc.Iterable[Any]) -> bool:
+    """Whether a tool derives its advertised schema from live state."""
+    return any(callable(getattr(tool, "_schema_override", None)) for tool in tools)
+
+
+def _tool_availability(tool: Any) -> Tuple[bool, Any]:
+    """Ask ``tool`` whether it can run now (``ToolAvailabilityProtocol``): ``(available, reason)``.
+
+    An object without a check, or a class, is available. A check that raises means unavailable.
+    """
+    check = getattr(tool, "check_availability", None)
+    if not callable(check) or isinstance(tool, type):
+        return True, None
+    try:
+        result = check()
+        available, reason = result if isinstance(result, tuple) else (result, None)  # a plain bool will do
+        return bool(available), reason
+    except Exception as e:
+        return False, f"availability check failed: {e}"
+
+
+def _is_tool_available(tool: Any, find: Optional[_cabc.Callable[[str], Any]] = None) -> bool:
+    """Whether to offer ``tool`` to the model now (``ToolAvailabilityProtocol``).
+
+    ``find`` returns the tool that a name stands for, or None.
+    """
+    if isinstance(tool, str) and find is not None:
+        tool = find(tool)
+    available, reason = _tool_availability(tool)
+    if not available:
+        logger.info("Tool %r is not offered to the model: %s", getattr(tool, "name", tool), reason)
+    return available
+
+
+def _settle_tool_choice(params: Dict[str, Any]) -> None:
+    """Keep only a ``tool_choice`` in request ``params`` that fits its formatted ``tools``.
+
+    Providers reject a choice without tools, or of a function that is not among
+    them, for example because it is not available now.
+    """
+    tools, choice = params.get("tools"), params.get("tool_choice")
+    if not tools:
+        params.pop("tool_choice", None)
+    elif isinstance(choice, dict) and choice.get("type") in ("function", "tool"):
+        # Chat Completions nests the name under "function", Responses and Anthropic do not.
+        name, *offered = [
+            (entry["function"] if isinstance(entry.get("function"), dict) else entry).get("name")
+            for entry in (choice, *(tool for tool in tools if isinstance(tool, dict)))
+        ]
+        if name not in offered:
+            logger.warning("tool_choice names %r, which is not offered to the model; using 'auto'", name)
+            params["tool_choice"] = "auto"
 
 
 def tools_cache_key(tools: Any) -> str:
@@ -629,10 +857,11 @@ def tools_cache_key(tools: Any) -> str:
 
     Two different tools sharing a name (factory closures, redefined or
     hot-reloaded functions, MCP tools whose schema changed) must not share a
-    formatted-schema cache entry, or the model is sent the wrong schema.
+    formatted-schema cache entry, or the model is sent the wrong schema. The
+    order counts too: the first of two tools with one name is offered.
     """
     if tools is None:
         return "none"
     if not tools:
         return "empty"
-    return "|".join(sorted(_tool_fingerprint(t) for t in tools))
+    return "|".join(_tool_fingerprint(t) for t in tools)

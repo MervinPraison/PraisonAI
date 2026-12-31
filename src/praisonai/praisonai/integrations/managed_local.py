@@ -13,7 +13,7 @@ Usage::
 
     managed = LocalManagedAgent(
         config=LocalManagedConfig(
-            model="gpt-4o",
+            model="gpt-6-luna",
             system="You are a coding assistant.",
         )
     )
@@ -22,6 +22,8 @@ Usage::
 """
 
 import asyncio
+import copy
+import inspect
 import logging
 import os
 import re
@@ -48,6 +50,9 @@ logger = logging.getLogger(__name__)
 # as ``--upgrade`` or ``-r``) are rejected separately at the call site.
 _PIP_SPECIFIER_RE = re.compile(r'^[A-Za-z0-9._\-\[\]<>=,~!+ ]+$')
 
+# Names that can be exported in a shell without quoting tricks.
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
 _DEFAULT_SYSTEM = "You are a helpful coding assistant."
 
 _DEFAULT_TOOLS = [
@@ -58,7 +63,7 @@ _DEFAULT_TOOLS = [
     "search_web",
 ]
 
-from ._managed_base import ManagedBackendBase
+from ._managed_base import ManagedBackendBase, caller_loop
 from ._tool_aliases import TOOL_ALIAS_MAP
 
 
@@ -72,7 +77,7 @@ class LocalManagedConfig:
     Example::
 
         cfg = LocalManagedConfig(
-            model="gpt-4o",
+            model="gpt-6-luna",
             system="You are a coding assistant.",
             tools=["execute_command", "read_file", "write_file"],
         )
@@ -80,7 +85,7 @@ class LocalManagedConfig:
 
     # ── Agent fields ──
     name: str = "Agent"
-    model: str = "gpt-4o"
+    model: str = "gpt-6-luna"
     system: str = _DEFAULT_SYSTEM
     tools: List[str] = field(default_factory=lambda: list(_DEFAULT_TOOLS))
     max_turns: int = 25
@@ -200,6 +205,62 @@ def _build_custom_tool_fn(
     return _custom_fn
 
 
+#: Seconds to wait for an answer: less than the 300 that a hook may take, so no answer is a "no" and not an error.
+_ANSWER_SECONDS = 290
+
+
+def _confirmation_hooks(confirm: Callable[[Dict[str, Any]], Any]) -> List[Callable]:
+    """Agent hooks that ask ``confirm`` before each tool and deny the call unless it says yes.
+
+    The first hook asks, because an awaitable answer is resolved there, on the
+    caller's own event loop if there is one. The second keeps the tool from running.
+    """
+    from praisonaiagents.hooks import before_tool, wrap_tool_call
+
+    @before_tool
+    async def ask(request):
+        name = request.tool_name
+        request.extra["confirmed"] = False
+        try:
+            answer = confirm({
+                "name": name,
+                "input": copy.deepcopy(request.arguments),  # a callback may shorten it for a dialog
+                "tool_use_id": request.context.metadata.get("tool_call_id"),
+            })
+            if inspect.isawaitable(answer):
+                async def wait(answer=answer):
+                    return await answer
+
+                loop = caller_loop.get()
+                if loop is not None and loop.is_running() and loop is not asyncio.get_running_loop():
+                    question = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(wait(), loop))
+                else:
+                    question = asyncio.ensure_future(wait())
+                try:  # wait() raises only if the turn itself is cancelled, not when the question is
+                    await asyncio.wait({question}, timeout=_ANSWER_SECONDS)
+                    if question.cancelled() or not question.done():
+                        raise RuntimeError("cancelled" if question.done() else f"no answer in {_ANSWER_SECONDS} seconds")
+                    answer = question.result()
+                finally:
+                    if question.cancel():
+                        await asyncio.wait({question}, timeout=1)  # let the callback close its dialog
+            if not isinstance(answer, bool):
+                logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation must return "
+                               "True or False, not %s", name, type(answer).__name__)
+            request.extra["confirmed"] = answer is True
+        except Exception as e:
+            logger.warning("[local_managed] Denied the tool %r: on_tool_confirmation failed: %s", name, e)
+        return request
+
+    @wrap_tool_call
+    def run_if_confirmed(request, call_next):
+        if request.extra.get("confirmed") is True:
+            return call_next(request)
+        return {"error": f"Tool '{request.tool_name}' was denied by on_tool_confirmation", "approval_denied": True}
+
+    return [ask, run_if_confirmed]
+
+
 class LocalManagedAgent(ManagedBackendBase):
     """Provider-agnostic local managed agent backend.
 
@@ -209,6 +270,10 @@ class LocalManagedAgent(ManagedBackendBase):
 
     The agent loop runs locally (subprocess sandbox for tool execution).
     No external managed infrastructure required.
+
+    ``on_tool_confirmation``, if given, is called before each tool with
+    ``{"name", "input", "tool_use_id"}``. It may be async. The tool runs only if it
+    returns True; without the callback every tool runs without asking.
     """
 
     def __init__(
@@ -305,7 +370,7 @@ class LocalManagedAgent(ManagedBackendBase):
     # ------------------------------------------------------------------
     def _resolve_model(self) -> str:
         """Resolve the model string from config, provider, or env."""
-        model = self._cfg.get("model", "gpt-4o")
+        model = self._cfg.get("model", "gpt-6-luna")
 
         # Provider-specific prefixes for litellm routing
         if self.provider == "ollama" and "/" not in model:
@@ -407,51 +472,93 @@ class LocalManagedAgent(ManagedBackendBase):
         self._tool_resolver = resolver
         return resolver
 
+    def _run_in_compute(self, command: str, timeout: Optional[int] = None) -> str:
+        """Run a shell command in the compute and return its output as text.
+
+        Without a timeout the provider's own default applies.
+        """
+        from .._async_bridge import run_sync
+
+        try:
+            if self._compute_instance_id is None:
+                run_sync(self.provision_compute())
+            if timeout and timeout > 0:
+                # run_sync stops waiting after 300 s by default. Give it longer
+                # than the command, so that the provider reports the time limit.
+                result = run_sync(
+                    self._compute.execute(self._compute_instance_id, command, timeout=timeout),
+                    timeout=timeout + 30,
+                )
+            else:
+                result = run_sync(self._compute.execute(self._compute_instance_id, command))
+        except Exception as e:
+            # A TimeoutError from run_sync has no text of its own.
+            return f"Compute execution error: {str(e) or type(e).__name__}"
+
+        exit_code = result.get("exit_code", 0)
+        stdout = result.get("stdout") or ""
+        if exit_code == 0:
+            return stdout
+        # Test runners and compilers report on stdout, most other tools on
+        # stderr. The model needs both.
+        streams = (stdout, result.get("stderr") or "")
+        output = "\n".join(text.rstrip("\n") for text in streams if text.strip())
+        return f"Command failed (exit {exit_code}): {output}"
+
     def _create_compute_bridge_tool(self, tool_name: str, original_func: Callable) -> Callable:
         """Create a compute-bridged version of a tool.
-        
+
         Wraps the original tool function to execute commands in the compute
         environment instead of on the host.
         """
         import inspect
-        import asyncio
-        
-        def compute_bridged_tool(*args, **kwargs):
-            """Compute-bridged tool wrapper."""
-            # Auto-provision compute if needed
-            if self._compute_instance_id is None:
-                from .._async_bridge import run_sync
-                run_sync(self.provision_compute())
-            
-            if tool_name == "execute_command":
-                # For execute_command, directly route to compute
-                command = args[0] if args else kwargs.get("command", "")
+
+        if tool_name == "execute_command":
+            # Not the signature of the local tool: background runs, spill files
+            # and output limits work only on the host. The model is offered
+            # what the compute can do.
+            def execute_command(
+                command: str,
+                cwd: Optional[str] = None,
+                timeout: Optional[int] = None,
+                env: Optional[Dict[str, str]] = None,
+            ) -> str:
+                """Run a shell command in the compute environment.
+
+                Args:
+                    command: Shell command to run. Pipes and redirects work
+                    cwd: Directory in the compute environment to run it in
+                    timeout: Maximum execution time in seconds
+                    env: Environment variables for this command
+                """
                 if not command:
                     return "Error: No command specified"
-                
-                try:
-                    from .._async_bridge import run_sync
-                    result = run_sync(
-                        self._compute.execute(self._compute_instance_id, command)
-                    )
-                    
-                    # Format result similar to local execute_command
-                    if result.get("exit_code", 0) == 0:
-                        return result.get("stdout", "")
-                    else:
-                        return f"Command failed (exit {result.get('exit_code', 1)}): {result.get('stderr', '')}"
-                        
-                except Exception as e:
-                    return f"Compute execution error: {e}"
-                    
-            elif tool_name in {"read_file", "write_file", "list_files"}:
+                lines = []
+                if cwd:
+                    # Before the exports: HOME or CDPATH in env must not change
+                    # the folder. A quoted ~ is not expanded, so it stays outside
+                    # the quotes. A leading - would be read as an option.
+                    home, rest = ("~/", cwd[2:]) if (cwd + "/").startswith("~/") else ("", cwd)
+                    if rest.startswith("-"):
+                        rest = f"./{rest}"
+                    lines.append(f"cd {home}{shlex.quote(rest) if rest else ''} || exit 1")
+                for name, value in (env or {}).items():
+                    if not _ENV_NAME_RE.fullmatch(name):
+                        return f"Error: Invalid environment variable name: {name!r}"
+                    lines.append(f"export {name}={shlex.quote(str(value))}")
+                lines.append(command)
+                return self._run_in_compute("\n".join(lines), timeout)
+
+            return execute_command
+
+        def compute_bridged_tool(*args, **kwargs):
+            """Compute-bridged tool wrapper."""
+            if tool_name in {"read_file", "write_file", "list_files"}:
                 # For file operations, convert to shell commands in compute
                 return self._bridge_file_tool(tool_name, *args, **kwargs)
-            
-            else:
-                # Fallback to original tool (shouldn't happen for bridged tools)
-                return original_func(*args, **kwargs)
-        
+            # Fallback to original tool (shouldn't happen for bridged tools)
+            return original_func(*args, **kwargs)
+
         # Copy function metadata
         compute_bridged_tool.__name__ = tool_name
         compute_bridged_tool.__doc__ = original_func.__doc__ or f"Compute-bridged {tool_name}"
@@ -467,8 +574,6 @@ class LocalManagedAgent(ManagedBackendBase):
 
     def _bridge_file_tool(self, tool_name: str, *args, **kwargs) -> str:
         """Bridge file operations to compute environment."""
-        import asyncio
-        
         if tool_name == "read_file":
             filepath = args[0] if args else kwargs.get("filepath", "")
             if not filepath:
@@ -499,19 +604,7 @@ class LocalManagedAgent(ManagedBackendBase):
         else:
             return f"Error: Unsupported bridged tool: {tool_name}"
         
-        try:
-            from .._async_bridge import run_sync
-            result = run_sync(
-                self._compute.execute(self._compute_instance_id, command)
-            )
-            
-            if result.get("exit_code", 0) == 0:
-                return result.get("stdout", "")
-            else:
-                return f"Command failed (exit {result.get('exit_code', 1)}): {result.get('stderr', '')}"
-                
-        except Exception as e:
-            return f"Compute execution error: {e}"
+        return self._run_in_compute(command)
 
     # ------------------------------------------------------------------
     # Inner agent (lazy)
@@ -764,6 +857,9 @@ class LocalManagedAgent(ManagedBackendBase):
             if self.api_base:
                 agent_kwargs["base_url"] = self.api_base
 
+            if self.on_tool_confirmation:
+                agent_kwargs["hooks"] = _confirmation_hooks(self.on_tool_confirmation)
+
             self._inner_agent = Agent(**agent_kwargs)
             self.agent_id = self.agent_id or f"agent_{uuid.uuid4().hex[:12]}"
             self.environment_id = self.environment_id or f"env_{uuid.uuid4().hex[:12]}"
@@ -941,6 +1037,8 @@ class LocalManagedAgent(ManagedBackendBase):
                 self._cfg["tools"] = value
             elif key == "name":
                 self._cfg["name"] = value
+            elif key == "on_tool_confirmation":
+                self.on_tool_confirmation = value
             else:
                 self._cfg[key] = value
 

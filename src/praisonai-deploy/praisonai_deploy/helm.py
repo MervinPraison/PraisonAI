@@ -1,5 +1,5 @@
 """
-Thin Helm CLI wrapper for repo-infra charts under package infra/ trees.
+Thin Helm CLI wrapper for the charts under the packages' infra/ folders.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def helm_upgrade_install(
     install: bool = True,
     extra_set: Optional[list[str]] = None,
 ) -> DeployResult:
-    """Run helm upgrade --install for a repo-infra chart."""
+    """Run helm upgrade --install for a shipped chart."""
     try:
         path = resolve_chart_dir(chart, chart_dir)
         cmd = [

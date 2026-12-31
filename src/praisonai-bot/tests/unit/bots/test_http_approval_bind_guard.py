@@ -41,6 +41,14 @@ def test_keyless_public_bind_refuses(sites):
     assert sites == []
 
 
+@pytest.mark.parametrize("value", ["", "${UNSET_LIST}"])
+def test_public_bind_needs_a_list_that_names_somebody(sites, monkeypatch, value):
+    monkeypatch.setenv("HTTP_APPROVERS", value)
+    with pytest.raises(ValueError, match="allowed_approvers"):
+        asyncio.run(HTTPApproval(host="0.0.0.0")._ensure_server())
+    assert sites == []
+
+
 def test_loopback_default_starts(sites):
     with pytest.raises(_Bound):
         asyncio.run(HTTPApproval()._ensure_server())

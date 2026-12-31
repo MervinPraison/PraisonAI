@@ -3,6 +3,7 @@
  * Integrates with Memory, KnowledgeBase, and Vector stores
  */
 
+import type { ExtractedFact } from './facts';
 import { Memory, MemoryEntry, MemoryConfig, EmbeddingProvider } from './memory';
 
 export interface AutoMemoryPolicy {
@@ -90,7 +91,7 @@ export class AutoMemory {
 
   constructor(config: AutoMemoryConfig = {}) {
     this.memory = new Memory(config);
-    this.policies = (config.policies || DEFAULT_POLICIES).sort((a, b) => 
+    this.policies = [...(config.policies || DEFAULT_POLICIES)].sort((a, b) => 
       (b.priority || 0) - (a.priority || 0)
     );
     this.summaryThreshold = config.summaryThreshold ?? 50;
@@ -166,6 +167,19 @@ export class AutoMemory {
   }
 
   /**
+   * Save the facts the user states in a message ("My name is John", "I prefer
+   * Python"), each as its own entry, whatever the policies say. No model call.
+   * Python parity: AutoMemory.process_interaction. To do this on every turn of
+   * an agent, use `new Agent({ memory: { autoMemory: true } })`.
+   *
+   * @param store - false: only return the facts
+   */
+  async processInteraction(userMessage: string, _assistantResponse?: string, store: boolean = true): Promise<ExtractedFact[]> {
+    const { extractFacts, rememberFacts } = await import('./facts');
+    return store ? rememberFacts(this.memory, userMessage) : extractFacts(userMessage, 0.6);
+  }
+
+  /**
    * Get a memory entry by ID
    */
   get(id: string): MemoryEntry | undefined {
@@ -211,8 +225,11 @@ export class AutoMemory {
 
     // Also search knowledge base if available
     if (this.knowledgeBase) {
-      const kbResults = await this.knowledgeBase.search(query, limit);
-      // Knowledge base results are returned separately as they may not have IDs
+      for (const { content, score } of await this.knowledgeBase.search(query, limit)) {
+        if (memoryResults.some(({ entry }) => entry.content === content)) continue;
+        // It has no id or time of its own
+        memoryResults.push({ entry: { id: '', content, role: 'system', timestamp: 0, metadata: { source: 'knowledge' } }, score });
+      }
     }
 
     return memoryResults

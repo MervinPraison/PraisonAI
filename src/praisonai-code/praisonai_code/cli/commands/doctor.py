@@ -26,6 +26,13 @@ def doctor_main(
     timeout: Optional[float] = typer.Option(
         None, "--timeout", help="Per-check timeout in seconds for the full report or --quick (default: 10)"
     ),
+    only: Optional[str] = typer.Option(None, "--only", help="Only run these check IDs (comma-separated)"),
+    skip: Optional[str] = typer.Option(None, "--skip", help="Skip these check IDs (comma-separated)"),
+    list_checks: bool = typer.Option(False, "--list-checks", help="List the check IDs"),
+    output_format: Optional[str] = typer.Option(None, "--format", help="Output format: text or json"),
+    output_file: Optional[str] = typer.Option(None, "--output", "-o", help="Write the report to a file"),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="Minimal output"),
+    no_color: bool = typer.Option(False, "--no-color", help="Disable colors"),
 ):
     """Run a full setup report when no subcommand is given.
 
@@ -36,6 +43,16 @@ def doctor_main(
     if ctx.invoked_subcommand is not None:
         if timeout is not None:
             raise typer.BadParameter("use with the full report or --quick", param_hint="--timeout")
+        if quick:
+            raise typer.BadParameter("cannot be used with a subcommand", param_hint="--quick")
+        for name, value in (
+            ("--only", only), ("--skip", skip), ("--output", output_file), ("--format", output_format),
+            ("--live", live or None), ("--deep", deep or None), ("--strict", strict or None),
+            ("--json", json_output or None), ("--list-checks", list_checks or None), ("--quiet", quiet or None),
+            ("--no-color", no_color or None),
+        ):
+            if value is not None:
+                raise typer.BadParameter("write it after the name of the subcommand", param_hint=name)
         return
 
     args: list = []
@@ -53,6 +70,12 @@ def doctor_main(
         if not isfinite(timeout) or timeout <= 0:
             raise typer.BadParameter("must be a positive finite number", param_hint="--timeout")
         args.extend(["--timeout", str(timeout)])
+    for name, value in (("--only", only), ("--skip", skip), ("--output", output_file), ("--format", output_format)):
+        if value is not None:
+            args.extend([name, value])
+    for name, value in (("--list-checks", list_checks), ("--quiet", quiet), ("--no-color", no_color)):
+        if value:
+            args.append(name)
     raise typer.Exit(_run_doctor(args))
 
 
@@ -75,138 +98,44 @@ def _run_doctor(args: list) -> int:
         return 1
 
 
-@app.command("env")
-def doctor_env(
-    deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Check environment variables."""
-    args = ["env"]
-    if deep:
-        args.append("--deep")
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
+# name: (arguments of DoctorHandler, help). The handler parses the options.
+_CHECKS = {
+    "env": (["env"], "Check environment variables."),
+    "config": (["config"], "Validate configuration files."),
+    "tools": (["tools"], "Check tool availability and dependencies."),
+    "bots": (["bots"], "Check bot and gateway configuration."),
+    "db": (["db"], "Check database drivers and connectivity."),
+    "mcp": (["mcp"], "Check MCP server connectivity and health."),
+    "obs": (["obs"], "Check observability providers."),
+    "skills": (["skills"], "Check skills capabilities and requirements."),
+    "memory": (["memory"], "Check memory storage and sessions."),
+    "permissions": (["permissions"], "Check permissions of the folders in use."),
+    "network": (["network"], "Check network connectivity."),
+    "performance": (["performance"], "Check performance metrics."),
+    "packaging": (["packaging"], "Check packaging and entry points."),
+    "selftest": (["selftest"], "Run self-test."),
+    "ci": (["ci"], "Run all fast checks and print JSON, for build servers."),
+    "docker": (["--only", "docker_available"], "Check Docker installation."),
+    "llm-providers": (
+        ["--only", "openai_api_key,anthropic_api_key,google_api_key,model_env_vars,network_openai_base_url"],
+        "Check LLM providers configuration.",
+    ),
+    "memory-store": (["memory"], "Same as 'memory'."),
+    "metadata-store": (["db"], "Same as 'db'."),
+}
 
 
-@app.command("docker")
-def doctor_docker(
-    deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Check Docker installation and configuration."""
-    args = ["docker"]
-    if deep:
-        args.append("--deep")
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
+def _run_check(ctx: typer.Context) -> None:
+    raise typer.Exit(_run_doctor([*_CHECKS[ctx.info_name][0], *ctx.args]))
 
 
-@app.command("llm-providers")
-def doctor_llm_providers(
-    deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Check LLM providers configuration."""
-    args = ["llm-providers"]
-    if deep:
-        args.append("--deep")
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
-
-
-@app.command("memory-store")
-def doctor_memory_store(
-    deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Check memory store backends."""
-    args = ["memory-store"]
-    if deep:
-        args.append("--deep")
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
-
-
-@app.command("metadata-store")
-def doctor_metadata_store(
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Check metadata store configuration."""
-    args = ["metadata-store"]
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
-
-
-@app.command("mcp")
-def doctor_mcp(
-    deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Check MCP server connectivity and health."""
-    args = ["mcp"]
-    if deep:
-        args.append("--deep")
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
-
-
-@app.command("network")
-def doctor_network(
-    deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Check network connectivity."""
-    args = ["network"]
-    if deep:
-        args.append("--deep")
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
-
-
-@app.command("packaging")
-def doctor_packaging(
-    deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Check packaging and entry point configuration (Windows daemon compatibility)."""
-    args = ["packaging"]
-    if deep:
-        args.append("--deep")
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
-
-
-@app.command("performance")
-def doctor_performance(
-    deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Check performance metrics."""
-    args = ["performance"]
-    if deep:
-        args.append("--deep")
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
-
-
-@app.command("selftest")
-def doctor_selftest(
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-):
-    """Run self-test."""
-    args = ["selftest"]
-    if json_output:
-        args.append("--json")
-    raise typer.Exit(_run_doctor(args))
+for _name, (_, _help) in _CHECKS.items():
+    # The handler prints the help too, because it knows the options.
+    app.command(
+        _name,
+        help=_help,
+        context_settings={"allow_extra_args": True, "ignore_unknown_options": True, "help_option_names": []},
+    )(_run_check)
 
 
 @app.command("cleanup")
@@ -288,23 +217,6 @@ def doctor_cleanup(
     raise typer.Exit(0 if removed == len(stale_dirs) else 1)
 
 
-@app.command("skills")
-def doctor_skills(
-    deep: bool = typer.Option(False, "--deep", help="Enable deeper probes"),
-    json_output: bool = typer.Option(False, "--json", help="Output JSON"),
-    show_requirements: bool = typer.Option(False, "--requirements", help="Show detailed requirements"),
-):
-    """Check skills capabilities and requirements."""
-    args = ["skills"]
-    if deep:
-        args.append("--deep")
-    if json_output:
-        args.append("--json")
-    if show_requirements:
-        args.append("--requirements")
-    raise typer.Exit(_run_doctor(args))
-
-
 @app.command("runtime")
 def doctor_runtime(
     team: str = typer.Option(None, "--team", help="Team YAML file to validate"),
@@ -348,7 +260,8 @@ def doctor_fix(
     Use --execute to apply fixes (a .bak backup is created unless --no-backup).
 
     Scope (phase 1):
-      • Migrate deprecated cli_backend YAML configuration
+      • Remove the notes that earlier versions wrote next to cli_backend
+        (migration_info and _migration_note); cli_backend itself stays
 
     Examples:
         praisonai doctor fix             # Dry-run: list proposed changes

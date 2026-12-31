@@ -124,7 +124,7 @@ def handle_workflow_command(self, action: str, action_args: list, variables: dic
                 goal="Execute workflow steps",
                 llm=workflow_llm,
                 tools=workflow_tools,
-                verbose=1 if workflow_verbose else 0
+                output="verbose" if workflow_verbose else None
             )
             
             print(f"[bold cyan]Running workflow: {workflow_name}[/bold cyan]")
@@ -294,7 +294,7 @@ def handle_workflow_command(self, action: str, action_args: list, variables: dic
             print("\n[bold]Options (uses global flags):[/bold]")
             print("  --workflow-var key=value                 - Set workflow variable (can be repeated)")
             print("  --var key=value                          - Set variable for YAML workflows")
-            print("  --llm <model>                            - LLM model (e.g., openai/gpt-4o-mini)")
+            print("  --llm <model>                            - LLM model (e.g., openai/gpt-6-luna)")
             print("  --tools <tools>                          - Tools (comma-separated, e.g., tavily)")
             print("  --planning                               - Enable planning mode")
             print("  --memory                                 - Enable memory")
@@ -318,6 +318,24 @@ def handle_workflow_command(self, action: str, action_args: list, variables: dic
         return 1
 
     return 0
+
+def _load_raw_yaml(yaml_file: str) -> dict:
+    from praisonaiagents.utils.text_file import open_text
+
+    with open_text(yaml_file) as f:
+        data = yaml.safe_load(f)
+    return data if isinstance(data, dict) else {}
+
+def _no_steps_error(yaml_file: str, raw: dict) -> str:
+    """Say why the file has no step to run, and what to do."""
+    nested = raw.get("workflow")
+    if isinstance(nested, dict) and nested.get("steps"):
+        hint = "Move `steps:` and `agents:` out of `workflow:` to the top level of the file."
+    elif (raw.get("agents") or raw.get("roles")) and raw.get("type") not in ("job", "hybrid"):
+        hint = f"Add `steps:`, or run the agents without steps: praisonai {yaml_file}"
+    else:
+        hint = "Add `steps:` to the file."
+    return f"[red]ERROR: {yaml_file} has no steps to run. {hint}[/red]"
 
 def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict = None, args=None):
     """
@@ -346,6 +364,12 @@ def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict 
         from rich.console import Console
         import uuid
         
+        raw = _load_raw_yaml(yaml_file)
+        is_job = raw.get("type") in ("job", "hybrid")
+        if is_job and not raw.get("steps"):
+            print(_no_steps_error(yaml_file, raw))
+            return 1
+
         console = Console()
         manager = WorkflowManager()
         
@@ -391,6 +415,14 @@ def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict 
                 import logging
                 logging.warning(f"Failed to initialize trace writer: {e}")
         
+        if is_job:
+            # Shell, Python and action steps have their own executor.
+            from ..features.workflow import WorkflowHandler
+            outcome = WorkflowHandler().action_run(action_args)
+            ok = bool(outcome and outcome.get("ok"))
+            _finish_replay(failed=not ok)
+            return 0 if ok else 1
+
         print(f"[bold cyan]Running YAML workflow: {yaml_file}[/bold cyan]")
         if parsed_vars:
             print(f"[cyan]Variables: {parsed_vars}[/cyan]")
@@ -428,6 +460,12 @@ def _run_yaml_workflow(self, yaml_file: str, action_args: list, variables: dict 
         
         # Load and execute the YAML workflow with tool registry
         workflow = manager.load_yaml(yaml_file, tool_registry=tool_registry)
+        if not workflow.steps:
+            _finish_replay(failed=True)
+            print(_no_steps_error(yaml_file, raw))
+            return 1
+        from praisonai._approval_spec import apply_workflow_approvals, cli_approval
+        apply_workflow_approvals(workflow, cli_approval(vars(args) if args else {}))
 
         validate_workflow_framework = _fw_workflow_module().validate_workflow_framework
         validate_workflow_framework(
@@ -551,7 +589,6 @@ def _validate_yaml_workflow(self, yaml_file: str):
         from rich import print
         from rich.table import Table
         from rich.console import Console
-        import yaml
         
         console = Console()
         
@@ -561,15 +598,24 @@ def _validate_yaml_workflow(self, yaml_file: str):
         
         print(f"[cyan]Validating: {yaml_file}[/cyan]")
         
-        # Load raw YAML to check for non-canonical names
-        with open(yaml_file, 'r') as f:
-            raw_data = yaml.safe_load(f)
-        
+        raw_data = _load_raw_yaml(yaml_file)
+        if raw_data.get("type") in ("job", "hybrid"):
+            from ..features.workflow import WorkflowHandler
+
+            if not raw_data.get("steps"):
+                print(_no_steps_error(yaml_file, raw_data))
+                return 1
+            WorkflowHandler()._validate_job_workflow(raw_data, yaml_file)
+            return 0
+
         # Check for non-canonical names and suggest canonical ones
         suggestions = self._get_canonical_suggestions(raw_data)
         
         parser = YAMLWorkflowParser()
         workflow = parser.parse_file(yaml_file)
+        if not workflow.steps:
+            print(_no_steps_error(yaml_file, raw_data))
+            return 1
 
         validate_workflow_framework = _fw_workflow_module().validate_workflow_framework
         validate_workflow_framework(

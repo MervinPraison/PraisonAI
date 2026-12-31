@@ -4,6 +4,7 @@
  */
 
 import { GitManager, createGitManager, DiffViewer, createDiffViewer } from '../features/git-integration';
+import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 
 export async function execute(args: string[], options: Record<string, unknown>): Promise<void> {
@@ -37,8 +38,7 @@ async function handleStatus(cwd: string, isJson: boolean): Promise<void> {
   const git = createGitManager({ cwd, safe: true });
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const status = await git.getStatus();
@@ -55,8 +55,7 @@ async function handleDiff(options: Record<string, unknown>, cwd: string, isJson:
   const staged = Boolean(options.staged);
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const diff = await git.getDiff(staged);
@@ -83,8 +82,7 @@ async function handleLog(options: Record<string, unknown>, cwd: string, isJson: 
   const limit = (options.limit as number) || 10;
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const commits = await git.getLog(limit);
@@ -104,8 +102,7 @@ async function handleBranches(cwd: string, isJson: boolean): Promise<void> {
   const git = createGitManager({ cwd, safe: true });
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const branches = await git.getBranches();
@@ -125,8 +122,7 @@ async function handleStash(args: string[], cwd: string, isJson: boolean): Promis
   const git = createGitManager({ cwd, safe: true });
 
   if (!await git.isRepo()) {
-    console.error('Error: Not a git repository');
-    process.exit(1);
+    fail('Not a git repository', isJson);
   }
 
   const stashes = await git.getStashList();

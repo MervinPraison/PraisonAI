@@ -36,7 +36,7 @@ def main():
         "llm": {
             "provider": "openai",
             "config": {
-                "model": "gpt-4o-mini"
+                "model": "gpt-5.4-mini"  # mem0 1.x sends max_tokens, which gpt-6-luna refuses
             }
         },
         "embedder": {

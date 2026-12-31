@@ -12,7 +12,7 @@ import {
   transcribe,
   SPEECH_MODELS,
   TRANSCRIPTION_MODELS,
-} from '../../../src/praisonai-ts/src';
+} from 'praisonai';
 
 async function main() {
   console.log('=== Speech & Transcription Example ===\n');
@@ -20,12 +20,12 @@ async function main() {
   // Show available models
   console.log('1. Available Speech Models:');
   Object.entries(SPEECH_MODELS).forEach(([key, value]) => {
-    console.log(`   ${key}: ${value}`);
+    console.log(`   ${key}: ${Object.values(value).join(', ')}`);
   });
 
   console.log('\n2. Available Transcription Models:');
   Object.entries(TRANSCRIPTION_MODELS).forEach(([key, value]) => {
-    console.log(`   ${key}: ${value}`);
+    console.log(`   ${key}: ${Object.values(value).join(', ')}`);
   });
 
   // Example: Generate speech (requires API key)
@@ -34,7 +34,7 @@ async function main() {
 // Generate speech from text
 const result = await generateSpeech({
   text: 'Hello, this is a test of speech synthesis.',
-  model: 'openai/tts-1',
+  model: 'openai/gpt-audio-1.5',
   voice: 'alloy',
 });
 
@@ -70,7 +70,7 @@ if (result.segments) {
     try {
       const result = await generateSpeech({
         text: 'Hello from PraisonAI!',
-        model: 'openai/tts-1',
+        model: 'openai/gpt-audio-1.5',
         voice: 'alloy',
       });
       console.log(`   ✅ Generated ${result.audio.length} bytes of audio`);

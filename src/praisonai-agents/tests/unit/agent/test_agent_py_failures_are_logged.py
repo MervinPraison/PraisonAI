@@ -3,14 +3,13 @@ is unchanged. Two blocks stay silent: one in __init__ (inside the LLM-selection
 code that T-05 moves next) and _cleanup_server_registrations' fallback for a
 failed log call, which runs from finalizers (_release_approval_scope).
 """
-import ast
 import logging
-from pathlib import Path
 
 import pytest
 
 import praisonaiagents.agent.agent as agent_mod
 from praisonaiagents import Agent
+from tests.source_scan import silent_handlers
 
 
 @pytest.fixture
@@ -24,13 +23,7 @@ def _records(caplog, text):
 
 
 def test_only_known_silent_handlers_remain():
-    tree = ast.parse(Path(agent_mod.__file__).read_text(encoding="utf-8"))
-    funcs = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-    silent = []
-    for n in ast.walk(tree):
-        if (isinstance(n, ast.ExceptHandler) and len(n.body) == 1 and isinstance(n.body[0], ast.Pass)
-                and (n.type is None or getattr(n.type, "id", None) in ("Exception", "BaseException"))):
-            silent.append([f.name for f in funcs if f.lineno <= n.lineno <= f.end_lineno][-1])
+    silent = [function for _, function, _ in silent_handlers("agent/agent.py")]
     # __init__'s block moves out with T-05 step 2c (and is converted there), so
     # allow it to be gone; nothing beyond these two may be silent.
     assert set(silent) <= {"__init__", "_cleanup_server_registrations"}

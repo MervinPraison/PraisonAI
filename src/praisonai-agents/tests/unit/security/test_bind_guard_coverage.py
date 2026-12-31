@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.source_scan import names_text, parse
+
 SRC = Path(__file__).resolve().parents[4]
 PACKAGES = [
     "praisonai-agents/praisonaiagents",
@@ -67,7 +69,13 @@ def _binds_loopback_literal(call):
 
 def server_sites(path: Path):
     """(lineno, call name) for each socket-opening call not bound to a loopback literal."""
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    text = path.read_text(encoding="utf-8")
+    # Parsed even when no name matches: this is the scan that fails on a file
+    # with a syntax error, in any package.
+    tree = parse(text, filename=str(path))
+    text = names_text(text)
+    if not any(all(part in text for part in call.split(".")) for call in SERVER_CALLS):
+        return
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             name = _dotted(node.func)

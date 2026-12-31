@@ -27,6 +27,7 @@ Sources:
 
 import logging
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from ._litellm_loader import get_litellm as _get_litellm
 
@@ -287,6 +288,13 @@ def supports_streaming_with_tools(model_name: str) -> bool:
 GEMINI_INTERNAL_TOOLS = {'googleSearch', 'urlContext', 'codeExecution'}
 
 
+def is_openai_hosted_url(url: str) -> bool:
+    """True for OpenAI's and Azure's own hosts, where hosted tools such as web search exist."""
+    host = urlsplit(str(url or "")).hostname
+    return bool(host) and f".{host}".endswith(
+        (".api.openai.com", ".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com"))
+
+
 @lru_cache(maxsize=256)
 def supports_web_search(model_name: str) -> bool:
     """
@@ -531,6 +539,32 @@ def is_gpt6_luna_model(model_name: str) -> bool:
     return model == "gpt-6-luna" or model.startswith("gpt-6-luna-")
 
 
+@lru_cache(maxsize=None)
+def _warn_luna_sampling(model_name: str) -> None:
+    """Say once per model that a chosen reasoning effort leaves the sampling options out."""
+    logger.warning(
+        "%s takes temperature and top_p only with reasoning effort 'none'; "
+        "they are left out because another effort is set.", model_name
+    )
+
+
+def luna_responses_sampling(params: dict) -> tuple:
+    """Sampling options that a Responses request for GPT-6 Luna keeps.
+
+    Luna takes them only with its reasoning off. A chosen temperature or top_p
+    turns it off in ``params``, as on Chat Completions, unless an effort is set.
+    """
+    names = ("temperature", "top_p")
+    model = params.get("model") or ""
+    if not is_gpt6_luna_model(model) or all(params.get(name) in (None, 1.0) for name in names):
+        return ()
+    reasoning = params.setdefault("reasoning", {"effort": "none"})
+    if isinstance(reasoning, dict) and reasoning.get("effort") == "none":
+        return names
+    _warn_luna_sampling(model)
+    return ()
+
+
 def is_gpt6_model(model_name: str) -> bool:
     """Check if a model belongs to the GPT-6 family (with or without provider prefix).
 
@@ -590,7 +624,11 @@ def is_reasoning_model(model_name: str) -> bool:
     if model.startswith(('o1', 'o3', 'o4', 'gpt-5', 'gpt-6')):
         return True
     if model.startswith(('gpt-4', 'gpt-3.5')):
-        return False  # none reason; importing litellm to confirm it takes seconds
+        # None reason; importing litellm to confirm it takes seconds. That import
+        # also loaded the project's .env before the first request.
+        from ..config.project_env import load_env_beside_litellm
+        load_env_beside_litellm()
+        return False
 
     try:
         litellm = _get_litellm()
@@ -607,6 +645,37 @@ def is_reasoning_model(model_name: str) -> bool:
 _SAMPLING_STRICT_REASONING_PROVIDERS = frozenset(
     {"openai", "azure", "azure_ai", "text-completion-openai", "xai"}
 )
+
+
+def litellm_provider(model_name: str):
+    """The provider LiteLLM sends ``model_name`` to, or ``None`` for a name it does not know."""
+    try:
+        from .._logging import configure_litellm
+        configure_litellm()  # else it prints a hint for each unknown name
+        return _get_litellm().get_llm_provider(model=model_name)[1]
+    except Exception:  # an unknown name, or no LiteLLM
+        return None
+
+
+@lru_cache(maxsize=256)
+def cannot_read_images(model_name: str) -> bool:
+    """True only for a model that is known to read no images, such as o3-mini.
+
+    ``supports_vision()`` is also False for a model that LiteLLM does not know.
+    The names come first: the built-in OpenAI client should not load LiteLLM.
+    """
+    if not model_name:
+        return False
+    if any(p in _base_model_name(model_name) for p in ("o1-mini", "o1-preview", "o3-mini")):
+        return True
+    if _fallback_supports_vision(model_name):
+        return False
+    try:
+        from .._logging import configure_litellm
+        configure_litellm()  # else it prints a hint for each unknown name
+        return _get_litellm().get_model_info(model=model_name).get("supports_vision") is False
+    except Exception:  # an unknown name, or no LiteLLM
+        return False
 
 
 @lru_cache(maxsize=256)

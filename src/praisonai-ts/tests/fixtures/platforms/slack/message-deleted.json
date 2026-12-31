@@ -1,0 +1,43 @@
+{
+  "$source": [
+    "https://docs.slack.dev/reference/events/message/message_deleted",
+    "https://docs.slack.dev/apis/events-api/#callback-field"
+  ],
+  "token": "made-up-verification-token",
+  "team_id": "T123ABC456",
+  "context_team_id": "T123ABC456",
+  "context_enterprise_id": null,
+  "api_app_id": "A123ABC456",
+  "event": {
+    "type": "message",
+    "subtype": "message_deleted",
+    "previous_message": {
+      "type": "message",
+      "user": "U123ABC456",
+      "client_msg_id": "00000000-0000-4000-8000-000000000006",
+      "text": "Hello world",
+      "team": "T123ABC456",
+      "ts": "1766700006.000005"
+    },
+    "channel": "D024BE91L",
+    "hidden": true,
+    "deleted_ts": "1766700006.000005",
+    "event_ts": "1766700017.000002",
+    "ts": "1766700017.000002",
+    "channel_type": "im"
+  },
+  "type": "event_callback",
+  "event_id": "Ev123ABC007",
+  "event_time": 1766700007,
+  "authorizations": [
+    {
+      "enterprise_id": null,
+      "team_id": "T123ABC456",
+      "user_id": "U0LAN0Z89",
+      "is_bot": true,
+      "is_enterprise_install": false
+    }
+  ],
+  "is_ext_shared_channel": false,
+  "event_context": "EC123ABC007"
+}

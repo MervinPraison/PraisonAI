@@ -281,7 +281,7 @@ describe('ToolConfig parity', () => {
       const t = tool({ name: 'pay', execute: async (p: { amount: number }) => `paid ${p.amount}`, approval: 'high' });
       expect(await t.execute({ amount: 10 })).toBe('paid 10');
       await expect(t.execute({ amount: 500 })).rejects.toBeInstanceOf(ToolApprovalDeniedError);
-      expect(handler).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'pay', input: { amount: 10 } }));
+      expect(handler).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'pay', input: { amount: 10 } }), expect.anything());
     });
 
     it('does not consult the ApprovalManager for tools without approval', async () => {

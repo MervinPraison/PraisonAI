@@ -291,3 +291,29 @@ def test_loop_and_repeat_steps_keep_their_retry_budget(monkeypatch, step):
 def test_a_nested_step_keeps_its_own_retry_budget():
     workflow = _parse("  - {loop: {over: items}, step: {agent: worker, max_retries: 1}, max_retries: 5}\n")
     assert workflow.steps[0].step.max_retries == 1
+
+
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_no_placeholder_is_sent_after_a_failed_step(monkeypatch, async_mode):
+    calls = _second_call_fails(monkeypatch)
+    _run(_parse("  - agent: worker\n"
+                "  - {agent: worker, name: bad, action: go, on_error: continue}\n"
+                "  - agent: worker\n"), async_mode)
+    assert calls[2] == "There is no output from an earlier step."
+
+
+def test_a_failed_parallel_branch_reads_as_empty(monkeypatch):
+    prompts = []
+
+    def reply(self, prompt, **kwargs):
+        prompts.append(prompt)
+        return None if prompt == "fail" else "fine"
+
+    monkeypatch.setattr(Agent, "chat", reply)
+    result = _run(_parse(
+        "  - parallel:\n"
+        "      - {agent: worker, name: a, action: ok}\n"
+        "      - {agent: worker, name: b, action: fail}\n"
+        "  - {agent: worker, action: 'A [{{a_output}}] B [{{b_output}}] {{previous_output}}'}\n"))
+    assert prompts[-1] == "A [fine] B [] fine"
+    assert result["steps"][1]["step"] == "b"

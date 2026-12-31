@@ -61,6 +61,11 @@ def build_chat_request(cfg: dict, messages: list[dict],
     }
     if json_mode:
         body["response_format"] = {"type": "json_object"}
+    # gpt-6-luna reasons by default and the limit above pays for it, which can leave
+    # an empty answer, so it is off unless configured. Not sent to Azure: older api-versions may refuse the field.
+    if (not cfg.get("azure")
+            and str(cfg["deployment"]).rsplit("/", 1)[-1].lower().startswith("gpt-6-luna")):
+        body["reasoning_effort"] = cfg.get("reasoning_effort", "none")
     headers = {"Content-Type": "application/json"}
     if cfg.get("azure"):
         headers["api-key"] = cfg["api_key"]

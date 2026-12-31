@@ -25,6 +25,7 @@ logger = get_logger(__name__)
 
 _bound: "ContextVar[Any]" = ContextVar("praisonai_model_middleware", default=None)  # (llm, middleware)
 _depth: "ContextVar[int]" = ContextVar("praisonai_model_hook_depth", default=0)
+_helper_counter: "ContextVar[Any]" = ContextVar("praisonai_helper_usage", default=None)  # count(reply, model)
 _REQUEST = "_middleware_request"
 
 
@@ -42,10 +43,33 @@ def bind(llm, middleware):
         _bound.reset(token)
 
 
+@contextmanager
+def count_helpers(counter):
+    """Report each paid reply of a helper that ``adopt`` binds in this block to ``counter(reply, model)``."""
+    token = _helper_counter.set(counter)
+    try:
+        yield
+    finally:
+        _helper_counter.reset(token)
+
+
+@contextmanager
 def adopt(llm, owner=None):
-    """Bind ``llm`` to the middleware bound to ``owner``, if any."""
+    """Bind ``llm`` to the middleware bound to ``owner``, if any; without an owner, also to the usage counter."""
     middleware = _for(owner)
-    return bind(llm, middleware and middleware.for_helper(getattr(llm, "model", None)))
+    counter = _helper_counter.get() if owner is None and hasattr(llm, "_track_token_usage") else None
+    with bind(llm, middleware and middleware.for_helper(getattr(llm, "model", None))) as bound:
+        if counter is None:
+            yield bound
+            return
+        from .llm import _usage_sink
+        # ``asked``: a panel names the reference that wrote the reply, so it is priced as that model.
+        token = _usage_sink.set((llm, lambda reply, model=None, asked=llm: counter(
+            reply, getattr(asked, "model", None) or model)))
+        try:
+            yield bound
+        finally:
+            _usage_sink.reset(token)
 
 
 def send(request, **params):
@@ -184,6 +208,7 @@ class ModelMiddleware:
 
     helper = False
     caller = None
+    context = None  # of the last request prepared, for a reply that is only observed
 
     def __init__(self, agent, manager, *, live=False, model=None, unused=None):
         self.agent, self.manager, self.live = agent, manager, live
@@ -228,15 +253,19 @@ class ModelMiddleware:
                     else m for m in request.messages]
         return {**params, "messages": messages, **changed}
 
-    def _reply(self, raw, shape):
+    def _reply(self, raw, shape, context):
         from ..hooks import ModelResponse
         text = shape.read(raw)
-        return ModelResponse(content=text, model=self.model, extra={"raw": raw, "_text": text})
+        return ModelResponse(content=text, model=self.model, context=context, extra={"raw": raw, "_text": text})
 
     def prepare(self, params):
         """The request as ``before_model`` leaves it."""
         with _hooks(self.failures):
-            return self._sent(params, self.manager.run_before_model(self._request(params)))
+            request = self._request(params)
+            context = request.context  # a hook may change the request itself
+            sent = self.manager.run_before_model(request)
+            self.context = sent.context or context
+            return self._sent(params, sent)
 
     def _settle(self, response, last, shape):
         """The provider-shaped reply for what the hooks returned; ``last`` is the last real one."""
@@ -268,7 +297,7 @@ class ModelMiddleware:
         spends the budget.
         """
         last = failed = failed_after = None
-        reported = []
+        context, reported = None, []
         unused = unused or self.unused
 
         def drop_last():
@@ -290,7 +319,7 @@ class ModelMiddleware:
             except BaseException as error:
                 failed = error
                 raise
-            last, failed = self._reply(raw, shape), None
+            last, failed = self._reply(raw, shape, request.context or context), None
             return last
 
         def after(response):
@@ -302,7 +331,9 @@ class ModelMiddleware:
                 raise
         try:
             with bind(None, None):  # a hook's own requests do not pass through hooks
-                response = self.manager.execute_model_call(self._request(params), call, after)
+                first = self._request(params)
+                context = first.context
+                response = self.manager.execute_model_call(first, call, after)
             if failed_after is not None:  # a wrapper may not answer in its place
                 raise failed_after
         except Exception as error:
@@ -347,7 +378,7 @@ class ModelMiddleware:
 
     def observe(self, raw, shape=_Chat, unused=None):
         """Show ``after_model`` a reply the caller already has."""
-        reply, unused = self._reply(raw, shape), unused or self.unused
+        reply, unused = self._reply(raw, shape, self.context), unused or self.unused
         try:
             with _hooks(self.failures):
                 response = self.manager.run_after_model(reply)

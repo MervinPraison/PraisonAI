@@ -59,7 +59,7 @@ def test_update_and_disable_channel(config):
 
 
 def test_invalid_update_is_not_persisted(config):
-    result = _run("update", "telegram", "--config", str(config), "--set", "allowed_users=[1, 2]")
+    result = _run("update", "telegram", "--config", str(config), "--set", "webhook_port=abc")
     assert result.exit_code == 1
     assert _load(config) == BASE
 

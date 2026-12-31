@@ -49,6 +49,54 @@ def rag_profiler(enabled: bool, profile_out: Optional[Path], profile_top: int = 
         yield profile_data
 
 
+def _index_sources(console, knowledge, sources: List[str], collection: str, scope: dict) -> None:
+    """Add each source and print what was stored. Exits with 1 unless every source was stored in full."""
+    from rich.markup import escape
+    from rich.progress import Progress, SpinnerColumn, TextColumn
+
+    failed = []
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        console=console,
+        transient=True,
+    ) as progress:
+        for source in sources:
+            task = progress.add_task(f"Indexing {source}...", total=None)
+            try:
+                result = knowledge.add(source, **scope)
+                count = len(result.get("results", [])) if isinstance(result, dict) else 0
+                if count:
+                    if result.get("failed_chunks") or result.get("errors"):
+                        failed.append(source)
+                        console.print(
+                            f"[yellow]![/yellow] Indexed {count} chunks from {source}, "
+                            "but some files or chunks failed"
+                        )
+                    else:
+                        console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
+                else:
+                    # Zero chunks is not success. Knowledge swallows per-file
+                    # failures, so this is the only place a user can be told
+                    # nothing was actually stored.
+                    failed.append(source)
+                    console.print(
+                        f"[yellow]![/yellow] Indexed nothing from {source} "
+                        "(no supported files, or every file failed)"
+                    )
+            except Exception as e:
+                failed.append(source)
+                console.print(f"[red]✗[/red] Failed to index {source}: {escape(str(e))}")
+            progress.remove_task(task)
+
+    if failed:
+        console.print(
+            f"\n[bold red]Indexing finished with {len(failed)} "
+            f"failed source(s)[/bold red] Collection: {collection}"
+        )
+        raise typer.Exit(1)
+
+
 @app.command("index")
 def rag_index(
     sources: List[str] = typer.Argument(..., help="Source files, directories, or URLs to index"),
@@ -77,7 +125,6 @@ def rag_index(
         praisonai rag index ./docs --profile --profile-out ./profile.json
     """
     from rich.console import Console
-    from rich.progress import Progress, SpinnerColumn, TextColumn
     
     console = Console()
     
@@ -116,49 +163,7 @@ def rag_index(
 
             # Initialize Knowledge
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
-            failed = []
-            
-            # Index sources
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                console=console,
-                transient=True,
-            ) as progress:
-                for source in sources:
-                    task = progress.add_task(f"Indexing {source}...", total=None)
-                    try:
-                        result = knowledge.add(source, **scope)
-                        count = len(result.get("results", [])) if isinstance(result, dict) else 0
-                        if count:
-                            if result.get("failed_chunks") or result.get("errors"):
-                                failed.append(source)
-                                console.print(
-                                    f"[yellow]![/yellow] Indexed {count} chunks from {source}, "
-                                    "but some files or chunks failed"
-                                )
-                            else:
-                                console.print(f"[green]✓[/green] Indexed {source}: {count} chunks")
-                        else:
-                            # Zero chunks is not success. Knowledge swallows per-file
-                            # failures, so this is the only place a user can be told
-                            # nothing was actually stored.
-                            failed.append(source)
-                            console.print(
-                                f"[yellow]![/yellow] Indexed nothing from {source} "
-                                "(no supported files, or every file failed)"
-                            )
-                    except Exception as e:
-                        failed.append(source)
-                        console.print(f"[red]✗[/red] Failed to index {source}: {e}")
-                    progress.remove_task(task)
-            
-            if failed:
-                console.print(
-                    f"\n[bold red]Indexing finished with {len(failed)} "
-                    f"failed source(s)[/bold red] Collection: {collection}"
-                )
-                raise typer.Exit(1)
+            _index_sources(console, knowledge, sources, collection, scope)
             console.print(f"\n[bold green]Indexing complete![/bold green] Collection: {collection}")
             if profile_data:
                 profile_data["command"] = "rag index"
@@ -229,20 +234,11 @@ def rag_query(
                 }
             
             # Load config file if provided
-            file_config = {}
-            if config and config.exists():
-                import yaml
-                with open(config) as f:
-                    loaded_config = yaml.safe_load(f)
-                if isinstance(loaded_config, dict):
-                    file_config = loaded_config
-                    if "knowledge" in file_config:
-                        knowledge_config.update(file_config["knowledge"])
-            scope = {}
-            for key, flag in (("user_id", user_id), ("agent_id", agent_id), ("run_id", run_id)):
-                value = flag or file_config.get(key)
-                if value:
-                    scope[key] = str(value)
+            from praisonai_code.cli.commands.retrieval import _load_config, resolve_scope
+
+            file_config = _load_config(config)
+            knowledge_config.update(file_config.get("knowledge") or {})
+            scope = resolve_scope(file_config, user_id=user_id, agent_id=agent_id, run_id=run_id)
 
             # Initialize
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
@@ -310,6 +306,9 @@ def rag_chat(
     top_k: int = typer.Option(5, "--top-k", "-k", help="Number of results per query"),
     hybrid: bool = typer.Option(False, "--hybrid", help="Use hybrid retrieval (dense + BM25)"),
     rerank: bool = typer.Option(False, "--rerank", help="Enable reranking of results"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (use the same scope as index)"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
     config: Optional[Path] = typer.Option(None, "--config", "-f", help="Config file path"),
     stream: bool = typer.Option(True, "--stream/--no-stream", help="Stream responses"),
 ):
@@ -345,12 +344,11 @@ def rag_chat(
             }
         
         # Load config file if provided
-        if config and config.exists():
-            import yaml
-            with open(config) as f:
-                file_config = yaml.safe_load(f)
-                if "knowledge" in file_config:
-                    knowledge_config.update(file_config["knowledge"])
+        from praisonai_code.cli.commands.retrieval import _load_config, resolve_scope
+
+        file_config = _load_config(config)
+        knowledge_config.update(file_config.get("knowledge") or {})
+        scope = resolve_scope(file_config, user_id=user_id, agent_id=agent_id, run_id=run_id)
         
         # Initialize
         knowledge = Knowledge(config=knowledge_config)
@@ -385,15 +383,15 @@ def rag_chat(
                 if stream:
                     # Stream response
                     full_response = ""
-                    for chunk in rag.stream(question):
+                    for chunk in rag.stream(question, **scope):
                         console.print(chunk, end="")
                         full_response += chunk
                     console.print()  # Newline after streaming
                     
                     # Get citations separately
-                    citations = rag.get_citations(question)
+                    citations = rag.get_citations(question, **scope)
                 else:
-                    result = rag.query(question)
+                    result = rag.query(question, **scope)
                     console.print(Markdown(result.answer))
                     citations = result.citations
                 
@@ -423,6 +421,9 @@ def rag_eval(
     test_file: Path = typer.Argument(..., help="JSON file with test queries"),
     collection: str = typer.Option("default", "--collection", "-c", help="Collection to evaluate"),
     top_k: int = typer.Option(5, "--top-k", "-k", help="Number of results to retrieve"),
+    user_id: Optional[str] = typer.Option(None, "--user-id", "-u", help="User ID for scoping (use the same scope as index)"),
+    agent_id: Optional[str] = typer.Option(None, "--agent-id", "-a", help="Agent ID for scoping"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", "-r", help="Run ID for scoping"),
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="Output results to file"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
     profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
@@ -471,6 +472,10 @@ def rag_eval(
 "vector_store": _chroma_store_config(collection)
             }
             
+            from praisonai_code.cli.commands.retrieval import resolve_scope
+
+            scope = resolve_scope(user_id=user_id, agent_id=agent_id, run_id=run_id)
+
             # Initialize
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
             rag_config = RAGConfig(top_k=top_k, include_citations=True)
@@ -488,7 +493,7 @@ def rag_eval(
                 expected_doc = test.get("expected_doc", "")
                 expected_contains = test.get("expected_answer_contains", "")
                 
-                result = rag.query(query)
+                result = rag.query(query, **scope)
                 
                 # Check if expected doc is in citations
                 doc_found = any(
@@ -663,12 +668,11 @@ def _run_rag_server(
                 }
             
             # Load config file if provided
-            if config and config.exists():
-                import yaml
-                with open(config) as f:
-                    file_config = yaml.safe_load(f)
-                    if "knowledge" in file_config:
-                        knowledge_config.update(file_config["knowledge"])
+            from praisonai_code.cli.commands.retrieval import _load_config, resolve_scope
+
+            file_config = _load_config(config)
+            knowledge_config.update(file_config.get("knowledge") or {})
+            scope = resolve_scope(file_config)
             
             # Initialize
             knowledge = Knowledge(config=knowledge_config, verbose=verbose)
@@ -756,7 +760,7 @@ def _run_rag_server(
             @api.post("/rag/query", response_model=QueryResponse)
             def query_endpoint(request: QueryRequest):
                 try:
-                    result = rag_for(request).query(request.question)
+                    result = rag_for(request).query(request.question, **scope)
                     
                     return QueryResponse(
                         answer=result.answer,
@@ -784,12 +788,12 @@ def _run_rag_server(
                 def generate():
                     try:
                         pipeline = rag_for(request)
-                        for chunk in pipeline.stream(request.question):
+                        for chunk in pipeline.stream(request.question, **scope):
                             yield f"data: {json_lib.dumps({'content': chunk})}\n\n"
                         
                         # Send citations at the end
                         if request.include_citations:
-                            citations = pipeline.get_citations(request.question)
+                            citations = pipeline.get_citations(request.question, **scope)
                             yield f"data: {json_lib.dumps({'citations': [c.to_dict() for c in citations]})}\n\n"
                         
                         yield "data: [DONE]\n\n"
@@ -820,7 +824,7 @@ def _run_rag_server(
                         
                         # Use RAG if enabled
                         if request.rag:
-                            result = rag.query(question)
+                            result = rag.query(question, **scope)
                             answer = result.answer
                         else:
                             # Direct LLM call without RAG

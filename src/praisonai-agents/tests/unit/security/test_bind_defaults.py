@@ -14,6 +14,7 @@ import pytest
 
 import praisonaiagents
 from praisonaiagents.agent.launch_security import require_bind_token
+from tests.source_scan import names_text, parse
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 ALL_INTERFACES = {"0.0.0.0", "::", "::0", ""}
@@ -183,7 +184,11 @@ def _is_host_name(name: str) -> bool:
 
 
 def _all_interfaces_defaults(path: Path):
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    text = path.read_text(encoding="utf-8")
+    names = names_text(text).lower()
+    if not any(word in names for word in ("host", "bind", "listen", "address")):
+        return
+    tree = parse(text, filename=str(path))
     for node in ast.walk(tree):
         pairs = []
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

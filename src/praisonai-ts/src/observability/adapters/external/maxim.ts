@@ -1,14 +1,8 @@
-/**
- * Maxim Observability Adapter
- *
- * DELIVERY IS NOT IMPLEMENTED. This adapter records traces in memory and sends
- * nothing to Maxim. It therefore reports `isEnabled === false` and warns on
- * construction; see `./undelivered.ts` for the rationale.
- */
+/** Maxim Observability Adapter: sends traces by OTLP, see `../otlp.ts`. */
 import type { ObservabilityToolConfig } from '../../types';
-import { UndeliveredObservabilityAdapter } from './undelivered';
+import { OtlpObservabilityAdapter } from '../otlp';
 
-export class MaximObservabilityAdapter extends UndeliveredObservabilityAdapter {
+export class MaximObservabilityAdapter extends OtlpObservabilityAdapter {
   constructor(config?: ObservabilityToolConfig) {
     super('maxim', config);
   }

@@ -143,6 +143,8 @@ COMMAND_CATEGORIES: dict[str, str] = {
     "test": CATEGORY_ADVANCED,
     "examples": CATEGORY_ADVANCED,
     "batch": CATEGORY_ADVANCED,
+    "lite": CATEGORY_ADVANCED,
+    "perf": CATEGORY_ADVANCED,
     "train": CATEGORY_ADVANCED,
     "tracker": CATEGORY_ADVANCED,
     "audit": CATEGORY_ADVANCED,

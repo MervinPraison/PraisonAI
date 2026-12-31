@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { JSDOM } from 'jsdom';
+import { pageReady, quiet } from './page.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
@@ -26,15 +27,18 @@ const SRV = createServer((req, res) => {
 await new Promise((r) => SRV.listen(0, r));
 SRV.unref();
 const ORIGIN = 'http://127.0.0.1:' + SRV.address().port;
-process.on('exit', () => SRV.close());
+// An idle keep-alive connection would hold the process open for seconds after the last test.
+test.after(() => SRV.closeAllConnections());
 
 /**
  * Boot with no interpreter. `provision` decides what the setup run does:
  * `'ok'` succeeds and the engine comes up, `'fail'` rejects.
  */
 async function boot({ provision = 'ok', steps = [], savedView = null,
-                      engineStatusDelay = 0 } = {}) {
+                      holdEngineStatus = false } = {}) {
   const invoked = [];
+  let releaseEngineStatus;
+  const engineStatusHeld = new Promise((resolve) => { releaseEngineStatus = resolve; });
   let listener = null;
   let readyAfterProvision = provision === 'ok';
   const dom = new JSDOM(HTML, {
@@ -48,9 +52,7 @@ async function boot({ provision = 'ok', steps = [], savedView = null,
           invoke: async (cmd) => {
             invoked.push(cmd);
             if (cmd === 'engine_status') {
-              if (engineStatusDelay) {
-                await new Promise((resolve) => setTimeout(resolve, engineStatusDelay));
-              }
+              if (holdEngineStatus) await engineStatusHeld;
               return invoked.filter((c) => c === 'provision_engine').length && readyAfterProvision
                 ? { state: 'ready', port: 65000, python: '/venv/bin/python3' }
                 : { state: 'failed', reason: 'No usable Python',
@@ -79,8 +81,8 @@ async function boot({ provision = 'ok', steps = [], savedView = null,
     },
   });
   const { window } = dom;
-  await new Promise((r) => setTimeout(r, 400));
-  return { window, doc: window.document, invoked };
+  await pageReady(window, (doc) => holdEngineStatus || doc.querySelector('.setup'));
+  return { window, doc: window.document, invoked, releaseEngineStatus };
 }
 
 const click = (el) =>
@@ -111,13 +113,14 @@ test('a saved or clicked Train view cannot hide first-run setup', async () => {
 });
 
 test('Train stays blocked while initial engine status is still pending', async () => {
-  const b = await boot({ engineStatusDelay: 1000 });
+  const b = await boot({ holdEngineStatus: true });
   click(b.doc.getElementById('viewTrain'));
   assert.equal(b.doc.body.classList.contains('training'), false,
     'Train replaced setup before engine readiness was known');
   assert.equal(b.window.localStorage.getItem('view'), 'train',
     'clicking Train while readiness was pending discarded the requested view');
-  await new Promise((resolve) => setTimeout(resolve, 700));
+  b.releaseEngineStatus();
+  await quiet();
   assert.equal(b.doc.body.classList.contains('training'), false,
     'the stale startup view replaced setup after readiness resolved');
   assert.equal(b.window.localStorage.getItem('view'), 'train',
@@ -157,7 +160,7 @@ test('progress events mark each step as it happens', async () => {
     { id: 'venv', label: 'Creating the environment', state: 'running' },
   ] });
   click(b.doc.querySelector('.setup .go'));
-  await new Promise((r) => setTimeout(r, 200));
+  await quiet();
   const li = [...b.doc.querySelectorAll('.setup .steps li')];
   assert.equal(li[1].className, 'done', 'a finished step is not marked done');
   assert.equal(li[2].className, 'running', 'the current step is not marked running');
@@ -169,7 +172,7 @@ test('progress events mark each step as it happens', async () => {
 test('a successful setup starts the engine and clears the screen', async () => {
   const b = await boot({ provision: 'ok' });
   click(b.doc.querySelector('.setup .go'));
-  await new Promise((r) => setTimeout(r, 400));
+  await quiet();
   assert.ok(b.invoked.includes('provision_engine'), 'setup never ran');
   assert.equal(b.doc.querySelector('.setup'), null, 'the setup screen stayed up');
   assert.equal(b.doc.getElementById('p').disabled, false, 'the composer is still disabled');
@@ -180,7 +183,7 @@ test('a failed setup says why and offers another go', async () => {
     { id: 'python', label: 'Installing Python', state: 'failed', detail: 'no network' },
   ] });
   click(b.doc.querySelector('.setup .go'));
-  await new Promise((r) => setTimeout(r, 300));
+  await quiet();
   const go = b.doc.querySelector('.setup .go');
   assert.equal(go.disabled, false, 'the button is stuck disabled after a failure');
   assert.equal(go.textContent, 'Try again');
@@ -217,7 +220,7 @@ test('the restored Train view returns once setup succeeds (#4441)', async () => 
   assert.equal(b.doc.body.classList.contains('training'), false,
     'Train is still hidden while setup is on screen');
   click(b.doc.querySelector('.setup .go'));
-  await new Promise((r) => setTimeout(r, 400));
+  await quiet();
   assert.equal(b.doc.querySelector('.setup'), null, 'the setup screen stayed up');
   assert.equal(b.doc.body.classList.contains('training'), true,
     'the saved Train view was not restored after the engine came up');

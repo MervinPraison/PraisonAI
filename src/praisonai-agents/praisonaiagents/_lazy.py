@@ -54,6 +54,18 @@ _CORE_REQUIRED_DEPENDENCIES = frozenset({
 })
 
 
+def _import_module(module_path: str) -> Any:
+    """Import ``module_path``, its packages first.
+
+    ``import a.b`` holds the import lock of ``a.b`` while it imports ``a``. If another thread is
+    importing ``a``, which loads ``a.b`` itself, the two wait for each other and one fails.
+    """
+    package = module_path.rpartition(".")[0]
+    if package:
+        _import_module(package)
+    return importlib.import_module(module_path)
+
+
 def lazy_import(
     module_path: str,
     attr_name: str,
@@ -90,7 +102,7 @@ def lazy_import(
         if cache_key in cache:
             return cache[cache_key]
         
-        module = importlib.import_module(module_path)
+        module = _import_module(module_path)
         value = getattr(module, attr_name)
         cache[cache_key] = value
         return value
@@ -122,7 +134,7 @@ class LazyModule:
         if self._module is None:
             with self._lock:
                 if self._module is None:
-                    module = importlib.import_module(self._module_path)
+                    module = _import_module(self._module_path)
                     object.__setattr__(self, '_module', module)
         return self._module
     
@@ -181,7 +193,7 @@ def create_lazy_getattr(
             if lock:
                 value = lazy_import(module_path, attr_name, _cache)
             else:
-                value = getattr(importlib.import_module(module_path), attr_name)
+                value = getattr(_import_module(module_path), attr_name)
             _cache[name] = value
             return value
         

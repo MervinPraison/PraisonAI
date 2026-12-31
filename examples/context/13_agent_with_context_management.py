@@ -31,20 +31,20 @@ def main():
     print("=" * 60)
     
     # Initialize context management components
-    budgeter = ContextBudgeter(model="gpt-4o-mini")
+    budgeter = ContextBudgeter(model="gpt-6-luna")
     ledger = ContextLedgerManager()
     optimizer = get_optimizer(OptimizerStrategy.SMART)
     
     # Get budget info
     budget = budgeter.allocate()
-    print("\nModel: gpt-4o-mini")
+    print("\nModel: gpt-6-luna")
     print(f"Context budget: {budget.usable:,} tokens")
     print(f"Output reserve: {budget.output_reserve:,} tokens")
     
     # Create an agent
     agent = Agent(
         instructions="You are a helpful AI assistant. Keep responses concise.",
-        model="gpt-4o-mini",
+        model="gpt-6-luna",
     )
     
     # Track the system prompt

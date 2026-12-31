@@ -11,7 +11,7 @@ import {
   createMCP,
   closeMCPClient,
   type MCPConfig,
-} from '../../../src/praisonai-ts/src';
+} from 'praisonai';
 
 async function main() {
   console.log('=== MCP Client Example ===\n');

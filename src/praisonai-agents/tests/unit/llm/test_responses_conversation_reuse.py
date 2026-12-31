@@ -332,7 +332,8 @@ def test_string_input_override_is_forwarded_without_automatic_continuation(
 
 @pytest.mark.parametrize("mode", ["sync", "async", "stream", "astream", "events"])
 @pytest.mark.parametrize("setting", ["constructor", "per_call"])
-def test_explicit_store_fallback_preserves_string_input(endpoint, mode, setting):
+@pytest.mark.parametrize("status", [400, 404])  # a 404 is not taken for a server without /responses
+def test_explicit_store_fallback_preserves_string_input(endpoint, mode, setting, status):
     base, requests, control = endpoint
     llm = LLM(
         model="gpt-4o-mini",
@@ -357,7 +358,7 @@ def test_explicit_store_fallback_preserves_string_input(endpoint, mode, setting)
     assert invoke("First") == "hello"
     control["errors"].append(
         (
-            400,
+            status,
             {
                 "message": "Unsupported parameter: store",
                 "type": "invalid_request_error",
@@ -738,3 +739,10 @@ def test_expired_id_reported_inside_stream(endpoint, mode, partial):
         assert "previous_response_id" not in requests[-1]
         assert requests[-1]["input"] == [*history, {"role": "user", "content": "Next"}]
     assert requests[1]["previous_response_id"] == "resp_1"
+
+
+def test_a_reply_of_a_local_server_is_kept_without_an_address_of_the_model(monkeypatch):
+    """The address can be given for one call only."""
+    monkeypatch.delenv("HOSTED_VLLM_API_BASE", raising=False)
+    llm = LLM(model="hosted_vllm/qwen", server_side_conversation=True)
+    assert llm._as_responses_input({"role": "assistant", "content": "hi", "tool_calls": []})

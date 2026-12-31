@@ -41,7 +41,7 @@ describe('OpenAIService response_format and temperature', () => {
     expect(create.mock.calls[0][0]).not.toHaveProperty('response_format');
   });
 
-  it('omits default temperature for reasoning-family models, keeps it otherwise', async () => {
+  it('sends no temperature that nobody chose', async () => {
     const reasoning = new OpenAIService('gpt-5-nano');
     const classic = new OpenAIService('gpt-4o-mini');
     const a = capture();
@@ -53,7 +53,7 @@ describe('OpenAIService response_format and temperature', () => {
     await classic.generateChat([{ role: 'user', content: 'hi' }]);
 
     expect(a.create.mock.calls[0][0]).not.toHaveProperty('temperature');
-    expect(b.create.mock.calls[0][0].temperature).toBe(0.7);
+    expect(b.create.mock.calls[0][0]).not.toHaveProperty('temperature');
   });
 });
 
@@ -229,14 +229,11 @@ describe('Agent tool approval gate', () => {
   it('approval: true resolves via its handler without waiting for the timeout', async () => {
     const agent = new Agent({ instructions: 't', tools: [objTool], verbose: false, approval: true });
     const manager = (agent as any).approvalManager as ApprovalManager;
-    // Deny synchronously via the wired handler; must resolve immediately.
+    // Deny synchronously via the wired handler. Waiting for the timeout of an approval (minutes) would end this test.
     (manager as any).handlers = [async () => false];
-    const results = await Promise.race([
-      (agent as any).processToolCalls([
-        { id: 'call_1', function: { name: 'lookup', arguments: '{"id":"x"}' } },
-      ]),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('stalled')), 1000)),
-    ]) as Array<{ tool_call_id: string; content: string }>;
+    const results: Array<{ tool_call_id: string; content: string }> = await (agent as any).processToolCalls([
+      { id: 'call_1', function: { name: 'lookup', arguments: '{"id":"x"}' } },
+    ]);
     expect(results[0].content).toContain('denied by the approval gate');
   });
 

@@ -21,12 +21,13 @@ import inspect
 import time
 import math
 from praisonaiagents._logging import get_logger
-from typing import TYPE_CHECKING, Optional, Callable, Any, List
+from typing import TYPE_CHECKING, Optional, Callable, Any, List, Tuple
 from dataclasses import dataclass
 from ..llm.model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
     from ..agent.agent import Agent
+    from .results import EvaluationLoopResult, IterationResult
 
 logger = get_logger(__name__)
 
@@ -154,24 +155,83 @@ class EvaluationLoop:
 
     def _get_agent_output(self, prompt: str, iteration: int, feedback: str = "") -> str:
         """Get output from agent, optionally including feedback from previous iteration."""
-        if iteration == 1 or not feedback:
-            return str(self.agent.chat(prompt))
-        
-        improved_prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
-        return str(self.agent.chat(improved_prompt))
-    
+        from ..agent.chat_mixin import _chat_or_raise
+
+        if iteration > 1 and feedback:
+            prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
+        return str(_chat_or_raise(self.agent, prompt))
+
     async def _get_agent_output_async(self, prompt: str, iteration: int, feedback: str = "") -> str:
         """Async version of _get_agent_output; never blocks the event loop."""
         if iteration > 1 and feedback:
             prompt = f"{prompt}\n\nPrevious feedback to address:\n{feedback}"
+        from ..agent.chat_mixin import _achat_or_raise, _chat_or_raise
+
         # Agent exposes ``achat``; ``chat_async`` is kept for custom agents.
         method = getattr(self.agent, "achat", None)
         declared = inspect.getattr_static(self.agent, "achat", None)
         if not callable(method) or (declared is None and not inspect.iscoroutinefunction(method)):
             method = getattr(self.agent, "chat_async", None)
         if callable(method):
-            return str(await method(prompt))
-        return str(await asyncio.to_thread(self.agent.chat, prompt))
+            return str(await _achat_or_raise(self.agent, prompt, _method=method))
+        return str(await asyncio.to_thread(_chat_or_raise, self.agent, prompt))
+    
+    def _record(
+        self, i: int, output: str, judge_result: Any, iterations: List["IterationResult"]
+    ) -> Tuple[bool, str]:
+        """Store one scored iteration; return (stop now, feedback for the next one)."""
+        from .results import IterationResult
+        
+        findings = getattr(judge_result, 'suggestions', []) or []
+        
+        iteration_result = IterationResult(
+            iteration=i,
+            output=output,
+            score=judge_result.score,
+            reasoning=getattr(judge_result, 'reasoning', ''),
+            findings=findings,
+        )
+        iterations.append(iteration_result)
+        
+        if self.on_iteration:
+            try:
+                self.on_iteration(iteration_result)
+            except Exception as e:
+                logger.warning(f"on_iteration callback error: {e}")
+        
+        if self.mode == "optimize" and judge_result.score >= self.threshold:
+            if self.verbose:
+                logger.info(f"Threshold met at iteration {i}: {judge_result.score} >= {self.threshold}")
+            return True, ""
+        
+        feedback = getattr(judge_result, 'reasoning', '')
+        if findings:
+            feedback += "\nSuggestions:\n" + "\n".join(f"- {s}" for s in findings)
+        return False, feedback
+    
+    def _finish(
+        self, iterations: List["IterationResult"], start_time: float
+    ) -> "EvaluationLoopResult":
+        """Build the loop result from the recorded iterations."""
+        from .results import EvaluationLoopResult
+        
+        total_duration = time.time() - start_time
+        best = max(iterations, key=lambda it: it.score) if iterations else None
+        success = best.score >= self.threshold if best else False
+        
+        result = EvaluationLoopResult(
+            iterations=iterations,
+            success=success,
+            total_duration_seconds=total_duration,
+            threshold=self.threshold,
+            mode=self.mode,
+            best=best,
+        )
+        
+        if self.verbose:
+            result.print_summary()
+        
+        return result
     
     def run(self, prompt: str) -> "EvaluationLoopResult":
         """
@@ -183,10 +243,8 @@ class EvaluationLoop:
         Returns:
             EvaluationLoopResult with iteration results
         """
-        from .results import IterationResult, EvaluationLoopResult
-        
         start_time = time.time()
-        iterations: List[IterationResult] = []
+        iterations: List["IterationResult"] = []
         feedback = ""
         
         for i in range(1, self.max_iterations + 1):
@@ -197,49 +255,11 @@ class EvaluationLoop:
             
             judge_result = self._score(output)
             
-            findings = getattr(judge_result, 'suggestions', []) or []
-            
-            iteration_result = IterationResult(
-                iteration=i,
-                output=output,
-                score=judge_result.score,
-                reasoning=getattr(judge_result, 'reasoning', ''),
-                findings=findings,
-            )
-            iterations.append(iteration_result)
-            
-            if self.on_iteration:
-                try:
-                    self.on_iteration(iteration_result)
-                except Exception as e:
-                    logger.warning(f"on_iteration callback error: {e}")
-            
-            if self.mode == "optimize" and judge_result.score >= self.threshold:
-                if self.verbose:
-                    logger.info(f"Threshold met at iteration {i}: {judge_result.score} >= {self.threshold}")
+            done, feedback = self._record(i, output, judge_result, iterations)
+            if done:
                 break
-            
-            feedback = getattr(judge_result, 'reasoning', '')
-            if findings:
-                feedback += "\nSuggestions:\n" + "\n".join(f"- {s}" for s in findings)
         
-        total_duration = time.time() - start_time
-        best = max(iterations, key=lambda it: it.score) if iterations else None
-        success = best.score >= self.threshold if best else False
-        
-        result = EvaluationLoopResult(
-            iterations=iterations,
-            success=success,
-            total_duration_seconds=total_duration,
-            threshold=self.threshold,
-            mode=self.mode,
-            best=best,
-        )
-        
-        if self.verbose:
-            result.print_summary()
-        
-        return result
+        return self._finish(iterations, start_time)
     
     async def run_async(self, prompt: str) -> "EvaluationLoopResult":
         """
@@ -251,10 +271,8 @@ class EvaluationLoop:
         Returns:
             EvaluationLoopResult with iteration results
         """
-        from .results import IterationResult, EvaluationLoopResult
-        
         start_time = time.time()
-        iterations: List[IterationResult] = []
+        iterations: List["IterationResult"] = []
         feedback = ""
         
         for i in range(1, self.max_iterations + 1):
@@ -265,49 +283,11 @@ class EvaluationLoop:
             
             judge_result = await self._score_async(output)
             
-            findings = getattr(judge_result, 'suggestions', []) or []
-            
-            iteration_result = IterationResult(
-                iteration=i,
-                output=output,
-                score=judge_result.score,
-                reasoning=getattr(judge_result, 'reasoning', ''),
-                findings=findings,
-            )
-            iterations.append(iteration_result)
-            
-            if self.on_iteration:
-                try:
-                    self.on_iteration(iteration_result)
-                except Exception as e:
-                    logger.warning(f"on_iteration callback error: {e}")
-            
-            if self.mode == "optimize" and judge_result.score >= self.threshold:
-                if self.verbose:
-                    logger.info(f"Threshold met at iteration {i}: {judge_result.score} >= {self.threshold}")
+            done, feedback = self._record(i, output, judge_result, iterations)
+            if done:
                 break
-            
-            feedback = getattr(judge_result, 'reasoning', '')
-            if findings:
-                feedback += "\nSuggestions:\n" + "\n".join(f"- {s}" for s in findings)
         
-        total_duration = time.time() - start_time
-        best = max(iterations, key=lambda it: it.score) if iterations else None
-        success = best.score >= self.threshold if best else False
-        
-        result = EvaluationLoopResult(
-            iterations=iterations,
-            success=success,
-            total_duration_seconds=total_duration,
-            threshold=self.threshold,
-            mode=self.mode,
-            best=best,
-        )
-        
-        if self.verbose:
-            result.print_summary()
-        
-        return result
+        return self._finish(iterations, start_time)
 
 __all__ = [
     'EvaluationLoop',

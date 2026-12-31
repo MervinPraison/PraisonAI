@@ -16,6 +16,7 @@ import base64
 import hashlib
 import logging
 import math
+import sys
 import time
 import uuid
 from contextlib import (
@@ -2294,23 +2295,44 @@ class ToolPolicy:
         return str(tool)
 
     def is_tool_allowed(self, tool: Any) -> bool:
-        """Return ``True`` if ``tool`` may be exposed on this route."""
-        name = self._tool_name(tool)
-        if name in self.deny_tools:
+        """Return ``True`` if ``tool`` may be exposed on this route.
+
+        An MCP tool offered with its server's prefix is denied under the
+        server's own name too, and allowed under the offered name only.
+        """
+        name, own = self._tool_name(tool), getattr(tool, "__original_name__", None)
+        if isinstance(own, str) and own:
+            name = getattr(tool, "__name__", name)
+        else:
+            own = name
+        if name in self.deny_tools or own in self.deny_tools:
             return False
-        lowered = name.lower()
         for needle in self.deny_substrings:
-            if needle and needle.lower() in lowered:
+            if needle and (needle.lower() in name.lower() or needle.lower() in own.lower()):
                 return False
         if self.allow_tools is not None and name not in self.allow_tools:
             return False
         return True
 
     def filter_tools(self, tools: Optional[List[Any]]) -> List[Any]:
-        """Return a copy of ``tools`` with denied/disallowed tools removed."""
+        """Return a copy of ``tools`` with denied/disallowed tools removed.
+
+        An MCP server, in the list or on its own, stands for its tools: it
+        stays with those that are allowed.
+        """
         if not tools:
             return []
-        return [tool for tool in tools if self.is_tool_allowed(tool)]
+        # No tool is a server unless its module was imported already.
+        server = getattr(sys.modules.get("praisonaiagents.mcp.mcp"), "MCP", ())
+        kept = []
+        for tool in [tools] if isinstance(tools, server) else tools:
+            if isinstance(tool, server):
+                tool = tool.limited_to(self.is_tool_allowed)
+                if tool.get_tools():
+                    kept.append(tool)
+            elif self.is_tool_allowed(tool):
+                kept.append(tool)
+        return kept
 
 
 # ---------------------------------------------------------------------------
@@ -2467,7 +2489,7 @@ class RouteBinding:
         if self.trust == "untrusted":
             deny_substrings = list(UNTRUSTED_DENY_SUBSTRINGS)
 
-        allow = set(self.allow_tools) if self.allow_tools else None
+        allow = set(self.allow_tools) if self.allow_tools is not None else None
         deny = set(self.deny_tools) if self.deny_tools else set()
 
         if allow is None and not deny and not deny_substrings:
@@ -2564,8 +2586,9 @@ def _as_opt_str_list(value: Any) -> Optional[List[str]]:
     """Coerce a YAML scalar or sequence into ``Optional[List[str]]``.
 
     Accepts a single string (wrapped into a one-element list) or any iterable
-    of values; returns ``None`` for ``None``/empty so an absent key stays
-    unconstrained.
+    of values; returns ``None`` for ``None`` or an empty string so an absent
+    key stays unconstrained. An empty sequence stays ``[]``, so
+    ``allow_tools: []`` exposes no tools.
     """
     if value is None:
         return None
@@ -2575,7 +2598,7 @@ def _as_opt_str_list(value: Any) -> Optional[List[str]]:
         items = [str(v) for v in value]
     except TypeError:
         return [str(value)]
-    return items or None
+    return items
 
 
 def resolve_route(
@@ -2676,12 +2699,18 @@ def is_loopback(host: str) -> bool:
         return False
 
 
-def resolve_auth_mode(bind_host: str, configured: Optional[AuthMode] = None) -> AuthMode:
+def resolve_auth_mode(
+    bind_host: str,
+    configured: Optional[AuthMode] = None,
+    *,
+    trusted_proxy_enabled: bool = False,
+) -> AuthMode:
     """Resolve authentication mode based on bind host and explicit configuration.
     
     Args:
         bind_host: Host/IP that the service is bound to
         configured: Explicitly configured auth mode (takes precedence)
+        trusted_proxy_enabled: Whether trusted-proxy authentication is configured
         
     Returns:
         The resolved authentication mode
@@ -2693,10 +2722,15 @@ def resolve_auth_mode(bind_host: str, configured: Optional[AuthMode] = None) -> 
         'token'
         >>> resolve_auth_mode("127.0.0.1", "token")
         'token'
+        >>> resolve_auth_mode("0.0.0.0", trusted_proxy_enabled=True)
+        'trusted-proxy'
     """
     if configured is not None:
         return configured
-    
+
+    if trusted_proxy_enabled:
+        return "trusted-proxy"
+
     return "local" if is_loopback(bind_host) else "token"
 
 
@@ -2995,6 +3029,82 @@ def resolve_ingress_attribution(
         via_proxy=True,
         fail_closed=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Trusted-proxy operator authentication contract (Issue #8279)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class OperatorPrincipal:
+    """Authenticated operator principal asserted by a gateway sign-in method.
+
+    Attributes:
+        identity: Stable non-secret operator identifier.
+        scopes: Validated :class:`OperatorScope` names granted to this operator.
+        agents: Optional tuple of agent IDs the operator is confined to
+            (``None`` means unconfined / every agent).
+    """
+
+    identity: str
+    scopes: Tuple[str, ...]
+    agents: Optional[Tuple[str, ...]] = None
+
+
+def _extract_single_header_case_insensitive(
+    headers: Mapping[str, Any], header_name: str
+) -> Optional[str]:
+    """Read a single ``header_name`` value regardless of casing, failing closed on duplicates."""
+    target = header_name.lower()
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        values = list(getlist(header_name))
+        if len(values) != 1:
+            return None
+        return str(values[0])
+
+    matches = [v for k, v in headers.items() if str(k).lower() == target]
+    if len(matches) != 1:
+        return None
+    val = matches[0]
+    if isinstance(val, (list, tuple)):
+        if len(val) != 1:
+            return None
+        val = val[0]
+    if val is None:
+        return None
+    return str(val)
+
+
+def resolve_trusted_proxy_auth(
+    *,
+    peer_ip: str,
+    headers: Mapping[str, Any],
+    trusted_proxies: "Sequence[str]",
+    identity_header: str = "X-Operator-Id",
+    authenticate: Callable[[str], Optional[OperatorPrincipal]],
+) -> Optional[OperatorPrincipal]:
+    """Authenticate an operator from a fronting trusted proxy's identity header.
+
+    Fail-closed contract:
+      * ``peer_ip`` must be a member of ``trusted_proxies`` (empty list or
+        untrusted peer always returns ``None``).
+      * ``identity_header`` must appear exactly once (repeated headers are
+        refused), be non-empty, and be free of CR/LF control characters.
+      * ``authenticate(identity)`` must resolve an authorized
+        :class:`OperatorPrincipal`; returning ``None`` refuses the request.
+    """
+    if not peer_ip or not trusted_proxies or not _is_trusted_hop(peer_ip, trusted_proxies):
+        return None
+    raw_identity = _extract_single_header_case_insensitive(headers, identity_header)
+    if raw_identity is None:
+        return None
+    if "\r" in raw_identity or "\n" in raw_identity:
+        return None
+    identity = raw_identity.strip()
+    if not identity:
+        return None
+    return authenticate(identity)
 
 
 # ---------------------------------------------------------------------------
@@ -3666,6 +3776,13 @@ class OutboundMessengerProtocol(Protocol):
             ...  # agent runs; send_message tool resolves the messenger
         finally:
             clear_outbound_messenger(token)
+
+    An implementation may also have ``async continue_turn(prompt, *, job_id,
+    fallback) -> bool``, which schedules a new turn of the agent in the origin
+    chat and returns at once; ``False`` means that no turn starts. *fallback* is
+    the text to send if that turn fails, empty for none. A ``can_continue_turn``
+    that is false says beforehand that it cannot. Neither is a member here,
+    because ``isinstance`` would then reject messengers without them.
     """
 
     async def send(

@@ -6,6 +6,7 @@ LatencyEngine GUIDE/DRY_RUN Stage-5 confirm skip, and ComputerTools visual/preem
 from __future__ import annotations
 
 import asyncio
+import base64
 import builtins
 import io
 import json
@@ -405,21 +406,60 @@ def test_build_default_stt_fn_openai_fallback_and_local_only(monkeypatch: pytest
         assert hint and "mlx-whisper" in hint
 
 
-def test_build_default_tts_fn_openai_and_macos_say() -> None:
+def test_build_default_tts_fn_openai_and_macos_say(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_BASE", "https://openrouter.ai/api/v1")
+    models_tried: List[str] = []
+
     class _FakeSpeech:
         def create(self, *, model: str, voice: str, input: str, response_format: str) -> Any:
+            models_tried.append(model)
             assert response_format == "pcm"
+            if model == "gpt-4o-mini-tts":
+                raise RuntimeError("model not found")
             return SimpleNamespace(content=b"\x01\x02" * 480)
+
+    class _FakeCompletions:
+        def create(self, *, model: str, audio: Dict[str, str], **_: Any) -> Any:
+            models_tried.append(model)
+            assert audio["format"] == "pcm16"
+            data = base64.b64encode(b"\x01\x02" * 480).decode()
+            message = SimpleNamespace(audio=SimpleNamespace(data=data, transcript="hello"))
+            return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
 
     class _FakeOpenAI:
         def __init__(self, **kw: Any) -> None:
             self.audio = SimpleNamespace(speech=_FakeSpeech())
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+            # Like the real client, which ignores OPENAI_API_BASE.
+            self.base_url = kw.get("base_url") or "https://api.openai.com/v1/"
 
     with patch.dict(sys.modules, {"openai": SimpleNamespace(OpenAI=_FakeOpenAI)}):
         tts_fn, backend = build_default_tts_fn(api_key="sk-test", local_only=False)
         assert backend == "openai"
         assert tts_fn is not None
         assert len(tts_fn("hello")) == 960
+        assert models_tried == ["gpt-audio-1.5"]
+
+        # A key without access to the model gets a voice of this computer, if it has one.
+        with patch.object(_FakeCompletions, "create", side_effect=RuntimeError("no access")):
+            local = SimpleNamespace(stdout=pcm16_to_wav_bytes(b"\x03\x04" * 240, sample_rate=24000))
+            with (
+                patch.object(sys, "platform", "linux"),
+                patch("shutil.which", side_effect=lambda name: name if name == "espeak" else None),
+                patch("subprocess.run", return_value=local),
+            ):
+                assert tts_fn("hello") == b"\x03\x04" * 240
+            with patch.object(sys, "platform", "linux"), patch("shutil.which", return_value=None):
+                with pytest.raises(RuntimeError, match="no access"):
+                    tts_fn("hello")
+
+        # A server that copies OpenAI's API keeps the speech endpoint.
+        models_tried.clear()
+        tts_fn, _ = build_default_tts_fn(api_key="sk-test", base_url="http://localhost:8880/v1")
+        assert tts_fn is not None
+        assert len(tts_fn("hello")) == 960
+        assert models_tried == ["gpt-4o-mini-tts", "tts-1"]
 
     # Local macOS say produces exact 24 kHz PCM16 LE mono bytes (no RIFF header)
     if sys.platform == "darwin":
@@ -545,7 +585,7 @@ def test_duplex_barge_in_calls_on_stop_and_nonblocking_dispatch() -> None:
 
 
 def test_realtime_default_model_and_aiohttp_fallback() -> None:
-    assert OpenAIRealtimeConfig().model == "gpt-4o-mini-realtime-preview"
+    assert OpenAIRealtimeConfig().model == "gpt-realtime-2.1-mini"
 
     # Simulate missing `websockets` package -> falls back cleanly to aiohttp.ClientSession.ws_connect
     real_import = builtins.__import__

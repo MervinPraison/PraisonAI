@@ -16,16 +16,18 @@
  *                                 -> `currentHandoffChain` / `runWithHandoffChain`
  */
 
-import { estimateMessagesTokens } from '../context/policy';
+import { estimateMessageTokens } from '../context/token-estimate';
+import { createAsyncStore, type AsyncStore } from './run-scope';
 
 // ============================================================================
 // Context policy
 // ============================================================================
 
 /**
- * How many non-system messages the `summary` policy keeps. Python hard-codes
- * `other_msgs[-3:]` in `_prepare_context`; `max_context_messages` applies to
- * `last_n` only, so the two are deliberately not the same knob.
+ * How many non-system messages the `summary` policy keeps, as in Python;
+ * `maxContextMessages` applies to `last_n` only. Tool calls and results do not
+ * count, they come along: one turn with a tool would otherwise fill the three
+ * places, and the target would not see what the user said.
  */
 export const SUMMARY_MESSAGE_COUNT = 3;
 
@@ -62,6 +64,19 @@ function lastN<T>(items: readonly T[], n: number): T[] {
   return items.slice(Math.max(0, items.length - n));
 }
 
+/** How many messages from the end hold the last `n` that are not a tool call or a tool result. */
+function rowsOfLastSpoken(messages: readonly any[], n: number): number {
+  let from = messages.length;
+  for (let left = n; left > 0 && from > 0; ) {
+    const message = messages[--from];
+    if (message?.role !== 'tool' && !message?.tool_calls?.length) left--;
+  }
+  return messages.length - from;
+}
+
+/** What `estimateMessagesTokens` adds for the list itself. */
+const LIST_TOKENS = 3;
+
 /**
  * Trim a message list to `maxTokens` estimated tokens by dropping the oldest
  * messages first. With `preserveSystem` the `system` messages are never
@@ -80,15 +95,21 @@ function lastN<T>(items: readonly T[], n: number): T[] {
  * than Python rather than the same.
  */
 export function fitToTokenBudget<T>(messages: readonly T[], maxTokens: number, preserveSystem: boolean): T[] {
-  const kept = [...messages];
-  if (!(maxTokens > 0) || kept.length === 0) return kept;
+  if (!(maxTokens > 0)) return [...messages];
+  const tokensOf = (message: T) => estimateMessageTokens(message as Record<string, any>);
+  const isProtected = (message: T) => preserveSystem && isSystemMessage(message);
 
-  while (kept.length > 0 && estimateMessagesTokens(kept as Record<string, any>[]) > maxTokens) {
-    const index = kept.findIndex(message => !(preserveSystem && isSystemMessage(message)));
-    if (index === -1) break; // only protected messages remain
-    kept.splice(index, 1);
+  // Counted from the newest back, so a long conversation is not read in full.
+  let left = maxTokens - LIST_TOKENS;
+  for (const message of messages) if (isProtected(message)) left -= tokensOf(message);
+  let first = messages.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isProtected(messages[i])) continue;
+    left -= tokensOf(messages[i]);
+    if (left < 0) break;
+    first = i;
   }
-  return kept;
+  return messages.filter((message, i) => i >= first || isProtected(message));
 }
 
 /**
@@ -98,7 +119,7 @@ export function fitToTokenBudget<T>(messages: readonly T[], maxTokens: number, p
  *
  * - `none`    -> nothing
  * - `last_n`  -> the last `maxContextMessages`
- * - `summary` -> the last {@link SUMMARY_MESSAGE_COUNT}
+ * - `summary` -> the last {@link SUMMARY_MESSAGE_COUNT}, with the tool rounds between them
  * - `full`    -> everything
  *
  * With `preserveSystem` (the default) the slice is taken over the non-system
@@ -120,14 +141,12 @@ export function selectHandoffMessages(
   if (contextPolicy === 'none') {
     return [];
   } else if (contextPolicy === 'last_n' || contextPolicy === 'summary') {
-    const n = contextPolicy === 'last_n' ? selection.maxContextMessages : SUMMARY_MESSAGE_COUNT;
-    if (preserveSystem) {
-      const system = messages.filter(isSystemMessage);
-      const other = messages.filter(message => !isSystemMessage(message));
-      selected = [...system, ...lastN(other, n)];
-    } else {
-      selected = lastN(messages, n);
-    }
+    const system = preserveSystem ? messages.filter(isSystemMessage) : [];
+    const other = preserveSystem ? messages.filter(message => !isSystemMessage(message)) : messages;
+    const n = contextPolicy === 'last_n'
+      ? selection.maxContextMessages
+      : rowsOfLastSpoken(other, SUMMARY_MESSAGE_COUNT);
+    selected = [...system, ...lastN(other, n)];
   } else {
     // ContextPolicy.FULL (and any unknown value, as in Python's else branch).
     selected = [...messages];
@@ -266,9 +285,9 @@ export async function withSeededHistory<T>(
  * one module-level array is shared by every concurrent handoff, so sibling
  * fan-outs would see each other's pushes and invent cycles that do not exist.
  *
- * It is reached through `process.getBuiltinModule` (Node 20.16+/22.3+) rather
- * than `require('async_hooks')` or a static import, and that is deliberate:
- * this module is on the `praisonai/mobile` graph, where a bare `require(...)`
+ * `createAsyncStore` reaches it through `process.getBuiltinModule` (Node
+ * 20.16+/22.3+) rather than `require('async_hooks')` or a static import, and
+ * that is deliberate: this module is on the mobile graph, where a bare `require(...)`
  * earns the ESM shim's `createRequire` banner — a top-level await esbuild
  * refuses to lower for the WebView floor — and a static import of a Node
  * builtin would be left unresolved in a React Native bundle.
@@ -280,30 +299,12 @@ export async function withSeededHistory<T>(
  * handoff — and `parallelHandoffs` passes each sibling an explicit
  * `handoffChain` so the fan-out case does not depend on the ambient value.
  */
-type ChainStore = {
-  getStore(): readonly string[] | undefined;
-  run<T>(chain: readonly string[], fn: () => T): T;
-};
-
-let asyncStore: ChainStore | null | undefined;
+let asyncStore: AsyncStore<readonly string[]> | null | undefined;
 let fallbackChain: readonly string[] = [];
 let activeScopes = 0;
 
-function store(): ChainStore | null {
-  if (asyncStore !== undefined) return asyncStore;
-  asyncStore = null;
-  try {
-    const proc = (globalThis as { process?: { getBuiltinModule?: (name: string) => any } }).process;
-    const getBuiltinModule = proc?.getBuiltinModule;
-    if (typeof getBuiltinModule === 'function') {
-      const AsyncLocalStorage = getBuiltinModule.call(proc, 'async_hooks')?.AsyncLocalStorage;
-      if (typeof AsyncLocalStorage === 'function') {
-        asyncStore = new AsyncLocalStorage() as ChainStore;
-      }
-    }
-  } catch {
-    asyncStore = null; // no async_hooks here: use the fallback
-  }
+function store(): AsyncStore<readonly string[]> | null {
+  if (asyncStore === undefined) asyncStore = createAsyncStore();
   return asyncStore;
 }
 
@@ -312,6 +313,15 @@ export function currentHandoffChain(): readonly string[] {
   const als = store();
   if (als) return als.getStore() ?? [];
   return fallbackChain;
+}
+
+/**
+ * The chain for a run that was not told its own. Unlike
+ * {@link currentHandoffChain} it never reads the shared fallback, which on a
+ * runtime without `AsyncLocalStorage` may belong to an unrelated request.
+ */
+export function ambientHandoffChain(): readonly string[] {
+  return store()?.getStore() ?? [];
 }
 
 /** How deep the current execution already is. Python: `_get_handoff_depth()`. */

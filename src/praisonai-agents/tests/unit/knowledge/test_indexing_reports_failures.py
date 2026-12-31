@@ -146,6 +146,7 @@ class TestIndexResultSuccessReflectsErrors:
         k = Knowledge.__new__(Knowledge)
         k._verbose = 0
         k.add = add_fn
+        k.memory = None
         k._emit_knowledge_event = lambda *a, **kw: None
         return k
 
@@ -186,3 +187,19 @@ class TestIndexResultSuccessReflectsErrors:
         assert result.files_indexed == 3
         assert result.errors == []
         assert result.success is True
+
+
+def test_sources_of_one_call_do_not_share_their_metadata(monkeypatch):
+    from praisonaiagents.knowledge import Knowledge
+
+    seen, given = [], {"batch": "x"}
+
+    def process(self, source, user_id=None, agent_id=None, run_id=None, metadata=None):
+        seen.append(dict(metadata))
+        metadata["source"] = source
+        raise ValueError(source)
+
+    monkeypatch.setattr(Knowledge, "_process_single_input", process)
+    with pytest.raises(ValueError, match="^a$"):
+        Knowledge.__new__(Knowledge).add(["a", "b"], metadata=given)
+    assert seen == [given, given] == [{"batch": "x"}] * 2

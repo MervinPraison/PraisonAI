@@ -4,6 +4,10 @@ Unit tests for cloud provider adapters.
 from unittest.mock import Mock, patch, MagicMock
 import subprocess
 
+import pytest
+
+from praisonai_deploy.models import CloudConfig, CloudProvider
+
 
 def test_base_provider_interface():
     """Test BaseProvider abstract interface."""
@@ -180,6 +184,54 @@ def test_azure_provider_deploy_success(mock_run):
         argv = call.args[0]
         assert '--subscription' in argv
         assert config.subscription_id in argv
+
+
+@pytest.mark.parametrize("size, cpu, memory", [
+    ({}, "0.25", "0.5Gi"),                                     # the defaults
+    ({"cpu": "0.5", "memory": "1024"}, "0.5", "1Gi"),          # MB, as documented
+    ({"cpu": "0.5", "memory": "1.0"}, "0.5", "1Gi"),           # GiB, as in `deploy init`
+    ({"cpu": "1", "memory": "2Gi"}, "1", "2Gi"),               # with its unit
+    ({"cpu": "0.25", "memory": "512Mi"}, "0.25", "0.5Gi"),     # `az` takes only Gi
+    ({"memory": "128Mi"}, "0.0625", "0.125Gi"),
+    ({"cpu": "1", "memory": "2"}, "1", "2Gi"),
+    ({"memory": "1024"}, "0.5", "1Gi"),                        # one alone: 2 GiB per core
+    ({"cpu": "1"}, "1", "2Gi"),
+    ({"cpu": None, "memory": "3Gi"}, "1.5", "3Gi"),
+])
+@patch('subprocess.run')
+def test_azure_gets_cpu_and_memory_in_its_own_units(mock_run, size, cpu, memory):
+    """`az` counts in cores and GiB: the default memory asked for 512 GiB."""
+    from praisonai_deploy.providers.azure import AzureProvider
+
+    # A failed create makes the provider try an update, so both commands are seen.
+    mock_run.side_effect = lambda cmd, **kwargs: Mock(
+        returncode=1, stdout="", stderr=f"{cmd[2]} was refused")
+    provider = AzureProvider(CloudConfig(
+        provider=CloudProvider.AZURE, region="eastus", service_name="svc",
+        resource_group="rg", subscription_id="sub", **size))
+    error = provider.deploy().error
+    assert "create was refused" in error and "update was refused" in error
+    commands = [call.args[0] for call in mock_run.call_args_list if "--image" in call.args[0]]
+    assert [c[2] for c in commands] == ["create", "update"]
+    for command in commands:
+        assert command[command.index("--cpu") + 1] == cpu
+        assert command[command.index("--memory") + 1] == memory
+    assert (provider.plan()["cpu"], provider.plan()["memory"]) == (cpu, memory)
+
+
+@pytest.mark.parametrize("size, expected", [
+    ({"cpu": "1"}, ("1", "2Gi")),
+    ({"memory": "3Gi"}, ("1.5", "3Gi")),
+    ({"memory": "2"}, ("1", "2Gi")),
+    ({"cpu": None, "memory": None}, (None, None)),
+])
+def test_azure_round_trip_preserves_size_inference(size, expected):
+    from praisonai_deploy.providers.azure import AzureProvider
+
+    config = CloudConfig(provider=CloudProvider.AZURE, region="eastus", service_name="svc", **size)
+    for candidate in (config, CloudConfig.model_validate(config.model_dump())):
+        plan = AzureProvider(candidate).plan()
+        assert (plan["cpu"], plan["memory"]) == expected
 
 
 @patch('subprocess.run')
@@ -406,3 +458,44 @@ def test_get_provider_gcp():
     
     provider = get_provider(config)
     assert isinstance(provider, GCPProvider)
+
+
+def _fly(env_vars=None):
+    from praisonai_deploy.models import CloudConfig
+    from praisonai_deploy.providers.fly import FlyProvider
+
+    return FlyProvider(CloudConfig(
+        provider="fly", region="", service_name="demo", env_vars=env_vars or {}))
+
+
+@pytest.mark.parametrize("name, page", [
+    ("fly", "https://fly.io/docs/flyctl/install/"),
+    ("railway", "https://docs.railway.com/cli"),
+    ("render", "https://render.com/docs/cli"),
+])
+@patch('subprocess.run', side_effect=FileNotFoundError)
+def test_missing_cli_names_its_own_install_page(mock_run, name, page):
+    from praisonai_deploy.models import CloudConfig
+    from praisonai_deploy.providers.fly import FlyProvider
+    from praisonai_deploy.providers.railway import RailwayProvider
+    from praisonai_deploy.providers.render import RenderProvider
+
+    provider = {"fly": FlyProvider, "railway": RailwayProvider, "render": RenderProvider}[name]
+    config = CloudConfig(provider=name, region="", service_name="demo")
+    check = provider(config).doctor().checks[0]
+    assert check.passed is False
+    assert page in check.fix_suggestion
+
+
+@patch('subprocess.run', return_value=Mock(returncode=0, stdout="", stderr=""))
+def test_cli_that_prints_no_version_passes(mock_run):
+    check = _fly().doctor().checks[0]
+    assert (check.passed, check.message) == (True, "flyctl")
+
+
+@pytest.mark.parametrize("force", [False, True])
+@patch('subprocess.run', return_value=Mock(returncode=0, stdout="", stderr=""))
+def test_fly_destroy_does_not_wait_for_an_answer(mock_run, force):
+    result = _fly().destroy(force=force)
+    assert result.success is True
+    assert mock_run.call_args.args[0] == ["flyctl", "apps", "destroy", "demo", "--yes"]

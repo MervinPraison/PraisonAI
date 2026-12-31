@@ -16,6 +16,12 @@ except ImportError:
 
 def basic():
     from praisonai import PraisonAI
+    try:
+        from praisonaiagents.permissions.user_rules import let_user_rules_approve
+    except ImportError:  # older core: an allow rule answers no default approval
+        pass
+    else:
+        let_user_rules_approve(False)  # the user's allow rules do not answer for callers
     praisonai = PraisonAI(agent_file="agents.yaml")
     return praisonai.run()
 

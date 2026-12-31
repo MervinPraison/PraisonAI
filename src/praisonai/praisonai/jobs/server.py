@@ -108,6 +108,25 @@ async def lifespan(app: FastAPI):
         logger.info("Jobs API server stopped")
 
 
+_WORKERS_ENV = "PRAISONAI_JOBS_IN_WORKERS"  # set while uvicorn builds the app in processes of its own
+
+
+def _create_server_app() -> FastAPI:
+    """App factory of :func:`start_server`; a worker process reads the user's rules itself."""
+    from praisonai_code.cli.features._approval_bridge import mark_served_to_others
+
+    mark_served_to_others()
+    if os.environ.get(_WORKERS_ENV):
+        _apply_user_permissions()
+    return create_app()
+
+
+def _apply_user_permissions() -> None:
+    from praisonai_code.cli.features._approval_bridge import apply_user_permissions
+
+    apply_user_permissions()
+
+
 def create_app(
     store: Optional[JobStore] = None,
     executor: Optional[JobExecutor] = None,
@@ -276,9 +295,12 @@ def start_server(
     )
     logger.info(f"Starting PraisonAI Jobs API on {host}:{port}")
     os.environ["PRAISONAI_JOBS_BIND_HOST"] = host
+    os.environ.pop(_WORKERS_ENV, None)
+    if reload or workers > 1:
+        os.environ[_WORKERS_ENV] = "1"
     
     uvicorn.run(
-        "praisonai.jobs.server:create_app",
+        "praisonai.jobs.server:_create_server_app",
         host=host,
         port=port,
         reload=reload,
@@ -301,6 +323,7 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     
+    _apply_user_permissions()
     start_server(
         host=args.host,
         port=args.port,

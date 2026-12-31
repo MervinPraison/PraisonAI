@@ -20,10 +20,10 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
-use praisonai::llm::DEFAULT_MODEL;
 use tracing_subscriber::EnvFilter;
 
 use commands::jobs::JobAction;
+use commands::ModelArgs;
 
 /// PraisonAI - High-performance agentic AI framework
 #[derive(Parser)]
@@ -39,9 +39,8 @@ struct Cli {
     /// Single-shot prompt (when no subcommand is given)
     prompt: Vec<String>,
 
-    /// Model to use. In a workflow, for agents that name none
-    #[arg(short, long, global = true, default_value = DEFAULT_MODEL)]
-    model: String,
+    #[command(flatten)]
+    model: ModelArgs,
 
     /// Show steps, token usage and debug logs on stderr. RUST_LOG, if set,
     /// decides about the logs
@@ -52,6 +51,11 @@ struct Cli {
     /// only the JSON
     #[arg(long, global = true, value_name = "FILE")]
     output_schema: Option<PathBuf>,
+
+    /// Image for a single prompt: a file, or a web address that the provider
+    /// can open. Repeat it for more images
+    #[arg(long, global = true, value_name = "FILE_OR_URL")]
+    image: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -120,16 +124,39 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         model,
         verbose,
         output_schema,
+        image,
     } = cli;
-    if output_schema.is_some() && !matches!(command, None | Some(Commands::Prompt { .. })) {
-        let message = "--output-schema works only with a single prompt";
+    // The options that only a single prompt has.
+    let for_prompt = match (output_schema.is_some(), image.is_empty()) {
+        (true, _) => Some("--output-schema"),
+        (false, false) => Some("--image"),
+        (false, true) => None,
+    };
+    if let (Some(option), false) = (
+        for_prompt,
+        matches!(command, None | Some(Commands::Prompt { .. })),
+    ) {
+        let message = format!("{option} works only with a single prompt");
         let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
         output::note(error.to_string()).await;
         return Ok(ExitCode::from(2));
     }
-    if output_schema.is_some() && command.is_none() && prompt.is_empty() {
-        let message = "--output-schema needs a prompt";
+    if let (Some(option), None, true) = (for_prompt, &command, prompt.is_empty()) {
+        let message = format!("{option} needs a prompt");
         let error = Cli::command().error(ErrorKind::MissingRequiredArgument, message);
+        output::note(error.to_string()).await;
+        return Ok(ExitCode::from(2));
+    }
+    if command.is_some() && prompt.iter().any(|word| !word.is_empty()) {
+        let message = "there is text before the subcommand; put a whole prompt in quotes";
+        let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
+        output::note(error.to_string()).await;
+        return Ok(ExitCode::from(2));
+    }
+    if matches!(command, Some(Commands::Jobs { .. })) && model.has_settings() {
+        let message = "--reasoning-effort, --max-tokens and --http2 do not work with jobs: \
+                       the Jobs server runs the model";
+        let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
         output::note(error.to_string()).await;
         return Ok(ExitCode::from(2));
     }
@@ -140,14 +167,21 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             action,
         }) => commands::jobs::run(&base_url, request_timeout, action).await?,
         Some(Commands::Chat { instructions }) => {
-            return commands::chat::run(model, instructions, verbose).await
+            return commands::chat::run(model.llm_config(verbose).await?, instructions, verbose)
+                .await
         }
-        Some(Commands::Run { file }) => commands::run::run(file, model, verbose).await?,
+        Some(Commands::Run { file }) => {
+            commands::run::run(file, model.llm_config(verbose).await?, verbose).await?
+        }
         Some(Commands::Prompt { text }) => {
-            commands::prompt::run(text, model, output_schema, verbose).await?
+            let config = model.llm_config(verbose).await?;
+            commands::prompt::run(text, config, output_schema, image, verbose).await?
         }
         None if prompt.is_empty() => Cli::command().print_help().map_err(output::stdout_error)?,
-        None => commands::prompt::run(prompt.join(" "), model, output_schema, verbose).await?,
+        None => {
+            let config = model.llm_config(verbose).await?;
+            commands::prompt::run(prompt.join(" "), config, output_schema, image, verbose).await?
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -175,11 +209,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cli_default_models_are_gpt6_luna() {
-        for args in [&["chat"][..], &["prompt", "hello"], &["run", "f.yaml"], &[]] {
-            let cli = Cli::parse_from([&["praisonai-rust"], args].concat());
-            assert_eq!(cli.model, "gpt-6-luna", "{args:?}");
-        }
+    fn the_help_names_the_default_model() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("else gpt-6-luna"), "{help}");
     }
 
     #[test]
@@ -191,7 +223,11 @@ mod tests {
             &["-v", "hello", "there", "-m", "x"],
         ] {
             let cli = Cli::parse_from([&["praisonai-rust"], args].concat());
-            assert_eq!((cli.model.as_str(), cli.verbose), ("x", true), "{args:?}");
+            assert_eq!(
+                (cli.model.model.as_deref(), cli.verbose),
+                (Some("x"), true),
+                "{args:?}"
+            );
         }
     }
 }

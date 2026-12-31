@@ -20,7 +20,7 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train + praisonai
 | `praisonai_deploy/docker.py` | Docker build/run/push |
 | `praisonai_deploy/providers/` | AWS, Azure, GCP cloud providers |
 | `praisonai_deploy/providers/_registry.py` | `CloudProviderRegistry` + entry-point group `praisonai.deploy.providers` |
-| `praisonai_deploy/_plugin_registry.py` | Lazy `PluginRegistry` bridge to `praisonai_code` |
+| `praisonai_deploy/_plugin_registry.py` | Re-export of the core `PluginRegistry` |
 | `praisonai_deploy/cli/features/deploy.py` | `DeployHandler` + `handle_deploy_command` |
 | `praisonai_deploy/cli/commands/deploy.py` | Typer: `run`, `doctor`, `init`, `validate`, `plan`, `status`, `destroy`, cloud shortcuts |
 | `praisonai_deploy/scheduler/deployment.py` | `DeploymentScheduler` for scheduled deploys |
@@ -33,10 +33,10 @@ K8s manifests, compose stacks, and starter templates live under package-adjacent
 
 | Path | Runtime owner | Notes |
 |------|---------------|-------|
-| [`../../praisonai-bot/infra/helm/praisonai-gateway/`](../../praisonai-bot/infra/helm/praisonai-gateway/) | `praisonai-bot` (C9) | Gateway Helm chart — primary owner is bot manifest |
-| [`../../praisonai-deploy/infra/helm/praisonai-agents-api/`](../../praisonai-deploy/infra/helm/praisonai-agents-api/) | C14 | Platform Helm (API + Postgres) |
-| [`../../praisonai-deploy/infra/compose/agents-stack/`](../../praisonai-deploy/infra/compose/agents-stack/) | C14 CLI | Docker Compose prod stack (`praisonai deploy compose up/down`) |
-| [`../../praisonai-deploy/infra/starters/`](../../praisonai-deploy/infra/starters/) | C14 CLI | Starter templates (`praisonai deploy create --template`) |
+| [`../../praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway/`](../../praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway/) | `praisonai-bot` (C9) | Gateway Helm chart — primary owner is bot manifest |
+| [`../../praisonai-deploy/praisonai_deploy/infra/helm/praisonai-agents-api/`](../../praisonai-deploy/praisonai_deploy/infra/helm/praisonai-agents-api/) | C14 | Platform Helm (API + Postgres) |
+| [`../../praisonai-deploy/praisonai_deploy/infra/compose/agents-stack/`](../../praisonai-deploy/praisonai_deploy/infra/compose/agents-stack/) | C14 CLI | Docker Compose prod stack (`praisonai deploy compose up/down`) |
+| [`../../praisonai-deploy/praisonai_deploy/infra/starters/`](../../praisonai-deploy/praisonai_deploy/infra/starters/) | C14 CLI | Starter templates (`praisonai deploy create --template`) |
 
 CLI: `praisonai deploy helm --chart gateway|agents-api` wraps `helm upgrade` over these checkout paths.
 
@@ -78,7 +78,7 @@ Backend extras on `praisonai-deploy`: `[api]`, `[all]`.
 
 ## Regression gates
 
-- `scripts/check_c14_deploy_imports.sh`
+- `scripts/check_c10_c14_imports.sh deploy`
 - `src/praisonai/tests/unit/test_c14_deploy_backward_compat.py`
 - `src/praisonai-deploy/tests/` (moved from wrapper)
 

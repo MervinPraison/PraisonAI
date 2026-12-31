@@ -26,13 +26,19 @@
 
 import type { Task } from './types';
 import { planTaskBatches, type SchedulableTask } from './engine/task-schedule';
-import { hasWhenRouting, linkPreviousTasks, startTaskOf } from './engine/task-routing';
-import { cleanJsonOutput } from './engine/task-output';
+import { hasWhenRouting, linkPreviousTasks, startTaskOf, type RoutingContext } from './engine/task-routing';
+import { jsonIn } from '../schema/json-in-text';
 
 /** The part of a team's normalised task entry this module needs to see. */
 export interface RunnerEntry {
   /** The originating Task, when the team was given one rather than a prompt string. */
   task?: Task;
+  /** The Task this one was fanned out from (itself otherwise): its references are the entry's. */
+  source?: Task;
+  /** The Tasks this entry waits for, with every reference resolved to what runs. */
+  dependencies?: Task[];
+  /** The input the task chose (`context` / `dependsOn` / `dependencies`), resolved the same way. */
+  chosen?: unknown[];
 }
 
 /** One step of a team's run plan, as indices into the team's task list. */
@@ -71,17 +77,60 @@ export function planRunSteps(entries: readonly RunnerEntry[]): RunStep[] {
   const byTask = new Map<Task, EntryPlan>();
   entries.forEach((entry, i) => { if (entry.task) byTask.set(entry.task, plans[i]); });
   entries.forEach((entry, i) => {
-    if (!entry.task) return;
-    for (const dependency of entry.task.dependencies) {
+    for (const dependency of dependenciesOf(entry)) {
       const plan = byTask.get(dependency);
       if (plan) plans[i].dependencies.push(plan);
     }
   });
 
-  return planTaskBatches(plans).map((batch) => ({
+  return planTaskBatches(runOrder(entries).map((index) => plans[index])).map((batch) => ({
     parallel: batch.parallel,
     indices: batch.tasks.map((plan) => plan.index),
   }));
+}
+
+function dependenciesOf(entry: RunnerEntry): readonly Task[] {
+  return entry.dependencies ?? entry.task?.dependencies ?? [];
+}
+
+/**
+ * The entries in an order that puts every task after the ones it depends on.
+ *
+ * Python parity: `AgentTeam._order_tasks_by_dependencies` -- a list already in
+ * order is unchanged, dependencies outside the team are ignored, and a cycle
+ * keeps the order given.
+ */
+export function runOrder(entries: readonly RunnerEntry[]): number[] {
+  const asGiven = entries.map((_, index) => index);
+  const byTask = new Map<Task, number>();
+  entries.forEach((entry, i) => { if (entry.task && !byTask.has(entry.task)) byTask.set(entry.task, i); });
+
+  // Iterative depth-first walk, so a long chain cannot exhaust the stack.
+  const order: number[] = [];
+  const state = new Map<number, 'open' | 'done'>();
+  const stack: Array<{ index: number; waitsFor: readonly Task[]; seen: number }> = [];
+  const open = (index: number): void => {
+    state.set(index, 'open');
+    stack.push({ index, waitsFor: dependenciesOf(entries[index]), seen: 0 });
+  };
+  for (const root of asGiven) {
+    if (state.has(root)) continue;
+    open(root);
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      if (top.seen === top.waitsFor.length) {
+        state.set(top.index, 'done');
+        order.push(top.index);
+        stack.pop();
+        continue;
+      }
+      const next = byTask.get(top.waitsFor[top.seen++]);
+      if (next === undefined || next === top.index || state.get(next) === 'done') continue;
+      if (state.get(next) === 'open') return asGiven;
+      open(next);
+    }
+  }
+  return order;
 }
 
 /**
@@ -121,10 +170,13 @@ export function expandTask(task: Task, variables: Record<string, unknown>): Task
  * list, and Python's `process="workflow"` then walks it in order — which is what
  * the TypeScript team did before routing existed. Consulting the router for such
  * a list would stop after the first task, so the runner asks this first.
+ *
+ * A fanned-out task is judged by its template: `inputFile` marks its first row
+ * `isStart`, which is about the rows and not about the team.
  */
 export function declaresRouting(entries: readonly RunnerEntry[]): boolean {
   return entries.some((entry) => {
-    const task = entry.task;
+    const task = entry.source ?? entry.task;
     if (!task) return false;
     return task.isStart
       || task.nextTasks.length > 0
@@ -135,11 +187,11 @@ export function declaresRouting(entries: readonly RunnerEntry[]): boolean {
 
 /** Where a workflow run starts: the index of `startTaskOf`'s pick, else 0. */
 export function startIndexOf(entries: readonly RunnerEntry[]): number {
-  const tasks = entries.map((e) => e.task).filter((t): t is Task => t !== undefined);
+  const tasks = entries.map((e) => e.source ?? e.task).filter((t): t is Task => t !== undefined);
   if (tasks.length === 0) return 0;
   const start = startTaskOf(tasks);
   if (!start) return 0;
-  const index = entries.findIndex((e) => e.task === start);
+  const index = entries.findIndex((e) => (e.source ?? e.task) === start);
   return index >= 0 ? index : 0;
 }
 
@@ -162,8 +214,29 @@ export function indexByName(entries: ReadonlyArray<RunnerEntry & { name: string 
     if (!byName.has(entry.name)) byName.set(entry.name, index);
     const taskName = entry.task?.name;
     if (taskName && !byName.has(taskName)) byName.set(taskName, index);
+    // A task that was fanned out is reached by its own name too: at its first item.
+    const template = entry.source?.name;
+    if (template && !byName.has(template)) byName.set(template, index);
   });
   return byName;
+}
+
+/**
+ * Where a finished entry sends control: the index of the next entry, `undefined`
+ * at the end of the path, or the name of a task the team does not have.
+ *
+ * The items of a fanned-out task run one after the other; the last one routes
+ * as the task itself does, with the decision "done" for `taskType: 'loop'`.
+ */
+export function nextIndexOf(
+  entries: readonly RunnerEntry[], index: number, byName: ReadonlyMap<string, number>, context: RoutingContext,
+): number | string | undefined {
+  const { task, source = task } = entries[index];
+  if (!task || !source) return undefined;
+  const fannedOut = source !== task;
+  if (fannedOut && entries[index + 1]?.source === source) return index + 1;
+  const route = source.routeAfter(fannedOut && source.taskType === 'loop' ? { ...context, decision: 'done' } : context);
+  return route.kind === 'task' ? byName.get(route.name) ?? route.name : undefined;
 }
 
 /**
@@ -171,26 +244,15 @@ export function indexByName(entries: ReadonlyArray<RunnerEntry & { name: string 
  *
  * Python reads `result.pydantic.decision` and falls back to the lowercased raw
  * text (`process.py`). The structured answer is what a `decision` task is asked
- * to produce, and the model routinely wraps JSON in a ```json fence, so the
- * fence is stripped first (Python `clean_json_output`) before a `decision`
- * field is read the same way. Anything that is not such an object is the raw
- * text.
+ * to produce, and the model routinely puts it in a ```json fence or a sentence.
+ * Anything without such an object is the raw text.
  */
 export function decisionFrom(raw: string): string {
-  const text = cleanJsonOutput(raw);
-  if (text.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(text) as Record<string, unknown>;
-      const decision = parsed.decision;
-      if (typeof decision === 'string') return decision.toLowerCase().trim();
-    } catch {
-      // Not JSON: the raw text is the decision.
-    }
-  }
-  return raw.trim().toLowerCase();
+  const decision = jsonIn(raw)?.value?.decision;
+  return (typeof decision === 'string' ? decision : raw).trim().toLowerCase();
 }
 
-/** True when one of the task's declared dependencies ended the run failed. */
-export function dependenciesFailed(task: Task): boolean {
-  return task.dependencies.some((dependency) => dependency.status === 'failed');
+/** True when one of the entry's declared dependencies ended the run failed. */
+export function dependenciesFailed(entry: RunnerEntry): boolean {
+  return dependenciesOf(entry).some((dependency) => dependency.status === 'failed');
 }

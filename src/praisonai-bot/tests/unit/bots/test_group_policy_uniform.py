@@ -156,6 +156,42 @@ def test_slack_unhandled_slash_text_is_a_command(monkeypatch):
     bot._session.chat.assert_called_once()
 
 
+@pytest.mark.parametrize("listeners, prompts", [
+    (("app_mention", "message"), ["one\ntwo"]),
+    (("message", "app_mention"), ["one\ntwo"]),
+    (("app_mention",), ["one", "two"]),
+])
+def test_slack_answers_a_mention_once_with_debounce(monkeypatch, listeners, prompts):
+    """Slack sends a mention as two events, or as one when only that is subscribed."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from praisonai_bot.bots._debounce import InboundDebouncer
+
+    bot, events = _slack_handlers(monkeypatch, "mention_only")
+    bot.config.debounce_ms = 40
+    bot._debouncer = InboundDebouncer(debounce_ms=40)
+    ids = set()
+
+    async def chat(agent, user_id, text, message_id="", **kwargs):
+        # The session answers each id once.
+        if message_id not in ids:
+            ids.add(message_id)
+            seen.append(text)
+        return "ok"
+
+    seen, bot._session.chat = [], chat
+
+    async def burst():
+        await asyncio.gather(*(
+            events[listener]({"user": "U1", "channel": "C1", "channel_type": "channel",
+                              "ts": ts, "text": f"<@UBOT> {text}"}, AsyncMock())
+            for ts, text in (("1.0", "one"), ("2.0", "two")) for listener in listeners))
+
+    asyncio.run(burst())
+    assert seen == prompts
+
+
 @pytest.mark.parametrize(
     "other_route",
     [{"channel": "C2", "thread_ts": "10.0"}, {"channel": "C1", "thread_ts": "20.0"}],
@@ -170,7 +206,7 @@ def test_slack_debounce_isolates_conversations_and_clears_ack(monkeypatch, other
 
     bot, events = _slack_handlers(monkeypatch, "respond_all")
     bot._debouncer = InboundDebouncer(debounce_ms=40)
-    bot._ack = AckReactor(ack_emoji="hourglass", scope="all")
+    bot._ack = AckReactor(ack_emoji="👀", done_emoji="👍", scope="all")
     bot._client.reactions_add = AsyncMock()
     bot._client.reactions_remove = AsyncMock()
     should_reply = AsyncMock()
@@ -195,7 +231,9 @@ def test_slack_debounce_isolates_conversations_and_clears_ack(monkeypatch, other
         (other_route["channel"], other_route["thread_ts"]): "another conversation",
     }
     assert bot._session.chat.await_count == bot._send_response_with_media.await_count == 2
-    bot._client.reactions_remove.assert_any_await(channel="C1", timestamp="10.1", name="hourglass")
+    bot._client.reactions_add.assert_any_await(channel="C1", timestamp="10.1", name="eyes")
+    assert {call.kwargs["name"] for call in bot._client.reactions_add.await_args_list} == {"eyes", "+1"}
+    bot._client.reactions_remove.assert_any_await(channel="C1", timestamp="10.1", name="eyes")
 
 
 @pytest.mark.parametrize("listener", ["message", "app_mention"])

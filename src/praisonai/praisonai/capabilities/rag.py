@@ -5,7 +5,10 @@ Provides RAG functionality for document retrieval and generation.
 """
 
 from dataclasses import dataclass, field
-from typing import Optional, Any, Dict, List
+from typing import Optional, Any, Dict, List, Tuple
+
+from ._openai_params import prepare_chat_options
+from ._request import token_usage
 
 
 @dataclass
@@ -18,11 +21,58 @@ class RAGResult:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+def _build_prompt(
+    query: str, search_result: Any, documents: Optional[List[str]], max_results: int
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """The chat messages with the context found, and the sources of that context."""
+    sources = []
+    context = ""
+    
+    if search_result is not None:
+        for r in search_result.results:
+            if 'content' in r:
+                for c in r['content']:
+                    text = c.get('text', '')
+                    context += f"\n{text}"
+                    sources.append({
+                        'score': r.get('score', 0),
+                        'text': text[:200],
+                    })
+    
+    # If documents provided, use them as context
+    if documents:
+        for i, doc in enumerate(documents[:max_results]):
+            context += f"\n{doc}"
+            sources.append({
+                'index': i,
+                'text': doc[:200],
+            })
+    
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant. Answer the question based on the provided context. If the context doesn't contain relevant information, say so."},
+        {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {query}"}
+    ]
+    return messages, sources
+
+
+def _to_result(
+    response: Any, sources: List[Dict[str, Any]], model: str, metadata: Optional[Dict[str, Any]]
+) -> RAGResult:
+    answer = response.choices[0].message.content if response.choices and response.choices[0].message is not None else ""
+    return RAGResult(
+        answer=answer,
+        sources=sources if sources else None,
+        model=model,
+        usage=token_usage(response),
+        metadata=metadata or {},
+    )
+
+
 def rag_query(
     query: str,
     documents: Optional[List[str]] = None,
     vector_store_id: Optional[str] = None,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_results: int = 5,
     timeout: float = 600.0,
     api_key: Optional[str] = None,
@@ -53,11 +103,9 @@ def rag_query(
     """
     import litellm
     
-    sources = []
-    context = ""
-    
     # If vector store provided, search it. A failed lookup propagates so the
     # caller never receives an answer generated without the requested context.
+    search_result = None
     if vector_store_id:
         from .vector_stores import vector_store_search
         search_result = vector_store_search(
@@ -67,64 +115,24 @@ def rag_query(
             api_key=api_key,
             api_base=api_base,
         )
-        for r in search_result.results:
-            if 'content' in r:
-                for c in r['content']:
-                    text = c.get('text', '')
-                    context += f"\n{text}"
-                    sources.append({
-                        'score': r.get('score', 0),
-                        'text': text[:200],
-                    })
+    messages, sources = _build_prompt(query, search_result, documents, max_results)
     
-    # If documents provided, use them as context
-    if documents:
-        for i, doc in enumerate(documents[:max_results]):
-            context += f"\n{doc}"
-            sources.append({
-                'index': i,
-                'text': doc[:200],
-            })
-    
-    # Generate answer
-    messages = [
-        {"role": "system", "content": "You are a helpful assistant. Answer the question based on the provided context. If the context doesn't contain relevant information, say so."},
-        {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {query}"}
-    ]
-    
-    response = litellm.completion(
+    response = litellm.completion(**prepare_chat_options(dict(
         model=model,
         messages=messages,
         timeout=timeout,
         api_key=api_key,
         api_base=api_base,
         **kwargs
-    )
-    
-    answer = response.choices[0].message.content if response.choices and response.choices[0].message is not None else ""
-    
-    usage = None
-    if hasattr(response, 'usage') and response.usage:
-        usage = {
-            'prompt_tokens': getattr(response.usage, 'prompt_tokens', 0),
-            'completion_tokens': getattr(response.usage, 'completion_tokens', 0),
-            'total_tokens': getattr(response.usage, 'total_tokens', 0),
-        }
-    
-    return RAGResult(
-        answer=answer,
-        sources=sources if sources else None,
-        model=model,
-        usage=usage,
-        metadata=metadata or {},
-    )
+    )))
+    return _to_result(response, sources, model, metadata)
 
 
 async def arag_query(
     query: str,
     documents: Optional[List[str]] = None,
     vector_store_id: Optional[str] = None,
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-6-luna",
     max_results: int = 5,
     timeout: float = 600.0,
     api_key: Optional[str] = None,
@@ -139,9 +147,7 @@ async def arag_query(
     """
     import litellm
     
-    sources = []
-    context = ""
-    
+    search_result = None
     if vector_store_id:
         from .vector_stores import avector_store_search
         search_result = await avector_store_search(
@@ -151,52 +157,14 @@ async def arag_query(
             api_key=api_key,
             api_base=api_base,
         )
-        for r in search_result.results:
-            if 'content' in r:
-                for c in r['content']:
-                    text = c.get('text', '')
-                    context += f"\n{text}"
-                    sources.append({
-                        'score': r.get('score', 0),
-                        'text': text[:200],
-                    })
+    messages, sources = _build_prompt(query, search_result, documents, max_results)
     
-    if documents:
-        for i, doc in enumerate(documents[:max_results]):
-            context += f"\n{doc}"
-            sources.append({
-                'index': i,
-                'text': doc[:200],
-            })
-    
-    messages = [
-        {"role": "system", "content": "You are a helpful assistant. Answer the question based on the provided context. If the context doesn't contain relevant information, say so."},
-        {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {query}"}
-    ]
-    
-    response = await litellm.acompletion(
+    response = await litellm.acompletion(**prepare_chat_options(dict(
         model=model,
         messages=messages,
         timeout=timeout,
         api_key=api_key,
         api_base=api_base,
         **kwargs
-    )
-    
-    answer = response.choices[0].message.content if response.choices and response.choices[0].message is not None else ""
-    
-    usage = None
-    if hasattr(response, 'usage') and response.usage:
-        usage = {
-            'prompt_tokens': getattr(response.usage, 'prompt_tokens', 0),
-            'completion_tokens': getattr(response.usage, 'completion_tokens', 0),
-            'total_tokens': getattr(response.usage, 'total_tokens', 0),
-        }
-    
-    return RAGResult(
-        answer=answer,
-        sources=sources if sources else None,
-        model=model,
-        usage=usage,
-        metadata=metadata or {},
-    )
+    )))
+    return _to_result(response, sources, model, metadata)

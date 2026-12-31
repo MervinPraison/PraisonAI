@@ -1,12 +1,10 @@
 """Resolution precedence and the process-local cache.
 
-Precedence: spec > PRAISONAI_LOCAL_BASE_URL > OLLAMA_HOST >
-OPENAI_BASE_URL/OPENAI_API_BASE (only when local) > probe-table scan.
+Precedence: explicit URL > PRAISONAI_LOCAL_BASE_URL > OLLAMA_HOST (when
+Ollama or no engine is requested) > local OpenAI base URL > probe-table scan.
 
-The first three are authoritative: if one names a server that does not answer
-this raises, rather than silently talking to a different one. Silently using a
-server the caller did not name is the failure mode this package exists to
-prevent.
+Unreachable explicit endpoints raise. Generic discovery can resolve a model
+while reporting UNKNOWN when it cannot identify the engine.
 """
 
 from __future__ import annotations
@@ -16,6 +14,7 @@ import os
 import threading
 import time
 import urllib.parse
+from dataclasses import replace
 
 from .capabilities import Cap, Evidence, LocalEngine, default_caps
 from .capabilities import (parse_llama_cpp_props, parse_lm_studio_models,
@@ -138,14 +137,7 @@ _ERRORS = {c.__name__: c for c in (
 
 
 def resolve(spec=None, *, timeout=None, refresh=False, transport=None) -> LocalTarget:
-    """Resolve the local model server and model this machine should use.
-
-    Precedence: spec > PRAISONAI_LOCAL_BASE_URL > OLLAMA_HOST >
-    OPENAI_BASE_URL/OPENAI_API_BASE (only when local) > probe-table scan.
-
-    The first three are authoritative: if one names a server that does not
-    answer, this raises rather than silently talking to a different one.
-    """
+    """Resolve the local model server and model this machine should use."""
     total = _float_env(ENV_TIMEOUT, 1.5) if timeout is None else float(timeout)
     total = min(max(total, 0.05), 30.0)
     per_request = min(DEFAULT_PROBE_TIMEOUT, total / 3)
@@ -181,12 +173,6 @@ def resolve(spec=None, *, timeout=None, refresh=False, transport=None) -> LocalT
     return target
 
 
-def _with_url_evidence(discovery, evidence):
-    """Record where the base URL came from; the probe only proves it answered."""
-    import dataclasses
-    return dataclasses.replace(discovery, evidence=evidence) if evidence else discovery
-
-
 def _require_model(discovery, model_id):
     """Reject a model-less resolution or a named model the server does not serve."""
     available = tuple(discovery.models)
@@ -216,14 +202,13 @@ def _finish(discovery, model_id, model_evidence, per_request, transport, url_evi
     target = build_target(discovery, model_id, caps=caps, caps_evidence=caps_evidence,
                           model_evidence=model_evidence, extra=extra)
     if url_evidence is not None:
-        import dataclasses
         ev = dict(target.evidence)
         ev["base_url"] = url_evidence
-        target = dataclasses.replace(target, evidence=tuple(sorted(ev.items())))
+        target = replace(target, evidence=tuple(sorted(ev.items())))
     return target
 
 
-def _authoritative(url, expect, source, per_request, transport, model_id, model_evidence):
+def _authoritative(url, expect, source, per_request, transport):
     found = probe_endpoint(url, expect=expect, timeout=per_request, transport=transport)
     if found is None:
         hint = ""
@@ -240,7 +225,7 @@ def _authoritative(url, expect, source, per_request, transport, model_id, model_
             f"rejects any request whose Host header is not localhost or an IP "
             f"address; set OLLAMA_HOST on the server to allow this origin.",
             base_url=url, reason="http_403", source=source)
-    return found, model_id, model_evidence
+    return found
 
 
 def _resolve_uncached(spec, per_request, total, transport):
@@ -248,9 +233,8 @@ def _resolve_uncached(spec, per_request, total, transport):
     model_evidence = Evidence.SPEC if spec_model else Evidence.SERVER
 
     if spec_url:
-        found, m, ev = _authoritative(spec_url, engine, "spec", per_request,
-                                      transport, spec_model, model_evidence)
-        return _finish(found, m, ev, per_request, transport, Evidence.SPEC)
+        found = _authoritative(spec_url, engine, "spec", per_request, transport)
+        return _finish(found, spec_model, model_evidence, per_request, transport, Evidence.SPEC)
 
     env_url = os.environ.get(ENV_BASE_URL)
     if env_url:
@@ -263,17 +247,15 @@ def _resolve_uncached(spec, per_request, total, transport):
                 raise InvalidLocalSpecError(
                     f"{ENV_ENGINE}={env_engine!r} is not a known local engine. "
                     f"Expected one of: {', '.join(e.value for e in LocalEngine)}.")
-        found, m, ev = _authoritative(env_url.rstrip("/"), expect, ENV_BASE_URL,
-                                      per_request, transport, spec_model, model_evidence)
-        return _finish(found, m, ev, per_request, transport, Evidence.ENV)
+        found = _authoritative(env_url.rstrip("/"), expect, ENV_BASE_URL, per_request, transport)
+        return _finish(found, spec_model, model_evidence, per_request, transport, Evidence.ENV)
 
     ollama_host = os.environ.get("OLLAMA_HOST")
-    if ollama_host:
+    if ollama_host and engine in (None, LocalEngine.OLLAMA):
         url = parse_ollama_host(ollama_host)
         if url:
-            found, m, ev = _authoritative(url, engine or LocalEngine.OLLAMA, "OLLAMA_HOST",
-                                          per_request, transport, spec_model, model_evidence)
-            return _finish(found, m, ev, per_request, transport, Evidence.ENV)
+            found = _authoritative(url, LocalEngine.OLLAMA, "OLLAMA_HOST", per_request, transport)
+            return _finish(found, spec_model, model_evidence, per_request, transport, Evidence.ENV)
 
     skipped = ""
     for var in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
@@ -288,10 +270,28 @@ def _resolve_uncached(spec, per_request, total, transport):
         if found is not None and not found.blocked:
             return _finish(found, spec_model, model_evidence, per_request, transport)
 
-    include = [engine] if engine else None
-    results = discover(include=include, timeout=per_request, budget=total,
-                       transport=transport)
+    if engine and all(p.engine != engine for p in PROBES):
+        raise NoLocalEngineError(
+            f"Cannot search for {engine.value!r}: its default port is not known. Set "
+            f"{ENV_BASE_URL} to its address, for example http://127.0.0.1:8080.{skipped}")
+
+    results = discover(include=[engine] if engine else None, timeout=per_request,
+                       budget=total, transport=transport)
     usable = [d for d in results if not d.blocked]
+    if engine is not None and usable:
+        matches = [d for d in usable if d.engine in (engine, LocalEngine.UNKNOWN)]
+        if not matches:
+            # Health and model listings do not identify a server by themselves.
+            generic = next((d for d in usable if d.engine in
+                            (LocalEngine.MLX_LM, LocalEngine.TRANSFORMERS_SERVE)), None)
+            if generic is None:
+                wrong = usable[0]
+                raise NoLocalEngineError(
+                    f"Requested local runtime {engine.value!r}, but found "
+                    f"{wrong.engine.value!r} at {wrong.base_url}. Set {ENV_BASE_URL} "
+                    f"to the requested runtime's address.{skipped}")
+            matches = [replace(generic, engine=LocalEngine.UNKNOWN, evidence=Evidence.TABLE)]
+        usable = matches
     if usable:
         return _finish(usable[0], spec_model, model_evidence, per_request, transport)
     if results:

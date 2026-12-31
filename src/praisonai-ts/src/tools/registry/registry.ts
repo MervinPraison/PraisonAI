@@ -6,6 +6,8 @@
  */
 
 import { composeMiddleware } from './middleware';
+import { isMissingPackage } from '../../utils/optional-import';
+import { missingEnv } from './types';
 
 import type {
   ToolMetadata,
@@ -145,7 +147,7 @@ export class ToolsRegistry {
       try {
         // Build middleware chain
         let result: unknown;
-        const executeWithMiddleware = async (): Promise<unknown> => {
+        const executeWithMiddleware = async (toolInput: unknown): Promise<unknown> => {
           // Honour cancellation: if the caller's signal has already aborted,
           // don't start the tool. throwIfAborted exists on Node >= 17.3;
           // fall back to a manual check on older runtimes.
@@ -156,11 +158,11 @@ export class ToolsRegistry {
               throw (ctx.signal as any).reason ?? new Error('The operation was aborted');
             }
           }
-          return originalExecute(input, ctx);
+          return originalExecute(toolInput as TInput, ctx);
         };
 
         if (this.middleware.length === 0) {
-          result = await executeWithMiddleware();
+          result = await executeWithMiddleware(input);
         } else {
           result = await composeMiddleware(...this.middleware)(input, ctx, executeWithMiddleware);
         }
@@ -214,11 +216,12 @@ export class ToolsRegistry {
   }
 
   /**
-   * Check if a tool's optional dependency is installed
+   * Check if a tool's optional dependency is installed. True for a tool that needs none.
    */
   async checkInstalled(id: string): Promise<boolean> {
     const registered = this.tools.get(id);
     if (!registered) return false;
+    if (registered.metadata.needsPackage === false) return true;
 
     if (this.installCache.has(id)) {
       return this.installCache.get(id)!;
@@ -227,10 +230,11 @@ export class ToolsRegistry {
     const { packageName } = registered.metadata;
     let installed: boolean;
     try {
-      await import(packageName);
+      await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ packageName);
       installed = true;
-    } catch {
-      installed = false;
+    } catch (error) {
+      // A package for ES modules only is there, though `require` cannot load it.
+      installed = !isMissingPackage(error, packageName);
     }
 
     // An earlier import must not repopulate the cache after replacement/removal.
@@ -243,17 +247,7 @@ export class ToolsRegistry {
    */
   checkEnvVars(id: string): string[] {
     const registered = this.tools.get(id);
-    if (!registered) {
-      return [];
-    }
-
-    const missing: string[] = [];
-    for (const envVar of registered.metadata.requiredEnv) {
-      if (!process.env[envVar]) {
-        missing.push(envVar);
-      }
-    }
-    return missing;
+    return registered ? missingEnv(registered.metadata) : [];
   }
 
   /**

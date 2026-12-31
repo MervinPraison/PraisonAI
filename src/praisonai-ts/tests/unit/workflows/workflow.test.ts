@@ -3,7 +3,11 @@
  */
 
 import { describe, it, expect, jest } from '@jest/globals';
-import { Workflow, Task, parallel, route, loop, repeat } from '../../../src/workflows';
+import { AgentFlow, Workflow, Task, parallel, route, loop, repeat } from '../../../src/workflows';
+import { Loop } from '../../../src/workflows/loop';
+import { Repeat } from '../../../src/workflows/repeat';
+import { Task as TeamTask } from '../../../src/agent/types';
+import { together } from '../../helpers/wait';
 
 describe('Workflow', () => {
   describe('Basic Workflow', () => {
@@ -83,6 +87,13 @@ describe('Workflow', () => {
       const { output, results } = await workflow.run(0);
       expect(output).toBe(2); // 0 + 1 + 1 (skipped *100)
       expect(results[1].status).toBe('skipped');
+    });
+
+    it('keeps the last output when the last step is skipped', async () => {
+      const skipped = { name: 'skipped', condition: () => false, execute: async () => 'never' };
+      const flow = new Workflow<string, string>('last').step('first', async (input) => `${input}!`).addStep(skipped);
+      expect((await flow.run('hi')).output).toBe('hi!');
+      expect((await new Workflow('all').addStep(skipped).run('hi')).output).toBeUndefined();
     });
 
     it('should run step when condition is true', async () => {
@@ -182,6 +193,30 @@ describe('Workflow', () => {
   });
 });
 
+describe('Ids of flows, steps and tasks', () => {
+  it('are made at the first use, as Cloudflare Workers have no random values while a module loads', () => {
+    const random = jest.spyOn(globalThis.crypto, 'randomUUID');
+    try {
+      const flow = new AgentFlow('at-module-level').step('one', async (x: string) => x).step('two', async (x: string) => x);
+      const made = [flow, new Task({ name: 'step', execute: async () => 1 }), new Loop('step'), new Repeat('step'),
+        new TeamTask({ description: 'Say hi' })];
+      expect(random).not.toHaveBeenCalled();
+      const ids = made.map((one) => one.id);
+      expect(new Set(ids).size).toBe(made.length);
+      expect(made.map((one) => one.id)).toEqual(ids);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
+  it('can still be chosen for the task of a team', () => {
+    const task = new TeamTask({ id: 7, description: 'Say hi' });
+    expect(task.id).toBe(7);
+    task.id = 'other';
+    expect(task.id).toBe('other');
+  });
+});
+
 describe('Parallel Helper', () => {
   it('should run tasks in parallel', async () => {
     const results = await parallel([
@@ -192,15 +227,10 @@ describe('Parallel Helper', () => {
     expect(results).toEqual([1, 2, 3]);
   });
 
-  it('should complete faster than sequential', async () => {
-    const start = Date.now();
-    await parallel([
-      async () => new Promise(resolve => setTimeout(resolve, 50)),
-      async () => new Promise(resolve => setTimeout(resolve, 50)),
-      async () => new Promise(resolve => setTimeout(resolve, 50)),
-    ]);
-    const duration = Date.now() - start;
-    expect(duration).toBeLessThan(150); // Should be ~50ms, not 150ms
+  it('should run all tasks at the same time', async () => {
+    // Each waits for the others: one after the other they would never end.
+    const all = together(3);
+    await expect(parallel([all, all, all])).resolves.toHaveLength(3);
   });
 });
 

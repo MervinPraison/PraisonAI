@@ -9,7 +9,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from .base import KnowledgeStore, KnowledgeDocument, validate_identifier, validate_dimension
+from .base import KnowledgeStore, KnowledgeDocument, validate_identifier, validate_dimension, refuse_filters
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +238,7 @@ class PGVectorKnowledgeStore(KnowledgeStore):
         score_threshold: Optional[float] = None
     ) -> List[KnowledgeDocument]:
         """Search for similar documents."""
+        refuse_filters(filters, "pgvector", "search")
         table = self._table_name(collection)
         conn = self._get_conn()
         try:
@@ -312,6 +313,7 @@ class PGVectorKnowledgeStore(KnowledgeStore):
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
         """Delete documents."""
+        refuse_filters(filters, "pgvector", "delete")
         table = self._table_name(collection)
         conn = self._get_conn()
         try:

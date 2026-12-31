@@ -37,10 +37,21 @@ class ModelPricing:
     output_price_per_1m: float  # Price per 1M output tokens
     context_window: int = 128000
     priced: bool = True  # False when no real price is known for the model
+    cached_input_price_per_1m: Optional[float] = None  # None: no cache rate known
 
-    def calculate_cost(self, input_tokens: int, output_tokens: int) -> float:
-        """Calculate cost for given token counts."""
-        input_cost = (input_tokens / 1_000_000) * self.input_price_per_1m
+    def calculate_cost(self, input_tokens: int, output_tokens: int, cached_tokens: int = 0) -> float:
+        """Calculate cost for given token counts.
+
+        ``cached_tokens`` are the part of ``input_tokens`` read from the
+        provider's prompt cache. They cost the full input price when no cache
+        rate is known.
+        """
+        cached = max(0, min(int(cached_tokens or 0), input_tokens))
+        cached_price = self.cached_input_price_per_1m
+        if cached_price is None:
+            cached_price = self.input_price_per_1m
+        input_cost = ((input_tokens - cached) / 1_000_000) * self.input_price_per_1m
+        input_cost += (cached / 1_000_000) * cached_price
         output_cost = (output_tokens / 1_000_000) * self.output_price_per_1m
         return input_cost + output_cost
 
@@ -48,27 +59,27 @@ class ModelPricing:
 # Default pricing for common models (as of late 2024)
 DEFAULT_PRICING: Dict[str, ModelPricing] = {
     # OpenAI models
-    "gpt-4o": ModelPricing("gpt-4o", 2.50, 10.00, 128000),
-    "gpt-4o-mini": ModelPricing("gpt-4o-mini", 0.15, 0.60, 128000),
+    "gpt-4o": ModelPricing("gpt-4o", 2.50, 10.00, 128000, cached_input_price_per_1m=1.25),
+    "gpt-4o-mini": ModelPricing("gpt-4o-mini", 0.15, 0.60, 128000, cached_input_price_per_1m=0.075),
     "gpt-4-turbo": ModelPricing("gpt-4-turbo", 10.00, 30.00, 128000),
     "gpt-4": ModelPricing("gpt-4", 30.00, 60.00, 8192),
     "gpt-3.5-turbo": ModelPricing("gpt-3.5-turbo", 0.50, 1.50, 16385),
-    "o1": ModelPricing("o1", 15.00, 60.00, 200000),
-    "o1-mini": ModelPricing("o1-mini", 3.00, 12.00, 128000),
+    "o1": ModelPricing("o1", 15.00, 60.00, 200000, cached_input_price_per_1m=7.50),
+    "o1-mini": ModelPricing("o1-mini", 3.00, 12.00, 128000, cached_input_price_per_1m=1.50),
     "o1-preview": ModelPricing("o1-preview", 15.00, 60.00, 128000),
-    "o3-mini": ModelPricing("o3-mini", 1.10, 4.40, 200000),
+    "o3-mini": ModelPricing("o3-mini", 1.10, 4.40, 200000, cached_input_price_per_1m=0.55),
     
     # Anthropic models
-    "claude-3-5-sonnet-20241022": ModelPricing("claude-3-5-sonnet", 3.00, 15.00, 200000),
-    "claude-3-5-sonnet": ModelPricing("claude-3-5-sonnet", 3.00, 15.00, 200000),
-    "claude-3-opus": ModelPricing("claude-3-opus", 15.00, 75.00, 200000),
+    "claude-3-5-sonnet-20241022": ModelPricing("claude-3-5-sonnet", 3.00, 15.00, 200000, cached_input_price_per_1m=0.30),
+    "claude-3-5-sonnet": ModelPricing("claude-3-5-sonnet", 3.00, 15.00, 200000, cached_input_price_per_1m=0.30),
+    "claude-3-opus": ModelPricing("claude-3-opus", 15.00, 75.00, 200000, cached_input_price_per_1m=1.50),
     "claude-3-sonnet": ModelPricing("claude-3-sonnet", 3.00, 15.00, 200000),
-    "claude-3-haiku": ModelPricing("claude-3-haiku", 0.25, 1.25, 200000),
+    "claude-3-haiku": ModelPricing("claude-3-haiku", 0.25, 1.25, 200000, cached_input_price_per_1m=0.025),
     
     # Google models
-    "gemini-2.0-flash": ModelPricing("gemini-2.0-flash", 0.10, 0.40, 1000000),
-    "gemini-1.5-pro": ModelPricing("gemini-1.5-pro", 1.25, 5.00, 2000000),
-    "gemini-1.5-flash": ModelPricing("gemini-1.5-flash", 0.075, 0.30, 1000000),
+    "gemini-2.0-flash": ModelPricing("gemini-2.0-flash", 0.10, 0.40, 1000000, cached_input_price_per_1m=0.025),
+    "gemini-1.5-pro": ModelPricing("gemini-1.5-pro", 1.25, 5.00, 2000000, cached_input_price_per_1m=0.3125),
+    "gemini-1.5-flash": ModelPricing("gemini-1.5-flash", 0.075, 0.30, 1000000, cached_input_price_per_1m=0.01875),
     
     # Default fallback: a rough guess, flagged as unpriced so callers can tell.
     "default": ModelPricing("default", 1.00, 3.00, 128000, priced=False),
@@ -96,6 +107,7 @@ def _data_file_entry(name: str) -> Any:
 def _imported_entry(name: str) -> Any:
     """``name``'s entry in the price map of the imported litellm."""
     try:
+        import praisonaiagents.agent  # noqa: F401  (applies the project .env rule before litellm loads a .env)
         import litellm
 
         return litellm.model_cost.get(name)
@@ -118,11 +130,13 @@ def _litellm_pricing(name: str) -> Optional[ModelPricing]:
         out_cost = entry.get("output_cost_per_token")
         if in_cost is None or out_cost is None:
             continue
+        cache_cost = entry.get("cache_read_input_token_cost")
         return ModelPricing(
             name,
             round(in_cost * 1_000_000, 6),
             round(out_cost * 1_000_000, 6),
             entry.get("max_input_tokens") or 128000,
+            cached_input_price_per_1m=None if cache_cost is None else round(cache_cost * 1_000_000, 6),
         )
     return None
 
@@ -164,9 +178,9 @@ def price_collected_usage(model: Optional[str] = None) -> Dict[str, Any]:
     """Return ``{in, out, cost}`` for usage in the global token collector.
 
     Shared by headless ``code -p`` and the interactive ``/cost`` command so the
-    two can't drift. Each collector model key is priced separately; ``cost`` is
-    ``None`` when tokens were spent on a model with no known price rather than
-    a made-up figure.
+    two can't drift. Each collector model key is priced separately, cached input
+    at the model's cache rate; ``cost`` is ``None`` when tokens were spent on a
+    model with no known price rather than a made-up figure.
     """
     usage: Dict[str, Any] = {"in": 0, "out": 0, "cost": 0.0}
     try:
@@ -182,7 +196,7 @@ def price_collected_usage(model: Optional[str] = None) -> Dict[str, Any]:
 
     by_model = summary.get("by_model") or {}
     if not by_model:
-        by_model = {model or "": {"input_tokens": usage["in"], "output_tokens": usage["out"]}}
+        by_model = {model or "": totals}
     try:
         cost = 0.0
         for model_name, metrics in by_model.items():
@@ -194,7 +208,8 @@ def price_collected_usage(model: Optional[str] = None) -> Dict[str, Any]:
             if not pricing.priced:
                 usage["cost"] = None
                 return usage
-            cost += pricing.calculate_cost(in_tok, out_tok)
+            cached_tok = int((metrics or {}).get("cached_tokens", 0) or 0)
+            cost += pricing.calculate_cost(in_tok, out_tok, cached_tok)
         usage["cost"] = cost
     except Exception:
         usage["cost"] = 0.0
@@ -390,7 +405,7 @@ class CostTracker:
         
         # Calculate cost
         pricing = get_pricing(model)
-        cost = pricing.calculate_cost(input_tokens, output_tokens)
+        cost = pricing.calculate_cost(input_tokens, output_tokens, cached_tokens)
         
         # Create request stats
         stats = RequestStats(
@@ -425,31 +440,32 @@ class CostTracker:
         
         Handles various response formats from different providers.
         """
+        def read_field(value: Any, *names: str) -> Any:
+            for name in names:
+                field = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+                if field is not None:
+                    return field
+            return None
+
         try:
-            # Try to extract usage from response
-            usage = None
-            
-            # OpenAI format
-            if hasattr(response, 'usage'):
-                usage = response.usage
-                input_tokens = getattr(usage, 'prompt_tokens', 0)
-                output_tokens = getattr(usage, 'completion_tokens', 0)
-                cached_tokens = getattr(usage, 'cached_tokens', 0)
-            # Dict format
-            elif isinstance(response, dict) and 'usage' in response:
-                usage = response['usage']
-                input_tokens = usage.get('prompt_tokens', 0)
-                output_tokens = usage.get('completion_tokens', 0)
-                cached_tokens = usage.get('cached_tokens', 0)
-            else:
+            usage = read_field(response, "usage")
+            if usage is None:
                 logger.debug("Could not extract usage from response")
                 return None
-            
+
+            input_tokens = read_field(usage, "prompt_tokens", "input_tokens")
+            output_tokens = read_field(usage, "completion_tokens", "output_tokens")
+            cached_tokens = read_field(usage, "cached_tokens")
+            if cached_tokens is None:
+                for detail_name in ("prompt_tokens_details", "input_tokens_details"):
+                    cached_tokens = read_field(read_field(usage, detail_name), "cached_tokens")
+                    if cached_tokens is not None:
+                        break
             return self.track_request(
                 model=model,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cached_tokens=cached_tokens,
+                input_tokens=input_tokens or 0,
+                output_tokens=output_tokens or 0,
+                cached_tokens=cached_tokens or 0,
                 duration_ms=duration_ms
             )
         except Exception as e:

@@ -2,7 +2,7 @@
  * Run an agent's tools on a compute provider.
  *
  * `toolsRunOn` was already wired end to end -- resolvePlacement picks a place,
- * Agent.invokeTool routes through it -- but the registry `registerToolPlace`
+ * `invokeTool` (agent/loop/tool-calls.ts) routes through it -- but the registry `registerToolPlace`
  * fills was EMPTY. The mechanism existed and nothing populated it, which is why
  * the option sat in the behaviour ledger as unhonoured.
  *
@@ -13,21 +13,27 @@
  * A tool that runs elsewhere must be something the other side can execute. A
  * JavaScript closure cannot cross that boundary, so a tool is dispatched
  * remotely only when it declares a `command` -- otherwise it runs locally and
- * says so, rather than pretending isolation it does not have.
+ * says so, rather than pretending isolation it does not have. The SDK's own
+ * tools for commands, files and code bring their `runOnPlace` and always run there.
  */
 import {
   registerToolPlace,
   type ToolPlaceLike,
 } from '../agent/features/placement';
-import { ComputeError, type ComputeInstance, type ComputeProvider } from './types';
-import { DockerCompute } from './docker';
-import { LocalCompute } from './local';
+import type { ToolContext } from '../tools/decorator';
+import { BUILTIN_COMPUTE } from './builtin';
+import { ComputeError, type ComputeConfig, type ComputeInstance, type ComputeProvider, type ExecResult } from './types';
 
 /** A tool that can run on a compute provider declares how to invoke itself. */
 export interface RemotableTool {
   /** Shell command template. `{{arg}}` placeholders are filled from args. */
   command?: string;
 }
+
+/** Runs a tool of the SDK with commands on the place, which starts with the first one. */
+export type RunOnPlace = (
+  args: Record<string, any>, execute: (command: string, timeoutSeconds: number) => Promise<ExecResult>, placeName: string, context?: ToolContext,
+) => Promise<unknown>;
 
 function fillCommand(template: string, args: Record<string, unknown>): string {
   return template.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_match, key: string) => {
@@ -43,10 +49,12 @@ export class ComputeToolPlace implements ToolPlaceLike {
   readonly placeName: string;
   private provider: ComputeProvider;
   private instance: ComputeInstance | null = null;
+  private starting?: Promise<ComputeInstance>;
   private commands: Record<string, string>;
   private warnedHostFallback = new Set<string>();
 
-  constructor(provider: ComputeProvider, commands: Record<string, string> = {}) {
+  /** `config` is what the instance is started with: image, env, packages and so on. */
+  constructor(provider: ComputeProvider, commands: Record<string, string> = {}, private readonly config: ComputeConfig = {}) {
     this.provider = provider;
     this.placeName = provider.name;
     this.commands = commands;
@@ -57,26 +65,42 @@ export class ComputeToolPlace implements ToolPlaceLike {
     this.commands[toolName] = command;
   }
 
-  private async ensureInstance(): Promise<ComputeInstance> {
-    if (this.instance && this.instance.status === 'running') return this.instance;
+  /** Tools that are called together share the instance that the first of them starts. */
+  private ensureInstance(): Promise<ComputeInstance> {
+    if (this.instance && this.instance.status === 'running') return Promise.resolve(this.instance);
+    return (this.starting ??= this.start().finally(() => { this.starting = undefined; }));
+  }
+
+  /** One function for the place, so that tools can tell which of them share one. */
+  private readonly execute: Parameters<RunOnPlace>[1] = async (command, timeoutSeconds) =>
+    this.provider.execute((await this.ensureInstance()).id, command, { timeoutSeconds });
+
+  private async start(): Promise<ComputeInstance> {
     if (!(await this.provider.isAvailable())) {
       throw new ComputeError(
-        `toolsRunOn='${this.placeName}' but that provider is not available here. ` +
+        `toolsRunOn='${this.placeName}' but that provider is not available here` +
+          `${this.provider.needs ? ` (it needs ${this.provider.needs})` : ''}. ` +
           `Tools would silently run on the host instead, which is the opposite of ` +
           `what asking for a sandbox means.`,
         this.placeName
       );
     }
-    this.instance = await this.provider.provision();
+    this.instance = await this.provider.provision(this.config);
     return this.instance;
   }
 
   async runTool(
     toolName: string,
     args: Record<string, unknown>,
-    localImplementation: () => Promise<unknown>
+    localImplementation: () => Promise<unknown>,
+    tool?: object,
+    context?: ToolContext
   ): Promise<unknown> {
     const template = this.commands[toolName];
+    const { runOnPlace } = (tool ?? {}) as { runOnPlace?: RunOnPlace };
+    if (!template && runOnPlace && this.placeName !== 'local') {
+      return runOnPlace(args, this.execute, this.placeName, context);
+    }
     if (!template) {
       // No command declared: a JS closure cannot cross the boundary. Run it
       // locally and SAY so, rather than implying isolation that is not there.
@@ -114,6 +138,7 @@ export class ComputeToolPlace implements ToolPlaceLike {
   }
 
   async shutdown(): Promise<void> {
+    await this.starting?.catch(() => undefined);
     if (this.instance) {
       await this.provider.shutdown(this.instance.id);
       this.instance = null;
@@ -133,6 +158,10 @@ let registered = false;
 export function registerComputeToolPlaces(): void {
   if (registered) return;
   registered = true;
-  registerToolPlace('local', () => new ComputeToolPlace(new LocalCompute()));
-  registerToolPlace('docker', () => new ComputeToolPlace(new DockerCompute()));
+  for (const name of Object.keys(BUILTIN_COMPUTE)) registerToolPlace(name, () => builtinComputePlace(name));
+}
+
+/** A new place for one of the providers that ship with the SDK. */
+export function builtinComputePlace(name: string, commands?: Record<string, string>): ComputeToolPlace {
+  return new ComputeToolPlace(BUILTIN_COMPUTE[name](), commands);
 }

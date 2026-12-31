@@ -13,7 +13,7 @@ researcher = Agent(
     name="Researcher",
     role="Research Assistant",
     goal="Find and summarize information",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 # Create tasks with variables

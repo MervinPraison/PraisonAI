@@ -26,6 +26,8 @@ class KnowledgeStoreProtocol(Protocol):
     1. Return SearchResult/SearchResultItem with metadata as dict (never None)
     2. Handle identifier scoping (user_id/agent_id/run_id) appropriately
     3. Provide clear error messages for missing required parameters
+    4. Set ``reranks = False`` when ``search()`` ignores a configured reranker;
+       a store without that attribute is taken to rerank
     """
     
     def search(
@@ -231,3 +233,16 @@ class BackendNotAvailableError(KnowledgeBackendError):
         if reason:
             msg += f": {reason}"
         super().__init__(msg)
+
+
+@runtime_checkable
+class KnowledgeStoreExistsProtocol(Protocol):
+    """Optional: a knowledge store that can tell a gone entry from an unreachable store.
+
+    ``Knowledge.index()`` asks it when a delete fails, so that it keeps the ids
+    of chunks that may still be stored.
+    """
+
+    def exists(self, memory_id: str) -> bool:
+        """Whether the entry is stored; raises when the store cannot be asked."""
+        ...

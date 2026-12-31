@@ -8,7 +8,7 @@
 //! - TraceSink, TraceSinkProtocol, ContextTraceSink
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::knowledge::{ChunkingConfig, Knowledge, RetrieverProtocol};
 use crate::llm::LlmProvider;
 use crate::rag::{RAGConfig, RAGResult, RAG};
+use crate::sync;
 
 // =============================================================================
 // Context Agent
@@ -443,7 +444,7 @@ impl FastContext {
 /// Auto agents configuration
 #[derive(Debug, Clone, Default)]
 pub struct AutoAgentsConfig {
-    /// Task description
+    /// Task description, for your own use: `generate_with` takes the task
     pub task: String,
     /// Number of agents to create. The model decides if it is not set.
     pub num_agents: Option<usize>,
@@ -823,18 +824,18 @@ impl ContextTraceSink {
 
     /// Get all events
     pub fn events(&self) -> Vec<TraceEvent> {
-        self.events.read().unwrap_or_else(PoisonError::into_inner).clone()
+        sync::read(&self.events).clone()
     }
 
     /// Clear events
     pub fn clear(&self) {
-        self.events.write().unwrap_or_else(PoisonError::into_inner).clear();
+        sync::write(&self.events).clear();
     }
 }
 
 impl TraceSinkProtocol for ContextTraceSink {
     fn write(&self, event: &TraceEvent) {
-        let mut events = self.events.write().unwrap_or_else(PoisonError::into_inner);
+        let mut events = sync::write(&self.events);
         events.push(event.clone());
         let excess = events.len().saturating_sub(self.max_events);
         events.drain(..excess);

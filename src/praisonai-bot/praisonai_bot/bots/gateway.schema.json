@@ -212,6 +212,7 @@
         },
         "mode": {
           "default": "poll",
+          "description": "One of poll, ws, webhook or hybrid. For WhatsApp: cloud (the default there) or web.",
           "title": "Mode",
           "type": "string"
         },
@@ -343,6 +344,22 @@
               "type": "string"
             },
             {
+              "type": "integer"
+            },
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
               "type": "null"
             }
           ],
@@ -355,6 +372,22 @@
               "type": "string"
             },
             {
+              "type": "integer"
+            },
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            {
               "type": "null"
             }
           ],
@@ -362,11 +395,22 @@
           "title": "User Allowed Commands"
         },
         "routes": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Routes",
-          "type": "object"
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            }
+          ],
+          "title": "Routes"
         },
         "routing": {
           "anyOf": [
@@ -418,13 +462,17 @@
         "streaming": {
           "anyOf": [
             {
+              "type": "boolean"
+            },
+            {
               "$ref": "#/$defs/StreamingConfigSchema"
             },
             {
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "title": "Streaming"
         },
         "home_channel": {
           "anyOf": [
@@ -510,16 +558,23 @@
         "stt": {
           "anyOf": [
             {
+              "type": "boolean"
+            },
+            {
               "$ref": "#/$defs/SttConfigSchema"
             },
             {
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "title": "Stt"
         },
         "voice": {
           "anyOf": [
+            {
+              "type": "boolean"
+            },
             {
               "$ref": "#/$defs/TtsConfigSchema"
             },
@@ -527,7 +582,8 @@
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "title": "Voice"
         },
         "allow_shell": {
           "default": false,
@@ -562,8 +618,18 @@
               "type": "string"
             },
             {
+              "type": "integer"
+            },
+            {
               "items": {
-                "type": "string"
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
               },
               "type": "array"
             },
@@ -597,6 +663,19 @@
           ],
           "default": null,
           "title": "Approval Webhook Url"
+        },
+        "approval_notify_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "URL that gets a JSON POST when an approval waits in the gateway queue, such as a phone push relay.",
+          "title": "Approval Notify Url"
         },
         "approval_http_host": {
           "anyOf": [
@@ -1192,6 +1271,163 @@
       "title": "TtsConfigSchema",
       "type": "object"
     },
+    "GatewayAuthSchema": {
+      "additionalProperties": false,
+      "description": "Typed schema for ``gateway.auth`` (tokens and trusted_proxy).",
+      "properties": {
+        "tokens": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/TokenGrantSchema"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tokens"
+        },
+        "trusted_proxy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrustedProxyAuthSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "GatewayAuthSchema",
+      "type": "object"
+    },
+    "GatewayExecutorLimitsSchema": {
+      "additionalProperties": false,
+      "description": "Limits of one turn in its own process (``gateway.executor.limits``).",
+      "properties": {
+        "wall_seconds": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "End the process of a turn after this time.",
+          "title": "Wall Seconds"
+        },
+        "memory_mb": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Address space of the process, and of each program it starts. This is more than the memory they use. Not applied on Windows and macOS.",
+          "title": "Memory Mb"
+        }
+      },
+      "title": "GatewayExecutorLimitsSchema",
+      "type": "object"
+    },
+    "GatewayExecutorSchema": {
+      "additionalProperties": false,
+      "description": "Where the turns of WebSocket sessions run (``gateway.executor``).",
+      "properties": {
+        "kind": {
+          "enum": [
+            "in_process",
+            "subprocess"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayExecutorLimitsSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "GatewayExecutorSchema",
+      "type": "object"
+    },
+    "GatewayPreflightSchema": {
+      "additionalProperties": false,
+      "description": "``gateway.preflight``: the checks that ``gateway start`` runs first.",
+      "properties": {
+        "strict": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Strict"
+        },
+        "verify_turn": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verify Turn"
+        },
+        "verify_turn_prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verify Turn Prompt"
+        },
+        "verify_turn_timeout": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verify Turn Timeout"
+        }
+      },
+      "title": "GatewayPreflightSchema",
+      "type": "object"
+    },
     "HealthMonitorSchema": {
       "additionalProperties": false,
       "description": "Schema for the gateway channel health-monitor block (``gateway.health``).\n\nMirrors the knobs read by ``gateway/server.py`` (via\n``HealthMonitorConfig.from_dict``) so a misspelled threshold is caught at\nload time instead of silently falling back to the default.",
@@ -1558,6 +1794,195 @@
       "title": "OutboundHookSchema",
       "type": "object"
     },
+    "PushSchema": {
+      "additionalProperties": false,
+      "description": "``gateway.push``. No code starts the rest of the push service yet, so\nonly ``redis`` is accepted.",
+      "properties": {
+        "redis": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RedisSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "PushSchema",
+      "type": "object"
+    },
+    "RedisSchema": {
+      "additionalProperties": false,
+      "description": "``gateway.push.redis``: the Redis server that several gateways share.",
+      "properties": {
+        "url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "port": {
+          "anyOf": [
+            {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Port"
+        },
+        "db": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Db"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "prefix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prefix"
+        }
+      },
+      "title": "RedisSchema",
+      "type": "object"
+    },
+    "TokenGrantSchema": {
+      "additionalProperties": false,
+      "description": "Per-token entry under ``gateway.auth.tokens``.",
+      "properties": {
+        "token": {
+          "title": "Token",
+          "type": "string"
+        },
+        "scopes": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scopes"
+        },
+        "agents": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Agents"
+        }
+      },
+      "required": [
+        "token"
+      ],
+      "title": "TokenGrantSchema",
+      "type": "object"
+    },
+    "TrustedProxyAuthSchema": {
+      "additionalProperties": false,
+      "description": "Trusted-proxy operator auth policy under ``gateway.auth.trusted_proxy`` (#8279).",
+      "properties": {
+        "identity_header": {
+          "default": "X-Operator-Id",
+          "title": "Identity Header",
+          "type": "string"
+        },
+        "scopes_by_user": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "$ref": "#/$defs/OperatorGrantSchema"
+              }
+            ]
+          },
+          "title": "Scopes By User",
+          "type": "object"
+        },
+        "allow_unlisted": {
+          "default": false,
+          "title": "Allow Unlisted",
+          "type": "boolean"
+        },
+        "default_scopes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Default Scopes",
+          "type": "array"
+        }
+      },
+      "title": "TrustedProxyAuthSchema",
+      "type": "object"
+    },
     "GatewayServerSchema": {
       "additionalProperties": false,
       "description": "Typed schema for the ``gateway:`` server block (issue #3050).\n\nReplaces the previous opaque ``Dict[str, Any]`` so a misspelled or\nmistyped server knob (``drain_timout``, ``\"10s\"`` instead of ``10``) is\nrejected at load time with a friendly, field-named error instead of being\nsilently dropped and running with the default. Field names/types/ranges\nmirror core's ``praisonaiagents.gateway.config.GatewayConfig`` so there is\none definition of a gateway server setting.\n\n``extra=\"forbid\"`` surfaces unknown keys; ``hooks`` is validated as a\nnested list here too since the runtime accepts hooks nested under\n``gateway:``.",
@@ -1672,15 +2097,13 @@
         "auth": {
           "anyOf": [
             {
-              "additionalProperties": true,
-              "type": "object"
+              "$ref": "#/$defs/GatewayAuthSchema"
             },
             {
               "type": "null"
             }
           ],
-          "default": null,
-          "title": "Auth"
+          "default": null
         },
         "auth_scopes": {
           "anyOf": [
@@ -1784,6 +2207,18 @@
           ],
           "default": null,
           "title": "Per Turn Timeout"
+        },
+        "executor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayExecutorSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With kind subprocess, each turn of a WebSocket session runs in a new process that can be killed alone. Such a turn has no live token stream, denies tools that need approval and does not run hooks added in Python. The limits apply only to it. Set max_concurrent_runs to bound the number of processes. Read when the gateway starts."
         },
         "ssl_cert": {
           "anyOf": [
@@ -1897,7 +2332,7 @@
             }
           ],
           "default": null,
-          "description": "Share per_user_per_minute across workers on one host using a local SQLite file. Store errors temporarily reject new turns.",
+          "description": "Share per_user_per_minute across workers on one host using a local SQLite file, or across replicas on different hosts using Redis. Store errors temporarily reject new turns.",
           "title": "Admission"
         },
         "preauth_max_connections_per_ip": {
@@ -2063,6 +2498,17 @@
           "default": null,
           "title": "Turn Lock"
         },
+        "push": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PushSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "control": {
           "anyOf": [
             {
@@ -2088,6 +2534,142 @@
           ],
           "default": null,
           "title": "Forensics"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Session"
+        },
+        "watchdog": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Watchdog"
+        },
+        "lifecycle": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lifecycle"
+        },
+        "preflight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayPreflightSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "logging": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Logging"
+        },
+        "tracing": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tracing"
+        },
+        "hooks_idempotency": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hooks Idempotency"
+        },
+        "max_concurrent_runs_per_scope": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Concurrent Runs Per Scope"
+        },
+        "max_rss_mb": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Memory limit of the gateway process in MiB. New turns are refused above it. Above 90% of it they wait for a running turn to end, if max_concurrent_runs is set too. 0 = no limit.",
+          "title": "Max Rss Mb"
+        },
+        "revoke_on_secret_rotation": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revoke On Secret Rotation"
         },
         "hooks": {
           "anyOf": [
@@ -2118,6 +2700,22 @@
           ],
           "default": null,
           "title": "Hooks Outbound"
+        },
+        "tunnel": {
+          "anyOf": [
+            {
+              "enum": [
+                "cloudflared",
+                "ngrok"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tunnel"
         }
       },
       "title": "GatewayServerSchema",
@@ -2361,6 +2959,77 @@
       "default": null,
       "title": "User Allowed Commands"
     },
+    "respond_to": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Respond To"
+    },
+    "respond_to_groups": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Respond To Groups"
+    },
+    "respond_to_all": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Respond To All"
+    },
     "agent": {
       "anyOf": [
         {
@@ -2403,8 +3072,18 @@
                 "type": "string"
               },
               {
+                "type": "integer"
+              },
+              {
                 "items": {
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
                 },
                 "type": "array"
               }

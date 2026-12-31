@@ -6,6 +6,9 @@ Langfuse instances for observability and evaluation of agent workflows.
 
 import os
 import json
+import re
+import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -20,6 +23,33 @@ from rich.panel import Panel
 from rich import box
 
 app = typer.Typer(name="langfuse", help="Langfuse observability platform")
+
+
+# The `ports` entry of the web UI: anything published to port 3000 of the container.
+_UI_PORT_LINE = re.compile(r"""(?m)^(\s*-\s*)(["']?)(?:[^\s"'#]*:)?\d+:3000\2(?=\s*(?:#.*)?$)""")
+
+
+def _publish_ui_on(compose_file: Path, host: str, port: int) -> bool:
+    """Write *host* and *port* into the web UI's port mapping; False if there is none.
+
+    Docker takes an address there, so a name is looked up. Raises OSError for
+    a name that has none.
+    """
+    address = f"[{host.strip('[]')}]" if ":" in host else socket.gethostbyname(host)
+    if not compose_file.exists():
+        return False
+    content, found = _UI_PORT_LINE.subn(
+        lambda m: f'{m.group(1)}"{address}:{port}:3000"', compose_file.read_text())
+    if found:
+        compose_file.write_text(content)
+    return bool(found)
+
+
+def _write_private(path: Path, content: str) -> None:
+    """Write a file that holds credentials: only the user may read it."""
+    with open(path, "w", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        os.chmod(path, 0o600)  # also for a file from an earlier version
+        f.write(content)
 
 
 def _format_publishers(publishers):
@@ -55,7 +85,7 @@ def langfuse_start(
         None, "--email", "-e", help="Initial admin email (default: admin@langfuse.com)"
     ),
     password: str = typer.Option(
-        None, "--password", "-pw", help="Initial admin password (default: admin12345)"
+        None, "--password", "-pw", help="Initial admin password (default: a random one, shown once)"
     ),
 ):
     """Start local Langfuse server (Docker).
@@ -109,6 +139,9 @@ def langfuse_start(
     else:
         console.print("[green]✅ Langfuse repository already exists[/green]")
     
+    if ":" in host:
+        host = f"[{host.strip('[]')}]"  # an IPv6 address in a URL
+
     # Check if containers are already running
     try:
         result = subprocess.run([
@@ -122,13 +155,18 @@ def langfuse_start(
     except subprocess.CalledProcessError:
         pass
     
-    # Update docker-compose.yml port if different from default
-    if port != 3000:
-        compose_file = repo_path / "docker-compose.yml"
-        if compose_file.exists():
-            content = compose_file.read_text()
-            content = content.replace("3000:3000", f"{port}:3000")
-            compose_file.write_text(content)
+    # Publish the web UI on the chosen address and port, also on a later start
+    compose_file = repo_path / "docker-compose.yml"
+    try:
+        published = _publish_ui_on(compose_file, host, port)
+    except OSError:
+        console.print(f"[red]❌ --host {host} is not an address of this machine[/red]")
+        raise typer.Abort()
+    if not published:
+        console.print(
+            f"[yellow]⚠️  No port mapping for the web UI in {compose_file}: "
+            "--host and --port are not applied, check its address[/yellow]"
+        )
     
     # Set up initial credentials via .env file
     env_file = repo_path / ".env"
@@ -142,14 +180,28 @@ def langfuse_start(
                 env_vars[key.strip()] = value.strip()
     
     # Set default or custom credentials
-    default_email = email or "admin@langfuse.com"
-    default_password = password or "admin12345"
+    saved_email = env_vars.get("LANGFUSE_INIT_USER_EMAIL")
+    default_email = email or saved_email or "admin@langfuse.com"
+    # The first start creates the login, so a later one keeps what the file holds.
+    saved_password = env_vars.get("LANGFUSE_INIT_USER_PASSWORD")
+    never_used = bool(saved_password) and not env_vars.get("LANGFUSE_INIT_ORG_ID")
+    if never_used and (password or saved_password == "admin12345"):
+        saved_password = None  # Langfuse creates no login without an organisation id
+    elif saved_email and default_email != saved_email:
+        saved_password = None  # another login, so not with the password of the first
+    if password and saved_password and password != saved_password:
+        # Langfuse reads it only when it creates the login, so the file would name a wrong one.
+        console.print(f"[yellow]⚠️  --password is not used: the login was made with the password in "
+                      f"{env_file}. Change it in the web UI.[/yellow]")
+    default_password = saved_password or password or secrets.token_urlsafe(18)
+    new_password = not password and not saved_password
     default_name = "Admin User"
     
     # Update with Langfuse init user environment variables
     env_vars["LANGFUSE_INIT_USER_EMAIL"] = default_email
     env_vars["LANGFUSE_INIT_USER_PASSWORD"] = default_password
     env_vars["LANGFUSE_INIT_USER_NAME"] = default_name
+    env_vars["LANGFUSE_INIT_ORG_ID"] = org_id = env_vars.get("LANGFUSE_INIT_ORG_ID") or "default-org"
     env_vars["LANGFUSE_INIT_ORG_NAME"] = "Default Org"
     env_vars["LANGFUSE_INIT_PROJECT_NAME"] = "Default Project"
     
@@ -158,12 +210,20 @@ def langfuse_start(
     env_content += f"LANGFUSE_INIT_USER_EMAIL={default_email}\n"
     env_content += f"LANGFUSE_INIT_USER_PASSWORD={default_password}\n"
     env_content += f"LANGFUSE_INIT_USER_NAME={default_name}\n"
+    env_content += f"LANGFUSE_INIT_ORG_ID={org_id}\n"  # the login is created only with this id
     env_content += f"LANGFUSE_INIT_ORG_NAME=Default Org\n"
     env_content += f"LANGFUSE_INIT_PROJECT_NAME=Default Project\n"
     env_content += "LANGFUSE_INIT_PROJECT_ID=default-project\n"
-    env_file.write_text(env_content)
+    _write_private(env_file, env_content)
     
     console.print(f"[dim]📄 Initial user: {default_email}[/dim]")
+    if new_password:
+        console.print(f"[bold]🔑 Initial password: {default_password}[/bold] (shown once, saved in {env_file})")
+        if never_used:
+            console.print(f"[dim]If you already signed up as {default_email}, your own password still applies.[/dim]")
+    elif default_password == "admin12345":
+        console.print("[yellow]⚠️  This login was made with the old default password. "
+                      "Change it in the web UI if you still use it.[/yellow]")
     
     # Start Docker Compose
     console.print(f"[blue]🚀 Starting Langfuse on {host}:{port}[/blue]")
@@ -203,7 +263,7 @@ def langfuse_start(
             console.print()
             console.print("[bold green]🎉 Langfuse is ready![/bold green]")
             console.print(f"[blue]🌐 Web UI: http://{host}:{port}[/blue]")
-            console.print(f"[dim]Login: {default_email} / {default_password[:3]}***[/dim]")
+            console.print(f"[dim]Login: {default_email}, password in {env_file}[/dim]")
             console.print()
             console.print("[bold]Next steps:[/bold]")
             console.print("1. Open the web UI and login")
@@ -528,7 +588,7 @@ def langfuse_config(
     for key, value in config_data.items():
         content_lines.append(f"{key}={value}")
     
-    config_file.write_text('\n'.join(content_lines) + '\n')
+    _write_private(config_file, '\n'.join(content_lines) + '\n')
     
     console.print(f"[green]✅ Configuration saved to {config_file}[/green]")
     console.print("\n[blue]💡 To use this configuration, either:[/blue]")
@@ -670,6 +730,50 @@ def langfuse_version():
             pass
 
 
+def _client(console):
+    """Return the API client for the saved config, or print what is missing and abort."""
+    try:
+        from praisonai.cli.langfuse_client import LangfuseClient
+    except ImportError:
+        console.print("[red]❌ Langfuse client not available[/red]")
+        raise typer.Abort()
+    
+    try:
+        return LangfuseClient.from_config_file()
+    except FileNotFoundError as e:
+        console.print(f"[red]❌ {e}[/red]")
+        console.print("[yellow]Run 'praisonai langfuse config --public-key ... --secret-key ...' first[/yellow]")
+        raise typer.Abort()
+    except ValueError as e:
+        console.print(f"[red]❌ {e}[/red]")
+        raise typer.Abort()
+
+
+def _abort(console, error):
+    """Print the error of a list command with a hint, and abort."""
+    from praisonai.cli.langfuse_client import LangfuseAPIError
+    
+    if isinstance(error, LangfuseAPIError):
+        console.print(f"[red]❌ API Error: {error}[/red]")
+        if "401" in str(error):
+            console.print("[yellow]Check your LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY[/yellow]")
+        elif "connection" in str(error).lower():
+            console.print("[yellow]Ensure Langfuse is running: praisonai langfuse status[/yellow]")
+    else:
+        console.print(f"[red]❌ Error: {error}[/red]")
+    raise typer.Abort()
+
+
+def _format_time(value, time_format, raw, missing="unknown"):
+    """Format an ISO timestamp; ``raw`` is the part shown of one that does not parse."""
+    if not value:
+        return missing
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).strftime(time_format)
+    except Exception:
+        return str(value)[raw]
+
+
 @app.command("traces")
 def langfuse_traces(
     limit: int = typer.Option(20, "--limit", "-n", help="Maximum number of traces to show"),
@@ -690,23 +794,7 @@ def langfuse_traces(
     """
     console = Console()
     
-    # Import the client
-    try:
-        from praisonai.cli.langfuse_client import LangfuseClient, LangfuseAPIError
-    except ImportError:
-        console.print("[red]❌ Langfuse client not available[/red]")
-        raise typer.Abort()
-    
-    # Load client from config
-    try:
-        client = LangfuseClient.from_config_file()
-    except FileNotFoundError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        console.print("[yellow]Run 'praisonai langfuse config --public-key ... --secret-key ...' first[/yellow]")
-        raise typer.Abort()
-    except ValueError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        raise typer.Abort()
+    client = _client(console)
     
     # Fetch traces
     try:
@@ -733,16 +821,7 @@ def langfuse_traces(
             trace_id = trace.get("id", "unknown")[:12] + "..."
             name = trace.get("name", "unnamed")
             
-            # Parse timestamp
-            ts = trace.get("timestamp", "")
-            if ts:
-                try:
-                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    timestamp = dt.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    timestamp = str(ts)[:16]
-            else:
-                timestamp = "unknown"
+            timestamp = _format_time(trace.get("timestamp"), "%Y-%m-%d %H:%M", slice(16))
             
             session = trace.get("sessionId", "")[:8] + "..." if trace.get("sessionId") else "-"
             obs_count = len(trace.get("observations", []))
@@ -755,16 +834,8 @@ def langfuse_traces(
         if traces:
             console.print(f"[dim]View details: praisonai langfuse show {traces[0].get('id')}[/dim]")
         
-    except LangfuseAPIError as e:
-        console.print(f"[red]❌ API Error: {e}[/red]")
-        if "401" in str(e):
-            console.print("[yellow]Check your LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY[/yellow]")
-        elif "connection" in str(e).lower():
-            console.print("[yellow]Ensure Langfuse is running: praisonai langfuse status[/yellow]")
-        raise typer.Abort()
     except Exception as e:
-        console.print(f"[red]❌ Error: {e}[/red]")
-        raise typer.Abort()
+        _abort(console, e)
 
 
 @app.command("sessions")
@@ -783,23 +854,7 @@ def langfuse_sessions(
     """
     console = Console()
     
-    # Import the client
-    try:
-        from praisonai.cli.langfuse_client import LangfuseClient, LangfuseAPIError
-    except ImportError:
-        console.print("[red]❌ Langfuse client not available[/red]")
-        raise typer.Abort()
-    
-    # Load client from config
-    try:
-        client = LangfuseClient.from_config_file()
-    except FileNotFoundError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        console.print("[yellow]Run 'praisonai langfuse config --public-key ... --secret-key ...' first[/yellow]")
-        raise typer.Abort()
-    except ValueError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        raise typer.Abort()
+    client = _client(console)
     
     # Fetch sessions
     try:
@@ -819,16 +874,7 @@ def langfuse_sessions(
         for session in sessions:
             session_id = session.get("id", "unknown")[:16] + "..."
             
-            # Parse timestamp
-            ts = session.get("createdAt", "")
-            if ts:
-                try:
-                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    created = dt.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    created = str(ts)[:16]
-            else:
-                created = "unknown"
+            created = _format_time(session.get("createdAt"), "%Y-%m-%d %H:%M", slice(16))
             
             trace_count = session.get("traceCount", len(session.get("traces", [])))
             
@@ -840,16 +886,8 @@ def langfuse_sessions(
         if sessions:
             console.print(f"[dim]View traces in session: praisonai langfuse traces --session {sessions[0].get('id')}[/dim]")
         
-    except LangfuseAPIError as e:
-        console.print(f"[red]❌ API Error: {e}[/red]")
-        if "401" in str(e):
-            console.print("[yellow]Check your LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY[/yellow]")
-        elif "connection" in str(e).lower():
-            console.print("[yellow]Ensure Langfuse is running: praisonai langfuse status[/yellow]")
-        raise typer.Abort()
     except Exception as e:
-        console.print(f"[red]❌ Error: {e}[/red]")
-        raise typer.Abort()
+        _abort(console, e)
 
 
 @app.command("show")
@@ -868,23 +906,8 @@ def langfuse_show(
     """
     console = Console()
     
-    # Import the client
-    try:
-        from praisonai.cli.langfuse_client import LangfuseClient, LangfuseAPIError
-    except ImportError:
-        console.print("[red]❌ Langfuse client not available[/red]")
-        raise typer.Abort()
-    
-    # Load client from config
-    try:
-        client = LangfuseClient.from_config_file()
-    except FileNotFoundError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        console.print("[yellow]Run 'praisonai langfuse config --public-key ... --secret-key ...' first[/yellow]")
-        raise typer.Abort()
-    except ValueError as e:
-        console.print(f"[red]❌ {e}[/red]")
-        raise typer.Abort()
+    client = _client(console)
+    from praisonai.cli.langfuse_client import LangfuseAPIError
     
     # Fetch trace details
     try:
@@ -901,16 +924,7 @@ def langfuse_show(
         meta_table.add_column("Key", style="yellow")
         meta_table.add_column("Value", style="white")
         
-        # Parse timestamp
-        ts = trace.get("timestamp", "")
-        if ts:
-            try:
-                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                timestamp = dt.strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                timestamp = str(ts)
-        else:
-            timestamp = "unknown"
+        timestamp = _format_time(trace.get("timestamp"), "%Y-%m-%d %H:%M:%S", slice(None))
         
         meta_table.add_row("Timestamp:", timestamp)
         meta_table.add_row("Session:", trace.get("sessionId", "-"))
@@ -938,16 +952,7 @@ def langfuse_show(
                 obs_type = obs.get("type", "unknown")
                 name = obs.get("name", "unnamed")
                 
-                # Parse start time
-                start_ts = obs.get("startTime", "")
-                if start_ts:
-                    try:
-                        dt = datetime.fromisoformat(start_ts.replace("Z", "+00:00"))
-                        start_time = dt.strftime("%H:%M:%S")
-                    except Exception:
-                        start_time = str(start_ts)[11:19]
-                else:
-                    start_time = "-"
+                start_time = _format_time(obs.get("startTime"), "%H:%M:%S", slice(11, 19), missing="-")
                 
                 status = obs.get("level", "DEFAULT")
                 if obs.get("statusMessage"):

@@ -102,6 +102,8 @@ class RuntimeClient:
 
         Raises:
             RuntimeUnavailable: if the runtime is unreachable or errors out.
+            InterruptedError: if a limit or a cancel ended the turn. Its tools
+                may have run, so the caller must not run the prompt again.
         """
         payload: Dict[str, Any] = {"prompt": prompt}
         if model:
@@ -111,6 +113,8 @@ class RuntimeClient:
         if event_id:
             payload["event_id"] = event_id
         result = self._post("/run", payload)
+        if result.get("interrupted") is True:
+            raise InterruptedError(result.get("error") or "Agent run was interrupted")
         if not result.get("ok", False):
             raise RuntimeUnavailable(result.get("error", "runtime run failed"))
         stop_reason = result.get("stop_reason")

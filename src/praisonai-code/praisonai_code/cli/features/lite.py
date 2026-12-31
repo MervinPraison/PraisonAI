@@ -6,7 +6,7 @@ Usage: praisonai lite [run|info]
 """
 
 import os
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 from .base import FlagHandler
 
 
@@ -130,7 +130,7 @@ print(f"Result: {result.output}")  # Output: 8
     def run_lite_agent(
         self,
         prompt: str,
-        model: str = "gpt-6-luna",
+        model: Optional[str] = None,
         provider: str = "openai"
     ) -> str:
         """
@@ -138,40 +138,33 @@ print(f"Result: {result.output}")  # Output: 8
         
         Args:
             prompt: The prompt to send to the agent
-            model: Model name to use
+            model: Model name to use, or None for the default of the provider
             provider: LLM provider (openai, anthropic)
             
         Returns:
             Agent response
+
+        Raises:
+            RuntimeError: If the provider is unknown or its key is not set
         """
-        try:
-            from praisonaiagents.lite import LiteAgent, create_openai_llm_fn, create_anthropic_llm_fn
-            
-            # Create LLM function based on provider
-            if provider == "openai":
-                if not os.environ.get("OPENAI_API_KEY"):
-                    return "Error: OPENAI_API_KEY not set"
-                llm_fn = create_openai_llm_fn(model=model)
-            elif provider == "anthropic":
-                if not os.environ.get("ANTHROPIC_API_KEY"):
-                    return "Error: ANTHROPIC_API_KEY not set"
-                llm_fn = create_anthropic_llm_fn(model=model)
-            else:
-                return f"Error: Unknown provider '{provider}'. Use 'openai' or 'anthropic'."
-            
-            # Create and run agent
-            agent = LiteAgent(
-                name="LiteCLIAgent",
-                llm_fn=llm_fn,
-                instructions="You are a helpful assistant. Keep responses concise."
-            )
-            
-            return agent.chat(prompt)
-            
-        except ImportError as e:
-            return f"Error: {e}"
-        except Exception as e:
-            return f"Error: {e}"
+        from praisonaiagents.lite import LiteAgent, create_openai_llm_fn, create_anthropic_llm_fn
+        
+        providers = {
+            "openai": ("OPENAI_API_KEY", create_openai_llm_fn),
+            "anthropic": ("ANTHROPIC_API_KEY", create_anthropic_llm_fn),
+        }
+        if provider not in providers:
+            raise RuntimeError(f"Unknown provider '{provider}'. Use 'openai' or 'anthropic'.")
+        key, create_llm_fn = providers[provider]
+        if not os.environ.get(key):
+            raise RuntimeError(f"{key} not set")
+        
+        agent = LiteAgent(
+            name="LiteCLIAgent",
+            llm_fn=create_llm_fn(model=model) if model else create_llm_fn(),
+            instructions="You are a helpful assistant. Keep responses concise."
+        )
+        return agent.chat(prompt)
     
     def handle(self, subcommand: str = "info", **kwargs) -> Any:
         """
@@ -206,10 +199,14 @@ print(f"Result: {result.output}")  # Output: 8
             
         elif subcommand == "run":
             prompt = kwargs.get("prompt", "Hello!")
-            model = kwargs.get("model", "gpt-6-luna")
+            model = kwargs.get("model")
             provider = kwargs.get("provider", "openai")
             
-            response = self.run_lite_agent(prompt, model, provider)
+            try:
+                response = self.run_lite_agent(prompt, model, provider)
+            except Exception as e:
+                print(f"Error: {e}")
+                return None
             print(response)
             return response
             
@@ -217,6 +214,8 @@ print(f"Result: {result.output}")  # Output: 8
             print(f"Unknown subcommand: {subcommand}")
             print("Available: info, example, run")
             return None
+
+    execute = handle
 
 
 def run_lite_command(args) -> int:

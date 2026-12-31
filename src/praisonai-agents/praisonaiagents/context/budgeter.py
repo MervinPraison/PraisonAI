@@ -5,6 +5,7 @@ Allocates token budgets across context segments based on model limits.
 """
 
 import functools
+import re
 import logging
 import sys
 from typing import Dict, Any, Optional
@@ -35,6 +36,7 @@ MODEL_LIMITS: Dict[str, int] = {
     # OpenAI — gpt-4o family
     "gpt-4o": 128000,
     "gpt-4o-mini": 128000,
+    "chatgpt-4o": 128000,
     "gpt-4-turbo": 128000,
     "gpt-4": 8192,
     "gpt-3.5-turbo": 16385,
@@ -43,13 +45,29 @@ MODEL_LIMITS: Dict[str, int] = {
     "o3-mini": 200000,
     "o3": 200000,
     "o4-mini": 200000,
-    # Anthropic
+    # Anthropic. An entry for a family also stands for its next small versions,
+    # which litellm learns only with a later release.
+    "claude-fable-5": 1000000,
+    "claude-mythos-5": 1000000,
+    "claude-opus-5": 1000000,
+    "claude-sonnet-5": 1000000,
+    "claude-haiku-5": 1000000,
+    "claude-opus-4-8": 1000000,
+    "claude-opus-4-7": 1000000,
+    "claude-opus-4-6": 1000000,
+    "claude-sonnet-4-6": 1000000,
+    "claude-opus-4": 200000,
+    "claude-sonnet-4": 200000,
+    "claude-haiku-4-5": 200000,
     "claude-3-5-sonnet": 200000,
     "claude-3-5-haiku": 200000,
     "claude-3-opus": 200000,
     "claude-3-sonnet": 200000,
     "claude-3-haiku": 200000,
     # Google
+    "gemini-4": 1048576,
+    "gemini-3": 1048576,
+    "gemini-3-pro-image": 65536,
     "gemini-2.0-flash": 1048576,
     "gemini-1.5-pro": 2097152,
     "gemini-1.5-flash": 1000000,
@@ -64,11 +82,20 @@ OUTPUT_RESERVES: Dict[str, int] = {
     "gpt-4.1": 32768,
     "gpt-4o": 16384,
     "gpt-4o-mini": 16384,
+    "chatgpt-4o": 16384,
     "gpt-4-turbo": 4096,
     "gpt-4": 4096,
     "gpt-3.5-turbo": 4096,
     "o3": 100000,
     "o4-mini": 100000,
+    "claude-fable-5": 32768,
+    "claude-mythos-5": 32768,
+    "claude-opus-5": 32768,
+    "claude-sonnet-5": 32768,
+    "claude-haiku-5": 32768,
+    "claude-opus-4": 16384,
+    "claude-sonnet-4": 16384,
+    "claude-haiku-4-5": 16384,
     "claude-3": 8192,
     "gemini": 8192,
     "default": 8000,
@@ -132,6 +159,27 @@ def _litellm_model_info(model: str) -> Optional[Dict[str, Any]]:
 litellm_model_info = _litellm_model_info  # public name for other PraisonAI packages (G-22); the private name stays
 
 
+# Picture, speech and live models are far smaller than the family they are named after.
+_SMALL_KIND = re.compile(r"-(image|tts|live|transcribe)\b")
+
+
+def closest_entry(table: Dict[str, int], model: str) -> Optional[int]:
+    """The value of the longest entry that ``model`` contains, or None."""
+    if model != "default" and model in table:
+        return table[model]
+    name = model.lower()
+    # OpenRouter writes claude-opus-4.6 for claude-opus-4-6, so both sides are compared with "-".
+    plain = (lambda text: text.lower().replace(".", "-")) if "claude" in name else str.lower
+    name = plain(name)
+    keys = [
+        key for key in table
+        # At the start of a part of the name only: "o3" is not in "solar-pro3".
+        if key != "default" and re.search(r"(?:^|[/:._-])" + re.escape(plain(key)), name)
+        and not (key in ("gemini-3", "gemini-4") and _SMALL_KIND.search(name))
+    ]
+    return table[max(keys, key=len)] if keys else None
+
+
 def resolved_model_limit(model: Optional[str]) -> Optional[int]:
     """Full context window for ``model``, or None when it is unknown.
 
@@ -162,19 +210,9 @@ def resolved_model_limit(model: Optional[str]) -> Optional[int]:
         if limit:
             return int(limit)
 
-    # Exact match. "default" is the stand-in, not a model.
-    if model in MODEL_LIMITS and model != "default":
-        return MODEL_LIMITS[model]
-
-    # Partial match (e.g., "gpt-4o-2024-05-13" matches "gpt-4o")
-    model_lower = model.lower()
-    for key, limit in MODEL_LIMITS.items():
-        if key == "default":
-            continue
-        if key in model_lower or model_lower.startswith(key):
-            return limit
-
-    return None
+    # The closest entry (e.g., "gpt-4o-2024-05-13" matches "gpt-4o").
+    # "default" is the stand-in, not a model.
+    return closest_entry(MODEL_LIMITS, model)
 
 
 def get_model_limit(model: str) -> int:
@@ -330,13 +368,7 @@ def _raw_output_reserve(model: str) -> int:
         if reserve:
             return reserve
 
-    model_lower = model.lower()
-    
-    for key, reserve in OUTPUT_RESERVES.items():
-        if key in model_lower:
-            return reserve
-    
-    return OUTPUT_RESERVES["default"]
+    return closest_entry(OUTPUT_RESERVES, model) or OUTPUT_RESERVES["default"]
 
 
 def _fit_reserve_to_window(limit: int, reserve: int) -> int:

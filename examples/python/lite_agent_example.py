@@ -44,7 +44,7 @@ def example_openai_adapter():
         return
     
     # Create LLM function using OpenAI SDK directly (no litellm)
-    llm_fn = create_openai_llm_fn(model="gpt-4o-mini")
+    llm_fn = create_openai_llm_fn(model="gpt-6-luna")
     
     agent = LiteAgent(
         name="OpenAIAgent",
@@ -90,7 +90,7 @@ def example_anthropic_adapter():
         return
     
     # Create LLM function using Anthropic SDK directly
-    llm_fn = create_anthropic_llm_fn(model="claude-3-5-sonnet-20241022")
+    llm_fn = create_anthropic_llm_fn(model="claude-sonnet-5-5")
     
     agent = LiteAgent(
         name="ClaudeAgent",

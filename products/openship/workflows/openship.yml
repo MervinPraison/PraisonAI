@@ -25,9 +25,9 @@ permissions:
 
 env:
   # Works with ANY LLM provider supported by PraisonAI:
-  # OpenAI (gpt-4o-mini), Anthropic (claude-sonnet-4-6), Gemini (gemini/gemini-2.5-flash),
+  # OpenAI (gpt-6-luna), Anthropic (claude-sonnet-4-6), Gemini (gemini/gemini-2.5-flash),
   # OpenRouter (openrouter/...), or self-hosted/local Ollama (ollama/qwen3.5:9b).
-  OPENSHIP_MODEL: ${{ vars.OPENSHIP_MODEL || 'gpt-4o-mini' }}
+  OPENSHIP_MODEL: ${{ vars.OPENSHIP_MODEL || 'gpt-6-luna' }}
   OPENSHIP_EFFORT: ${{ vars.OPENSHIP_EFFORT || 'high' }}
 
 jobs:

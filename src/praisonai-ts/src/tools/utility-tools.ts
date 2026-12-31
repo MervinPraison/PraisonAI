@@ -4,8 +4,9 @@
  * Provides file, search, and web scraping tools.
  */
 
+import { safeFetchText } from '../utils/url-safety';
 import { randomUUID } from '../utils/uuid';
-import { buildChildEnv } from '../utils/child-env';
+import { isSecretFile } from './local/secret-files';
 
 /**
  * Tool result
@@ -20,12 +21,29 @@ export interface ToolResult<T = any> {
 // FILE TOOLS
 // ============================================================================
 
+/** The last value of `readFile` and `grepFiles`. Only your code can give it: a model is not told of it, and what it sends there is not used. */
+export interface SecretFileOptions {
+    /** Read `.env` files, private keys and files of credentials too (default: false) */
+    allowSecretFiles?: boolean;
+}
+
+/** Whether `path`, or the file that it links to, is a file of keys or passwords by its name. */
+async function holdsSecrets(path: string, options?: SecretFileOptions): Promise<boolean> {
+    if (options?.allowSecretFiles === true) return false;
+    if (isSecretFile(path)) return true;
+    const fs = await import('fs').then(m => m.promises);
+    return isSecretFile(await fs.realpath(path));
+}
+
 /**
- * Read file tool
+ * Read file tool. Files that can hold keys or passwords, such as `.env`, need `allowSecretFiles`.
  */
-export async function readFile(path: string): Promise<ToolResult<string>> {
+export async function readFile(path: string, ...[options]: [SecretFileOptions?]): Promise<ToolResult<string>> {
     try {
         const fs = await import('fs').then(m => m.promises);
+        if (await holdsSecrets(path, options)) {
+            return { success: false, error: `${path} can hold keys or passwords, so it was not read. Your code can allow it with { allowSecretFiles: true }.` };
+        }
         const content = await fs.readFile(path, 'utf-8');
         return { success: true, data: content };
     } catch (error) {
@@ -121,21 +139,28 @@ export function searchText(content: string, query: string, options?: { caseSensi
 }
 
 /**
- * Grep-like search in files
+ * Grep-like search in files. Files that can hold keys or passwords, such as `.env`, are left out
+ * and named in `skipped`; `grepFiles(pattern, paths, {}, { allowSecretFiles: true })` searches them too.
  */
 export async function grepFiles(
     pattern: string,
     paths: string[],
-    options?: { caseSensitive?: boolean }
-): Promise<ToolResult<Array<{ file: string; line: number; content: string }>>> {
+    options?: { caseSensitive?: boolean },
+    ...[secrets]: [SecretFileOptions?]
+): Promise<ToolResult<Array<{ file: string; line: number; content: string }>> & { skipped?: string[] }> {
     try {
         const fs = await import('fs').then(m => m.promises);
         const results: Array<{ file: string; line: number; content: string }> = [];
 
+        const skipped: string[] = [];
         const regex = new RegExp(pattern, options?.caseSensitive ? 'g' : 'gi');
 
         for (const path of paths) {
             try {
+                if (await holdsSecrets(path, secrets)) {
+                    skipped.push(path);
+                    continue;
+                }
                 const content = await fs.readFile(path, 'utf-8');
                 const lines = content.split('\n');
 
@@ -154,7 +179,7 @@ export async function grepFiles(
             }
         }
 
-        return { success: true, data: results };
+        return { success: true, data: results, ...(skipped.length && { skipped }) };
     } catch (error) {
         return { success: false, error: String(error) };
     }
@@ -165,20 +190,19 @@ export async function grepFiles(
 // ============================================================================
 
 /**
- * Fetch URL content
+ * Fetch URL content. Addresses inside your own machine or network are refused,
+ * also after a redirect, unless ALLOW_LOCAL_CRAWL=true. Works on Node only, and connects
+ * directly, not through a proxy.
  */
 export async function fetchUrl(url: string, options?: { headers?: Record<string, string> }): Promise<ToolResult<string>> {
     try {
-        const response = await fetch(url, {
-            headers: options?.headers,
-        });
+        const { status, text } = await safeFetchText(String(url).trim(), { headers: options?.headers });
 
-        if (!response.ok) {
-            return { success: false, error: `HTTP ${response.status}` };
+        if (status < 200 || status >= 300) {
+            return { success: false, error: `HTTP ${status}` };
         }
 
-        const content = await response.text();
-        return { success: true, data: content };
+        return { success: true, data: text };
     } catch (error) {
         return { success: false, error: String(error) };
     }
@@ -202,7 +226,7 @@ export function htmlToText(html: string): string {
 }
 
 /**
- * Scrape webpage
+ * Scrape webpage. The same addresses are refused as in {@link fetchUrl}.
  */
 export async function scrapeUrl(url: string): Promise<ToolResult<{ title: string; text: string; links: string[] }>> {
     const result = await fetchUrl(url);
@@ -271,31 +295,20 @@ export async function shell(command: string): Promise<ToolResult<string>> {
         return { success: false, error: `Command not allowed: ${cmd}` };
     }
 
+    // These options of find run another program, delete or write.
+    if (cmd === 'find' && parts.some((part) => /^-(exec|execdir|ok|okdir|delete|fls|fprint0?|fprintf)$/.test(part))) {
+        return { success: false, error: 'find may only search here' };
+    }
+
     try {
-        const { spawn } = await import('child_process');
+        const { runProcess } = await import('./local/run-process');
 
-        const result = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve, reject) => {
-            const proc = spawn(cmd, parts.slice(1), {
-                shell: false,
-                timeout: 5000,
-                env: buildChildEnv(),
-            });
-
-            let stdout = '';
-            let stderr = '';
-
-            proc.stdout?.on('data', (data) => { stdout += data.toString(); });
-            proc.stderr?.on('data', (data) => { stderr += data.toString(); });
-
-            proc.on('close', (code) => {
-                resolve({ stdout, stderr, code: code ?? 1 });
-            });
-
-            proc.on('error', reject);
-        });
-
-        if (result.code !== 0) {
-            return { success: false, error: result.stderr || `Exit code ${result.code}` };
+        const result = await runProcess(cmd, parts.slice(1), { timeoutMs: 5000, maxOutput: 1024 * 1024 });
+        if (result.stopped) {
+            return { success: false, error: 'Stopped after 5 seconds' };
+        }
+        if (result.exitCode !== 0) {
+            return { success: false, error: result.stderr || `Exit code ${result.exitCode}` };
         }
 
         return { success: true, data: result.stdout || result.stderr };

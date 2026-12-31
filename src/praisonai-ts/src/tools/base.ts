@@ -17,18 +17,18 @@
  *   }
  */
 
+import { isSchemaObject, toToolParameters } from '../schema/to-json-schema';
+import { checkArguments, ToolValidationError } from '../schema/check-arguments';
+import type { ToolContext } from './decorator';
+import type { Infer, InputOf, NotASchema, Schema, Written } from './infer';
+
+export { ToolValidationError };
+
 export interface ToolResult<T = any> {
   output: T;
   success: boolean;
   error?: string;
   metadata?: Record<string, any>;
-}
-
-export class ToolValidationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ToolValidationError';
-  }
 }
 
 export interface ToolParameters {
@@ -40,6 +40,20 @@ export interface ToolParameters {
     default?: any;
   }>;
   required?: string[];
+}
+
+/** Converted schemas of class-based tools, so each is converted once and not on every read. */
+const converted = new WeakMap<object, ToolParameters>();
+
+function parametersOf(tool: { name: string; parameters?: any }): ToolParameters {
+  const source = tool.parameters;
+  if (!isSchemaObject(source)) return toToolParameters(source, `Tool '${tool.name}'`);
+  let parameters = converted.get(source);
+  if (!parameters) {
+    parameters = toToolParameters(source, `Tool '${tool.name}'`) as ToolParameters;
+    converted.set(source, parameters);
+  }
+  return parameters;
 }
 
 /**
@@ -60,20 +74,22 @@ export abstract class BaseTool<TParams = any, TResult = any> {
   /** Tool version string */
   version: string = '1.0.0';
   
-  /** JSON Schema for parameters */
-  parameters?: ToolParameters;
+  /** Parameters: JSON Schema, or a zod schema (zod 3 or 4) */
+  parameters?: ToolParameters | any;
 
   /**
    * Execute the tool with given arguments.
-   * This method must be implemented by subclasses.
+   * This method must be implemented by subclasses. An Agent also gives the
+   * context: `signal` tells a tool that its run was cancelled.
    */
-  abstract run(params: TParams): Promise<TResult> | TResult;
+  abstract run(params: TParams, context?: ToolContext): Promise<TResult> | TResult;
 
   /**
-   * Allow tool to be called directly like a function.
+   * Check the arguments against {@link parameters}, then run the tool. This is
+   * what an Agent calls; arguments that do not fit throw a ToolValidationError.
    */
-  async execute(params: TParams): Promise<TResult> {
-    return this.run(params);
+  async execute(params: TParams, context?: ToolContext): Promise<TResult> {
+    return this.run(await checkArguments(this.parameters, params, this.name), context);
   }
 
   /**
@@ -81,7 +97,7 @@ export abstract class BaseTool<TParams = any, TResult = any> {
    */
   async safeRun(params: TParams): Promise<ToolResult<TResult>> {
     try {
-      const output = await this.run(params);
+      const output = await this.run(await checkArguments(this.parameters, params, this.name));
       return { output, success: true };
     } catch (error: any) {
       return {
@@ -101,9 +117,15 @@ export abstract class BaseTool<TParams = any, TResult = any> {
       function: {
         name: this.name,
         description: this.description,
-        parameters: this.parameters || { type: 'object', properties: {}, required: [] }
+        parameters: parametersOf(this)
       }
     };
+  }
+
+  /** The schema an Agent sends to the model: {@link getSchema}, unless an override gives another format or name. */
+  toOpenAITool(): { type: string; function: any } {
+    const own = this.getSchema();
+    return own?.type === 'function' && own.function?.name === this.name ? own : BaseTool.prototype.getSchema.call(this);
   }
 
   /**
@@ -166,39 +188,65 @@ export function validateTool(tool: any): boolean {
 /** Python `validate_tool(tool)`. */
 export const validate_tool = validateTool;
 
-/**
- * Create a simple tool from a function (alternative to class-based approach)
- */
-export function createTool<TParams = any, TResult = any>(config: {
+interface CreateToolConfig<TParams, TResult> {
   name: string;
   description: string;
-  parameters?: ToolParameters;
-  run: (params: TParams) => Promise<TResult> | TResult;
-}): BaseTool<TParams, TResult> {
+  /** JSON Schema, or a zod schema (zod 3 or 4) */
+  parameters?: ToolParameters | any;
+  /** What the tool does. */
+  run?: (params: TParams, context?: ToolContext) => Promise<TResult> | TResult;
+  /** Another name for `run`. */
+  execute?: (params: TParams, context?: ToolContext) => Promise<TResult> | TResult;
+}
+
+/**
+ * Create a simple tool from a function (alternative to class-based approach)
+ *
+ * With a schema object (zod, Valibot, ...) as `parameters`, the type of the
+ * arguments follows from it.
+ */
+export function createTool<TSchema extends Schema, TResult = any>(
+  config: CreateToolConfig<Infer<TSchema>, TResult> & { parameters: TSchema }
+): BaseTool<InputOf<TSchema>, TResult>;
+export function createTool<TParams = any, TResult = any>(
+  config: CreateToolConfig<TParams, TResult> & NotASchema
+): BaseTool<TParams, TResult>;
+/** With the types written out: `createTool<Args, Result>({ ... })`. */
+export function createTool<TParams = never, TResult = any>(
+  config: [TParams] extends [never] ? never : CreateToolConfig<Written<TParams>, TResult>
+): BaseTool<TParams, TResult>;
+export function createTool(config: CreateToolConfig<any, any>): BaseTool {
+  const { name, description } = config;
+  const run = config.run ?? config.execute;
+  if (typeof run !== 'function') {
+    throw new TypeError(`Tool '${name}': createTool() needs a \`run\` (or \`execute\`) function`);
+  }
+  const parameters: ToolParameters | undefined =
+    config.parameters && toToolParameters(config.parameters, `Tool '${name}'`);
+  const getSchema = () => ({
+    type: 'function' as const,
+    function: { name, description, parameters: parameters || { type: 'object', properties: {}, required: [] } }
+  });
+  // Called on `config`, as before, for functions that use `this`.
+  const execute = async (params: any, context?: ToolContext) =>
+    run.call(config, await checkArguments(config.parameters, params, name), context);
   return {
-    name: config.name,
-    description: config.description,
+    name,
+    description,
     version: '1.0.0',
-    parameters: config.parameters,
-    run: config.run,
-    execute: async (params: TParams) => config.run(params),
-    safeRun: async (params: TParams) => {
+    parameters,
+    run,
+    execute,
+    safeRun: async (params: any) => {
       try {
-        const output = await config.run(params);
-        return { output, success: true };
+        return { output: await execute(params), success: true };
       } catch (error: any) {
         return { output: null as any, success: false, error: error.message };
       }
     },
-    getSchema: () => ({
-      type: 'function' as const,
-      function: {
-        name: config.name,
-        description: config.description,
-        parameters: config.parameters || { type: 'object', properties: {}, required: [] }
-      }
-    }),
+    getSchema,
+    toOpenAITool: getSchema,
     validate: () => true,
-    toString: () => `Tool(name='${config.name}')`
-  } as BaseTool<TParams, TResult>;
+    toString: () => `Tool(name='${name}')`
+  } as unknown as BaseTool;
 }

@@ -20,6 +20,7 @@ from functools import cached_property
 from praisonai_code._version import get_package_version
 from praisonai_code._framework_availability import is_available
 from praisonai_code._logging import configure_cli_logging
+from ..features.capabilities import CAPABILITY_HANDLERS, CapabilitiesHandler, run_capability, split_capability
 from .env_security import (
     _BLOCKED_ENV_KEYS,
     _BLOCKED_ENV_KEYS_UPPER,
@@ -76,7 +77,7 @@ def _get_call_module():
     import importlib.util
     if not importlib.util.find_spec("praisonai.api.call"):
         raise ImportError(
-            "Call feature is not installed. Install with: pip install \"praisonai[call]\""
+            'Call feature is not installed. Install with: pip install "praisonai[call]"'
         )
     from praisonai_code._wrapper_bridge import import_wrapper_module
     _mod = import_wrapper_module('praisonai.api')
@@ -379,14 +380,38 @@ class PraisonAI:
         initializes the necessary attributes, and then calls the appropriate methods based on the
         provided arguments.
         """
+        # A modern ``run`` in this process reads its rules before the .env counts.
+        if os.environ.get("PRAISONAI_IN_MODERN_RUN"):
+            _permissions = sys.modules.get("praisonaiagents.permissions.user_rules")
+            getattr(_permissions, "get_user_permissions", dict)()
+
         # Load environment variables from .env file
         _load_env_once()
+
+        # These verbs own --model, --output and the like. The parser below has
+        # options with the same names and would take them. A program that uses this
+        # class as a library has its own argv, which is never read as a command
+        # (see parse_args).
+        capability = split_capability(sys.argv[1:]) if "praisonai" in sys.argv[0] else None
+        if capability:
+            try:
+                sys.exit(run_capability(*capability))
+            except ImportError as e:
+                print(f"ERROR: {e}")
+                sys.exit(1)
 
         # Bind optional-dependency availability flags into module globals so the
         # bare-name references used throughout command handling resolve. This is
         # deferred to command execution to keep plain `import` cheap.
         _ensure_availability_flags()
 
+        # Without effect inside a command that applied the config plus its flags.
+        from ..features._approval_bridge import user_permissions_for_call
+        with user_permissions_for_call():
+            return self._main()
+
+    def _main(self):
+        """Parse the arguments and run the command; ``main`` prepares the process."""
         # Warning filters now installed via Typer callback for CLI-only usage
         
         # Telemetry defaults now handled in PraisonAI.__init__ with Langfuse awareness
@@ -418,6 +443,7 @@ class PraisonAI:
         if preserved_args:
             for attr in (
                 'approval',
+                'approval_implied',
                 'approve_all_tools',
                 'approval_timeout',
                 'permissions_config',
@@ -840,7 +866,10 @@ class PraisonAI:
 
             self.agent_file = "test.yaml"
             AutoGenerator = _get_auto_generator()
-            generator = AutoGenerator(topic=self.topic, framework=self.framework, agent_file=self.agent_file)
+            generator = AutoGenerator(
+                topic=self.topic, framework=self.framework, agent_file=self.agent_file,
+                config_list=self._auto_generator_config_list(),
+            )
             self.agent_file = generator.generate(merge=getattr(args, 'merge', False))
             AgentsGenerator = _get_agents_generator()
             # Extract CLI configuration for YAML CLI parity
@@ -862,13 +891,16 @@ class PraisonAI:
             # non-OpenAI key for an OpenAI-default model) gets a raw stack trace
             # instead of clear, actionable guidance.
             import praisonai_code.cli.main as _cli_main
-            preflight = _cli_main._provider_preflight_message()
+            preflight = _cli_main._provider_preflight_message(model=getattr(args, "model", None))
             if preflight:
                 print(preflight)
                 return preflight
 
             AutoGenerator = _get_auto_generator()
-            generator = AutoGenerator(topic=self.topic, framework=self.framework, agent_file=self.agent_file)
+            generator = AutoGenerator(
+                topic=self.topic, framework=self.framework, agent_file=self.agent_file,
+                config_list=self._auto_generator_config_list(),
+            )
             self.agent_file = generator.generate(merge=getattr(args, 'merge', False))
             print(f"File {self.agent_file} created successfully")
             return f"File {self.agent_file} created successfully"
@@ -1037,6 +1069,12 @@ class PraisonAI:
         if not in_test_env and sys.argv[1:2] == ["acp"]:
             _run_acp(sys.argv[2:])
 
+        # The same for migrate: its `--output`, `--llm`, `--max-retries` and
+        # `--help` have the names of legacy options.
+        if not in_test_env and sys.argv[1:2] == ["migrate"]:
+            from ..features.migrate import run_migrate_command
+            sys.exit(run_migrate_command(sys.argv[2:]))
+
         from praisonai_code._wrapper_bridge import import_wrapper_module
         _ab = import_wrapper_module("praisonai.cli.legacy.dispatch.argparse_builder")
         args, unknown_args, special_commands = _ab.build_argument_parser(in_test_env)
@@ -1194,7 +1232,7 @@ class PraisonAI:
                 if not research_query:
                     print("[red]ERROR: Research query is required[/red]")
                     print("Usage: praisonai research \"Your research query\"")
-                    print("       praisonai research --model deep-research-pro \"Your query\"")
+                    print("       praisonai research --model gpt-5.6-sol \"Your query\"")
                     sys.exit(1)
                 
                 research_model = getattr(args, 'model', None)
@@ -1578,47 +1616,19 @@ class PraisonAI:
                 sys.exit(0)
             
             # Capabilities CLI commands
-            elif args.command in ['audio', 'embed', 'embedding', 'images', 'moderate', 'files', 'batches', 
-                                  'vector-stores', 'rerank', 'ocr', 'assistants', 'fine-tuning',
-                                  'completions', 'messages', 'guardrails', 'rag', 'videos',
-                                  'a2a', 'containers', 'passthrough', 'responses', 'search',
-                                  'realtime-api']:
-                from ..features.capabilities import CapabilitiesHandler
-                
-                cmd_map = {
-                    'audio': CapabilitiesHandler.handle_audio,
-                    'embed': CapabilitiesHandler.handle_embed,
-                    'embedding': CapabilitiesHandler.handle_embed,  # Alias for embed
-                    'images': CapabilitiesHandler.handle_images,
-                    'moderate': CapabilitiesHandler.handle_moderate,
-                    'files': CapabilitiesHandler.handle_files,
-                    'batches': CapabilitiesHandler.handle_batches,
-                    'vector-stores': CapabilitiesHandler.handle_vector_stores,
-                    'rerank': CapabilitiesHandler.handle_rerank,
-                    'ocr': CapabilitiesHandler.handle_ocr,
-                    'assistants': CapabilitiesHandler.handle_assistants,
-                    'fine-tuning': CapabilitiesHandler.handle_fine_tuning,
-                    'completions': CapabilitiesHandler.handle_completions,
-                    'messages': CapabilitiesHandler.handle_messages,
-                    'guardrails': CapabilitiesHandler.handle_guardrails,
-                    'rag': CapabilitiesHandler.handle_rag,
-                    'videos': CapabilitiesHandler.handle_videos,
-                    'a2a': CapabilitiesHandler.handle_a2a,
-                    'containers': CapabilitiesHandler.handle_containers,
-                    'passthrough': CapabilitiesHandler.handle_passthrough,
-                    'responses': CapabilitiesHandler.handle_responses,
-                    'search': CapabilitiesHandler.handle_search,
-                    'realtime-api': CapabilitiesHandler.handle_realtime,
-                }
-                
-                handler = cmd_map.get(args.command)
-                if handler:
-                    try:
-                        exit_code = handler(args, unknown_args)
-                    except ImportError as e:
-                        print(f"ERROR: {e}")
-                        sys.exit(1)
-                    sys.exit(exit_code if exit_code else 0)
+            elif args.command in CAPABILITY_HANDLERS:
+                # Reached when --model stands before the command. The main parser took
+                # the value, so the command would silently use its default model. Put it
+                # back before the first option: ahead of a "--", and of a "-m", which wins.
+                if args.model and args.command in CapabilitiesHandler.MODEL_COMMANDS:
+                    at = next((i for i, arg in enumerate(unknown_args) if arg.startswith("-")),
+                              len(unknown_args))
+                    unknown_args = [*unknown_args[:at], f"--model={args.model}", *unknown_args[at:]]
+                try:
+                    sys.exit(run_capability(args.command, unknown_args))
+                except ImportError as e:
+                    print(f"ERROR: {e}")
+                    sys.exit(1)
             
             elif args.command == 'doctor':
                 # Doctor command - comprehensive health checks and diagnostics
@@ -1721,9 +1731,8 @@ class PraisonAI:
             
             elif args.command == 'migrate':
                 # Migrate command - config migration between formats
-                from ..features.migrate import handle_migrate_command
-                exit_code = handle_migrate_command(unknown_args)
-                sys.exit(exit_code)
+                from ..features.migrate import run_migrate_command
+                sys.exit(run_migrate_command(unknown_args))
             
             elif args.command == 'security':
                 # Security command - security audit and scanning
@@ -1936,11 +1945,13 @@ class PraisonAI:
                 goal=step_action,
                 llm=workflow_llm,
                 tools=workflow_tools,
-                verbose=1 if workflow_verbose else 0
+                output="verbose" if workflow_verbose else None
             )
             
             try:
                 output = agent.chat(full_prompt)
+                if output is None and (error := getattr(agent, "_last_error", None)) is not None:
+                    raise error  # the model call failed: the next step has nothing to go on
                 results.append({"step": step_name, "status": "success", "output": output})
                 context = output  # Pass output to next step
                 print(f"[green]  ✓ Completed: {step_name}[/green]")
@@ -1989,11 +2000,13 @@ class PraisonAI:
 
         When the budget is hit this prints a single-line actionable error
         message and exits with code 1 instead of leaking a raw traceback.
-        Any other exception is re-raised unchanged.
+        Any other exception is re-raised unchanged. A turn that a limit or a
+        cancel cut raises ``InterruptedError`` on every model route.
         """
+        from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
         from praisonaiagents.errors import BudgetExceededError
         try:
-            return getattr(agent, method_name)(*args, **kwargs)
+            return chat_or_raise_if_cut(agent, *args, _method=method_name, **kwargs)
         except BudgetExceededError as e:
             from rich import print as rich_print
             rich_print(
@@ -2002,6 +2015,18 @@ class PraisonAI:
                 "execution=ExecutionConfig(max_budget=1.00) on your Agent.[/red]"
             )
             sys.exit(1)
+
+    def _auto_generator_config_list(self):
+        """Config for the AutoGenerator that writes the YAML, or None.
+
+        None keeps AutoGenerator's default. With ``--model``, resolve that
+        model's endpoint after .env and saved credentials are loaded.
+        """
+        model = getattr(getattr(self, 'args', None), 'model', None)
+        if not model:
+            return None
+        from praisonai_code.llm.config import build_config_list
+        return build_config_list(include_api_type=False, model_override=model)
 
     def _extract_cli_config_for_yaml(self):
         """
@@ -2029,23 +2054,28 @@ class PraisonAI:
             cli_config['tool_timeout'] = tool_timeout
             if getattr(self.args, '_tool_timeout_explicit', False):
                 cli_config['_tool_timeout_explicit'] = True
+            elif hasattr(self.args, '_tool_timeout_explicit'):
+                # The parser's default, not a wish of the user: the file wins.
+                cli_config.setdefault('_defaults', []).append('tool_timeout')
         
-        # Extract --tool-retry-* flags for retry policy
-        retry_attempts = getattr(self.args, 'tool_retry_attempts', 3)
-        retry_delay = getattr(self.args, 'tool_retry_delay', 1000)
-        retry_backoff = getattr(self.args, 'tool_retry_backoff', 2.0)
-        retry_on_str = getattr(self.args, 'tool_retry_on', "timeout,rate_limit,connection_error")
-        retry_on = set(error_type.strip() for error_type in retry_on_str.split(',') if error_type.strip())
-        
-        if retry_attempts > 1:  # Only create retry policy if retries are enabled
-            from praisonaiagents.tools.retry import RetryPolicy
-            cli_config['tool_retry_policy'] = RetryPolicy(
-                max_attempts=retry_attempts,
-                initial_delay_ms=retry_delay,
-                backoff_factor=retry_backoff,
-                retry_on=retry_on
-            )
-            
+        # Extract --tool-retry-* flags: only those the user passed, in the YAML
+        # spelling, so that a default never replaces an agent's own policy.
+        # Args without the parser's marker: a value other than the default counts.
+        explicit = getattr(self.args, '_tool_retry_explicit', None)
+        retry_policy = {}
+        for flag, field, default, convert in (
+            ('tool_retry_attempts', 'max_attempts', 3, lambda n: max(1, n)),
+            ('tool_retry_delay', 'delay', 1000, lambda ms: ms / 1000.0),
+            ('tool_retry_backoff', 'backoff_factor', 2.0, float),
+            ('tool_retry_on', 'retry_on', "timeout,rate_limit,connection_error",
+             lambda names: [name.strip() for name in names.split(',') if name.strip()]),
+        ):
+            value = getattr(self.args, flag, default)
+            if (value != default) if explicit is None else (flag in explicit):
+                retry_policy[field] = convert(value)
+        if retry_policy:
+            cli_config['tool_retry_policy'] = retry_policy
+
         # Extract --planning-tools flag
         planning_tools = getattr(self.args, 'planning_tools', None)
         if planning_tools:
@@ -2081,6 +2111,8 @@ class PraisonAI:
         approval = getattr(self.args, 'approval', None)
         if approval is not None:
             cli_config['approval'] = approval
+            if getattr(self.args, 'approval_implied', False) is True:
+                cli_config['approval_implied'] = True
             
         approve_all_tools = getattr(self.args, 'approve_all_tools', None)
         if approve_all_tools is not None:
@@ -2176,7 +2208,7 @@ class PraisonAI:
         Uses the unified execution module for consistent profiling across
         CLI direct invocation and profile command.
         """
-        from .execution import ExecutionRequest, Profiler, ProfilerConfig
+        from ..execution import ExecutionRequest, Profiler, ProfilerConfig
         
         # Build execution request
         model = None
@@ -2215,8 +2247,48 @@ class PraisonAI:
         else:
             print(report.to_text())
         
+        if not result.success:
+            import sys
+            sys.stderr.write(f"Error: {result.error}\n")
+            raise SystemExit(1)
         # Return the actual result for any downstream processing
         return result.output
+
+    def _cli_autonomy_active(self) -> bool:
+        """True when iterative autonomy should run via ``start()``, not one-shot ``run()``."""
+        if not hasattr(self, "args") or self.args is None:
+            return False
+        autonomy_mode = getattr(self.args, "autonomy", None)
+        return bool(autonomy_mode and autonomy_mode not in ("disable", None))
+
+    def _execute_agent_minimal_output(self, agent, prompt: str, *, prefer_run: bool):
+        """Run the agent for quiet/silent/json modes without Rich errors on stdout."""
+        try:
+            from praisonaiagents.main import suppress_agent_display_errors
+        except ImportError:
+            suppress_agent_display_errors = None
+
+        if self._cli_autonomy_active() or not prefer_run:
+            method = "start" if hasattr(agent, "start") else "chat"
+        elif hasattr(agent, "run"):
+            method = "run"
+        elif hasattr(agent, "chat"):
+            method = "chat"
+        else:
+            method = "start"
+
+        if suppress_agent_display_errors is not None:
+            with suppress_agent_display_errors(True):
+                return self._execute_agent_with_budget_handling(agent, method, prompt)
+        return self._execute_agent_with_budget_handling(agent, method, prompt)
+
+    def _wants_minimal_cli_output(self) -> bool:
+        """True when CLI info banners and Rich errors should stay off stdout."""
+        try:
+            mode = self._resolve_display_mode()
+        except Exception:
+            return False
+        return mode in ("quiet", "silent", "json", "jsonl")
 
     def _resolve_display_mode(self):
         """Map CLI flags to a display mode string.
@@ -2278,6 +2350,9 @@ class PraisonAI:
         """
         import yaml
         from praisonaiagents import Agent, AgentTeam
+        from ..features._approval_bridge import attach_file_permissions, mark_served_to_others
+
+        mark_served_to_others()  # before an agent is built: a file's deny then stays above the user's allow
         
         # Determine the YAML file path
         yaml_file = None
@@ -2304,7 +2379,8 @@ class PraisonAI:
         print(f"📄 Loading workflow from: {yaml_file}")
         
         # Load YAML file
-        with open(yaml_file, 'r') as f:
+        from praisonaiagents.utils.text_file import open_text
+        with open_text(yaml_file) as f:
             config = yaml.safe_load(f)
         
         # Extract agents
@@ -2322,6 +2398,7 @@ class PraisonAI:
                     instructions=agent_config.get('instructions', ''),
                     llm=agent_config.get('llm', 'gpt-6-luna'), output="minimal"
                 )
+                attach_file_permissions(agent, agent_config, config)
                 agents_dict[agent_id] = agent
                 agents_list.append(agent)
                 print(f"  ✓ Loaded agent: {agent.name}")
@@ -2482,6 +2559,8 @@ class PraisonAI:
         # directly rather than through main().
         _ensure_availability_flags()
         if GRADIO_AVAILABLE:
+            from ..features._approval_bridge import mark_served_to_others
+            mark_served_to_others()
             # Lazy import gradio only when needed
             gr = _get_gradio()
             
@@ -2489,7 +2568,10 @@ class PraisonAI:
                 self.framework = framework
                 self.agent_file = "test.yaml"
                 AutoGenerator = _get_auto_generator()
-                generator = AutoGenerator(topic=auto_args, framework=self.framework)
+                generator = AutoGenerator(
+                    topic=auto_args, framework=self.framework,
+                    config_list=self._auto_generator_config_list(),
+                )
                 self.agent_file = generator.generate()
                 AgentsGenerator = _get_agents_generator()
                 # Extract CLI configuration for YAML CLI parity
@@ -2541,7 +2623,10 @@ class PraisonAI:
                 ui_name="Agents Dashboard"
             )
         except ImportError:
-            print("ERROR: PraisonAI UI (aiui) is not installed. Please install it with 'pip install \"praisonai\\[ui]\"' to use the agents dashboard.")
+            print(
+                'ERROR: PraisonAI UI is not installed. '
+                'Install with: pip install "praisonai\\[ui]"'
+            )
 
     def handle_memory_command(self, *args, **kwargs):
         from praisonai_code._wrapper_bridge import import_wrapper_module

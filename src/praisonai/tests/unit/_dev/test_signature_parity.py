@@ -552,13 +552,13 @@ class TestTsExtractor:
         assert set(by_key) == {'Agent.__init__', 'Agent.start'}
         cfg = by_key['Agent.__init__']
         assert cfg['language'] == 'typescript'
-        assert cfg['location'].startswith('src/praisonai-ts/src/agent/simple.ts:')
+        assert cfg['location'].startswith('src/praisonai-ts/src/agent/options.ts:')
         assert 'ctor_location' in cfg['extra']
         params = {p['name']: p for p in cfg['params']}
         assert params['name']['kind'] == 'property' and params['name']['canonical'] == 'name'
         assert params['markdown']['default'] is True and params['markdown']['default_kind'] == 'literal'
         assert params['markdown']['type_class'] == 'boolean'
-        assert params['tools']['type_class'] == 'array'
+        assert params['tools']['type_class'] == 'object'  # AgentTools: a list or a named set
         start = {p['name']: p for p in by_key['Agent.start']['params']}
         # `prompt` is optional on both sides: Python's `start(prompt=None)`
         # falls back to the agent's instructions, and TypeScript now does too.
@@ -611,7 +611,7 @@ class TestCli:
         assert len({s.key for s in catalogue.surfaces}) == len(catalogue.surfaces), 'duplicate surface keys'
         rules = C.load_rules()
         assert rules.aliases['Agent.__init__']['base_url'] == 'baseURL'
-        assert rules.flattened['Agent.__init__']['output'].fields == ['verbose', 'markdown', 'stream']
+        assert rules.flattened['Agent.__init__']['caching'].fields == ['cache', 'cacheTTL']
         assert (None, 'undefined') in rules.default_equivalences
         # NOTE: this test asserts only that the YAML says what the YAML says,
         # which is why eight dead entries survived in it. The check with teeth
@@ -629,6 +629,7 @@ export interface ChatOptions {
   temperature?: number;
   reasoningSteps?: boolean;
   seed?: number;
+  signal?: AbortSignal;
 }
 export class Agent {
   async chat(prompt: string, signal?: AbortSignal, options?: ChatOptions): Promise<string> {
@@ -655,8 +656,11 @@ export class Agent {
         items = C.run_ts_extractor(repo, [
             {'surface': 'Agent.chat', 'file': 'agent/simple.ts', 'kind': 'method', 'name': 'chat', 'cls': 'Agent'},
         ])
+        # `signal` is a positional parameter and an option: it counts once, as the positional one.
+        assert [p['name'] for p in items[0]['params']] == [
+            'prompt', 'signal', 'options', 'temperature', 'reasoningSteps', 'seed']
         params = {p['name']: p for p in items[0]['params']}
-        assert set(params) == {'prompt', 'signal', 'options', 'temperature', 'reasoningSteps', 'seed'}
+        assert params['signal']['kind'] == 'positional'
         assert params['reasoningSteps']['default'] is False and params['reasoningSteps']['via'] == 'options'
         assert params['temperature']['default'] == 0.7
         assert params['seed']['default'] is None and params['seed']['required'] is False
@@ -1408,6 +1412,8 @@ export interface Cfg {
   passedThrough?: string;
   chained?: string;
   recognised?: number;
+  resolved?: string;
+  checked?: string;
 }
 export class Nested { model = 'unset'; }
 export class Widget {
@@ -1450,6 +1456,10 @@ export class Widget {
     } else {
       this.chained = 'fallback';
     }
+    const given = resolveInput('resolved', config.resolved);
+    this.resolved = given.name || pickDefault();
+    const checked = resolveInput('checked', config.checked);
+    this.checked = checked.name;
   }
 }
 """
@@ -1535,6 +1545,16 @@ export class Widget {
         params = self._params(tmp_path)
         assert params['guarded']['default_kind'] is None
         assert params['passedThrough']['default_kind'] is None
+
+    @pytest.mark.skipif(shutil.which('node') is None, reason='node is not on PATH')
+    @pytest.mark.skipif(not _typescript_resolvable(),
+                        reason='typescript module not resolvable (set PARITY_TS_NODE_MODULES)')
+    def test_a_fallback_after_a_call_on_the_member_is_unknown(self, tmp_path):
+        """`const m = resolve(config.x); m.name || fallback()` decides a default;
+        a call without a fallback (the control) decides none."""
+        params = self._params(tmp_path)
+        assert params['resolved']['default_kind'] == 'unknown'
+        assert params['checked']['default_kind'] is None
 
     @pytest.mark.skipif(shutil.which('node') is None, reason='node is not on PATH')
     @pytest.mark.skipif(not _typescript_resolvable(),

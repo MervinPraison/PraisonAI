@@ -89,5 +89,5 @@ praisonaiagents → praisonai-code + praisonai-bot + praisonai-train + praisonai
 
 ## Regression gates
 
-- `scripts/check_c11_browser_imports.sh` — no wrapper/code imports at module level in `praisonai_browser`
+- `scripts/check_c10_c14_imports.sh browser` — no wrapper/code imports at module level in `praisonai_browser`
 - `src/praisonai/tests/unit/test_c11_browser_backward_compat.py` — shim module identity + CLI routing

@@ -2,11 +2,12 @@
  * Perplexity Search Tool
  * 
  * Web search with real-time results powered by Perplexity.
- * Package: @perplexity-ai/ai-sdk
+ * Calls Perplexity's search API; no package is needed.
  */
 
 import type { ToolMetadata, PraisonTool, ToolExecutionContext } from '../registry/types';
-import { MissingDependencyError, MissingEnvVarError } from '../registry/types';
+import { MissingEnvVarError } from '../registry/types';
+import { fetchJson } from '../../utils/fetch-json';
 
 export const PERPLEXITY_METADATA: ToolMetadata = {
   id: 'perplexity',
@@ -26,6 +27,7 @@ export const PERPLEXITY_METADATA: ToolMetadata = {
     search: true,
   },
   packageName: '@perplexity-ai/ai-sdk',
+  needsPackage: false,
 };
 
 export interface PerplexitySearchConfig {
@@ -47,29 +49,6 @@ export interface PerplexitySearchResult {
   answer?: string;
 }
 
-async function loadPerplexityPackage() {
-  if (!process.env.PERPLEXITY_API_KEY) {
-    throw new MissingEnvVarError(
-      PERPLEXITY_METADATA.id,
-      'PERPLEXITY_API_KEY',
-      PERPLEXITY_METADATA.docsSlug
-    );
-  }
-
-  try {
-    // @ts-ignore - optional dependency
-    return await import('@perplexity-ai/ai-sdk');
-  } catch {
-    throw new MissingDependencyError(
-      PERPLEXITY_METADATA.id,
-      PERPLEXITY_METADATA.packageName,
-      PERPLEXITY_METADATA.install,
-      PERPLEXITY_METADATA.requiredEnv,
-      PERPLEXITY_METADATA.docsSlug
-    );
-  }
-}
-
 /**
  * Create a Perplexity Search tool
  */
@@ -88,18 +67,24 @@ export function perplexitySearch(config?: PerplexitySearchConfig): PraisonTool<P
       required: ['query'],
     },
     execute: async (input: PerplexitySearchInput, context?: ToolExecutionContext): Promise<PerplexitySearchResult> => {
-      const pkg = await loadPerplexityPackage();
-      
-      // Check for the search function
-      const searchFn = (pkg as Record<string, unknown>).perplexitySearch || (pkg as Record<string, unknown>).search;
-      if (searchFn && typeof searchFn === 'function') {
-        const tool = searchFn(config);
-        if (tool && typeof tool.execute === 'function') {
-          return await tool.execute(input);
-        }
+      const key = process.env.PERPLEXITY_API_KEY;
+      if (!key) {
+        throw new MissingEnvVarError(
+          PERPLEXITY_METADATA.id,
+          'PERPLEXITY_API_KEY',
+          PERPLEXITY_METADATA.docsSlug
+        );
       }
-      
-      return { results: [] };
+      return fetchJson<PerplexitySearchResult>('Perplexity', 'https://api.perplexity.ai/search', {
+        headers: { authorization: `Bearer ${key}` },
+        body: {
+          query: input.query,
+          max_results: config?.maxResults,
+          search_recency_filter: config?.recencyFilter,
+          search_domain_filter: config?.domainFilter?.length ? config.domainFilter : undefined,
+        },
+        signal: context?.signal,
+      });
     },
   };
 }

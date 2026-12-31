@@ -81,6 +81,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
         self._db_lock = threading.RLock()
         self._conn = None
         self._db_ready = False
+        # An in-memory database ends with its store, so no other one may claim its spills.
+        self._memory_owner = f":memory:{os.urandom(8).hex()}"
 
     # ── connection / schema ───────────────────────────────────────────
 
@@ -294,13 +296,34 @@ class SqliteTranscriptStore(DefaultSessionStore):
             return SessionData.from_dict(data)
         return SessionData(session_id=session_id)
 
+    def _spill_owner(self) -> str:
+        return self._memory_owner if self.db_path == ":memory:" else self._spill_relative(self.db_path)
+
+    def _recover_spill(self, session_id: str) -> bool:
+        """Write turns spilled by a failed write back into the row (Issue #8285).
+
+        Returns False while the database still refuses them.
+        """
+        return not self._collect_spill(session_id) or self._modify_session_locked(
+            session_id, lambda session: None, error_label="recover spilled messages"
+        )
+
     def _read_session_fresh(self, session_id: str) -> SessionData:
+        # SQLite read errors already propagate; there is no stale fallback here.
+        stored = self._recover_spill(session_id)
         session = self._load_session_from_disk(session_id, "")
+        if not stored:
+            self._fold_spill(session_id, session)  # show them, as the JSON stores do
+            self._enforce_window(session)
         with self._lock:
             self._cache[session_id] = session
+        strict_read = self._strict_read_for(session_id)
+        if strict_read is not None:
+            strict_read.completed = True
         return session
 
     def _load_session(self, session_id: str) -> SessionData:
+        self._recover_spill(session_id)
         data = self._read_row(session_id)
         if data is not None:
             session = SessionData.from_dict(data)
@@ -405,6 +428,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
                     if data is not None
                     else SessionData(session_id=session_id)
                 )
+                recovered = self._fold_spill(session_id, session)
                 if mutator(session) is False:
                     conn.execute("ROLLBACK")
                     return False
@@ -428,6 +452,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
                     )
                 logger.error("Failed to %s %s: %s", error_label, session_id, exc)
                 return False
+            self._settle_spill(session, recovered)
             with self._lock:
                 self._cache[session_id] = session
             return True
@@ -453,12 +478,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
             tool_call_id=tool_call_id,
         )
 
-        def _apply(session: SessionData) -> None:
-            session.messages.append(message)
-
-        return self._modify_session_locked(
-            session_id, _apply, error_label="add message to session"
-        )
+        return self._append_rows(session_id, [message], error_label="add message to session")
 
     def delete_session(self, session_id: str) -> bool:
         conn = self._connect()
@@ -469,6 +489,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
                 conn.execute(
                     "DELETE FROM sessions WHERE session_id = ?", (session_id,)
                 )
+                self._discard_spill(self._collect_spill(session_id))
             return True
         except Exception as exc:
             logger.error("Failed to delete session %s: %s", session_id, exc)
@@ -480,7 +501,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
             row = conn.execute(
                 "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1", (session_id,)
             ).fetchone()
-        return row is not None
+        return row is not None or bool(self._collect_spill(session_id, owned=True))
 
     # ── indexed listings / lookups (replace directory scans) ──────────
 
@@ -497,33 +518,18 @@ class SqliteTranscriptStore(DefaultSessionStore):
                 continue
 
     def list_sessions(self, limit: int = 50) -> List[Dict[str, Any]]:
+        if limit is not None and limit <= 0:
+            return []
         sessions = []
         for data in self._all_rows():
-            meta = data.get("metadata") or {}
-            sid = data.get("session_id", "")
-            sessions.append({
-                "session_id": sid,
-                "id": sid,
-                "agent_name": data.get("agent_name"),
-                "title": meta.get("title"),
-                "agent_id": data.get("agent_id") or meta.get("agent_id"),
-                "source": data.get("source") or meta.get("source"),
-                "parent_id": data.get("parent_id") or meta.get("parent_id"),
-                "parent_session_id": data.get("parent_session_id") or meta.get("parent_session_id"),
-                "agent_key": data.get("agent_key") or meta.get("agent_key"),
-                "created_at": data.get("created_at"),
-                "updated_at": data.get("updated_at"),
-                "message_count": len(data.get("messages", [])),
-                "model": data.get("model") or data.get("llm") or meta.get("model"),
-                "total_tokens": data.get("total_tokens") or data.get("token_count") or meta.get("total_tokens"),
-                "cost": data.get("cost") or meta.get("cost"),
-                "tool_stats": meta.get("tool_stats"),
-            })
+            sessions.append(self._session_row(data, ""))
             if len(sessions) >= limit:
                 break
         return sessions
 
     def list_sessions_by_agent(self, agent_name: str, limit: int = 50) -> List[str]:
+        if limit is not None and limit <= 0:
+            return []
         conn = self._connect()
         with self._db_lock:
             rows = conn.execute(
@@ -548,6 +554,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
             return None
 
     def list_sessions_by_gateway_agent(self, agent_id: str, limit: int = 50) -> List[str]:
+        if limit == 0:
+            return []
         conn = self._connect()
         with self._db_lock:
             rows = conn.execute(
@@ -593,8 +601,9 @@ class SqliteTranscriptStore(DefaultSessionStore):
         from .protocols import SessionHit
 
         query = (query or "").strip()
-        if not query:
+        if not query or (limit is not None and limit <= 0):
             return []
+        window = max(window, 0)
 
         needle = query.lower()
         terms = [t for t in needle.split() if t]

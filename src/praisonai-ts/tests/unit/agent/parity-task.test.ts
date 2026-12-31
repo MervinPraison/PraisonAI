@@ -60,6 +60,7 @@ describe('Task parity: construction and defaults', () => {
     expect(t.loopVar).toBe('item');
     expect(t.onError).toBe('stop');
     expect(t.retryDelay).toBe(0);
+    expect(t.maxRetryDelay).toBe(300);
     expect(t.taskType).toBe('task');
     expect(t.asyncExecution).toBe(false);
     expect(t.createDirectory).toBe(false);
@@ -120,7 +121,7 @@ describe('Task parity: every new field round-trips', () => {
     const shouldRun = () => true;
     const outputJson = { type: 'object' };
     const memory = { provider: 'rag' };
-    const cfg: Required<Omit<TaskConfig, 'dependencies' | 'context' | 'dependsOn' | 'output' | 'outputPydantic' | 'action'>> = {
+    const cfg: Required<Omit<TaskConfig, 'dependencies' | 'context' | 'dependsOn' | 'output' | 'outputPydantic' | 'action' | 'expectedOutput'>> = {
       name: 'n',
       description: 'd',
       expected_output: 'e',
@@ -155,6 +156,7 @@ describe('Task parity: every new field round-trips', () => {
       variables: { topic: 'AI' },
       skipOnFailure: true,
       retryDelay: 1.5,
+      maxRetryDelay: 20,
       onError: 'continue',
       handler,
       shouldRun,
@@ -215,6 +217,7 @@ describe('Task parity: every new field round-trips', () => {
     expect(t.variables).toEqual({ topic: 'AI' });
     expect(t.skipOnFailure).toBe(true);
     expect(t.retryDelay).toBe(1.5);
+    expect(t.maxRetryDelay).toBe(20);
     expect(t.onError).toBe('continue');
     expect(t.handler).toBe(handler);
     expect(t.shouldRun).toBe(shouldRun);
@@ -504,17 +507,16 @@ describe('Task parity: engine-level options are not silently ignored', () => {
       hooks: [],
       caching: true,
       failOnMemoryError: true,
-      taskType: 'loop',
+      taskType: 'somethingElse',
       guardrails: 'llm judged',
     });
     // Derived from the ledger rather than hard-coded: the assertion is that the
-    // constructor reports EVERY option still listed as unhonoured (plus the two
-    // locally-detected ones), so closing an option shrinks both together and
+    // constructor reports EVERY option still listed as unhonoured (plus the one
+    // locally-detected one), so closing an option shrinks both together and
     // this test cannot drift from utils/parity-notice.ts.
     const expected = [
       ...unhonouredFor('Task.__init__').map((option) => `Task.${option}`),
       'Task.taskType',
-      'Task.guardrails',
     ].sort();
     expect(unhonouredOptions()).toEqual(expected);
   });

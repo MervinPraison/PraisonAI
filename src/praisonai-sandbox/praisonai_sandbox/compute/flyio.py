@@ -14,7 +14,10 @@ Fly.io Machines API:
 """
 
 from ._sync_base import SyncComputeProvider
+from ._upload import SMALL_PIECE, shell_path, upload_commands
+import asyncio
 import logging
+import math
 import os
 import time
 import uuid
@@ -23,6 +26,11 @@ from typing import Any, Dict
 logger = logging.getLogger(__name__)
 
 FLY_API_BASE = "https://api.machines.dev/v1"
+
+# The API runs a command for at most this many seconds, and for 10 when not told.
+_MAX_EXEC_S = 600
+# It takes about one request a second for a machine, so 400 pieces need about 7 minutes.
+_MAX_UPLOAD = 400 * SMALL_PIECE
 
 
 class FlyioCompute(SyncComputeProvider):
@@ -88,13 +96,19 @@ class FlyioCompute(SyncComputeProvider):
             "Content-Type": "application/json",
         }
 
-        async with aiohttp.ClientSession() as session:
-            async with session.request(method, url, json=json_data, headers=headers) as resp:
-                if resp.status >= 400:
-                    body = await resp.text()
-                    logger.error("[flyio_compute] API error %d: %s", resp.status, body)
-                    return {"error": body, "status": resp.status}
-                return await resp.json()
+        # aiohttp gives up after 5 minutes by default, sooner than a command may take.
+        patience = aiohttp.ClientTimeout(total=_MAX_EXEC_S + 30)
+        async with aiohttp.ClientSession(timeout=patience) as session:
+            for wait in (1, 2, 4, 8, None):
+                async with session.request(method, url, json=json_data, headers=headers) as resp:
+                    # 429 means too fast: the API did nothing, so ask again.
+                    if resp.status != 429 or wait is None:
+                        if resp.status >= 400:
+                            body = await resp.text()
+                            logger.error("[flyio_compute] API error %d: %s", resp.status, body)
+                            return {"error": body, "status": resp.status}
+                        return await resp.json()
+                await asyncio.sleep(wait)
 
     async def provision(self, config) -> Any:
         from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
@@ -208,33 +222,57 @@ class FlyioCompute(SyncComputeProvider):
             return {"stdout": "", "stderr": "Instance not found", "exit_code": -1}
 
         machine_id = info["machine_id"]
+        limit = math.ceil(timeout) if timeout else _MAX_EXEC_S
+        if limit > _MAX_EXEC_S:
+            logger.warning(
+                "[flyio_compute] Fly.io ends a command after %ds, not %ds", _MAX_EXEC_S, limit)
+            limit = _MAX_EXEC_S
         result = await self._api_request("POST", f"/machines/{machine_id}/exec", {
-            "cmd": ["sh", "-c", command],
-            "timeout": timeout,
+            "command": ["sh", "-c", command],
+            "timeout": limit,
         })
 
         if "error" in result:
             return {"stdout": "", "stderr": result["error"], "exit_code": -1}
 
+        exit_code = result.get("exit_code") or 0
+        if not exit_code and result.get("exit_signal"):
+            exit_code = 128 + result["exit_signal"]
         return {
-            "stdout": result.get("stdout", ""),
-            "stderr": result.get("stderr", ""),
-            "exit_code": result.get("exit_code", 0),
+            "stdout": result.get("stdout") or "",
+            "stderr": result.get("stderr") or "",
+            "exit_code": exit_code,
         }
 
     async def upload_file(
         self, instance_id: str, local_path: str, remote_path: str,
     ) -> bool:
-        # Fly.io file upload via exec + base64
-        import base64
+        # Fly.io has no file transfer in its API, so the bytes go through commands.
+        cleanup = None
         try:
+            size = os.path.getsize(local_path)
+            if size > _MAX_UPLOAD:
+                logger.error(
+                    "[flyio_compute] %s has %d bytes; at most %d can be uploaded. Let the "
+                    "machine download it instead.", local_path, size, _MAX_UPLOAD)
+                return False
             with open(local_path, "rb") as f:
-                data = base64.b64encode(f.read()).decode()
-            cmd = f"echo '{data}' | base64 -d > {remote_path}"
-            result = await self.execute(instance_id, cmd)
-            return result["exit_code"] == 0
+                commands, cleanup = upload_commands(f.read(), remote_path, piece=SMALL_PIECE)
+            for command in commands:
+                result = await self.execute(instance_id, command)
+                if result["exit_code"] != 0:
+                    logger.error("[flyio_compute] upload of %s to %s failed: %s",
+                                 local_path, remote_path, result["stderr"])
+                    await self.execute(instance_id, cleanup)
+                    return False
+            return True
         except Exception as e:
-            logger.error("[flyio_compute] upload failed: %s", e)
+            logger.error("[flyio_compute] upload of %s to %s failed: %s", local_path, remote_path, e)
+            if cleanup:
+                try:
+                    await self.execute(instance_id, cleanup)
+                except Exception:  # noqa: BLE001 - the upload's own error is logged above
+                    pass
             return False
 
     async def download_file(
@@ -242,7 +280,7 @@ class FlyioCompute(SyncComputeProvider):
     ) -> bool:
         import base64
         try:
-            result = await self.execute(instance_id, f"base64 {remote_path}")
+            result = await self.execute(instance_id, f"base64 {shell_path(remote_path)}")
             if result["exit_code"] != 0:
                 return False
             data = base64.b64decode(result["stdout"])

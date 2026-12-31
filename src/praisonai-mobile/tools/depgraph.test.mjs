@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { SHELL_BUDGET_BYTES, LAZY_BUDGET_BYTES, TARGETS } from "./bundle.mjs";
+import { SHELL_BUDGET_BYTES, ENGINE_BUDGET_BYTES, LAZY_BUDGET_BYTES, TARGETS } from "./bundle.mjs";
 import { importsOf, layerOf, targetOf, matchesAllowlist, ungovernedRootsIn, violations, sourceFilesUnder } from "./depgraph.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -348,7 +348,7 @@ test("an ungoverned directory holding only .mjs is still reported", () => {
 });
 
 test("the size budgets and the webview targets are the values the gate claims", () => {
-  // `SHELL_BUDGET_BYTES`, `LAZY_BUDGET_BYTES` and `TARGETS` are the entire
+  // The three budgets and `TARGETS` are the entire
   // contract of the bundle gate, and each could be changed silently -- 400kB
   // to 4MB, or the baseline moved to a browser no target device runs. A gate
   // whose threshold can be edited without a failing test is a gate that can be
@@ -363,8 +363,12 @@ test("the size budgets and the webview targets are the values the gate claims", 
   // measured 912.6kB: 1000kB, which is above the +-30kB drift band #4883
   // recorded and below 912.6 + 100kB, the smallest provider. bundle.mjs holds
   // the derivation; changing this line means breaking one of those two bounds
-  // on purpose.
-  assert.equal(LAZY_BUDGET_BYTES, 1000 * 1024, "the lazy allowance is a decision too");
+  // on purpose. Without `ai`, which a phone cannot use, and the openai
+  // client, the same rule gives 420kB for a measured 354.8kB.
+  // praisonai 1.13 fetches features one by one, so the wait for the engine
+  // (287.1kB) has a budget of its own, and the sum (634.9kB) has this one.
+  assert.equal(ENGINE_BUDGET_BYTES, 340 * 1024, "the wait for the engine is a decision");
+  assert.equal(LAZY_BUDGET_BYTES, 700 * 1024, "the lazy allowance is a decision too");
   // The Chrome floor is DERIVED from `minSdkVersion`, not restated here. This
   // line said `chrome108` while tauri.conf.json declared `minSdkVersion: 26`
   // -- Android 8.0, WebView ~Chrome 58 -- so the two numbers disagreed and a

@@ -55,8 +55,8 @@ def clean_env(monkeypatch):
         ("ANTHROPIC_API_KEY", "sk-ant-test", "anthropic/claude-sonnet-5-5"),
         ("GEMINI_API_KEY", "test", "gemini/gemini-3.8-flash"),
         ("GOOGLE_API_KEY", "test", "google/gemini-3.8-flash"),
-        ("GROQ_API_KEY", "test", "groq/llama-3.3-70b-versatile"),
-        ("COHERE_API_KEY", "test", "cohere/command-r"),
+        ("GROQ_API_KEY", "test", "groq/openai/gpt-oss-120b"),
+        ("COHERE_API_KEY", "test", "cohere/command-a-03-2025"),
     ],
 )
 def test_provider_prefixed_default_routes_to_llm(
@@ -146,7 +146,9 @@ def test_non_string_llm_argument_does_not_raise(clean_env, monkeypatch):
 
     agent = Agent(instructions="test", llm={"temperature": 0.5})
 
-    assert agent._using_custom_llm is False
+    # The dict's settings go to the default model, on the route that applies them.
+    assert isinstance(agent.llm, str)
+    assert agent._llm_init_params["temperature"] == 0.5
 
 
 @pytest.mark.parametrize("container", ["team", "flow"])

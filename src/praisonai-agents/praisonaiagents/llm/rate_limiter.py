@@ -25,6 +25,7 @@ import time
 import asyncio
 import threading
 from praisonaiagents._logging import get_logger
+from praisonaiagents.utils.turn_limit import left_behind, step_sleep
 from dataclasses import dataclass, field
 from typing import Optional, Callable
 
@@ -114,7 +115,7 @@ class RateLimiter:
         if self._get_time is None:
             self._get_time = time.monotonic
         if self._sleep is None:
-            self._sleep = time.sleep
+            self._sleep = step_sleep
         if self._async_sleep is None:
             self._async_sleep = asyncio.sleep
 
@@ -221,11 +222,16 @@ class RateLimiter:
 
         Also waits while recorded token usage exceeds ``tokens_per_minute``.
         This is the synchronous version. Use acquire_async() for async code.
+
+        Raises:
+            InterruptedError: The turn ended during the wait; no slot is taken.
         """
         if self.requests_per_minute is None and self.tokens_per_minute is None:
             return
 
         while True:
+            if left_behind():
+                raise InterruptedError("Rate limit wait abandoned: the turn is over")
             wait = self._take_or_wait()
             if wait <= 0:
                 return

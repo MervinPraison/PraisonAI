@@ -12,15 +12,22 @@ from praisonaiagents.ui.a2ui.adapter import (
     is_a2ui_part,
     parse_a2ui_response,
 )
-from praisonaiagents.ui.protocols import A2UI_MIME_TYPE, A2UIToolResultProtocol
+from praisonaiagents.ui.protocols import (
+    A2UI_LEGACY_MIME_TYPE,
+    A2UI_MIME_TYPE,
+    A2UIToolResultProtocol,
+    is_a2ui_mime_type,
+)
 
 __all__ = [
     "A2UI",
+    "A2UI_LEGACY_MIME_TYPE",
     "A2UI_MIME_TYPE",
     "A2UIToolResultProtocol",
     "create_a2ui_part",
     "generate_a2ui_system_prompt",
     "get_schema_manager",
+    "is_a2ui_mime_type",
     "is_a2ui_part",
     "parse_a2ui_response",
 ]

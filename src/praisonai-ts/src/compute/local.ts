@@ -14,18 +14,15 @@ import {
   ComputeInstance,
   ComputeProvider,
   ExecResult,
+  prepareInstance,
 } from './types';
+import { killTree } from '../utils/kill-tree';
+import { nodeBuiltin } from '../utils/node-builtin';
+import { timerDelay } from '../utils/timers';
 
-/**
- * `child_process` is loaded through a COMPUTED specifier so bundlers cannot see
- * it statically. praisonai-ts ships to a webview, and a static node builtin on
- * that graph fails the webview gate -- this exact mistake has been made twice
- * in this package already.
- */
 async function nodeExec(): Promise<any> {
-  const specifier = ['child', '_process'].join('');
   try {
-    return await import(specifier);
+    return await nodeBuiltin('child_process');
   } catch (error) {
     throw new ComputeError(
       `LocalCompute needs Node's child_process, which is unavailable here ` +
@@ -53,6 +50,12 @@ export class LocalCompute implements ComputeProvider {
     if (!(await this.isAvailable())) {
       throw new ComputeError('LocalCompute is unavailable in this runtime.', 'local');
     }
+    if (config.networking?.type === 'none' || config.cpu || config.memoryMb) {
+      throw new ComputeError(
+        'LocalCompute runs commands in this machine, so it cannot limit cpu, memoryMb or networking. Use DockerCompute or a cloud provider.',
+        'local'
+      );
+    }
     const instance: ComputeInstance = {
       id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       provider: this.name,
@@ -61,6 +64,7 @@ export class LocalCompute implements ComputeProvider {
       metadata: { workdir: config.workdir },
     };
     this.instances.set(instance.id, instance);
+    await prepareInstance(this, instance.id, config);
     return instance;
   }
 
@@ -93,15 +97,15 @@ export class LocalCompute implements ComputeProvider {
       // `spawn` with a shell and `detached`, NOT `exec`: exec's own `timeout`
       // (and exec + detached) kill only the shell, leaving any children it
       // spawned alive -- a sandbox that reports "stopped" while work continues
-      // is worse than none. A detached shell leads its own process group, so we
-      // can signal the whole group and terminate descendants too. On win32 there
-      // is no group; we fall back to killing the shell.
-      const shell = isPosix ? '/bin/sh' : (process.env.ComSpec || 'cmd.exe');
-      const shellArgs = isPosix ? ['-c', command] : ['/d', '/s', '/c', command];
-      const child = spawn(shell, shellArgs, {
+      // is worse than none. A detached shell leads its own process group, which
+      // killTree() ends as a whole. `shell: true` is /bin/sh, or cmd.exe on
+      // Windows, and there it also keeps the quotes of the command as they are.
+      const child = spawn(command, {
+        shell: true,
         cwd: config.workdir ?? instance.metadata?.workdir,
         env: config.env ? { ...process.env, ...config.env } : process.env,
         detached: isPosix,
+        windowsHide: true,
       });
 
       const capture = (chunk: Buffer, sink: 'out' | 'err') => {
@@ -115,27 +119,13 @@ export class LocalCompute implements ComputeProvider {
       child.stdout?.on('data', (c: Buffer) => capture(c, 'out'));
       child.stderr?.on('data', (c: Buffer) => capture(c, 'err'));
 
-      // Kill the process GROUP, not just the shell, so descendants do not
-      // outlive the timeout. `-pid` addresses the group led by the detached
-      // shell; on win32 (no group) fall back to the shell's own pid.
-      const killTree = (signal: NodeJS.Signals) => {
-        try {
-          if (isPosix && typeof child.pid === 'number') {
-            process.kill(-child.pid, signal);
-          } else {
-            child.kill?.(signal);
-          }
-        } catch {
-          // Already gone, or no permission -- nothing left to terminate here.
-        }
-      };
-
       const timer = setTimeout(() => {
         timedOut = true;
-        killTree('SIGTERM');
+        killTree(child, spawn, 'SIGTERM');
         // A shell that ignores SIGTERM still has to go: escalate shortly after.
-        setTimeout(() => killTree('SIGKILL'), 2000).unref?.();
-      }, timeoutMs);
+        // On Windows the first call has ended it, and its id may be another program's by then.
+        if (isPosix) setTimeout(() => killTree(child, spawn), 2000).unref?.();
+      }, timerDelay(timeoutMs));
       timer.unref?.();
 
       child.on('error', (error: Error) => {

@@ -18,6 +18,7 @@ from praisonaiagents.ui.agui.conversion import (
     extract_user_input,
 )
 from praisonaiagents.ui.agui.streaming import (
+    _run_failed_event,
     create_run_error_event,
     async_stream_agent_response,
     async_stream_agents_response,
@@ -37,17 +38,27 @@ class AGUI:
     Exposes a PraisonAI Agent or Agents workflow via the AG-UI protocol,
     enabling integration with CopilotKit and other AG-UI compatible frontends.
     
-    Usage:
+    Usage (needs FastAPI and Uvicorn: pip install "praisonaiagents[api]"):
         from praisonaiagents import Agent
         from praisonaiagents.ui.agui import AGUI
+        from praisonaiagents.agent.origin_guard import guard_loopback_requests
         from fastapi import FastAPI
-        
+        import uvicorn
+
         agent = Agent(name="Assistant", role="Helper", goal="Help users")
         agui = AGUI(agent=agent)
-        
+
         app = FastAPI()
         app.include_router(agui.get_router())
-    
+
+        # The router has no authentication of its own. When the server is only
+        # for this machine, wrap the app so it refuses requests whose Host or
+        # Origin names another site (the same guard a2a and mcp apply):
+        uvicorn.run(guard_loopback_requests(app, "127.0.0.1"), host="127.0.0.1")
+
+    Expose it to other machines only behind authentication (a bearer token, or
+    an authenticating reverse proxy); see SECURITY.md.
+
     Args:
         agent: Single PraisonAI Agent instance
         agents: Agents instance for multi-agent workflows
@@ -198,5 +209,4 @@ class AGUI:
                 yield create_run_error_event("No agent or agents configured")
         
         except Exception as e:
-            logger.error(f"Error running agent: {e}", exc_info=True)
-            yield create_run_error_event(str(e))
+            yield _run_failed_event(e, run_id)

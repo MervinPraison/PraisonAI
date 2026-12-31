@@ -19,7 +19,7 @@ agents:
     instructions: |
       Research topics thoroughly and provide accurate, well-sourced information.
       Focus on recent developments and key trends.
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
   
   enricher:
     name: Enricher
@@ -28,7 +28,7 @@ agents:
     instructions: |
       Enrich research with real-world examples and additional context.
       Make the information more practical and actionable.
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
   
   writer:
     name: Writer
@@ -37,7 +37,7 @@ agents:
     instructions: |
       Write clear, engaging content based on the research provided.
       Use a professional but accessible tone.
-    llm: gpt-4o-mini
+    llm: gpt-6-luna
 
 steps:
   # Step 1: Research (critical step)

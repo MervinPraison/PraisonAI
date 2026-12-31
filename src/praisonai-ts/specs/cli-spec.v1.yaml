@@ -23,7 +23,7 @@ commands:
       - name: model
         short: m
         type: string
-        description: "Model to use (e.g., openai/gpt-4o-mini)"
+        description: "Model to use (e.g., openai/gpt-6-luna)"
       - name: stream
         short: s
         type: boolean
@@ -203,7 +203,7 @@ output_schema:
 environment:
   PRAISONAI_MODEL:
     description: "Default model to use"
-    example: "openai/gpt-4o-mini"
+    example: "openai/gpt-6-luna"
   PRAISONAI_PROFILE:
     description: "Default profile name"
   PRAISONAI_VERBOSE:
@@ -231,7 +231,7 @@ config:
   schema:
     model:
       type: string
-      default: "openai/gpt-4o-mini"
+      default: "openai/gpt-6-luna"
     verbose:
       type: boolean
       default: false

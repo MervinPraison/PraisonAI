@@ -11,8 +11,13 @@
       "surface": "Agent"
     },
     {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
+      "file": "src/praisonai-ts/src/agent/features/knowledge-input.ts",
       "option": "knowledge",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/agent/simple.ts",
+      "option": "llm.api",
       "surface": "Agent"
     },
     {
@@ -21,24 +26,54 @@
       "surface": "Agent"
     },
     {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
+      "file": "src/praisonai-ts/src/agent/features/planner-credentials.ts",
+      "option": "planning",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/agent/features/model-settings.ts",
       "option": "reasoningEffort",
       "surface": "Agent"
     },
     {
       "file": "src/praisonai-ts/src/agent/simple.ts",
-      "option": "toolConfig",
+      "option": "reasoningEffort",
       "surface": "Agent"
     },
     {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
-      "option": "web",
+      "file": "src/praisonai-ts/src/llm/openai-settings.ts",
+      "option": "reasoningEffort",
       "surface": "Agent"
     },
     {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
-      "option": "attachments",
-      "surface": "Agent.chat"
+      "file": "src/praisonai-ts/src/llm/openai-settings.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/llm/providers/reasoning.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/llm/providers/reasoning.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/llm/providers/reasoning.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/llm/providers/reasoning.ts",
+      "option": "reasoningEffort",
+      "surface": "Agent"
+    },
+    {
+      "file": "src/praisonai-ts/src/agent/features/attached-tools.ts",
+      "option": "web.fetch",
+      "surface": "Agent"
     },
     {
       "file": "src/praisonai-ts/src/agent/simple.ts",
@@ -46,7 +81,7 @@
       "surface": "Agent.chat"
     },
     {
-      "file": "src/praisonai-ts/src/agent/simple.ts",
+      "file": "src/praisonai-ts/src/agent/loop/prepare.ts",
       "option": "seed",
       "surface": "Agent.chat"
     },
@@ -71,9 +106,19 @@
       "surface": "AgentTeam"
     },
     {
+      "file": "src/praisonai-ts/src/agent/team-memory.ts",
+      "option": "memory",
+      "surface": "AgentTeam"
+    },
+    {
       "file": "src/praisonai-ts/src/agent/team-planning.ts",
       "option": "planning",
       "surface": "AgentTeam"
+    },
+    {
+      "file": "src/praisonai-ts/src/protocols/index.ts",
+      "option": "hybrid",
+      "surface": "AutoRagAgent"
     },
     {
       "file": "src/praisonai-ts/src/memory/adapters.ts",
@@ -81,9 +126,19 @@
       "surface": "ChromaMemory"
     },
     {
-      "file": "src/praisonai-ts/src/agent/types.ts",
-      "option": "guardrails",
-      "surface": "Task"
+      "file": "src/praisonai-ts/src/llm/index.ts",
+      "option": "fallbackModels",
+      "surface": "LLM"
+    },
+    {
+      "file": "src/praisonai-ts/src/rag/pipeline.ts",
+      "option": "retrievalStrategy",
+      "surface": "RAG"
+    },
+    {
+      "file": "src/praisonai-ts/src/agent/vision.ts",
+      "option": "vision.maxImageSize",
+      "surface": "VisionAgent"
     }
   ],
   "surfaces": {

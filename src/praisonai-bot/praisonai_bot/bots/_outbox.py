@@ -65,21 +65,13 @@ from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tupl
 
 from ._resilience import (
     BackoffPolicy,
-    LocalDeadLetterPolicy,
     compute_backoff,
     is_permanent_target_failure,
     is_recoverable_error,
     server_retry_after,
 )
 
-try:  # Core delivery-guarantee policy (Issue #3519); optional at import time.
-    from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
-except Exception:  # pragma: no cover - only when core predates the shared policy
-    # Core installs older than the policy (the dependency floor
-    # ``praisonaiagents>=1.6.152`` admits them) lack this symbol; fall back to
-    # the dependency-free local policy so the age gate still holds instead of
-    # silently reverting to attempt-only dead-lettering.
-    AttemptAndAgeDeadLetterPolicy = LocalDeadLetterPolicy  # type: ignore[assignment,misc]
+from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -191,18 +183,15 @@ class OutboundQueue:
         self.backoff = backoff or BackoffPolicy()
         # Issue #3519: dead-letter only when BOTH attempt-exhausted AND old
         # enough, so a transient channel outage no longer drops deliverable
-        # traffic. An explicit policy wins; otherwise build the core default
-        # (or fall back to attempt-only if core is unavailable).
+        # traffic. An explicit policy wins; otherwise build the core default.
         self.dead_letter_min_age = max(0.0, float(dead_letter_min_age))
         if dead_letter_policy is not None:
             self._dead_letter_policy = dead_letter_policy
-        elif AttemptAndAgeDeadLetterPolicy is not None:
+        else:
             self._dead_letter_policy = AttemptAndAgeDeadLetterPolicy(
                 max_attempts=self.max_attempts,
                 min_age_seconds=self.dead_letter_min_age,
             )
-        else:  # pragma: no cover - core always present in full installs
-            self._dead_letter_policy = None
         if ordering not in ("strict", "best_effort"):
             raise ValueError(
                 f"ordering must be 'strict' or 'best_effort', got {ordering!r}"
@@ -327,9 +316,13 @@ class OutboundQueue:
     def _sync_enqueue(
         self, idempotency_key: str, target: str, payload: Dict[str, Any],
         metadata: Optional[Dict[str, Any]], lane_key: Optional[str] = None,
-        claim: bool = False,
+        claim: bool = False, failed: Optional[str] = None,
     ) -> Tuple[str, str]:
-        """Enqueue in SQLite and return the tracking key and delivery decision."""
+        """Enqueue in SQLite and return the tracking key and delivery decision.
+
+        ``failed`` is the error of a send that was tried before: the row starts
+        as failed, so its wait counts from the moment it exists.
+        """
         lane = lane_key if lane_key is not None else target
         with self._lock, closing(self._connect()) as conn:
             try:
@@ -338,11 +331,13 @@ class OutboundQueue:
                 now = time.time()
                 cur = conn.execute("""
                     INSERT INTO outbound_queue(ts, idempotency_key, target, payload,
-                                               metadata, status, lane_key, last_attempt)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                               metadata, status, lane_key, last_attempt,
+                                               attempts, error)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     now, idempotency_key, target, json.dumps(payload), json.dumps(metadata),
-                    "sending" if claim else "pending", lane, now if claim else None,
+                    "sending" if claim else "failed" if failed else "pending", lane,
+                    now if claim or failed else None, int(bool(failed)), failed,
                 ))
 
                 entry_id = cur.lastrowid
@@ -470,6 +465,7 @@ class OutboundQueue:
             Callable[[OutboundEntry, Dict[str, Any]], Dict[str, Any]]
         ] = None,
         _checkpoint: bool = False,  # Pass a claim-scoped save callback to the sender.
+        _accept: Optional[Callable[[OutboundEntry], bool]] = None,  # Leave other rows alone.
     ) -> Tuple[int, int]:
         """Process pending messages.
         
@@ -502,6 +498,8 @@ class OutboundQueue:
         succeeded = failed = 0
         
         for entry in entries:
+            if _accept is not None and not _accept(entry):
+                continue
             # Dead-letter decision (Issue #3519): a recoverable/transient
             # failure is only terminal once it is BOTH attempt-exhausted AND
             # genuinely old, so a brief channel outage keeps retrying under
@@ -512,6 +510,10 @@ class OutboundQueue:
                 if self._should_dead_letter(entry):
                     self._mark_permanent_failure(
                         entry.id, "Max attempts exceeded"
+                    )
+                    logger.error(
+                        "Gave up on queued message to %s after %d attempts: %s",
+                        entry.target, entry.attempts, entry.error,
                     )
                     failed += 1
                     continue
@@ -616,15 +618,15 @@ class OutboundQueue:
                     failed += 1
                     
             except Exception as e:
-                # Check if error is permanent
-                permanent = not is_recoverable_error(e)
+                mandated = server_retry_after(e)
+                # A platform that says when to try again has not refused for good.
+                permanent = mandated is None and not is_recoverable_error(e)
                 # Persist any server-mandated wait from the *live* exception
                 # (structured Telegram parameters / HTTP Retry-After headers are
                 # lost once only str(e) is stored). Append it in a form the
                 # text fallback in server_retry_after() recovers on the next
                 # drain so the gate honours the platform's throttle.
                 error_text = str(e)
-                mandated = server_retry_after(e)
                 if mandated is not None and "retry_after" not in error_text.lower():
                     error_text = f"{error_text} [retry_after: {mandated:g}]"
                 await self.mark_failed(
@@ -720,11 +722,8 @@ class OutboundQueue:
     def _should_dead_letter(self, entry: OutboundEntry) -> bool:
         """Whether an attempt-exhausted entry may be dead-lettered now.
 
-        Consults the injected dead-letter policy (Issue #3519). Falls back to
-        the legacy attempt-count-only behaviour if core is unavailable.
+        Consults the injected dead-letter policy (Issue #3519).
         """
-        if self._dead_letter_policy is None:  # pragma: no cover - full installs have core
-            return True
         decision = self._dead_letter_policy.should_dead_letter(
             attempts=entry.attempts,
             first_seen_epoch=entry.ts,

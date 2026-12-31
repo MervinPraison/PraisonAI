@@ -17,10 +17,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import typer
+import yaml
 from typer.testing import CliRunner
 
 # Import the langfuse CLI app
 from praisonai.cli.commands.langfuse import app
+from praisonai.cli.langfuse_client import LangfuseAPIError
 
 runner = CliRunner()
 
@@ -487,3 +489,229 @@ class TestErrorHandling:
         
         assert result.exit_code != 0
         assert "credentials" in result.output.lower() or "unauthorized" in result.output.lower()
+    
+    @pytest.mark.parametrize("command", [["traces"], ["sessions"], ["show", "trace-1"]])
+    def test_missing_config(self, command):
+        """A missing config names the command that creates it."""
+        with patch("praisonai.cli.langfuse_client.LangfuseClient") as mock_client_class:
+            mock_client_class.from_config_file.side_effect = FileNotFoundError("Config not found")
+            result = runner.invoke(app, command)
+        
+        assert result.exit_code == 1
+        assert "Config not found" in result.output
+        assert "Run 'praisonai langfuse config" in result.output
+    
+    @pytest.mark.parametrize("command, method", [("traces", "get_traces"), ("sessions", "get_sessions")])
+    @pytest.mark.parametrize("message, hint", [
+        ("401 Unauthorized", "Check your LANGFUSE_PUBLIC_KEY"),
+        ("Connection refused", "praisonai langfuse status"),
+    ])
+    def test_api_error_hint(self, command, method, message, hint):
+        """An API error is shown with the matching hint."""
+        with patch("praisonai.cli.langfuse_client.LangfuseClient") as mock_client_class:
+            client = mock_client_class.from_config_file.return_value
+            getattr(client, method).side_effect = LangfuseAPIError(message)
+            result = runner.invoke(app, [command])
+        
+        assert result.exit_code == 1
+        assert f"API Error: {message}" in result.output
+        assert hint in result.output
+    
+    @pytest.mark.parametrize("value, trace_time, start_time", [
+        ("2026-01-02T03:04:05Z", "2026-01-02 03:04:05", "03:04:05"),
+        ("2026-01-02 03:04:05 local", "2026-01-02 03:04:05 local", "03:04:05"),
+        (None, "unknown", "-"),
+    ])
+    def test_show_times(self, value, trace_time, start_time):
+        """Times that do not parse are shown as they are."""
+        with patch("praisonai.cli.langfuse_client.LangfuseClient") as mock_client_class:
+            mock_client_class.from_config_file.return_value.get_trace.return_value = {
+                "timestamp": value, "observations": [{"type": "SPAN", "name": "step", "startTime": value}],
+            }
+            result = runner.invoke(app, ["show", "trace-1"])
+        
+        assert result.exit_code == 0
+        [time_line] = [line for line in result.output.splitlines() if "Timestamp:" in line]
+        [step_line] = [line for line in result.output.splitlines() if "SPAN" in line]
+        assert time_line.split("Timestamp:")[1].strip() == trace_time
+        assert step_line.split("│")[3].strip() == start_time
+
+
+# -----------------------------------------------------------------------------
+# Address of the local server, and files that hold credentials
+# -----------------------------------------------------------------------------
+
+COMPOSE = """services:
+  langfuse-worker:
+    ports:
+      - 127.0.0.1:3030:3030
+  langfuse-web:
+    ports:
+      - 3000:3000
+  minio:
+    ports:
+      - 9090:9000
+"""
+
+
+@pytest.fixture
+def start(tmp_path):
+    """Run `praisonai langfuse` on a cloned repository, with Docker stubbed."""
+    repo = tmp_path / "langfuse"
+    repo.mkdir()
+    (repo / "docker-compose.yml").write_text(COMPOSE)
+
+    def run(*args):
+        done = MagicMock(returncode=0, stdout="", stderr="")
+        with patch("praisonai.cli.commands.langfuse.subprocess.run", return_value=done), \
+                patch("requests.get", return_value=MagicMock(status_code=200)) as get:
+            result = runner.invoke(app, ["--data-dir", str(tmp_path), *args])
+        run.asked = get.call_args and get.call_args.args[0]
+        ports = [line.strip()[2:].strip("\"'") for line in
+                 (repo / "docker-compose.yml").read_text().splitlines() if line.strip().startswith("- ")]
+        return result, ports
+
+    run.repo = repo
+    return run
+
+
+@pytest.mark.parametrize("args, mapping", [
+    ([], "127.0.0.1:3000:3000"),
+    (["--host", "localhost"], "127.0.0.1:3000:3000"),
+    (["--host", "0.0.0.0", "--port", "8080"], "0.0.0.0:8080:3000"),
+    (["--host", "::1"], "[::1]:3000:3000"),
+])
+def test_start_publishes_the_ui_on_the_chosen_address(start, args, mapping):
+    result, ports = start(*args)
+    assert result.exit_code == 0, result.output
+    assert ports == ["127.0.0.1:3030:3030", mapping, "9090:9000"]
+    services = yaml.safe_load((start.repo / "docker-compose.yml").read_text())["services"]
+    assert services["langfuse-web"]["ports"] == [mapping]
+
+
+def test_an_ipv6_address_is_in_brackets_in_links_and_checks(start):
+    result, _ = start("--host", "::1")
+    assert start.asked == "http://[::1]:3000"
+    assert "Web UI: http://[::1]:3000" in result.output
+
+
+def test_a_later_start_changes_address_and_port(start):
+    for args, mapping in [(["--port", "8080"], "127.0.0.1:8080:3000"),
+                          (["--port", "8081", "--host", "::1"], "[::1]:8081:3000"),
+                          ([], "127.0.0.1:3000:3000")]:
+        assert start(*args)[1][1] == mapping
+
+
+def test_quoted_mapping_with_a_comment(start):
+    compose = start.repo / "docker-compose.yml"
+    compose.write_text(COMPOSE.replace("- 3000:3000", '- "3000:3000"  # web UI'))
+    start()
+    assert '- "127.0.0.1:3000:3000"  # web UI' in compose.read_text()
+
+
+def test_start_says_when_the_address_is_not_applied(start):
+    (start.repo / "docker-compose.yml").write_text(COMPOSE.replace("3000:3000", "${UI_PORT}"))
+    result, _ = start()
+    assert "not applied" in " ".join(result.output.split())
+
+
+def test_start_stops_on_a_host_without_address(start):
+    with patch("praisonai.cli.commands.langfuse.socket.gethostbyname", side_effect=OSError):
+        result, ports = start("--host", "no-such-host")
+    assert result.exit_code != 0 and ports[1] == "3000:3000"
+
+
+def _mode(path):
+    return path.stat().st_mode & 0o777
+
+
+@pytest.mark.skipif("os.name != 'posix'")
+def test_files_with_credentials_are_private(start, tmp_path):
+    start()
+    assert _mode(start.repo / ".env") == 0o600
+    config = tmp_path / ".praisonai" / "langfuse.env"
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        for key in ("sk-one", "sk-two"):  # a new file, then one that others could read
+            assert runner.invoke(app, ["config", "--secret-key", key]).exit_code == 0
+            assert _mode(config) == 0o600 and key in config.read_text()
+            config.chmod(0o644)
+
+
+# -----------------------------------------------------------------------------
+# The first password of a local instance
+# -----------------------------------------------------------------------------
+
+def _start(data_dir, *options):
+    """Start without Docker; return the output and the password in the ``.env`` file."""
+    (data_dir / "langfuse").mkdir(parents=True, exist_ok=True)
+    with patch("praisonai.cli.commands.langfuse.subprocess.run", return_value=MagicMock(stdout="")), \
+            patch("requests.get", return_value=MagicMock(status_code=200)):
+        result = runner.invoke(app, ["--data-dir", str(data_dir), *options], env={"COLUMNS": "300"})
+    assert result.exit_code == 0, result.output
+    lines = (data_dir / "langfuse" / ".env").read_text().splitlines()
+    return result.output, next(l.split("=", 1)[1] for l in lines if l.startswith("LANGFUSE_INIT_USER_PASSWORD="))
+
+
+def test_each_new_instance_gets_its_own_password(tmp_path):
+    shown, first = _start(tmp_path / "a")
+    _, second = _start(tmp_path / "b")
+    assert first != second and min(len(first), len(second)) >= 20
+    assert shown.count(first) == 1
+
+
+def test_a_later_start_keeps_the_password_and_does_not_show_it(tmp_path):
+    _, first = _start(tmp_path)
+    shown, again = _start(tmp_path)
+    assert again == first and first not in shown
+
+
+def test_a_given_password_is_kept_and_not_shown(tmp_path):
+    given = "-".join(["my", "own", "words"])
+    shown, saved = _start(tmp_path, "--password", given)
+    assert saved == given and saved not in shown
+    shown, again = _start(tmp_path, "--password", "another-one")
+    assert again == given and "--password is not used" in shown
+
+
+
+def test_an_instance_with_the_old_default_keeps_it_with_a_warning(tmp_path):
+    (tmp_path / "langfuse").mkdir()
+    env = tmp_path / "langfuse" / ".env"
+    env.write_text("LANGFUSE_INIT_ORG_ID=o\nLANGFUSE_INIT_USER_PASSWORD=admin12345\n")
+    shown, saved = _start(tmp_path)
+    assert saved == "admin12345" and "Change it" in shown
+    assert "LANGFUSE_INIT_ORG_ID=o" in env.read_text().splitlines()
+
+
+@pytest.mark.parametrize("empty", ["", "LANGFUSE_INIT_ORG_ID=\n"])
+def test_the_login_is_created_with_an_organisation(tmp_path, empty):
+    # An older file has no organisation id, so Langfuse never created the login it names.
+    (tmp_path / "langfuse").mkdir()
+    env = tmp_path / "langfuse" / ".env"
+    env.write_text(empty + "LANGFUSE_INIT_USER_PASSWORD=admin12345\n")
+    shown, saved = _start(tmp_path)
+    assert "LANGFUSE_INIT_ORG_ID=default-org" in env.read_text().splitlines()
+    assert saved != "admin12345" and shown.count(saved) == 1
+    assert "your own password still applies" in shown
+
+
+def test_another_email_gets_a_password_of_its_own(tmp_path):
+    _, first = _start(tmp_path)
+    shown, second = _start(tmp_path, "--email", "new@example.com")
+    assert second != first and shown.count(second) == 1
+    env = (tmp_path / "langfuse" / ".env").read_text().splitlines()
+    assert "LANGFUSE_INIT_USER_EMAIL=new@example.com" in env
+    given = "-".join(["my", "own", "words"])
+    assert _start(tmp_path, "--email", "third@example.com", "--password", given)[1] == given
+    assert _start(tmp_path)[1] == given  # a later start keeps both
+    assert "LANGFUSE_INIT_USER_EMAIL=third@example.com" in (tmp_path / "langfuse" / ".env").read_text().splitlines()
+
+
+def test_a_given_password_counts_while_there_is_no_login(tmp_path):
+    (tmp_path / "langfuse").mkdir()
+    saved = "-".join(["from", "the", "file"])
+    (tmp_path / "langfuse" / ".env").write_text(f"LANGFUSE_INIT_USER_PASSWORD={saved}\n")
+    given = "-".join(["my", "own", "words"])
+    assert _start(tmp_path, "--password", given)[1] == given
+    (tmp_path / "langfuse" / ".env").write_text(f"LANGFUSE_INIT_USER_PASSWORD={saved}\n")
+    assert _start(tmp_path)[1] == saved

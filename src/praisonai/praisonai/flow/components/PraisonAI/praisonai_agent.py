@@ -95,25 +95,23 @@ class PraisonAIAgentComponent(Component):
             display_name="Model",
             info="LLM model to use (provider/model-name format).",
             options=[
-                "openai/gpt-4o-mini",
-                "openai/gpt-4o",
                 "openai/gpt-6-luna",
                 "openai/gpt-6.1-terra",
                 "openai/gpt-6.2-sol",
-                "openai/o1-mini",
+                "openai/gpt-4o-mini",
+                "openai/gpt-4o",
                 "anthropic/claude-sonnet-5-5",
                 "anthropic/claude-opus-5-5",
                 "anthropic/claude-haiku-4-5-20251001",
                 "google/gemini-3.8-flash",
                 "google/gemini-3.5-flash-lite",
-                "deepseek/deepseek-chat",
-                "deepseek/deepseek-reasoner",
-                "groq/llama-3.3-70b-versatile",
-                "groq/mixtral-8x7b-32768",
+                "deepseek/deepseek-flash",
+                "groq/openai/gpt-oss-120b",
+                "groq/openai/gpt-oss-20b",
                 "ollama/llama3.2",
                 "ollama/mistral",
             ],
-            value="openai/gpt-4o-mini",
+            value="openai/gpt-6-luna",
         ),
         HandleInput(
             name="llm_handle",
@@ -422,47 +420,12 @@ class PraisonAIAgentComponent(Component):
         # Convert to Langflow Message
         return Message(text=str(result))
     
-    def _setup_observability(self) -> None:
-        """Auto-configure observability from environment variables."""
-        # Skip if already set up
-        if getattr(self, "_observability_setup_done", False):
-            return
-            
-        import os
-        observe = os.environ.get("PRAISONAI_OBSERVE", "")
-        if observe == "langfuse":
-            try:
-                from praisonai.observability import LangfuseSink
-                from praisonaiagents.trace.context_events import (
-                    ContextTraceEmitter, set_context_emitter, get_context_emitter
-                )
-                
-                # Reuse existing emitter if already configured
-                existing = get_context_emitter()
-                if existing and existing.enabled:
-                    self._observability_setup_done = True
-                    return
-                
-                # Add flow metadata for trace correlation
-                metadata = {
-                    "praisonai_source": "langflow",
-                    "langflow_session_id": getattr(self.graph, "session_id", "") if hasattr(self, "graph") else "",
-                    "langflow_component": "PraisonAIAgent",
-                    "agent_name": self.agent_name,
-                }
-                sink = LangfuseSink(metadata=metadata)
-                emitter = ContextTraceEmitter(sink=sink, enabled=True)
-                set_context_emitter(emitter)
-                self._observability_setup_done = True
-            except ImportError:
-                pass  # Langfuse not installed, gracefully degrade
-
     async def build_response_async(self) -> Message:
         """Execute the agent asynchronously and return the response."""
         # Run sync agent.start() in thread pool to avoid blocking
         return await asyncio.to_thread(self.build_response)
 
-    def _get_llm(self) -> str:
+    def _get_llm(self) -> str | None:
         """Get LLM configuration from dropdown or handle input."""
         from praisonai.flow.helpers import convert_llm
 
@@ -471,7 +434,7 @@ class PraisonAIAgentComponent(Component):
             converted = convert_llm(self.llm_handle)
             if converted:
                 return converted
-        return self.llm
+        return self.llm or None  # blank: the SDK default
     
     def _setup_observability(self) -> None:
         """Auto-configure observability from environment variables."""

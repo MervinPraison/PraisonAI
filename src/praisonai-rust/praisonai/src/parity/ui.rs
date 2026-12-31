@@ -15,11 +15,12 @@ use std::collections::HashMap;
 // =============================================================================
 
 /// A2A Task State enum. Written as in A2A 0.3; the names of 1.0 are read too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum A2ATaskState {
     /// Task is pending
     #[serde(rename = "submitted", alias = "pending", alias = "TASK_STATE_SUBMITTED")]
+    #[default]
     Pending,
     /// Task is running
     #[serde(rename = "working", alias = "running", alias = "TASK_STATE_WORKING")]
@@ -45,12 +46,6 @@ pub enum A2ATaskState {
     /// Any other state
     #[serde(other)]
     Unknown,
-}
-
-impl Default for A2ATaskState {
-    fn default() -> Self {
-        Self::Pending
-    }
 }
 
 /// A2A Agent Skill definition
@@ -279,8 +274,6 @@ pub struct A2A {
     pub prefix: String,
     /// OpenAPI tags
     pub tags: Vec<String>,
-    /// Agent card cache
-    agent_card: Option<A2AAgentCard>,
 }
 
 impl A2A {
@@ -288,13 +281,12 @@ impl A2A {
     pub fn new(name: impl Into<String>, url: impl Into<String>) -> Self {
         let name = name.into();
         Self {
-            description: format!("{} via A2A", &name),
+            description: format!("{} via A2A", name),
             name,
             url: url.into(),
             version: "1.0.0".to_string(),
             prefix: String::new(),
             tags: vec!["A2A".to_string()],
-            agent_card: None,
         }
     }
 
@@ -310,7 +302,7 @@ impl A2A {
         self
     }
 
-    /// Set URL prefix
+    /// Set URL prefix, for your own routes: it is in no card and no event.
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = prefix.into();
         self
@@ -457,11 +449,25 @@ impl AGUIEvent {
     /// Set another field of the event, e.g.
     /// `AGUIEvent::run_started(run).with("threadId", thread)`
     pub fn with(mut self, field: impl Into<String>, value: impl Into<serde_json::Value>) -> Self {
+        let (field, value) = (field.into(), value.into());
+        // It has a field of its own, and JSON must not hold a name twice.
+        if field == "runId" {
+            self.run_id = match value {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(run_id) => Some(run_id),
+                other => Some(other.to_string()),
+            };
+            // An event that was built by hand may have it there.
+            if let Some(serde_json::Value::Object(fields)) = &mut self.data {
+                fields.remove("runId");
+            }
+            return self;
+        }
         let mut fields = match self.data.take() {
             Some(serde_json::Value::Object(fields)) => fields,
             _ => serde_json::Map::new(),
         };
-        fields.insert(field.into(), value.into());
+        fields.insert(field, value);
         self.data = Some(serde_json::Value::Object(fields));
         self
     }
@@ -522,7 +528,7 @@ impl AGUI {
     pub fn new(name: impl Into<String>) -> Self {
         let name = name.into();
         Self {
-            description: format!("{} via AG-UI", &name),
+            description: format!("{} via AG-UI", name),
             name,
             prefix: String::new(),
             tags: vec!["AGUI".to_string()],
@@ -535,7 +541,7 @@ impl AGUI {
         self
     }
 
-    /// Set URL prefix
+    /// Set URL prefix, for your own routes: it is in no card and no event.
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = prefix.into();
         self
@@ -595,6 +601,19 @@ mod tests {
         let event = AGUIEvent::run_started("run-123");
         assert_eq!(event.event_type, AGUIEventType::RunStarted);
         assert_eq!(event.run_id, Some("run-123".to_string()));
+
+        let text = serde_json::to_string(&event.clone().with("runId", "run-9")).unwrap();
+        assert_eq!(text.matches("runId").count(), 1, "{text}");
+        assert!(text.contains("run-9"), "{text}");
+
+        let by_hand = AGUIEvent {
+            event_type: AGUIEventType::RunStarted,
+            data: Some(serde_json::json!({"runId": "old", "threadId": "t"})),
+            run_id: None,
+        };
+        let text = serde_json::to_string(&by_hand.with("runId", "run-9")).unwrap();
+        assert_eq!(text.matches("runId").count(), 1, "{text}");
+        assert!(text.contains("run-9") && text.contains("threadId"), "{text}");
 
         let in_thread = serde_json::json!(event.with("threadId", "t"));
         assert_eq!(in_thread["threadId"], "t");

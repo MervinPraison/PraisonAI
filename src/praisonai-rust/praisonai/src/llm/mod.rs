@@ -32,6 +32,7 @@ mod endpoint;
 mod failure;
 mod gemini;
 mod http;
+mod image;
 mod mock;
 mod noted;
 mod openai;
@@ -53,13 +54,14 @@ pub(crate) use http::{
     warn_if_unencrypted, DEFAULT_CONNECT_TIMEOUT,
 };
 pub use gemini::GeminiProvider;
+pub use image::ImageInput;
 pub use mock::MockLlmProvider;
 pub use openai::OpenAiProvider;
 pub(crate) use output::without_fence;
 pub use output::OutputSchema;
 pub use route::provider_for;
-pub(crate) use route::{has_base_url, native_provider};
-pub(crate) use reply::parse_reply;
+pub(crate) use route::{provider_of, takes_temperature};
+pub(crate) use reply::{invalid, parse_reply};
 pub use responses::OpenAiResponsesProvider;
 pub(crate) use retry::{jittered, with_retries, DEFAULT_MAX_RETRIES, MAX_RETRY_AFTER};
 
@@ -79,32 +81,29 @@ pub enum Role {
 
 impl std::fmt::Display for Role {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Role::System => write!(f, "system"),
-            Role::User => write!(f, "user"),
-            Role::Assistant => write!(f, "assistant"),
-            Role::Tool => write!(f, "tool"),
-        }
+        self.serialize(f)
     }
 }
 
 /// A message in a conversation
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Its JSON is that of Chat Completions. `content` is a list of parts when there
+/// are images, and a plain text otherwise.
+#[derive(Debug, Clone)]
 pub struct Message {
     /// The role of the message sender
     pub role: Role,
     /// The content of the message
     pub content: String,
     /// Tool call ID (for tool responses)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     /// Tool calls made by the assistant
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     /// The model's reasoning behind an assistant message, returned to the
     /// provider as it came or as `AfterLlm` hooks left it. DeepSeek rejects a conversation with tools without it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// Images that belong to the text. Only a user message can have some.
+    pub images: Vec<ImageInput>,
 }
 
 impl Message {
@@ -116,6 +115,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -127,7 +127,15 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
+    }
+
+    /// Add images, for a model that can see. A user message is the only one that
+    /// can have some.
+    pub fn with_images(mut self, images: impl IntoIterator<Item = ImageInput>) -> Self {
+        self.images.extend(images);
+        self
     }
 
     /// Create an assistant message
@@ -138,6 +146,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 
@@ -149,6 +158,7 @@ impl Message {
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
 }
@@ -255,7 +265,11 @@ pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 ///
 /// `Debug` output hides the API key. Serialized output contains it, so that a
 /// saved configuration can be loaded again: treat it as a secret.
+///
+/// An unknown key is an error when a configuration is read. A misspelled
+/// `max_tokens` would otherwise mean no limit without anybody noticing.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlmConfig {
     /// Model name (e.g., "gpt-6-luna", "gpt-4o-mini", "claude-3-sonnet")
     pub model: String,
@@ -266,20 +280,38 @@ pub struct LlmConfig {
     /// gateways and proxies rely on that. Set an empty key to send none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    /// Base URL (optional, for custom endpoints)
+    /// Base URL (optional, for custom endpoints). When absent, `OPENAI_BASE_URL`
+    /// is used by the providers for OpenAI. [`provider_for`] asks any server but
+    /// OpenAI itself through Chat Completions.
+    ///
+    /// A user and password in the URL are sent only if there is no API key at all,
+    /// see [`api_key`](Self::api_key). [`GeminiProvider`] sends both.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// Temperature (0.0 - 2.0)
     #[serde(default = "default_temperature")]
     pub temperature: f32,
-    /// Max tokens
+    /// The most tokens that a reply may have.
+    ///
+    /// Reasoning counts too. A small limit can be used up before there is any
+    /// text: the reply is then empty, with the finish reason `length`. Raise the
+    /// limit, or lower [`reasoning_effort`](Self::reasoning_effort).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// Reasoning effort for reasoning models (e.g., "none", "low", "medium", "high")
+    /// Reasoning effort for reasoning models (e.g., "none", "low", "medium", "high").
+    ///
+    /// From GPT-5.4 on, OpenAI takes tools together with an effort other than
+    /// "none" only through its Responses API, which [`provider_for`] picks for its
+    /// models. [`OpenAiProvider`] uses Chat Completions.
+    ///
+    /// When absent, the model's default counts. That of `gpt-6-luna` is "medium",
+    /// also beside tools: "none" is faster and uses fewer tokens. It gets "none"
+    /// by itself with a custom temperature, and with tools in Chat Completions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// Whether `temperature` was explicitly set by the caller (distinguishes explicit `0.7` from default)
-    #[serde(skip)]
+    /// Whether `temperature` was explicitly set by the caller (distinguishes explicit `0.7` from default).
+    /// A plain `temperature: 0.7` in a file counts as the default without this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temperature_explicit: bool,
     /// Longest wait for one attempt: the whole reply, or the response headers
     /// when streaming. Written as seconds in config files.
@@ -430,7 +462,10 @@ impl LlmConfig {
         self
     }
 
-    /// Set the temperature
+    /// Set the temperature. Claude refuses one other than 1. OpenAI's reasoning
+    /// models take none while they reason, and a warning is logged. GPT-5.1 and
+    /// later take one with the reasoning effort "none", which `gpt-6-luna` gets by
+    /// itself for a temperature, unless an effort is set.
     pub fn temperature(mut self, temp: f32) -> Self {
         self.temperature = temp;
         self.temperature_explicit = true;
@@ -507,6 +542,10 @@ pub enum LlmEvent {
 pub type LlmEventStream = futures::stream::BoxStream<'static, Result<LlmEvent>>;
 
 /// Trait for LLM providers
+///
+/// Messages can have [`images`](Message::images). A provider that cannot send
+/// them should return [`Error::Unsupported`](crate::Error::Unsupported) instead
+/// of leaving them out.
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     /// Send a chat completion request
@@ -670,6 +709,19 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_temperature_survives_saving() {
+        for (config, chosen) in [
+            (LlmConfig::new("m").temperature(0.7), true),
+            (LlmConfig::new("m"), false),
+        ] {
+            let saved = serde_json::to_string(&config).unwrap();
+            assert_eq!(saved.contains("temperature_explicit"), chosen, "{saved}");
+            let loaded: LlmConfig = serde_json::from_str(&saved).unwrap();
+            assert_eq!(loaded.has_custom_temperature(), chosen);
+        }
+    }
+
+    #[test]
     fn transport_settings_have_defaults_and_read_seconds() {
         let old: LlmConfig = serde_json::from_str(r#"{"model":"m"}"#).unwrap();
         assert_eq!(old.max_retries, 2);
@@ -687,6 +739,31 @@ mod tests {
             let yaml = format!("model: m\ntimeout: {bad}\n");
             assert!(serde_yaml::from_str::<LlmConfig>(&yaml).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_misspelled_key_is_refused_by_name() {
+        let refused = |error: String| {
+            assert!(error.contains("max_token"), "{error}");
+            // It may be a secret under a wrong name.
+            assert!(!error.contains("sk-secret"), "{error}");
+        };
+        let json = r#"{"model": "m", "max_token": "sk-secret"}"#;
+        refused(serde_json::from_str::<LlmConfig>(json).unwrap_err().to_string());
+        let yaml = "model: m\nmax_token: sk-secret\n";
+        refused(serde_yaml::from_str::<LlmConfig>(yaml).unwrap_err().to_string());
+
+        // Every key that is written can be read.
+        let all = LlmConfig::new("m")
+            .api_key("k")
+            .base_url("http://localhost/v1")
+            .temperature(0.7)
+            .max_tokens(9)
+            .reasoning_effort("low")
+            .http2(true);
+        let saved = serde_json::to_value(&all).unwrap();
+        let loaded: LlmConfig = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), saved);
     }
 
     #[test]

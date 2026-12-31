@@ -10,8 +10,8 @@ if ! command -v helm >/dev/null 2>&1; then
 fi
 
 HELM_ROOTS=(
-  "$ROOT/src/praisonai-bot/infra/helm"
-  "$ROOT/src/praisonai-deploy/infra/helm"
+  "$ROOT/src/praisonai-bot/praisonai_bot/infra/helm"
+  "$ROOT/src/praisonai-deploy/praisonai_deploy/infra/helm"
 )
 
 charts=()
@@ -43,6 +43,10 @@ for chart in "${charts[@]}"; do
     praisonai-gateway)
       helm template "ci-smoke-$name" "$chart" \
         --set auth.existingSecret=ci-smoke-auth \
+        >/dev/null
+      helm template "ci-smoke-$name" "$chart" \
+        --set auth.existingSecret=ci-smoke-auth \
+        --set persistence.enabled=true \
         >/dev/null
       ;;
     praisonai-agents-api)

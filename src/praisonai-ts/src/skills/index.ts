@@ -5,6 +5,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { findSkillMd, parseYamlFrontmatter } from './parser';
+import { getDataDir } from '../utils/data-dir';
 
 export interface SkillMetadata {
   name: string;
@@ -13,6 +14,10 @@ export interface SkillMetadata {
   compatibility?: string;
   allowedTools?: string[];
   metadata?: Record<string, string>;
+  /** When to use the skill, shown to the model after the description. */
+  whenToUse?: string;
+  /** `true` hides the skill from the model. */
+  disableModelInvocation?: boolean;
 }
 
 export interface Skill {
@@ -21,24 +26,37 @@ export interface Skill {
   path?: string;
 }
 
+/** What `Agent({ skills })` accepts: folders or names of skills, loaded skills, or where to look for them. */
+export type SkillsInput = string | Skill | Array<string | Skill> | SkillDiscoveryOptions | SkillManager;
+
 export interface SkillDiscoveryOptions {
   paths?: string[];
   includeSystem?: boolean;
   includeUser?: boolean;
   includeProject?: boolean;
+  /** Folders with skills in them, searched like `paths`. The name in Python's SkillsConfig. */
+  dirs?: string[];
+  /** Look in the project and the user folders too. Default: true. `includeProject` and `includeUser` go first. */
+  autoDiscover?: boolean;
+}
+
+/** A list, written as a YAML list or as words with spaces or commas between them. */
+function words(value: string | string[] | undefined): string[] | undefined {
+  return Array.isArray(value) ? value : value?.split(/[\s,]+/).filter(Boolean);
 }
 
 /**
  * Parse SKILL.md file
  */
 export function parseSkillFile(content: string): Skill {
-  const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
-  
+  const text = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const frontmatterMatch = text.match(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n([\s\S]*))?$/);
+
   if (!frontmatterMatch) {
     throw new Error('Invalid SKILL.md format: missing frontmatter');
   }
 
-  const [, frontmatter, instructions] = frontmatterMatch;
+  const [, frontmatter, instructions = ''] = frontmatterMatch;
   const metadata = parseYamlFrontmatter(frontmatter);
 
   if (!metadata.name || !metadata.description) {
@@ -51,8 +69,10 @@ export function parseSkillFile(content: string): Skill {
       description: metadata.description,
       license: metadata.license,
       compatibility: metadata.compatibility,
-      allowedTools: metadata['allowed-tools']?.split(/\s+/),
-      metadata: metadata.metadata
+      allowedTools: words(metadata['allowed-tools']),
+      metadata: metadata.metadata,
+      ...(metadata.when_to_use && { whenToUse: String(metadata.when_to_use) }),
+      ...(metadata['disable-model-invocation'] === 'true' && { disableModelInvocation: true }),
     },
     instructions: instructions.trim()
   };
@@ -70,19 +90,18 @@ export class SkillManager {
   }
 
   private setupDiscoveryPaths(options: SkillDiscoveryOptions): void {
-    if (options.paths) {
-      this.discoveryPaths.push(...options.paths);
+    const { includeProject = options.autoDiscover, includeUser = options.autoDiscover } = options;
+    this.discoveryPaths.push(...[...(options.paths ?? []), ...(options.dirs ?? [])]
+      .map((dir) => dir.replace(/^~(?=[\\/]|$)/, process.env.HOME || process.env.USERPROFILE || '~')));
+
+    if (includeProject !== false) {
+      this.discoveryPaths.push('./.praisonai/skills', './.praison/skills', './.claude/skills');
     }
 
-    if (options.includeProject !== false) {
-      this.discoveryPaths.push('./.praison/skills');
-      this.discoveryPaths.push('./.claude/skills');
-    }
-
-    if (options.includeUser !== false) {
+    if (includeUser !== false) {
       const home = process.env.HOME || process.env.USERPROFILE || '';
       if (home) {
-        this.discoveryPaths.push(path.join(home, '.praison/skills'));
+        this.discoveryPaths.push(path.join(getDataDir(), 'skills'), path.join(home, '.praison/skills'));
       }
     }
 
@@ -92,28 +111,34 @@ export class SkillManager {
   }
 
   /**
-   * Discover and load skills from configured paths
+   * Discover and load skills from configured paths. When two have the same
+   * name, the one in the earlier path is used: your own `paths` first, then the
+   * project, the user and the system. A path may also be the folder of one skill.
    */
   async discover(): Promise<Skill[]> {
     const discovered: Skill[] = [];
+    const found = new Set<string>();
 
     for (const basePath of this.discoveryPaths) {
       if (!fs.existsSync(basePath)) continue;
 
-      const entries = fs.readdirSync(basePath, { withFileTypes: true });
-      for (const entry of entries) {
-        if (entry.isDirectory()) {
-          const skillPath = path.join(basePath, entry.name, 'SKILL.md');
-          if (fs.existsSync(skillPath)) {
-            try {
-              const skill = await this.loadSkill(skillPath);
-              skill.path = path.join(basePath, entry.name);
-              discovered.push(skill);
-              this.skills.set(skill.metadata.name, skill);
-            } catch (e) {
-              // Skip invalid skills
-            }
-          }
+      const folders = fs.existsSync(path.join(basePath, 'SKILL.md'))
+        ? [basePath]
+        : fs.readdirSync(basePath, { withFileTypes: true })
+          // A linked skill folder counts too.
+          .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+          .map((entry) => path.join(basePath, entry.name));
+      for (const folder of folders) {
+        const skillPath = path.join(folder, 'SKILL.md');
+        if (!fs.existsSync(skillPath)) continue;
+        try {
+          const skill = await this.loadSkill(skillPath);
+          if (found.has(skill.metadata.name)) continue;
+          found.add(skill.metadata.name);
+          discovered.push(skill);
+          this.skills.set(skill.metadata.name, skill);
+        } catch (e) {
+          // Skip invalid skills
         }
       }
     }
@@ -126,7 +151,7 @@ export class SkillManager {
    */
   async loadSkill(skillPath: string): Promise<Skill> {
     const content = fs.readFileSync(skillPath, 'utf-8');
-    return parseSkillFile(content);
+    return { ...parseSkillFile(content), path: path.dirname(skillPath) };
   }
 
   /**
@@ -144,14 +169,42 @@ export class SkillManager {
   }
 
   /**
-   * List all loaded skills
+   * List all loaded skills, or those with the given names
    */
-  list(): Skill[] {
-    return Array.from(this.skills.values());
+  list(names?: string[]): Skill[] {
+    if (!names) return Array.from(this.skills.values());
+    return names.flatMap((name) => {
+      const skill = this.skills.get(name);
+      if (!skill) console.warn(`Skill "${name}" is not loaded. Loaded: ${[...this.skills.keys()].join(', ') || 'none'}`);
+      return skill ?? [];
+    });
   }
 
   /**
-   * Generate XML prompt for skills
+   * The list of skills for a system prompt: names and descriptions, without the
+   * instructions (Python parity: skills/prompt.py `generate_skills_xml`).
+   */
+  toPrompt(skillNames?: string[]): string {
+    const skills = skillNames
+      ? skillNames.map(n => this.skills.get(n)).filter(Boolean) as Skill[]
+      : this.list();
+    if (skills.length === 0) return '';
+    const escape = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const cut = (text: string) => (text.length > 1536 ? `${text.slice(0, 1535).trimEnd()}…` : text);
+    return [
+      '## Available Skills',
+      '',
+      '<available_skills>',
+      ...skills.map(({ metadata: { name, description, whenToUse } }) =>
+        `  <skill>\n    <name>${escape(name)}</name>\n    <description>${escape(cut([description, whenToUse].filter(Boolean).join(' ')))}</description>\n  </skill>`),
+      '</available_skills>',
+      '',
+      'When a skill fits the task, read its instructions with read_skill_file before you do anything else, and follow them.',
+    ].join('\n');
+  }
+
+  /**
+   * Generate XML prompt with the full instructions of the skills
    */
   generatePrompt(skillNames?: string[]): string {
     const skillsToInclude = skillNames

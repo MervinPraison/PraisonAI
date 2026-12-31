@@ -55,21 +55,22 @@ function makeStreamFetch() {
 
 describe('openaiSamplingParams & openaiTokenLimitParam', () => {
   it('handles Luna, reasoning, and non-reasoning models with and without provider prefix', () => {
-    expect(openaiSamplingParams('gpt-6-luna', 0.7)).toEqual({});
-    expect(openaiSamplingParams('openai/gpt-6-luna', 0.7)).toEqual({});
-    expect(openaiSamplingParams('gpt-6-luna', 0.7, true)).toEqual({ reasoning_effort: 'none' });
+    expect(openaiSamplingParams('gpt-6-luna', undefined)).toEqual({});
+    expect(openaiSamplingParams('openai/gpt-6-luna', undefined)).toEqual({});
+    expect(openaiSamplingParams('gpt-6-luna', undefined, true)).toEqual({ reasoning_effort: 'none' });
     expect(openaiSamplingParams('openai/gpt-6-luna', 0.2)).toEqual({
       reasoning_effort: 'none',
       temperature: 0.2,
     });
-    expect(openaiSamplingParams('gpt-6-luna', 0.7, false, true)).toEqual({
+    expect(openaiSamplingParams('gpt-6-luna', undefined, false, true)).toEqual({
       reasoning_effort: 'none',
     });
     expect(openaiSamplingParams('o3-mini', 0.7)).toEqual({});
     expect(openaiSamplingParams('o3-mini', 0.2)).toEqual({});
     expect(openaiSamplingParams('gpt-5', 0.2)).toEqual({});
     expect(openaiSamplingParams('gpt-6', 0.2)).toEqual({});
-    expect(openaiSamplingParams('gpt-4o-mini', 0.7)).toEqual({ temperature: 0.7 });
+    expect(openaiSamplingParams('gpt-6-luna', 0.7)).toEqual({ reasoning_effort: 'none', temperature: 0.7 });
+    expect(openaiSamplingParams('gpt-4o-mini', undefined)).toEqual({});
     expect(openaiSamplingParams('gpt-4o-mini', 0.2)).toEqual({ temperature: 0.2 });
 
     expect(openaiTokenLimitParam('gpt-6-luna', undefined)).toEqual({});
@@ -118,12 +119,10 @@ describe('OpenAIProvider Luna & reasoning compatibility', () => {
       frequencyPenalty: 0.2,
       presencePenalty: 0.1,
     });
-    expect(bodies[1]).toMatchObject({
-      reasoning_effort: 'none',
-      top_p: 0.9,
-      frequency_penalty: 0.2,
-      presence_penalty: 0.1,
-    });
+    expect(bodies[1]).toMatchObject({ reasoning_effort: 'none', top_p: 0.9 });
+    // As when streaming, and as in Python: Luna takes no penalties, not even when it does not reason.
+    expect(bodies[1]).not.toHaveProperty('frequency_penalty');
+    expect(bodies[1]).not.toHaveProperty('presence_penalty');
   });
 
   it('generateText omits top_p and penalties when reasoning is active on non-Luna reasoning models', async () => {
@@ -153,6 +152,7 @@ describe('OpenAIProvider Luna & reasoning compatibility', () => {
 
     await provider.generateText({
       messages: [{ role: 'user', content: 'hi' }],
+      temperature: 0.7,
       maxTokens: 99,
       topP: 0.8,
     });
@@ -223,7 +223,7 @@ describe('OpenAIService prefixed model compatibility', () => {
 
     await svc.generateChat(
       [{ role: 'user', content: 'hi' }],
-      0.7,
+      undefined,
       [{ type: 'function', function: { name: 'do_thing' } }],
     );
     expect(bodies[1]).toMatchObject({ reasoning_effort: 'none' });

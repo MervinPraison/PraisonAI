@@ -168,7 +168,18 @@ function buildCiFixComment({ headSha, failedChecks, failureSummaries }) {
     parts.push('_(Could not extract pytest details — see job logs above.)_');
   }
 
-  const exampleTest = failureSummaries.find((s) => s.failures.length)?.failures[0]?.testId;
+  // A suite-level ##[error] line is not a test id pytest can run, but it names the
+  // directory of the suite. A job lists its failures last first, so it precedes its tests.
+  let exampleTest;
+  let suiteDir;
+  for (const { failures } of failureSummaries) {
+    const index = failures.findIndex((f) => f.testId.startsWith('tests/'));
+    if (index < 0) continue;
+    exampleTest = failures[index].testId;
+    suiteDir = failures.slice(0, index).reverse()
+      .map((f) => f.testId.match(/(\S+)\/tests\/ failed$/)?.[1]).find(Boolean);
+    break;
+  }
   parts.push(
     '',
     '## Critical review first',
@@ -187,7 +198,7 @@ function buildCiFixComment({ headSha, failedChecks, failureSummaries }) {
     '1. State your verdict: **legitimate fix**, **regression fix**, or **needs human review** — and why (1–3 sentences).',
     '2. Fix root cause with **minimal changes**; never bloat the Agent class with extra params.',
     exampleTest
-      ? `3. Run failing tests locally, e.g. \`pytest ${exampleTest} -q\`, plus any related SDK tests touched by the PR.`
+      ? `3. Run failing tests locally, e.g. \`${suiteDir ? `cd ${suiteDir} && ` : ''}pytest ${exampleTest} -q\`, plus any related SDK tests touched by the PR.`
       : '3. Run failing tests locally with targeted pytest, plus any related SDK tests touched by the PR.',
     '4. Push to this branch and comment: files changed, review verdict, and why tests still protect SDK behaviour.',
   );

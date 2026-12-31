@@ -7,6 +7,8 @@ Provides image generation and editing functionality via LiteLLM.
 from dataclasses import dataclass, field
 from typing import Optional, Union, List, Any, Dict
 
+from ._request import call_kwargs
+
 
 @dataclass
 class ImageResult:
@@ -114,6 +116,44 @@ def _finalize_image_kwargs(call_kwargs: Dict[str, Any], model: str) -> None:
     call_kwargs.setdefault('drop_params', True)
 
 
+def _generate_kwargs(
+    prompt, model, n, size, quality, style, response_format, timeout, api_key, api_base, metadata, extra
+) -> Dict[str, Any]:
+    required = {
+        'model': model,
+        'prompt': prompt,
+        'n': n,
+        'size': size,
+        'response_format': response_format,
+        'timeout': timeout,
+    }
+    if quality is not None:
+        required['quality'] = quality
+    # Only dall-e-3 accepts style
+    if style and 'dall-e-3' in model.lower():
+        required['style'] = style
+    options = call_kwargs(required, {'api_key': api_key, 'api_base': api_base}, extra, metadata)
+    _finalize_image_kwargs(options, model)
+    return options
+
+
+def _to_results(
+    response: Any, model: str, metadata: Optional[Dict[str, Any]], edited: bool = False
+) -> List[ImageResult]:
+    results = []
+    if hasattr(response, 'data'):
+        for item in response.data:
+            results.append(ImageResult(
+                url=getattr(item, 'url', None),
+                b64_json=getattr(item, 'b64_json', None),
+                revised_prompt=None if edited else getattr(item, 'revised_prompt', None),
+                model=model,
+                metadata=metadata or {},
+            ))
+    
+    return results
+
+
 def image_generate(
     prompt: str,
     model: str = DEFAULT_IMAGE_MODEL,
@@ -153,46 +193,11 @@ def image_generate(
         >>> results[0].save("sunset.png")
     """
     import litellm
-    
-    call_kwargs = {
-        'model': model,
-        'prompt': prompt,
-        'n': n,
-        'size': size,
-        'response_format': response_format,
-        'timeout': timeout,
-    }
-    
-    if quality is not None:
-        call_kwargs['quality'] = quality
-    # Only dall-e-3 accepts style
-    if style and 'dall-e-3' in model.lower():
-        call_kwargs['style'] = style
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
-    
-    _finalize_image_kwargs(call_kwargs, model)
-    response = litellm.image_generation(**call_kwargs)
-    
-    results = []
-    if hasattr(response, 'data'):
-        for item in response.data:
-            results.append(ImageResult(
-                url=getattr(item, 'url', None),
-                b64_json=getattr(item, 'b64_json', None),
-                revised_prompt=getattr(item, 'revised_prompt', None),
-                model=model,
-                metadata=metadata or {},
-            ))
-    
-    return results
+
+    response = litellm.image_generation(**_generate_kwargs(
+        prompt, model, n, size, quality, style, response_format, timeout, api_key, api_base, metadata, kwargs
+    ))
+    return _to_results(response, model, metadata)
 
 
 async def aimage_generate(
@@ -215,46 +220,11 @@ async def aimage_generate(
     See image_generate() for full documentation.
     """
     import litellm
-    
-    call_kwargs = {
-        'model': model,
-        'prompt': prompt,
-        'n': n,
-        'size': size,
-        'response_format': response_format,
-        'timeout': timeout,
-    }
-    
-    if quality is not None:
-        call_kwargs['quality'] = quality
-    # Only dall-e-3 accepts style
-    if style and 'dall-e-3' in model.lower():
-        call_kwargs['style'] = style
-    if api_key:
-        call_kwargs['api_key'] = api_key
-    if api_base:
-        call_kwargs['api_base'] = api_base
-    
-    call_kwargs.update(kwargs)
-    
-    if metadata:
-        call_kwargs['metadata'] = metadata
-    
-    _finalize_image_kwargs(call_kwargs, model)
-    response = await litellm.aimage_generation(**call_kwargs)
-    
-    results = []
-    if hasattr(response, 'data'):
-        for item in response.data:
-            results.append(ImageResult(
-                url=getattr(item, 'url', None),
-                b64_json=getattr(item, 'b64_json', None),
-                revised_prompt=getattr(item, 'revised_prompt', None),
-                model=model,
-                metadata=metadata or {},
-            ))
-    
-    return results
+
+    response = await litellm.aimage_generation(**_generate_kwargs(
+        prompt, model, n, size, quality, style, response_format, timeout, api_key, api_base, metadata, kwargs
+    ))
+    return _to_results(response, model, metadata)
 
 
 def image_edit(
@@ -303,42 +273,22 @@ def image_edit(
         mask_file = open(mask, 'rb')
     
     try:
-        call_kwargs = {
-            'model': model,
-            'image': image_file,
-            'prompt': prompt,
-            'n': n,
-            'size': size,
-            'response_format': response_format,
-            'timeout': timeout,
-        }
-        
-        if mask_file:
-            call_kwargs['mask'] = mask_file
-        if api_key:
-            call_kwargs['api_key'] = api_key
-        if api_base:
-            call_kwargs['api_base'] = api_base
-        
-        call_kwargs.update(kwargs)
-        
-        if metadata:
-            call_kwargs['metadata'] = metadata
-        
-        _finalize_image_kwargs(call_kwargs, model)
-        response = litellm.image_edit(**call_kwargs)
-        
-        results = []
-        if hasattr(response, 'data'):
-            for item in response.data:
-                results.append(ImageResult(
-                    url=getattr(item, 'url', None),
-                    b64_json=getattr(item, 'b64_json', None),
-                    model=model,
-                    metadata=metadata or {},
-                ))
-        
-        return results
+        options = call_kwargs(
+            {
+                'model': model,
+                'image': image_file,
+                'prompt': prompt,
+                'n': n,
+                'size': size,
+                'response_format': response_format,
+                'timeout': timeout,
+            },
+            {'mask': mask_file, 'api_key': api_key, 'api_base': api_base},
+            kwargs, metadata,
+        )
+        _finalize_image_kwargs(options, model)
+        response = litellm.image_edit(**options)
+        return _to_results(response, model, metadata, edited=True)
     finally:
         if isinstance(image, str) and hasattr(image_file, 'close'):
             image_file.close()
@@ -377,42 +327,22 @@ async def aimage_edit(
         if mask and isinstance(mask, str):
             mask_file = await open_binary_file(mask, open)
 
-        call_kwargs = {
-            'model': model,
-            'image': image_file,
-            'prompt': prompt,
-            'n': n,
-            'size': size,
-            'response_format': response_format,
-            'timeout': timeout,
-        }
-        
-        if mask_file:
-            call_kwargs['mask'] = mask_file
-        if api_key:
-            call_kwargs['api_key'] = api_key
-        if api_base:
-            call_kwargs['api_base'] = api_base
-        
-        call_kwargs.update(kwargs)
-        
-        if metadata:
-            call_kwargs['metadata'] = metadata
-        
-        _finalize_image_kwargs(call_kwargs, model)
-        response = await litellm.aimage_edit(**call_kwargs)
-        
-        results = []
-        if hasattr(response, 'data'):
-            for item in response.data:
-                results.append(ImageResult(
-                    url=getattr(item, 'url', None),
-                    b64_json=getattr(item, 'b64_json', None),
-                    model=model,
-                    metadata=metadata or {},
-                ))
-        
-        return results
+        options = call_kwargs(
+            {
+                'model': model,
+                'image': image_file,
+                'prompt': prompt,
+                'n': n,
+                'size': size,
+                'response_format': response_format,
+                'timeout': timeout,
+            },
+            {'mask': mask_file, 'api_key': api_key, 'api_base': api_base},
+            kwargs, metadata,
+        )
+        _finalize_image_kwargs(options, model)
+        response = await litellm.aimage_edit(**options)
+        return _to_results(response, model, metadata, edited=True)
     finally:
         if isinstance(image, str) and hasattr(image_file, 'close'):
             image_file.close()

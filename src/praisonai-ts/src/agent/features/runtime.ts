@@ -18,7 +18,9 @@
  * runs — so naming both is a contradiction, and is rejected as one.
  */
 
-import { isAgentRuntime, resolveRuntime, type AgentRuntimeProtocol } from '../../runtime';
+import { isAgentRuntime, isAlmostRuntime, missingFromRuntime, type AgentRuntimeProtocol, type RuntimeConfig } from '../../runtime/protocols';
+import { resolveRuntime } from '../../runtime/registry';
+import type { TurnNotes } from '../loop/record';
 
 /** Python `AgentRuntimeConfig`, plus the capability fields `RuntimeConfig` carries. */
 export interface AgentRuntimeConfig {
@@ -84,7 +86,7 @@ export function validateRuntimeCapabilities(
  * satisfies {@link AgentRuntimeProtocol} is used as-is.
  */
 export function resolveAgentRuntime(
-  input: boolean | string | Record<string, unknown> | undefined | null
+  input: boolean | string | Record<string, unknown> | AgentRuntimeProtocol | RuntimeConfig | undefined | null
 ): ResolvedAgentRuntime | undefined {
   if (input === undefined || input === null || input === false) return undefined;
 
@@ -98,19 +100,22 @@ export function resolveAgentRuntime(
   } else if (isAgentRuntime(input)) {
     instance = input;
     config = { runtime: input.runtimeName, requiredCapabilities: [], configOverrides: {}, metadata: {} };
+  } else if (isAlmostRuntime(input)) {
+    throw new TypeError(`The runtime object lacks: ${missingFromRuntime(input).join(', ')}. See AgentRuntimeProtocol for what a runtime has.`);
   } else if (typeof input === 'object') {
-    const id = input.runtime ?? input.preferredRuntime ?? input.preferred_runtime;
+    const given = input as Record<string, unknown>;
+    const id = given.runtime ?? given.preferredRuntime ?? given.preferred_runtime ?? given.runtimeId;
     if (id !== undefined && typeof id !== 'string') {
       throw new TypeError('runtime.runtime must be a runtime id string');
     }
     config = {
       runtime: (id as string) ?? DEFAULT_RUNTIME_ID,
       requiredCapabilities: stringList(
-        input.requiredCapabilities ?? input.required_capabilities,
+        given.requiredCapabilities ?? given.required_capabilities,
         'requiredCapabilities'
       ),
-      configOverrides: record(input.configOverrides ?? input.config_overrides, 'configOverrides'),
-      metadata: record(input.metadata, 'metadata'),
+      configOverrides: record(given.configOverrides ?? given.config_overrides, 'configOverrides'),
+      metadata: record(given.metadata, 'metadata'),
     };
   } else {
     throw new TypeError(
@@ -136,19 +141,25 @@ export interface RuntimeTurnOptions {
  * Run one turn on the resolved runtime (Python `_chat_via_runtime`). A
  * runtime reports failure in the result rather than by throwing, so the
  * error is re-raised here — silently returning its empty `content` would
- * read as "the model said nothing".
+ * read as "the model said nothing". `notes` hears how the turn ended.
  */
 export async function runTurnOnRuntime(
   resolved: ResolvedAgentRuntime,
   prompt: string,
-  options: RuntimeTurnOptions
+  options: RuntimeTurnOptions,
+  notes: Pick<TurnNotes, 'stopReason'> = {}
 ): Promise<string> {
   const result = await resolved.runtime.runTurn(prompt, {
     ...resolved.config.configOverrides,
     ...options,
   });
+  if (result.stopReason) notes.stopReason = result.stopReason;
   if (result.error) {
-    throw new Error(`Runtime '${resolved.runtime.runtimeName}' failed: ${result.error}`);
+    const { cause } = result;
+    // As it was thrown: with its class, its code and its status, as from a turn that ran here.
+    if (cause instanceof Error) throw cause;
+    const failed = new Error(`Runtime '${resolved.runtime.runtimeName}' failed: ${result.error}`);
+    throw cause === undefined ? failed : Object.assign(failed, { cause });
   }
   return result.content ?? '';
 }

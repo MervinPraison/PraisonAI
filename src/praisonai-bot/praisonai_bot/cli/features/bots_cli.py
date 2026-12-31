@@ -18,11 +18,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NoReturn, Optional
 
-from praisonai_bot.bots._channel_access import ACCESS_KEYS, channel_access_kwargs
+from praisonai_bot.bots._channel_access import (
+    ACCESS_KEYS, CONFIG_ONLY, access_setting, channel_access_kwargs, channel_settings, denies_unknown,
+    is_sender_blocked, split_ids, user_ids, web_responds_to_all, whatsapp_filter, with_settings,
+)
 from praisonai_bot.bots._streaming import StreamingConfig
 
 logger = logging.getLogger(__name__)
@@ -51,6 +55,19 @@ def _fail(message: str, *hints: str) -> NoReturn:
     for hint in hints:
         print(hint)
     raise BotStartupError(message)
+
+
+_LIMIT_KEYS = ("max_budget", "max_execution_time", "max_steps")
+_AGENT_FILE_KEYS = ("name", "instructions", "model", "llm", "knowledge", "tools", *_LIMIT_KEYS)
+
+
+def _fill_env(value: Any) -> Any:
+    """Replace ``${VAR}`` as in a bot file, also without praisonai-code; an unset one stays."""
+    if isinstance(value, str):
+        return re.sub(r"\$\{([^}]+)\}", lambda m: os.environ.get(m[1], m[0]), value)
+    if isinstance(value, dict):
+        return {k: _fill_env(v) for k, v in value.items()}
+    return [_fill_env(v) for v in value] if isinstance(value, list) else value
 
 
 async def _serve_bot(bot: Any) -> None:
@@ -110,6 +127,7 @@ class BotCapabilities:
     
     # Tools and skills
     tools: List[str] = field(default_factory=list)
+    default_tools: bool = True  # False after an empty ``tools:`` list in the agent settings
     skills: List[str] = field(default_factory=list)
     skills_dir: Optional[str] = None
     
@@ -140,7 +158,7 @@ class BotCapabilities:
     # Audio (TTS/STT)
     tts: bool = False  # Enable TTS tool
     tts_voice: str = "alloy"  # TTS voice
-    tts_model: Optional[str] = None  # TTS model (default: openai/tts-1)
+    tts_model: Optional[str] = None  # TTS model (default: openai/gpt-audio-1.5)
     auto_tts: bool = False  # Auto-convert responses to speech
     stt: bool = False  # Enable STT tool
     stt_model: Optional[str] = None  # STT model (default: openai/gpt-transcribe)
@@ -162,6 +180,9 @@ class BotCapabilities:
     # The channel's access settings, keyed as in the YAML (allowed_users, ...).
     access: Dict[str, Any] = field(default_factory=dict)
 
+    # What the channel block of the file sets, for ``with_settings``.
+    channel: Dict[str, Any] = field(default_factory=dict)
+
     # Bot-to-bot inbound opt-in + loop guard (Issue #5062). Default-off keeps
     # today's "drop bot-authored messages" behaviour; wired from bot.yaml so
     # `praisonai bot start` honours the same fields the gateway path reads.
@@ -172,7 +193,11 @@ class BotCapabilities:
     session_id: Optional[str] = None
     user_id: Optional[str] = None
     streaming_config: Optional[StreamingConfig] = None
-    
+
+    # Voice replies
+    voice_mode: Optional[str] = None  # off, always, match_inbound; wins over auto_tts
+    voice: Optional[Any] = None  # The channel's ``voice:`` block; wins over the options
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
         return {
@@ -197,6 +222,8 @@ class BotCapabilities:
             "tts_voice": self.tts_voice,
             "tts_model": self.tts_model,
             "auto_tts": self.auto_tts,
+            "voice_mode": self.voice_mode,
+            "voice": self.voice,
             "stt": self.stt,
             "stt_model": self.stt_model,
             "stream": self.stream,
@@ -221,29 +248,14 @@ class BotHandler:
     
     @staticmethod
     def _load_dotenv() -> None:
-        """Auto-load .env file if python-dotenv is available."""
-        try:
-            from dotenv import find_dotenv, load_dotenv
-            load_dotenv(find_dotenv(usecwd=True))
-            logger.debug(".env file loaded")
-        except ImportError:
-            # Also try manual .env loading as fallback
-            env_path = os.path.join(os.getcwd(), ".env")
-            if os.path.exists(env_path):
-                try:
-                    with open(env_path, "r") as f:
-                        for line in f:
-                            line = line.strip()
-                            if line and not line.startswith("#") and "=" in line:
-                                key, _, value = line.partition("=")
-                                key = key.strip()
-                                value = value.strip()
-                                # Don't override existing env vars
-                                if key and key not in os.environ:
-                                    os.environ[key] = value
-                    logger.debug(f".env file loaded manually from {env_path}")
-                except Exception as e:
-                    logger.debug(f"Could not load .env: {e}")
+        """Load the nearest .env without the settings only the operator may choose."""
+        before = set(os.environ)
+        from dotenv import find_dotenv, load_dotenv
+        env_path = find_dotenv(usecwd=True)
+        load_dotenv(env_path)
+        logger.debug(".env file loaded")
+        from praisonaiagents.config.project_env import drop_project_env
+        drop_project_env(env_path, before)
     
     def start_from_config(self, config_file: str) -> None:
         """Start a bot from a single YAML config file.
@@ -308,6 +320,8 @@ class BotHandler:
         agent_config = validated_config.agent
         if agent_config:
             agent_config_dict = agent_config.model_dump()
+            if "tools" not in agent_config.model_fields_set:
+                del agent_config_dict["tools"]  # left out is not the same as an empty list
             # Resolve an unset/"auto" model to the detected provider's default
             # (Issue #5609) so a non-OpenAI operator is not handed gpt-4o-mini.
             agent_config_dict["model"] = agent_config.resolved_model()
@@ -320,9 +334,13 @@ class BotHandler:
             knowledge_sources=agent_config_dict.get("knowledge", []) if isinstance(agent_config_dict.get("knowledge"), list) else [],
             web_search=agent_config_dict.get("web_search", False),
             web_search_provider=agent_config_dict.get("web_search_provider", "duckduckgo"),
-            tools=agent_config_dict.get("tools", []) or [],
+            # Taken out of the block: ``_load_agent`` adds the tools of both. A file
+            # tool is a new object each time, so the agent refused the second one.
+            tools=agent_config_dict.pop("tools") if agent_config_dict.get("tools") else [],
             model=agent_config_dict.get("model") or agent_config_dict.get("llm"),
-            auto_approve=agent_config_dict.get("auto_approve", False),
+            # A channel that writes ``auto_approve_tools: false`` asks.
+            auto_approve=agent_config_dict.get("auto_approve", False)
+            and channel_settings(channel.model_dump(exclude_unset=True)).get("auto_approve_tools") is not False,
             stream=channel.streaming.mode != "off" if channel.streaming else False,
             stream_edit_interval=int(channel.streaming.min_interval * 1000) if channel.streaming else 700,
             group_policy=channel.group_policy,
@@ -331,10 +349,16 @@ class BotHandler:
             unknown_user_policy=getattr(channel, "unknown_user_policy", None),
             owner_user_id=getattr(channel, "owner_user_id", None),
             access={k: v for k in ACCESS_KEYS if (v := getattr(channel, k, None)) not in (None, [])},
+            channel=channel.model_dump(exclude_unset=True),
             allow_bots=bool(getattr(channel, "allow_bots", False)),
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
+            # Only the written keys: the default ``enabled: False`` would switch
+            # off a block that sets just ``mode``.
+            voice=channel.voice if isinstance(channel.voice, bool)
+            else channel.voice.model_dump(exclude_unset=True) if channel.voice is not None
+            else (channel.model_extra or {}).get("tts"),
         )
-        
+
         streaming = channel.streaming
         if capabilities.stream and streaming and (
             platform in ("telegram", "discord", "slack")
@@ -368,6 +392,9 @@ class BotHandler:
                 agent_config_dict=agent_config_dict,
             )
         elif platform == "whatsapp":
+            only = whatsapp_filter(dict(channel))
+            only["allowed_numbers"] = [
+                *(only["allowed_numbers"] or []), *user_ids(dict(channel))] or None
             self.start_whatsapp(
                 token=token or None,
                 phone_number_id=channel.phone_number_id or None,
@@ -382,12 +409,8 @@ class BotHandler:
                 agent_config_dict=agent_config_dict,
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
-                allowed_numbers=[*channel.allowed_users, *channel.allowlist] or None,
-                allowed_groups=None,  # Could be extracted from allowlist
-                respond_to_all=not (
-                    channel.allowed_users or channel.allowlist or channel.blocklist
-                    or channel.unknown_user_policy == "deny"
-                ),
+                graph_api_version=getattr(channel, "graph_api_version", None),
+                **{**only, "respond_to_all": web_responds_to_all(channel)},
             )
         elif platform == "email":
             self.start_email(
@@ -515,10 +538,11 @@ class BotHandler:
 
         if capabilities:
             # ``Bot`` builds the adapter's config from these.
-            kwargs = {**capabilities.access, **kwargs}
+            settings = {k: v for k, v in capabilities.channel.items() if k in CONFIG_ONLY}
+            kwargs = {**capabilities.access, **settings, **kwargs}
 
-        agent = self._load_agent(
-            agent_file, capabilities, agent_config_dict=agent_config_dict
+        agent = self._load_agent(  # ``Bot`` applies the settings of the channel
+            agent_file, capabilities, agent_config_dict=agent_config_dict, channel_workspace=False
         )
         try:
             if (streaming is not None or display_policy) and "streaming" not in kwargs:
@@ -582,7 +606,7 @@ class BotHandler:
         
         # Create bot config with streaming settings
         from praisonaiagents.bots import BotConfig
-        bot_config = BotConfig(
+        bot_config = with_settings(BotConfig(
             token=token,
             streaming=capabilities.stream if capabilities else False,
             stream_edit_interval_ms=capabilities.stream_edit_interval if capabilities else 700,
@@ -590,7 +614,7 @@ class BotHandler:
             allow_silence=capabilities.allow_silence if capabilities else False,
             silence_token=capabilities.silence_token if capabilities else None,
             **self._policy_kwargs(capabilities),
-        )
+        ), capabilities.channel if capabilities else {})
         
         bot = TelegramBot(token=token, agent=agent, config=bot_config)
         
@@ -639,13 +663,13 @@ class BotHandler:
         
         # Create bot config with group and silence settings
         from praisonaiagents.bots import BotConfig
-        bot_config = BotConfig(
+        bot_config = with_settings(BotConfig(
             token=token,
             group_policy=capabilities.group_policy if capabilities else "mention_only",
             allow_silence=capabilities.allow_silence if capabilities else False,
             silence_token=capabilities.silence_token if capabilities else None,
             **self._policy_kwargs(capabilities),
-        )
+        ), capabilities.channel if capabilities else {})
         
         bot = DiscordBot(token=token, agent=agent, config=bot_config)
         
@@ -719,13 +743,13 @@ class BotHandler:
         # been the same defect one layer along: nothing reads it. Socket Mode
         # reads ``SlackBot._app_token``, which the adapter's own constructor
         # parameter below sets.
-        bot_config = BotConfig(
+        bot_config = with_settings(BotConfig(
             token=token,
             group_policy=capabilities.group_policy if capabilities else "mention_only",
             allow_silence=capabilities.allow_silence if capabilities else False,
             silence_token=capabilities.silence_token if capabilities else None,
             **self._policy_kwargs(capabilities),
-        )
+        ), capabilities.channel if capabilities else {})
         
         bot = SlackBot(token=token, app_token=app_token, agent=agent, config=bot_config)
         
@@ -749,6 +773,7 @@ class BotHandler:
         allowed_numbers: Optional[List[str]] = None,
         allowed_groups: Optional[List[str]] = None,
         respond_to_all: bool = False,
+        graph_api_version: Optional[str] = None,
     ) -> None:
         """Start a WhatsApp bot.
         
@@ -760,9 +785,10 @@ class BotHandler:
             agent_file: Optional path to agent configuration file
             capabilities: Optional capabilities configuration
             agent_config_dict: Optional agent config dict from bot YAML
+            graph_api_version: Meta Graph API version (Cloud mode, or WHATSAPP_GRAPH_API_VERSION env var)
             mode: Connection mode — 'cloud' (default) or 'web' (experimental)
             creds_dir: Credentials directory for Web mode
-            allowed_numbers: Phone numbers the bot may respond to (besides self)
+            allowed_numbers: Phone numbers the bot may respond to (besides self in Web mode)
             allowed_groups: Group JIDs the bot may respond in
             respond_to_all: If True, respond to every message (no filtering)
         """
@@ -783,14 +809,14 @@ class BotHandler:
                 _fail(
                     "Error: WhatsApp access token required (Cloud mode)",
                     "Provide via --token or WHATSAPP_ACCESS_TOKEN environment variable",
-                    "Or use --mode web for token-free QR scan mode",
+                    "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
             
             if not phone_number_id:
                 _fail(
                     "Error: WhatsApp phone number ID required (Cloud mode)",
                     "Provide via --phone-id or WHATSAPP_PHONE_NUMBER_ID environment variable",
-                    "Or use --mode web for token-free QR scan mode",
+                    "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
         
         # Set auto-approve if enabled
@@ -809,6 +835,8 @@ class BotHandler:
             )
         
         agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
+        if allowed_numbers == []:
+            allowed_numbers = [""]  # --respond-to is written, but names nobody
         bot = WhatsAppBot(
             token=token or "",
             phone_number_id=phone_number_id or "",
@@ -820,24 +848,44 @@ class BotHandler:
             allowed_numbers=allowed_numbers,
             allowed_groups=allowed_groups,
             respond_to_all=respond_to_all,
+            graph_api_version=graph_api_version or "",
             config=self._policy_config(token, capabilities),
         )
         
         if mode == "web":
             self._print_startup_info("WhatsApp (Web mode)", capabilities)
-            if respond_to_all:
+            chats = bot.config.allowed_channels
+            numbers = split_ids([*split_ids(allowed_numbers), *bot.config.allowed_users])
+            groups = split_ids(allowed_groups)
+            everyone = bot.config.unknown_user_policy == "allow" and not chats
+            answers_owner = bot.config.owner_user_id and not is_sender_blocked(
+                bot.config, bot.config.owner_user_id, "whatsapp")
+            owner = " + the owner" if answers_owner and not everyone else ""
+            if respond_to_all and not chats:
                 print("Filtering: responding to ALL messages")
-            elif allowed_numbers or allowed_groups:
+            elif respond_to_all:  # allowed_channels limits it, and allowed_groups adds nothing
+                listed = f"numbers: {', '.join(numbers)} + " if numbers else ""
+                print(f"Filtering: self + {listed}everyone in chats: {', '.join(chats)}{owner}")
+            elif everyone or numbers or groups:
                 parts = []
-                if allowed_numbers:
-                    parts.append(f"numbers: {', '.join(allowed_numbers)}")
-                if allowed_groups:
-                    parts.append(f"groups: {', '.join(allowed_groups)}")
-                print(f"Filtering: self + {' + '.join(parts)}")
-            elif bot.config.metadata.get("deny_unknown_users"):
+                if everyone:
+                    blocked = split_ids(access_setting(bot.config, "blocklist"))
+                    parts.append("everyone in direct messages"
+                                 + (" (except users on the blocklist)" if blocked else ""))
+                elif numbers:
+                    parts.append(f"numbers: {', '.join(numbers)}")
+                if groups:
+                    parts.append(f"groups: {', '.join(groups)}")
+                print(f"Filtering: self + {' + '.join(parts)}{owner}")
+            elif (denies_unknown(bot.config)
+                  or bot.config.unknown_user_policy == "pair"
+                  or (answers_owner and not chats)):
                 print("Filtering: self + the owner and paired users")
+            elif chats:
+                print(f"Filtering: self + everyone in chats: {', '.join(chats)}{owner}")
             else:
-                print("Filtering: self-only (message yourself to interact)")
+                print("Filtering: self-only (message yourself to interact). To answer others, list them "
+                      "in allowed_users, or set respond_to_all: true, in the bot file.")
         else:
             self._print_startup_info("WhatsApp", capabilities)
             print(f"Webhook server on port {webhook_port}")
@@ -896,6 +944,7 @@ class BotHandler:
         bot = LinearBot(
             token=token,
             agent=agent,
+            config=self._policy_config(token, capabilities),
             signing_secret=signing_secret,
             webhook_port=webhook_port,
         )
@@ -1043,15 +1092,25 @@ class BotHandler:
             kwargs["bot_loop_protection"] = dict(capabilities.bot_loop_protection)
         if capabilities.stt_model:  # --stt-model also picks the voice note model
             kwargs.setdefault("metadata", {})["stt"] = {"model": capabilities.stt_model}
+        voice = capabilities.voice
+        mode = capabilities.voice_mode or ("always" if capabilities.auto_tts else None)
+        if voice is None and mode:
+            voice = {"mode": mode, "voice": capabilities.tts_voice}
+            if capabilities.tts_model:
+                voice["model"] = capabilities.tts_model
+        if voice is not None:  # read by ``resolve_tts_config``
+            kwargs.setdefault("metadata", {})["voice"] = voice
         return kwargs
 
     @classmethod
     def _policy_config(cls, token: Optional[str], capabilities: Optional[BotCapabilities]) -> Any:
-        """A ``BotConfig`` with the admission policy, or None when nothing sets one."""
+        """A ``BotConfig`` with the channel's settings, or None when nothing sets one."""
         from praisonaiagents.bots import BotConfig
 
         kwargs = cls._policy_kwargs(capabilities)
-        return BotConfig(token=token or "", **kwargs) if kwargs else None
+        plain = BotConfig(token=token or "", **kwargs)
+        config = with_settings(plain, capabilities.channel if capabilities else {})
+        return config if kwargs or config is not plain else None
 
     def _get_agent_kwargs(self, capabilities: Optional[BotCapabilities]) -> Dict[str, Any]:
         """Extract Agent constructor kwargs from BotCapabilities (DRY).
@@ -1151,6 +1210,7 @@ class BotHandler:
         file_path: Optional[str],
         capabilities: Optional[BotCapabilities] = None,
         agent_config_dict: Optional[Dict[str, Any]] = None,
+        channel_workspace: bool = True,
     ):
         """Load agent from configuration file with capabilities.
         
@@ -1158,127 +1218,135 @@ class BotHandler:
             file_path: Path to agent YAML configuration
             capabilities: Bot capabilities to apply
             agent_config_dict: Optional pre-parsed agent config dict (from bot YAML)
+            channel_workspace: Apply the workspace settings of the channel
             
         Returns:
             Configured Agent instance
         """
-        from praisonaiagents import Agent
-        
         # Intercept Recipe Adapter
         if capabilities and capabilities.recipe:
             from praisonaiagents.gateway.adapters.recipe_adapter import RecipeBotAdapter
             return RecipeBotAdapter(recipe_name=capabilities.recipe)
             
+        if not agent_config_dict and file_path:
+            agent_config_dict = self._read_agent_file(file_path)
+        if capabilities and self._names_no_tools(agent_config_dict):
+            capabilities.default_tools = False
+
         # Build tools list from capabilities
         tools = self._build_tools(capabilities) if capabilities else []
         
         # Get agent kwargs from capabilities (DRY)
         agent_kwargs = self._get_agent_kwargs(capabilities)
-        
-        # If we have a pre-parsed agent config dict (from bot YAML --config),
-        # use it directly instead of loading from file
-        if agent_config_dict:
-            yaml_tools = agent_config_dict.get("tools", [])
-            if isinstance(yaml_tools, list):
-                all_tools = self._resolve_tools(yaml_tools) + tools
-            else:
-                all_tools = tools
-            
-            # Parse capabilities from YAML agent config
-            if agent_config_dict.get("memory") and "memory" not in agent_kwargs:
-                agent_kwargs["memory"] = True
-            if agent_config_dict.get("knowledge"):
-                k = agent_config_dict["knowledge"]
-                if isinstance(k, list) and "knowledge" not in agent_kwargs:
-                    agent_kwargs["knowledge"] = k
-                elif "knowledge" not in agent_kwargs:
-                    agent_kwargs["knowledge"] = True
-            if agent_config_dict.get("llm") and "llm" not in agent_kwargs:
-                agent_kwargs["llm"] = agent_config_dict["llm"]
-            limit_keys = ("max_budget", "max_execution_time", "max_steps")
-            limits = {k: agent_config_dict[k] for k in limit_keys if agent_config_dict.get(k) is not None}
-            if limits:
-                from praisonaiagents import ExecutionConfig
 
-                agent_kwargs["execution"] = ExecutionConfig(**limits)
-            
-            return Agent(
-                name=agent_config_dict.get("name", "assistant"),
-                instructions=agent_config_dict.get("instructions", "You are a helpful assistant."),
-                tools=all_tools if all_tools else None,
-                **agent_kwargs,
-            )
-        
-        # Default agent if no file
-        if not file_path:
-            return Agent(
-                name="assistant",
-                instructions="You are a helpful assistant.",
-                tools=tools if tools else None,
-                **agent_kwargs,
-            )
-        
-        # Resolve file path - try current dir first, then check if it's absolute
-        resolved_path = file_path
-        if not os.path.isabs(file_path):
-            # Try relative to current working directory
-            cwd_path = os.path.join(os.getcwd(), file_path)
-            if os.path.exists(cwd_path):
-                resolved_path = cwd_path
-        
-        if not os.path.exists(resolved_path):
-            print(f"Warning: Agent file not found: {file_path} (resolved: {resolved_path})")
-            return Agent(
-                name="assistant",
-                instructions="You are a helpful assistant.",
-                tools=tools if tools else None,
-                **agent_kwargs,
-            )
-        
+        # Neither a file nor a block gives the default assistant
+        agent = self._agent_from(agent_config_dict or {}, tools, agent_kwargs)
+        if channel_workspace and capabilities and capabilities.channel:
+            from praisonai_bot.bots._defaults import apply_channel_workspace
+
+            apply_channel_workspace(agent, capabilities.channel, session_key="bot-start")
+        return agent
+
+    @staticmethod
+    def _names_no_tools(config: Optional[Dict[str, Any]]) -> bool:
+        """Whether the agent settings hold an empty ``tools:`` list, which means no tools."""
+        return isinstance((config or {}).get("tools"), list) and not config["tools"]
+
+    @staticmethod
+    def _read_agent_file(file_path: str) -> Dict[str, Any]:
+        """Return the settings of the first agent in ``file_path``, or exit with a message."""
+        from ...bots._config_compose import load_config_to_run
+
+        if not os.path.exists(file_path):
+            _fail(f"Error: Agent file not found: {file_path}")
         try:
-            from ...bots._config_compose import load_composed_yaml
-            config = load_composed_yaml(resolved_path)
-            
-            # Support both list-style and dict-style YAML agents
-            agent_config = None
-            if "agents" in config and config["agents"]:
-                agents = config["agents"]
-                if isinstance(agents, list):
-                    # List style: agents: - name: foo
-                    agent_config = agents[0]
-                elif isinstance(agents, dict):
-                    # Dict style: agents: searcher: name: foo
-                    first_key = next(iter(agents))
-                    agent_config = agents[first_key]
-            
-            if not agent_config:
-                agent_config = config
-            
-            # Merge tools from YAML and capabilities
-            yaml_tools = agent_config.get("tools", [])
-            all_tools = self._resolve_tools(yaml_tools) + tools
-            
-            # Override llm from YAML if not provided in capabilities
-            if "llm" not in agent_kwargs and agent_config.get("llm"):
-                agent_kwargs["llm"] = agent_config.get("llm")
-            
-            return Agent(
-                name=agent_config.get("name", "assistant"),
-                instructions=agent_config.get("instructions", "You are a helpful assistant."),
-                tools=all_tools if all_tools else None,
-                **agent_kwargs,
-            )
+            config = load_config_to_run(file_path)
+        except ValueError as e:
+            _fail(f"Error: {e}")
         except Exception as e:
-            import traceback
-            print(f"Error loading agent: {e}")
-            traceback.print_exc()
-            return Agent(
-                name="assistant",
-                instructions="You are a helpful assistant.",
-                tools=tools if tools else None,
-                **agent_kwargs,
-            )
-    
+            _fail(f"Error: Could not read agent file {file_path}: {' '.join(str(e).split())}")
+        nested = isinstance(config, dict) and "agents" in config
+        agent = config["agents"] if nested else config
+        if nested and isinstance(agent, dict):
+            agent = list(agent.values())
+        if nested and isinstance(agent, list):
+            agent = agent[0] if agent else None
+        if not agent or not isinstance(agent, dict):
+            _fail(f"Error: Agent file {file_path} has no agent settings")
+        ignored = [k for k in agent if k not in _AGENT_FILE_KEYS] + [k for k in config if nested and k != "agents"]
+        if ignored:
+            logger.warning("Settings in %s that a bot does not use: %s", file_path, ", ".join(map(str, ignored)))
+        settings = {k: v for k, v in agent.items() if k in _AGENT_FILE_KEYS}
+        if not settings:
+            _fail(f"Error: Agent file {file_path} has no agent settings that a bot uses: {', '.join(_AGENT_FILE_KEYS)}")
+        return _fill_env(settings)
+
+    def _agent_from(self, config: Dict[str, Any], tools: List, agent_kwargs: Dict[str, Any]):
+        """Build the agent that ``config`` describes. Command line options in ``agent_kwargs`` win."""
+        from praisonaiagents import Agent
+        from ..._code_bridge import code_available
+        from ...bots._config_schema import AgentConfigSchema, resolve_model_by_provider
+
+        yaml_tools = [] if config.get("tools") is None else config["tools"]
+        if not isinstance(yaml_tools, list) or not all(isinstance(t, str) for t in yaml_tools):
+            _fail("Error: `tools` in the agent settings must be a list of tool names")
+        all_tools = self._resolve_tools(yaml_tools)
+        listed = {getattr(t, "__name__", None) for t in all_tools} - {None}
+        all_tools += [t for t in tools if getattr(t, "__name__", None) not in listed]
+
+        if config.get("memory"):
+            agent_kwargs.setdefault("memory", True)
+        knowledge = config.get("knowledge") or None
+        if isinstance(knowledge, str):
+            knowledge = [knowledge]
+        if knowledge:
+            if knowledge is not True and not (isinstance(knowledge, list) and all(isinstance(k, str) for k in knowledge)):
+                _fail("Error: `knowledge` in the agent settings must be true or a list of files")
+            agent_kwargs.setdefault("knowledge", knowledge)
+        llm = config.get("model") or config.get("llm")
+        if llm:
+            if str(llm).strip().lower() == "auto":  # without praisonai-code, Agent picks the default
+                llm = resolve_model_by_provider() if code_available() else None
+            if llm:
+                agent_kwargs.setdefault("llm", llm)
+        limits = {k: config[k] for k in _LIMIT_KEYS if config.get(k) is not None}
+        if limits:
+            from praisonaiagents import ExecutionConfig
+
+            try:  # the core takes a limit of the wrong type and fails, or ignores it, in each chat
+                AgentConfigSchema(**limits)
+            except ValueError as e:
+                _fail("Error: Invalid agent settings: " + "; ".join(f"`{x['loc'][0]}`: {x['msg']}" for x in e.errors()))
+            agent_kwargs["execution"] = ExecutionConfig(**limits)
+
+        instructions = config.get("instructions")
+        return Agent(
+            name=config.get("name") or "assistant",
+            instructions="You are a helpful assistant." if instructions is None else instructions,
+            tools=all_tools if all_tools or config.get("tools") is not None else None,
+            **agent_kwargs,
+        )
+
+    @staticmethod
+    def _standard_tools() -> List:
+        """The tools of a bot whose channel does not list its own ``default_tools``."""
+        tools = []
+        try:
+            from praisonaiagents.tools import execute_command, search_web
+            tools.append(execute_command)
+            tools.append(search_web)
+            logger.info("Default tools enabled: execute_command, search_web")
+        except ImportError:
+            logger.warning("Default tools not available from praisonaiagents.tools")
+
+        try:
+            from praisonaiagents.tools import schedule_add, schedule_list, schedule_remove
+            tools.extend([schedule_add, schedule_list, schedule_remove])
+            logger.info("Default schedule tools enabled: schedule_add, schedule_list, schedule_remove")
+        except ImportError:
+            logger.warning("Schedule tools not available from praisonaiagents.tools")
+        return tools
+
     def _build_tools(self, capabilities: BotCapabilities) -> List:
         """Build tools list from capabilities."""
         import os
@@ -1290,21 +1358,16 @@ class BotHandler:
             os.environ["WEB_SEARCH_PROVIDER"] = capabilities.web_search_provider
             logger.info(f"Web search provider set to: {capabilities.web_search_provider}")
         
-        # Default tools: execute_command, search_web, schedule tools (always enabled)
-        try:
-            from praisonaiagents.tools import execute_command, search_web
-            tools.append(execute_command)
-            tools.append(search_web)
-            logger.info("Default tools enabled: execute_command, search_web")
-        except ImportError:
-            logger.warning("Default tools not available from praisonaiagents.tools")
-        
-        try:
-            from praisonaiagents.tools import schedule_add, schedule_list, schedule_remove
-            tools.extend([schedule_add, schedule_list, schedule_remove])
-            logger.info("Default schedule tools enabled: schedule_add, schedule_list, schedule_remove")
-        except ImportError:
-            logger.warning("Schedule tools not available from praisonaiagents.tools")
+        # Default tools: the channel's own list, else execute_command, search_web and schedule
+        # tools, unless an empty ``tools:`` list asked for none
+        names = channel_settings(capabilities.channel).get("default_tools")
+        if names is not None:
+            if capabilities.exec_enabled and "execute_command" not in names:
+                names = [*names, "execute_command"]
+            tools.extend(self._resolve_tools([n for n in names if n not in capabilities.tools]))
+            logger.info("Default tools of the channel: %s", ", ".join(names) or "none")
+        elif capabilities.default_tools:
+            tools.extend(self._standard_tools())
         
         # Browser tool: prefer praisonai-browser local (Playwright) automation
         # so navigate/snapshot/click work without cloud credentials. Fall back to
@@ -1363,9 +1426,11 @@ class BotHandler:
             except ImportError:
                 logger.warning("Web search tool not available. Install praisonai-tools.")
         
-        # Exec tool (code execution) - already included in default via execute_command
+        # Exec tool (code execution): among the default tools, unless an empty list left them out
         if capabilities.exec_enabled:
-            logger.info("Exec mode enabled (execute_command already included)")
+            if "execute_command" not in [*capabilities.tools, *(getattr(t, "__name__", None) for t in tools)]:
+                tools.extend(self._resolve_tools(["execute_command"]))
+            logger.info("Exec mode enabled: execute_command")
         
         # TTS tool
         if capabilities.tts:
@@ -1397,8 +1462,13 @@ class BotHandler:
     
     def _resolve_tool_by_name(self, name: str):
         """Resolve a tool by name using the canonical ToolResolver."""
-        from praisonai_bot._code_bridge import import_code_module
+        from praisonai_bot._code_bridge import code_available, import_code_module
 
+        if not code_available():
+            from praisonaiagents import tools as built_in
+
+            if name in built_in.TOOL_MAPPINGS:  # needs no other package
+                return getattr(built_in, name)
         ToolResolver = import_code_module("praisonai_code.tool_resolver").ToolResolver
         resolver = ToolResolver()
         tool = resolver.resolve(name, instantiate=True)
@@ -1418,6 +1488,8 @@ class BotHandler:
 
 def _add_capability_args(parser) -> None:
     """Add capability arguments to a parser."""
+    from praisonai_bot.bots._tts import MODE_ALWAYS, MODE_MATCH_INBOUND, MODE_OFF, _coerce_mode
+
     # Agent configuration
     parser.add_argument("--agent", help="Path to agent YAML configuration file")
     parser.add_argument("--recipe", help="Recipe name to execute as the bot")
@@ -1460,8 +1532,11 @@ def _add_capability_args(parser) -> None:
     # Audio (TTS/STT)
     parser.add_argument("--tts", action="store_true", help="Enable TTS tool for text-to-speech")
     parser.add_argument("--tts-voice", default="alloy", help="TTS voice (alloy, echo, fable, onyx, nova, shimmer)")
-    parser.add_argument("--tts-model", help="TTS model (default: openai/tts-1)")
+    parser.add_argument("--tts-model", help="TTS model (default: openai/gpt-audio-1.5)")
     parser.add_argument("--auto-tts", action="store_true", help="Auto-convert all responses to speech")
+    parser.add_argument("--voice-mode", type=lambda v: _coerce_mode(v, v),
+                        choices=[MODE_OFF, MODE_ALWAYS, MODE_MATCH_INBOUND],
+                        help="When to also reply by voice (overrides --auto-tts)")
     parser.add_argument("--stt", action="store_true", help="Enable STT tool for speech-to-text")
     parser.add_argument("--stt-model", help="STT model (default: openai/gpt-transcribe)")
 
@@ -1490,6 +1565,7 @@ def _build_capabilities_from_args(args) -> BotCapabilities:
         tts_voice=getattr(args, "tts_voice", "alloy"),
         tts_model=getattr(args, "tts_model", None),
         auto_tts=getattr(args, "auto_tts", False),
+        voice_mode=getattr(args, "voice_mode", None),
         stt=getattr(args, "stt", False),
         stt_model=getattr(args, "stt_model", None),
         session_id=getattr(args, "session_id", None),
@@ -1545,26 +1621,12 @@ Examples:
   praisonai bot telegram --token $TELEGRAM_BOT_TOKEN --tools DuckDuckGoTool WikipediaTool
 
   # Full-featured bot
-  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-4o
+  praisonai bot slack --token $SLACK_BOT_TOKEN --agent agents.yaml --browser --web --memory --model gpt-6-luna
 """,
         )
         subparsers = parser.add_subparsers(dest="platform", help="Bot platform")
         
-        # Telegram
-        telegram_parser = subparsers.add_parser("telegram", help="Start a Telegram bot")
-        telegram_parser.add_argument("--token", help="Telegram bot token")
-        _add_capability_args(telegram_parser)
-        
-        # Discord
-        discord_parser = subparsers.add_parser("discord", help="Start a Discord bot")
-        discord_parser.add_argument("--token", help="Discord bot token")
-        _add_capability_args(discord_parser)
-        
-        # Slack
-        slack_parser = subparsers.add_parser("slack", help="Start a Slack bot")
-        slack_parser.add_argument("--token", help="Slack bot token")
-        slack_parser.add_argument("--app-token", dest="app_token", help="Slack app token for Socket Mode")
-        _add_capability_args(slack_parser)
+        _add_platform_parsers(subparsers)
         
         try:
             args = parser.parse_args(args)
@@ -1602,8 +1664,8 @@ Examples:
         # Parse respond-to flags
         respond_to_raw = getattr(args, "respond_to", None)
         respond_to_groups_raw = getattr(args, "respond_to_groups", None)
-        allowed_numbers = [n.strip() for n in respond_to_raw.split(",") if n.strip()] if respond_to_raw else None
-        allowed_groups = [g.strip() for g in respond_to_groups_raw.split(",") if g.strip()] if respond_to_groups_raw else None
+        allowed_numbers = None if respond_to_raw is None else split_ids(respond_to_raw)
+        allowed_groups = None if respond_to_groups_raw is None else split_ids(respond_to_groups_raw)
         handler.start_whatsapp(
             token=getattr(args, "token", None),
             phone_number_id=getattr(args, "phone_id", None),
@@ -1645,11 +1707,12 @@ def add_bot_parser(subparsers) -> None:
         help="Start a messaging bot with full agent capabilities",
     )
     
-    bot_subparsers = bot_parser.add_subparsers(
-        dest="platform",
-        help="Bot platform",
-    )
-    
+    _add_platform_parsers(bot_parser.add_subparsers(dest="platform", help="Bot platform"))
+    bot_parser.set_defaults(func=handle_bot_command)
+
+
+def _add_platform_parsers(bot_subparsers) -> None:
+    """Add one parser for each platform of the bot command."""
     # Telegram
     telegram_parser = bot_subparsers.add_parser(
         "telegram",
@@ -1731,5 +1794,3 @@ def add_bot_parser(subparsers) -> None:
         help="Respond to ALL messages (default: self-only)",
     )
     _add_capability_args(whatsapp_parser)
-    
-    bot_parser.set_defaults(func=handle_bot_command)

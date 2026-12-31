@@ -20,6 +20,8 @@
  * ```
  */
 
+import { cosineSimilarity } from '../search/entries';
+import { createKeywordSearch } from '../search/keyword';
 import { randomUUID } from '../utils/uuid';
 
 /**
@@ -113,6 +115,11 @@ export interface RAGPipelineConfig {
     maxContextTokens?: number;
 }
 
+/** Whether `metadata` has every value of `filter`. */
+function matches(metadata: Record<string, any> | undefined, filter?: Record<string, any> | null): boolean {
+    return Object.entries(filter ?? {}).every(([key, value]) => metadata?.[key] === value);
+}
+
 /**
  * In-memory vector store (for testing/simple use)
  */
@@ -123,11 +130,12 @@ export class MemoryVectorStore implements RAGVectorStore {
         this.store.set(id, { vector, metadata });
     }
 
-    async search(vector: number[], topK = 10): Promise<Array<{ id: string; score: number; metadata?: any }>> {
+    async search(vector: number[], topK = 10, filter?: Record<string, any>): Promise<Array<{ id: string; score: number; metadata?: any }>> {
         const results: Array<{ id: string; score: number; metadata?: any }> = [];
 
         for (const [id, item] of this.store) {
-            const score = this.cosineSimilarity(vector, item.vector);
+            if (!matches(item.metadata, filter)) continue;
+            const score = cosineSimilarity(vector, item.vector);
             results.push({ id, score, metadata: item.metadata });
         }
 
@@ -140,18 +148,6 @@ export class MemoryVectorStore implements RAGVectorStore {
 
     async clear(): Promise<void> {
         this.store.clear();
-    }
-
-    private cosineSimilarity(a: number[], b: number[]): number {
-        if (a.length !== b.length) return 0;
-        let dot = 0, normA = 0, normB = 0;
-        for (let i = 0; i < a.length; i++) {
-            dot += a[i] * b[i];
-            normA += a[i] * a[i];
-            normB += b[i] * b[i];
-        }
-        const denom = Math.sqrt(normA) * Math.sqrt(normB);
-        return denom === 0 ? 0 : dot / denom;
     }
 }
 
@@ -181,7 +177,7 @@ export class RAGPipeline {
     readonly id: string;
     private config: Required<RAGPipelineConfig>;
     private documents: Map<string, RAGDocument>;
-    private chunks: Map<string, RAGChunk>;
+    protected chunks: Map<string, RAGChunk>;
     private inMemoryStore: MemoryVectorStore;
 
     constructor(config: RAGPipelineConfig = {}) {
@@ -265,7 +261,7 @@ export class RAGPipeline {
     }
 
     /**
-     * Retrieve relevant chunks
+     * Retrieve relevant chunks. `filter`: only those whose metadata has these values; a vector store of your own is given it as it is.
      */
     async retrieve(query: string, options?: { topK?: number; minScore?: number; filter?: any }): Promise<RAGResult[]> {
         const topK = options?.topK ?? this.config.topK;
@@ -393,21 +389,23 @@ export function createRAGPipeline(config?: RAGPipelineConfig): RAGPipeline {
     return new RAGPipeline(config);
 }
 
+/** Finds the chunks by the words of the query, with the search that memory and knowledge use. */
+class KeywordRAGPipeline extends RAGPipeline {
+    private readonly words = createKeywordSearch<RAGChunk>();
+
+    async retrieve(query: string, options: { topK?: number; minScore?: number; filter?: any } = {}): Promise<RAGResult[]> {
+        const { topK = 5, minScore = 0, filter } = options;
+        return this.words.search(this.chunks.values(), query, topK, (chunk) => matches(chunk.metadata, filter))
+            .filter(({ score }) => score >= minScore)
+            .map(({ item: { id, content, metadata }, score }) => ({ id, content, score, source: metadata.source, metadata }));
+    }
+}
+
 /**
  * Create a simple RAG pipeline without embeddings (keyword only)
  */
 export function createSimpleRAGPipeline(): RAGPipeline {
-    // Simple embedder that creates word-frequency vectors
-    const simpleEmbedder: RAGEmbedder = async (text) => {
-        const words = text.toLowerCase().split(/\s+/);
-        const wordSet = [...new Set(words)];
-        const freq = wordSet.map(w => words.filter(x => x === w).length / words.length);
-        // Pad or truncate to fixed size
-        while (freq.length < 256) freq.push(0);
-        return freq.slice(0, 256);
-    };
-
-    return new RAGPipeline({ embedder: simpleEmbedder });
+    return new KeywordRAGPipeline();
 }
 
 // Default export

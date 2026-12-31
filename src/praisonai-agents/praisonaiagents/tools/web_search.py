@@ -207,7 +207,12 @@ def _search_exa(query: str, max_results: int = 5, full_text: bool = True) -> Lis
     from exa_py import Exa
     
     client = Exa(os.environ.get("EXA_API_KEY"))
-    response = client.search(query=query, num_results=max_results, text=full_text)
+    # Exa.search() takes no text= option, so ask for the page contents through
+    # search_and_contents(), as ExaTools does. Highlights are only returned when
+    # requested, and text has to be turned off explicitly or the SDK adds its
+    # default text request.
+    contents = {"text": True} if full_text else {"highlights": True, "text": False}
+    response = client.search_and_contents(query=query, num_results=max_results, **contents)
     
     results = []
     for r in response.results:
@@ -311,62 +316,25 @@ from praisonaiagents.utils.resilience import retry_with_backoff
 @retry_with_backoff(retries=3, backoff_in_seconds=1.0, exceptions=(Exception,), jitter_factor=0.25)
 def _search_duckduckgo(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
     """Search using DuckDuckGo with retry logic."""
-    from ddgs import DDGS
+    from .duckduckgo_tools import _search_once
     from .url_safety import egress_policy_active
     
-    results = []
-    ddgs = DDGS()
-    # Use positional 'query' (v8+) instead of keywords= (deprecated)
     # ddgs spreads a query over several search engines. Under an egress policy,
     # use only the one whose host _check_provider_egress checked.
     options = {"backend": "duckduckgo"} if egress_policy_active() else {}
-    search_results = list(ddgs.text(query, max_results=max_results, **options))
-    
-    for result in search_results:
-        results.append({
-            "title": result.get("title", ""),
-            "url": result.get("href", ""),
-            "snippet": result.get("body", ""),
-            "provider": "duckduckgo"
-        })
-    
-    if results:
-        return results
-    
-    # Empty results - retry
-    logger.debug("DuckDuckGo returned empty, raising exception to trigger retry based on decorator.")
-    raise Exception("DuckDuckGo returned empty results")
+    return [{**result, "provider": "duckduckgo"} for result in _search_once(query, max_results, **options)]
 
 
 def _search_searxng(query: str, max_results: int = 5, searxng_url: Optional[str] = None) -> List[Dict[str, Any]]:
     """Search using SearxNG."""
-    from praisonaiagents.tools.url_safety import safe_fetch, searxng_allowlist, validate_searxng_url
+    from praisonaiagents.tools.url_safety import validate_searxng_url
+    from .searxng_tools import _searxng_request
     
     url = searxng_url or os.environ.get("SEARXNG_URL", DEFAULT_SEARXNG_URL)
     if validate_searxng_url(url) is None:
         raise ValueError("SearxNG URL blocked by SSRF policy")
     
-    params = {
-        'q': query,
-        'format': 'json',
-        'engines': 'google,bing,duckduckgo',
-        'safesearch': '1'
-    }
-    
-    response = safe_fetch(url, params=params, timeout=10, allowlist=searxng_allowlist())
-    response.raise_for_status()
-    
-    raw_results = response.json().get('results', [])
-    
-    results = []
-    for result in raw_results[:max_results]:
-        results.append({
-            "title": result.get("title", ""),
-            "url": result.get("url", ""),
-            "snippet": result.get("content", ""),
-            "provider": "searxng"
-        })
-    return results
+    return [{**result, "provider": "searxng"} for result in _searxng_request(url, query, max_results)]
 
 # Provider configuration: (name, check_func, search_func)
 SEARCH_PROVIDERS = [
@@ -418,6 +386,16 @@ def _check_provider_egress(provider_name: str, searxng_url: Optional[str] = None
             ENGINES = {}
         if "duckduckgo" not in ENGINES.get("text", {}):
             raise EgressBlockedError("This ddgs version cannot be limited to DuckDuckGo, as the egress policy requires.")
+
+def _provider_refusal(provider_name: str) -> Optional[str]:
+    """Why the active egress policy refuses the provider, or None."""
+    from .url_safety import EgressBlockedError
+
+    try:
+        _check_provider_egress(provider_name)
+    except EgressBlockedError as error:
+        return str(error)
+    return None
 
 def search_web(
     query: str,
@@ -547,6 +525,11 @@ def search_web(
         return [{"error": f"Web search blocked: the network egress policy allows no available search provider: {error_summary}"}]
     logger.error(f"search_web: All providers failed - {error_summary}")
     return [{"error": f"All search providers failed: {error_summary}"}]
+
+
+# Second name of the tool, see TOOL_MAPPINGS.
+web_search = search_web
+
 
 def get_available_providers() -> List[Dict[str, Any]]:
     """Get list of available search providers and their status.

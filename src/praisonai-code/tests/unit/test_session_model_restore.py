@@ -7,29 +7,7 @@ runs silently switched the model mid-conversation. These tests assert the
 recorded model is restored, and that an explicit model still wins.
 """
 
-import pytest
-
 from praisonaiagents.session.store import DefaultSessionStore
-
-
-@pytest.fixture
-def project(tmp_path, monkeypatch):
-    """Run inside an isolated project dir with an isolated sessions home."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praison_home"))
-    import praisonaiagents.paths as _paths
-
-    sessions_dir = tmp_path / "sessions"
-
-    def _fake_get_sessions_dir():
-        sessions_dir.mkdir(parents=True, exist_ok=True)
-        return sessions_dir
-
-    monkeypatch.setattr(_paths, "get_sessions_dir", _fake_get_sessions_dir)
-    monkeypatch.setattr(
-        "praisonaiagents.session.store.get_sessions_dir", _fake_get_sessions_dir
-    )
-    return tmp_path
 
 
 def test_get_session_model_reads_session_level_metadata(tmp_path):

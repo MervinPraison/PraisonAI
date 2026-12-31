@@ -12,21 +12,21 @@ researcher = Agent(
     name="Researcher",
     role="Research Specialist",
     goal="Find accurate information",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 writer = Agent(
     name="Writer", 
     role="Content Writer",
     goal="Write engaging content",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 editor = Agent(
     name="Editor",
     role="Content Editor", 
     goal="Polish and improve content",
-    model="gpt-4o-mini"
+    model="gpt-6-luna"
 )
 
 # Create workflow with agents as steps

@@ -9,16 +9,16 @@ from praisonaiagents import ImageAgent
 
 
 @pytest.mark.parametrize("model_kwargs,expected", [
-    ({}, {"generate": "gpt-image-2.5-flare", "edit": "gpt-image-2.5-flare", "variation": "dall-e-2"}),
-    ({"llm": "openai/gpt-image-1"}, dict.fromkeys(("generate", "edit", "variation"), "openai/gpt-image-1")),
-    ({"model": "openai/gpt-image-1"}, dict.fromkeys(("generate", "edit", "variation"), "openai/gpt-image-1")),
+    ({}, "gpt-image-2.5-flare"),
+    ({"llm": "openai/gpt-image-1"}, "openai/gpt-image-1"),
+    ({"model": "openai/gpt-image-1"}, "openai/gpt-image-1"),
 ])
 def test_image_model_resolution(monkeypatch, tmp_path, model_kwargs, expected):
-    calls = {}
+    calls = []
 
     def record(name):
         def call(**kwargs):
-            calls[name] = kwargs
+            calls.append((name, kwargs["model"]))
             return {"data": []}
         return call
 
@@ -36,7 +36,8 @@ def test_image_model_resolution(monkeypatch, tmp_path, model_kwargs, expected):
     agent.edit(str(image), "Add clouds")
     agent.variation(str(image))
 
-    assert {name: kwargs["model"] for name, kwargs in calls.items()} == expected
+    # A variation is asked for as an edit: OpenAI switched its variations endpoint off.
+    assert calls == [("generate", expected), ("edit", expected), ("edit", expected)]
 
 
 IMAGES_26_PARAMS = {"quality": "low", "frame_count": 4, "frame_duration_ms": 100,

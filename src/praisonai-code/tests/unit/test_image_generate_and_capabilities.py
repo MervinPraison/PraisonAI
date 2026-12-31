@@ -88,3 +88,48 @@ def test_capabilities_images_generate_omits_quality_when_unspecified(monkeypatch
     assert rc == 0
     assert captured["model"] == "gpt-image-2.5-flare"
     assert "quality" not in captured
+
+
+@pytest.mark.parametrize("model, accepted", [
+    (None, True), ("openai/gpt-image-2.6-flare", True), ("gpt-image-3", True),
+    ("dall-e-3", False), ("openai/gpt-image-1", False), ("gpt-6-luna", False),
+])
+def test_image_command_refuses_ended_models_and_takes_new_ones(monkeypatch, model, accepted):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_BASE", "https://api.openai.com/v1")
+    assert _image_command_asks(monkeypatch, model) is accepted
+
+
+def test_image_command_leaves_an_ended_name_to_a_server_of_its_own(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+    assert _image_command_asks(monkeypatch, "dall-e-3") is True
+
+
+def _image_command_asks(monkeypatch, model):
+    """Whether the command builds an image agent for ``model``."""
+    import praisonaiagents
+    from praisonai_code.cli.features.image import ImageGenerateHandler
+
+    asked = []
+
+    class FakeImageAgent:
+        def __init__(self, **kwargs):
+            asked.append(kwargs)
+
+        def chat(self, *args, **kwargs):
+            return {"data": []}
+
+        generate_image = generate = start = chat
+
+    monkeypatch.setattr(praisonaiagents, "ImageAgent", FakeImageAgent, raising=False)
+    result = ImageGenerateHandler().generate_image("a cat", llm=model)
+    assert ("Invalid model" in str(result)) is not bool(asked)
+    return bool(asked)
+
+
+def test_short_model_list_offers_no_retiring_openai_model(monkeypatch):
+    import inspect
+
+    from praisonai_code.cli.commands import models
+
+    assert "gpt-4o" not in inspect.getsource(models)

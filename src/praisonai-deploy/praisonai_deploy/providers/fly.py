@@ -5,14 +5,14 @@ from __future__ import annotations
 
 import logging
 import subprocess
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from ..doctor import DoctorCheckResult, DoctorReport
 from ..models import DeployResult, DeployStatus, DestroyResult, ServiceState
 from .base import BaseProvider
 
 
-def _check_cli(name: str, version_args: list[str]) -> DoctorCheckResult:
+def _check_cli(name: str, version_args: list[str], install_url: str) -> DoctorCheckResult:
     try:
         result = subprocess.run(
             [name, *version_args],
@@ -21,7 +21,7 @@ def _check_cli(name: str, version_args: list[str]) -> DoctorCheckResult:
             timeout=10,
         )
         if result.returncode == 0:
-            version = (result.stdout or result.stderr or "").strip().splitlines()[0]
+            version = ((result.stdout or result.stderr or "").strip() or name).splitlines()[0]
             return DoctorCheckResult(name=f"{name} CLI", passed=True, message=version)
         return DoctorCheckResult(
             name=f"{name} CLI",
@@ -34,7 +34,7 @@ def _check_cli(name: str, version_args: list[str]) -> DoctorCheckResult:
             name=f"{name} CLI",
             passed=False,
             message=f"{name} not found",
-            fix_suggestion=f"Install {name} (https://fly.io/docs/flyctl/install/)",
+            fix_suggestion=f"Install {name} ({install_url})",
         )
     except Exception as e:
         return DoctorCheckResult(name=f"{name} CLI", passed=False, message=str(e))
@@ -49,7 +49,7 @@ class FlyProvider(BaseProvider):
     def doctor(self) -> DoctorReport:
         import os
 
-        checks = [_check_cli("flyctl", ["version"])]
+        checks = [_check_cli("flyctl", ["version"], "https://fly.io/docs/flyctl/install/")]
         token = os.environ.get("FLY_API_TOKEN") or os.environ.get("FLY_ACCESS_TOKEN")
         authed = bool(token)
         # A `fly auth login` session stores the token in the flyctl config
@@ -129,25 +129,33 @@ class FlyProvider(BaseProvider):
             cmd += ["--vm-memory", str(cfg.memory)]
         return cmd
 
-    def _set_secrets(self, app: str) -> None:
-        """Push env_vars through `fly secrets set` rather than the argv.
+    def _set_secrets(self, app: str) -> List[str]:
+        """Push env_vars through `fly secrets set`, each value on stdin; names those not stored.
 
-        Placing `KEY=value` in the deploy argument vector would expose secret
-        values (e.g. OPENAI_API_KEY) to anyone able to inspect processes on the
-        host. `fly secrets set` is the path the starter already documents.
+        The arguments of a command are visible to other processes on the host.
+        flyctl reads the value of `KEY=-` from stdin instead (at most 64 KiB, one
+        per call) and drops spaces and line breaks around it, not inside.
         `--stage` records the secrets without triggering a second deploy; the
         subsequent `flyctl deploy` applies them.
         """
-        env_vars = self.config.env_vars or {}
-        if not env_vars:
-            return
-        pairs = [f"{key}={value}" for key, value in env_vars.items()]
-        subprocess.run(
-            ["flyctl", "secrets", "set", "--app", app, "--stage", *pairs],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        not_stored = []
+        for key, value in (self.config.env_vars or {}).items():
+            if value != value.strip():
+                logger.warning("Fly.io stores %s without the spaces around its value", key)
+            result = subprocess.run(
+                ["flyctl", "secrets", "set", "--app", app, "--stage", f"{key}=-"],
+                input=value,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if result.returncode != 0:
+                not_stored.append(key)
+                logger.warning(
+                    "flyctl did not store %s: %s", key,
+                    (result.stderr or result.stdout or "").strip(),
+                )
+        return not_stored
 
     def deploy(self) -> DeployResult:
         app = self.config.service_name
@@ -157,7 +165,9 @@ class FlyProvider(BaseProvider):
                 "flyctl deploy cannot apply: %s", "; ".join(ignored)
             )
         try:
-            self._set_secrets(app)
+            not_stored = self._set_secrets(app)
+            metadata = {name: values for name, values in
+                        (("unapplied", ignored), ("not_stored", not_stored)) if values}
             result = subprocess.run(
                 self._deploy_command(app),
                 capture_output=True,
@@ -169,14 +179,15 @@ class FlyProvider(BaseProvider):
                     success=False,
                     message="Fly deploy failed",
                     error=(result.stderr or result.stdout or "").strip(),
-                    metadata={"unapplied": ignored} if ignored else {},
+                    metadata=metadata,
                 )
             url = f"https://{app}.fly.dev"
             return DeployResult(
                 success=True,
-                message=f"Deployed to Fly app {app}",
+                message=f"Deployed to Fly app {app}" + (
+                    f", without {', '.join(not_stored)}" if not_stored else ""),
                 url=url,
-                metadata={"unapplied": ignored} if ignored else {},
+                metadata=metadata,
             )
         except FileNotFoundError:
             return DeployResult(
@@ -216,9 +227,8 @@ class FlyProvider(BaseProvider):
     def destroy(self, force: bool = False) -> DestroyResult:
         app = self.config.service_name
         try:
-            cmd = ["flyctl", "apps", "destroy", app]
-            if force:
-                cmd.append("--yes")
+            # The caller has decided. Without a terminal flyctl refuses to ask again.
+            cmd = ["flyctl", "apps", "destroy", app, "--yes"]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
             if result.returncode != 0:
                 return DestroyResult(

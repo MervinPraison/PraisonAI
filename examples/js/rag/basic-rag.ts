@@ -4,14 +4,14 @@
  * Demonstrates building a RAG agent with context injection.
  * 
  * Prerequisites:
- *   npm install praisonai-ts
+ *   npm install praisonai
  *   export OPENAI_API_KEY=your-api-key
  * 
  * Run:
  *   npx ts-node basic-rag.ts
  */
 
-import { Agent } from '../../../src/praisonai-ts/src';
+import { Agent } from 'praisonai';
 
 // Simulated knowledge base (in production, use a vector store)
 const knowledgeBase = [
@@ -22,9 +22,9 @@ const knowledgeBase = [
 
 // Simple search function (in production, use vector similarity)
 function searchKnowledge(query: string): string[] {
-  const queryLower = query.toLowerCase();
+  const words = (query.toLowerCase().match(/\w+/g) ?? []).filter(word => word.length > 4);
   return knowledgeBase
-    .filter(doc => doc.content.toLowerCase().includes(queryLower.split(' ')[0]))
+    .filter(doc => words.some(word => doc.content.toLowerCase().includes(word)))
     .map(doc => doc.content);
 }
 

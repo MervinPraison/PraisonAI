@@ -469,6 +469,9 @@ def tracker_main(ctx: typer.Context):
     
     Run tasks with full execution tracing and optional quality judging.
     
+    Tool calls are approved without a question, also those that an ``ask`` rule
+    of your permissions matches. A ``deny`` rule holds.
+    
     Commands:
     
         praisonai tracker run "Search for Python best practices"
@@ -493,6 +496,9 @@ def tracker_run(
     live: bool = typer.Option(True, "--live/--no-live", help="Show live step updates (default: on)"),
 ):
     """Run an agent with step-by-step tracking.
+    
+    Tool calls are approved without a question, also those that an ``ask`` rule
+    of your permissions matches. A ``deny`` rule holds.
     
     Examples:
     
@@ -563,6 +569,9 @@ def tracker_batch(
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Output JSON file for results"),
 ):
     """Run multiple tasks and generate a comparison table.
+    
+    Tool calls are approved without a question, also those that an ``ask`` rule
+    of your permissions matches. A ``deny`` rule holds.
     
     The tasks file should be a JSON array of task strings:
     
@@ -773,6 +782,9 @@ def tracker_judge(
     Executes the task with step tracking, then evaluates the execution
     trace using an LLM judge. Reports a score (1-10), pass/fail verdict,
     reasoning, and improvement suggestions.
+    
+    Tool calls are approved without a question, also those that an ``ask`` rule
+    of your permissions matches. A ``deny`` rule holds.
     
     Examples:
     

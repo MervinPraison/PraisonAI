@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from praisonai_bot.bots import telegram
+from praisonai_bot.bots import _protocol_mixin, telegram
 
 
 @pytest.fixture
@@ -65,7 +65,7 @@ async def test_empty_quote_resolves_the_replied_to_chunk(bot):
 
 
 def test_quote_cache_evicts_oldest_and_ignores_missing_message_id(bot, monkeypatch):
-    monkeypatch.setattr(telegram, "_MAX_SENT_MESSAGES", 2)
+    monkeypatch.setattr(_protocol_mixin, "_MAX_SENT_MESSAGES", 2)
     bot._record_sent(100, 1, "oldest")
     bot._record_sent(100, 2, "second")
     bot._record_sent(100, 3, "latest")

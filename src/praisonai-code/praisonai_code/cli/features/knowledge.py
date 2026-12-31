@@ -194,7 +194,10 @@ Examples:
         # Check if URL
         if source.startswith(("http://", "https://")):
             try:
-                knowledge.add(source)
+                result = knowledge.add(source)
+                if isinstance(result, dict) and result.get("failed_chunks"):
+                    self.print_status(f"{result['failed_chunks']} of {result['attempted_chunks']} parts of "
+                                      f"{source} could not be stored", "warning")
                 self.print_status(f"✅ Added URL: {source}", "success")
                 return True
             except Exception as e:
@@ -512,22 +515,26 @@ Examples:
                 self.print_status("No documents found in import file", "warning")
                 return True
             
-            imported_count = 0
+            imported_count = failed_count = 0
             for doc in documents:
                 try:
                     content = doc.get("content") or doc.get("memory") or doc.get("text", "")
                     metadata = doc.get("metadata", {})
                     
                     if content:
-                        if hasattr(knowledge, 'store'):
-                            knowledge.store(content, metadata=metadata)
-                        elif hasattr(knowledge, 'add'):
-                            knowledge.add(content, metadata=metadata)
-                        imported_count += 1
+                        # The file holds the text itself, also where that text
+                        # reads like a file name. A falsy result: not stored.
+                        if knowledge.store(content, metadata=metadata, is_content=True):
+                            imported_count += 1
+                        else:
+                            failed_count += 1
                 except Exception as e:
+                    failed_count += 1
                     if self.verbose:
                         self.print_status(f"Skipped document: {e}", "warning")
             
+            if failed_count:
+                self.print_status(f"{failed_count} documents could not be stored", "warning")
             self.print_status(f"✅ Imported {imported_count} documents from {input_file}", "success")
             return True
             
