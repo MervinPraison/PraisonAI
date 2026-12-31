@@ -2,18 +2,25 @@
 
 import pytest
 
-from praisonaiagents.approval import reset_yaml_approved_tools, set_yaml_approved_tools
+from praisonaiagents.approval import (
+    get_approval_registry,
+    reset_yaml_approved_tools,
+    set_yaml_approved_tools,
+)
 from praisonaiagents.tools.file_tools import FileTools
 
 
 @pytest.fixture
 def tools(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    registry = get_approval_registry()
+    cache_token = registry._approved_context.set(None)
     token = set_yaml_approved_tools(["write_file"])
     try:
         yield FileTools()
     finally:
         reset_yaml_approved_tools(token)
+        registry._approved_context.reset(cache_token)
 
 
 def test_dotted_name_inside_cwd_is_read_and_written(tools, tmp_path):
