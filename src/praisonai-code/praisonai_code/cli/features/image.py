@@ -14,6 +14,7 @@ import base64
 import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple, List, Optional
+from urllib.parse import urlsplit
 from .base import FlagHandler
 
 logger = logging.getLogger(__name__)
@@ -298,7 +299,11 @@ class ImageGenerateHandler(FlagHandler):
         # Validate model is supported for generation (accept optional openai/ prefix)
         bare_model = model.split("/", 1)[1] if model.startswith("openai/") else model
         # A later ``gpt-image-*`` needs no entry here: OpenAI refuses a name that it does not have.
-        if bare_model in _ENDED_IMAGE_GEN_MODELS or not bare_model.startswith('gpt-image-'):
+        # A server of the caller's own may still serve an ended name.
+        base_url = os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE") or ""
+        own_server = urlsplit(base_url).hostname not in (None, "api.openai.com")
+        ended = bare_model in _ENDED_IMAGE_GEN_MODELS
+        if not (own_server if ended else bare_model.startswith('gpt-image-')):
             return {
                 "error": f"Invalid model: '{model}'. Supported image generation models: {', '.join(SUPPORTED_IMAGE_GEN_MODELS)}"
             }
