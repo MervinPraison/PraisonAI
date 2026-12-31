@@ -12758,7 +12758,8 @@ class WebSocketGateway:
         if not callable(getattr(session, "lost_messages", None)) or not callable(send_message):
             return 0
         has_parked = getattr(getattr(bot, "_outbound_dlq", None), "_has_parked", None)
-        notice = "I was restarted before I could answer your message. Please send it again."
+        notice = ("I was restarted before I could answer your message. Please send it again. "
+                  "Check first whether part of it was already done.")
         told = 0
         for key, entries in session.lost_messages().items():
             chat_id, thread_id, _user = key
@@ -12773,6 +12774,8 @@ class WebSocketGateway:
                 metadata = getattr(sent, "metadata", None)
                 if isinstance(metadata, dict) and "error" in metadata:
                     raise RuntimeError(metadata["error"] or "the adapter could not send it")
+                if getattr(sent, "ok", True) is False:  # a SendResult that reports a failure
+                    raise RuntimeError(getattr(sent, "error", None) or "the adapter could not send it")
             except Exception as exc:  # noqa: BLE001 — one chat must not stop the others
                 logger.warning("Lost-message notice to %s failed: %s", chat_id, exc)
                 try:

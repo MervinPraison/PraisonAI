@@ -407,7 +407,9 @@ class InboundJournal:
                 WHERE status = 'claimed' AND owner IS NOT NULL
                 ORDER BY id
             """).fetchall()
-        return [e for e in (JournalEntry(*row) for row in rows) if self._owner_gone(e)]
+        # One that used up its attempts waits for replay(), which quarantines it.
+        return [e for e in (JournalEntry(*row) for row in rows)
+                if self._owner_gone(e) and not self._should_quarantine(e)]
 
     def get_authority(self, key: str) -> Optional[Dict[str, Any]]:
         """Return the authority frozen with this entry at admission, if any.

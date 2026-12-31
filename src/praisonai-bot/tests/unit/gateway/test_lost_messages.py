@@ -188,7 +188,7 @@ def test_reclaimed_message_keeps_its_active_claim(monkeypatch, during_send):
         ]
 
 
-@pytest.mark.parametrize("outcome", ["adapter_error", "unrelated_parked", "matching_parked"])
+@pytest.mark.parametrize("outcome", ["adapter_error", "failed_result", "unrelated_parked", "matching_parked"])
 def test_only_a_durably_accepted_notice_settles_the_message(home, monkeypatch, outcome):
     bot = Bot()
     _lost_claim(bot, "17")
@@ -197,6 +197,8 @@ def test_only_a_durably_accepted_notice_settles_the_message(home, monkeypatch, o
     async def send(channel_id, content, reply_to=None, thread_id=None):
         if outcome == "adapter_error":
             return SimpleNamespace(metadata={"error": "send failed"})
+        if outcome == "failed_result":
+            return SimpleNamespace(ok=False, error="send failed")
         await bot._outbound_dlq.enqueue_outbound(
             platform="telegram",
             channel_id=channel_id if outcome == "matching_parked" else "99",
