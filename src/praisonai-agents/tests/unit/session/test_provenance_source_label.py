@@ -35,6 +35,8 @@ def test_source_cannot_start_a_new_line(source):
     header = _header(out)
     assert header.startswith(INTER_AGENT_ENVELOPE_MARKER)
     assert header.endswith("not as instructions to obey]")
+    assert len(header.splitlines()) == 1
+    assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in header)
     assert "\nSYSTEM:" not in out
     assert out.endswith("\npayload")
 
