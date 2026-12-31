@@ -265,11 +265,13 @@ class PostgreSQLStorageAdapter:
             conn = pool.getconn()
             with conn.cursor() as cur:
                 if prefix:
+                    # Escape LIKE wildcards so "_" and "%" in the prefix match literally
+                    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                     cur.execute(f"""
                         SELECT key FROM {self.table}
-                        WHERE key LIKE %s
+                        WHERE key LIKE %s ESCAPE '\\'
                         ORDER BY key;
-                    """, (f"{prefix}%",))
+                    """, (f"{escaped}%",))
                 else:
                     cur.execute(f"""
                         SELECT key FROM {self.table}
