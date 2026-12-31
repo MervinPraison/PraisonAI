@@ -6,17 +6,14 @@ the ``schedules`` top-level key.  Thread-safe, preserves all
 other config.yaml content.
 """
 
-import contextlib
 import copy
 from praisonaiagents._logging import get_logger
 import os
-import threading
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .models import ScheduleJob, RunRecord
-from .due import is_due as _is_due, is_misfire as _is_misfire, lease_state as _lease_state, past_until as _past_until, resolve_schedule_timezone
-from .hook_emit import emit_schedule_add, emit_schedule_remove
-from .store import _ScheduleStoreQueries
+from .due import resolve_schedule_timezone
+from .store import _BaseScheduleStore
 
 logger = get_logger(__name__)
 
@@ -29,7 +26,8 @@ _MAX_HISTORY = 200
 # state kept) rather than silently truncated.
 _MAX_STATE_BYTES = 16 * 1024
 
-class ConfigYamlScheduleStore(_ScheduleStoreQueries):
+
+class ConfigYamlScheduleStore(_BaseScheduleStore):
     """CRUD store backed by ``config.yaml``.
 
     Schedules are stored as a dict under the ``schedules`` key,
@@ -38,16 +36,19 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
     Thread-safe for multi-agent scenarios.
     """
 
+    _logger = logger
+
     def __init__(self, config_path: Optional[str] = None, max_history: int = _MAX_HISTORY):
         if config_path is None:
             from ..paths import get_data_dir
             config_path = str(get_data_dir() / "config.yaml")
-        self._path = config_path
-        self._history_path = os.path.join(os.path.dirname(config_path), _HISTORY_FILE)
-        self._lock_path = os.path.join(os.path.dirname(config_path), _LOCK_FILE)
-        self._max_history = max_history
-        self._lock = threading.RLock()
-        self._jobs: Dict[str, ScheduleJob] = {}
+        base_dir = os.path.dirname(config_path)
+        self._init_store_state(
+            path=config_path,
+            history_path=os.path.join(base_dir, _HISTORY_FILE),
+            lock_path=os.path.join(base_dir, _LOCK_FILE),
+            max_history=max_history,
+        )
         # Per-job durable scratchpad (cursors / watermarks / last-seen hash),
         # persisted under the ``job_state`` key alongside ``schedules``.
         self._job_state: Dict[str, Dict] = {}
@@ -55,276 +56,12 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         self._unread_schedules: Dict[Any, Any] = {}
         # Ids taken over from ``jobs.json``, so a removed job stays removed.
         self._migrated: List[str] = []
-        self._history: List[RunRecord] = []
-        # Run records whose history write failed; merged into the next save.
-        self._unsaved: List[RunRecord] = []
-        # In-memory record of leases we currently hold, so ``complete`` can
-        # release them. Cross-process leases live in the persisted job
-        # (``lease_until`` / ``lease_owner``) which is the source of truth.
-        self._held_leases: Dict[str, tuple[str, float]] = {}
-        self._default_timezone: Optional[str] = None
         self._load()
         self._load_history()
-
-    # ── public API ───────────────────────────────────────────────────
-
-    def add(self, job: ScheduleJob) -> None:
-        """Add a job. Raises ``ValueError`` if id already exists."""
-        with self._lock, self._file_lock():
-            # Reload under the cross-process lock so we don't overwrite lease
-            # / last_run_at written by a concurrent ``claim_due`` in another
-            # process before applying our change.
-            self._reload_locked()
-            if job.id in self._jobs:
-                raise ValueError(f"Job '{job.id}' already exists")
-            self._jobs[job.id] = job
-            self._save_or_rollback(job.id)
-        # Emit SCHEDULE_ADD outside the store locks: a hook must never be able
-        # to deadlock the cross-process file lock by calling back in.
-        emit_schedule_add(job)
-
-    def update(self, job: ScheduleJob) -> None:
-        with self._lock, self._file_lock():
-            # Reload latest on-disk state, then preserve any active lease held
-            # for this job (written by a concurrent ``claim_due``) so a plain
-            # ``update`` from a stale in-memory copy cannot silently drop it.
-            self._reload_locked()
-            self._preserve_claim_state(job)
-            self._jobs[job.id] = job
-            self._save_or_rollback(job.id)
-
-    def remove(self, job_id: str) -> bool:
-        removed = None
-        with self._lock, self._file_lock():
-            self._reload_locked()
-            if job_id in self._jobs:
-                removed = self._pop_job_locked(job_id)
-                self._save_or_rollback(job_id)
-        if removed is None:
-            return False
-        emit_schedule_remove(removed)
-        return True
 
     def _pop_job_locked(self, job_id: str) -> ScheduleJob:
         self._job_state.pop(job_id, None)
         return super()._pop_job_locked(job_id)
-
-    def remove_by_name(self, name: str, principal: Optional[str] = None) -> bool:
-        """Remove a job by name, optionally scoped to ``principal``.
-
-        When ``principal`` is given, a job owned by a *different* identity is
-        skipped (not removed) so one gateway user cannot delete another's
-        automation by guessing its name. ``None`` (the default) preserves the
-        pre-scoping global removal.
-        """
-        removed = None
-        with self._lock, self._file_lock():
-            self._reload_locked()
-            for jid, job in list(self._jobs.items()):
-                if job.name == name:
-                    if principal is not None and job.principal != principal:
-                        continue
-                    removed = self._jobs.pop(jid)
-                    self._job_state.pop(jid, None)
-                    self._save_or_rollback(jid)
-                    break
-        if removed is None:
-            return False
-        emit_schedule_remove(removed)
-        return True
-
-    # ── atomic claim / lease ──────────────────────────────────────────
-
-    def claim_due(
-        self,
-        now: float,
-        owner_id: str,
-        lease_seconds: float = 300.0,
-    ) -> List[ScheduleJob]:
-        """Atomically claim due jobs; return only those won by ``owner_id``.
-
-        Under a cross-process OS advisory file lock we re-read the on-disk
-        state (so we see claims made by other processes), then for each enabled
-        job that is due and not already leased by someone else we:
-
-        * advance ``last_run_at`` to ``now`` (pre-advancing the schedule so a
-          later poll no longer sees it as due),
-        * take a lease (``lease_until = now + lease_seconds``, ``lease_owner``),
-          persisting both in the same atomic write,
-        * mark spent jobs (one-shot, ``max_runs`` met) as retiring instead of
-          deleting them; the lease keeps competitors out and ``mark_run``
-          removes them once the run completes.
-
-        A lease that expires without ``complete`` is an abandoned (crashed)
-        run and is recorded as ``abandoned`` history. A retiring job is then
-        re-offered once (at-least-once across crashes) and retired if that
-        attempt is abandoned too; a recurring job is at-most-once per slot and
-        next runs at its following slot. Losers of the race simply do not see
-        the job in their returned list.
-        """
-        claimed: List[ScheduleJob] = []
-        # Spent jobs retired by this claim. Emitted after the lock below.
-        auto_removed: List[ScheduleJob] = []
-        # (job_id, job_name, status) for occurrences suppressed by the misfire
-        # policy (``missed``) or runs whose lease expired (``abandoned``).
-        # Logged after the lock so a lost run is observable, not silent.
-        missed: List[tuple] = []
-
-        def take(job: ScheduleJob) -> None:
-            claimed.append(self._claim_snapshot(job, owner_id, now + lease_seconds))
-
-        with self._lock, self._file_lock():
-            # Re-read from disk so we observe cross-process claims/leases.
-            self._reload_locked()
-            changed = False
-            for job in list(self._jobs.values()):
-                if not job.enabled:
-                    continue
-                state = _lease_state(job, now, owner_id)
-                if state == "busy" or (
-                    # Our own spent-job run outlived its lease but is still in
-                    # flight: re-offering it would fire it twice.
-                    state == "abandoned"
-                    and getattr(job, "_retiring", 0)
-                    and self._held_leases.get(job.id) == (owner_id, job._lease_until)
-                ):
-                    continue
-                if state == "abandoned":
-                    missed.append((job.id, job.name, "abandoned"))
-                    job._lease_until = 0.0
-                    job._lease_owner = None
-                    changed = True
-                    if getattr(job, "_retiring", 0) == 1 and not _past_until(job, now, self._default_timezone):
-                        # First attempt of a spent job crashed: retry once
-                        # (unless its ``until`` deadline has passed meanwhile).
-                        job._retiring = 2
-                        take(job)
-                        continue
-                if getattr(job, "_retiring", 0):
-                    # Run finished (or its retry was abandoned too): retire.
-                    auto_removed.append(self._jobs.pop(job.id))
-                    self._job_state.pop(job.id, None)
-                    changed = True
-                    continue
-                if not _is_due(job, now, self._default_timezone):
-                    # A job past its ``until`` end instant is not due, but must
-                    # still be retired (not left lingering in listings) and
-                    # never fired. It is removed here without being claimed so
-                    # there is no final stale send.
-                    if job.should_retire(now):
-                        auto_removed.append(self._jobs.pop(job.id))
-                        self._job_state.pop(job.id, None)
-                        changed = True
-                    continue
-                # Misfire policy: an occurrence that landed while the process
-                # was down and is now older than ``misfire_grace_seconds`` is
-                # recorded as ``missed`` (observable) rather than fired stale or
-                # dropped silently. Advance past the slot so it is not seen due
-                # again on the next poll.
-                if _is_misfire(job, now, self._default_timezone):
-                    job.last_run_at = now
-                    missed.append((job.id, job.name, "missed"))
-                    changed = True
-                    continue
-                # Win the claim: pre-advance + lease atomically.
-                job.last_run_at = now
-                job.run_count += 1
-                if job.should_retire(now):
-                    # Spent: keep it (leased) so a crash cannot lose it.
-                    job._retiring = 1
-                take(job)
-                changed = True
-            if changed:
-                if not self._save():
-                    # The lease/last_run_at advance was NOT persisted (full
-                    # disk, permissions, failed replace). Returning these jobs
-                    # would let the runner execute them while the next poll —
-                    # reloading the unchanged file — sees them as due again and
-                    # fires a duplicate. Drop the claim so it is retried cleanly.
-                    for job in claimed:
-                        self._held_leases.pop(job.id, None)
-                    # The deletion was never persisted — do not announce it.
-                    return []
-        for job in auto_removed:
-            emit_schedule_remove(job)
-        # Record suppressed occurrences so a missed run is visible in history
-        # rather than silently dropped. Logged outside the file lock (log_run
-        # takes it itself; flock is not re-entrant across file handles).
-        for job_id, job_name, status in missed:
-            self.log_run(
-                job_id=job_id,
-                status=status,
-                job_name=job_name,
-            )
-        return claimed
-
-    # ── cross-process lock ────────────────────────────────────────────
-
-    @contextlib.contextmanager
-    def _file_lock(self) -> Iterator[None]:
-        """Hold an OS advisory lock on a sidecar file for the block's duration.
-
-        Uses ``fcntl`` on POSIX and ``msvcrt`` on Windows. If neither is
-        available (or locking fails) we degrade to the in-process
-        ``threading`` lock already held by callers — correctness within a
-        single process is preserved, only cross-process atomicity is lost.
-        """
-        lock_dir = os.path.dirname(self._lock_path)
-        if lock_dir:
-            os.makedirs(lock_dir, exist_ok=True)
-        fh = None
-        locked = False
-        try:
-            fh = open(self._lock_path, "a+")
-            try:
-                import fcntl  # type: ignore[import-not-found]
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                locked = True
-            except ImportError:
-                try:
-                    import msvcrt  # type: ignore[import-not-found]
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-                    locked = True
-                except Exception as e:  # pragma: no cover - platform dependent
-                    logger.debug("No OS file lock available (%s); using thread lock only", e)
-            except Exception as e:  # pragma: no cover - defensive
-                logger.debug("Failed to acquire file lock (%s); using thread lock only", e)
-            yield
-        finally:
-            if fh is not None:
-                try:
-                    if locked:
-                        try:
-                            import fcntl  # type: ignore[import-not-found]
-                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                        except ImportError:
-                            try:
-                                import msvcrt  # type: ignore[import-not-found]
-                                fh.seek(0)
-                                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                            except Exception:
-                                logger.debug(
-                                    "Could not release Windows file lock %s; closing it instead",
-                                    self._lock_path, exc_info=True,
-                                )
-                except Exception:
-                    logger.debug(
-                        "Could not release file lock %s; closing it instead",
-                        self._lock_path, exc_info=True,
-                    )
-                fh.close()
-
-    def _reload_locked(self) -> None:
-        """Re-read jobs from disk (caller must hold both thread + file lock).
-
-        Ensures a claim decision is based on the latest cross-process state so
-        a job already claimed/leased by another process is observed.
-        """
-        self._jobs = {}
-        self._job_state = {}
-        self._migrated = []
-        self._load()
 
     # ── per-job state (JobStateStoreProtocol) ─────────────────────────
 
@@ -369,7 +106,7 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
         with self._lock, self._file_lock():
             self._reload_locked()
             self._job_state[job_id] = copy.deepcopy(state)
-            self._save()
+            self._save_or_rollback(job_id)
 
     def clear_state(self, job_id: str) -> None:
         """Drop any persisted scratchpad for ``job_id`` (no-op if absent)."""
@@ -377,56 +114,94 @@ class ConfigYamlScheduleStore(_ScheduleStoreQueries):
             self._reload_locked()
             if job_id in self._job_state:
                 del self._job_state[job_id]
-                self._save()
+                self._save_or_rollback(job_id)
 
     # ── persistence ──────────────────────────────────────────────────
 
+    def _reload_locked(self) -> None:
+        """Re-read jobs from disk (caller must hold both thread + file lock).
+
+        Ensures a claim decision is based on the latest cross-process state so
+        a job already claimed/leased by another process is observed. Raises
+        ``OSError`` and keeps the jobs in memory if the file cannot be read, so
+        that no caller writes a file without the saved jobs.
+        """
+        (
+            self._jobs,
+            self._unread_schedules,
+            self._migrated,
+            self._job_state,
+            self._default_timezone,
+        ) = self._read_config()
+
     def _load(self) -> None:
         """Load schedule jobs from config.yaml's ``schedules`` section."""
-        if not os.path.exists(self._path):
-            self._unread_schedules = {}
-            return
         try:
-            import yaml
-            with open(self._path, "r") as f:
-                data = yaml.safe_load(f) or {}
-            self._default_timezone = None
-            scheduler_config = data.get("scheduler", {})
-            if isinstance(scheduler_config, dict):
-                configured_timezone = (
-                    scheduler_config.get("timezone") or scheduler_config.get("tz")
-                )
-                if configured_timezone:
-                    resolve_schedule_timezone(configured_timezone)
-                    self._default_timezone = configured_timezone
-            schedules = data.get("schedules") or {}
-            if isinstance(schedules, dict):
-                known, unread = self._unread_schedules, {}
-                for job_id, job_data in schedules.items():
-                    try:
-                        if not job_data["name"]:
-                            raise ValueError("it has no name")
-                        job = ScheduleJob.from_dict({"id": job_id, **job_data})
-                        self._jobs[job.id] = job
-                    except Exception as e:
-                        # Log each one once, not at every reload.
-                        if job_id not in known or known[job_id] != job_data:
-                            logger.warning(
-                                "Schedule '%s' in %s is not valid and is kept as it is: %r",
-                                job_id, self._path, e)
-                        unread[job_id] = job_data
-                self._unread_schedules = unread
-            migrated = data.get("migrated_schedules")
-            self._migrated = list(migrated) if isinstance(migrated, list) else []
-            job_state = data.get("job_state", {})
-            if isinstance(job_state, dict):
-                for job_id, state in job_state.items():
-                    if isinstance(state, dict):
-                        self._job_state[str(job_id)] = state
-        except ValueError:
-            raise
-        except Exception as e:
+            self._reload_locked()
+        except OSError as e:
             logger.warning("Failed to load schedules from %s: %s", self._path, e)
+
+    def _read_config(
+        self,
+    ) -> Tuple[
+        Dict[str, ScheduleJob],
+        Dict[Any, Any],
+        List[str],
+        Dict[str, Dict],
+        Optional[str],
+    ]:
+        """Read config.yaml without mutating in-memory state on read error."""
+        if not os.path.exists(self._path):
+            return {}, {}, [], {}, None
+        import yaml
+        try:
+            with open(self._path, "r") as f:
+                data = yaml.safe_load(f)
+            if data is None:
+                data = {}
+            if not isinstance(data, dict):
+                raise ValueError("it does not hold a mapping")
+        except (OSError, ValueError, yaml.YAMLError) as e:
+            raise OSError(
+                f"Cannot read the saved schedules in {self._path}: {e}. The file was left "
+                "as it is. Repair it, or move it away to start without schedules."
+            ) from e
+        default_timezone: Optional[str] = None
+        scheduler_config = data.get("scheduler", {})
+        if isinstance(scheduler_config, dict):
+            configured_timezone = (
+                scheduler_config.get("timezone") or scheduler_config.get("tz")
+            )
+            if configured_timezone:
+                resolve_schedule_timezone(configured_timezone)
+                default_timezone = configured_timezone
+        jobs: Dict[str, ScheduleJob] = {}
+        unread: Dict[Any, Any] = {}
+        schedules = data.get("schedules") or {}
+        if isinstance(schedules, dict):
+            known = self._unread_schedules
+            for job_id, job_data in schedules.items():
+                try:
+                    if not job_data["name"]:
+                        raise ValueError("it has no name")
+                    job = ScheduleJob.from_dict({"id": job_id, **job_data})
+                    jobs[job.id] = job
+                except Exception as e:
+                    # Log each one once, not at every reload.
+                    if job_id not in known or known[job_id] != job_data:
+                        logger.warning(
+                            "Schedule '%s' in %s is not valid and is kept as it is: %r",
+                            job_id, self._path, e)
+                    unread[job_id] = job_data
+        migrated_raw = data.get("migrated_schedules")
+        migrated = list(migrated_raw) if isinstance(migrated_raw, list) else []
+        job_state: Dict[str, Dict] = {}
+        raw_state = data.get("job_state", {})
+        if isinstance(raw_state, dict):
+            for job_id, state in raw_state.items():
+                if isinstance(state, dict):
+                    job_state[str(job_id)] = state
+        return jobs, unread, migrated, job_state, default_timezone
 
     def _save(self) -> bool:
         """Write schedule jobs into config.yaml's ``schedules`` key.
