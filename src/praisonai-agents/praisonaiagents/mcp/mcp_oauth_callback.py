@@ -18,7 +18,7 @@ import hmac
 import html
 import secrets
 import threading
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 
@@ -120,11 +120,59 @@ class OAuthCallbackHandler:
     def __init__(self):
         """Initialize the callback handler."""
         self._callbacks: Dict[str, str] = {}  # state -> code
+        self._issuers: Dict[str, Optional[str]] = {}  # state -> iss
+        self._expected_issuers: Dict[str, Tuple[Optional[str], bool]] = {}
         self._errors: Dict[str, str] = {}  # state -> error message
+        self._validation_errors: Dict[str, str] = {}  # state -> ValueError message
         self._events: Dict[str, threading.Event] = {}  # state -> event
         self._lock = threading.Lock()
+
+    def set_expected_issuer(
+        self,
+        state: str,
+        expected_issuer: Optional[str],
+        require_issuer: bool = False,
+    ) -> None:
+        """Record RFC 9207 issuer expectations for an in-flight ``state``."""
+        with self._lock:
+            self._expected_issuers[state] = (expected_issuer, bool(require_issuer))
+
+    def check_issuer(self, state: str, iss: Optional[str]) -> Optional[str]:
+        """Validate callback ``iss`` against expectations for ``state``; return error text or None."""
+        with self._lock:
+            expectation = self._expected_issuers.get(state)
+        if expectation is None:
+            return None
+        expected_issuer, require_issuer = expectation
+        if require_issuer and not iss:
+            return "Missing OAuth callback 'iss' parameter."
+        if iss is not None:
+            from .oauth_discovery import validate_issuer_match
+
+            if not expected_issuer or not validate_issuer_match(expected_issuer, iss):
+                return "OAuth callback issuer mismatch."
+        return None
+
+    def receive_validation_error(self, state: str, message: str) -> None:
+        """Record a callback validation error (raises ``ValueError``) and wake any waiter."""
+        with self._lock:
+            self._validation_errors[state] = message
+            if state in self._events:
+                self._events[state].set()
+
+    def get_validation_error(self, state: str) -> Optional[str]:
+        """Return any recorded validation error for ``state``, else None."""
+        with self._lock:
+            return self._validation_errors.get(state)
+
+    def get_issuer(self, state: str) -> Optional[str]:
+        """Return any recorded ``iss`` parameter for ``state``, else None."""
+        with self._lock:
+            return self._issuers.get(state)
     
-    def receive_callback(self, state: str, code: str) -> bool:
+    def receive_callback(
+        self, state: str, code: str, iss: Optional[str] = None
+    ) -> bool:
         """
         Receive an OAuth callback with authorization code.
 
@@ -133,12 +181,14 @@ class OAuthCallbackHandler:
         Args:
             state: OAuth state parameter
             code: Authorization code from the OAuth provider
+            iss: Optional RFC 9207 issuer parameter from the callback query
 
         Returns:
             True if a flow is waiting for ``state``, else False.
         """
         with self._lock:
             self._callbacks[state] = code
+            self._issuers[state] = iss
             if state in self._events:
                 self._events[state].set()
                 return True
@@ -196,6 +246,9 @@ class OAuthCallbackHandler:
         """
         # Register before reading stored results so a callback can always wake us.
         event = self._register_waiter(state)
+        val_err = self.get_validation_error(state)
+        if val_err:
+            raise ValueError(val_err)
         err = self.get_error(state)
         if err:
             raise RuntimeError(f"OAuth authorization failed: {err}")
@@ -209,6 +262,9 @@ class OAuthCallbackHandler:
         if not event.wait(timeout=timeout):
             raise TimeoutError(f"OAuth callback not received within {timeout} seconds")
         
+        val_err = self.get_validation_error(state)
+        if val_err:
+            raise ValueError(val_err)
         err = self.get_error(state)
         if err:
             raise RuntimeError(f"OAuth authorization failed: {err}")
@@ -245,6 +301,9 @@ class OAuthCallbackHandler:
             ValueError: If state doesn't match
         """
         event = self._register_waiter(state)
+        val_err = self.get_validation_error(state)
+        if val_err:
+            raise ValueError(val_err)
         err = self.get_error(state)
         if err:
             raise RuntimeError(f"OAuth authorization failed: {err}")
@@ -268,6 +327,9 @@ class OAuthCallbackHandler:
             
             await asyncio.sleep(0.05)  # 50ms poll interval
         
+        val_err = self.get_validation_error(state)
+        if val_err:
+            raise ValueError(val_err)
         err = self.get_error(state)
         if err:
             raise RuntimeError(f"OAuth authorization failed: {err}")
@@ -290,11 +352,19 @@ class OAuthCallbackHandler:
         """
         with self._lock:
             self._callbacks.pop(state, None)
+            self._issuers.pop(state, None)
+            self._expected_issuers.pop(state, None)
             self._errors.pop(state, None)
+            self._validation_errors.pop(state, None)
             self._events.pop(state, None)
 
 
-def parse_manual_callback(raw: str, expected_state: Optional[str] = None) -> str:
+def parse_manual_callback(
+    raw: str,
+    expected_state: Optional[str] = None,
+    expected_issuer: Optional[str] = None,
+    require_issuer: bool = False,
+) -> str:
     """Extract an OAuth authorization code from a bare code or pasted callback URL.
 
     Supports both:
@@ -310,6 +380,7 @@ def parse_manual_callback(raw: str, expected_state: Optional[str] = None) -> str
     ):
         query = urlparse(value).query if "://" in value else value.split("?", 1)[-1]
         params = parse_qs(query)
+        raw_params = parse_qs(query, keep_blank_values=True)
         error = (params.get("error") or [""])[0].strip()
         if error:
             desc = (params.get("error_description") or [""])[0].strip()
@@ -318,11 +389,27 @@ def parse_manual_callback(raw: str, expected_state: Optional[str] = None) -> str
         state = (params.get("state") or [""])[0].strip()
         if state and expected_state is not None and not hmac.compare_digest(state, expected_state):
             raise ValueError("OAuth state mismatch.")
+        iss_vals = raw_params.get("iss")
+        if iss_vals is not None:
+            if len(iss_vals) > 1:
+                raise ValueError("Duplicate OAuth callback 'iss' parameter.")
+            iss = iss_vals[0].strip()
+            if expected_issuer is not None or require_issuer:
+                from .oauth_discovery import validate_issuer_match
+
+                if not expected_issuer or not validate_issuer_match(expected_issuer, iss):
+                    raise ValueError("OAuth callback issuer mismatch.")
+        elif require_issuer:
+            raise ValueError("Missing OAuth callback 'iss' parameter.")
         code = (params.get("code") or [""])[0].strip()
         if not code:
             raise ValueError("Callback URL does not contain an authorization code.")
         return code
 
+    if require_issuer:
+        raise ValueError(
+            "Missing OAuth callback 'iss' parameter; paste the full callback URL."
+        )
     return value
 
 

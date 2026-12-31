@@ -183,12 +183,25 @@ def _build_httpx_oauth(server_url: str, headers: Optional[Dict[str, str]] = None
     if not oauth_opt and not found:
         return None
     mcp_name = name or (found[0] if found else server_url)
+    expected_issuer = oauth_opt.get("issuer") if isinstance(oauth_opt, dict) else None
     if isinstance(oauth_opt, dict) and oauth_opt.get("client_id") and not ((storage.get_for_url(mcp_name, server_url) or {}).get("client_info") or {}).get("client_id"):
-        storage.set_client_info(mcp_name, {"client_id": oauth_opt["client_id"]}, server_url=server_url)
+        client_info = {"client_id": oauth_opt["client_id"]}
+        if oauth_opt.get("client_secret"):
+            client_info["client_secret"] = oauth_opt["client_secret"]
+        if expected_issuer:
+            client_info["issuer"] = expected_issuer
+        storage.set_client_info(mcp_name, client_info, server_url=server_url)
     import httpx
+    from .oauth_discovery import _same_origin
     from .oauth_provider import InteractiveAuthRequired, MCPOAuthProvider
 
-    provider = MCPOAuthProvider(mcp_name=mcp_name, server_url=server_url, storage=storage, open_browser=False)
+    provider = MCPOAuthProvider(
+        mcp_name=mcp_name,
+        server_url=server_url,
+        storage=storage,
+        open_browser=False,
+        expected_issuer=expected_issuer,
+    )
 
     class _MCPOAuthAuth(httpx.Auth):
         def __init__(self):
@@ -210,11 +223,12 @@ def _build_httpx_oauth(server_url: str, headers: Optional[Dict[str, str]] = None
             return provider.ensure_authenticated(www_authenticate=www_auth)
 
         async def async_auth_flow(self, request):
-            if not any(k.lower() == "authorization" for k in request.headers):
+            same_origin = _same_origin(str(request.url), server_url)
+            if same_origin and not any(k.lower() == "authorization" for k in request.headers):
                 if token := await asyncio.to_thread(provider.get_valid_token):
                     request.headers["Authorization"] = f"Bearer {token}"
             response = yield request
-            if response.status_code != 401:
+            if response.status_code != 401 or not same_origin:
                 return
             self._lock = self._lock or asyncio.Lock()
             async with self._lock:
