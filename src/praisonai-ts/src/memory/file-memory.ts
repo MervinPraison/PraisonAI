@@ -1,6 +1,7 @@
 /**
  * File-based Memory Storage
- * Persistent memory using JSONL files with lockfile support for concurrent access
+ * Persistent memory using JSONL files. One FileMemory does its writes one after
+ * the other. There is no lock between two of them, or two processes, on one file.
  */
 
 import { embedOnce, MemoryEntry, MemoryConfig, SearchResult, EmbeddingProvider } from './memory';
@@ -34,6 +35,12 @@ export class FileMemory {
   private writeQueue: Promise<void> = Promise.resolve();
   private appendNeedsSeparator: boolean = false;
   private folderMade: boolean = false;
+  /** Numbers add(), update(), clear() and fromJSON() in the order they were asked for. */
+  private asked = 0;
+  /** The number of the newest clear() or fromJSON() that was carried out. */
+  private replacedAt = 0;
+  /** The last update() of each entry whose embedding is being made or saved. */
+  private updating: Map<string, { turn: number; saved: Promise<unknown> }> = new Map();
 
   constructor(config: FileMemoryConfig) {
     this.filePath = config.filePath;
@@ -121,6 +128,7 @@ export class FileMemory {
     metadata?: Record<string, any>
   ): Promise<MemoryEntry> {
     await this.initialize();
+    const turn = ++this.asked;
 
     const id = this.generateId();
     const entry: FileMemoryEntry = {
@@ -134,25 +142,30 @@ export class FileMemory {
     const provider = this.embeddingProvider;
     if (provider) entry.embedding = await embedOnce(provider, (text) => provider.embed(text), content);
 
-    this.entries.set(id, entry);
-    const evicted = this.evictOldest();
-    try {
-      await this.appendEntries([entry, ...evicted.map(({ id }) => ({ id, deleted: true }) as FileMemoryEntry)]);
-    } catch (error) {
-      // Nothing was saved: drop the new entry and leave the evictions for the next add()
-      this.entries.delete(id);
-      for (const old of evicted) old.deleted = false;
-      throw error;
-    }
+    // Memory changes only after the write, so a failed one leaves both as they were.
+    return this.inTurn(async () => {
+      // A clear() or fromJSON() asked for later ran while this one was embedded
+      if (this.replacedAt > turn) return entry;
+      const active = [...this.activeEntries(), entry];
+      const evicted = active.slice(0, Math.max(0, Math.ceil(active.length - this.maxEntries)));
+      const saved = this.saveEvictions ? evicted.map(({ id }) => ({ id, deleted: true }) as FileMemoryEntry) : [];
+      await this.appendEntries([entry, ...saved]);
 
-    return entry;
+      this.entries.set(id, entry);
+      this.index.clear(); // indexSearch() builds it again, with this entry
+      for (const old of evicted) {
+        if (this.saveEvictions) old.deleted = true;
+        else this.entries.delete(old.id); // Only hidden: it stays in the file
+      }
+      return entry;
+    });
   }
 
   /**
    * Get a memory entry by ID
    */
   async get(id: string): Promise<MemoryEntry | undefined> {
-    await this.initialize();
+    await this.settled(id);
     const entry = this.entries.get(id);
     return entry && !entry.deleted ? entry : undefined;
   }
@@ -161,9 +174,8 @@ export class FileMemory {
    * Get all entries
    */
   async getAll(): Promise<MemoryEntry[]> {
-    await this.initialize();
-    return Array.from(this.entries.values())
-      .filter(e => !e.deleted)
+    await this.settled();
+    return this.activeEntries()
       .sort((a, b) => a.timestamp - b.timestamp);
   }
 
@@ -181,8 +193,8 @@ export class FileMemory {
    * embedding provider, by the words of the query without one.
    */
   async search(query: string, limit: number = 5): Promise<SearchResult[]> {
-    await this.initialize();
-    const active = () => Array.from(this.entries.values()).filter(e => !e.deleted);
+    await this.settled();
+    const active = () => this.activeEntries();
     this.finder ??= new (await import('../search/entries')).EntrySearch<FileMemoryEntry>({ embedder: this.embeddingProvider, newestFirst: true });
     const hits = await this.finder.search(active, query, limit);
     return hits.map(({ item, score }) => ({ entry: item, score }));
@@ -194,13 +206,15 @@ export class FileMemory {
   async delete(id: string): Promise<boolean> {
     await this.initialize();
 
-    const entry = this.entries.get(id);
-    if (!entry || entry.deleted) return false;
+    return this.inTurn(async () => {
+      const entry = this.entries.get(id);
+      if (!entry || entry.deleted) return false;
 
-    entry.deleted = true;
-    await this.appendEntries([{ id, deleted: true } as FileMemoryEntry]);
-
-    return true;
+      await this.appendEntries([{ id, deleted: true } as FileMemoryEntry]);
+      entry.deleted = true;
+      this.updating.delete(id); // An update() still being embedded changes nothing now
+      return true;
+    });
   }
 
   /**
@@ -208,11 +222,16 @@ export class FileMemory {
    */
   async clear(): Promise<void> {
     await this.initialize();
+    const turn = ++this.asked;
 
-    const fs = await import('fs/promises');
-    await this.makeFolder();
-    await fs.writeFile(this.filePath, '');
-    this.entries.clear();
+    await this.inTurn(async () => {
+      const fs = await import('fs/promises');
+      await this.makeFolder();
+      await fs.writeFile(this.filePath, '');
+      this.appendNeedsSeparator = false;
+      this.entries.clear();
+      this.replacedAll(turn);
+    });
   }
 
   /**
@@ -247,7 +266,7 @@ export class FileMemory {
    * Get memory size
    */
   get size(): number {
-    return Array.from(this.entries.values()).filter(e => !e.deleted).length;
+    return this.activeEntries().length;
   }
 
   /**
@@ -261,11 +280,17 @@ export class FileMemory {
    * Import memory from JSON
    */
   async fromJSON(entries: MemoryEntry[]): Promise<void> {
-    await this.clear();
-    for (const entry of entries) {
-      this.entries.set(entry.id, entry as FileMemoryEntry);
-    }
-    await this.writeCompactedFile(this.entries);
+    await this.initialize();
+    const turn = ++this.asked;
+    const imported = new Map(entries.map(entry => [entry.id, entry as FileMemoryEntry]));
+    await this.inTurn(async () => {
+      // One rename replaces the old file, so a failure leaves it as it was.
+      await this.makeFolder();
+      await this.writeCompactedFile(imported);
+      this.appendNeedsSeparator = false;
+      this.entries = imported;
+      this.replacedAll(turn);
+    });
   }
 
   /**
@@ -278,25 +303,50 @@ export class FileMemory {
       .join('\n');
   }
 
-  private async appendEntries(entries: FileMemoryEntry[]): Promise<void> {
-    // Entries can be hidden while they wait in the queue; that is not to be saved
-    const lines = entries.map(e => JSON.stringify(e) + '\n').join('');
-    await this.inTurn(async () => {
-      const fs = await import('fs/promises');
-      // A failed append may have left an unfinished JSONL line.
-      const separator = this.appendNeedsSeparator ? '\n' : '';
-      this.appendNeedsSeparator = true;
-      await this.makeFolder();
-      await fs.appendFile(this.filePath, separator + lines);
-      this.appendNeedsSeparator = false;
+  /** After clear() or fromJSON(): no read waits for an update() asked for before. */
+  private replacedAll(turn: number): void {
+    this.replacedAt = turn;
+    this.index.clear(); // It lists the entries that were there before
+    this.updating.forEach((pending, id) => {
+      if (pending.turn < turn) this.updating.delete(id);
     });
   }
 
-  /** Queue writes to ensure order. An error goes to its caller and does not block later writes. */
-  private async inTurn(work: () => Promise<void>): Promise<void> {
+  /** Only inside inTurn(). */
+  private async appendEntries(entries: FileMemoryEntry[]): Promise<void> {
+    const lines = entries.map(e => JSON.stringify(e) + '\n').join('');
+    const fs = await import('fs/promises');
+    // A failed append may have left an unfinished JSONL line.
+    const separator = this.appendNeedsSeparator ? '\n' : '';
+    this.appendNeedsSeparator = true;
+    await this.makeFolder();
+    await fs.appendFile(this.filePath, separator + lines);
+    this.appendNeedsSeparator = false;
+  }
+
+  /**
+   * Run one write after those asked for before it. An error goes to its caller
+   * and does not block later writes. A job must not call inTurn() or settled().
+   */
+  private async inTurn<T>(work: () => Promise<T>): Promise<T> {
     const write = this.writeQueue.then(work);
-    this.writeQueue = write.catch(() => {});
-    await write;
+    this.writeQueue = write.then(() => {}, () => {});
+    return write;
+  }
+
+  /**
+   * For reading: loaded, and with every write that has reached the queue. An
+   * add() or update() that is still being embedded has not, so that a slow
+   * request does not hold up reads; only a read of the entry `id` waits for it.
+   */
+  private async settled(id?: string): Promise<void> {
+    await this.initialize();
+    if (id !== undefined) await this.updating.get(id)?.saved.catch(() => {});
+    await this.writeQueue;
+  }
+
+  private activeEntries(): FileMemoryEntry[] {
+    return Array.from(this.entries.values()).filter(e => !e.deleted);
   }
 
   /** A path in a folder that is not there yet is fine, as for a database file. */
@@ -311,19 +361,6 @@ export class FileMemory {
     return `fmem_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
   }
 
-  /** Drop the oldest entries above the limit; returns those whose deletion is to be saved. */
-  private evictOldest(): FileMemoryEntry[] {
-    const active = Array.from(this.entries.values()).filter(e => !e.deleted);
-    const evicted = active.slice(0, Math.max(0, Math.ceil(active.length - this.maxEntries)));
-    if (this.saveEvictions) {
-      for (const entry of evicted) entry.deleted = true;
-      return evicted;
-    }
-    // Only hidden: a `deleted` flag would be saved by an update() that is still running
-    for (const { id } of evicted) this.entries.delete(id);
-    return [];
-  }
-
   // ============================================================================
   // VERSIONING SUPPORT (Phase 3.4)
   // ============================================================================
@@ -334,7 +371,7 @@ export class FileMemory {
    * Get version history for an entry
    */
   async getVersions(id: string): Promise<MemoryEntry[]> {
-    await this.initialize();
+    await this.settled(id);
     return this.versions.get(id) ?? [];
   }
 
@@ -344,28 +381,50 @@ export class FileMemory {
   async update(id: string, content: string, metadata?: Record<string, any>): Promise<MemoryEntry | null> {
     await this.initialize();
 
-    const existing = this.entries.get(id);
-    if (!existing || existing.deleted) return null;
+    const known = this.entries.get(id);
+    if (!known || known.deleted) return null;
+    const turn = ++this.asked;
+    const { replacedAt } = this;
+    const timestamp = Date.now();
 
-    // Save current version
-    if (!this.versions.has(id)) {
-      this.versions.set(id, []);
+    const save = (embedding?: number[]) => this.inTurn(async () => {
+      // Other writes came first. An entry that the default limit has hidden is
+      // still in the file and is changed there; one that is deleted stays deleted,
+      // and a clear() or fromJSON() asked for later is not written over.
+      if (this.replacedAt > turn) return null;
+      const existing = this.entries.get(id) ?? (replacedAt === this.replacedAt ? known : undefined);
+      if (!existing || existing.deleted) return null;
+
+      const changed: FileMemoryEntry = { ...existing, content, timestamp };
+      if (metadata) changed.metadata = { ...existing.metadata, ...metadata };
+      if (embedding) changed.embedding = embedding;
+      await this.appendEntries([changed]);
+
+      // Keep the version that was there before
+      if (!this.versions.has(id)) this.versions.set(id, []);
+      this.versions.get(id)!.push({ ...existing });
+      this.index.clear(); // It may hold the old words; indexSearch() builds it again
+      return Object.assign(existing, changed);
+    });
+
+    const provider = this.embeddingProvider;
+    if (!provider) return save();
+
+    // Embedded outside the queue, so that a slow request does not hold up other
+    // writes. Updates of one entry are still saved in the order they were asked for.
+    const embedding = (async () => provider.embed(content))();
+    embedding.catch(() => {}); // Reported below, also when an earlier update is still running
+    const earlier = this.updating.get(id)?.saved;
+    const saved = (async () => {
+      await earlier?.catch(() => {});
+      return save(await embedding);
+    })();
+    this.updating.set(id, { turn, saved });
+    try {
+      return await saved;
+    } finally {
+      if (this.updating.get(id)?.saved === saved) this.updating.delete(id);
     }
-    this.versions.get(id)!.push({ ...existing });
-
-    // Update entry
-    existing.content = content;
-    existing.timestamp = Date.now();
-    if (metadata) {
-      existing.metadata = { ...existing.metadata, ...metadata };
-    }
-
-    if (this.embeddingProvider) {
-      existing.embedding = await this.embeddingProvider.embed(content);
-    }
-
-    await this.appendEntries([existing]);
-    return existing;
   }
 
   /**
@@ -393,9 +452,9 @@ export class FileMemory {
     metadata?: Record<string, any>;
     limit?: number;
   }): Promise<MemoryEntry[]> {
-    await this.initialize();
+    await this.settled();
 
-    let results = Array.from(this.entries.values()).filter(e => !e.deleted);
+    let results = this.activeEntries();
 
     if (options.role) {
       results = results.filter(e => e.role === options.role);
@@ -432,7 +491,7 @@ export class FileMemory {
    * Full-text search with ranking
    */
   async searchText(query: string, options?: { limit?: number; fuzzy?: boolean }): Promise<SearchResult[]> {
-    await this.initialize();
+    await this.settled();
 
     const limit = options?.limit ?? 10;
     const queryLower = query.toLowerCase();
@@ -477,7 +536,7 @@ export class FileMemory {
    * Build search index
    */
   async buildIndex(): Promise<void> {
-    await this.initialize();
+    await this.settled();
     this.index.clear();
 
     for (const entry of this.entries.values()) {
@@ -503,7 +562,7 @@ export class FileMemory {
    * Search using index
    */
   async indexSearch(query: string, limit: number = 10): Promise<MemoryEntry[]> {
-    await this.initialize();
+    await this.settled();
 
     if (this.index.size === 0) {
       await this.buildIndex();
