@@ -1429,7 +1429,7 @@ wheels = [
 
 [[package]]
 name = "praisonai-bot"
-version = "0.3.16"
+version = "0.3.17"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -1519,7 +1519,7 @@ provides-extras = ["gateway", "bot", "bot-whatsapp-web", "all"]
 
 [[package]]
 name = "praisonaiagents"
-version = "1.13.0"
+version = "1.14.0"
 source = { directory = "../praisonai-agents" }
 dependencies = [
     { name = "aiohttp" },
@@ -1556,7 +1556,7 @@ requires-dist = [
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.20.0,<2" },
     { name = "mcp", marker = "extra == 'parallel-search'", specifier = ">=1.30.0,<2" },
     { name = "mem0ai", marker = "extra == 'knowledge'", specifier = ">=0.1.0" },
-    { name = "mem0ai", extras = ["graph"], marker = "extra == 'graph'", specifier = ">=0.1.0" },
+    { name = "mem0ai", extras = ["graph"], marker = "extra == 'graph'", specifier = ">=0.1.0,<2" },
     { name = "motor", marker = "extra == 'mongodb'", specifier = ">=3.4.0" },
     { name = "openai", specifier = ">=1.68.2" },
     { name = "pandas", marker = "extra == 'knowledge'", specifier = ">=2.2" },
