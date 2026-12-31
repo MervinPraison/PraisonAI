@@ -71,3 +71,16 @@ def test_goal_judge_replies_spend_the_budget(stub, verdict, outcome):  # noqa: F
         assert result.success and result.completion_reason == "goal_met"
     else:
         assert not result.success and "budget" in result.error
+
+
+def test_wrap_model_call_cannot_repeat_goal_judge_after_budget_is_spent(stub, verdict):  # noqa: F811
+    @wrap_model_call
+    def ask_twice(request, call_next):
+        call_next(request)
+        return call_next(request)
+
+    budget = _cost("openai/gpt-4o") / 2
+    agent = _judged(stub, hooks=[ask_twice], execution=ExecutionConfig(max_budget=budget))
+    outcome, _ = agent._goal_gate("working")
+    _assert_counted(agent, 1)  # second paid request refused once budget is spent
+    assert outcome == "continue"

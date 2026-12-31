@@ -382,7 +382,7 @@ class SteeringMixin:
         """Whether a note has high priority or above."""
         return cls._priority_value(note) >= SteeringPriority.HIGH.value
 
-    def _drain_steering_messages(self) -> List[str]:
+    def _drain_steering_messages(self, *, _raw: Optional[List[Any]] = None) -> List[str]:
         """
         Drain all pending steering messages for mid-run injection.
 
@@ -405,6 +405,8 @@ class SteeringMixin:
                 msg = steering._message_queue.dequeue(timeout=0)
                 if msg is None:
                     break
+                if _raw is not None:
+                    _raw.append(msg)
                 content = getattr(msg, "content", None)
                 if content is None:
                     # Non-SteeringMessage payload - inject raw content as-is.
@@ -418,3 +420,16 @@ class SteeringMixin:
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(f"Draining steering messages failed: {e}")
         return notes
+
+    def _requeue_steering_messages(self, raw_messages: List[Any]) -> None:
+        """Restore drained raw steering items when a pre-call gate refuses the turn."""
+        steering = getattr(self, "_message_steering", None)
+        if steering is None or not raw_messages:
+            return
+        for msg in raw_messages:
+            content = getattr(msg, "content", None)
+            if content is None:
+                if msg:
+                    steering.queue_message(str(msg))
+            elif content:
+                steering.queue_message(content, self._priority_value(msg))

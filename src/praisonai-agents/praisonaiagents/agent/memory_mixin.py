@@ -957,10 +957,11 @@ class MemoryMixin:
         if self._db is None and not self._is_ephemeral():
             return self._store_messages(messages)
         for message in messages:
-            self._persist_message(
+            if not self._persist_message(
                 message["role"], message.get("content") or "",
                 tool_calls=message.get("tool_calls"), tool_call_id=message.get("tool_call_id"),
-            )
+            ) and "_staged_at" in message:
+                return False
 
     def _store_messages(self, messages):
         """Add messages and the run stats to the session store; True if they were written."""
@@ -1047,12 +1048,12 @@ class MemoryMixin:
                 callback, fields = self._async_db_message_hook(role, tool_calls, tool_call_id)
                 if callback is not None:
                     await callback(self._session_id, content, **fields)
-                    return
+                    return True
             except Exception as exc:
                 logger.warning(f"Failed to persist message to DB: {exc}")
-                return
+                return False
 
-        await asyncio.to_thread(
+        return await asyncio.to_thread(
             self._persist_message, role, content, tool_calls, tool_call_id
         )
 
@@ -1538,7 +1539,7 @@ class MemoryMixin:
                 with self._history_lock:
                     last_saved = getattr(self, "_auto_save_last_index", 0)
                     history = list(self.chat_history)
-                    live = _live_turn_message_ids() if self._session_store is not None and self._db is None else set()
+                    live = _live_turn_message_ids() if self._session_store is not None or self._db is not None else set()
                     # Deferred results that the position counts but no save has written.
                     late = {id(m) for m in getattr(self, "_late_results", ())}
                     written_late = set()
