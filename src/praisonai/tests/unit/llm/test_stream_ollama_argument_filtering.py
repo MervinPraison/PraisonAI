@@ -53,7 +53,7 @@ def test_filter_runs_before_dispatch_in_the_stream_path():
     """Pre-dispatch placement is what makes this streaming-safe."""
     src = _source("get_response_stream")
     first_filter = src.index("_validate_and_filter_ollama_arguments")
-    first_exec = src.index("execute_tool_fn(function_name, arguments)")
+    first_exec = src.index("executor.execute_batch(")
     assert first_filter < first_exec
 
 

@@ -1162,7 +1162,8 @@ def resolve_agent_llm_init_params(
         config = _from_dict(config)
         return config.get('model', default_model()), config
     from ..llm.model_providers import own_provider_model_name
-    llm = own_provider_model_name(llm)
+    if not auth:  # a subscription sign-in names its provider itself; keep the name as given
+        llm = own_provider_model_name(llm)
     if isinstance(llm, str) and "/" in llm:
         return llm, provider_llm_params(llm, api_key, auth, options)
     return None
