@@ -5137,6 +5137,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 replaced = _put_deferred_result(self.chat_history, message, note)
             if replaced:  # the turn may be in the session file already, with its note
                 self._store_deferred_result(message, note)
+            else:
+                logging.debug("No note left for the deferred result of call %s", message["tool_call_id"])
             return
         with self._history_lock:
             self._append_to_chat_history(call, message)

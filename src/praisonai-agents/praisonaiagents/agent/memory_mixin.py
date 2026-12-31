@@ -126,6 +126,8 @@ def _complete_exchanges(history: list) -> list:
 from ._lazy_display import _get_console, _get_live, _get_display_functions
 from .message_steering import without_events
 
+from ..llm._helpers import _put_deferred_result
+
 logger = get_logger(__name__)
 
 
@@ -545,7 +547,8 @@ class MemoryMixin:
                 if not all(blocks):
                     return
                 if call is None:
-                    self._append_deferred_tool_message(message, note)
+                    # Not through _append_deferred_tool_message: it also writes the session file.
+                    _put_deferred_result(self.chat_history, message, note)
                 else:  # owned by no turn, so the end of the block removes it
                     self.chat_history.extend((call, message))
 
@@ -1110,7 +1113,10 @@ class MemoryMixin:
                     if content and saved is not False and self.auto_save and self.auto_save == session_id:
                         with self._history_lock:
                             # Late results of deferred tools are only in chat_history so far.
-                            late, self._late_results = list(getattr(self, "_late_results", ())), []
+                            # A clear or a rollback since then took some out again.
+                            present = {id(m) for m in self.chat_history}
+                            late = [m for m in getattr(self, "_late_results", ()) if id(m) in present]
+                            self._late_results = []
                             self._auto_save_last_index = len(self.chat_history) - len(late)
                         if late:
                             self._store_messages(late)

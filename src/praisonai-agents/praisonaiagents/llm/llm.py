@@ -3561,7 +3561,8 @@ Respond with ONLY a valid JSON tool call in this format:
             resolver = get_deferred_resolver()
             tool_call_id = tool_result.tool_call_id
             function_name = tool_result.function_name
-            arguments = tool_result.arguments
+            # As registered: the tool may still change the dictionary it was given.
+            arguments = json.dumps(tool_result.arguments, default=str)
             history_append = getattr(self, "_agent_history_append", None)
             staged = _deferred_history_sink.get()
             if staged is not None and staged[0] is self:
@@ -3583,7 +3584,7 @@ Respond with ONLY a valid JSON tool call in this format:
                     # The stored turn leaves out a call that has no result yet: hand it over too.
                     history_append(message, deferred.note, {"role": "assistant", "content": "", "tool_calls": [{
                         "id": tool_call_id, "type": "function", "function": {
-                            "name": function_name, "arguments": json.dumps(arguments, default=str)}}]})
+                            "name": function_name, "arguments": arguments}}]})
 
             # Atomic: only register when not already pending, so a gateway that
             # registered its own resolver for this handle first is never

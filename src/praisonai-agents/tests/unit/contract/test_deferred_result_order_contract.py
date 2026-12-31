@@ -255,3 +255,30 @@ def test_an_ephemeral_turn_leaves_no_deferred_result(stub, mode, route, when):  
     if when == "after_the_block":
         assert get_deferred_resolver().resolve(handle, "ready")
     assert json.dumps(agent.chat_history) == before
+
+
+@pytest.mark.parametrize("route", [r for r in ROUTES if r != "openai_client"])
+def test_a_result_cleared_from_the_history_is_not_saved_later(stub, route):  # noqa: F811
+    from praisonaiagents.session import get_default_session_store
+
+    handle = session = f"cleared-{route}"
+    agent = _deferring_agent(route, stub, handle, memory=MemoryConfig(session_id=session, auto_save=session))
+    assert agent.start("first question") == "hello"
+    assert get_deferred_resolver().resolve(handle, "ready")
+    agent.clear_history()
+    STATE["tool_rounds"] = 0
+    assert "".join(agent.iter_stream("second question")) == "hello"
+    assert RESULT not in str(get_default_session_store().get_chat_history(session))
+
+
+def test_an_ephemeral_result_stays_out_of_the_session_file(stub):  # noqa: F811
+    from praisonaiagents.session import get_default_session_store
+
+    handle = session = "ephemeral-file"
+    agent = _deferring_agent("openai_client", stub, handle,
+                             memory=MemoryConfig(session_id=session, auto_save=session))
+    get_default_session_store().add_message(session, "tool", "started", tool_call_id="call_1")
+    with agent.ephemeral():
+        assert agent.chat("go") == "hello"
+        assert get_deferred_resolver().resolve(handle, "ready")
+    assert RESULT not in str(get_default_session_store().get_chat_history(session))
