@@ -48,6 +48,21 @@ def _publish_ui_on(compose_file: Path, host: str, port: int) -> bool:
 _ENV_HEADING = "# Langfuse Initial User Configuration"
 
 
+def _env_entries(text: str) -> list:
+    """The entries of a ``.env`` file; a quoted value may go over several lines."""
+    entries, quote = [], None
+    for line in text.splitlines():
+        if quote:
+            entries[-1] += "\n" + line
+        else:
+            entries.append(line)
+            value = "" if line.lstrip().startswith("#") else line.partition("=")[2].lstrip()
+            quote, line = (value[0], value[1:]) if value[:1] in ("'", '"') else (None, "")
+        if quote and quote in line:
+            quote = None
+    return entries
+
+
 def _write_private(path: Path, content: str) -> None:
     """Write a file that holds credentials: only the user may read it."""
     with open(path, "w", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
@@ -203,7 +218,7 @@ def _start_server(port: int, host: str, detach: bool, data_dir: Optional[str],
     
     # Read existing .env if present
     if env_file.exists():
-        for line in env_file.read_text().strip().split('\n'):
+        for line in _env_entries(env_file.read_text()):
             if '=' in line and not line.startswith('#'):
                 key, value = line.split('=', 1)
                 env_vars[key.strip()] = value.strip()
@@ -239,7 +254,7 @@ def _start_server(port: int, host: str, detach: bool, data_dir: Optional[str],
     values["LANGFUSE_INIT_USER_PASSWORD"] = default_password
     
     # Write .env file
-    old_lines = env_file.read_text().splitlines() if env_file.exists() else []
+    old_lines = _env_entries(env_file.read_text()) if env_file.exists() else []
     lines = [line for line in old_lines
              if line.split("=", 1)[0].strip() not in values and line != _ENV_HEADING]
     lines += [_ENV_HEADING] + [f"{key}={value}" for key, value in values.items()]

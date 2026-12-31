@@ -981,6 +981,8 @@ class ChatMixin:
         ``run_autonomous`` timeout become the token's deadline.
         """
         limit = getattr(self, "max_execution_time", None)
+        begin_turn = None if explicit else getattr(source, "_begin_turn", None)
+        turn_id = begin_turn() if callable(begin_turn) else None  # from here a stop reaches the turn
         cancelled = getattr(source, "is_set", None)
         if limit and getattr(self, "_using_custom_llm", False) and not (cancelled and cancelled()):
             # Loading LiteLLM takes seconds the first time: it is not the turn's time.
@@ -994,10 +996,7 @@ class ChatMixin:
             if deadline is None and not _run_stops.get():
                 return None
             return _TurnCancelToken(None, deadline=deadline)
-        begin_turn = getattr(source, "_begin_turn", None)
-        if explicit or not callable(begin_turn):
-            return _TurnCancelToken(source, deadline=deadline)
-        return _TurnCancelToken(source, turn_id=begin_turn(), deadline=deadline)
+        return _TurnCancelToken(source, turn_id=turn_id, deadline=deadline)
 
     @contextlib.contextmanager
     def _backend_turn(self, cancel_token):

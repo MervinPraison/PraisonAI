@@ -602,6 +602,16 @@ def test_options_before_start_are_kept(start, args, port):
     assert ports[1] == f"127.0.0.1:{port}:3000"
 
 
+def test_a_value_over_several_lines_stays_whole(start):
+    env = start.repo / ".env"
+    env.write_text("LANGFUSE_INIT_ORG_NAME='Acme\nCorporation'\nSALT=abc\n")
+    for _ in range(2):
+        assert start()[0].exit_code == 0
+    text = env.read_text()
+    assert "LANGFUSE_INIT_ORG_NAME='Acme\nCorporation'\n" in text and "SALT=abc\n" in text
+    assert text.count("Corporation") == 1
+
+
 def test_a_later_start_changes_address_and_port(start):
     for args, mapping in [(["--port", "8080"], "127.0.0.1:8080:3000"),
                           (["--port", "8081", "--host", "::1"], "[::1]:8081:3000"),

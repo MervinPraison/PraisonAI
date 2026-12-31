@@ -358,6 +358,11 @@ class _TransientToolError(dict):
         self.kind = kind
 
 
+class _AskedRetryError(dict):
+    """The error of a ``ToolExecutionError`` whose author asked for a retry: it gets
+    one whatever ``retry_on`` names."""
+
+
 def _raised_error(exc):
     """The error dict for a tool body that raised ``exc``, named by its type if it has no message."""
     message = str(exc)
@@ -372,6 +377,8 @@ def _raised_error(exc):
         error["policy_denied"] = True
     if isinstance(exc, ToolExecutionError) and error["_praison_retryable"] is False:
         return _FinalToolError(error)
+    if isinstance(exc, ToolExecutionError) and not exc._from_agent and exc._asked_for_retry and exc.is_retryable:
+        return _AskedRetryError(error)
     if error["_praison_retryable"] is True:
         names = [c.__name__ for c in type(exc).__mro__]
         if isinstance(exc, TimeoutError) or any("Timeout" in name for name in names):
@@ -2625,7 +2632,8 @@ class ToolExecutionMixin:
                                 (result.get("_outer_timeout")
                                     and self._is_tool_idempotent(function_name))
                                 or (result.get("_praison_retryable") is True
-                                    and error_type not in inner_policy.retry_on | _RETRY_ON_KINDS
+                                    and error_type not in inner_policy.retry_on | (
+                                        frozenset() if isinstance(result, _AskedRetryError) else _RETRY_ON_KINDS)
                                     # nor for a timeout or connection failure that
                                     # retry_on does not name, whatever its text says
                                     and getattr(result, "kind", None) in (None, *inner_policy.retry_on)

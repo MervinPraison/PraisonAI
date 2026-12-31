@@ -4,6 +4,7 @@ import asyncio
 import pytest
 
 from praisonaiagents import Agent, ToolConfig
+from praisonaiagents.errors import ToolExecutionError
 from praisonaiagents.tools.retry import RetryPolicy
 
 
@@ -32,3 +33,9 @@ def _runs(retry_on, error, use_async):
 ])
 def test_retry_on_decides_whether_a_raised_error_is_repeated(retry_on, runs, error, use_async):
     assert _runs(retry_on, error, use_async) == runs
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("message", ["timeout", "busy"])
+def test_an_author_who_asks_for_a_retry_gets_it(message, use_async):
+    assert _runs(set(), ToolExecutionError(message, is_retryable=True), use_async) == 3

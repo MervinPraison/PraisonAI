@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .tool_execution import _RETRY_ON_KINDS, _answer_scope, approver_edits_scope
+from .tool_execution import _RETRY_ON_KINDS, _answer_scope, _AskedRetryError, approver_edits_scope
 from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn, serial_stream_turn
 from ..utils.turn_limit import acall as arun_limited, call as run_limited, tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
@@ -2397,7 +2397,7 @@ Write the complete compiled report:"""
                     # never steer our retry loop.
                     if (not retry_policy.should_retry(error_type, attempt)
                             and (result.get("_praison_retryable") is not True
-                                 or error_type in _RETRY_ON_KINDS
+                                 or (error_type in _RETRY_ON_KINDS and not isinstance(result, _AskedRetryError))
                                  or getattr(result, "kind", None) not in (None, *retry_policy.retry_on))):
                         return await _finish(result)
                     

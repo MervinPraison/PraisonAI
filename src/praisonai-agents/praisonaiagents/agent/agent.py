@@ -161,8 +161,13 @@ def _run_histories(find_agents, runs, fresh=True):
                 added, known = [], []
             else:  # given to a task during the run: what it already had stays
                 continue
-            known = {id(message) for message in known}
-            runs[key] = (agent, added + [m for m in agent.chat_history if id(m) not in known])
+            history, known_ids = agent.chat_history, {id(message) for message in known}
+            # What compaction wrote in place of older messages stands before the last
+            # of them that is still there. Only what follows that one is the run's own.
+            start = max((i + 1 for i, m in enumerate(history) if id(m) in known_ids), default=0)
+            if known and not start:
+                start = len(history)
+            runs[key] = (agent, added + [m for m in history[start:] if id(m) not in known_ids])
 
 
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)

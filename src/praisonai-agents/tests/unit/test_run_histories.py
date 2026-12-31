@@ -7,6 +7,12 @@ from praisonaiagents.config.feature_configs import GuardrailConfig
 from praisonaiagents.guardrails.llm_guardrail import LLMGuardrail
 
 
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 def _say(agent, *texts):
     for text in texts:
         agent.chat_history.append({"role": "user", "content": text})
@@ -46,6 +52,16 @@ def test_a_resumed_run_keeps_and_later_removes_the_messages():
     assert _texts(agent) == ["run 1", "resumed"]
     _run([agent], runs, "run 2")
     assert _texts(agent) == ["run 2"]
+
+
+def test_what_compaction_wrote_for_an_older_chat_stays():
+    agent, runs = Agent(instructions="x", output="silent"), {}
+    _say(agent, "own one", "own two")
+    with _run_histories(lambda: [agent], runs):
+        agent.chat_history = [{"role": "user", "content": "summary"}, agent.chat_history[1]]
+        _say(agent, "run 1")
+    _run([agent], runs, "run 2")
+    assert _texts(agent) == ["summary", "own two", "run 2"]
 
 
 @pytest.mark.parametrize("made_by_team, left", [(False, ["own chat", "run 2"]), (True, ["run 2"])])
