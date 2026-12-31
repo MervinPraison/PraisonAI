@@ -821,6 +821,9 @@ class TestTrustedProxySchemaAndDoctor:
 class _Socket:
     code = None
 
+    def __init__(self, peer_host=None):
+        self.client = SimpleNamespace(host=peer_host) if peer_host else None
+
     async def send_json(self, data):
         pass
 
@@ -851,12 +854,14 @@ async def _gateway_from(monkeypatch, tmp_path, config=None, **gateway):
     return gw, file
 
 
-def _connect(gw, client_id, identity=None):
-    gw._clients[client_id] = socket = _Socket()
+def _connect(gw, client_id, identity=None, peer_host=None):
+    gw._clients[client_id] = socket = _Socket(peer_host=peer_host)
     gw._client_scopes[client_id] = ["admin"]
     if identity:
         gw._client_principals[client_id] = f"operator:{identity}"
         gw._client_proxy_identities[client_id] = identity
+        if peer_host and hasattr(gw, "_client_proxy_peers"):
+            gw._client_proxy_peers[client_id] = peer_host
     return socket
 
 
@@ -902,6 +907,132 @@ class TestProxySignInFollowsTheConfig:
         await gw.reload_config(str(file))
         assert gw._loaded_config["gateway"]["max_connections"] == 7
         assert gw.config.trusted_proxy_auth.authenticate("alice") is not None
+
+    @pytest.mark.asyncio
+    async def test_python_policy_shrink_trusted_proxies_disconnects_only_removed_peers(
+        self, monkeypatch, tmp_path
+    ):
+        config = GatewayConfig(
+            host="127.0.0.1",
+            port=8765,
+            trusted_proxies=["10.0.0.1", "10.0.0.2"],
+            trusted_proxy_auth=TrustedProxyAuthConfig(scopes_by_user={"alice": ["admin"]}),
+        )
+        gw, file = await _gateway_from(
+            monkeypatch, tmp_path, config, trusted_proxies=["10.0.0.1", "10.0.0.2"]
+        )
+        await gw.start_with_config(str(file))
+        kept = _connect(gw, "kept", "alice", peer_host="10.0.0.1")
+        dropped = _connect(gw, "dropped", "alice", peer_host="10.0.0.2")
+
+        file.write_text(_proxy_yaml(trusted_proxies=["10.0.0.1"]), encoding="utf-8")
+        await gw.reload_config(str(file))
+
+        assert gw.config.trusted_proxies == ["10.0.0.1"]
+        assert gw.config.trusted_proxy_auth.authenticate("alice") is not None
+        assert dropped.code is not None
+        assert kept.code is None
+        assert "dropped" not in gw._clients
+        assert "dropped" not in gw._client_proxy_identities
+        assert "kept" in gw._clients
+
+    @pytest.mark.asyncio
+    async def test_python_policy_removing_trusted_proxies_key_disconnects_open_clients(
+        self, monkeypatch, tmp_path
+    ):
+        config = GatewayConfig(
+            host="127.0.0.1",
+            port=8765,
+            trusted_proxies=["10.0.0.1"],
+            trusted_proxy_auth=TrustedProxyAuthConfig(scopes_by_user={"alice": ["admin"]}),
+        )
+        gw, file = await _gateway_from(
+            monkeypatch, tmp_path, config, trusted_proxies=["10.0.0.1"]
+        )
+        await gw.start_with_config(str(file))
+        alice = _connect(gw, "a", "alice", peer_host="10.0.0.1")
+
+        file.write_text(_proxy_yaml(max_connections=9), encoding="utf-8")
+        await gw.reload_config(str(file))
+
+        assert gw.config.trusted_proxies == []
+        assert alice.code is not None
+        assert "a" not in gw._clients
+
+    @pytest.mark.asyncio
+    async def test_cidr_shrink_disconnects_peers_outside_new_range(
+        self, monkeypatch, tmp_path
+    ):
+        gw, file = await _gateway_from(
+            monkeypatch, tmp_path, trusted_proxies=["10.0.0.0/24"], auth=ALICE
+        )
+        await gw.start_with_config(str(file))
+        kept = _connect(gw, "kept", "alice", peer_host="10.0.0.1")
+        dropped = _connect(gw, "dropped", "alice", peer_host="10.0.0.5")
+
+        file.write_text(
+            _proxy_yaml(trusted_proxies=["10.0.0.1"], auth=ALICE), encoding="utf-8"
+        )
+        await gw.reload_config(str(file))
+
+        assert dropped.code is not None
+        assert kept.code is None
+
+    @pytest.mark.asyncio
+    async def test_ws_handshake_records_peer_ip_and_disconnects_on_proxy_shrink(
+        self, monkeypatch, tmp_path
+    ):
+        from starlette.testclient import TestClient
+        from starlette.websockets import WebSocketDisconnect
+        from praisonai_bot.gateway.server import CREDENTIALS_ROTATED_CLOSE_CODE
+
+        app, gw = await _build_trusted_proxy_app(
+            monkeypatch, tmp_path, trusted_proxies=("10.0.0.1", "10.0.0.2")
+        )
+        monkeypatch.setattr(gw, "_create_agents_from_config", lambda *a, **k: None)
+        monkeypatch.setattr(gw, "start_channels", AsyncMock())
+        monkeypatch.setattr(gw, "stop_channels", AsyncMock())
+        gw._channel_bots["local"] = object()
+
+        cfg_file = tmp_path / "gateway.yaml"
+        cfg_file.write_text(_proxy_yaml(trusted_proxies=["10.0.0.1"]), encoding="utf-8")
+
+        headers = {"Origin": "https://gw.example.com", "X-Operator-Id": "alice@example.com"}
+        with TestClient(_PeerInjectMiddleware(app, "10.0.0.2")) as client:
+            with client.websocket_connect("/ws", headers=headers) as ws:
+                assert len(gw._client_proxy_identities) == 1
+                cid = next(iter(gw._client_proxy_identities))
+                assert gw._client_proxy_peers.get(cid) == "10.0.0.2"
+                client.portal.call(gw.reload_config, str(cfg_file))
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    ws.receive_json()
+        assert closed.value.code == CREDENTIALS_ROTATED_CLOSE_CODE
+        assert gw.config.trusted_proxies == ["10.0.0.1"]
+        assert not gw._clients
+        assert not gw._client_proxy_peers
+
+    @pytest.mark.asyncio
+    async def test_cli_trusted_proxy_override_ignores_yaml_shrink(
+        self, monkeypatch, tmp_path
+    ):
+        config = GatewayConfig(
+            host="127.0.0.1",
+            port=8765,
+            trusted_proxies=["10.0.0.1", "10.0.0.2"],
+            trusted_proxy_auth=TrustedProxyAuthConfig(scopes_by_user={"alice": ["admin"]}),
+        )
+        gw, file = await _gateway_from(
+            monkeypatch, tmp_path, config, trusted_proxies=["10.0.0.1", "10.0.0.2"]
+        )
+        gw._trusted_proxies_override = ["10.0.0.1", "10.0.0.2"]
+        await gw.start_with_config(str(file))
+        sock = _connect(gw, "a", "alice", peer_host="10.0.0.2")
+
+        file.write_text(_proxy_yaml(trusted_proxies=["10.0.0.1"]), encoding="utf-8")
+        await gw.reload_config(str(file))
+
+        assert sock.code is None
+        assert gw.config.trusted_proxies == ["10.0.0.1", "10.0.0.2"]
 
     @pytest.mark.asyncio
     async def test_the_first_reload_adopts_the_policy(self, monkeypatch, tmp_path):
