@@ -277,6 +277,23 @@ def create_dakera_memory_adapter(**kwargs) -> MemoryProtocol:
     return DakeraMemoryAdapter(dakera_config=kwargs)
 
 
+def _refuse_unused_project(client, **settings) -> None:
+    """Refuse an organisation or project that this mem0 client cannot take.
+
+    mem0 2.x takes both from the API key. Dropping them silently could send the
+    memories to another project.
+    """
+    accepted = inspect.signature(client.__init__).parameters
+    if any(p.kind is p.VAR_KEYWORD for p in accepted.values()):
+        return
+    refused = [name for name, value in settings.items() if value and name not in accepted]
+    if refused:
+        raise ValueError(
+            f"This version of mem0ai does not accept {' and '.join(refused)}: it takes the "
+            "project from the API key. Remove the setting and use the API key of that project."
+        )
+
+
 class Mem0MemoryAdapter:
     """
     Memory adapter that wraps mem0.Memory to implement MemoryProtocol.
@@ -311,6 +328,7 @@ class Mem0MemoryAdapter:
             self.graph_enabled = True
         else:
             # Use traditional MemoryClient
+            _refuse_unused_project(mem0.MemoryClient, org_id=org_id, project_id=proj_id)
             if org_id and proj_id:
                 self.mem0_client = mem0.MemoryClient(api_key=api_key, org_id=org_id, project_id=proj_id)
             else:
