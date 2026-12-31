@@ -356,20 +356,24 @@ def test_flag_alone_loads_the_builtin_transport(default_slot):
 
 
 def test_flag_off_loads_nothing(default_slot, monkeypatch):
-    monkeypatch.delenv("PRAISONAI_NATIVE")
+    monkeypatch.setenv("PRAISONAI_NATIVE", "0")
     assert _fast_client.get_llm_transport() is None
     assert _fast_client._transport is _fast_client._DEFAULT
 
 
-def test_missing_aiohttp_warns_once_and_uses_the_sdk(default_slot, monkeypatch, caplog):
+@pytest.mark.parametrize("asked", [True, False])
+def test_missing_aiohttp_uses_the_sdk_and_warns_only_who_asked(default_slot, monkeypatch, caplog, asked):
     import importlib.util
+    if not asked:
+        monkeypatch.delenv("PRAISONAI_NATIVE")
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "aiohttp" else real(name, *a))
     with caplog.at_level(logging.WARNING, logger=_fast_client.logger.name):
         assert _fast_client.get_llm_transport() is None
         assert _fast_client.get_llm_transport() is None
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1 and "aiohttp" in warnings[0].getMessage()
+    assert len(warnings) == asked
+    assert all("aiohttp" in w.getMessage() for w in warnings)
     from praisonaiagents.llm.openai_client import OpenAIClient
     import openai
     assert isinstance(OpenAIClient(api_key="k", base_url="http://127.0.0.1:9/v1").sync_client, openai.OpenAI)

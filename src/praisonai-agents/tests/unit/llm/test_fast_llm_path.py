@@ -49,9 +49,9 @@ def transport(request, monkeypatch, tmp_path):
 
 def _set_mode(monkeypatch, fast):
     if fast:
-        monkeypatch.setenv("PRAISONAI_NATIVE", "1")
+        monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)  # the default
     else:
-        monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)
+        monkeypatch.setenv("PRAISONAI_NATIVE", "0")
 
 
 def _both(monkeypatch, transport, script, run):
@@ -95,6 +95,19 @@ def test_flag_off_or_no_transport_builds_the_real_sdk_client(monkeypatch, transp
     assert isinstance(OpenAIClient(base_url="http://127.0.0.1:9/v1").sync_client, openai.OpenAI)
     monkeypatch.setattr(_fast_client, "_transport", transport)
     assert isinstance(OpenAIClient(base_url="http://127.0.0.1:9/v1").sync_client, _fast_client.FastOpenAIClient)
+
+
+@pytest.mark.parametrize("value, fast", [(None, True), ("", True), ("1", True), ("on", True),
+                                         ("0", False), ("false", False), ("off", False), ("maybe", False)])
+def test_the_fast_path_is_the_default_and_can_be_turned_off(monkeypatch, transport, value, fast):
+    import openai
+    if value is None:
+        monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)
+    else:
+        monkeypatch.setenv("PRAISONAI_NATIVE", value)
+    client = OpenAIClient(base_url="http://127.0.0.1:9/v1")
+    assert isinstance(client.sync_client, _fast_client.FastOpenAIClient if fast else openai.OpenAI)
+    assert isinstance(client.async_client, _fast_client.AsyncFastOpenAIClient if fast else openai.AsyncOpenAI)
 
 
 def test_replaced_sdk_classes_keep_the_sdk_route(monkeypatch, transport):
@@ -731,6 +744,51 @@ def test_assigned_client_options_reach_both_routes(monkeypatch, transport):
     assert (fast.api_key, fast.timeout, fast.max_retries) == ("sk-new", 7, 0)
     fast.api_key = "sk-newer"  # the SDK client exists now: both see it
     assert fast._sdk_client.api_key == "sk-newer"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_organization_and_project_stay_with_the_client(monkeypatch, transport, is_async):
+    _set_mode(monkeypatch, True)
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-original")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "project-original")
+    server = ScriptedServer([(200, {}, completion())])
+
+    async def run():
+        owner = OpenAIClient(base_url=server.url, max_retries=0)
+        client = owner.async_client if is_async else owner.sync_client
+        monkeypatch.setenv("OPENAI_ORG_ID", "org-later")
+        monkeypatch.setenv("OPENAI_PROJECT_ID", "project-later")
+
+        async def send(**kwargs):
+            result = client.chat.completions.create(
+                model="m", messages=[{"role": "user", "content": "x"}], **kwargs
+            )
+            if is_async:
+                await result
+
+        await send()
+        await send(extra_headers={"X": "fallback"})
+        client.organization, client.project = "org-assigned", "project-assigned"
+        await send()
+        await send(extra_headers={"X": "fallback"})
+        if is_async:
+            await client.close()
+        else:
+            client.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.close()
+
+    assert len(transport.calls) == 2
+    assert [(headers.get("openai-organization"), headers.get("openai-project"))
+            for _, headers, _ in server.requests] == [
+        ("org-original", "project-original"),
+        ("org-original", "project-original"),
+        ("org-assigned", "project-assigned"),
+        ("org-assigned", "project-assigned"),
+    ]
 
 
 def _logprobs_completion():

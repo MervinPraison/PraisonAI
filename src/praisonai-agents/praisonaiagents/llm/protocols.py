@@ -272,7 +272,7 @@ class LLMTransportError(RuntimeError, PraisonAIError):
 
 @runtime_checkable
 class LLMTransportProtocol(Protocol):
-    """Sends one OpenAI-wire HTTP request; used only when ``PRAISONAI_NATIVE=1``.
+    """Sends one OpenAI-wire HTTP request; not used with ``PRAISONAI_NATIVE=0``.
 
     One attempt, no retries (the caller owns them). Redirects are followed as
     httpx does. ``timeout`` is ``(connect, read)`` seconds, each per phase

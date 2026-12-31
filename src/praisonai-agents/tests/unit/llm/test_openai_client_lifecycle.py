@@ -534,7 +534,7 @@ def test_close_lets_a_sync_request_of_another_thread_end(any_client, monkeypatch
 
 @_CLOSES
 def test_a_sync_client_made_here_is_freed_and_disconnected_after_close(client, close, monkeypatch):
-    monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)  # it looks into the SDK's client
+    monkeypatch.setenv("PRAISONAI_NATIVE", "0")  # it looks into the SDK's client
     old = client.sync_client
     assert _ask_sync(client) == "hi"
     http, ref = old._client, weakref.ref(old)

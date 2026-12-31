@@ -36,13 +36,13 @@ def test_native_flag_from_the_shell_never_reaches_a_target(monkeypatch):
     assert bench.env_with({"PRAISONAI_NATIVE": "1"})["PRAISONAI_NATIVE"] == "1"  # a target's own env wins
 
 
-def test_c_is_opt_in_and_carries_the_flag():
+def test_c_is_opt_in_and_turns_the_fast_path_off():
     spec = json.loads((SUITE / "frameworks.json").read_text())
     c = next(f for f in spec["frameworks"] if f["id"] == "praisonaiagents-C")
-    assert c["env"] == {"PRAISONAI_NATIVE": "1"} and c.get("opt_in") is True
+    assert c["env"] == {"PRAISONAI_NATIVE": "0"} and c.get("opt_in") is True
     bench = _load("bench")
     assert "praisonaiagents-C" in bench.PROFILES["native"]["frameworks"]
-    assert bench.PROFILES["native"]["aa"] == "praisonaiagents-B"
+    assert bench.PROFILES["native"]["aa"] == "praisonaiagents-C"  # compare reads the baseline's repeat
 
 
 def _target(bench, tmp_path, env=None):
@@ -94,11 +94,11 @@ def test_a_run_that_skipped_the_native_path_is_flagged():
     assert any("Native fast path not used" in r[1] and r[2] == "1 run(s)" and r[3] == "n/a" for r in rows)
 
 
-def test_adapter_reports_engagement_only_when_asked(monkeypatch):
+def test_adapter_reports_engagement_unless_turned_off(monkeypatch):
     ad = _load("adapters/ad_praisonai")
-    monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)
+    monkeypatch.setenv("PRAISONAI_NATIVE", "0")
     assert ad.info() == {}
-    monkeypatch.setenv("PRAISONAI_NATIVE", "1")
+    monkeypatch.delenv("PRAISONAI_NATIVE")
     monkeypatch.setitem(sys.modules, "openai", object())
     assert ad.info() == {"native_active": False}
     monkeypatch.delitem(sys.modules, "openai")
@@ -153,9 +153,9 @@ def test_the_workflow_writes_reports_as_utf_8():
 @pytest.mark.skipif(os.name == "nt", reason="needs bash")
 @pytest.mark.parametrize("measured, pairs", [
     (["praisonaiagents-A", "praisonaiagents-B"], [("praisonaiagents-A", "praisonaiagents-B")]),
-    (["praisonaiagents-B", "praisonaiagents-C", "openai-direct"], [("praisonaiagents-B", "praisonaiagents-C")]),
+    (["praisonaiagents-B", "praisonaiagents-C", "openai-direct"], [("praisonaiagents-C", "praisonaiagents-B")]),
     (["praisonaiagents-B", "praisonaiagents-C", "praisonai-B", "praisonai-C"],
-     [("praisonaiagents-B", "praisonaiagents-C"), ("praisonai-B", "praisonai-C")]),
+     [("praisonaiagents-C", "praisonaiagents-B"), ("praisonai-C", "praisonai-B")]),
     (["openai-direct"], []),
 ])
 def test_the_workflow_compares_each_measured_pair(tmp_path, measured, pairs):

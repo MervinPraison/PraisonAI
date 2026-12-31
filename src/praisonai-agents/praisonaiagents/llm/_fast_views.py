@@ -1,4 +1,4 @@
-"""Attribute views over a chat completion's or response's JSON for the opt-in fast path.
+"""Attribute views over a chat completion's or response's JSON for the fast path.
 
 Reading a field never imports openai, and neither does a plain ``model_dump()``
 of a choice, message or tool call (the tool loop's call). ``str``/``repr`` and

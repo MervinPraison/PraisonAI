@@ -1,6 +1,6 @@
-"""Opt-in fast path for OpenAI chat completions and responses (``PRAISONAI_NATIVE=1``).
+"""Fast path for OpenAI chat completions and responses (``PRAISONAI_NATIVE=0`` turns it off).
 
-With the flag set, ``OpenAIClient.sync_client``/``async_client`` return a
+Unless it is turned off, ``OpenAIClient.sync_client``/``async_client`` return a
 :class:`FastOpenAIClient` over the registered :class:`LLMTransportProtocol`
 (the built-in ``_fast_transport`` unless another one is registered).
 Eligible non-streaming ``chat.completions.create`` and ``responses.create``
@@ -10,7 +10,7 @@ Eligibility is decided before any byte is sent, and a request the transport
 started is never re-sent through the SDK. Errors, retry rules and printed
 responses come from the installed openai SDK, imported only when needed.
 
-Differences a caller can see when the flag is on:
+Differences a caller can see from the SDK:
 
 * Responses are ``FastView`` objects. Attribute access, ``str``/``repr``,
   ``model_dump``, ``==``, copy and pickle match the SDK's ``ChatCompletion`` or
@@ -80,20 +80,20 @@ if hasattr(os, "register_at_fork"):
 
 
 def register_llm_transport(transport):
-    """Install the transport used when ``PRAISONAI_NATIVE=1`` (``None`` removes it)."""
+    """Install the transport of the fast path (``None`` removes it)."""
     global _transport
     with _transport_lock:
         _transport = transport
 
 
 def native_flag_on(value=None):
-    """Whether ``PRAISONAI_NATIVE`` (or ``value``) turns the fast path on: 1, true, yes or on."""
+    """Whether the fast path is on: ``PRAISONAI_NATIVE`` (or ``value``) is unset, empty, 1, true, yes or on."""
     raw = os.environ.get("PRAISONAI_NATIVE", "") if value is None else value
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return raw.strip().lower() in ("", "1", "true", "yes", "on")
 
 
 def get_llm_transport():
-    """The registered transport when ``PRAISONAI_NATIVE`` is on, else ``None``."""
+    """The registered transport, or ``None`` when ``PRAISONAI_NATIVE`` turns the fast path off."""
     global _transport
     if not native_flag_on():
         return None
@@ -104,7 +104,7 @@ def get_llm_transport():
 
 
 def _load_default_transport():
-    """The built-in transport, or ``None`` (one warning) when it cannot load."""
+    """The built-in transport, or ``None`` when it cannot load (a warning if the user asked for it)."""
     try:
         import importlib.util
         if importlib.util.find_spec("aiohttp") is None:
@@ -112,8 +112,9 @@ def _load_default_transport():
         from ._fast_transport import FastTransport
         return FastTransport()
     except Exception as e:  # noqa: BLE001 - any failure means "use the SDK"
-        logger.warning("PRAISONAI_NATIVE is set but the fast LLM transport could not load (%s); "
-                       "using the openai SDK.", e)
+        asked = os.environ.get("PRAISONAI_NATIVE", "").strip()
+        logger.log(logging.WARNING if asked else logging.DEBUG,
+                   "The fast LLM transport could not load (%s); using the openai SDK.", e)
         return None
 
 
@@ -493,7 +494,14 @@ class _Chat:
 
 
 # Options the SDK stores unchanged; base_url and timeout come back normalised, so they read from it.
-_LOCAL_TYPES = {"api_key": str, "max_retries": int}
+_SCOPE_FIELDS = (
+    ("organization", "OPENAI_ORG_ID", "OpenAI-Organization"),
+    ("project", "OPENAI_PROJECT_ID", "OpenAI-Project"),
+)
+_LOCAL_TYPES = {
+    "api_key": (str,), "max_retries": (int,),
+    "organization": (str, type(None)), "project": (str, type(None)),
+}
 
 
 def _option(name):
@@ -501,7 +509,7 @@ def _option(name):
     def get(self):
         with self._sdk_lock:
             client, value = self._sdk_client, self._options[name]
-        if client is None and name in _LOCAL_TYPES and type(value) is _LOCAL_TYPES[name]:
+        if client is None and type(value) in _LOCAL_TYPES.get(name, ()):
             return value  # same value and type the SDK client would give; no need to build it
         return getattr(self._sdk() if client is None else client, name)
 
@@ -528,12 +536,15 @@ class _FastClientBase:
     """What :class:`FastOpenAIClient` and :class:`AsyncFastOpenAIClient` share."""
 
     api_key, base_url, timeout, max_retries = (_option(n) for n in ("api_key", "base_url", "timeout", "max_retries"))
+    organization = _option("organization")
+    project = _option("project")
 
     def __init__(self, api_key, base_url, max_retries, timeout, sdk_factory):
         self._sdk_factory = sdk_factory
         self._options = {"api_key": api_key, "base_url": base_url,
                          "max_retries": _SDK_DEFAULT_MAX_RETRIES if max_retries is None else max_retries,
                          "timeout": _DEFAULT if timeout is None else timeout}
+        self._options.update((name, os.environ.get(env)) for name, env, _ in _SCOPE_FIELDS)
         self._assigned = {}  # options set after construction; applied to the SDK client too
         self._sdk_client = None
         self._closed = False
@@ -546,7 +557,9 @@ class _FastClientBase:
             if self._sdk_client is None:
                 logger.debug("Fast LLM path: building the openai SDK client")
                 client = self._sdk_factory()
-                for name, value in self._assigned.items():
+                options = {name: self._options[name] for name, _, _ in _SCOPE_FIELDS}
+                options.update(self._assigned)
+                for name, value in options.items():
                     setattr(client, name, value)
                 if self._closed and not isinstance(self, AsyncFastOpenAIClient):
                     client.close()  # used after close(): fail as a closed SDK client does
@@ -603,9 +616,12 @@ class _FastClientBase:
         data = json.dumps(_wire(body), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
                    "Accept": "application/json"}
-        for env, header in (("OPENAI_ORG_ID", "OpenAI-Organization"), ("OPENAI_PROJECT_ID", "OpenAI-Project")):
-            if os.environ.get(env):
-                headers[header] = os.environ[env]
+        for name, _, header in _SCOPE_FIELDS:
+            value = options[name]
+            if value is not None:
+                if not isinstance(value, str):
+                    raise _Ineligible(f"{name} type")
+                headers[header] = value
         return transport, (url, headers, data, timeout, max_retries)
 
     @staticmethod

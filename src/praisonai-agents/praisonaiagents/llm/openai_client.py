@@ -237,15 +237,13 @@ _SDK_CLASS_GETTERS = (_get_openai, _get_openai_classes)
 
 
 def _native_flag():
-    """True when PRAISONAI_NATIVE turns the fast path on (unset: no import)."""
-    if not os.environ.get("PRAISONAI_NATIVE"):
-        return False
+    """True unless PRAISONAI_NATIVE turns the fast path off."""
     from ._fast_client import native_flag_on
     return native_flag_on()
 
 
 def _fast_or_sdk(settings, build, is_async):
-    """The opt-in fast client (PRAISONAI_NATIVE=1 with a transport), else ``build()``."""
+    """The fast client, or ``build()`` with PRAISONAI_NATIVE=0 or without a transport."""
     if not _native_flag():
         return build()
     from . import _fast_client

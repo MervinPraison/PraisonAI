@@ -28,7 +28,7 @@ ASK = {
 def refuse(monkeypatch):
     """``refuse(code)`` starts a server that answers every request with a 429 of that code."""
     servers = []
-    monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)
+    monkeypatch.setenv("PRAISONAI_NATIVE", "0")
     monkeypatch.setattr("openai._base_client.INITIAL_RETRY_DELAY", 0.001)  # as many retries, less waiting
 
     def start(code):

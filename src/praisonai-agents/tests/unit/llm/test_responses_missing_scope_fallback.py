@@ -92,7 +92,7 @@ async def _call(mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", ["", "1"])
+@pytest.mark.parametrize("native", ["0", "1"])
 @pytest.mark.parametrize("mode", ["chat", "achat", "create", "acreate", "stream", "astream"])
 @pytest.mark.parametrize("status,code", [(401, None), (401, "missing_scope"), (403, "missing_scope")])
 async def test_missing_scope_answers_through_chat_completions(server, monkeypatch, native, mode, status, code):
@@ -103,7 +103,7 @@ async def test_missing_scope_answers_through_chat_completions(server, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", ["", "1"])
+@pytest.mark.parametrize("native", ["0", "1"])
 @pytest.mark.parametrize("mode", ["chat", "achat", "stream", "astream"])
 async def test_wrong_key_is_sent_once(server, monkeypatch, native, mode):
     monkeypatch.setenv("PRAISONAI_NATIVE", native)
@@ -113,7 +113,7 @@ async def test_wrong_key_is_sent_once(server, monkeypatch, native, mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", ["", "1"])
+@pytest.mark.parametrize("native", ["0", "1"])
 @pytest.mark.parametrize("mode", ["create", "acreate", "stream", "astream"])
 async def test_unsupported_endpoint_still_falls_back(server, monkeypatch, native, mode):
     monkeypatch.setenv("PRAISONAI_NATIVE", native)
