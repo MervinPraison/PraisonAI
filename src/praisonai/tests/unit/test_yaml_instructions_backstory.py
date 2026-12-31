@@ -194,3 +194,115 @@ def test_empty_task_name_falls_back_to_its_position(empty):
     tasks = _normalize_yaml_config(config, strict=False)["roles"]["writer"]["tasks"]
     assert list(tasks) == ["task_0"]
     assert tasks["task_0"]["description"] == "Write."
+
+
+def test_top_level_task_reaches_agents_only_agent_when_roles_populated():
+    # Both buckets present: a task naming an agent defined only under
+    # ``agents:`` is not unknown just because ``roles:`` is non-empty.
+    config = {
+        "roles": {"editor": {"role": "Editor", "goal": "Edit.", "backstory": "Sharp."}},
+        "agents": {"writer": {"instructions": "Write well."}},
+        "tasks": [{"name": "draft", "agent": "writer", "description": "Write."}],
+    }
+    roles = _normalize_yaml_config(config, strict=False)["roles"]
+    assert roles["editor"]["role"] == "Editor"
+    assert roles["writer"]["tasks"]["draft"]["description"] == "Write."
+    assert roles["writer"]["backstory"] == "Write well."
+    assert roles["writer"]["role"] == "Writer"
+    assert roles["writer"]["goal"]
+    # A name in neither bucket is still unknown, strict included.
+    unknown = {
+        "roles": {"editor": {"role": "Editor"}},
+        "agents": {"writer": {"role": "Writer"}},
+        "tasks": [{"name": "draft", "agent": "ghost", "description": "Write."}],
+    }
+    with pytest.raises(ValueError, match="unknown agent"):
+        _normalize_yaml_config(unknown, strict=True)
+
+
+@pytest.mark.parametrize("empty_role", [None, {}])
+def test_empty_roles_entry_does_not_discard_agents_config(empty_role):
+    # ``roles: {writer:}`` beside a full ``agents: {writer: ...}``: the
+    # empty entry must not replace the defined config with defaults.
+    config = {
+        "roles": {"writer": empty_role},
+        "agents": {"writer": {
+            "role": "Senior Writer", "goal": "Ship.", "backstory": "Seasoned.",
+            "llm": "some-model",
+        }},
+        "tasks": [{"name": "draft", "agent": "writer", "description": "Write."}],
+    }
+    writer = _normalize_yaml_config(config, strict=False)["roles"]["writer"]
+    assert writer["role"] == "Senior Writer"
+    assert writer["goal"] == "Ship."
+    assert writer["backstory"] == "Seasoned."
+    assert writer["llm"] == "some-model"
+    assert writer["tasks"]["draft"]["description"] == "Write."
+
+
+@pytest.mark.parametrize("empty_role", ["", "{}"])
+def test_run_and_validate_keep_agents_config_beside_empty_roles_entry(empty_role):
+    # Same shape with no top-level tasks: promotion to ``roles`` and
+    # ``praisonai validate`` must both keep the ``agents:`` config.
+    from praisonai.agents_generator import AgentsGenerator
+    from praisonai.config.validator import ConfigValidator
+
+    text = (
+        "framework: praisonai\ntopic: Write\n"
+        f"roles:\n  writer: {empty_role}\n"
+        "agents:\n  writer:\n    role: Senior Writer\n    goal: Ship.\n"
+        "    backstory: Seasoned.\n    tasks:\n      draft:\n"
+        "        description: Write.\n        expected_output: A draft.\n"
+    )
+    result = ConfigValidator().validate_yaml_string(text)
+    assert result.valid, result.errors
+    generator = AgentsGenerator(
+        "", "praisonai", [{"model": "gpt-4o-mini"}], agent_yaml=text,
+    )
+    config = generator._load_config()
+    prep = generator._prepare_for_run(config)
+    writer = prep["config"]["roles"]["writer"]
+    assert writer["role"] == "Senior Writer"
+    assert writer["goal"] == "Ship."
+    assert writer["backstory"] == "Seasoned."
+
+
+@pytest.mark.parametrize("bucket", ["agents", "roles"])
+@pytest.mark.parametrize("empty", [[], "", 0, False])
+def test_top_level_task_grafts_onto_falsy_non_dict_tasks_section(bucket, empty):
+    # A falsy non-mapping ``tasks:`` value is an empty section, not a crash.
+    config = {
+        bucket: {"writer": {"role": "Writer", "tasks": empty}},
+        "tasks": [{"name": "draft", "agent": "writer", "description": "Write."}],
+    }
+    tasks = _normalize_yaml_config(config, strict=False)["roles"]["writer"]["tasks"]
+    assert tasks["draft"]["description"] == "Write."
+
+
+@pytest.mark.parametrize("section", ["roles", "agents"])
+@pytest.mark.parametrize("cli_config", [{"web": True}, {"approval": "console"}])
+def test_cli_overrides_survive_empty_section_and_entry(section, cli_config):
+    import logging
+
+    from praisonai.agents_generator import AgentsGenerator
+
+    generator = AgentsGenerator.__new__(AgentsGenerator)
+    generator.logger = logging.getLogger(__name__)
+    # Empty section: nothing to override, and no crash.
+    generator._merge_cli_config({section: None}, dict(cli_config))
+    # Empty entry: the override lands in the entry the defaults fill later.
+    config = {section: {"writer": None}}
+    generator._merge_cli_config(config, dict(cli_config))
+    assert config[section]["writer"]
+
+
+def test_cli_global_override_survives_empty_config_section():
+    import logging
+
+    from praisonai.agents_generator import AgentsGenerator
+
+    generator = AgentsGenerator.__new__(AgentsGenerator)
+    generator.logger = logging.getLogger(__name__)
+    config = {"config": None}
+    generator._merge_cli_config(config, {"acp": True})
+    assert config["config"]["acp"] is True

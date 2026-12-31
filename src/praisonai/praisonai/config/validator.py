@@ -181,6 +181,18 @@ class ConfigValidator:
                 name: _agent_with_defaults(name, entry) if entry is None or isinstance(entry, dict) else entry
                 for name, entry in agents.items()
             }
+        # An empty ``roles:`` entry does not discard the ``agents:`` entry
+        # for the same name in the run; mirror that here.
+        roles = config.get("roles")
+        filled_agents = config.get("agents")
+        if isinstance(roles, dict) and isinstance(filled_agents, dict):
+            config["roles"] = {
+                name: filled_agents[name]
+                if (entry is None or entry == {})
+                and isinstance(filled_agents.get(name), dict)
+                else entry
+                for name, entry in roles.items()
+            }
         # Normalization grafts top-level tasks onto roles and fills the
         # shorthand defaults there, so a task-targeted empty role runs;
         # mirror that here or validate refuses a file the run accepts.
