@@ -258,3 +258,11 @@ def test_the_card_of_a_run_has_the_tags(tmp_path):
     from praisonai_train.train import model_card
     model_card.write(str(tmp_path), {"task": "embedding", "model_name": "org/base", "tags": ["tamil"]}, {})
     assert 'tags: [praisonai-train, embedding, "tamil"]' in (tmp_path / "README.md").read_text()
+
+
+def test_a_blank_commit_message_is_left_to_the_hub():
+    from praisonai_train._hub import commit_kwargs
+
+    assert commit_kwargs({"commit_message": "  "}) == {}
+    assert commit_kwargs({"commit_message": ""}) == {}
+    assert commit_kwargs({"commit_message": "done"}) == {"commit_message": "done"}

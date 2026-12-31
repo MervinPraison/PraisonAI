@@ -105,7 +105,8 @@ def hf_push_errors(repo):
 def commit_kwargs(config):
     """``commit_message`` for an upload; empty when unset, so the Hub writes its own."""
     message = config.get("commit_message")
-    return {} if message is None else {"commit_message": str(message)}
+    text = "" if message is None else str(message).strip()
+    return {"commit_message": text} if text else {}
 
 
 def push_card(folder, repo, config=None):
