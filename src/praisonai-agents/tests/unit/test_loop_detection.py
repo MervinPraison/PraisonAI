@@ -231,6 +231,80 @@ class TestDetectToolLoop:
                 level, "poll_no_progress", streak,
             )
 
+    def _full_window_parity(self, cfg, calls, tool_name, args, outcome=None):
+        """Detect the same call recorded and unrecorded on a full window."""
+        from praisonaiagents.agent.loop_detection import record_tool_outcome
+        results = []
+        for recorded in (True, False):
+            history = []
+            for call in calls:
+                self.record(history, tool_name, call, cfg)
+                if outcome is not None:
+                    record_tool_outcome(history, tool_name, call, outcome, cfg)
+            if recorded:
+                self.record(history, tool_name, args, cfg)
+            before = len(history)
+            results.append(
+                self.detect(history, tool_name, args, cfg, call_recorded=recorded)
+            )
+            assert len(history) == before  # detection never records
+        return results
+
+    def test_generic_repeat_full_window_evicts_before_counting(self):
+        """A full window evicts its oldest entry when the call is recorded,
+        so detecting first must not count that entry (defaults: 30/10/20)."""
+        cfg = self.Config(enabled=True)
+        calls = [{"q": q} for q in "A" + "B" * 11 + "A" * 18]
+        for result in self._full_window_parity(cfg, calls, "search", {"q": "A"}):
+            assert (result["level"], result["detector"], result["count"]) == (
+                "warning", "generic_repeat", 19,
+            )
+
+    def test_ping_pong_full_window_evicts_before_counting(self):
+        cfg = self.Config(
+            enabled=True, history_size=5, warn_threshold=4, critical_threshold=6,
+        )
+        calls = [{"q": q} for q in "ABABA"]
+        for result in self._full_window_parity(cfg, calls, "search", {"q": "B"}):
+            assert (result["level"], result["detector"], result["count"]) == (
+                "warning", "ping_pong", 5,
+            )
+
+    def test_poll_full_window_evicts_before_counting(self):
+        """Recording evicts the oldest identical result from a full window,
+        shortening the no-progress streak by one either way."""
+        cfg = self.Config(
+            enabled=True, history_size=5, warn_threshold=3, critical_threshold=5,
+        )
+        calls = [{"id": 1}] * 5
+        results = self._full_window_parity(
+            cfg, calls, "job_status", {"id": 1}, outcome="pending",
+        )
+        for result in results:
+            assert (result["level"], result["detector"], result["count"]) == (
+                "warning", "poll_no_progress", 4,
+            )
+
+    def test_overfull_window_evicts_down_to_history_size(self):
+        """History longer than history_size (config shrank): recording trims
+        it to size, so detecting first must trim the same entries."""
+        cfg = self.Config(
+            enabled=True, history_size=5, warn_threshold=3, critical_threshold=4,
+        )
+        wide = self.Config(enabled=True, history_size=30)
+        results = []
+        for recorded in (True, False):
+            history = []
+            for q in "AAABBBBB":
+                self.record(history, "search", {"q": q}, wide)
+            if recorded:
+                self.record(history, "search", {"q": "A"}, cfg)
+            results.append(self.detect(
+                history, "search", {"q": "A"}, cfg, call_recorded=recorded,
+            ))
+        for result in results:
+            assert not result["stuck"]
+
     def test_different_tools_no_false_positive(self):
         """Alternating different tools should NOT trigger generic_repeat."""
         cfg = self.Config(enabled=True, warn_threshold=3, critical_threshold=6)
