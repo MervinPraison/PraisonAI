@@ -54,6 +54,17 @@ class TestDispatcherRouting(unittest.TestCase):
         self.assertEqual(self.route(["hello", "-o", "json"]),
                          ("typer", ["run", "hello", "-o", "json"]))
 
+    def test_legacy_prompt_flag_reaches_modern_run(self):
+        self.assertEqual(self.route(["-p", "hello"]), ("typer", ["run", "hello"]))
+        self.assertEqual(
+            self.route(["--output-format", "json", "-p", "hello"]),
+            ("typer", ["--output-format", "json", "run", "hello"]),
+        )
+        self.assertEqual(
+            self.route(["-o", "json", "-p", "hello"]),
+            ("typer", ["run", "hello", "-o", "json"]),
+        )
+
     def test_legacy_escape_hatch_survives(self):
         self.assertEqual(self.route(["agents.yaml", "--serve"]),
                          ("legacy", ["agents.yaml", "--serve"]))

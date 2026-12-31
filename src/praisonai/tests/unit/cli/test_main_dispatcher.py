@@ -1165,6 +1165,22 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
         )
 
 
+class TestExpandLegacyPromptOption(unittest.TestCase):
+    VALUE_OPTS = {"--model", "-m", "--output", "-o", "--output-format"}
+
+    def test_moves_prompt_value_to_positional(self):
+        self.assertEqual(
+            dispatcher._expand_legacy_prompt_option(
+                ["-p", "hello world", "--model", "gpt-4o"], self.VALUE_OPTS
+            ),
+            ["--model", "gpt-4o", "hello world"],
+        )
+
+    def test_leaves_argv_when_positional_already_present(self):
+        argv = ["hi", "-p", "bye"]
+        self.assertIs(dispatcher._expand_legacy_prompt_option(argv, self.VALUE_OPTS), argv)
+
+
 class TestBuildRunArgv(unittest.TestCase):
     """``_build_run_argv`` partitions a bare-prompt argv into a ``run`` call.
 

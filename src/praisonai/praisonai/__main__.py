@@ -56,6 +56,7 @@ _RUN_OUTPUT_MODES = frozenset(
     {"actions", "json", "jsonl", "plain", "silent", "stream", "stream-json", "text", "verbose"}
 )
 _LEGACY_OPTS_WITH_FILE = frozenset({"--framework", "--resume", "--quiet", "-q"})
+_LEGACY_PROMPT_OPTS = frozenset({"-p", "--prompt"})
 # The options of the modern engine that legacy knows too. It ignores any other one.
 _COMMON_OPTS = _LEGACY_OPTS_WITH_FILE | {
     "--approval", "--approval-timeout", "--approve-all-tools", "--file", "-f", "--image",
@@ -493,6 +494,41 @@ def _file_prompt_needs_legacy(argv, value_opts):
     )
 
 
+def _expand_legacy_prompt_option(argv, value_opts=None):
+    """Turn ``-p``/``--prompt`` TEXT into a positional target for modern ``run`` routing.
+
+    ``praisonai -p "hi"`` and global ``-o json`` historically stayed on the legacy
+    argparse path because ``-p`` is not a ``run`` flag, so structured JSON from
+    ``praisonai run -o json`` never applied. After expansion, bare-prompt
+    forwarding treats them like ``praisonai run "hi"`` (see issue #3462 pattern).
+
+    When a positional target is already present alongside ``-p``, argv is
+    unchanged so legacy keeps owning that ambiguous shape.
+    """
+    if not argv:
+        return argv
+    scan_opts = set(value_opts or _dispatch_value_opts() or ()) | _LEGACY_PROMPT_OPTS
+    prompt_parts = []
+    other = []
+    has_positional = False
+    pending_prompt_value = False
+    for arg, name, kind in _iter_argv_tokens(argv, scan_opts):
+        if kind == "flag" and name in _LEGACY_PROMPT_OPTS:
+            pending_prompt_value = True
+            continue
+        if pending_prompt_value and kind == "value":
+            prompt_parts.append(arg)
+            pending_prompt_value = False
+            continue
+        pending_prompt_value = False
+        if kind == "pos":
+            has_positional = True
+        other.append(arg)
+    if not prompt_parts or has_positional:
+        return argv
+    return [*other, " ".join(prompt_parts)]
+
+
 def _looks_like_bare_prompt(argv, first_cmd):
     """Return True when argv is a bare free-text prompt for the modern `run` path.
 
@@ -807,6 +843,7 @@ def main():
         dispatch_opts = _get_dispatch_option_names()
         if dispatch_opts is not None:
             value_opts = dispatch_opts[1]
+    argv = _expand_legacy_prompt_option(argv, value_opts)
     first_cmd = _find_first_command(argv, value_opts)
 
     if first_cmd is None and not _has_prompt_file(argv):
