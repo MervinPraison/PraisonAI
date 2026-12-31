@@ -442,8 +442,10 @@ class SandlockSandbox:
         limits = limits or self.config.resource_limits
         execution_id = str(uuid.uuid4())
 
+        from ._shell import is_shell_script
+
         abs_path = os.path.realpath(file_path)
-        interp = "bash" if file_path.endswith((".sh", ".bash")) else "python3"
+        interp = "bash" if is_shell_script(file_path) else "python3"
         cmd: List[str] = [interp, abs_path]
         if args:
             cmd.extend(args)

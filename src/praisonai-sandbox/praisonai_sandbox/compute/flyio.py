@@ -13,7 +13,13 @@ Fly.io Machines API:
 - Built-in regions worldwide
 """
 
-from ._sync_base import SyncComputeProvider
+from ._sync_base import (
+    LIMIT_GRACE_S,
+    SyncComputeProvider,
+    is_timeout_exit,
+    limit_argv,
+    timed_out,
+)
 from ._upload import SMALL_PIECE, shell_path, upload_commands
 import asyncio
 import logging
@@ -222,25 +228,45 @@ class FlyioCompute(SyncComputeProvider):
             return {"stdout": "", "stderr": "Instance not found", "exit_code": -1}
 
         machine_id = info["machine_id"]
-        limit = math.ceil(timeout) if timeout else _MAX_EXEC_S
-        if limit > _MAX_EXEC_S:
+        limit = math.ceil(timeout) if timeout else None
+        if limit and limit > _MAX_EXEC_S:
             logger.warning(
                 "[flyio_compute] Fly.io ends a command after %ds, not %ds", _MAX_EXEC_S, limit)
             limit = _MAX_EXEC_S
-        result = await self._api_request("POST", f"/machines/{machine_id}/exec", {
-            "command": ["sh", "-c", command],
-            "timeout": limit,
-        })
+        api_timeout = min(limit + LIMIT_GRACE_S, _MAX_EXEC_S) if limit else _MAX_EXEC_S
+        effective_limit = min(timeout, limit) if limit else None
+        started = time.monotonic()
+        try:
+            result = await self._api_request("POST", f"/machines/{machine_id}/exec", {
+                "command": limit_argv(command, limit),
+                "timeout": api_timeout,
+            })
+        except asyncio.TimeoutError:
+            if effective_limit and time.monotonic() - started >= effective_limit:
+                return timed_out()
+            return {"stdout": "", "stderr": "Fly.io exec request timed out", "exit_code": -1}
 
+        elapsed = time.monotonic() - started
         if "error" in result:
+            error_text = str(result["error"]).lower()
+            if effective_limit and elapsed >= effective_limit and (
+                result.get("status") in (408, 504)
+                or "timeout" in error_text
+                or "deadline" in error_text
+            ):
+                return timed_out()
             return {"stdout": "", "stderr": result["error"], "exit_code": -1}
 
         exit_code = result.get("exit_code") or 0
         if not exit_code and result.get("exit_signal"):
             exit_code = 128 + result["exit_signal"]
+        stdout = result.get("stdout") or ""
+        stderr = result.get("stderr") or ""
+        if is_timeout_exit(exit_code, elapsed, effective_limit):
+            return timed_out(stdout, stderr)
         return {
-            "stdout": result.get("stdout") or "",
-            "stderr": result.get("stderr") or "",
+            "stdout": stdout,
+            "stderr": stderr,
             "exit_code": exit_code,
         }
 

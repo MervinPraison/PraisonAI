@@ -7,6 +7,7 @@ Provides remote code execution via SSH connections.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -23,6 +24,10 @@ from praisonaiagents.sandbox import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _CommandTimeoutError(asyncio.TimeoutError):
+    """Raised only when a command hits its configured execution timeout."""
 
 
 class SSHSandbox:
@@ -204,7 +209,7 @@ class SSHSandbox:
                 metadata={"host": self.host, "language": language}
             )
             
-        except asyncio.TimeoutError:
+        except _CommandTimeoutError:
             return SandboxResult(
                 execution_id=execution_id,
                 status=SandboxStatus.TIMEOUT,
@@ -270,12 +275,21 @@ class SSHSandbox:
                 metadata={"host": self.host, "file": file_path}
             )
             
-        except Exception as e:
-            timed_out = limits is not None and isinstance(e, asyncio.TimeoutError)
+        except _CommandTimeoutError as e:
             return SandboxResult(
                 execution_id=execution_id,
-                status=SandboxStatus.TIMEOUT if timed_out else SandboxStatus.FAILED,
-                error=f"Command timed out after {limits.timeout_seconds}s" if timed_out else str(e),
+                status=SandboxStatus.TIMEOUT,
+                error=str(e),
+                started_at=started_at,
+                completed_at=time.time(),
+                duration_seconds=time.time() - started_at,
+                metadata={"host": self.host, "file": file_path}
+            )
+        except Exception as e:
+            return SandboxResult(
+                execution_id=execution_id,
+                status=SandboxStatus.FAILED,
+                error=str(e),
                 started_at=started_at,
                 completed_at=time.time(),
                 duration_seconds=time.time() - started_at,
@@ -351,12 +365,21 @@ class SSHSandbox:
                 metadata={"host": self.host, "command": command}
             )
             
-        except Exception as e:
-            timed_out = limits is not None and isinstance(e, asyncio.TimeoutError)
+        except _CommandTimeoutError as e:
             return SandboxResult(
                 execution_id=execution_id,
-                status=SandboxStatus.TIMEOUT if timed_out else SandboxStatus.FAILED,
-                error=f"Command timed out after {limits.timeout_seconds}s" if timed_out else str(e),
+                status=SandboxStatus.TIMEOUT,
+                error=str(e),
+                started_at=started_at,
+                completed_at=time.time(),
+                duration_seconds=time.time() - started_at,
+                metadata={"host": self.host, "command": command}
+            )
+        except Exception as e:
+            return SandboxResult(
+                execution_id=execution_id,
+                status=SandboxStatus.FAILED,
+                error=str(e),
                 started_at=started_at,
                 completed_at=time.time(),
                 duration_seconds=time.time() - started_at,
@@ -568,16 +591,27 @@ class SSHSandbox:
         else:
             full_command = f"cd {shlex.quote(working_dir)} && {command}"
         
-        # Execute with timeout
+        # Execute with timeout. Use asyncio.wait on a task so an inner SSH
+        # connect/socket asyncio.TimeoutError stays distinct from our deadline.
         if timeout:
             started = time.monotonic()
-            result = await asyncio.wait_for(
-                self._connection.run(full_command),
-                timeout=timeout
-            )
+            task = asyncio.ensure_future(self._connection.run(full_command))
+            try:
+                _, pending = await asyncio.wait({task}, timeout=timeout)
+            except asyncio.CancelledError:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                raise
+            if pending:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+                raise _CommandTimeoutError(f"Command timed out after {timeout}s")
+            result = task.result()
             # The remote ``timeout`` program can be first. Its code is 124.
             if result.exit_status == 124 and time.monotonic() - started >= int(timeout):
-                raise asyncio.TimeoutError
+                raise _CommandTimeoutError(f"Command timed out after {timeout}s")
         else:
             result = await self._connection.run(full_command)
         

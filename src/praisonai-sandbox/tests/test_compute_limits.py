@@ -11,7 +11,10 @@ from types import SimpleNamespace
 import pytest
 
 from praisonai_sandbox.compute import docker as docker_mod
+from praisonai_sandbox.compute import flyio as flyio_mod
+from praisonai_sandbox.compute._sync_base import LIMIT_GRACE_S, limit_argv
 from praisonai_sandbox.compute.docker import DockerCompute
+from praisonai_sandbox.compute.flyio import FlyioCompute
 from praisonai_sandbox.compute.local import LocalCompute
 from praisonai_sandbox.compute.modal_compute import ModalCompute
 from praisonaiagents.managed.protocols import ComputeConfig
@@ -166,15 +169,18 @@ def test_modal_gets_the_limit_and_reports_it(timeout, code, limit, expected):
     compute = ModalCompute()
     compute._sandboxes["box"] = {"sandbox": box}
     assert asyncio.run(compute.execute("box", "make", timeout=timeout)) == expected
-    assert box.calls == [(("sh", "-c", "make"), {"timeout": limit})]
+    outer = limit + LIMIT_GRACE_S if limit else None
+    assert box.calls == [(tuple(limit_argv("make", limit)), {"timeout": outer})]
 
 
 @pytest.mark.parametrize(
     "asked, sent",
     [
-        ({}, {}),
-        ({"cpu": 4}, {"cpu": 4.0}),
-        ({"memory_mb": 8192, "gpu": "T4"}, {"memory": 8192, "gpu": "T4"}),
+        ({}, {"cpu": 1.0, "memory": 1024}),
+        ({"cpu": 1, "memory_mb": 1024}, {"cpu": 1.0, "memory": 1024}),
+        ({"cpu": 4}, {"cpu": 4.0, "memory": 1024}),
+        ({"memory_mb": 8192, "gpu": "T4"}, {"cpu": 1.0, "memory": 8192, "gpu": "T4"}),
+        ({"cpu": 0, "memory_mb": 0}, {}),
     ],
 )
 def test_modal_gets_the_resources_the_user_set(monkeypatch, asked, sent):
@@ -191,3 +197,101 @@ def test_modal_gets_the_resources_the_user_set(monkeypatch, asked, sent):
     ))
     asyncio.run(ModalCompute().provision(ComputeConfig(**asked)))
     assert {k: v for k, v in created.items() if k in ("cpu", "memory", "gpu")} == sent
+
+
+class _ModalExecBox:
+    """Runs commands locally as Modal's sandbox.exec does, terminating only the direct child on outer timeout."""
+
+    object_id = "sb-exec"
+
+    def exec(self, *args, timeout=None):
+        proc = subprocess.Popen(
+            list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            # Simulates Modal stopping only the direct child without killing grandchildren.
+            proc.kill()
+            proc.wait()
+            out, err, rc = "", "", -1
+        return SimpleNamespace(
+            stdout=SimpleNamespace(read=lambda: out),
+            stderr=SimpleNamespace(read=lambda: err),
+            wait=lambda: rc,
+            returncode=rc,
+        )
+
+
+@posix
+@needs_timeout
+def test_modal_limit_ends_what_the_shell_started(tmp_path):
+    late = tmp_path / "late.txt"
+    compute = ModalCompute()
+    compute._sandboxes["box"] = {"sandbox": _ModalExecBox()}
+    started = time.monotonic()
+    result = asyncio.run(
+        compute.execute("box", f"echo begun; (sleep 2; echo late > {late}) & sleep 5", timeout=1)
+    )
+    assert result == {"stdout": "begun\n", "stderr": "Timeout", "exit_code": -1}
+    assert time.monotonic() - started < 3
+    time.sleep(1.5)
+    assert not late.exists()
+
+
+# ── fly.io ───────────────────────────────────────────────────────────────────
+def _flyio_local():
+    compute = FlyioCompute(api_token="t", app_name="a")
+    compute._machines["box"] = {"machine_id": "m"}
+
+    async def api_request(method, path, json_data=None):
+        done = await asyncio.to_thread(
+            subprocess.run, json_data["command"], capture_output=True, text=True,
+        )
+        return {"exit_code": done.returncode, "stdout": done.stdout, "stderr": done.stderr}
+
+    compute._api_request = api_request
+    return compute
+
+
+@posix
+@needs_timeout
+def test_flyio_limit_ends_command_and_grandchildren(tmp_path):
+    late = tmp_path / "late.txt"
+    compute = _flyio_local()
+    started = time.monotonic()
+    result = asyncio.run(
+        compute.execute("box", f"echo begun; (sleep 2; echo late > {late}) & sleep 5", timeout=1)
+    )
+    assert result == {"stdout": "begun\n", "stderr": "Timeout", "exit_code": -1}
+    assert time.monotonic() - started < 3
+    time.sleep(1.5)
+    assert not late.exists()
+
+
+@posix
+@needs_timeout
+@pytest.mark.parametrize("code", [0, 3, 124, 137, 143])
+def test_flyio_keeps_the_code_of_a_command_that_ended_itself(code):
+    result = asyncio.run(_flyio_local().execute("box", f"echo hi; exit {code}", timeout=30))
+    assert result == {"stdout": "hi\n", "stderr": "", "exit_code": code}
+
+
+def test_flyio_api_timeout_error_reports_timed_out(monkeypatch):
+    clock = iter([100.0, 102.0])
+    monkeypatch.setattr(
+        flyio_mod, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(clock)),
+    )
+    compute = FlyioCompute(api_token="t", app_name="a")
+    compute._machines["box"] = {"machine_id": "m"}
+
+    async def api_request(method, path, json_data=None):
+        return {"error": "context deadline exceeded", "status": 504}
+
+    compute._api_request = api_request
+    assert asyncio.run(compute.execute("box", "sleep 5", timeout=1)) == {
+        "stdout": "",
+        "stderr": "Timeout",
+        "exit_code": -1,
+    }

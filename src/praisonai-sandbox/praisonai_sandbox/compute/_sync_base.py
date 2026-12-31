@@ -25,6 +25,38 @@ import asyncio
 from typing import Any, Dict, List, Optional
 
 
+# Run ``$2`` under the image's ``timeout`` program for ``$1`` seconds when a
+# usable ``timeout`` is present. GNU/BusyBox ``timeout`` places the shell in its
+# own process group so SIGTERM (and SIGKILL after ``-k 5``) stops grandchildren
+# as well as the direct ``sh`` child. An image without a usable ``timeout``
+# falls back to running ``sh -c "$2"`` directly.
+LIMIT_SCRIPT = (
+    'if timeout -k 1 1 true >/dev/null 2>&1; then exec timeout -k 5 "$1" sh -c "$2"; fi; '
+    'exec sh -c "$2"'
+)
+# Extra grace window for an outer host/API timeout so in-container ``timeout -k 5``
+# can terminate the process group and flush output before the transport cuts off.
+LIMIT_GRACE_S = 10
+_TIMEOUT_EXIT_CODES = (124, 137, 143)
+
+
+def limit_argv(command: str, limit: Optional[int]) -> List[str]:
+    """Build an exec argv that stops ``command`` and its children after ``limit`` seconds."""
+    if not limit:
+        return ["sh", "-c", command]
+    return ["sh", "-c", LIMIT_SCRIPT, "sh", str(limit), command]
+
+
+def is_timeout_exit(exit_code: int, elapsed: float, limit: Optional[float]) -> bool:
+    """Return True when ``exit_code`` looks like ``timeout`` ended the command.
+
+    124 and 137 come from GNU ``timeout`` and 143 from BusyBox ``timeout``. A
+    command can exit with those codes on its own, so ``limit`` seconds must have
+    elapsed as well.
+    """
+    return bool(limit and exit_code in _TIMEOUT_EXIT_CODES and elapsed >= limit)
+
+
 def timed_out(stdout: str = "", stderr: str = "") -> Dict[str, Any]:
     """The answer every provider gives when a command reaches its time limit."""
     return {"stdout": stdout, "stderr": f"{stderr.rstrip()}\nTimeout".lstrip(), "exit_code": -1}

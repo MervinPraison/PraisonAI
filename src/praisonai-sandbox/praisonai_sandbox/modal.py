@@ -411,9 +411,11 @@ class ModalSandbox:
                 completed_at=time.time(),
             )
         
+        from ._shell import is_shell_script
+
         # Determine language from file extension
         language = "python"
-        if file_path.endswith(('.sh', '.bash')):
+        if is_shell_script(file_path):
             language = "bash"
         elif file_path.endswith('.js'):
             language = "javascript"

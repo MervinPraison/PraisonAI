@@ -248,7 +248,9 @@ class DaytonaSandbox:
                     status=SandboxStatus.FAILED,
                     error=f"Could not read {file_path}: {exc}",
                 )
-            language = "bash" if file_path.endswith((".sh", ".bash")) else "python"
+            from ._shell import is_shell_script
+
+            language = "bash" if is_shell_script(file_path) else "python"
             if args:
                 interpreter = "bash" if language == "bash" else "python"
                 remote_path = f"/tmp/{uuid.uuid4().hex}_{os.path.basename(file_path)}"

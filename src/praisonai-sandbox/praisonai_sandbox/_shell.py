@@ -1,8 +1,16 @@
 """Shared utilities for safe shell command handling across sandbox backends."""
 
+import os
 import re
 import shlex
 from typing import List, Union
+
+SHELL_SCRIPT_EXTENSIONS = (".sh", ".bash")
+
+
+def is_shell_script(path: Union[str, os.PathLike]) -> bool:
+    """Return True if ``path`` ends with a shell script extension (``.sh``/``.bash``)."""
+    return os.fsdecode(path).lower().endswith(SHELL_SCRIPT_EXTENSIONS)
 
 
 def build_argv(command: Union[str, List[str]], shell: bool = False) -> List[str]:
