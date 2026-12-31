@@ -14,6 +14,7 @@ Claude Desktop, ...) spawns the server with redirected pipe handles.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import queue
@@ -50,9 +51,16 @@ class StdioTransport:
         self.server = server
         self._running = False
         self._line_queue: "Optional[queue.Queue[Optional[bytes]]]" = None
+        self._out = None
     
     async def run(self) -> None:
         """Run the STDIO transport loop."""
+        # stdout carries JSON-RPC only: what a tool or a library prints goes to stderr.
+        self._out = sys.stdout.buffer
+        with contextlib.redirect_stdout(sys.stderr):
+            await self._run()
+
+    async def _run(self) -> None:
         self._running = True
         
         # Configure logging to stderr only
@@ -145,8 +153,9 @@ class StdioTransport:
         """Write a JSON-RPC message to stdout."""
         try:
             data = (json.dumps(message) + "\n").encode("utf-8")
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
+            out = self._out if self._out is not None else sys.stdout.buffer
+            out.write(data)
+            out.flush()
         except Exception as e:
             logger.error(f"Error writing message: {e}")
     

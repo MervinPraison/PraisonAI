@@ -1799,7 +1799,11 @@ class ScheduledAgentExecutor:
         else:
             from praisonaiagents.scheduler.models import DeliveryTarget
 
-            named = DeliveryTarget.parse(token)
+            try:
+                named = DeliveryTarget.parse(token)
+            except ValueError as e:  # stored or written by hand, and it names no chat
+                logger.warning("Scheduled job %s: %s", getattr(job, "id", "?"), e)
+                return delivery
         if named is None or not named.channel:
             return delivery
         return replace(

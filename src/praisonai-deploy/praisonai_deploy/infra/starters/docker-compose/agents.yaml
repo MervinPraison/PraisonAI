@@ -1,5 +1,5 @@
 # Copy agents.yaml and run: praisonai deploy compose up
-# Or use the monorepo stack: src/praisonai-deploy/infra/compose/agents-stack/
+# Or use the monorepo stack: src/praisonai-deploy/praisonai_deploy/infra/compose/agents-stack/
 
 agents:
   - name: assistant

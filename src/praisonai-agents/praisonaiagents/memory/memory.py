@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Union, Literal
 import logging
 from praisonaiagents._logging import get_logger
 from datetime import datetime, timezone
+from uuid import uuid4
 
 # Decomposed memory functionality - imported as mixins for backward compatibility
 from .core import MemoryCoreMixin
@@ -789,7 +790,7 @@ class Memory(MemoryCoreMixin):
         logger.info(f"Processed metadata: {metadata}")
         
         # Generate unique ID and timestamp once
-        ident = str(time.time_ns())
+        ident = uuid4().hex
         created_at = time.time()
         
         # Protocol-driven storage: Try adapter first if available
@@ -1221,7 +1222,7 @@ class Memory(MemoryCoreMixin):
         logger.info(f"Processed metadata: {metadata}")
         
         # Generate unique ID
-        ident = str(time.time_ns())
+        ident = uuid4().hex
         created = time.time()
 
         # Protocol-driven storage: Try adapter first whenever one is configured.
@@ -2072,7 +2073,7 @@ class Memory(MemoryCoreMixin):
         elif self.use_mongodb and hasattr(self, "mongo_users"):
             try:
                 from datetime import datetime, timezone
-                ident = str(time.time_ns())
+                ident = uuid4().hex
                 doc = {
                     "_id": ident,
                     "user_id": user_id,

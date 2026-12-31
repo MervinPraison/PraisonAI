@@ -335,7 +335,7 @@ def create_memory_flush_agent(
     from ..tools.memory import search_memory, store_memory
 
     llm = config.llm or getattr(parent_agent, "llm", None)
-    return Agent(
+    child = Agent(
         name=f"{getattr(parent_agent, 'name', 'agent')}-memory-flush",
         instructions=(
             "Extract only stable, user-provided facts and preferences from the "
@@ -356,6 +356,10 @@ def create_memory_flush_agent(
         execution=ExecutionConfig(context_compaction=False, max_steps=3),
         output=OutputConfig(verbose=False, stream=False),
     )
+    # Only what the model stores with the tool is a fact. The turn itself is the
+    # work order with the transcript.
+    child._persists_turns = False
+    return child
 
 
 def _prepare_flush(

@@ -11,7 +11,7 @@ kubectl create secret generic praisonai-api-auth \
 kubectl create secret generic praisonai-postgres-auth \
   --from-literal=password="$(openssl rand -base64 24)"
 
-helm install praisonai-api ./src/praisonai-deploy/infra/helm/praisonai-agents-api \
+helm install praisonai-api ./src/praisonai-deploy/praisonai_deploy/infra/helm/praisonai-agents-api \
   --set auth.existingSecret=praisonai-api-auth \
   --set postgres.auth.existingSecret=praisonai-postgres-auth
 ```
@@ -29,7 +29,7 @@ praisonai deploy helm --chart agents-api --release praisonai-api
 - **Auth** — `PRAISONAI_API_TOKEN` secret (fail-fast if enabled without secret)
 - **Ingress** — optional
 
-Gateway-only deployments should use [`praisonai-gateway`](../../../../praisonai-bot/infra/helm/praisonai-gateway/) instead.
+Gateway-only deployments should use [`praisonai-gateway`](../../../../../praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway/) instead.
 
 ## CI
 

@@ -36,7 +36,7 @@ env:
 EOF
 
 # 3. Install from a local checkout
-helm install praisonai ./src/praisonai-bot/infra/helm/praisonai-gateway \
+helm install praisonai ./src/praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway \
   -f values.yaml \
   --set auth.existingSecret=praisonai-gateway-auth \
   --set image.tag=latest

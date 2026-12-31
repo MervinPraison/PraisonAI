@@ -1172,6 +1172,20 @@ class AgentsGenerator:
         if config.get('permissions'):  # adapters report the per-agent fields themselves
             from .framework_adapters.base import warn_unsupported_fields
             warn_unsupported_fields(adapter, {'role': '*', 'permissions': config['permissions']})
+        # An external adapter that declares no fields cannot be taken to check a guardrail.
+        if adapter.name != 'praisonai' and not getattr(adapter, 'SUPPORTED_YAML_FIELDS', None):
+            from .framework_adapters.base import dropped_safety_fields
+            gated = [
+                field
+                for section in ('roles', 'agents')
+                for details in (config.get(section) or {}).values() if isinstance(details, dict)
+                for field in dropped_safety_fields(details, frozenset()) if 'guardrail' in field
+            ]
+            if gated:
+                raise ValueError(
+                    f"framework={adapter.name!r} cannot enforce safety field(s) {sorted(set(gated))}. "
+                    "Use framework: praisonai, or remove the field(s) to run ungated."
+                )
         
         # Validate cli_backend compatibility
         self._validate_cli_backend_compatibility(config, adapter.name, adapter=adapter)

@@ -366,7 +366,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                 elif command == "stop":
                     user_id = str(message.author.id)
                     response = handle_stop_command(
-                        self._session, user_id, str(message.channel.id)
+                        self._session, user_id, str(message.channel.id), self._debouncer
                     )
                     await message.reply(response)
                     return

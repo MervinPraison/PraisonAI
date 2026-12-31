@@ -4,6 +4,7 @@ Skills Capabilities Module
 Provides agent skills functionality.
 """
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Optional, Any, Dict, List
 
@@ -70,7 +71,8 @@ async def askill_list(
     
     See skill_list() for full documentation.
     """
-    return skill_list(
+    return await asyncio.to_thread(  # reads every skill folder
+        skill_list,
         skill_dirs=skill_dirs,
         include_defaults=include_defaults,
         metadata=metadata,
@@ -126,7 +128,8 @@ async def askill_load(
     
     See skill_load() for full documentation.
     """
-    return skill_load(
+    return await asyncio.to_thread(
+        skill_load,
         skill_name=skill_name,
         skill_dirs=skill_dirs,
         metadata=metadata,

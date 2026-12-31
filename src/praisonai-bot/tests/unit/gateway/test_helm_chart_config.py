@@ -10,7 +10,7 @@ import yaml
 
 from praisonai_bot.gateway.server import WebSocketGateway
 
-CHART = Path(__file__).resolve().parents[3] / "infra/helm/praisonai-gateway"
+CHART = Path(__file__).resolve().parents[3] / "praisonai_bot/infra/helm/praisonai-gateway"
 
 
 def _readme_values():

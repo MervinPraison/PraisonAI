@@ -10,11 +10,11 @@ This enables:
 These protocols are lightweight and have zero performance impact.
 """
 from typing import Protocol, runtime_checkable, Optional, Any, AsyncIterator, Callable, Dict, List
-from enum import Enum
+from enum import IntEnum
 from dataclasses import dataclass
 
 
-class SteeringPriority(Enum):
+class SteeringPriority(IntEnum):
     """Priority levels for steering messages."""
     LOW = 1
     NORMAL = 5

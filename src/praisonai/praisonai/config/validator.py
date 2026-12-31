@@ -37,8 +37,8 @@ _KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
     "create_directory",
 }
 # Task keys that only the workflow parser reads, from tasks under a role
-# (workflows/yaml_parser.py, _extract_steps_from_roles). A team ignores them, so
-# a ``guardrail`` there must warn.
+# (workflows/yaml_parser.py, _extract_steps_from_roles). A team ignores them, except
+# ``guardrail``, which a team checks as it checks ``guardrails``.
 _WORKFLOW_TASK_FIELDS = _KNOWN_TASK_FIELDS | {
     "action",
     "guardrail",
@@ -408,6 +408,9 @@ class ConfigValidator:
         # and names its agents under ``roles``.
         reads_tasks = runs_as_workflow(config) and not {'agents', 'steps'} & set(config)
         task_fields = _WORKFLOW_TASK_FIELDS if reads_tasks else _KNOWN_TASK_FIELDS
+        if runs_as_workflow(config) and not reads_tasks:
+            # The workflow runs its own steps, so nothing checks what a task asks for.
+            task_fields = task_fields - {"guardrail", "guardrails"}
 
         # Check top-level unknown fields (derived from YAMLConfig schema)
         for field in config:
@@ -422,6 +425,16 @@ class ConfigValidator:
             if section in config and isinstance(config[section], dict):
                 for agent_name, agent_config in config[section].items():
                     if isinstance(agent_config, dict):
+                        tasks = agent_config.get("tasks")
+                        entries = {"": agent_config}
+                        if isinstance(tasks, dict):
+                            entries.update({f".tasks.{name}": task for name, task in tasks.items()})
+                        for where, entry in entries.items():
+                            if isinstance(entry, dict) and entry.get("guardrail") and entry.get("guardrails") is not None:
+                                warnings.append(
+                                    f"{file_prefix}{section}.{agent_name}{where}: 'guardrail' is ignored, "
+                                    f"because 'guardrails' is set too."
+                                )
                         for field in agent_config:
                             if field not in _KNOWN_AGENT_FIELDS:
                                 warnings.append(

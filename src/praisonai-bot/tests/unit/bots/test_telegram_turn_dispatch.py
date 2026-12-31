@@ -715,3 +715,24 @@ def test_cancel_run_prefers_the_run_of_the_chat():
     assert session.cancel_run("5", chat_id="elsewhere") and session.cancel_run("5")
     assert not session.cancel_run("7", chat_id="A")
     assert stopped == ["a", "b", "b"]
+
+
+@pytest.mark.asyncio
+async def test_stop_drops_text_waiting_in_the_window(start):
+    api, agent, stop = await start(debounce_ms=400)
+    agent.release.set()
+    try:
+        api.say("one", "two")
+        await api.until(lambda: api.bot._debouncer.pending_count == 1)
+        api.say("other", user=6, chat=6)
+        await api.until(lambda: api.bot._debouncer.pending_count == 2)
+        api.say("/stop")
+        await api.until(lambda: any("task cancelled" in t or "No active" in t for t in api.sent))
+        await asyncio.sleep(0.6)  # the window of both senders has ended
+        assert agent.calls == ["other"]
+        assert any("task cancelled" in t for t in api.sent)
+        api.say("later")
+        await api.until(lambda: "answer to later" in api.sent)
+        assert agent.calls == ["other", "later"]
+    finally:
+        await stop()

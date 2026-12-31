@@ -716,3 +716,26 @@ class TestScheduleLoop:
         from praisonaiagents.scheduler import ScheduleLoop
         assert ScheduleLoop is not None
 
+
+
+@pytest.mark.parametrize("target", ["whatsapp:", ":1", "telegram::5", " "])
+def test_schedule_add_refuses_a_target_without_chat_or_platform(tmp_path, target):
+    from praisonaiagents.tools.schedule_tools import schedule_add
+    with patch('praisonaiagents.tools.schedule_tools._get_store') as mock_gs:
+        from praisonaiagents.scheduler.store import FileScheduleStore
+        store = FileScheduleStore(store_dir=str(tmp_path))
+        mock_gs.return_value = store
+        result = schedule_add(name="j", schedule="hourly", message="x", deliver=target)
+    assert result.startswith("Error adding schedule")
+    assert store.list() == []
+
+
+@pytest.mark.parametrize("target", ["telegram", "telegram:1", "telegram:1:2", "all"])
+def test_schedule_add_keeps_complete_targets(tmp_path, target):
+    from praisonaiagents.tools.schedule_tools import schedule_add
+    with patch('praisonaiagents.tools.schedule_tools._get_store') as mock_gs:
+        from praisonaiagents.scheduler.store import FileScheduleStore
+        store = FileScheduleStore(store_dir=str(tmp_path))
+        mock_gs.return_value = store
+        schedule_add(name="j", schedule="hourly", message="x", deliver=target)
+    assert len(store.list()) == 1

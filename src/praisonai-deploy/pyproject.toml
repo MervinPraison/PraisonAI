@@ -60,3 +60,6 @@ markers = [
     "network: marks tests requiring network access",
     "integration: marks integration tests",
 ]
+
+[tool.setuptools.package-data]
+praisonai_deploy = ["infra/**/*", "infra/**/.*"]

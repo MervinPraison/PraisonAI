@@ -51,3 +51,23 @@ def test_cleanup_runtime_does_not_wait_for_a_runtime_that_hangs(monkeypatch):
         assert timeouts == [5]
     finally:
         release.set()
+
+
+def test_a_stuck_doctor_check_does_not_hold_the_process():
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import time\n"
+        "from praisonai_code.cli.features.doctor.engine import DoctorEngine\n"
+        "from praisonai_code.cli.features.doctor.models import DoctorConfig\n"
+        "r = DoctorEngine(DoctorConfig()).run_check('stuck', lambda config: time.sleep(60), timeout=0.1)\n"
+        "print(r.status.value, flush=True)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=40,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "error"

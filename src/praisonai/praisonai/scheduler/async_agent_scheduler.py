@@ -61,7 +61,8 @@ class AsyncBlueprintAgent(_BlueprintCost):
         from praisonaiagents import Agent
         from praisonai._async_bridge import run_sync
         agent = self._watch(Agent(instructions=self.prompt_text))
-        return run_sync(adispatch_agent(agent, self.prompt_text))
+        # The scheduler's limit, so that a run it gave up on does not go on for ever.
+        return run_sync(adispatch_agent(agent, self.prompt_text), timeout=self.run_limit)
 
 
 class AsyncAgentExecutorInterface(ABC):
@@ -158,6 +159,8 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
         self.on_success = on_success
         self.on_failure = on_failure
         self.timeout = timeout
+        if isinstance(agent, _BlueprintCost):
+            agent.run_limit = timeout or None
         self.max_cost = max_cost
         self.deliver = deliver or (self.config.get("deliver", "") if self.config else "")
         self._delivery = None
@@ -551,7 +554,9 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             logger.warning(f"Budget limit reached: ${self._total_cost:.4f} >= ${self.max_cost}; skipping run")
             return None
         try:
-            result = await self._executor.execute(self.task)
+            result = await asyncio.wait_for(
+                self._executor.execute(self.task), timeout=self.timeout or None
+            )
             logger.info(f"One-time async execution successful: {result}")
 
             # Deliver to the configured chat target (if any) off the event loop,

@@ -455,3 +455,25 @@ def test_a_saved_recipe_schedule_starts_with_the_printed_command(commands, tmp_p
     # The interval and the attempts come from the file.
     assert commands[1][3:] == ["schedule", str(tmp_path / "saved.yaml")]
     assert "daily" in _invoke("describe", "saved").output
+
+
+@pytest.mark.parametrize("target", ["whatsapp:", ":1", "telegram::5", " "])
+def test_incomplete_delivery_target_is_refused_before_anything_happens(
+    target, commands, tmp_path, monkeypatch
+):
+    import praisonaiagents.tools.schedule_tools as tools
+    from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
+
+    store = ConfigYamlScheduleStore(str(tmp_path / "c.yaml"))
+    monkeypatch.setattr(tools, "_get_store", lambda: store)
+    for option, args in (
+        ("--deliver", ("add", "j", "-s", "hourly", "--deliver", target)),
+        ("--failure-deliver", ("add", "j", "-s", "hourly", "--deliver", "telegram:1",
+                               "--failure-deliver", target)),
+        ("--deliver", ("start", "n", "task", "--deliver", target)),
+    ):
+        result = _invoke(*args)
+        assert result.exit_code == 1, (option, result.output)
+        assert option in result.output
+    assert store.list() == []
+    assert commands == []

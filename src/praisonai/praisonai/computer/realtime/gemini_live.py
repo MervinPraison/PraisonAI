@@ -27,11 +27,11 @@ MALFORMED_CALL_LIMIT: int = 3
 class GeminiLiveConfig:
     """Configuration for :class:`GeminiLiveSession`."""
 
-    model: str = "models/gemini-2.5-flash-native-audio-preview-09-2025"
+    model: str = "models/gemini-live-1"
     api_key: Optional[str] = None
     endpoint: str = (
         "wss://generativelanguage.googleapis.com/ws/"
-        "google.ai.generativelanguage.v1beta.BidiGenerateContent"
+        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     )
     system_instruction: str = ""
     tools: Tuple[Dict[str, Any], ...] = ()
@@ -167,6 +167,7 @@ class GeminiLiveSession:
         resumption: Dict[str, Any] = {"handle": handle} if handle else {}
         setup: Dict[str, Any] = {
             "model": self.config.model,
+            "generationConfig": {"responseModalities": ["AUDIO"]},
             "contextWindowCompression": {"slidingWindow": {}},
             "sessionResumption": resumption,
         }
@@ -561,12 +562,10 @@ class GeminiLiveSession:
         await self._send_json(
             {
                 "realtimeInput": {
-                    "mediaChunks": [
-                        {
-                            "mimeType": f"audio/pcm;rate={target}",
-                            "data": base64.b64encode(payload_bytes).decode("ascii"),
-                        }
-                    ]
+                    "audio": {
+                        "mimeType": f"audio/pcm;rate={target}",
+                        "data": base64.b64encode(payload_bytes).decode("ascii"),
+                    }
                 }
             }
         )
@@ -612,12 +611,10 @@ class GeminiLiveSession:
             await self._send_json(
                 {
                     "realtimeInput": {
-                        "mediaChunks": [
-                            {
-                                "mimeType": mime_type,
-                                "data": encoded,
-                            }
-                        ]
+                        "video": {
+                            "mimeType": mime_type,
+                            "data": encoded,
+                        }
                     }
                 }
             )

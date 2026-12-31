@@ -16,3 +16,21 @@ def test_equal_priority_prompts_keep_fifo_after_urgent_message(monkeypatch):
     assert queue.peek() == "interrupt"
     assert queue.get_all() == expected
     assert [queue.dequeue() for _ in expected] == expected
+
+
+def test_priorities_can_be_given_by_name():
+    from praisonaiagents import Agent
+    from praisonaiagents.agent.message_queue import AgentMessageQueue, MessagePriority
+    from praisonaiagents.agent.protocols import SteeringPriority
+
+    agent = Agent(instructions="x", message_steering=True)
+    for level in SteeringPriority:  # LOW first
+        assert agent.steer(f"note {level.name}", priority=level)
+    notes = agent._drain_steering_messages()
+    wanted = ["INTERRUPT", "URGENT", "HIGH", "NORMAL", "LOW"]
+    assert [name for note in notes for name in wanted if f"note {name}" in note] == wanted
+
+    queue = AgentMessageQueue()
+    queue.enqueue("normal", MessagePriority.NORMAL)
+    queue.enqueue("urgent", MessagePriority.URGENT)
+    assert queue.dequeue() == "urgent"

@@ -345,3 +345,71 @@ class TestComparisonEvalIntegration:
         
         assert evaluator.input_text == "What is 2+2?"
         assert evaluator.criteria == ["accuracy", "clarity", "helpfulness"]  # defaults
+
+
+
+class TestWrongWinners:
+    """The judge names the losing side first, the names clash, or there is no judge."""
+
+    @pytest.mark.parametrize("text, expected", [
+        ("Output B is worse than Output A", "agent_a"),
+        ("Output A loses to Output B", "agent_b"),
+        ("Output A is weaker than Output B", "agent_b"),
+        ("Output B is clearly worse", "agent_a"),
+        ("Output B (detailed) is much less accurate", "agent_a"),
+        ("Output A is not as good as Output B", "agent_b"),
+        ("Output B is the loser", "agent_a"),
+        ("**Output A** is inferior", "agent_b"),
+        # Not clear enough to name a winner.
+        ("Output B is not worse than Output A", "tie"),
+        ("Output A is not better than Output B", "tie"),
+        ("Output A did not win", "tie"),
+        ("Output A is worse on style, but wins overall", "tie"),
+        # A remark about the winner does not turn it into the loser.
+        ("Output A, less wordy", "agent_a"),
+        ("Output A - B is worse", "agent_a"),
+        ("Output A wins, no errors", "agent_a"),
+        ("Output A is less wordy", "agent_a"),
+        ("Output A is better, Output B is worse", "agent_a"),
+    ])
+    def test_a_losing_side_named_first(self, text, expected):
+        assert _judge(f"Overall Winner: {text}")["winner"] == expected
+
+    @staticmethod
+    def _run(name_a, name_b, reply, **kwargs):
+        agents = [Mock(), Mock()]
+        for agent, name in zip(agents, (name_a, name_b)):
+            agent.name = name
+            agent.start.return_value = "output"
+        with patch.object(ComparisonGrader, "_make_llm_call", **reply):
+            return ComparisonEval(
+                input_text="q", agent_a=agents[0], agent_b=agents[1], criteria=["Accuracy"],
+            ).run(**{"print_summary": False, **kwargs})
+
+    @pytest.mark.parametrize("names, shown", [
+        ((None, None), ("Agent_A", "Agent_B")),
+        (("", "detailed"), ("Agent_A", "detailed")),
+        (("bot", "bot"), ("bot (A)", "bot (B)")),
+        ((None, "Agent_A"), ("Agent_A (A)", "Agent_A (B)")),
+        (("bot", "helper"), ("bot", "helper")),
+    ])
+    def test_each_side_keeps_its_own_score(self, names, shown):
+        reply = "Criterion: accuracy\nOutput A Score: 9\nOutput B Score: 2\nOverall Winner: {}\nConfidence: 8"
+        for winner in ("A", shown[0]):
+            result = self._run(*names, {"return_value": reply.format(winner)})
+            assert (result.agent_a_name, result.agent_b_name) == shown
+            assert (result.overall_score_a, result.overall_score_b) == (9.0, 2.0)
+            assert result.winner == "agent_a"
+            assert result.error is None
+            saved = result.to_dict()
+            assert saved["overall_scores"] == {shown[0]: 9.0, shown[1]: 2.0}
+            assert set(saved["outputs"]) == set(shown)
+            assert "error" not in saved
+
+    def test_a_judge_that_cannot_be_reached_is_reported(self, capsys):
+        result = self._run("a", "b", {"side_effect": ConnectionError("no route")}, print_summary=True)
+        assert result.winner == "tie"
+        assert result.error == "no route"
+        assert result.to_dict()["error"] == "no route"
+        assert result.reasoning["accuracy"].startswith("Error during evaluation")
+        assert "No comparison took place: no route" in capsys.readouterr().out

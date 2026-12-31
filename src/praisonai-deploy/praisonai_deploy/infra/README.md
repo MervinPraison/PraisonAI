@@ -1,6 +1,6 @@
-# PraisonAI deployment infra (C14 — not PyPI)
+# PraisonAI deployment infra (C14 — shipped in the package)
 
-Checkout-only deployment assets for `praisonai-deploy`. Not shipped in the PyPI wheel.
+Deployment assets of `praisonai-deploy`, shipped in the PyPI wheel.
 
 | Path | Purpose |
 |------|---------|
@@ -10,18 +10,18 @@ Checkout-only deployment assets for `praisonai-deploy`. Not shipped in the PyPI 
 
 Gateway Helm chart lives under **praisonai-bot** (C9 runtime owner):
 
-[`../../praisonai-bot/infra/helm/praisonai-gateway/`](../../praisonai-bot/infra/helm/praisonai-gateway/)
+[`../../../praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway/`](../../../praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway/)
 
 ## Environment overrides
 
 | Variable | Purpose |
 |----------|---------|
-| `PRAISONAI_INFRA_ROOT` | C14 infra root (`…/src/praisonai-deploy/infra`) |
+| `PRAISONAI_INFRA_ROOT` | C14 infra root (`…/src/praisonai-deploy/praisonai_deploy/infra`) |
 | `PRAISONAI_COMPOSE_STACK` | Full path to compose stack dir (contains `docker-compose.yml`) |
 | `PRAISONAI_HELM_ROOT` | Helm parent dir searched first (must contain chart subfolders) |
 | `PRAISONAI_STARTERS_ROOT` | Starters index directory (contains `templates.yaml`) |
 
-Gateway charts are discovered from `src/praisonai-bot/infra/helm/` automatically in a full monorepo checkout.
+Gateway charts are discovered from `src/praisonai-bot/praisonai_bot/infra/helm/` automatically in a full monorepo checkout.
 
 ## Quick start
 
@@ -30,15 +30,15 @@ Gateway charts are discovered from `src/praisonai-bot/infra/helm/` automatically
 praisonai deploy compose up --file agents.yaml
 
 # Helm gateway (C9 chart)
-helm install praisonai-gateway ./src/praisonai-bot/infra/helm/praisonai-gateway \
+helm install praisonai-gateway ./src/praisonai-bot/praisonai_bot/infra/helm/praisonai-gateway \
   --set auth.existingSecret=praisonai-gateway-auth
 
 # Helm agents API (C14 chart)
-helm install praisonai-api ./src/praisonai-deploy/infra/helm/praisonai-agents-api \
+helm install praisonai-api ./src/praisonai-deploy/praisonai_deploy/infra/helm/praisonai-agents-api \
   --set auth.existingSecret=praisonai-api-auth \
   --set postgres.auth.existingSecret=praisonai-postgres-auth
 
-# Or use CLI wrappers (monorepo checkout)
+# Or use CLI wrappers (also from a PyPI install)
 praisonai deploy helm --chart gateway --release praisonai-gateway
 praisonai deploy create --template docker-compose --dir ./my-project
 ```

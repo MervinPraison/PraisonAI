@@ -10,8 +10,8 @@ if ! command -v helm >/dev/null 2>&1; then
 fi
 
 HELM_ROOTS=(
-  "$ROOT/src/praisonai-bot/infra/helm"
-  "$ROOT/src/praisonai-deploy/infra/helm"
+  "$ROOT/src/praisonai-bot/praisonai_bot/infra/helm"
+  "$ROOT/src/praisonai-deploy/praisonai_deploy/infra/helm"
 )
 
 charts=()

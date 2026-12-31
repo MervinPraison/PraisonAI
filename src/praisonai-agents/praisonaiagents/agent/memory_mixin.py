@@ -1306,6 +1306,10 @@ class MemoryMixin:
             {"agent_id": getattr(self, "agent_id", getattr(self, "name", None))},
         )
 
+    #: False for a helper agent that writes facts to a memory with its tools: its
+    #: own work order and answer are not something to remember.
+    _persists_turns = True
+
     def _persist_memory_turn(self, user_message: str, assistant_response: str):
         """Persist a raw conversation turn to the memory store.
 
@@ -1328,7 +1332,8 @@ class MemoryMixin:
         (AGENTS.md §4.5). On the sync path (no running loop) it writes inline.
         """
         memory = getattr(self, "_memory_instance", None)
-        if memory is None or not assistant_response or self._memory_writes_disabled():
+        if (memory is None or not assistant_response or not self._persists_turns
+                or self._memory_writes_disabled()):
             return
         long_store = getattr(memory, "store_long_term", None) or getattr(memory, "add_long_term", None)
         short_store = getattr(memory, "store_short_term", None) or getattr(memory, "add_short_term", None)

@@ -16,6 +16,20 @@ from ..output.console import get_output_controller
 app = typer.Typer(help="Scheduler management")
 
 
+def _check_deliver(output, option: str, token: Optional[str]) -> None:
+    """Refuse a target such as ``telegram:`` before a job is stored or started."""
+    if not token:
+        return
+    from praisonaiagents.scheduler.models import DeliveryTarget
+
+    try:
+        if DeliveryTarget.parse(token) is None:
+            raise ValueError("the target is blank")
+    except ValueError as e:
+        output.print_error(f"{option}: {e}")
+        raise typer.Exit(1)
+
+
 def _run_schedule(args: list, **options) -> int:
     """Run schedule command with args; ``options`` become the handler's parsed flags."""
     try:
@@ -82,6 +96,8 @@ def schedule_add_cmd(
         praisonai schedule add "nightly-refactor" -s "cron:0 2 * * *" -m "tidy utils.py, run tests" --backend claude-code --backend-cwd ~/proj --deliver telegram
     """
     output = get_output_controller()
+    _check_deliver(output, "--deliver", deliver)
+    _check_deliver(output, "--failure-deliver", failure_deliver)
     if (
         backend
         and isinstance(backend_timeout, (int, float))
@@ -280,6 +296,7 @@ def schedule_start(
         task = agents_file
         agents_file = name or os.path.splitext(os.path.basename(task))[0]
 
+    _check_deliver(get_output_controller(), "--deliver", deliver)
     args = ["start", agents_file] if daemon else []
     if recipe:
         args.extend(["--recipe", recipe])

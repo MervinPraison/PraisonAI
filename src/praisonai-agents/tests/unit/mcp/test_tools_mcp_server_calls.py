@@ -1,6 +1,7 @@
 """A client sees the parameters of the tools of ``ToolsMCPServer`` and can call them."""
 
 import asyncio
+import contextlib
 import types
 from typing import Callable
 
@@ -123,12 +124,34 @@ def test_a_server_without_any_offered_tool_is_an_error():
 
 def test_the_stdio_server_leaves_stdout_to_the_protocol(monkeypatch, capsys):
     server = ToolsMCPServer(tools=[search])
-    monkeypatch.setattr(server.get_fastmcp(), "run", lambda: None)
+    monkeypatch.setattr(asyncio, "run", lambda serve: serve.close())  # do not serve
 
     server.run_stdio()
 
     printed = capsys.readouterr()
     assert printed.out == "" and "search" in printed.err
+
+
+def test_what_a_tool_prints_while_serving_goes_to_stderr(monkeypatch, capsys):
+    stdio = pytest.importorskip("mcp.server.stdio")
+
+    @contextlib.asynccontextmanager
+    async def no_transport():
+        yield None, None
+
+    async def run(*args):
+        print("from a tool")
+
+    server = ToolsMCPServer(tools=[search])
+    fastmcp = server.get_fastmcp()
+    monkeypatch.setattr(fastmcp._mcp_server, "run", run)
+    monkeypatch.setattr(server, "get_fastmcp", lambda: fastmcp)
+    monkeypatch.setattr(stdio, "stdio_server", no_transport)
+
+    server.run_stdio()
+
+    printed = capsys.readouterr()
+    assert printed.out == "" and "from a tool" in printed.err
 
 
 def test_the_built_in_memory_tools_are_offered():

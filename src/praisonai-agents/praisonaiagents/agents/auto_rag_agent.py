@@ -278,7 +278,11 @@ class AutoRagAgent:
         if budget is not None and callable(budgeted_retrieve):
             retrieve = partial(budgeted_retrieve, rag, budget)
         scope = {"user_id": user_id or getattr(self.agent, 'user_id', None)}
-        if not self._agents_own_rag or not isinstance(self.agent, Agent):
+        # A pipeline that the caller built over the agent's own store is its knowledge too.
+        own = self._agents_own_rag or (
+            isinstance(self.agent, Agent) and getattr(rag, "knowledge", None) is not None
+            and rag.knowledge is self.agent.knowledge)
+        if not own or not isinstance(self.agent, Agent):
             return retrieve(**options, **scope)
         agent_scope = _knowledge_scope(self.agent)
         if user_id:
@@ -467,19 +471,16 @@ Answer:"""
         Currently wraps sync version. Can be extended for true async.
         """
         import asyncio
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            lambda: self.chat(
-                message=message,
-                force_retrieval=force_retrieval,
-                skip_retrieval=skip_retrieval,
-                top_k=top_k,
-                hybrid=hybrid,
-                rerank=rerank,
-                user_id=user_id,
-                **kwargs,
-            ),
+        return await asyncio.to_thread(  # keeps the caller's context variables
+            self.chat,
+            message,
+            force_retrieval=force_retrieval,
+            skip_retrieval=skip_retrieval,
+            top_k=top_k,
+            hybrid=hybrid,
+            rerank=rerank,
+            user_id=user_id,
+            **kwargs,
         )
     
     # Alias for consistency with Orchestrator pattern

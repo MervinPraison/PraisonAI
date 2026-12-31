@@ -65,3 +65,14 @@ def test_inactive_safety_field_does_not_block(extras, caplog):
 def test_unparseable_approval_fails_closed():
     with pytest.raises(ValueError, match="cannot enforce safety"):
         warn_unsupported_fields(_Adapter(), {"role": "r", "approval": {"typo": 1}})
+
+
+@pytest.mark.parametrize("extras", [
+    {"guardrail": "t"}, {"tasks": {"a": {"guardrail": "t"}}}, {"tasks": {"a": {"guardrails": "t"}}},
+])
+def test_dropped_guardrail_fails_closed(extras):
+    from praisonai.scheduler.yaml_loader import create_agent_from_config
+    with pytest.raises(ValueError, match="guardrail"):
+        warn_unsupported_fields(_Adapter(), {"role": "r", **extras})
+    with pytest.raises(ValueError, match="guardrail"):
+        create_agent_from_config({"role": "r", "instructions": "i", **extras})

@@ -51,6 +51,16 @@ class TestGeminiLiveSession:
         assert setup["contextWindowCompression"] == {"slidingWindow": {}}
         assert "sessionResumption" in setup
 
+    def test_default_address_model_and_audio_answers(self) -> None:
+        config = GeminiLiveConfig()
+        assert config.endpoint == (
+            "wss://generativelanguage.googleapis.com/ws/"
+            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        )
+        setup = GeminiLiveSession(transport=_FakeTransport()).build_setup_envelope()["setup"]
+        assert setup["model"] == "models/gemini-live-1"
+        assert setup["generationConfig"] == {"responseModalities": ["AUDIO"]}
+
     def test_resumption_handle_ttl_goaway_and_invalid_reset(self) -> None:
         now = [100.0]
         transport = _FakeTransport()
@@ -110,14 +120,14 @@ class TestGeminiLiveSession:
             image_msgs = [
                 m for m in transport.sent
                 if "realtimeInput" in m
-                and m["realtimeInput"]["mediaChunks"][0]["mimeType"] == "image/jpeg"
+                and m["realtimeInput"].get("video", {}).get("mimeType") == "image/jpeg"
             ]
             assert len(image_msgs) == 2
 
             # Audio 48k -> 16k auto-resampling (960 samples -> 320 samples = 640 bytes)
             pcm_48k = array.array("h", [500] * 960).tobytes()
             await session.send_audio(pcm_48k, sample_rate=48000)
-            audio_chunk = transport.sent[-1]["realtimeInput"]["mediaChunks"][0]
+            audio_chunk = transport.sent[-1]["realtimeInput"]["audio"]
             assert audio_chunk["mimeType"] == "audio/pcm;rate=16000"
             assert len(base64.b64decode(audio_chunk["data"])) == 640
 

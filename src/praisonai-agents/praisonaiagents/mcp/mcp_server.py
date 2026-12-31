@@ -268,8 +268,22 @@ class ToolsMCPServer:
         # stdout carries the protocol
         print(f"🚀 Starting MCP server '{self.name}' with stdio transport", file=sys.stderr)
         print(f"🛠️  Available tools: {', '.join(self.get_tool_names())}", file=sys.stderr)
-        
-        mcp.run()
+
+        import asyncio
+        import contextlib
+        from mcp.server.stdio import stdio_server
+
+        async def serve() -> None:
+            async with stdio_server() as (read_stream, write_stream):
+                # The transport holds the real stdout now. Whatever a tool prints
+                # goes to stderr, as stdout carries protocol messages only.
+                with contextlib.redirect_stdout(sys.stderr):
+                    server = mcp._mcp_server
+                    await server.run(
+                        read_stream, write_stream, server.create_initialization_options()
+                    )
+
+        asyncio.run(serve())
     
     def run_sse(
         self,

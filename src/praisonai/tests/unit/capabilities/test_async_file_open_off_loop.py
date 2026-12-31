@@ -1,6 +1,7 @@
 """Async capability wrappers must open file paths off the event-loop thread."""
 
 import asyncio
+import importlib
 import io
 import sys
 import threading
@@ -137,6 +138,30 @@ def test_cancelled_atranscribe_closes_file_returned_by_worker(monkeypatch):
         assert handle.closed
 
     asyncio.run(run())
+
+
+def test_aocr_reads_document_off_loop(monkeypatch):
+    # Importing ``praisonai.capabilities.ocr`` puts the module, not the function, on the package.
+    ocr = importlib.import_module("praisonai.capabilities.ocr")
+
+    calls = _install_open_recorder(monkeypatch, ocr)
+    loop_id = _run(lambda: ocr.aocr("scan.pdf"))
+    assert [p for p, _ in calls] == ["scan.pdf"]
+    assert all(tid != loop_id for _, tid in calls)
+
+
+@pytest.mark.parametrize("module, name, twin, args", [
+    ("search", "search", "asearch", ("news",)),
+    ("skills", "skill_list", "askill_list", ()),
+    ("skills", "skill_load", "askill_load", ("pdf",)),
+])
+def test_blocking_twin_runs_off_loop(monkeypatch, module, name, twin, args):
+    module = importlib.import_module(f"praisonai.capabilities.{module}")
+    threads = []
+    monkeypatch.setattr(module, name, lambda **kwargs: threads.append(threading.get_ident()) or "answer")
+    loop_id = _run(lambda: getattr(module, twin)(*args))
+    assert len(threads) == 1 and threads[0] != loop_id
+
 
 
 def test_aocr_reads_path_off_loop(monkeypatch):

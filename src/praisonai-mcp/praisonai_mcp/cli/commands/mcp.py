@@ -651,13 +651,20 @@ def mcp_run(
         output.print_error("Remote MCP servers require --transport sse.")
         raise typer.Exit(1)
     
-    output.print_info(f"Starting MCP server: {name}")
+    def say(text: str) -> None:
+        # Over stdio, stdout carries JSON-RPC only.
+        if transport == "stdio":
+            typer.echo(text, err=True)
+        else:
+            output.print(text)
+
+    say(f"Starting MCP server: {name}")
     if not is_remote:
-        output.print(f"  Command: {server.command} {' '.join(server.args)}")
-    output.print(f"  Transport: {transport}")
+        say(f"  Command: {server.command} {' '.join(server.args)}")
+    say(f"  Transport: {transport}")
     
     if transport == "sse":
-        output.print(f"  Endpoint: http://{host}:{port}/sse")
+        say(f"  Endpoint: http://{host}:{port}/sse")
     
     import subprocess
     import os
@@ -670,7 +677,7 @@ def mcp_run(
                 env.update(server.env)
 
             # Run in stdio mode - pass through stdin/stdout
-            output.print_info("Running in stdio mode. Press Ctrl+C to stop.")
+            say("Running in stdio mode. Press Ctrl+C to stop.")
             proc = subprocess.Popen(
                 cmd,
                 stdin=sys.stdin,

@@ -198,6 +198,8 @@ def schedule_add(
         origin = None
         
         if deliver:
+            if DeliveryTarget.parse(deliver) is None:  # raises for "telegram:"
+                raise ValueError("deliver is blank")
             # Special handling for "origin" token - validate we have context
             if deliver == "origin":
                 if channel and channel_id:

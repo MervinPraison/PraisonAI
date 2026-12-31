@@ -90,4 +90,5 @@ where = ["."]
 include = ["praisonai_bot*"]
 
 [tool.setuptools.package-data]
+praisonai_bot = ["infra/**/*", "infra/**/.*"]
 "praisonai_bot.bots" = ["*.json"]
