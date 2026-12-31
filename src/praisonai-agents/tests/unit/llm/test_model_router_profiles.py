@@ -102,3 +102,42 @@ def test_named_retiring_models_are_still_used():
         primary_model="gpt-4o", routing_strategy="manual", instructions="x", api_key="k", rules=False
     )
     assert manual._route("Implement and debug a parser") == "gpt-4o"
+
+
+def test_retiring_models_disable_auto_select():
+    router = ModelRouter()
+    for retiring in ("gpt-4o", "gpt-4o-mini"):
+        assert router.get_model_info(retiring).auto_select is False
+    for current in ("gpt-6-luna", "gpt-6.2-sol"):
+        assert router.get_model_info(current).auto_select is True
+
+
+def test_auto_select_false_prevents_failover_and_cost_routing():
+    from dataclasses import replace
+    from praisonaiagents.agent.router_agent import RouterAgent
+
+    router = ModelRouter()
+    luna = router.get_model_info("gpt-6-luna")
+    gpt4o = router.get_model_info("gpt-4o")
+    cheap_retiring = replace(router.get_model_info("gpt-4o-mini"), cost_per_1k_tokens=0.00001)
+
+    # Even if gpt-4o is the only COMPLEX-tier model in the pool, auto-selection
+    # must not pick an auto_select=False model when active profiles exist.
+    partial_router = ModelRouter(models=[luna, gpt4o], default_model="gpt-6-luna")
+    assert partial_router.select_model(TASKS[TaskComplexity.COMPLEX]) == "gpt-6-luna"
+
+    # Even if a retiring model is cheaper, auto-selection must skip it.
+    cost_router = ModelRouter(models=[cheap_retiring, luna])
+    assert cost_router.select_model(TASKS[TaskComplexity.SIMPLE], budget_conscious=True) == "gpt-6-luna"
+
+    # RouterAgent without explicit models= must also respect auto_select=False.
+    agent = RouterAgent(
+        model_router=ModelRouter(models=[cheap_retiring, luna, gpt4o]),
+        instructions="x",
+        api_key="k",
+        rules=False,
+    )
+    assert agent.llm == "gpt-6-luna"
+    assert agent._select_model_for_task(TASKS[TaskComplexity.SIMPLE]) == "gpt-6-luna"
+    assert agent._select_model_for_task(TASKS[TaskComplexity.COMPLEX]) == "gpt-6-luna"
+

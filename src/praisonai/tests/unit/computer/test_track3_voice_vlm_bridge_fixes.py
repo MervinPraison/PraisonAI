@@ -374,27 +374,69 @@ def test_pcm16_to_wav_bytes_valid_riff() -> None:
 
 
 def test_build_default_stt_fn_openai_fallback_and_local_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    # OpenAI STT with gpt-transcribe -> whisper-1 fallback
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     models_tried: List[str] = []
 
     class _FakeTranscriptions:
+        def __init__(self, fail_primary: bool = False) -> None:
+            self._fail_primary = fail_primary
+
         def create(self, *, model: str, file: Any) -> Any:
             models_tried.append(model)
             assert file.read(4) == b"RIFF"
-            if model == "gpt-transcribe":
+            if self._fail_primary and model == "gpt-transcribe":
                 raise RuntimeError("model unavailable")
             return SimpleNamespace(text="open safari")
 
     class _FakeOpenAI:
         def __init__(self, **kw: Any) -> None:
-            self.audio = SimpleNamespace(transcriptions=_FakeTranscriptions())
+            self.base_url = kw.get("base_url") or "https://api.openai.com/v1/"
+            # Fail gpt-transcribe on compatible server to verify whisper-1 fallback there only
+            self.audio = SimpleNamespace(
+                transcriptions=_FakeTranscriptions(fail_primary=bool(kw.get("base_url")))
+            )
 
     with patch.dict(sys.modules, {"openai": SimpleNamespace(OpenAI=_FakeOpenAI)}):
+        # OpenAI directly uses gpt-transcribe and never falls back to retiring whisper-1
         stt_fn, backend, hint = build_default_stt_fn(api_key="sk-test", local_only=False)
         assert backend == "openai"
         assert hint is None
         assert stt_fn is not None
         assert stt_fn(b"\x00\x00" * 160, 16000) == "open safari"
+        assert models_tried == ["gpt-transcribe"]
+
+        # When OpenAI gpt-transcribe fails, it falls back to local STT (or raises) — never whisper-1
+        models_tried.clear()
+
+        def _fail_create(*, model: str, file: Any) -> Any:
+            models_tried.append(model)
+            raise RuntimeError("no access")
+
+        with patch.object(_FakeTranscriptions, "create", side_effect=_fail_create):
+            with patch("importlib.util.find_spec", return_value=None), patch("shutil.which", return_value=None):
+                with pytest.raises(RuntimeError, match="no access"):
+                    stt_fn(b"\x00\x00" * 160, 16000)
+            assert models_tried == ["gpt-transcribe"]
+
+            # If a local STT backend exists, OpenAI failure uses it instead of whisper-1
+            models_tried.clear()
+            with (
+                patch("importlib.util.find_spec", return_value=None),
+                patch("shutil.which", side_effect=lambda name: "/usr/bin/whisper-cli" if name == "whisper-cli" else None),
+                patch("subprocess.run", return_value=SimpleNamespace(stdout="local transcript")),
+            ):
+                assert stt_fn(b"\x00\x00" * 160, 16000) == "local transcript"
+            assert models_tried == ["gpt-transcribe"]
+
+        # A server that copies OpenAI's API keeps the gpt-transcribe -> whisper-1 fallback
+        models_tried.clear()
+        compat_stt_fn, backend, hint = build_default_stt_fn(
+            api_key="sk-test", base_url="http://localhost:8880/v1", local_only=False
+        )
+        assert backend == "openai"
+        assert hint is None
+        assert compat_stt_fn is not None
+        assert compat_stt_fn(b"\x00\x00" * 160, 16000) == "open safari"
         assert models_tried == ["gpt-transcribe", "whisper-1"]
 
     # Local-only with no local STT tools returns actionable hint
@@ -460,6 +502,20 @@ def test_build_default_tts_fn_openai_and_macos_say(monkeypatch: pytest.MonkeyPat
         assert tts_fn is not None
         assert len(tts_fn("hello")) == 960
         assert models_tried == ["gpt-4o-mini-tts", "tts-1"]
+
+    # Even if an OpenAI client exposes base_url=None, TTS stays on gpt-audio-1.5 (never tts-1)
+    models_tried.clear()
+
+    class _FakeOpenAINoBaseUrl(_FakeOpenAI):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self.base_url = None
+
+    with patch.dict(sys.modules, {"openai": SimpleNamespace(OpenAI=_FakeOpenAINoBaseUrl)}):
+        tts_fn, _ = build_default_tts_fn(api_key="sk-test", local_only=False)
+        assert tts_fn is not None
+        assert len(tts_fn("hello")) == 960
+        assert models_tried == ["gpt-audio-1.5"]
 
     # Local macOS say produces exact 24 kHz PCM16 LE mono bytes (no RIFF header)
     if sys.platform == "darwin":

@@ -293,7 +293,8 @@ def build_default_stt_fn(
 
     Order:
     1. When ``not local_only`` and an OpenAI key is available (explicit or ``OPENAI_API_KEY``),
-       calls OpenAI ``/v1/audio/transcriptions`` (``gpt-transcribe`` -> ``whisper-1``).
+       calls ``/v1/audio/transcriptions`` with ``gpt-transcribe`` (falling back to local STT
+       on OpenAI, or ``whisper-1`` only for non-OpenAI compatible ``base_url`` servers).
     2. Local probe order: ``mlx_whisper``, ``faster_whisper``, ``whisper-cli`` / ``whisper``.
     3. Otherwise returns ``(None, "unavailable", actionable_hint)``.
     """
@@ -307,26 +308,55 @@ def build_default_stt_fn(
             if not pcm_bytes:
                 return ""
             from openai import OpenAI
+            from urllib.parse import urlparse
 
             client = OpenAI(**client_kwargs)
             wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate, channels=1)
             buf = io.BytesIO(wav_bytes)
             buf.name = "audio.wav"
-            try:
-                resp = client.audio.transcriptions.create(
-                    model="gpt-transcribe",
-                    file=buf,
-                )
-            except Exception as primary_exc:
-                logger.debug(
-                    "gpt-transcribe failed (%s); falling back to whisper-1",
-                    primary_exc,
-                )
-                buf.seek(0)
-                resp = client.audio.transcriptions.create(
-                    model="whisper-1",
-                    file=buf,
-                )
+            client_base = str(
+                getattr(client, "base_url", None)
+                or base_url
+                or os.environ.get("OPENAI_BASE_URL")
+                or "https://api.openai.com/v1/"
+            )
+            host = (urlparse(client_base).hostname or "").lower()
+            is_openai = host == "api.openai.com" or host.endswith(".openai.com")
+            if is_openai:
+                try:
+                    resp = client.audio.transcriptions.create(
+                        model="gpt-transcribe",
+                        file=buf,
+                    )
+                except Exception as exc:
+                    # OpenAI retires whisper-1 on Feb 26, 2027; never fall back to it on OpenAI.
+                    local_stt, backend, _hint = build_default_stt_fn(local_only=True)
+                    if local_stt is None:
+                        raise
+                    logger.warning(
+                        "OpenAI transcription failed (%s, status %s); using %s instead.",
+                        type(exc).__name__,
+                        getattr(exc, "status_code", None),
+                        backend,
+                    )
+                    return local_stt(pcm_bytes, sample_rate)
+            else:
+                # A server that copies OpenAI's API, set through the base URL.
+                try:
+                    resp = client.audio.transcriptions.create(
+                        model="gpt-transcribe",
+                        file=buf,
+                    )
+                except Exception as primary_exc:
+                    logger.debug(
+                        "gpt-transcribe failed (%s); falling back to whisper-1",
+                        primary_exc,
+                    )
+                    buf.seek(0)
+                    resp = client.audio.transcriptions.create(
+                        model="whisper-1",
+                        file=buf,
+                    )
             text = getattr(resp, "text", None)
             if text is None:
                 text = resp.get("text", "") if isinstance(resp, Mapping) else str(resp)
@@ -515,8 +545,14 @@ def build_default_tts_fn(
             )
 
             client = OpenAI(**client_kwargs)
-            model = default_speech_model(str(client.base_url))
-            if uses_chat_audio(model, str(client.base_url)):
+            client_base = str(
+                getattr(client, "base_url", None)
+                or base_url
+                or os.environ.get("OPENAI_BASE_URL")
+                or "https://api.openai.com/v1/"
+            )
+            model = default_speech_model(client_base)
+            if uses_chat_audio(model, client_base):
                 try:
                     resp = client.chat.completions.create(
                         model=model.removeprefix("openai/"),
