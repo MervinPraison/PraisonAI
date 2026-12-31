@@ -25,18 +25,21 @@ _SEND_SECONDS = 60.0
 
 
 async def deliver_outcomes(gateway: Any) -> None:
-    """Send every new outcome on the board to the chat its task came from.
+    """Dispatch ready cards (when opted in) and send new outcomes to their chat.
 
-    An outcome that was sent, or that the outbox has, is not sent again. The
-    creator of a task who is on the ``blocklist`` now gets nothing. A task whose
-    channel this gateway does not have is left alone. The caller must not run two
-    sweeps at the same time.
+    Automatic dispatch runs only when the operator sets
+    ``PRAISONAI_KANBAN_DISPATCH=1``; without that opt-in, cards on the board
+    are never executed by the gateway. An outcome that was sent, or that the
+    outbox has, is not sent again. The creator of a task who is on the
+    ``blocklist`` now gets nothing. A task whose channel this gateway does not
+    have is left alone. The caller must not run two sweeps at the same time.
     """
     from ..kanban.paths import get_kanban_db_path
     from ..kanban.sqlite_store import SQLiteKanbanStore
 
     if not get_kanban_db_path().exists():
         return
+    await _dispatch_for_gateway(gateway)
     store = await asyncio.to_thread(SQLiteKanbanStore)
     seen = {outcome["key"] for outcome in await asyncio.to_thread(store.pending_outcomes)}
     if not seen:
@@ -52,6 +55,35 @@ async def deliver_outcomes(gateway: Any) -> None:
                 )
         except Exception:
             logger.exception("Could not send the outcome of kanban task %s", outcome["task_id"])
+
+
+async def _dispatch_for_gateway(gateway: Any) -> None:
+    """Run one kanban dispatch tick for ``gateway`` when explicitly opted in."""
+    from .kanban_dispatcher import KanbanDispatcher, _is_dispatcher_enabled
+
+    dispatcher = getattr(gateway, "_kanban_dispatcher", None)
+    if not _is_dispatcher_enabled():
+        # If dispatch was disabled after spawning workers, reap finished ones
+        # without claiming any new cards.
+        if dispatcher is not None and dispatcher.running_tasks:
+            try:
+                store = dispatcher._get_kanban_store()
+                if store is not None:
+                    await dispatcher._run_blocking(dispatcher._cleanup_completed_tasks, store)
+            except Exception:
+                logger.exception("Could not clean up running kanban workers")
+        return
+
+    if dispatcher is None:
+        dispatcher = KanbanDispatcher()
+        try:
+            setattr(gateway, "_kanban_dispatcher", dispatcher)
+        except AttributeError:
+            logger.debug("Gateway %r does not allow caching _kanban_dispatcher", type(gateway).__name__)
+    try:
+        await dispatcher.dispatch_once()
+    except Exception:
+        logger.exception("Kanban dispatch cycle failed")
 
 
 async def _send(gateway: Any, outcome: Dict[str, Any]) -> bool:
@@ -104,12 +136,15 @@ def _outcome_text(outcome: Dict[str, Any], bot: Any) -> str:
     from praisonaiagents.session.context import neutralize_untrusted_text
 
     from ..bots._redact import redact_outbound_text
+    from .kanban_dispatcher import clean_outcome_detail
 
-    # Redact before cutting: half a secret is no longer recognised as one.
+    # Clean noise/envelopes/tracebacks first, then redact before cutting:
+    # half a secret is no longer recognised as one.
     title = neutralize_untrusted_text(
         redact_outbound_text(outcome["title"], bot), max_chars=_MAX_TITLE_CHARS,
     )
-    detail = redact_outbound_text(outcome["detail"], bot).strip()
+    cleaned = clean_outcome_detail(outcome.get("detail") or "", outcome["status"])
+    detail = redact_outbound_text(cleaned, bot).strip()
     text = f"{title} is {outcome['status']}"
     if detail:
         text += f"\n\n{detail}"

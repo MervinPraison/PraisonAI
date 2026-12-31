@@ -15,7 +15,7 @@ def test_the_card_is_passed_as_the_prompt_argument(monkeypatch, found):
     monkeypatch.setattr("shutil.which", lambda name: found)
     command = KanbanDispatcher()._build_execution_command(Task(id="t", title="Tidy", body="Do it"))
     start = [found] if found else [sys.executable, "-m", "praisonai_code"]
-    assert command == [*start, "run", "Task: Tidy\n\nDetails: Do it"]
+    assert command == [*start, "run", "--output", "json", "Task: Tidy\n\nDetails: Do it"]
 
 
 def test_the_command_line_of_praisonai_code_accepts_it(tmp_path, monkeypatch):
