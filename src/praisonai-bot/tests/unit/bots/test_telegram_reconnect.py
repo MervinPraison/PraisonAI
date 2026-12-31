@@ -204,7 +204,7 @@ def test_wrapped_telegram_network_error_is_recoverable():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode,is_topic", [("draft", True), ("draft", False), ("off", True)])
+@pytest.mark.parametrize("mode,is_topic", [("draft", True), ("draft", False), ("off", True), ("off", False)])
 async def test_telegram_reply_delivery_with_and_without_streaming(polling, monkeypatch, mode, is_topic):
     from praisonaiagents.bots import BotConfig, BotMessage
     from praisonai_bot.bots import telegram as module
@@ -241,6 +241,7 @@ async def test_telegram_reply_delivery_with_and_without_streaming(polling, monke
             assert all(len(send["text"].encode("utf-16-le")) // 2 <= 4096 for send in sends)
             assert sends[0]["reply_to_message_id"] == 21
             assert "reply_to_message_id" not in sends[1]
+            assert [send.get("message_thread_id") for send in sends] == [72 if is_topic else None] * 2
             telegram_api.edit_message_text.assert_not_awaited()
             return
         assert len(sends) == 3
