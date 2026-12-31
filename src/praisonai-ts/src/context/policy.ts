@@ -128,6 +128,8 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   'gemini-3.8-flash': 1048576,
   'gemini-3.5-flash-lite': 1048576,
   'gemini-2.5': 1048576,
+  // The picture model is far smaller: the lower of the sizes Google documents
+  'gemini-2.5-flash-image': 32768,
   'gemini-flash': 1048576,
   'gemini-pro-latest': 1048576,
   'gemini-2.0-flash': 1048576,

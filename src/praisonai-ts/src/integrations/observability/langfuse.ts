@@ -46,6 +46,7 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
   private scores: Array<{ id: string; type: 'score-create'; timestamp: string; body: Record<string, unknown> }> = [];
   private sendingScores?: Promise<void>;
   private warnedAboutTrace = false;
+  private droppedScores = 0;
   private flushTimer?: ReturnType<typeof setInterval>;
   private exitFlush?: ExitFlush;
 
@@ -114,10 +115,10 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
       id, type: 'score-create', timestamp,
       body: {
         id, timestamp, traceId: hexId(metric.traceId, 32), ...(metric.spanId ? { observationId: hexId(metric.spanId, 16) } : {}),
-        name: metric.name, value: metric.value, dataType: 'NUMERIC', ...(metric.tags ? { metadata: metric.tags } : {}),
+        name: metric.name, value: metric.value, dataType: 'NUMERIC', ...(metric.tags ? { metadata: { ...metric.tags } } : {}),
       },
     });
-    if (this.scores.length > MAX_SCORES) this.scores.shift();
+    this.trimScores();
     this.exitFlush?.arm();
     if (this.scores.length === this.config.flushAt) void this.sendScores();
   }
@@ -176,12 +177,32 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
     });
   }
 
+  /** The oldest scores go first; how many is said by the next sending. */
+  private trimScores(): void {
+    const over = this.scores.length - MAX_SCORES;
+    if (over <= 0) return;
+    this.scores.splice(0, over);
+    this.droppedScores += over;
+  }
+
+  private reportDropped(): void {
+    if (!this.droppedScores) return;
+    console.warn(`[OBSERVABILITY] ${this.droppedScores} metric(s) were NOT delivered to langfuse: more than ${MAX_SCORES} were waiting.`);
+    this.droppedScores = 0;
+  }
+
   private sendScores(): Promise<void> {
+    // A pass with nothing to send is not kept, so that a score recorded next is not left to it
+    if (!this.sendingScores && this.scores.length === 0) {
+      this.reportDropped();
+      return Promise.resolve();
+    }
     return (this.sendingScores ??= this.postScores().finally(() => { this.sendingScores = undefined; }));
   }
 
   /** Scores still go to this address, in batches; it is only closed for traces. */
   private async postScores(): Promise<void> {
+    this.reportDropped();
     while (this.scores.length > 0) {
       const batch = this.scores.splice(0, 100);
       let problem = '';
@@ -215,7 +236,9 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
         continue;
       }
       // They have ids, so sending them again is safe. The next flush tries, not the next metric.
-      this.scores = [...batch, ...this.scores].slice(-MAX_SCORES);
+      this.scores = [...batch, ...this.scores];
+      this.trimScores();
+      this.reportDropped();
       console.warn(`[OBSERVABILITY] ${this.scores.length} metric(s) wait for langfuse: ${problem}.`);
       return;
     }
