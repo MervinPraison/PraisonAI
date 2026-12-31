@@ -29,7 +29,7 @@ inputs:
   model:
     description: "Model to use (provider-specific format required for Bedrock/Vertex)"
     required: false
-    default: "claude-opus-5-6"
+    default: "claude-sonnet-5-6"
   use_bedrock:
     description: "Use Amazon Bedrock with OIDC authentication instead of direct Anthropic API"
     required: false
@@ -69,7 +69,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        # Opus 5.6 requires Claude Code >= 2.1.354 (bundled @beta action ships 1.0.x).
+        # Sonnet 5.6 and Opus 5.6 require Claude Code >= 2.1.354 (bundled @beta action ships 1.0.x).
         npm install -g @anthropic-ai/claude-code@latest
         INSTALLED=$(claude --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
         export INSTALLED
@@ -289,11 +289,11 @@ runs:
         INPUT_ALLOWED_TOOLS: ${{ inputs.allowed_tools }}
         INPUT_DISALLOWED_TOOLS: ${{ inputs.disallowed_tools }}
         INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
-        CLAUDE_CODE_SUBAGENT_MODEL: claude-opus-5-6
+        CLAUDE_CODE_SUBAGENT_MODEL: claude-sonnet-5-6
         CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1"
-        ANTHROPIC_DEFAULT_OPUS_MODEL: claude-opus-5-6
-        ANTHROPIC_DEFAULT_SONNET_MODEL: claude-opus-5-6
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: claude-opus-5-6
+        ANTHROPIC_DEFAULT_OPUS_MODEL: claude-sonnet-5-6
+        ANTHROPIC_DEFAULT_SONNET_MODEL: claude-sonnet-5-6
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: claude-sonnet-5-6
       run: |
         echo "🚀 Running Claude Code with GitHub context..."
         

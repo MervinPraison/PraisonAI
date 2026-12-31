@@ -312,7 +312,7 @@ read_pr_meta() {
 }
 
 run_claude() {
-  local tools="" workdir="$handoff/empty" model="claude-opus-5-6" limit=1600 status=0
+  local tools="" workdir="$handoff/empty" model="claude-sonnet-5-6" limit=1600 status=0
   if [[ "$mode" == fix-issue ]]; then
     # Sub-agents get the same tools and folder limits as the main agent.
     tools="Read,Edit,Write,Glob,Grep,Agent"

@@ -28,7 +28,7 @@ probe_token() {
     cd "$dir"
     unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_B CLAUDE_CODE_OAUTH_TOKEN_C
     export CLAUDE_CODE_OAUTH_TOKEN="$1" CLAUDE_CONFIG_DIR="$dir/config" CLAUDE_CODE_MAX_RETRIES=5
-    timeout -k 5 60 claude -p --model claude-opus-5-6 --effort low --tools "" \
+    timeout -k 5 60 claude -p --model claude-sonnet-5-6 --effort low --tools "" \
       --system-prompt "Reply with OK." --setting-sources "" --strict-mcp-config \
       --no-session-persistence --disable-slash-commands OK < /dev/null
   ) > "$dir/out" 2>&1 && ! grep -qiE 'api error|hit your .*limit' "$dir/out"; then
