@@ -28,11 +28,36 @@ _HISTORY_FILE = "history.json"
 _LOCK_FILE = "jobs.lock"
 _MAX_HISTORY = 200
 
-class _ScheduleStoreQueries:
-    """Read-side queries and lease release shared by ``FileScheduleStore``
-    and ``ConfigYamlScheduleStore``: both keep ``_jobs``/``_history`` behind
-    ``_lock`` and expose ``_file_lock``/``_reload_locked``/``_save`` and
-    ``_read_history``/``_save_history``."""
+class _BaseScheduleStore:
+    """Shared CRUD, atomic claim/lease, file locking, and history logic for
+    ``FileScheduleStore`` and ``ConfigYamlScheduleStore``: subclasses own only
+    their on-disk format (``_reload_locked``/``_load``/``_save`` and
+    ``_read_history``/``_save_history``)."""
+
+    _logger = logger
+
+    def _init_store_state(
+        self,
+        path: str,
+        history_path: str,
+        lock_path: str,
+        max_history: int,
+    ) -> None:
+        self._path = path
+        self._history_path = history_path
+        self._lock_path = lock_path
+        self._max_history = max_history
+        self._lock = threading.RLock()
+        self._jobs: Dict[str, ScheduleJob] = {}
+        self._load_error: Optional[str] = None  # last one logged by claim_due
+        self._history: List[RunRecord] = []
+        # Run records whose history write failed; merged into the next save.
+        self._unsaved: List[RunRecord] = []
+        # In-memory record of leases we currently hold, so ``complete`` can
+        # release them. Cross-process leases live in the persisted job
+        # (``lease_until`` / ``lease_owner``) which is the source of truth.
+        self._held_leases: Dict[str, tuple[str, float]] = {}
+        self._default_timezone: Optional[str] = None
 
     def get(self, job_id: str) -> Optional[ScheduleJob]:
         with self._lock:
@@ -91,7 +116,7 @@ class _ScheduleStoreQueries:
             try:
                 self._reload_locked()
             except OSError as e:
-                logger.warning("Lease of schedule job '%s' not released: %s", job_id, e)
+                self._logger.warning("Lease of schedule job '%s' not released: %s", job_id, e)
                 return
             held = self._held_leases.get(job_id)
             if held is not None and held[0] == owner_id and (
@@ -246,34 +271,6 @@ class _ScheduleStoreQueries:
             records = [r for r in records if r.job_id == job_id]
         return records[:limit]
 
-
-class FileScheduleStore(_ScheduleStoreQueries):
-    """CRUD store backed by a single JSON file.
-
-    Thread-safe for multi-agent scenarios.
-    """
-
-    def __init__(self, store_dir: Optional[str] = None, max_history: int = _MAX_HISTORY):
-        self._dir = store_dir or _DEFAULT_DIR
-        self._path = os.path.join(self._dir, _JOBS_FILE)
-        self._history_path = os.path.join(self._dir, _HISTORY_FILE)
-        self._lock_path = os.path.join(self._dir, _LOCK_FILE)
-        self._max_history = max_history
-        self._lock = threading.RLock()
-        self._jobs: Dict[str, ScheduleJob] = {}
-        # Saved entries that are not valid jobs; written back unchanged.
-        self._unread_entries: List[Any] = []
-        self._load_error: Optional[str] = None  # last one logged by claim_due
-        self._history: List[RunRecord] = []
-        # Run records whose history write failed; merged into the next save.
-        self._unsaved: List[RunRecord] = []
-        # In-memory record of leases we currently hold, so ``complete`` can
-        # release them. Cross-process leases live in the persisted job
-        # (``lease_until`` / ``lease_owner``) which is the source of truth.
-        self._held_leases: Dict[str, tuple[str, float]] = {}
-        self._load()
-        self._load_history()
-
     # ── public API ───────────────────────────────────────────────────
 
     def add(self, job: ScheduleJob) -> None:
@@ -328,7 +325,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
                 if job.name == name:
                     if principal is not None and job.principal != principal:
                         continue
-                    removed = self._jobs.pop(jid)
+                    removed = self._pop_job_locked(jid)
                     self._save_or_rollback(jid)
                     break
         if removed is None:
@@ -384,7 +381,7 @@ class FileScheduleStore(_ScheduleStoreQueries):
                 # This runs on every tick: claim nothing, and log it once.
                 if self._load_error != str(e):
                     self._load_error = str(e)
-                    logger.error("No schedule runs until this is repaired: %s", e)
+                    self._logger.error("No schedule runs until this is repaired: %s", e)
                 return []
             self._load_error = None
             changed = False
@@ -405,7 +402,9 @@ class FileScheduleStore(_ScheduleStoreQueries):
                     job._lease_until = 0.0
                     job._lease_owner = None
                     changed = True
-                    if getattr(job, "_retiring", 0) == 1 and not _past_until(job, now):
+                    if getattr(job, "_retiring", 0) == 1 and not _past_until(
+                        job, now, self._default_timezone
+                    ):
                         # First attempt of a spent job crashed: retry once
                         # (unless its ``until`` deadline has passed meanwhile).
                         job._retiring = 2
@@ -413,23 +412,23 @@ class FileScheduleStore(_ScheduleStoreQueries):
                         continue
                 if getattr(job, "_retiring", 0):
                     # Run finished (or its retry was abandoned too): retire.
-                    auto_removed.append(self._jobs.pop(job.id))
+                    auto_removed.append(self._pop_job_locked(job.id))
                     changed = True
                     continue
-                if not _is_due(job, now):
+                if not _is_due(job, now, self._default_timezone):
                     # A job past its ``until`` end instant is not due, but must
                     # still be retired (not left lingering in listings) and
                     # never fired. It is removed here without being claimed so
                     # there is no final stale send.
                     if job.should_retire(now):
-                        auto_removed.append(self._jobs.pop(job.id))
+                        auto_removed.append(self._pop_job_locked(job.id))
                         changed = True
                     continue
                 # Misfire policy: the job is due, but the occurrence it is
                 # firing for may have landed while the process was down. Decide
                 # whether to run it now or record it as ``missed`` (observable)
                 # rather than firing a stale run or dropping it silently.
-                if _is_misfire(job, now):
+                if _is_misfire(job, now, self._default_timezone):
                     # Advance the schedule past the missed slot (so the next
                     # poll does not see it as due again) and record the miss,
                     # without claiming or firing.
@@ -480,7 +479,9 @@ class FileScheduleStore(_ScheduleStoreQueries):
         ``threading`` lock already held by callers — correctness within a
         single process is preserved, only cross-process atomicity is lost.
         """
-        os.makedirs(self._dir, exist_ok=True)
+        lock_dir = os.path.dirname(self._lock_path)
+        if lock_dir:
+            os.makedirs(lock_dir, exist_ok=True)
         fh = None
         locked = False
         try:
@@ -496,9 +497,9 @@ class FileScheduleStore(_ScheduleStoreQueries):
                     msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
                     locked = True
                 except Exception as e:  # pragma: no cover - platform dependent
-                    logger.debug("No OS file lock available (%s); using thread lock only", e)
+                    self._logger.debug("No OS file lock available (%s); using thread lock only", e)
             except Exception as e:  # pragma: no cover - defensive
-                logger.debug("Failed to acquire file lock (%s); using thread lock only", e)
+                self._logger.debug("Failed to acquire file lock (%s); using thread lock only", e)
             yield
         finally:
             if fh is not None:
@@ -513,16 +514,39 @@ class FileScheduleStore(_ScheduleStoreQueries):
                                 fh.seek(0)
                                 msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
                             except Exception:
-                                logger.debug(
+                                self._logger.debug(
                                     "Could not release Windows file lock %s; closing it instead",
                                     self._lock_path, exc_info=True,
                                 )
                 except Exception:
-                    logger.debug(
+                    self._logger.debug(
                         "Could not release file lock %s; closing it instead",
                         self._lock_path, exc_info=True,
                     )
                 fh.close()
+
+
+_ScheduleStoreQueries = _BaseScheduleStore
+
+
+class FileScheduleStore(_BaseScheduleStore):
+    """CRUD store backed by a single JSON file.
+
+    Thread-safe for multi-agent scenarios.
+    """
+
+    def __init__(self, store_dir: Optional[str] = None, max_history: int = _MAX_HISTORY):
+        self._dir = store_dir or _DEFAULT_DIR
+        self._init_store_state(
+            path=os.path.join(self._dir, _JOBS_FILE),
+            history_path=os.path.join(self._dir, _HISTORY_FILE),
+            lock_path=os.path.join(self._dir, _LOCK_FILE),
+            max_history=max_history,
+        )
+        # Saved entries that are not valid jobs; written back unchanged.
+        self._unread_entries: List[Any] = []
+        self._load()
+        self._load_history()
 
     def _reload_locked(self) -> None:
         """Re-read jobs from disk (caller must hold both thread + file lock).

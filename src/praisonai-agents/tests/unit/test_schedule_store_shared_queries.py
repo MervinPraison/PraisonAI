@@ -11,7 +11,38 @@ import pytest
 
 from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
 from praisonaiagents.scheduler.models import Schedule, ScheduleJob
+from praisonaiagents.scheduler.protocols import ScheduleStoreProtocol
 from praisonaiagents.scheduler.store import FileScheduleStore
+
+
+def test_both_stores_share_one_implementation_of_common_methods():
+    shared_methods = (
+        "add",
+        "update",
+        "remove",
+        "remove_by_name",
+        "get",
+        "get_by_name",
+        "list",
+        "claim_due",
+        "complete",
+        "record_run_state",
+        "log_run",
+        "get_history",
+        "_file_lock",
+    )
+    for name in shared_methods:
+        assert getattr(FileScheduleStore, name) is getattr(ConfigYamlScheduleStore, name), (
+            f"{name} should be inherited from one shared base class"
+        )
+        assert name not in FileScheduleStore.__dict__, f"{name} should not be duplicated on FileScheduleStore"
+        assert name not in ConfigYamlScheduleStore.__dict__, (
+            f"{name} should not be duplicated on ConfigYamlScheduleStore"
+        )
+
+
+def test_both_stores_satisfy_protocol(store):
+    assert isinstance(store, ScheduleStoreProtocol)
 
 
 @pytest.fixture(params=["file", "config_yaml"])

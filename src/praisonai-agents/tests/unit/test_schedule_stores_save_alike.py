@@ -7,7 +7,7 @@ from unittest import mock
 import pytest
 import yaml
 
-from praisonaiagents.scheduler import config_store, store as file_store
+from praisonaiagents.scheduler import store as file_store
 from praisonaiagents.scheduler.config_store import ConfigYamlScheduleStore
 from praisonaiagents.scheduler.models import Schedule, ScheduleJob
 from praisonaiagents.scheduler.store import FileScheduleStore
@@ -41,9 +41,7 @@ def test_a_failed_save_raises_changes_nothing_and_fires_no_hook(reopen):
                lambda: store.remove(kept.id), lambda: store.remove_by_name("kept")]
     with mock.patch("os.replace", _full_disk), \
             mock.patch.object(file_store, "emit_schedule_add") as added, \
-            mock.patch.object(config_store, "emit_schedule_add", added), \
-            mock.patch.object(file_store, "emit_schedule_remove") as removed, \
-            mock.patch.object(config_store, "emit_schedule_remove", removed):
+            mock.patch.object(file_store, "emit_schedule_remove") as removed:
         for change in changes:
             with pytest.raises(OSError):
                 change()
@@ -95,13 +93,66 @@ def test_a_failed_removal_keeps_the_state_of_the_job(tmp_path):
 
 def test_a_damaged_config_is_kept_and_add_reports_it(tmp_path):
     store = _config(tmp_path)
-    store.add(_job("one"))
+    kept = _job("one")
+    store.add(kept)
     path = tmp_path / "config.yaml"
     damaged = path.read_text() + "\n  : [cut"
     path.write_text(damaged)
-    with pytest.raises(OSError):
-        store.add(_job("two"))
+    for change in (
+        lambda: store.add(_job("two")),
+        lambda: store.update(kept),
+        lambda: store.remove(kept.id),
+        lambda: store.remove_by_name("one"),
+    ):
+        with pytest.raises(OSError):
+            change()
     assert path.read_text() == damaged
+    assert [j.name for j in store.list()] == ["one"]
+
+
+def test_claiming_from_a_damaged_config_is_logged_once(tmp_path, caplog):
+    store = _config(tmp_path)
+    store.add(_job())
+    path = tmp_path / "config.yaml"
+    good = path.read_text()
+    path.write_text(good + "\n  : [cut")
+    later = 10_000_000_000.0
+    for _ in range(3):
+        assert store.claim_due(later, "me") == []
+    assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+
+    path.write_text(good)
+    assert [j.name for j in store.claim_due(later, "me")] == ["job"]
+
+
+def test_failed_state_save_raises_and_rolls_back(tmp_path):
+    store, job = _config(tmp_path), _job()
+    store.add(job)
+    store.set_state(job.id, {"cursor": 1})
+    with mock.patch("os.replace", _full_disk):
+        with pytest.raises(OSError):
+            store.set_state(job.id, {"cursor": 2})
+        assert store.get_state(job.id) == {"cursor": 1}
+        with pytest.raises(OSError):
+            store.clear_state(job.id)
+        assert store.get_state(job.id) == {"cursor": 1}
+    assert _config(tmp_path).get_state(job.id) == {"cursor": 1}
+
+
+def test_claim_due_auto_retire_drops_job_state(tmp_path):
+    store = _config(tmp_path)
+    job = ScheduleJob(
+        name="expired",
+        message="hi",
+        schedule=Schedule(kind="every", every_seconds=60),
+        until="2020-01-01T00:00:00+00:00",
+    )
+    store.add(job)
+    store.set_state(job.id, {"cursor": 9})
+    assert store.claim_due(1_800_000_000.0, "worker") == []
+    assert store.list() == []
+    assert store.get_state(job.id) == {}
+    assert _config(tmp_path).get_state(job.id) == {}
 
 
 def test_a_damaged_history_is_not_overwritten(tmp_path):
