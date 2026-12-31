@@ -187,7 +187,7 @@ class Knowledge:
                             }
                         }
             
-                if "config" in self._config["vector_store"] and self._config["vector_store"]["provider"] != "mongodb":
+                if "config" in self._config["vector_store"] and self._config["vector_store"].get("provider") != "mongodb":
                     config_copy = self._config["vector_store"]["config"].copy()
                     # Only exclude client as it's managed internally
                     if "client" in config_copy:
