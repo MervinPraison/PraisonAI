@@ -5,12 +5,12 @@ What changed in each release of the `praisonai` npm package.
 ## Unreleased
 
 - A tool can return a picture, as `{ type: 'image', data, mimeType }`, alone or in a list with text parts,
-  and the model sees it; put words about the picture in a text part. A tool can also call `context.addPicture()`. A durable run
-  that is resumed does not show the pictures of earlier calls again. Events and run records
-  name a picture, as `[image: image/png]`, and no longer carry its data; a `post_tool_call` hook still gets
-  what the tool returned. `computer_screenshot` and the tools of
-  MCP servers do, so their hooks get the same text as before; a hook that changes that text keeps the
-  picture back.
+  and the model sees it; put words about the picture in a text part. A tool can also call
+  `context.addPicture()`. `computer_screenshot` and the tools of MCP servers do, so their hooks get the
+  same text as before; a hook that changes that text keeps the picture back.
+- Events and run records name a picture, as `[image: image/png]`, and no longer carry its data; a
+  `post_tool_call` hook still gets what the tool returned. A durable run that is resumed does not show
+  the pictures of earlier calls again.
 - From the fourth equal result of the same tool call on, the model is told that it repeats itself.
 - Langfuse gets the traces of agents again. They went through the `langfuse` package, which sends to a
   route that Langfuse Cloud has removed. They are now sent by OpenTelemetry, and no package is needed.
