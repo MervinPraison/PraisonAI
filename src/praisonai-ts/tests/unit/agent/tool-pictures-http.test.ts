@@ -201,6 +201,11 @@ describe('a model that cannot read pictures', () => {
     expect(shownIn(server.requests[server.requests.length - 1])).not.toEqual([]);
   });
 
+  it('is told that the picture it was promised is not shown', async () => {
+    await agentWith(() => shot(), blind(400)).chat('go');
+    expect(server.requests[server.requests.length - 1].toolMessages[0].content).toBe('[image: image/png, not shown]');
+  });
+
   it('gets the text from a server that says so with status 500', async () => {
     expect(await agentWith(() => shot(), blind(500)).chat('go')).toBe('I cannot see it.');
   });
@@ -213,10 +218,13 @@ describe('a model that cannot read pictures', () => {
   });
 
   it('is made shorter first when it is too long, and keeps its pictures', async () => {
-    let asked = 0;
     const tooLong = { status: 400, error: { message: "This model's maximum context length is exceeded", code: 'context_length_exceeded' } };
-    const script = [{ text: 'a'.repeat(4000) }, { tools: [{ name: 'look', args: {} }] }, tooLong, { text: 'I see it.' }];
-    const agent = agentWith(() => shot(), () => script[asked++]);
+    // With the picture, the request is taken only without the long first question.
+    const agent = agentWith(() => shot(), ({ messages, rawBody }) => {
+      if (!messages.some((m: any) => m.content === 'go')) return { text: 'a'.repeat(4000) };
+      if (!rawBody.includes('iVBOR')) return { tools: [{ name: 'look', args: {} }] };
+      return rawBody.includes('b'.repeat(4000)) ? tooLong : { text: 'I see it.' };
+    });
     await agent.chat('b'.repeat(4000));
     expect(await agent.chat('go')).toBe('I see it.');
     expect(shownIn(server.requests[server.requests.length - 1])).toEqual([png()]);
@@ -349,5 +357,26 @@ it('shows only the pictures of the attempt that succeeded', async () => {
 it('calls a jpg a jpeg, which providers know', () => {
   const found = splitToolResult({ type: 'image', data: png(), mimeType: 'image/jpg' });
   expect(found?.pictures[0].url.startsWith('data:image/jpeg;base64,')).toBe(true);
+});
+
+it('keeps an object that only has a field called data', () => {
+  const found = splitToolResult([shot(), { id: 1, data: 'measured width=10' }]);
+  expect(found?.text).toBe('[image: image/png]\n{"id":1,"data":"measured width=10"}');
+});
+
+it('shows only the pictures of the attempt of a tool that succeeded, with its own retryPolicy', async () => {
+  let attempt = 0;
+  const look = tool({
+    name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+    retryPolicy: { maxAttempts: 2, initialDelayMs: 1, retryOn: ['unknown'] },
+    execute: async (_args: unknown, context) => {
+      context?.addPicture?.(shot(attempt) as { type: 'image'; data: string });
+      if (!attempt++) throw new Error('not yet');
+      return 'text';
+    },
+  });
+  await agentWith(() => 1, once(), { tools: [look] }).chat('go');
+  expect(attempt).toBe(2);
+  expect(shownIn(server.requests[1])).toEqual([png(1)]);
 });
 

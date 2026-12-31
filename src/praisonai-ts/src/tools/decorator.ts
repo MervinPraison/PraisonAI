@@ -401,7 +401,13 @@ export class FunctionTool<TParams = any, TResult = any> {
     let attempt = 0;
     for (;;) {
       try {
-        return await this.executeFn(params, context);
+        const add = context?.addPicture;
+        if (!add) return await this.executeFn(params, context);
+        // The pictures of an attempt that fails are not the call's.
+        const shown: Parameters<typeof add>[0][] = [];
+        const result = await this.executeFn(params, { ...context, addPicture: (picture) => void shown.push(picture) });
+        shown.forEach(add);
+        return result;
       } catch (error) {
         attempt += 1;
         const kind = classifyToolError(error);

@@ -42,7 +42,8 @@ function readPart(part: any): { text: string; picture?: PictureLink } | undefine
 }
 
 /** What stands for a part that cannot be read, beside parts that can. */
-const asNote = (part: any): string => (typeof (part?.data ?? part?.image) === 'string' ? '[image: not shown]' : JSON.stringify(part) ?? '');
+const asNote = (part: any): string =>
+  (/^(image|file)$/.test(part?.type) && typeof (part.data ?? part.image) === 'string' ? '[image: not shown]' : JSON.stringify(part) ?? '');
 
 /** The text and the pictures of a tool result made of content parts, or undefined when it is to stay as it is. */
 export function splitToolResult(result: unknown): { text: string; pictures: PictureLink[] } | undefined {
@@ -122,16 +123,20 @@ function isRefused(error: any): boolean {
   return false;
 }
 
+/** What the model is told when pictures are left out: the names of them in the results say so too. */
+const notShown = <M extends { role: string; content?: unknown }>(message: M): M => (message.role === 'tool' && typeof message.content === 'string'
+  ? { ...message, content: message.content.replace(/\[image: ([\w.+/-]+)\]/g, '[image: $1, not shown]') } : message);
+
 /**
  * `port`, without the messages with pictures once the provider has refused them: the request is
  * then the one a tool round without pictures makes, which every provider takes.
  */
-export function leavingOutPictures(port: ModelPort, transcript: TurnTranscript, model: string): ModelPort {
+export function leavingOutPictures(port: ModelPort, transcript: TurnTranscript, model: () => string): ModelPort {
   return {
     ...port,
     ask: async (request) => {
-      if (transcript.withoutPictures !== model) return port.ask(request);
-      const reply = await port.ask({ ...request, messages: request.messages.filter((message) => !isPictureMessage(message)) });
+      if (transcript.withoutPictures !== model()) return port.ask(request);
+      const reply = await port.ask({ ...request, messages: request.messages.filter((message) => !isPictureMessage(message)).map(notShown) });
       transcript.answeredWithout = true;
       return reply;
     },
@@ -143,14 +148,16 @@ export function leavingOutPictures(port: ModelPort, transcript: TurnTranscript, 
  * tools, ask again without them: no list says which models can see.
  */
 export async function withPictures<T>(
-  run: () => Promise<T>, transcript: TurnTranscript, model: string, mayRepeat: () => boolean, onRefused: (error: unknown) => unknown,
+  run: () => Promise<T>, transcript: TurnTranscript, model: () => string, mayRepeat: () => boolean, onRefused: (error: unknown) => unknown,
 ): Promise<T> {
   try {
     return await run();
   } catch (error) {
     const shown = () => transcript.sent.some((message) => isPictureMessage(message) && count(message));
-    if (transcript.withoutPictures === model || !isRefused(error) || !shown() || !mayRepeat()) throw error;
-    transcript.withoutPictures = model;
+    // The model of now: a tool may have switched it.
+    const refused = model();
+    if (transcript.withoutPictures === refused || !isRefused(error) || !shown() || !mayRepeat()) throw error;
+    transcript.withoutPictures = refused;
     transcript.answeredWithout = false;
     try {
       const answer = await run();

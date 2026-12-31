@@ -8,8 +8,9 @@ What changed in each release of the `praisonai` npm package.
   and the model sees it; put words about the picture in a text part. A tool can also call
   `context.addPicture()`. `computer_screenshot` and the tools of MCP servers do, so their hooks get the
   same text as before; a hook that changes that text keeps the picture back.
-- Events and run records name a picture, as `[image: image/png]`, and no longer carry its data; a
-  `post_tool_call` hook still gets what the tool returned. A durable run that is resumed does not show
+- For a picture that a tool returns as a content part, events and run records name it, as
+  `[image: image/png]`, and no longer carry its data; a `post_tool_call` hook still gets what the tool
+  returned. A result that also holds other kinds of parts and no picture that can be shown stays as it is. A durable run that is resumed does not show
   the pictures of earlier calls again.
 - From the fourth equal result of the same tool call on, the model is told that it repeats itself.
 - Langfuse gets the traces of agents again. They went through the `langfuse` package, which sends to a
@@ -25,6 +26,11 @@ What changed in each release of the `praisonai` npm package.
   If the disk reports a failure after a whole record reached the file, that record is there after a restart.
   `get(id)` and `getVersions(id)` wait for an `update()` of that entry; `getAll()` and `search()` show the old
   text until it is saved.
+- `gemini-2.5-flash-image` keeps its own window of 32,768 tokens with `context: true`.
+- Langfuse: a score keeps the tags it was recorded with, scores dropped at the limit of 1,000 are counted,
+  and a `flush()` with nothing to send no longer makes `shutdown()` miss a later score. A blank `apiKey`
+  or `baseUrl` falls back to the environment, values such as `BigInt` no longer throw, and the latency,
+  the retry count and a `traceName` of your own are kept.
 
 ## 1.15.0 (December 2026)
 
