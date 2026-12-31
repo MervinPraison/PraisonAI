@@ -2499,3 +2499,18 @@ def test_an_answer_is_freed_without_the_garbage_collector():
         del gc.garbage[kept:]
         if was_enabled:
             gc.enable()
+
+
+@pytest.mark.parametrize("restore", [
+    __import__("copy").deepcopy, lambda views: __import__("pickle").loads(__import__("pickle").dumps(views)),
+], ids=["deepcopy", "pickle"])
+def test_views_restored_together_still_see_each_others_list_edits(restore):
+    from praisonaiagents.llm._fast_views import parse_completion
+
+    answer = parse_completion({"id": "x", "object": "chat.completion", "created": 1, "model": "m", "choices": [
+        {"index": 0, "finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}}]})
+    answer, message = restore([answer, answer.choices[0].message])
+    message.tool_calls.clear()
+    assert answer.model_dump()["choices"][0]["message"]["tool_calls"] == []
