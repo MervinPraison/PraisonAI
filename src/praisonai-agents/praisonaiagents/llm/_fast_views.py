@@ -51,6 +51,9 @@ _CHILD = {
     ("ResponseUsage", "input_tokens_details"): "InputTokensDetails",
     ("ResponseUsage", "output_tokens_details"): "OutputTokensDetails",
     ("OutputItem", "content"): "OutputPart",
+    ("ResponseStreamEvent", "response"): "Response",
+    ("ResponseStreamEvent", "item"): "OutputItem",
+    ("ResponseStreamEvent", "part"): "OutputPart",
     ("ChatCompletionChunk", "choices"): "ChunkChoice", ("ChatCompletionChunk", "usage"): "Usage",
     ("ChunkChoice", "delta"): "Delta", ("Delta", "tool_calls"): "DeltaToolCall",
     ("Delta", "function_call"): "DeltaFunction", ("DeltaToolCall", "function"): "DeltaFunction",
@@ -74,8 +77,20 @@ _RESPONSE_FIELDS = {
     "OutputTokensDetails": ("reasoning_tokens",),
     "OutputItem": ("type", "id", "status", "role", "content", "call_id", "name", "arguments"),
     "OutputPart": ("type", "text", "refusal"),
+    "ResponseStreamEvent": ("type", "sequence_number", "response", "item", "part",
+                            "item_id", "output_index", "content_index", "summary_index",
+                            "delta", "text", "arguments", "name", "refusal",
+                            "code", "message", "param", "status", "input"),
 }
-_BY_TYPE = frozenset(("OutputItem", "OutputPart"))  # unions: which fields exist depends on "type"
+# Which ResponseStreamEvent "type" tags carry each nested model field in every supported openai SDK
+# (1.68.2 .. 3.x); newer event types fall through to _sdk_object() so older SDKs stay consistent.
+_EVENT_CHILD_TYPES = {
+    "response": ("response.created", "response.in_progress", "response.completed",
+                 "response.failed", "response.incomplete"),
+    "item": ("response.output_item.added", "response.output_item.done"),
+    "part": ("response.content_part.added", "response.content_part.done"),
+}
+_BY_TYPE = frozenset(("OutputItem", "OutputPart", "ResponseStreamEvent"))  # unions: which fields exist depends on "type"
 _DELEGATED = ("to_dict", "to_json")
 # Kinds whose declared fields are the same in every supported SDK, all the way down, so a
 # plain model_dump() can be built from the JSON without importing openai (the tool loop calls it).
@@ -92,7 +107,11 @@ def _viewable(node, kind):
     if kind == "ToolCall" and node.get("type") != "function":
         return False  # openai 2+ builds another class for other tool call types
     for (parent, name), child in _CHILD.items():
-        value = node.get(name) if parent == kind else None
+        if parent != kind:
+            continue
+        if kind == "ResponseStreamEvent" and node.get("type") not in _EVENT_CHILD_TYPES[name]:
+            continue
+        value = node.get(name)
         if value is None:
             continue
         if (parent, name) in _LISTS:
@@ -122,6 +141,14 @@ def parse_response(data):
         return ResponseView(data, "Response")
     from openai.types.responses import Response
     return build_sdk_object(data, Response)
+
+
+def parse_response_event(data):
+    """What the SDK yields for one event of a Responses API stream: a view when one fits."""
+    if _viewable(data, "ResponseStreamEvent"):
+        return ResponseView(data, "ResponseStreamEvent")
+    from openai.types.responses import ResponseStreamEvent
+    return build_sdk_object(data, ResponseStreamEvent)
 
 
 def _models(annotation):
@@ -164,6 +191,8 @@ def _model_for(annotation, data):
 
 def build_sdk_object(data, cls=None):
     """The object the openai SDK builds from this JSON (a ChatCompletion unless ``cls`` says otherwise)."""
+    if cls is dict:
+        return data
     if cls is None:
         from openai.types.chat import ChatCompletion
         cls = ChatCompletion
@@ -346,7 +375,10 @@ class ResponseView(FastView):
             return super().__getattr__(name)
         if name in _RESPONSE_FIELDS[kind]:
             if name in raw:
-                if name != "content" or raw.get("type") == "message":  # other items' parts are other types
+                if (name != "content" or raw.get("type") == "message") \
+                        and (kind != "ResponseStreamEvent"
+                             or (raw.get("type") in _EVENT_CHILD_TYPES[name] if name in _EVENT_CHILD_TYPES
+                                 else not isinstance(raw[name], (dict, list)))):
                     return super().__getattr__(name)
             elif kind not in _BY_TYPE:
                 return None
@@ -373,18 +405,20 @@ class ResponseView(FastView):
     __hash__ = None
 
     def _sdk_class(self):
-        return _response_class(self._origin)
+        return _response_class(self._origin, self._kind)
 
 
-def _response_class(origin):
+def _response_class(origin, kind="Response"):
     """The SDK class of the Responses API node found at ``origin``."""
     if origin is None:
-        from openai.types.responses import Response
-        return Response
+        from openai.types import responses
+        return getattr(responses, kind)
     above, parent_raw, parent_kind, name = origin
     # not from the parent's SDK object: building that builds this one, if it was assigned to the parent
-    annotation = _model_for(_response_class(above), parent_raw).model_fields[name].annotation
-    return _item_type(annotation) if (parent_kind, name) in _LISTS else annotation
+    field = _model_for(_response_class(above, parent_kind), parent_raw).model_fields.get(name)
+    if field is None:
+        return dict
+    return _item_type(field.annotation) if (parent_kind, name) in _LISTS else field.annotation
 
 
 _NO_NATIVE = object()
