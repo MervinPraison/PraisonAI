@@ -4,7 +4,7 @@ Recipe command group for PraisonAI CLI.
 Provides recipe management commands.
 """
 
-from typing import Optional
+from typing import Annotated, Optional
 
 import typer
 
@@ -39,7 +39,7 @@ COMMANDS = (
     ("list", "", "List available recipes.",
      {**_REGISTRY, "--tags": "A,B", "--source": "SOURCE", "--offline": "", "--json": ""}),
     ("search", "QUERY", "Search recipes by name, description or tag.", {**_REGISTRY, "--offline": "", "--json": ""}),
-    ("init", "NAME", "Create a recipe folder.", _OUTPUT),
+    ("init", "NAME", "Create a recipe folder.", {**_OUTPUT, "--template": "TEMPLATE", "-t": "TEMPLATE"}),
     ("validate", "RECIPE", "Validate a recipe.", {"--offline": "", "--json": ""}),
     ("test", "RECIPE", "Validate a recipe and start it without calling a model.",
      {"--verbose": "", "-v": "", "--json": ""}),
@@ -136,6 +136,12 @@ def recipe_run(
     profile: bool = typer.Option(False, "--profile", help="Enable profiling"),
     deep_profile: bool = typer.Option(False, "--deep-profile", help="Enable deep profiling"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Validate without executing"),
+    explain: Annotated[bool, typer.Option("--explain", help="Show execution plan without running")] = False,
+    background: Annotated[bool, typer.Option("--background", help="Run recipe as a background task")] = False,
+    timeout: Annotated[Optional[int], typer.Option("--timeout", min=1, help="Timeout in seconds (default: 300)")] = None,
+    non_interactive: Annotated[bool, typer.Option("--non-interactive", help="Disable prompts (for CI)")] = False,
+    policy: Annotated[Optional[str], typer.Option("--policy", help="Policy file path")] = None,
+    mode: Annotated[Optional[str], typer.Option("--mode", help="Execution mode: dev or prod (default: dev)")] = None,
     force: bool = typer.Option(False, "--force", help="Force execution even with missing deps"),
     json_output: bool = typer.Option(False, "--json", help="Output in JSON format"),
 ):
@@ -188,6 +194,18 @@ def recipe_run(
         args.append('--deep-profile')
     if dry_run:
         args.append('--dry-run')
+    if background:
+        args.append('--background')
+    if explain:
+        args.append('--explain')
+    if timeout is not None:
+        args.extend(['--timeout', str(timeout)])
+    if non_interactive:
+        args.append('--non-interactive')
+    if policy is not None:
+        args.extend(['--policy', policy])
+    if mode is not None:
+        args.extend(['--mode', mode])
     if force:
         args.append('--force')
     if json_output:
@@ -198,10 +216,11 @@ def recipe_run(
 
 @app.command("runs")
 def recipe_runs(
-    name: str = typer.Argument(None, help="Recipe name to filter runs (optional)"),
+    name: str = typer.Argument(None, help="Recipe name or action (list, stats, cleanup)"),
+    recipe: Annotated[Optional[str], typer.Option("--recipe", help="Filter by recipe name")] = None,
     status: str = typer.Option(None, "--status", help="Filter by status (e.g. success, failed)"),
     session: str = typer.Option(None, "--session", "-s", help="Filter by session ID"),
-    limit: int = typer.Option(20, "--limit", help="Maximum number of runs to show"),
+    limit: Annotated[Optional[int], typer.Option("--limit", help="Maximum number of runs to show (default: 20)")] = None,
     json_output: bool = typer.Option(False, "--json", help="Output in JSON format"),
 ):
     """List recipe run history.
@@ -214,12 +233,29 @@ def recipe_runs(
         praisonai recipe runs
         praisonai recipe runs ai-url-blog-generator
         praisonai recipe runs ai-url-blog-generator --status failed --limit 10
+        praisonai recipe runs list --recipe ai-url-blog-generator --limit 10
         praisonai recipe runs stats
         praisonai recipe runs cleanup
     """
     if name in ("stats", "cleanup"):
-        _run_recipe_handler(['runs', name, *(['--json'] if json_output else [])])
+        args = ['runs', name]
+        if recipe:
+            args.extend(['--recipe', recipe])
+        if status:
+            args.extend(['--status', status])
+        if session:
+            args.extend(['--session', session])
+        if limit is not None:
+            args.extend(['--limit', str(limit)])
+        if json_output:
+            args.append('--json')
+        _run_recipe_handler(args)
         return
+
+    if name not in (None, "list") and recipe is not None:
+        raise typer.BadParameter("give the recipe name either positionally or with --recipe, not both", param_hint="--recipe")
+    recipe_filter = recipe if name in (None, "list") else name
+    effective_limit = 20 if limit is None else limit
 
     from rich.console import Console
     from rich.table import Table
@@ -232,7 +268,7 @@ def recipe_runs(
         console.print(f"[red]Run history unavailable: {e}[/red]")
         raise typer.Exit(1)
 
-    runs = list_runs(recipe=name, status=status, session_id=session, limit=limit)
+    runs = list_runs(recipe=recipe_filter, status=status, session_id=session, limit=effective_limit)
 
     if json_output:
         import json as _json
@@ -272,6 +308,7 @@ def recipe_runs(
 def recipe_info(
     name: str = typer.Argument(..., help="Recipe name"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show full YAML content"),
+    offline: Annotated[bool, typer.Option("--offline", help="Use only cached recipes")] = False,
     json_output: bool = typer.Option(False, "--json", help="Output in JSON format"),
 ):
     """Show detailed information about a recipe.
@@ -281,9 +318,13 @@ def recipe_info(
     Examples:
         praisonai recipe info image-to-blog-generator
         praisonai recipe info url-to-blog-generator --verbose
+        praisonai recipe info url-to-blog-generator --offline
     """
     if json_output:
-        _run_recipe_handler(['info', name, '--json'])
+        args = ['info', name, '--json']
+        if offline:
+            args.append('--offline')
+        _run_recipe_handler(args)
         return
 
     from pathlib import Path
@@ -327,6 +368,23 @@ def recipe_info(
         candidate = Path(name)
         if candidate.exists() and (candidate / "agents.yaml").exists():
             recipe_path = candidate
+
+    # Fall back to recipe resolver (handles cached / remote / TEMPLATE.yaml recipes)
+    if not recipe_path:
+        try:
+            from praisonai.recipe.core import describe
+            info = describe(name, offline=offline)
+        except ImportError:
+            info = None
+        if info is not None:
+            if info.path and (Path(info.path) / "agents.yaml").exists():
+                recipe_path = Path(info.path)
+            else:
+                args = ['info', name]
+                if offline:
+                    args.append('--offline')
+                _run_recipe_handler(args)
+                return
     
     if not recipe_path:
         console.print(f"[red]❌ Recipe not found: {name}[/red]")
@@ -425,10 +483,20 @@ def recipe_info(
 
 @app.command("install")
 def recipe_install(
-    source: str = typer.Argument(..., help="Recipe source (path or URL)"),
+    source: str = typer.Argument(..., help="Recipe source (path, bundle, or URL)"),
+    output: Annotated[Optional[str], typer.Option("--output", "-o", help="Target directory for installed recipe")] = None,
+    offline: Annotated[bool, typer.Option("--offline", help="Use only cached recipes")] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Output in JSON format")] = False,
 ):
-    """Install a recipe."""
-    _run_recipe_handler(['install', source])
+    """Install a recipe from a local bundle, directory, or URL."""
+    args = ['install', source]
+    if output is not None:
+        args.extend(['--output', output])
+    if offline:
+        args.append('--offline')
+    if json_output:
+        args.append('--json')
+    _run_recipe_handler(args)
 
 
 @app.command("judge")
@@ -470,78 +538,32 @@ def recipe_judge(
         praisonai recipe judge run-abc123 --yaml agents.yaml --output plan.yaml
         praisonai recipe judge run-abc123 --dry-run
     """
-    from praisonai.replay import (
-        ContextTraceReader,
-        ContextEffectivenessJudge,
-        generate_plan_from_report,
-        format_judge_report,
-    )
-    
-    # Determine evaluation mode (default to context)
-    mode = "context"
+    args = ['judge', trace_id]
+    if yaml_file is not None:
+        args.extend(['--yaml', yaml_file])
+    if output is not None:
+        args.extend(['--output', output])
+    if dry_run:
+        args.append('--dry-run')
+    if context:
+        args.append('--context')
     if memory:
-        mode = "memory"
-    elif knowledge:
-        mode = "knowledge"
-    
-    mode_emoji = {"context": "🔄", "memory": "🧠", "knowledge": "📚"}
-    # auto_chunk is True by default unless --no-auto-chunk is specified
-    auto_chunk = not no_auto_chunk
-    chunked_indicator = " [chunked]" if chunked else (" [auto-chunk]" if auto_chunk else "")
-    print(f"{mode_emoji.get(mode, '🔍')} Judging trace: {trace_id} (mode: {mode}){chunked_indicator}")
-    
-    try:
-        reader = ContextTraceReader(trace_id)
-        events = reader.get_all()
-        
-        if not events:
-            print(f"❌ No events found for trace: {trace_id}")
-            raise typer.Exit(1)
-        
-        print(f"  📊 Found {len(events)} events")
-        if chunked:
-            print(f"  📦 Chunked evaluation: {chunk_size} chars/chunk, max {max_chunks} chunks, {aggregation} aggregation")
-        elif auto_chunk:
-            print("  🔄 Auto-chunk: will chunk if content exceeds model context window")
-        
-        # Run judge with mode-specific evaluation
-        judge = ContextEffectivenessJudge(
-            mode=mode,
-            chunked=chunked,
-            auto_chunk=auto_chunk,
-            chunk_size=chunk_size,
-            max_chunks=max_chunks,
-            aggregation_strategy=aggregation,
-        )
-        # `--goal` was declared, documented in this command's own example, and
-        # never passed on, so the judge always evaluated against the goal it
-        # could scrape from --yaml (or "Not specified" when there was none).
-        report = judge.judge_trace(
-            events,
-            session_id=trace_id,
-            yaml_file=yaml_file,
-            recipe_goal=goal,
-        )
-        
-        # Display report
-        print(format_judge_report(report))
-        
-        # Generate plan if yaml_file provided
-        if yaml_file:
-            plan = generate_plan_from_report(report, yaml_file=yaml_file, goal=goal)
-            print(plan.format_summary())
-            
-            if not dry_run:
-                output_file = output or "judge_plan.yaml"
-                plan.save(output_file)
-                print(f"\n✅ Plan saved to: {output_file}")
-                print(f"   Run 'praisonai recipe apply {output_file}' to apply fixes")
-        else:
-            print("\n💡 Tip: Add --yaml <file> to generate actionable fix recommendations")
-            
-    except Exception as e:
-        print(f"❌ Error: {e}")
-        raise typer.Exit(1)
+        args.append('--memory')
+    if knowledge:
+        args.append('--knowledge')
+    if goal is not None:
+        args.extend(['--goal', goal])
+    if chunked:
+        args.append('--chunked')
+    if no_auto_chunk:
+        args.append('--no-auto-chunk')
+    if chunk_size != 8000:
+        args.extend(['--chunk-size', str(chunk_size)])
+    if max_chunks != 5:
+        args.extend(['--max-chunks', str(max_chunks)])
+    if aggregation != "weighted_average":
+        args.extend(['--aggregation', aggregation])
+    _run_recipe_handler(args)
 
 
 @app.command("optimize")
@@ -567,68 +589,20 @@ def recipe_optimize(
         praisonai recipe optimize my-recipe --input '{"query": "test"}'
         praisonai recipe optimize my-recipe --criteria "Water flow is optimal: no leaks, pressure within range"
     """
-    from pathlib import Path
-    import logging
-    
-    if verbose:
-        logging.basicConfig(level=logging.INFO)
-    
-    recipe_path_obj = Path(recipe_path)
-    if not recipe_path_obj.exists():
-        print(f"❌ Recipe not found: {recipe_path}")
-        raise typer.Exit(1)
-    
-    print(f"🔄 Optimizing recipe: {recipe_path}")
-    print(f"   Max iterations: {iterations}")
-    print(f"   Score threshold: {threshold}")
+    args = ['optimize', recipe_path]
     if target:
-        print(f"   Target: {target}")
-    
-    try:
-        from praisonai.cli.features.recipe_optimizer import RecipeOptimizer
-        
-        # Create custom judge if criteria provided
-        custom_judge = None
-        if criteria:
-            try:
-                from praisonaiagents.eval import Judge
-                custom_judge = Judge(criteria=criteria)
-                print(f"   Custom criteria: {criteria[:50]}{'...' if len(criteria) > 50 else ''}")
-            except ImportError:
-                print("   ⚠️ Custom criteria requires praisonaiagents. Using default judge.")
-        
-        optimizer = RecipeOptimizer(
-            max_iterations=iterations,
-            score_threshold=threshold,
-            judge=custom_judge,
-            criteria=criteria,
-        )
-        
-        final_report = optimizer.optimize(
-            recipe_path=recipe_path_obj,
-            input_data=input_data,
-            optimization_target=target,
-        )
-        
-        if final_report:
-            score = getattr(final_report, 'overall_score', 0)
-            print(f"\n{'✅' if score >= threshold else '📊'} Final score: {score}/10")
-            
-            if score >= threshold:
-                print("   Recipe optimization complete!")
-            else:
-                print("   Threshold not reached. Consider running more iterations.")
-        else:
-            print("❌ Optimization failed - no report generated")
-            raise typer.Exit(1)
-            
-    except ImportError as e:
-        print(f"❌ Missing dependency: {e}")
-        print("   Install with: pip install litellm")
-        raise typer.Exit(1)
-    except Exception as e:
-        print(f"❌ Error: {e}")
-        raise typer.Exit(1)
+        args.append(target)
+    if iterations != 3:
+        args.extend(['--iterations', str(iterations)])
+    if threshold != 8.0:
+        args.extend(['--threshold', str(threshold)])
+    if input_data:
+        args.extend(['--input', input_data])
+    if criteria:
+        args.extend(['--criteria', criteria])
+    if verbose:
+        args.append('--verbose')
+    _run_recipe_handler(args)
 
 
 @app.command("serve")
@@ -639,10 +613,16 @@ def recipe_serve(
     reload: bool = typer.Option(False, "--reload", "-r", help="Enable hot reload"),
     workers: int = typer.Option(None, "--workers", "-w", help="Number of worker processes (default: 1)"),
     config: str = typer.Option(None, "--config", "-c", help="Path to serve.yaml config file"),
+    auth: Annotated[Optional[str], typer.Option("--auth", help="Auth type: none, api-key, jwt")] = None,
     api_key: str = typer.Option(None, "--api-key", help="API key for authentication"),
     cors: str = typer.Option(None, "--cors", help="CORS origins, comma-separated or * (default: *)"),
-    metrics: bool = typer.Option(False, "--metrics", help="Enable /metrics endpoint"),
-    admin: bool = typer.Option(False, "--admin", help="Enable /admin endpoints"),
+    preload: Annotated[bool, typer.Option("--preload", help="Preload recipes on startup")] = False,
+    recipes: Annotated[Optional[str], typer.Option("--recipes", help="Comma-separated list of recipes to serve")] = None,
+    rate_limit: Annotated[Optional[int], typer.Option("--rate-limit", help="Rate limit in requests per minute (0 = disabled)")] = None,
+    max_request_size: Annotated[Optional[int], typer.Option("--max-request-size", help="Max request body size in bytes")] = None,
+    trace_exporter: Annotated[Optional[str], typer.Option("--trace-exporter", help="Trace exporter: none, otlp, jaeger, zipkin")] = None,
+    metrics: bool = typer.Option(False, "--metrics", "--enable-metrics", help="Enable /metrics endpoint"),
+    admin: bool = typer.Option(False, "--admin", "--enable-admin", help="Enable /admin endpoints"),
 ):
     """Start HTTP server for recipe execution.
     
@@ -672,8 +652,14 @@ def recipe_serve(
         reload=reload,
         workers=workers,
         config=config,
+        auth=auth,
         api_key=api_key,
         cors=cors,
+        preload=preload,
+        recipes=recipes,
+        rate_limit=rate_limit,
+        max_request_size=max_request_size,
+        trace_exporter=trace_exporter,
         metrics=metrics,
         admin=admin,
     )
@@ -690,6 +676,12 @@ def start_recipe_server(
     cors: Optional[str] = None,
     metrics: bool = False,
     admin: bool = False,
+    auth: Optional[str] = None,
+    preload: bool = False,
+    recipes: Optional[str] = None,
+    rate_limit: Optional[int] = None,
+    max_request_size: Optional[int] = None,
+    trace_exporter: Optional[str] = None,
 ) -> None:
     """Run the REST server for recipes (`praisonai serve recipe` and `praisonai recipe serve`).
 
@@ -725,9 +717,25 @@ def start_recipe_server(
     try:
         from praisonai.recipe.serve import SUPPORTED_AUTH_TYPES, serve
 
+        if auth is not None:
+            if auth not in SUPPORTED_AUTH_TYPES:
+                print(
+                    f"\n\033[91mError:\033[0m Unsupported auth mode {auth!r}. "
+                    f"Supported: {', '.join(sorted(SUPPORTED_AUTH_TYPES))}.",
+                    file=sys.stderr,
+                )
+                raise typer.Exit(1)
+            serve_config["auth"] = auth
+
+        # Override with CLI options
+        if api_key:
+            serve_config["api_key"] = api_key
+            if auth is None:
+                serve_config["auth"] = "api-key"
+
         auth_mode = serve_config.get("auth", "none")
         supported_auth_modes = SUPPORTED_AUTH_TYPES - {"none"}
-        if host not in ("127.0.0.1", "localhost") and not api_key:
+        if host not in ("127.0.0.1", "localhost"):
             if auth_mode not in supported_auth_modes:
                 print(
                     "\n\033[91mError:\033[0m Auth required for non-localhost binding. "
@@ -736,25 +744,39 @@ def start_recipe_server(
                     file=sys.stderr,
                 )
                 raise typer.Exit(1)
-        
-        # Override with CLI options
-        if api_key:
-            serve_config["api_key"] = api_key
-            serve_config["auth"] = "api-key"
         if cors or "cors_origins" not in serve_config:
             serve_config["cors_origins"] = cors or "*"
         if metrics:
             serve_config["enable_metrics"] = True
         if admin:
             serve_config["enable_admin"] = True
-        if recipe:
+        if recipes:
+            recipe_list = [r.strip() for r in recipes.split(",") if r.strip()]
+            if recipe and recipe not in recipe_list:
+                recipe_list.insert(0, recipe)
+            serve_config["recipes"] = recipe_list
+        elif recipe:
             serve_config["recipes"] = [recipe]
+        if rate_limit is not None:
+            serve_config["rate_limit"] = rate_limit
+        if max_request_size is not None:
+            serve_config["max_request_size"] = max_request_size
+        if trace_exporter is not None:
+            serve_config["trace_exporter"] = trace_exporter
+        if preload:
+            serve_config["preload"] = True
+
+        if serve_config.get("preload"):
+            print("\nPreloading recipes...")
+            from praisonai import recipe as _recipe_mod
+            loaded = _recipe_mod.list_recipes()
+            print(f"  Loaded {len(loaded)} recipes")
         
         print(f"\n📡 Server running at http://{host}:{port}")
         print(f"   Health: http://{host}:{port}/health")
         print(f"   Recipes: http://{host}:{port}/v1/recipes")
         print(f"   OpenAPI: http://{host}:{port}/openapi.json")
-        if metrics:
+        if serve_config.get("enable_metrics"):
             print(f"   Metrics: http://{host}:{port}/metrics")
         print("\n   Press Ctrl+C to stop\n")
         
@@ -795,49 +817,13 @@ def recipe_apply(
         praisonai recipe apply judge_plan.yaml --fix-ids fix_001,fix_002
         praisonai recipe apply judge_plan.yaml --dry-run
     """
-    from praisonai.replay import JudgePlan, PlanApplier
-    from pathlib import Path
-    
-    print(f"📋 Loading plan: {plan_file}")
-    
-    try:
-        if not Path(plan_file).exists():
-            print(f"❌ Plan file not found: {plan_file}")
-            raise typer.Exit(1)
-        
-        plan = JudgePlan.load(plan_file)
-        applier = PlanApplier(plan)
-        
-        # Show preview
-        print(applier.preview())
-        
-        if dry_run:
-            print("\n🔍 Dry run - no changes applied")
-            return
-        
-        # Confirm before applying
-        if not confirm:
-            response = typer.prompt("Apply these fixes? [y/N]", default="n")
-            if response.lower() != "y":
-                print("❌ Aborted")
-                raise typer.Exit(0)
-        
-        # Parse fix IDs if provided
-        fix_id_list = None
-        if fix_ids:
-            fix_id_list = [f.strip() for f in fix_ids.split(",")]
-        
-        # Apply fixes
-        result = applier.apply(backup=not no_backup, fix_ids=fix_id_list)
-        
-        # Validate
-        if applier.validate():
-            print("✅ YAML validation passed")
-        else:
-            print("⚠️  YAML validation failed - consider rolling back")
-            if result.get("backup_path"):
-                print(f"   Backup available at: {result['backup_path']}")
-                
-    except Exception as e:
-        print(f"❌ Error: {e}")
-        raise typer.Exit(1)
+    args = ['apply', plan_file]
+    if confirm:
+        args.append('--confirm')
+    if fix_ids:
+        args.extend(['--fix-ids', fix_ids])
+    if no_backup:
+        args.append('--no-backup')
+    if dry_run:
+        args.append('--dry-run')
+    _run_recipe_handler(args)
