@@ -146,7 +146,15 @@ class ContextAggregator:
                 loop = asyncio.get_event_loop()
                 result = await loop.run_in_executor(None, fetch_fn, query)
             
-            # Convert result to string
+            # Read the prompt-ready ContextPack text or SearchResult hits.
+            # Stringifying either wrapper would also inject query and metadata.
+            packed = getattr(result, "context", None)
+            hits = result.get("results") if isinstance(result, dict) else getattr(result, "results", None)
+            if isinstance(packed, str):
+                result = packed
+            elif isinstance(hits, list):
+                result = hits
+
             if isinstance(result, str):
                 context = result
             elif isinstance(result, list):
@@ -155,10 +163,17 @@ class ContextAggregator:
                 for item in result:
                     if isinstance(item, dict):
                         text = item.get("text") or item.get("memory") or item.get("content", "")
+                        # FileMemory.search_short_term nests the record under "item".
+                        if not text and isinstance(item.get("item"), dict):
+                            text = item["item"].get("content")
                         if text:
                             parts.append(str(text))
                     elif isinstance(item, str):
                         parts.append(item)
+                    else:
+                        text = getattr(item, "text", None)
+                        if isinstance(text, str) and text:
+                            parts.append(text)
                 context = "\n".join(parts)
             else:
                 context = str(result) if result else ""
