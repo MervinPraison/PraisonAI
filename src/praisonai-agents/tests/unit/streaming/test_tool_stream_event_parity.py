@@ -154,3 +154,42 @@ def test_both_events_show_a_dict_without_the_hooks_note():
     agent.stream_emitter.add_callback(lambda ev: events.append(ev) if ev.type in _TOOL_EVENTS else None)
     assert asyncio.run(agent.execute_tool_async("lookup", {}))["_additional_context"] == "note"
     assert [e.tool_call["result"] for e in events[1:]] == ["Counter({'ok': 1})"] * 2
+
+
+@pytest.mark.parametrize("stream_active", [False, True], ids=["no-subscribers", "subscribed"])
+@pytest.mark.parametrize("hook_active", [False, True], ids=["no-hook", "with-hook"])
+def test_async_tool_can_return_a_dict_subclass_that_requires_constructor_arguments(stream_active, hook_active):
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+
+    class NamedResult(dict):
+        def __new__(cls, name):
+            return super().__new__(cls)
+
+        def __init__(self, name):
+            super().__init__(name=name)
+
+    original = NamedResult("lookup")
+
+    def lookup() -> dict:
+        """Return a named result."""
+        return original
+
+    hooks, events = HookRegistry(), []
+    if hook_active:
+        hooks.register_function(
+            HookEvent.AFTER_TOOL, lambda data: HookResult(decision="allow", additional_context="note"))
+    agent = Agent(name="a", instructions="x", tools=[lookup], output="silent", hooks=hooks)
+    if stream_active:
+        agent.stream_emitter.add_callback(lambda ev: events.append(ev) if ev.type in _TOOL_EVENTS else None)
+
+    result = asyncio.run(agent.execute_tool_async("lookup", {}))
+
+    assert result is original
+    assert result["name"] == "lookup"
+    assert result.get("_additional_context") == ("note" if hook_active else None)
+    if stream_active:
+        assert [e.type for e in events] == list(_TOOL_EVENTS)
+        assert [e.tool_call["result"] for e in events[1:]] == ["{'name': 'lookup'}"] * 2
+        assert [e.timestamp for e in events] == sorted(e.timestamp for e in events)
+    else:
+        assert events == []

@@ -5065,9 +5065,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         except Exception:
             logger.debug("Token estimation failed; reporting the error without token counts", exc_info=True)
         
-        # Classify error with structured recovery hints
+        # Older OpenAI SDKs can let the HTTP protocol error escape during
+        # stream iteration. New SDKs wrap it in a retryable APIConnectionError.
+        # Use the same recovery only for tool-free streams. The caller already
+        # rejects recovery after visible text, and the tool-run guard is below.
+        classification_error = exc
+        if (stream and not tools and not is_hook_failure(exc)
+                and type(exc).__name__ == "RemoteProtocolError"
+                and type(exc).__module__ in ("httpx", "httpx2")):
+            classification_error = ConnectionError(str(exc))
         classification = classify_llm_error(
-            exc,
+            classification_error,
             provider=provider,
             model=model_name,
             prompt_tokens=prompt_tokens,

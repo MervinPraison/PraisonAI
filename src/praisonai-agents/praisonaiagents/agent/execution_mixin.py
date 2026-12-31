@@ -13,7 +13,6 @@ import os
 
 import asyncio
 import contextvars
-import copy
 import threading
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -2274,14 +2273,20 @@ Write the complete compiled report:"""
         _stream_emitter = _get_stream_emitter() if _get_stream_emitter else None
         _stream_active = _stream_emitter is not None and _stream_emitter.has_callbacks
         _tool_start_time = time.time()
-        _trace_open, _shown = True, []
+        _trace_open = True
+        _end_event = None
 
         async def _show(shown):
-            _shown.append(copy.copy(shown) if isinstance(shown, dict) else shown)  # the hook's note is added to it
+            nonlocal _end_event
             if _stream_active:
-                await _stream_emitter.emit_async(self._tool_stream_event(
+                result_event = self._tool_stream_event(
                     StreamEventType.TOOL_CALL_RESULT, function_name, arguments, tool_call_id, shown, _duration_ms,
-                ))
+                )
+                # Build the end event before the hook's note can mutate the result.
+                _end_event = self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, shown, _duration_ms,
+                )
+                await _stream_emitter.emit_async(result_event)
 
         try:
             if _stream_active:
@@ -2329,10 +2334,14 @@ Write the complete compiled report:"""
                     logger.debug("Tool stream end delivery was cancelled")
             raise
         if _stream_active:
-            await _stream_emitter.emit_async(self._tool_stream_event(
-                StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, *_shown,
-                duration_ms=_duration_ms, error=None if _shown else "Tool execution failed",
-            ))
+            if _end_event is None:
+                _end_event = self._tool_stream_event(
+                    StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
+                    duration_ms=_duration_ms, error="Tool execution failed",
+                )
+            else:
+                _end_event.timestamp = time.perf_counter()
+            await _stream_emitter.emit_async(_end_event)
         return result
 
     async def _execute_tool_async_retry_loop(self, function_name: str, arguments: Dict[str, Any], tool_call_id: Optional[str] = None, tools_override: Optional[List] = None) -> Any:

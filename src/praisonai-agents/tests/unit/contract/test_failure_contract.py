@@ -412,9 +412,11 @@ def test_a_streamed_responses_request_on_litellm_is_repeated(server, monkeypatch
     assert len(ran) == at
 
 
+@pytest.mark.parametrize("native", ["0", "1"], ids=["sdk", "fast transport"])
 @pytest.mark.parametrize("listening", [False, True], ids=["nobody listens", "a listener"])
-def test_achat_restarts_a_broken_stream_only_if_nobody_heard_it(server, monkeypatch, listening):
+def test_achat_restarts_a_broken_stream_only_if_nobody_heard_it(server, monkeypatch, listening, native):
     """The first stream breaks after "hel". A listener that has it must not get the answer a second time."""
+    monkeypatch.setenv("PRAISONAI_NATIVE", native)
     healthy = _FaultyHandler._send
 
     def half_answer_first(self, status, body, ctype="application/json"):
