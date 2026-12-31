@@ -1,5 +1,6 @@
 /** What a call of an MCP tool gives to an agent: the same as in the Python SDK. */
 import type { ToolContext } from '../tools/decorator';
+import { isBase64Data } from '../llm/providers/image-parts';
 
 interface ContentBlock { type?: string; text?: string; data?: unknown; mimeType?: string; uri?: string; resource?: { text?: string; uri?: string } }
 
@@ -23,7 +24,7 @@ const hasText = (block: ContentBlock) => Boolean((block.text ?? block.resource?.
 
 /** A picture block with data that can be read; any other stays a short marker. */
 const isPicture = (block: ContentBlock) =>
-  block?.type === 'image' && typeof block.data === 'string' && /^\s*[A-Za-z0-9+/][A-Za-z0-9+/\s]*(?:=\s*){0,2}$/.test(block.data);
+  block?.type === 'image' && typeof block.data === 'string' && isBase64Data(block.data);
 
 /** Whether `text` is only the JSON of `value`, as the MCP specification asks servers to send it. */
 function isJsonOf(text: string, value: unknown): boolean {

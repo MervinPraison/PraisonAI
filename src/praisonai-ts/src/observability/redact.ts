@@ -26,10 +26,14 @@ const NAMED_KEY = /\b(api key(?: provided| supplied| given)?\s*[:=]\s*["']?|(?:B
 /** A key on its own, as provider errors quote them: OpenAI, Anthropic, Groq, xAI, Google, GitHub, Slack, AWS. */
 const BARE_KEY = /\b(?:sk-|gsk_|xai-|AIza|gh[oprsu]_|github_pat_|xox[abeoprs]-|AKIA)[A-Za-z0-9_-]{12,}/g;
 
-/** The data of a picture or a file. It fills a trace and tells nobody anything. */
-const BASE64 = /[A-Za-z0-9+/]+={0,2}/g;
-/** A run is read once and then measured: a least length in the pattern is tried again at every character. */
+/**
+ * The data of a picture or a file, as a value of its own or in a data URI. It fills a trace and
+ * tells nobody anything. Other text is left to the patterns above, which the note would cut in two.
+ */
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const DATA_URI = /(;base64,)([A-Za-z0-9+/]+={0,2})/g;
 const BASE64_LENGTH = 2000;
+const noteOf = (data: string) => `[${data.length} characters of base64]`;
 
 const REDACTED = '[REDACTED]';
 /** Longest text kept, as in Python (`DEFAULT_TOOL_RESULT_LIMIT`). */
@@ -39,12 +43,12 @@ const MAX_DEPTH = 12;
 const MAX_OBJECTS = 10_000;
 
 export function redactText(text: string): string {
-  // Addresses with a password first: the note below has spaces, and an address ends at a space.
-  const short = text.replace(URL_USER, `$1${REDACTED}@`)
-    .replace(BASE64, (data) => (data.length < BASE64_LENGTH ? data : `[${data.length} characters of base64]`));
+  const short = text.length >= BASE64_LENGTH && BASE64.test(text) ? noteOf(text)
+    : text.replace(DATA_URI, (all, start: string, data: string) => (data.length < BASE64_LENGTH ? all : start + noteOf(data)));
   const kept = short.length > TEXT_LIMIT ? `${short.slice(0, TEXT_LIMIT)}...[${text.length} chars]` : short;
   return kept
     .replace(HEADER_VALUE, `$1${REDACTED}$2`)
+    .replace(URL_USER, `$1${REDACTED}@`)
     .replace(URL_BOT_TOKEN, `/bot${REDACTED}`)
     .replace(URL_KEY, `$1${REDACTED}`)
     .replace(KEY_VALUE, `$1$2$3${REDACTED}`)

@@ -303,13 +303,12 @@ it('keeps the pictures for the next model when leaving them out did not help', a
   expect(shownIn(server.requests[server.requests.length - 1])).toEqual([png()]);
 });
 
-it('takes no picture without data, and reads a long blank one in no time', () => {
+it('takes no picture without data, also from a long blank one', () => {
   const addPicture = jest.fn();
   const from = (data: string) => toolCallOutput('look', { content: [{ type: 'image', data, mimeType: 'image/png' }] }, addPicture);
-  const began = Date.now();
-  for (const data of ['   ', `${' '.repeat(100_000)}!`]) from(data);
+  // A pattern that looks at this twice over would not end within the time of a test.
+  for (const data of ['   ', `${' '.repeat(300_000)}!`]) from(data);
   expect(addPicture).not.toHaveBeenCalled();
-  expect(Date.now() - began).toBeLessThan(1000);
 });
 
 it('reads past its own picture messages only, not past a user who begins the same way', () => {
