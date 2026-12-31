@@ -18,6 +18,7 @@ def _use_project_config(tmp_path, monkeypatch, text):
     (project / ".praisonai").mkdir(parents=True)
     (project / ".praisonai" / "config.yaml").write_text(text, encoding="utf-8")
     monkeypatch.setenv("PRAISONAI_HOME", str(home))
+    monkeypatch.delenv("PRAISONAI_PLUGINS", raising=False)
     monkeypatch.chdir(project)
 
 
