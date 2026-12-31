@@ -296,3 +296,36 @@ def test_safe_env_build(tmp_path, monkeypatch):
     # Should have safe baseline
     assert "PATH" in safe_env
     assert safe_env["HOME"] == str(tmp_path)
+
+
+def test_empty_names_with_configs_loads_nothing(monkeypatch):
+    """names=[] selects no servers; only names=None means all of them."""
+    from praisonaiagents.mcp.loader import load_mcp_tools
+    from praisonaiagents.memory.mcp_config import MCPConfig
+
+    fs = _FakeMCP(["read_file"])
+    _patch_configs(monkeypatch, {"filesystem": fs})
+
+    configs = [MCPConfig(name="filesystem", command="x")]
+    assert load_mcp_tools(names=[], configs=configs) == []
+    assert load_mcp_tools(names=None, configs=configs) == [fs]
+
+
+def test_empty_names_from_config_files_loads_nothing(tmp_path, monkeypatch):
+    """names=[] does not fall back to every enabled server on disk."""
+    import json
+
+    from praisonaiagents.mcp.loader import load_mcp_tools
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    mcp_dir = tmp_path / "mcp"
+    mcp_dir.mkdir()
+    (mcp_dir / "filesystem.json").write_text(
+        json.dumps({"name": "filesystem", "command": "x", "enabled": True})
+    )
+    fs = _FakeMCP(["read_file"])
+    _patch_configs(monkeypatch, {"filesystem": fs})
+
+    assert load_mcp_tools(names=[]) == []
+    assert load_mcp_tools() == [fs]

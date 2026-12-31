@@ -214,13 +214,13 @@ def load_mcp_tools(
     if configs is not None:
         # Use injected configs from wrapper (TOML loading)
         target_configs = configs
-        if names:
-            # Filter by names if specified
+        if names is not None:
+            # Filter by names if specified (an empty list selects nothing)
             target_configs = [c for c in configs if c.name in names]
     else:
         # Load from MCPConfigManager (JSON files)
         manager = MCPConfigManager()
-        if names:
+        if names is not None:
             target_configs = [manager.get_config(name) for name in names]
             target_configs = [c for c in target_configs if c and c.enabled]
         else:
