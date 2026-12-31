@@ -352,7 +352,7 @@ def test_status_errors_and_retries_match_the_sdk(monkeypatch, transport, create,
 
 
 @pytest.mark.parametrize("extra", [
-    {"stream": True}, {"extra_headers": {"X-A": "1"}}, {"extra_body": {"a": 1}}, {"extra_query": {"a": "1"}},
+    {"extra_headers": {"X-A": "1"}}, {"extra_body": {"a": 1}}, {"extra_query": {"a": "1"}},
     {"background": True}, {"metadata": {"d": object()}}, {"temperature": float("nan")}, {"nonsense": 1},
 ])
 def test_ineligible_calls_go_to_the_sdk(monkeypatch, transport, extra):  # noqa: F811
@@ -407,6 +407,18 @@ def test_tables_match_the_installed_sdk():
                 t.ResponseOutputText, t.ResponseOutputRefusal, t.ResponseReasoningItem):
         for name in {n for names in fields.values() for n in names} & set(cls.model_fields):
             assert "float" not in str(cls.model_fields[name].annotation), (cls, name)
+    # ResponseStreamEvent table: every child type really declares that field, and no float conversion
+    event_models = _fast_views._models(t.ResponseStreamEvent)
+    by_tag = {}
+    for cls in event_models:
+        tag = cls.model_fields["type"].annotation.__args__[0]
+        by_tag[tag] = cls
+        for name in set(fields["ResponseStreamEvent"]) & set(cls.model_fields):
+            assert "float" not in str(cls.model_fields[name].annotation), (cls, name)
+    for field_name, tags in _fast_views._EVENT_CHILD_TYPES.items():
+        for tag in tags:
+            if tag in by_tag:
+                assert field_name in by_tag[tag].model_fields, (tag, field_name)
 
 
 def test_missing_construct_type_still_reads_items(monkeypatch):

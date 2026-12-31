@@ -1,7 +1,7 @@
-"""A chat completion stream of the fast path: stands in for ``openai.Stream`` / ``AsyncStream``.
+"""A chat completion or responses stream of the fast path: stands in for ``openai.Stream`` / ``AsyncStream``.
 
-Server-sent events are read from a transport body and yielded as chunk views, so
-that streaming imports the openai SDK only when something goes wrong or a chunk
+Server-sent events are read from a transport body and yielded as views, so
+that streaming imports the openai SDK only when something goes wrong or an event
 needs an SDK object.
 """
 
@@ -41,7 +41,7 @@ class _Events:
                     self._data = []
                 continue
             field, _, value = line.partition(b":")
-            if field == b"data":  # comments, "event:", "id:" and "retry:" carry nothing for a chat stream
+            if field == b"data":  # comments, "event:", "id:" and "retry:" carry nothing for chat/responses streams
                 self._data.append(value[1:] if value[:1] == b" " else value)
         return found
 
@@ -61,8 +61,8 @@ def _sdk_error(url, error):
     return exc
 
 
-def _chunk(url, text):
-    """The chunk an event holds, ``_DONE`` at the end marker; raises the SDK's error event."""
+def _chunk(url, text, parse=parse_chunk):
+    """The item an event holds, ``_DONE`` at the end marker; raises the SDK's error event."""
     if text.startswith("[DONE]"):
         return _DONE
     data = json.loads(text)
@@ -74,7 +74,7 @@ def _chunk(url, text):
         if not message or not isinstance(message, str):
             message = "An error occurred during streaming"
         raise tools.openai.APIError(message=message, request=tools.hx.Request("POST", url), body=error)
-    return parse_chunk(data)
+    return parse(data)
 
 
 class _WakeSocket:
@@ -117,13 +117,13 @@ class _Response:
 class FastStream:
     """Stands in for ``openai.Stream``."""
 
-    def __init__(self, url, status, headers, body):
+    def __init__(self, url, status, headers, body, parse=parse_chunk):
         self.response = _Response(status, headers, body)
         self._body = body
-        self._iterator = self._read(url, body)  # holds no reference to self: no cycle
+        self._iterator = self._read(url, body, parse)  # holds no reference to self: no cycle
 
     @staticmethod
-    def _read(url, body):
+    def _read(url, body, parse=parse_chunk):
         events = _Events()
         try:
             while True:
@@ -133,7 +133,7 @@ class FastStream:
                     error = _sdk_error(url, e)
                     raise error from error.__cause__
                 for text in events.feed(data):
-                    chunk = _chunk(url, text)
+                    chunk = _chunk(url, text, parse)
                     if chunk is _DONE:
                         body.drain()
                         return
@@ -169,13 +169,13 @@ class FastStream:
 class AsyncFastStream:
     """Stands in for ``openai.AsyncStream``."""
 
-    def __init__(self, url, status, headers, body):
+    def __init__(self, url, status, headers, body, parse=parse_chunk):
         self.response = _Response(status, headers, body)
         self._body = body
-        self._iterator = self._read(url, body)
+        self._iterator = self._read(url, body, parse)
 
     @staticmethod
-    async def _read(url, body):
+    async def _read(url, body, parse=parse_chunk):
         events = _Events()
         try:
             while True:
@@ -185,7 +185,7 @@ class AsyncFastStream:
                     error = _sdk_error(url, e)
                     raise error from error.__cause__
                 for text in events.feed(data):
-                    chunk = _chunk(url, text)
+                    chunk = _chunk(url, text, parse)
                     if chunk is _DONE:
                         await body.drain()
                         return
