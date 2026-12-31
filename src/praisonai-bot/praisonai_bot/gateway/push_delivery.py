@@ -25,11 +25,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-def _default_sqlite_path() -> Path:
-    """Default durable store path, next to the gateway's other queues."""
-    from .._home import praisonai_home
-
-    return praisonai_home() / "state" / "push_delivery.sqlite"
+# Default durable store path, mirroring OutboundQueue's ~/.praisonai/state layout.
+_DEFAULT_SQLITE_PATH = "~/.praisonai/state/push_delivery.sqlite"
 
 
 class SqlitePushStore:
@@ -44,8 +41,8 @@ class SqlitePushStore:
     retained until the existing TTL cleanup.
     """
 
-    def __init__(self, path: Union[str, Path, None] = None) -> None:
-        self.path = Path(path or _default_sqlite_path()).expanduser()
+    def __init__(self, path: Union[str, Path] = _DEFAULT_SQLITE_PATH) -> None:
+        self.path = Path(path).expanduser()
         self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
@@ -222,7 +219,7 @@ class DeliveryGuaranteeManager:
         self._sqlite_store: Optional[SqlitePushStore] = None
         if config.store_backend == "sqlite":
             self._sqlite_store = SqlitePushStore(
-                sqlite_path or None
+                sqlite_path or _DEFAULT_SQLITE_PATH
             )
             self._replay_persisted()
 

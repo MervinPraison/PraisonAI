@@ -6,7 +6,6 @@ module).
 """
 
 from __future__ import annotations
-from praisonai_bot._home import praisonai_home
 
 import asyncio
 import logging
@@ -619,7 +618,7 @@ class DuplicateCheckResult:
 
 def default_log_path() -> str:
     """Return the default gateway stderr log path."""
-    return str(praisonai_home() / "logs" / "bot-stderr.log")
+    return os.path.expanduser("~/.praisonai/logs/bot-stderr.log")
 
 
 def parse_since_window(since: str) -> float:
@@ -644,7 +643,9 @@ def gateway_token_from_env() -> str:
     token = os.environ.get("GATEWAY_AUTH_TOKEN", "").strip()
     if token:
         return token
-    env_path = os.environ.get("PRAISONAI_ENV_FILE") or str(praisonai_home() / ".env")
+    env_path = os.environ.get("PRAISONAI_ENV_FILE") or os.path.expanduser(
+        "~/.praisonai/.env"
+    )
     try:
         with open(env_path, encoding="utf-8", errors="replace") as handle:
             for raw in handle:
@@ -852,7 +853,7 @@ def _scrape_metrics_counter(
 
 
 def _metrics_baseline_path() -> str:
-    return str(praisonai_home() / "state" / "inbound_metrics_baseline.json")
+    return os.path.expanduser("~/.praisonai/state/inbound_metrics_baseline.json")
 
 
 def _load_metrics_baseline(host: str, port: int) -> Optional[Dict[str, Any]]:
@@ -1083,7 +1084,7 @@ def check_duplicates(
     for label in ("ai.praison.bot", "ai.hermes.gateway"):
         services.append(_scan_launch_agent(label))
 
-    praison_env = _read_env_file_tokens(str(praisonai_home() / ".env"))
+    praison_env = _read_env_file_tokens(os.path.expanduser("~/.praisonai/.env"))
     hermes_env = _read_env_file_tokens(os.path.expanduser("~/.hermes/.env"))
 
     fingerprint_map: Dict[str, List[str]] = {}

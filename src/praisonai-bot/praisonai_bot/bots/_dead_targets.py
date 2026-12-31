@@ -105,9 +105,7 @@ class DeadTargetRegistry:
         reprobe_seconds: int = _DEFAULT_REPROBE_SECONDS,
         store: Optional["DeliveryControlStore"] = None,
     ) -> None:
-        from .._home import praisonai_home
-
-        state_dir = praisonai_home() / "state"
+        state_dir = Path.home() / ".praisonai" / "state"
         self.max_size = int(max_size)
         self.ttl_seconds = int(ttl_seconds)
         self.reprobe_seconds = int(reprobe_seconds)

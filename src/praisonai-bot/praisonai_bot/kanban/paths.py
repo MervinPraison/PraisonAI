@@ -3,12 +3,10 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from .._home import adopted, praisonai_home
-
 
 def get_praisonai_home() -> Path:
     """Get PraisonAI home directory."""
-    return praisonai_home()
+    return Path.home() / ".praisonai"
 
 
 def get_kanban_db_path(board: Optional[str] = None) -> Path:
@@ -29,7 +27,7 @@ def get_kanban_db_path(board: Optional[str] = None) -> Path:
             # Try to read from persisted config file
             try:
                 import json
-                config_file = adopted("kanban_config.json")
+                config_file = home / "kanban_config.json"
                 if config_file.exists():
                     with open(config_file) as f:
                         config = json.load(f)
@@ -45,12 +43,12 @@ def get_kanban_db_path(board: Optional[str] = None) -> Path:
     
     # Default board at root
     if board == 'default':
-        return adopted("kanban.db")
+        return home / "kanban.db"
     
     # Multi-board at boards/<slug>/
     boards_dir = home / "kanban" / "boards" / board
     boards_dir.mkdir(parents=True, exist_ok=True)
-    return adopted(f"kanban/boards/{board}/kanban.db")
+    return boards_dir / "kanban.db"
 
 
 def get_kanban_boards_dir() -> Path:

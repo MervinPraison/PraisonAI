@@ -42,16 +42,6 @@ def service_config_path(config_path: str) -> str:
     return abs_path
 
 
-def service_home() -> Optional[str]:
-    """``PRAISONAI_HOME`` of the installer, checked like the config path, or ``None``.
-
-    A service does not inherit the variables of the shell that installed it. Without
-    this one it would use another folder than the commands that the user types.
-    """
-    home = os.environ.get("PRAISONAI_HOME")
-    return service_config_path(os.path.expanduser(home)) if home else None
-
-
 # Interpreters under these paths are caches that ``uvx`` / ``pipx run`` delete.
 _DISPOSABLE_PYTHON_MARKERS = ("/.cache/uv/", "/uv/cache/", "/pipx/.cache/")
 

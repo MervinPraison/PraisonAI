@@ -14,7 +14,6 @@ These tests cover:
 """
 
 import asyncio
-from pathlib import Path
 from typing import List
 
 import pytest
@@ -309,8 +308,7 @@ def test_home_channel_registry_fallback(monkeypatch, tmp_path):
     (state_dir / "home_channels.json").write_text(
         _json.dumps({"telegram": {"chat_id": "-100999", "thread_id": None}})
     )
-    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(ss.Path, "home", classmethod(lambda cls: tmp_path))
 
     ex = _agent_executor(delivery_handler=None)
     result = _run(ex._execute_one(_job(deliver="telegram")))

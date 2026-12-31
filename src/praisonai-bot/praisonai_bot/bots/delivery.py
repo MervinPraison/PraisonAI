@@ -244,10 +244,9 @@ class ChannelDirectory:
             aliases_path: Path to the durable friendly-alias overlay. Defaults to
                           ~/.praisonai/state/channel_aliases.json
         """
-        from .._home import adopted
-
-        self._persist_path = persist_path or adopted("state/channel_directory.json")
-        self._aliases_path = aliases_path or adopted("state/channel_aliases.json")
+        state_dir = Path.home() / ".praisonai" / "state"
+        self._persist_path = persist_path or (state_dir / "channel_directory.json")
+        self._aliases_path = aliases_path or (state_dir / "channel_aliases.json")
         
         # Home channel per platform (default delivery target)
         self._home_channels: Dict[str, str] = {}

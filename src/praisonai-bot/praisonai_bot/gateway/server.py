@@ -182,7 +182,6 @@ logger = logging.getLogger(__name__)
 _active_stream_turn = contextvars.ContextVar("praisonai_gateway_stream_turn", default=None)
 
 
-from praisonai_bot._home import praisonai_home
 from .unicode_utils import safe_log_message
 from .supervisor import ChannelState, ChannelSupervisor
 from .vitals import RuntimeVitals
@@ -8925,12 +8924,13 @@ class WebSocketGateway:
             # default only if the SQLite store cannot be constructed.
             dead_store = None
             try:
+                from pathlib import Path
                 from praisonai_bot.bots._delivery_control_store import (
                     DeliveryControlStore,
                 )
 
                 dead_store = DeliveryControlStore(
-                    praisonai_home() / "state" / "delivery_control.sqlite"
+                    Path.home() / ".praisonai" / "state" / "delivery_control.sqlite"
                 )
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug(
@@ -8992,7 +8992,6 @@ class WebSocketGateway:
             self._scheduled_outbox = OutboundQueue(
                 outbox_path(), backoff=BackoffPolicy(max_ms=15 * 60_000),
             )
-            self._warn_about_old_outbox()
         except Exception as e:  # pragma: no cover - defensive import/build guard
             logger.debug(
                 "OutboundQueue unavailable for scheduled delivery, falling back "
@@ -9001,25 +9000,6 @@ class WebSocketGateway:
             )
             return None
         return self._scheduled_outbox
-
-    def _warn_about_old_outbox(self) -> None:
-        """Say once how many messages are left in the queue of an earlier version."""
-        try:
-            from pathlib import Path
-
-            from praisonai_bot.bots import OutboundQueue
-            from praisonai_bot.scheduler._handoff import outbox_path
-
-            old = Path.home() / ".praisonai" / "state" / "gateway_outbox.sqlite"
-            if outbox_path().parent == old.parent or not old.is_file():
-                return
-            waiting = OutboundQueue(str(old), read_only=True).pending_count()
-            if waiting:
-                logger.warning(
-                    "%d scheduled messages are still in %s and will not be sent from there. "
-                    "See them with: praisonai gateway outbox list --path %s", waiting, old, old)
-        except Exception as e:  # a hint only, never stops delivery
-            logger.debug("Could not look at the old outbox: %s", e)
 
     async def _post_room_voice(self, channel: str, chat_id: str, thread_id: str, text: str):
         """Post one room member's turn through its own channel bot (``rooms.<name>.voices``).
@@ -16446,8 +16426,8 @@ class WebSocketGateway:
             )
         else:
             forensics_enabled = bool(forensics_enabled_raw)
-        diagnostic_dir = forensics_cfg.get("diagnostic_dir") or str(
-            praisonai_home() / "gateway" / "forensics"
+        diagnostic_dir = forensics_cfg.get("diagnostic_dir") or os.path.join(
+            os.path.expanduser("~"), ".praisonai", "gateway", "forensics"
         )
         forensics = None
         if forensics_enabled:

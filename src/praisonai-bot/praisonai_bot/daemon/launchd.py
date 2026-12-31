@@ -5,7 +5,6 @@ Generates and manages a launchd plist for always-on bots.
 """
 
 from __future__ import annotations
-from praisonai_bot._home import praisonai_home
 
 import logging
 import os
@@ -27,7 +26,7 @@ def _plist_path() -> str:
 
 
 def _log_dir() -> str:
-    d = str(praisonai_home() / "logs")
+    d = os.path.expanduser("~/.praisonai/logs")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -41,12 +40,8 @@ def _generate_plist(config_path: str) -> str:
     working_dir = escape(os.path.dirname(abs_config) or os.getcwd())
     log_dir = escape(_log_dir())
     python = escape(python)
-    from . import service_home, stop_timeout_seconds
+    from . import stop_timeout_seconds
     stop_timeout = stop_timeout_seconds(abs_config)
-    home = service_home()
-    home_entry = (
-        f"\n        <key>PRAISONAI_HOME</key>\n        <string>{escape(home)}</string>" if home else ""
-    )
 
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -94,7 +89,7 @@ def _generate_plist(config_path: str) -> str:
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>{escape(os.environ.get('PATH', '/usr/bin:/usr/local/bin'))}</string>{home_entry}
+        <string>{escape(os.environ.get('PATH', '/usr/bin:/usr/local/bin'))}</string>
     </dict>
 </dict>
 </plist>

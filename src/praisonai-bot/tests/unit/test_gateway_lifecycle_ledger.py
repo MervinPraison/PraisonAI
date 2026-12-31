@@ -115,8 +115,7 @@ def test_restart_store_shares_sentinel(tmp_path):
     assert guard2.tripped(now=4.0) is True
 
 
-def test_default_sentinel_path_under_praisonai(monkeypatch):
-    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
+def test_default_sentinel_path_under_praisonai():
     p = default_sentinel_path()
     assert p.endswith(os.path.join(".praisonai", "gateway", "lifecycle.json"))
 

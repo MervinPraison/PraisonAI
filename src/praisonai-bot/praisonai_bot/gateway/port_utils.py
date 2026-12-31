@@ -146,12 +146,12 @@ class GatewayPIDLock:
         """Initialize PID lock manager.
         
         Args:
-            lock_dir: Directory for lock file (default: ``resolve_state_dir()``)
+            lock_dir: Directory for lock file (default: ~/.praisonai/)
             host: Gateway host
             port: Gateway port
             lock_name: Override the lock file name (used by the state lock)
         """
-        self.lock_dir = lock_dir or resolve_state_dir()
+        self.lock_dir = lock_dir or Path.home() / ".praisonai"
         self.ssl_cert = ""  # certificate file; set before ``acquire_lock`` to serve HTTPS
         # Make lock file specific to host and port to allow multiple instances
         safe_host = host.replace(":", "_").replace(".", "_")
@@ -373,15 +373,13 @@ class GatewayPIDLock:
 
 
 def resolve_state_dir() -> Path:
-    """Return the gateway's shared mutable state root.
+    """Return the gateway's shared mutable state root (``~/.praisonai``).
 
-    ``PRAISONAI_HOME`` if it is set, else ``~/.praisonai``. The lock, the queue
-    and the other stores live under it, so this folder, not the TCP port, is
-    what identifies a gateway.
+    The durable outbox, DLQ, pairing and hook stores are hard-wired under
+    ``~/.praisonai`` (they do not honour ``PRAISONAI_HOME``), so the home root -
+    not the TCP port or ``PRAISONAI_HOME`` - is what identifies a gateway.
     """
-    from .._home import praisonai_home
-
-    return praisonai_home()
+    return Path.home() / ".praisonai"
 
 
 def state_lock(state_dir: Optional[Path] = None, host: str = "127.0.0.1",
@@ -469,7 +467,7 @@ def format_state_collision_error(state_dir: Path, lock_info: Optional[dict] = No
         "  queues, causing 409 Conflict errors and duplicate delivery.",
         "  Stop it:  praisonai gateway stop",
         "  Or run an isolated gateway with its own state and bot tokens:",
-        "    PRAISONAI_HOME=/srv/gateway-b praisonai gateway start",
+        "    HOME=/srv/gateway-b praisonai gateway start",
     ])
 
 

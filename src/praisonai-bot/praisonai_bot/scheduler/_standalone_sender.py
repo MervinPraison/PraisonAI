@@ -37,12 +37,11 @@ import os
 import urllib.error
 import urllib.request
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from praisonaiagents.scheduler.models import DeliveryTarget
-
-from .._home import adopted
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +73,7 @@ def _home_from_registry(platform: str) -> tuple:
     (missing file, bad JSON) simply yields no ids, never raising into delivery.
     """
     try:
-        path = adopted("state/home_channels.json")
+        path = Path.home() / ".praisonai" / "state" / "home_channels.json"
         if not path.exists():
             return "", ""
         with open(path, "r", encoding="utf-8") as fh:

@@ -36,10 +36,9 @@ class HomeChannelRegistry(HomeChannelRegistryProtocol):
                          ~/.praisonai/state/home_channels.json
         """
         if persist_path is None:
-            from .._home import adopted
-
-            persist_path = adopted("state/home_channels.json")
-            persist_path.parent.mkdir(parents=True, exist_ok=True)
+            state_dir = Path.home() / ".praisonai" / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            persist_path = state_dir / "home_channels.json"
         
         self._persist_path = persist_path
         self._home_channels: Dict[str, Tuple[str, Optional[str]]] = {}

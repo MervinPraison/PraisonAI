@@ -14,7 +14,6 @@ from praisonai_bot.gateway.port_utils import (
     resolve_state_dir,
     state_lock,
 )
-from praisonai_bot.scheduler._handoff import outbox_path
 
 
 def _claim(d, start, done, results):
@@ -34,7 +33,7 @@ def test_second_gateway_on_another_port_is_refused(tmp_path, monkeypatch):
     assert second.lock_file == first.lock_file
     assert second.acquire_lock("127.0.0.1", 8766) is False
     msg = format_state_collision_error(tmp_path, second.get_lock_info())
-    assert str(tmp_path) in msg and "PRAISONAI_HOME=" in msg
+    assert str(tmp_path) in msg and "HOME=" in msg and "PRAISONAI_HOME" not in msg
 
 
 def test_distinct_state_dirs_are_independent(tmp_path):
@@ -50,13 +49,10 @@ def test_stale_state_lock_is_reclaimed(tmp_path, monkeypatch):
     assert lock.acquire_lock("127.0.0.1", 8765) is True
 
 
-def test_state_dir_follows_praisonai_home(tmp_path, monkeypatch):
-    # The lock must be where the stores are: they follow PRAISONAI_HOME too.
+def test_state_dir_ignores_praisonai_home(tmp_path, monkeypatch):
+    # The stores live under ~/.praisonai regardless of PRAISONAI_HOME, so a
+    # different PRAISONAI_HOME must not escape the lock.
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    assert resolve_state_dir() == tmp_path
-    assert state_lock().lock_file.parent == tmp_path
-    assert outbox_path().is_relative_to(tmp_path)
-    monkeypatch.delenv("PRAISONAI_HOME")
     assert resolve_state_dir() == Path.home() / ".praisonai"
 
 

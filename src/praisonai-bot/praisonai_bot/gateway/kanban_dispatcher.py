@@ -571,9 +571,9 @@ class KanbanDispatcher:
 
     def _worktree_root(self) -> str:
         """Base directory that holds one worktree per isolated task."""
-        from .._home import praisonai_home
-
-        return str(praisonai_home() / "kanban" / "worktrees")
+        return os.path.join(
+            os.path.expanduser("~"), ".praisonai", "kanban", "worktrees"
+        )
 
     def _base_branch(self) -> str:
         """The branch task worktrees branch from and integrate back into."""

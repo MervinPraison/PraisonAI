@@ -64,16 +64,14 @@ def _startup_script_path() -> str:
 
 def _generate_startup_script(config_path: str) -> str:
     """Generate a startup script for the bot."""
-    from . import service_config_path, service_home
+    from . import service_config_path
     python = _python_executable()
     abs_config = service_config_path(config_path)
-    home = service_home()
-    home_line = f'set "PRAISONAI_HOME={home}"\n' if home else ""
     
     return f"""@echo off
 REM PraisonAI Bot Startup Script
 cd /d "{os.path.dirname(abs_config)}"
-{home_line}"{python}" -m praisonai_bot gateway start --config "{abs_config}"
+"{python}" -m praisonai_bot gateway start --config "{abs_config}"
 REM Honour the gateway fatal-config exit code (78, EX_CONFIG): do NOT relaunch
 REM on a fatally broken config, otherwise a bad edit crash-loops forever.
 if "%ERRORLEVEL%"=="{GATEWAY_FATAL_CONFIG_EXIT_CODE}" (
