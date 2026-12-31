@@ -115,6 +115,19 @@ class YAMLWorkflowParser:
             Workflow object ready for execution
         """
         data = yaml.safe_load(yaml_content)
+        return self.parse_dict(data, extra_vars=extra_vars)
+
+    def parse_dict(self, data: Dict[str, Any], extra_vars: Optional[Dict[str, Any]] = None) -> Workflow:
+        """
+        Parse a workflow configuration dictionary into a Workflow object.
+
+        Args:
+            data: Parsed YAML workflow dictionary
+            extra_vars: Optional dict of variables to override YAML defaults
+
+        Returns:
+            Workflow object ready for execution
+        """
         # Normalize to canonical format (accept both old and new field names)
         normalized_data = self._normalize_yaml_config(data)
         return self._parse_workflow_data(normalized_data, extra_vars=extra_vars)
@@ -178,11 +191,26 @@ class YAMLWorkflowParser:
         
         # 4. Normalize agent fields: backstory -> instructions (for agents section)
         if 'agents' in normalized:
-            for agent_id, agent_config in normalized['agents'].items():
-                if isinstance(agent_config, dict):
-                    # backstory -> instructions
-                    if 'backstory' in agent_config and 'instructions' not in agent_config:
-                        agent_config['instructions'] = agent_config['backstory']
+            if isinstance(normalized['agents'], list):
+                agents_by_name: Dict[str, Any] = {}
+                for i, a in enumerate(normalized['agents']):
+                    if not isinstance(a, dict):
+                        continue
+                    agent_key = a.get('name') or f'agent_{i}'
+                    if agent_key in agents_by_name:
+                        logger.warning(
+                            "Duplicate agent name '%s' in workflow agents list; "
+                            "later definition overrides earlier one",
+                            agent_key,
+                        )
+                    agents_by_name[agent_key] = a
+                normalized['agents'] = agents_by_name
+            if isinstance(normalized['agents'], dict):
+                for agent_id, agent_config in normalized['agents'].items():
+                    if isinstance(agent_config, dict):
+                        # backstory -> instructions
+                        if 'backstory' in agent_config and 'instructions' not in agent_config:
+                            agent_config['instructions'] = agent_config['backstory']
         
         # 5. Normalize step fields: description -> action
         if 'steps' in normalized:
@@ -303,9 +331,14 @@ class YAMLWorkflowParser:
             agents_data = self._convert_roles_to_agents(data['roles'])
         self._agents = self._parse_agents(agents_data)
         from ..permissions.manager import attach_file_permissions, combine_file_permissions
+        from ..permissions.config_rules import read_permission_rules
+        if data.get('permissions') is not None:
+            read_permission_rules(data.get('permissions'))
         including = getattr(self, "_including_permissions", None)
         if including:  # rules of the file that includes this one
             data = {**data, 'permissions': combine_file_permissions(data.get('permissions'), including)}
+        self._current_permissions = data.get('permissions')
+        self._inline_approvals = []
         for agent_id, agent in self._agents.items():
             attach_file_permissions(agent, agents_data[agent_id], {'permissions': data.get('permissions')})
         
@@ -424,6 +457,8 @@ class YAMLWorkflowParser:
         
         # Store additional attributes for feature parity with agents.yaml
         workflow.description = description
+        if self._source_path:
+            workflow._base_dir = Path(self._source_path).resolve().parent
         # Metadata only: native Workflow engine does not dispatch on framework != praisonai.
         # Wrapper validates via framework_adapters.workflow_framework.validate_workflow_framework().
         workflow.framework = framework
@@ -435,7 +470,7 @@ class YAMLWorkflowParser:
         # ``approval`` blocks for the host, which resolves the backends they name
         workflow._file_approvals = [
             (agent, agents_data[agent_id].get('approval')) for agent_id, agent in self._agents.items()
-        ]
+        ] + list(self._inline_approvals)
         
         # Store workflow input (from 'input' or 'topic' field)
         # This is the default input passed to workflow.start() if no input is provided
@@ -871,33 +906,42 @@ class YAMLWorkflowParser:
         self._mcp_clients[name] = client
         return client
 
-    def _resolve_tools(self, tools_config: List[str]) -> List[Callable]:
+    def _resolve_tools(self, tools_config: Any) -> List[Callable]:
         """
         Resolve tool names to callable functions.
         
         Args:
-            tools_config: List of tool names
+            tools_config: List of tool names (or single tool name / callable)
             
         Returns:
             List of callable tool functions
         """
+        if isinstance(tools_config, str) or callable(tools_config):
+            tools_config = [tools_config]
         tools = []
-        for tool_name in tools_config:
-            if tool_name in self.tool_registry:
+        for tool_name in tools_config or []:
+            if callable(tool_name):
+                tools.append(tool_name)
+            elif tool_name in self.tool_registry:
                 tools.append(self.tool_registry[tool_name])
             elif isinstance(tool_name, str) and tool_name in self._mcp_server_specs:
                 mcp_client = self._get_mcp_server(tool_name)
                 if mcp_client is not None:
                     tools.append(mcp_client)
-            else:
-                # Fallback: try to import from praisonaiagents.tools
+            elif isinstance(tool_name, str):
+                # Fallback: try built-in tools and the shared resolver
+                tool_func = None
                 try:
                     from ..tools.resolver import get_builtin_tool
                     tool_func = get_builtin_tool(tool_name)
-                    if callable(tool_func):
-                        tools.append(tool_func)
                 except (ImportError, AttributeError):
-                    pass
+                    try:
+                        from ..tools.resolver import resolve_tool_name
+                        tool_func = resolve_tool_name(tool_name)
+                    except (ImportError, AttributeError):
+                        pass
+                if callable(tool_func):
+                    tools.append(tool_func)
         return tools
     
     def _parse_callbacks(self, callbacks_data: Dict[str, str]) -> None:
@@ -951,7 +995,7 @@ class YAMLWorkflowParser:
         from .workflow_configs import WorkflowHooksConfig
         return WorkflowHooksConfig(**mapped)
     
-    def _parse_steps(self, steps_data: List[Dict]) -> List:
+    def _parse_steps(self, steps_data: List[Any]) -> List:
         """
         Parse workflow steps from YAML.
         
@@ -962,7 +1006,10 @@ class YAMLWorkflowParser:
             List of workflow steps (Agent, Task, or pattern objects)
         """
         steps = []
-        step_names = {step["name"] for step in steps_data if step.get("name")}
+        step_names = {
+            step["name"] for step in steps_data
+            if isinstance(step, dict) and step.get("name")
+        }
 
         for step_data in steps_data:
             step = self._parse_single_step(step_data, len(steps), step_names)
@@ -972,17 +1019,20 @@ class YAMLWorkflowParser:
         return steps
     
     def _parse_single_step(
-        self, step_data: Dict, index: int = 0, step_names: Optional[set[str]] = None,
+        self, step_data: Any, index: int = 0, step_names: Optional[set[str]] = None,
     ) -> Any:
         """
         Parse a single step definition.
         
         Args:
-            step_data: Step definition dictionary
+            step_data: Step definition dictionary or action string
             
         Returns:
             Step object (Agent, Task, or pattern)
         """
+        if isinstance(step_data, str):
+            return Task(name=f"step_{index + 1}", action=step_data)
+
         self._warn_unused_on_error(step_data)
 
         self._refuse_pause(step_data)
@@ -1086,9 +1136,28 @@ class YAMLWorkflowParser:
         (a parallel branch's prompt must not depend on its branch number).
         """
         agent_id = step_data["agent"]
-        if agent_id not in self._agents:
-            raise ValueError(f"Agent '{agent_id}' not defined in agents section")
-        agent = self._agents[agent_id]
+        if isinstance(agent_id, dict):
+            approval = agent_id.get("approval")
+            if any(
+                isinstance(block, dict) and block.get("permissions") is not None
+                for block in (agent_id, approval)
+            ):
+                raise ValueError(
+                    "The agent of a step cannot have 'permissions' of its own here. "
+                    "Put the rules under 'permissions' at the top of the file."
+                )
+            inline_name = agent_id.get("name") or step_data.get("name") or f"step_{index + 1}"
+            agent = self._create_agent(inline_name, agent_id)
+            from ..permissions.manager import attach_file_permissions
+            attach_file_permissions(
+                agent, {}, {"permissions": getattr(self, "_current_permissions", None)}
+            )
+            if hasattr(self, "_inline_approvals"):
+                self._inline_approvals.append((agent, approval))
+        else:
+            if agent_id not in self._agents:
+                raise ValueError(f"Agent '{agent_id}' not defined in agents section")
+            agent = self._agents[agent_id]
         fields = (
             "context", "expected_output", "max_retries", "output_file", "output_json",
             "output_pydantic", "create_directory", "callback", "async_execution",

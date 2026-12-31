@@ -552,7 +552,7 @@ class TemplatesHandler:
             
             # Load tool overrides if specified
             tool_registry = None
-            from praisonai.templates.tool_override import create_tool_registry_with_overrides, resolve_tools
+            from praisonai.templates.tool_override import create_tool_registry_with_overrides
             
             # Get template directory for local tools.py autoload (unless disabled)
             template_dir = None
@@ -622,26 +622,47 @@ class TemplatesHandler:
                 )
                 error = PraisonAIAdapter._run_failure(team.start(), tasks, ())
             elif "steps" in workflow_config:
-                # Workflow format (steps) - resolve tools in each step's agent
-                from praisonai._approval_spec import workflow_with_permissions
-                from praisonai.recipe.core import _workflow_failure
-                
-                # Resolve tools for each step's agent if specified
-                steps = workflow_config.get("steps", [])
-                for step in steps:
-                    if "agent" in step and isinstance(step["agent"], dict):
-                        agent_cfg = step["agent"]
-                        if "tools" in agent_cfg:
-                            agent_cfg["tools"] = resolve_tools(
-                                agent_cfg["tools"],
-                                registry=tool_registry,
-                                template_dir=template_dir
-                            )
-                
-                workflow = workflow_with_permissions(**workflow_config)
-                error = _workflow_failure(workflow.run())
+                # Workflow format (steps) - share YAMLWorkflowParser execution with recipe run
+                from praisonai.recipe.core import _execute_steps_workflow
+                from praisonai.recipe.exceptions import RecipeExecutionError
+                from praisonaiagents.tools.path_safety import resolve_inside
+
+                step_config = dict(template.defaults)
+                workflow_file_path = None
+                if template.path and isinstance(template.workflow_file, str):
+                    candidate = Path(resolve_inside(str(template.path), template.workflow_file))
+                    if (
+                        not candidate.is_file()
+                        and "workflow" not in template.raw
+                        and isinstance(template.agents_file, str)
+                    ):
+                        agents_candidate = Path(resolve_inside(str(template.path), template.agents_file))
+                        if agents_candidate.is_file():
+                            candidate = agents_candidate
+                    if candidate.is_file():
+                        workflow_file_path = str(candidate)
+                step_config["_workflow_file"] = workflow_file_path
+
+                error = None
+                try:
+                    _execute_steps_workflow(
+                        workflow_config, step_config, tool_registry, {},
+                    )
+                except RecipeExecutionError as exc:
+                    error = str(exc)
             else:
-                raise ValueError("Invalid workflow config: must have 'agents'+'tasks' or 'steps'")
+                # Single-agent YAML - share execution path with recipe run
+                from praisonai.recipe.core import _execute_simple_agent
+                from praisonai.recipe.exceptions import RecipeExecutionError
+
+                error = None
+                try:
+                    _execute_simple_agent(
+                        workflow_config, dict(template.defaults), tool_registry, {},
+                        template_dir=template_dir,
+                    )
+                except RecipeExecutionError as exc:
+                    error = str(exc)
             
             if error:
                 print(f"\n✗ Template '{template.name}' failed: {error}")
