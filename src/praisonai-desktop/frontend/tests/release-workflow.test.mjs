@@ -12,9 +12,19 @@
  * regression guard for Stage 2D and earlier release incidents.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { releaseVersion, setReleaseVersion } from '../../tools/set-release-version.mjs';
@@ -608,7 +618,60 @@ test('homebrew-cask job updates Casks/praisonai.rb safely for stable releases on
             'INSTALL.md must document the Homebrew Cask install command');
 });
 
-test('tauri.windows.conf.json uses object-map bundle.resources for engine and CLI shim', () => {
+function rfc7396Merge(target, patch) {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+    return patch;
+  }
+  const base =
+    target !== null && typeof target === 'object' && !Array.isArray(target)
+      ? { ...target }
+      : {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) {
+      delete base[key];
+    } else {
+      base[key] = rfc7396Merge(base[key], value);
+    }
+  }
+  return base;
+}
+
+function walkFiles(absPath) {
+  const st = statSync(absPath);
+  if (!st.isDirectory()) return [absPath];
+  const out = [];
+  for (const entry of readdirSync(absPath, { withFileTypes: true })) {
+    out.push(...walkFiles(join(absPath, entry.name)));
+  }
+  return out;
+}
+
+function resolveBundleResources(tauriDir, resources) {
+  assert.ok(
+    resources && typeof resources === 'object' && !Array.isArray(resources),
+    'bundle.resources must be an object map',
+  );
+  const resolved = [];
+  for (const [src, dest] of Object.entries(resources)) {
+    assert.ok(!src.includes('*'), `unexpected wildcard resource pattern: ${src}`);
+    const abs = resolve(tauriDir, src);
+    const st = statSync(abs);
+    if (st.isDirectory()) {
+      for (const file of walkFiles(abs)) {
+        const rel = join(dest, relative(abs, file)).replace(/\\/g, '/');
+        resolved.push(rel);
+      }
+    } else {
+      resolved.push(dest.replace(/\\/g, '/'));
+    }
+  }
+  return resolved.sort();
+}
+
+const EXCLUDED_FROM_BUNDLE =
+  /(^|\/)(tests?|__pycache__|\.pytest_cache|media-output)\/|(^|\/)(test_[^/]+\.py|e2e_[^/]+\.py|verify_[^/]+\.py|[^/]+\.(test|spec)\.[cm]?[jt]sx?|[^/]+_test\.py|[^/]+\.pyc|knowledge\.db)$/i;
+
+test('tauri.windows.conf.json overlays only the Windows CLI shim without re-bundling ../engine', () => {
   const winConf = JSON.parse(
     readFileSync(new URL('src/praisonai-desktop/src-tauri/tauri.windows.conf.json', root), 'utf8'));
   assert.equal(winConf.$schema, 'https://schema.tauri.app/config/2',
@@ -616,10 +679,67 @@ test('tauri.windows.conf.json uses object-map bundle.resources for engine and CL
   const resources = winConf.bundle?.resources;
   assert.ok(resources && typeof resources === 'object' && !Array.isArray(resources),
             'tauri.windows.conf.json bundle.resources must be an object map');
-  assert.equal(resources['../engine'], 'engine',
-               'tauri.windows.conf.json must keep "../engine": "engine"');
+  assert.equal(resources['../engine'], undefined,
+               'tauri.windows.conf.json must not map the whole "../engine" directory (bundles tests)');
   assert.equal(resources['bin/praisonai-desktop.cmd'], 'bin/praisonai-desktop.cmd',
                'tauri.windows.conf.json must bundle bin/praisonai-desktop.cmd');
+});
+
+test('desktop installers exclude tests, e2e scripts, and caches while keeping all runtime engine files', () => {
+  const tauriDir = fileURLToPath(new URL('src/praisonai-desktop/src-tauri/', root));
+  const engineDir = fileURLToPath(new URL('src/praisonai-desktop/engine/', root));
+  const uiDir = fileURLToPath(new URL('src/praisonai-desktop/ui/', root));
+  const macConf = JSON.parse(
+    readFileSync(new URL('src/praisonai-desktop/src-tauri/tauri.macos.conf.json', root), 'utf8'));
+  const winConf = JSON.parse(
+    readFileSync(new URL('src/praisonai-desktop/src-tauri/tauri.windows.conf.json', root), 'utf8'));
+
+  // Every non-test, non-ephemeral runtime file on disk under engine/ must be bundled.
+  const expectedRuntimeEngine = walkFiles(engineDir)
+    .map((file) => `engine/${relative(engineDir, file).replace(/\\/g, '/')}`)
+    .filter((rel) => !EXCLUDED_FROM_BUNDLE.test(rel) && rel !== 'engine/desktop_version.txt')
+    .sort();
+  for (const required of [
+    'engine/server.py',
+    'engine/cli.py',
+    'engine/client.py',
+    'engine/floors.json',
+    'engine/bots.py',
+    'engine/computer.py',
+    'engine/knowledge.py',
+    'engine/media.py',
+    'engine/studio.py',
+    'engine/training.py',
+  ]) {
+    assert.ok(expectedRuntimeEngine.includes(required), `missing expected runtime file ${required}`);
+  }
+
+  const platforms = [
+    ['base/linux', config],
+    ['macos', rfc7396Merge(config, macConf)],
+    ['windows', rfc7396Merge(config, winConf)],
+  ];
+  for (const [name, merged] of platforms) {
+    const resMap = merged.bundle?.resources;
+    assert.equal(resMap?.['../engine'], undefined,
+                 `${name} bundle.resources must not map the whole "../engine" directory`);
+    const resolved = resolveBundleResources(tauriDir, resMap);
+    const leaked = resolved.filter((rel) => EXCLUDED_FROM_BUNDLE.test(rel));
+    assert.deepEqual(leaked, [], `${name} installer leaks test/dev files: ${leaked.join(', ')}`);
+    for (const runtimeFile of expectedRuntimeEngine) {
+      assert.ok(resolved.includes(runtimeFile),
+                `${name} installer is missing runtime file ${runtimeFile}`);
+    }
+    if (name === 'windows') {
+      assert.ok(resolved.includes('bin/praisonai-desktop.cmd'),
+                'windows merged resources must include bin/praisonai-desktop.cmd');
+    }
+  }
+
+  // frontendDist (../ui) must also remain free of test files.
+  const uiFiles = walkFiles(uiDir).map((file) => relative(uiDir, file).replace(/\\/g, '/'));
+  const leakedUi = uiFiles.filter((rel) => EXCLUDED_FROM_BUNDLE.test(rel));
+  assert.deepEqual(leakedUi, [], `frontendDist (ui/) contains test files: ${leakedUi.join(', ')}`);
 });
 
 test('Windows CLI shim hardens CWD PATH lookup, skips WindowsApps stub, and reads desktop_version.txt', () => {
@@ -675,12 +795,21 @@ test('tools/set-release-version.mjs stamps engine/desktop_version.txt', () => {
     mkdirSync(join(layout, 'src-tauri'), { recursive: true });
     mkdirSync(join(layout, 'engine'), { recursive: true });
     writeFileSync(join(layout, 'tools', 'set-release-version.mjs'), toolSrc);
-    writeFileSync(join(layout, 'src-tauri', 'tauri.conf.json'), JSON.stringify({ version: '0.1.0' }, null, 2));
+    writeFileSync(
+      join(layout, 'src-tauri', 'tauri.conf.json'),
+      JSON.stringify({ version: '0.1.0', bundle: { resources: { '../engine/server.py': 'engine/server.py' } } }, null, 2),
+    );
     const out = execFileSync(process.execPath, [join(layout, 'tools', 'set-release-version.mjs'), 'v4.9.9'], {
       encoding: 'utf8',
     });
     assert.match(out, /4\.9\.9/);
-    assert.equal(JSON.parse(readFileSync(join(layout, 'src-tauri', 'tauri.conf.json'), 'utf8')).version, '4.9.9');
+    const updatedCfg = JSON.parse(readFileSync(join(layout, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+    assert.equal(updatedCfg.version, '4.9.9');
+    assert.equal(
+      updatedCfg.bundle.resources['../engine/desktop_version.txt'],
+      'engine/desktop_version.txt',
+      'set-release-version.mjs must register ../engine/desktop_version.txt in explicit bundle.resources',
+    );
     assert.equal(readFileSync(join(layout, 'engine', 'desktop_version.txt'), 'utf8').trim(), '4.9.9');
   } finally {
     rmSync(dir, { recursive: true, force: true });
