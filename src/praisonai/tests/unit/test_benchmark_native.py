@@ -42,7 +42,7 @@ def test_c_is_opt_in_and_turns_the_fast_path_off():
     assert c["env"] == {"PRAISONAI_NATIVE": "0"} and c.get("opt_in") is True
     bench = _load("bench")
     assert "praisonaiagents-C" in bench.PROFILES["native"]["frameworks"]
-    assert bench.PROFILES["native"]["aa"] == "praisonaiagents-B"
+    assert bench.PROFILES["native"]["aa"] == "praisonaiagents-C"  # compare reads the baseline's repeat
 
 
 def _target(bench, tmp_path, env=None):

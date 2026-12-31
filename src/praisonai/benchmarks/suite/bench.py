@@ -57,13 +57,13 @@ PROFILES = {
                      install_repeats=1, single_n=200, tool_n=100, flow_n=30, warmup=20,
                      conc_levels="1,4,16,32", conc_per_slot=25, soak_n=3000, history_turns=200,
                      first_task_runs=10, container=False, static=True, vulns=True, rust=True, npm=True),
-    # Fast path: B (the default) vs C (same checkout, PRAISONAI_NATIVE=0, openai SDK), with a B/B noise repeat.
+    # Fast path: B (the default) vs C (same checkout, PRAISONAI_NATIVE=0, openai SDK), with a C/C noise repeat (C is the baseline).
     "native": dict(frameworks="praisonaiagents-B,praisonaiagents-C,openai-direct", rounds=7,
                    pyperf="--processes 8 --values 3 --warmups 1", startup_rounds=3,
                    install_repeats=1, single_n=100, tool_n=50, flow_n=20, warmup=10,
                    conc_levels="1,4,16,32", conc_per_slot=25, soak_n=1000, history_turns=100,
                    first_task_runs=20, container=False, static=False, vulns=False, rust=False, npm=False,
-                   aa="praisonaiagents-B"),
+                   aa="praisonaiagents-C"),
     # Release check: more repeats, containers, more pyperf processes.
     "full": dict(frameworks="all", rounds=7, pyperf="--processes 8 --values 3 --warmups 1", startup_rounds=5,
                  install_repeats=3, single_n=500, tool_n=200, flow_n=50, warmup=50,

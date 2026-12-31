@@ -31,7 +31,7 @@ python src/praisonai/benchmarks/suite/bench.py run --profile standard --competit
 # Release run: more repeats, rigorous pyperf, container images
 python src/praisonai/benchmarks/suite/bench.py run --profile full
 
-# Fast path: C (same checkout, PRAISONAI_NATIVE=0, openai SDK) vs B (the default), B/B noise repeat.
+# Fast path: C (same checkout, PRAISONAI_NATIVE=0, openai SDK) vs B (the default), C/C noise repeat.
 # C runs only when named; a B run that imports the openai SDK is flagged in the compare.
 # PRAISONAI_NATIVE* set in your shell is ignored: only a target's own env (C) turns the path off.
 python src/praisonai/benchmarks/suite/bench.py run --profile native --out results/native
