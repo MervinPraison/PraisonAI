@@ -41,7 +41,9 @@ class _Stub(http.server.BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def agent(monkeypatch):
+def agent(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     srv = http.server.HTTPServer(("127.0.0.1", 0), _Stub)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_address[1]}/v1"

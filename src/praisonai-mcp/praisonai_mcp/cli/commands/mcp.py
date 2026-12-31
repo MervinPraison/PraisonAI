@@ -900,7 +900,8 @@ def mcp_auth(
         # fail with "no registration_endpoint" for pre-registered clients.
         if server.oauth and server.oauth.client_id:
             existing = storage.get_for_url(name, server.url) or {}
-            if not (existing.get("client_info") or {}).get("client_id"):
+            stored = existing.get("client_info") or {}
+            if not stored.get("client_id"):
                 client_info = {"client_id": server.oauth.client_id}
                 if server.oauth.client_secret:
                     client_info["client_secret"] = server.oauth.client_secret
@@ -908,6 +909,15 @@ def mcp_auth(
                     client_info["issuer"] = configured_issuer
                 storage.set_client_info(
                     name, client_info, server_url=server.url
+                )
+            elif (
+                configured_issuer
+                and stored["client_id"] == server.oauth.client_id
+                and stored.get("issuer") != configured_issuer
+            ):
+                # A later token refresh reads the issuer from storage.
+                storage.set_client_info(
+                    name, {**stored, "issuer": configured_issuer}, server_url=server.url
                 )
 
         use_manual = is_manual or (

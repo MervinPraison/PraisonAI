@@ -110,8 +110,8 @@ def _allowed(entry: Dict[str, Any]) -> Optional[List[Any]]:
 
     ``None`` is no list, which allows every tool; an empty list allows none.
     """
-    return next((_names(entry[k]) for k in reversed(list(entry))
-                 if k in _ALLOW_KEYS and entry[k] is not None), None)
+    last = next((k for k in reversed(list(entry)) if k in _ALLOW_KEYS), None)
+    return None if last is None or entry[last] is None else _names(entry[last])
 
 
 def _blocked(entry: Dict[str, Any]) -> List[Any]:

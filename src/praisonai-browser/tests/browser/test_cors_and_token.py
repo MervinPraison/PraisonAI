@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import logging
 import pytest
 
 pytest.importorskip("fastapi")
@@ -141,8 +142,35 @@ async def test_loopback_without_token_preserves_default_behavior():
 def test_own_clients_send_the_configured_token(monkeypatch):
     from praisonai_browser._bridge_auth import with_bridge_token
 
-    assert with_bridge_token("/ws") == "/ws"
+    url = "ws://localhost:8765/ws"
+    assert with_bridge_token(url) == url
     monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "a b&c+d")
     client = TestClient(BrowserServer(host="127.0.0.1")._get_app())
-    with client.websocket_connect(with_bridge_token("/ws"), headers={"Origin": EXT_ALLOWED}):
+    with client.websocket_connect(with_bridge_token(url), headers={"Origin": EXT_ALLOWED}):
         pass
+
+
+def test_the_token_is_not_sent_unencrypted_to_another_machine(monkeypatch):
+    from praisonai_browser._bridge_auth import with_bridge_token
+
+    monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "tok")
+    assert with_bridge_token("ws://192.0.2.7:8765/ws") == "ws://192.0.2.7:8765/ws"
+    assert with_bridge_token("wss://bridge.example/ws") == "wss://bridge.example/ws?token=tok"
+
+
+@pytest.mark.asyncio
+async def test_the_token_stays_out_of_debug_logs(monkeypatch, caplog):
+    websockets = pytest.importorskip("websockets")
+    from praisonai_browser.diagnostics import check_bridge_websocket
+
+    async def bridge(ws):
+        await ws.send('{"type": "status", "status": "connected"}')
+
+    monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "secret-tok")
+    server_logger = logging.getLogger("test.bridge.server")
+    server_logger.setLevel(logging.INFO)
+    async with websockets.serve(bridge, "127.0.0.1", 0, logger=server_logger) as server:
+        with caplog.at_level(logging.DEBUG):
+            result = await check_bridge_websocket("127.0.0.1", server.sockets[0].getsockname()[1])
+    assert result.status.value == "pass", result
+    assert "secret-tok" not in caplog.text

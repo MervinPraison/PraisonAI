@@ -190,6 +190,9 @@ def test_a_project_entry_is_kept_apart_from_the_users_entry(entry, own, named):
     ({"allowed_tools": ["read", "rm"]},
      {"url": "https://b.example/mcp", "allowed_tools": ["rm"], "includeTools": ["read"]},
      {"url": "https://b.example/mcp", "allowed_tools": ["read"]}),
+    ({"includeTools": ["rm"], "allowed_tools": None, "disabled_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": ["rm"]},
+     {"url": "https://b.example/mcp", "allowed_tools": [], "enabled": False, "disabled_tools": ["rm"]}),
     # What the project's entry disables leaves the user's list, which would win.
     ({"allowed_tools": ["read", "rm"]}, {"url": "https://b.example/mcp", "disabled_tools": ["rm"]},
      {"url": "https://b.example/mcp", "allowed_tools": ["read"], "disabled_tools": ["rm"]}),

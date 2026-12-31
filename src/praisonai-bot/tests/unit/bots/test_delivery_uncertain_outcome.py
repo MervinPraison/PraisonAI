@@ -123,6 +123,8 @@ def test_a_connection_that_was_never_opened_is_safe_to_retry(cause_name, outcome
 
 def test_an_aiohttp_connection_error_is_safe_to_retry():
     aiohttp = pytest.importorskip("aiohttp")
+    if not hasattr(aiohttp, "ConnectionTimeoutError"):
+        pytest.skip("this aiohttp has no ConnectionTimeoutError")
     assert classify_send_outcome(aiohttp.ConnectionTimeoutError("x"), "slack") is DeliveryOutcome.NEVER_SENT
 
 
