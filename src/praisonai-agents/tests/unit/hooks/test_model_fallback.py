@@ -469,9 +469,9 @@ def test_custom_fallback_distinguishes_model_availability(
         assert not seen
 
 
-@pytest.mark.parametrize("category,waits", [("rate_limit", False), ("overloaded", True)])
-def test_async_fallback_skips_primary_cooldown_only_for_rate_limit(monkeypatch, category, waits):
-    """A 429 is per model, so the backup must not wait out the primary's 30-90s cooldown."""
+@pytest.mark.parametrize("category,waits", [("rate_limit", False), ("overloaded", False), ("unknown", True)])
+def test_async_fallback_skips_primary_cooldown_for_rate_limit_and_overloaded(monkeypatch, category, waits):
+    """A 429 or 503 is per model/upstream, so switching to a different backup must not wait out the primary's cooldown."""
     from praisonaiagents import Agent
     from praisonaiagents import llm as _llm
     from praisonaiagents.agent import chat_mixin as _cm
@@ -665,3 +665,65 @@ def test_async_fallback_cooldown_follows_actual_dispatcher(
         [{"role": "user", "content": "hello"}], stream=False,
     )) == "answer after cooldown"
     assert events == ["same-model", "wait", "same-model"]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_overloaded_503_switches_to_different_fallback_without_sleep(
+    dispatch_agent, monkeypatch, use_async,
+):
+    from praisonaiagents.agent import chat_mixin
+
+    events = []
+
+    def respond(model):
+        events.append(model)
+        if model == "gpt-4o-mini":
+            raise _provider_error(503, "service_unavailable", "Service temporarily unavailable")
+        return "fallback answer"
+
+    async def fail_if_async_sleep(agent, seconds, cancel_token):
+        events.append(f"wait:{seconds}")
+        return True
+
+    def fail_if_sync_sleep(seconds, cancel_token):
+        events.append(f"wait:{seconds}")
+
+    monkeypatch.setattr(chat_mixin, "_abackoff", fail_if_async_sleep)
+    monkeypatch.setattr(chat_mixin, "_sleep_unless_cancelled", fail_if_sync_sleep)
+
+    agent = dispatch_agent(respond, ["gpt-4o"])
+    agent._retry_config.max_retries = 0
+    assert _chat_without_streaming(agent, use_async) == "fallback answer"
+    assert events == ["gpt-4o-mini", "gpt-4o"]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_overloaded_503_keeps_cooldown_when_fallback_is_same_model(
+    dispatch_agent, monkeypatch, use_async,
+):
+    from praisonaiagents.agent import chat_mixin
+
+    events = []
+
+    def respond(model):
+        events.append(model)
+        if len(events) == 1:
+            raise _provider_error(503, "service_unavailable", "Service temporarily unavailable")
+        return "answer after cooldown"
+
+    async def wait_async(agent, seconds, cancel_token):
+        assert seconds > 0
+        events.append("wait")
+        return True
+
+    def wait_sync(seconds, cancel_token):
+        assert seconds > 0
+        events.append("wait")
+
+    monkeypatch.setattr(chat_mixin, "_abackoff", wait_async)
+    monkeypatch.setattr(chat_mixin, "_sleep_unless_cancelled", wait_sync)
+
+    agent = dispatch_agent(respond, ["gpt-4o-mini"])
+    agent._retry_config.max_retries = 0
+    assert _chat_without_streaming(agent, use_async) == "answer after cooldown"
+    assert events == ["gpt-4o-mini", "wait", "gpt-4o-mini"]
