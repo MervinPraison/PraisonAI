@@ -10,6 +10,7 @@ Provides Typer-based CLI commands for:
 
 import asyncio
 import json
+import os
 import sys
 from typing import Optional
 
@@ -41,51 +42,55 @@ def launch_tui(**options) -> None:
     tui.run_tui(**options)
 
 
-def create_tui_app():
-    """Create the TUI CLI app."""
-    if not TYPER_AVAILABLE:
-        return None
-    
-    app = typer.Typer(
-        name="tui",
-        help="Terminal UI (Textual-based full TUI)",
-        no_args_is_help=False,  # Allow running without subcommand
-    )
-    
+def _attach_tui_callback(app: "typer.Typer") -> None:
+    """Attach the single TUI launch callback and its options to ``app``."""
+
     @app.callback(invoke_without_command=True)
     def tui_main(
         ctx: typer.Context,
         workspace: Optional[str] = typer.Option(
             None, "--workspace", "-w",
-            help="Workspace directory"
+            help="Workspace directory",
         ),
         session: Optional[str] = typer.Option(
             None, "--session", "-s",
-            help="Resume session ID"
+            help="Session ID to resume",
         ),
         model: Optional[str] = typer.Option(
             None, "--model", "-m",
-            help="Default model"
+            help="Default model",
         ),
         agent: Optional[str] = typer.Option(
             None, "--agent", "-a",
-            help="Agent config file (YAML)"
+            help="Agent config file (YAML)",
         ),
         no_acp: bool = typer.Option(
             False, "--no-acp",
-            help="Disable ACP tools (file operations with plan/approve/apply)"
+            help="Disable ACP tools (file operations with plan/approve/apply)",
         ),
         no_lsp: bool = typer.Option(
             False, "--no-lsp",
-            help="Disable LSP tools (code intelligence: symbols, definitions)"
+            help="Disable LSP tools (code intelligence: symbols, definitions)",
+        ),
+        debug: bool = typer.Option(
+            False, "--debug", "-d",
+            help="Enable debug overlays",
+        ),
+        log_jsonl: Optional[str] = typer.Option(
+            None, "--log-jsonl",
+            help="Write events to JSONL file",
+        ),
+        profile: bool = typer.Option(
+            False, "--profile",
+            help="Enable performance profiling",
         ),
     ):
         """
         Launch the interactive TUI (Textual-based).
-        
+
         This is a full terminal UI with rich widgets. For simpler terminal
         chat, use: praisonai chat
-        
+
         Examples:
             praisonai tui
             praisonai tui --workspace ./project
@@ -94,15 +99,21 @@ def create_tui_app():
         # If a subcommand was invoked, don't run the default
         if ctx.invoked_subcommand is not None:
             return
-            
+
+        if debug:
+            os.environ["PRAISONAI_TUI_DEBUG"] = "1"
+
+        if log_jsonl:
+            os.environ["PRAISONAI_TUI_JSONL"] = log_jsonl
+
         # Load agent config if provided
         agent_config = {}
         if agent:
             import yaml
             from praisonaiagents.utils.text_file import open_text
             with open_text(agent) as f:
-                agent_config = yaml.safe_load(f)
-        
+                agent_config = yaml.safe_load(f) or {}
+
         launch_tui(
             workspace=workspace,
             session_id=session,
@@ -111,7 +122,19 @@ def create_tui_app():
             enable_acp=not no_acp,
             enable_lsp=not no_lsp,
         )
-    
+
+
+def create_tui_app():
+    """Create the TUI CLI app."""
+    if not TYPER_AVAILABLE:
+        return None
+
+    app = typer.Typer(
+        name="tui",
+        help="Terminal UI (Textual-based full TUI)",
+        no_args_is_help=False,  # Allow running without subcommand
+    )
+    _attach_tui_callback(app)
     return app
 
 
@@ -538,33 +561,29 @@ def register_tui_commands(app):
         app.command("run")(run_cmd)
 
 
+def _create_standalone_app():
+    """Create the standalone ``praison-tui`` CLI app."""
+    if not TYPER_AVAILABLE:
+        return None
+
+    app = typer.Typer(
+        name="praison-tui",
+        help="PraisonAI TUI and Queue CLI",
+    )
+
+    register_tui_commands(app)
+    _attach_tui_callback(app)
+    return app
+
+
 # Standalone entry point
 def main():
     """Main entry point for TUI CLI."""
     if not TYPER_AVAILABLE:
         print("Typer is required. Install with: pip install typer")
         sys.exit(1)
-    
-    app = typer.Typer(
-        name="praison-tui",
-        help="PraisonAI TUI and Queue CLI",
-    )
-    
-    register_tui_commands(app)
-    
-    # Add direct tui command
-    @app.callback(invoke_without_command=True)
-    def default(
-        ctx: typer.Context,
-        workspace: Optional[str] = typer.Option(None, "--workspace", "-w"),
-        session: Optional[str] = typer.Option(None, "--session", "-s"),
-        model: Optional[str] = typer.Option(None, "--model", "-m"),
-    ):
-        """Launch TUI if no subcommand given."""
-        if ctx.invoked_subcommand is None:
-            launch_tui(workspace=workspace, session_id=session, model=model)
-    
-    app()
+
+    _create_standalone_app()()
 
 
 if __name__ == "__main__":
