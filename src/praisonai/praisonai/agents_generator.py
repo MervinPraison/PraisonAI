@@ -431,7 +431,8 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
     synchronous call that has already started cannot be forcibly interrupted, so
     background work may continue executing. When it is still running (the worker is
     leaked), ``on_leaked`` is invoked so the owning generator can recycle its
-    pool before every worker is permanently starved. The counts it returns, if
+    pool before every worker is permanently starved. It receives the executor
+    that started the work. The counts it returns, if
     any, are added to the logged warning.
 
     On timeout the wrapper raises :class:`ToolTimeoutError` rather than returning
@@ -551,19 +552,19 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
                     # too (same class since Python 3.11) but holds no worker.
                     stuck = not cancelled and not future.done()
                     message = "Tool %r exceeded %.1fs (cancel=%s)."
-                    args = [tool_name, timeout_seconds, cancelled]
+                    log_args = [tool_name, timeout_seconds, cancelled]
                     data = {"tool_name": tool_name, "timeout_seconds": timeout_seconds}
                     if stuck:
                         message += " Worker may continue executing in the background."
                         # The worker is stuck and OS-owned; let the generator recycle
                         # the pool so new submissions are not permanently queued behind
                         # leaked threads.
-                        counts = on_leaked() if on_leaked is not None else None
+                        counts = on_leaked(executor) if on_leaked is not None else None
                         if counts:
                             message += " Leaked workers: %d since the last pool recycle, %d in total."
-                            args += [counts["leaked_workers"], counts["leaked_workers_total"]]
+                            log_args += [counts["leaked_workers"], counts["leaked_workers_total"]]
                             data.update(counts)
-                    logger.warning(message, *args, extra={"extra_data": data})
+                    logger.warning(message, *log_args, extra={"extra_data": data})
                     raise ToolTimeoutError(
                         tool_name=tool_name,
                         timeout_seconds=timeout_seconds,
@@ -898,10 +899,11 @@ class AgentsGenerator:
             "leaked_workers_total": self._leaked_workers_total,
         }
 
-    def _note_leaked_worker(self) -> dict:
-        """Record a worker held by a stuck sync tool and return the counts."""
+    def _note_leaked_worker(self, executor) -> dict:
+        """Count a stuck sync tool without charging a retired pool to its replacement."""
         with self._tool_timeout_executor_lock:
-            self._leaked_workers += 1
+            if executor is self._tool_timeout_executor:
+                self._leaked_workers += 1
             self._leaked_workers_total += 1
             return self._leak_counts()
 

@@ -1183,6 +1183,40 @@ def test_leaked_workers_and_pool_recycle_are_logged_with_counts(caplog):
         gen.close()
 
 
+def test_a_retired_pool_does_not_add_leaks_to_its_replacement(caplog):
+    from concurrent.futures import Future
+    from praisonai.agents_generator import ToolTimeoutError
+
+    gen = _make_generator()
+    gen._tool_timeout_workers = 2
+    gen._max_leaked_workers = 1
+
+    class FinishesAfterReplacement(Future):
+        def result(self, timeout=None):
+            gen._leaked_workers = 1
+            gen._get_tool_timeout_executor()
+            return super().result(timeout=0)
+
+    class RetiredPool:
+        def submit(self, *args, **kwargs):
+            future = FinishesAfterReplacement()
+            assert future.set_running_or_notify_cancel()
+            return future
+
+        def shutdown(self, **kwargs):
+            pass
+
+    gen._tool_timeout_executor = RetiredPool()
+    try:
+        with pytest.raises(ToolTimeoutError):
+            gen._wrap_tool_with_timeout(lambda: None, 5)()
+        assert gen._leaked_workers == 0
+        assert gen._leaked_workers_total == 1
+        assert _pool_warnings(caplog)[-1].extra_data["leaked_workers"] == 0
+    finally:
+        gen.close()
+
+
 def test_borrowed_generator_reports_leaks_on_the_owner(caplog):
     """``praisonai serve`` rebinds the leak callback to its cached generator, so
     the total must add up there across per-request generators (#8936)."""
