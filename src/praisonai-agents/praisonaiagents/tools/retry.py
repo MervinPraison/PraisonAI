@@ -99,7 +99,10 @@ def retry_policy_from_yaml(value, max_retry_limit=None) -> RetryPolicy:
     known = ("max_attempts", "delay", "backoff_factor", "max_delay", "retry_on")
     unknown = sorted(set(map(str, value)) - set(known))
     if unknown:
-        logger.warning("Ignoring unknown tool_retry_policy keys %s. Valid keys: %s.", unknown, list(known))
+        logger.warning(
+            "Ignoring unknown tool_retry_policy keys %s. Valid keys: %s (delay and max_delay are in seconds).",
+            unknown, list(known),
+        )
     given = {key: value[key] for key in known if value.get(key) is not None}
     try:
         initial_ms = int(float(given.get("delay", 1.0)) * 1000)
