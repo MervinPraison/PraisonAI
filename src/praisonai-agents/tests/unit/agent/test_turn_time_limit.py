@@ -566,3 +566,99 @@ def test_code_starts_no_tool_approved_after_the_turn_was_cancelled(monkeypatch):
         _active_turn_cancel.reset(turn)
         registry.remove_requirement("first")
     assert started == ["first"]
+
+
+class OwnModel:
+    """A model object of the user. It needs IGNORED seconds unless ``released``, then calls the tool."""
+
+    model = "mine"
+
+    def __init__(self, released=False):
+        self.released, self.done, self.threads = threading.Event(), threading.Event(), []
+        if released:
+            self.released.set()
+
+    def get_response(self, prompt, execute_tool_fn=None, **kwargs):
+        self.threads.append(threading.current_thread())
+        self.released.wait(IGNORED)
+        try:
+            if execute_tool_fn is not None:
+                execute_tool_fn("first", {}, tool_call_id="c0")
+        finally:
+            self.done.set()
+        return "late"
+
+    async def get_response_async(self, prompt, execute_tool_fn=None, **kwargs):
+        self.threads.append(threading.current_thread())
+        for _ in range(int(IGNORED / 0.05)):
+            if self.released.is_set():
+                break
+            await asyncio.sleep(0.05)
+        return "late"
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+@pytest.mark.parametrize("reason", ["timeout", "user"])
+def test_turn_does_not_wait_for_a_slow_model_object(mode, reason):
+    ran = []
+
+    def first():
+        """Run first."""
+        ran.append("first")
+        return "ok"
+
+    model = OwnModel()
+    agent = Agent(instructions="x", llm=model, tools=[first], output="silent")
+    if reason == "timeout":
+        agent.max_execution_time = LIMIT
+        out, elapsed = run(agent, mode)
+    else:
+        out, elapsed = run(agent, mode, cancel_token=Token().later())
+    assert (out, elapsed < IGNORED / 2) == (f"Task interrupted: {reason}", True)
+    assert agent.last_stop_reason == ("timeout" if reason == "timeout" else "cancelled")
+    # What the model object does later belongs to no turn: no tool starts, no history changes.
+    history = list(agent.chat_history)
+    model.released.set()
+    if mode == "chat":
+        assert model.done.wait(5)
+    assert ran == [] and agent.chat_history == history and "late" not in str(history)
+    agent.max_execution_time = None
+    assert run(agent, mode)[0] == "late"
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_model_object_runs_on_the_callers_thread_without_a_limit(mode):
+    model = OwnModel(released=True)
+    assert run(Agent(instructions="x", llm=model, output="silent"), mode)[0] == "late"
+    assert model.threads == [threading.current_thread()]
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_an_interrupt_of_the_model_object_itself_is_not_a_stop_of_the_turn(mode):
+    class Interrupted(OwnModel):
+        def get_response(self, prompt, **kwargs):
+            raise InterruptedError("a signal")
+
+        async def get_response_async(self, prompt, **kwargs):
+            raise InterruptedError("a signal")
+
+    agent = Agent(instructions="x", llm=Interrupted(), output="silent")
+    before = run(agent, mode)[0]
+    agent.max_execution_time = IGNORED
+    after = run(agent, mode)[0]
+    assert (type(after), str(after)) == (type(before), str(before))
+
+
+@pytest.mark.parametrize("mode", ["get_response", "get_response_async"])
+@pytest.mark.parametrize("route", ["litellm", "responses"])
+def test_a_direct_llm_call_obeys_the_token_during_a_request(server, route, mode):
+    from praisonaiagents.llm import LLM
+
+    llm = LLM(model=ROUTES[route], base_url=server.url, api_key="test")
+    server.mode, started = "silent", time.monotonic()
+    out = getattr(llm, mode)("go", cancel_token=Token().later(), stream=False, verbose=False)
+    out = asyncio.run(out) if asyncio.iscoroutine(out) else out
+    assert (out, time.monotonic() - started < IGNORED / 2) == ("Task interrupted: user", True)
+    server.mode = "ok"
+    server.release.set()
+    assert llm.get_response("go", stream=False, verbose=False) == "late"  # the token bound only that call
