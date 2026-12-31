@@ -47,6 +47,7 @@ class MCPOAuthConfig:
     client_id: Optional[str] = None
     client_secret: Optional[str] = None
     scopes: List[str] = field(default_factory=list)
+    issuer: Optional[str] = None  # the authorization server that client_secret belongs to
 
 
 @dataclass
@@ -213,6 +214,7 @@ class ConfigSchema:
                     "client_id": server.oauth.client_id,
                     "client_secret": server.oauth.client_secret,
                     "scopes": server.oauth.scopes,
+                    **({"issuer": server.oauth.issuer} if server.oauth.issuer else {}),
                 }
             return result
         else:
@@ -256,6 +258,7 @@ class ConfigSchema:
                         client_id=oauth_data.get("client_id"),
                         client_secret=oauth_data.get("client_secret"),
                         scopes=oauth_data.get("scopes", []),
+                        issuer=oauth_data.get("issuer"),
                     )
                 mcp_servers[name] = MCPRemoteConfig(
                     type="remote",

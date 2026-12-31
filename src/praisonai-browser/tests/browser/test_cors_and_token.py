@@ -136,3 +136,13 @@ async def test_loopback_without_token_preserves_default_behavior():
     await server._handle_connection(ws)
     ws.accept.assert_awaited_once()
     ws.close.assert_not_awaited()
+
+
+def test_own_clients_send_the_configured_token(monkeypatch):
+    from praisonai_browser._bridge_auth import with_bridge_token
+
+    assert with_bridge_token("/ws") == "/ws"
+    monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "a b&c+d")
+    client = TestClient(BrowserServer(host="127.0.0.1")._get_app())
+    with client.websocket_connect(with_bridge_token("/ws"), headers={"Origin": EXT_ALLOWED}):
+        pass

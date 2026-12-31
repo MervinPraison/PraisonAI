@@ -857,8 +857,10 @@ async def run_browser_agent(
     if debug:
         logger.info(f"[DEBUG] Connecting to bridge server at {ws_url}")
     
+    from ._bridge_auth import with_bridge_token
+
     try:
-        async with websockets.connect(ws_url, close_timeout=10) as ws:
+        async with websockets.connect(with_bridge_token(ws_url), close_timeout=10) as ws:
             if debug:
                 logger.info(f"[DEBUG] Connected to bridge server")
             
@@ -1026,8 +1028,10 @@ async def run_browser_agent_with_progress(
             if debug:
                 logger.warning("[Extension] aiohttp not available, skipping extension check")
     
+    from ._bridge_auth import with_bridge_token
+
     try:
-        async with websockets.connect(ws_url, close_timeout=10, ping_interval=30) as ws:
+        async with websockets.connect(with_bridge_token(ws_url), close_timeout=10, ping_interval=30) as ws:
             if debug:
                 logger.info(f"[Extension] Connected to bridge server")
             

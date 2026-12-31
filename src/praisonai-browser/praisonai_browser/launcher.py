@@ -314,8 +314,10 @@ class BrowserLauncher:
         # Connect to the bridge server and send goal
         ws_url = f"ws://localhost:{self.server_port}/ws"
         
+        from ._bridge_auth import with_bridge_token
+
         try:
-            async with websockets.connect(ws_url, ping_interval=30) as ws:
+            async with websockets.connect(with_bridge_token(ws_url), ping_interval=30) as ws:
                 # Start session - server will broadcast to extension
                 await ws.send(json.dumps({
                     "type": "start_session",
