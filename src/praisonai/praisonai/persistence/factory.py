@@ -128,6 +128,7 @@ def create_state_store(
 # Conversation backends (and aliases) whose constructor takes auto_create_tables.
 _AUTO_CREATE_TABLES_BACKENDS = frozenset({
     "postgres", "neon", "cockroachdb", "crdb", "cockroach", "xata",
+    "async_postgres", "asyncpg", "postgres_async",
     "mysql", "sqlite", "singlestore", "supabase", "surrealdb", "turso", "libsql",
 })
 
@@ -151,15 +152,13 @@ def create_stores_from_config(config: PersistenceConfig) -> Dict[str, Any]:
         mode = conversation_options.pop("mode", "auto")
         
         # Forward an explicit opt-out of DDL to backends that accept it.
-        # sqlite/postgres/mysql in sync/async mode route to stores without it
-        # (routing in create_conversation_store is case-sensitive; registry is not).
+        # sqlite/postgres/mysql in sync/async mode route to other stores, of which
+        # only async_postgres accepts it (routing in create_conversation_store is
+        # case-sensitive; registry is not).
         backend = config.conversation_store
         routed = mode in ("sync", "async") and backend in ("sqlite", "postgres", "mysql")
-        if (
-            not config.auto_create_tables
-            and backend.lower() in _AUTO_CREATE_TABLES_BACKENDS
-            and not routed
-        ):
+        target = f"{mode}_{backend}" if routed else backend.lower()
+        if not config.auto_create_tables and target in _AUTO_CREATE_TABLES_BACKENDS:
             conversation_options.setdefault("auto_create_tables", False)
         
         stores["conversation"] = create_conversation_store(

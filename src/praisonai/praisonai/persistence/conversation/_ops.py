@@ -73,3 +73,15 @@ async def aresume_or_create_session(
         await create_session(build_session())
         return None
     return await get_messages()
+
+
+def created_meanwhile(error: BaseException) -> bool:
+    """Whether a ``CREATE ... IF NOT EXISTS`` failed because another process did it too.
+
+    PostgreSQL does not serialize these statements. When two processes start on
+    an empty database, the slower one gets unique_violation, duplicate_table or
+    duplicate_schema once the other has committed. ``sqlstate`` is the attribute
+    of asyncpg, ``pgcode`` the one of psycopg2.
+    """
+    code = getattr(error, "sqlstate", None) or getattr(error, "pgcode", None)
+    return code in ("23505", "42P07", "42P06")

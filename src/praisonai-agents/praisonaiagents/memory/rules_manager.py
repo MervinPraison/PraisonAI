@@ -37,6 +37,7 @@ Rule File Format (YAML frontmatter + Markdown):
     - Follow PEP 8
 """
 
+import copy
 import itertools
 import os
 import posixpath
@@ -68,6 +69,21 @@ def _is_missing(path: str) -> bool:
     except (OSError, ValueError):
         pass
     return False
+
+
+_WARNED: set = set()
+
+
+def _warn_skipped(path: Any, error: Exception) -> None:
+    """Say once per process that the rules at ``path`` are not applied.
+
+    Rules can hold restrictions, so a missing one has to be visible. Every new
+    agent and every reload scans again, so the same text must not come back.
+    """
+    key = (str(path), type(error).__name__)
+    if key not in _WARNED:
+        _WARNED.add(key)
+        logger.warning("Rules in %s are not applied, they could not be read: %s", path, error)
 
 
 def _resolve(path: Path) -> Path:
@@ -380,8 +396,11 @@ class RulesManager:
         parent = os.path.dirname(current)
         while current != parent:
             git_dir = os.path.join(current, ".git")
-            if not _is_missing(git_dir) and Path(git_dir).exists():
-                return Path(current)
+            try:
+                if not _is_missing(git_dir) and Path(git_dir).exists():
+                    return Path(current)
+            except OSError:
+                pass  # Not readable, so no Git root for this user.
             current, parent = parent, os.path.dirname(parent)
         
         # Method 2: Only GIT_DIR/GIT_WORK_TREE can locate a repo without a
@@ -440,10 +459,16 @@ class RulesManager:
                 file_path = self.workspace_path / import_path
             
             # Try with and without .md extension
-            if not file_path.exists() and not file_path.suffix:
-                file_path = file_path.with_suffix(".md")
+            try:
+                if not file_path.exists() and not file_path.suffix:
+                    file_path = file_path.with_suffix(".md")
+                is_file = file_path.is_file()
+            except OSError as e:
+                # Lose the import only, not the file that contains it.
+                _warn_skipped(file_path, e)
+                return match.group(0)
             
-            if file_path.exists() and file_path.is_file():
+            if is_file:
                 if not self._import_allowed(file_path, import_path, base_path):
                     logger.warning("Rules @import %r refused: %s is outside the workspace.",
                                    import_path, file_path)
@@ -458,7 +483,7 @@ class RulesManager:
                     )
                     return imported_content
                 except Exception as e:
-                    self._log(f"Failed to import {file_path}: {e}", logging.WARNING)
+                    _warn_skipped(file_path, e)
                     return match.group(0)
             else:
                 # Not a file import, leave as-is (might be @mention)
@@ -578,7 +603,7 @@ class RulesManager:
             return rule
             
         except Exception as e:
-            self._log(f"Error loading rule file {file_path}: {e}", logging.WARNING)
+            _warn_skipped(file_path, e)
             return None
     
     def _discover_rules_in_dir(self, rules_dir: Union[str, Path]) -> List[Rule]:
@@ -587,13 +612,18 @@ class RulesManager:
         
         if _is_missing(str(rules_dir)):
             return rules
-        rules_dir = Path(rules_dir)
-        if not rules_dir.exists():
+        try:
+            # Not Path.glob, which hides a folder that it may not read.
+            names = os.listdir(rules_dir)
+        except NotADirectoryError:
+            return rules
+        except OSError as e:
+            _warn_skipped(rules_dir, e)
             return rules
         
         for ext in self.SUPPORTED_EXTENSIONS:
-            for file_path in rules_dir.glob(f"*{ext}"):
-                rule = self._load_rule_file(file_path)
+            for name in fnmatch.filter(names, f"*{ext}"):
+                rule = self._load_rule_file(Path(rules_dir) / name)
                 if rule:
                     rules.append(rule)
         
@@ -602,14 +632,12 @@ class RulesManager:
     def _load_root_instruction_file(self, file_path: Path) -> Optional[Rule]:
         """Load a root instruction file (CLAUDE.md, AGENTS.md, etc.) with @import processing."""
         try:
-            if not file_path.exists():
+            if _is_missing(str(file_path)):
                 return None
             
             # Handle symlinks (like Claude Code supports)
             if file_path.is_symlink():
                 file_path = file_path.resolve()
-                if not file_path.exists():
-                    return None
             
             content = file_path.read_text(encoding="utf-8-sig")
             frontmatter, body = self._parse_frontmatter(content)
@@ -654,15 +682,28 @@ class RulesManager:
             return rule
             
         except Exception as e:
-            self._log(f"Error loading root instruction file {file_path}: {e}", logging.WARNING)
+            _warn_skipped(file_path, e)
             return None
     
     def _load_all_rules(self):
-        """Load rules from all sources including git root and additional directories."""
-        previous_rules = self._rules
-        self._rules = {}
-        self._explicit_rule_keys = set()
-        
+        """Load the rules and put them in place of the old ones in one step.
+
+        When loading fails, the old rules stay. Another thread that reads the
+        rules meanwhile never sees half of them.
+        """
+        fresh = copy.copy(self)
+        fresh._rules = {}
+        fresh._explicit_rule_keys = set()
+        fresh._read_all_rules()
+        changed = fresh._rules != self._rules
+        self._explicit_rule_keys = fresh._explicit_rule_keys
+        self._rules = fresh._rules
+        if changed:
+            self._revision += 1
+        self._log(f"Loaded {len(self._rules)} rules total")
+
+    def _read_all_rules(self):
+        """Read rules from all sources including git root and additional directories."""
         # Find git root for monorepo support
         workspace = _resolve(self.workspace_path)
         git_root = self._find_git_root()
@@ -769,10 +810,6 @@ class RulesManager:
         
         for path in self._extra_rule_files:
             self._load_extra_rule_file(path)
-
-        if previous_rules != self._rules:
-            self._revision += 1
-        self._log(f"Loaded {len(self._rules)} rules total")
     
     def add_rule_file(self, path: str) -> int:
         """
@@ -800,6 +837,13 @@ class RulesManager:
 
     def _load_extra_rule_file(self, path: str) -> int:
         """Load the current matches for a registered instruction file or glob."""
+        try:
+            return self._load_extra_matches(path)
+        except OSError as e:
+            _warn_skipped(path, e)
+            return 0
+
+    def _load_extra_matches(self, path: str) -> int:
         candidate = Path(path)
         if candidate.is_absolute():
             matches = [candidate] if candidate.exists() else list(

@@ -3575,6 +3575,21 @@ class BotSessionManager:
             self._last_journal_key = None
         return True
 
+    def lost_messages(self) -> Dict[Tuple[str, str, str], List[Any]]:
+        """Messages of this bot whose turn ended with the process, by chat.
+
+        The key is ``(chat id, thread id, user id)``; the values are the journal
+        entries, oldest first.
+        """
+        found: Dict[Tuple[str, str, str], List[Any]] = {}
+        for entry in self._ingress_journal.lost() if self._ingress_journal else []:
+            if entry.platform != self._platform or not entry.account.endswith(self._bot_key):
+                continue
+            data = json.loads(entry.payload)
+            where = (entry.channel_id, data.get("thread_id") or "", data.get("user_id") or "")
+            found.setdefault(where, []).append(entry)
+        return found
+
     def _should_reset_session(self, storage_key: str) -> bool:
         """Check if a session should be reset based on the policy.
         

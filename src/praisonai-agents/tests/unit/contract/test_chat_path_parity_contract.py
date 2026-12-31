@@ -481,7 +481,7 @@ def test_a_team_keeps_the_user_scope_that_an_agent_or_the_team_asked_for(stub, u
     agent = _agent("openai_client", stub, knowledge=knowledge, **({"memory": {"user_id": user}} if user else {}))
     AgentTeam(agents=[agent], tasks=[Task(description="answer", agent=agent)],
               **({"memory": {"user_id": team_user}} if team_user else {}))
-    assert agent.user_id == (team_user or "praison")
+    assert agent.user_id == (team_user or user or "praison")
     assert _ask(agent, "chat", "where is the office?") == "hello"
     assert bool(knowledge.queries) == (searched and not team_user)
     # A later team that names no user leaves the choice to the agent again.

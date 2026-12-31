@@ -5734,6 +5734,13 @@ CONCISE SUMMARY:"""
                     f"{recipe_yaml.resolve()}:{recipe_content}:{tools_snapshot!r}"
                 )
             
+            # A limit that the caller set for the whole run also holds in here.
+            tool_timeout = getattr(self, "_tool_timeout", None)
+            if tool_timeout is not None:
+                included_workflow._tool_timeout = tool_timeout
+                for agent in parser._agents.values():
+                    agent._tool_timeout = tool_timeout if tool_timeout > 0 else None
+
             # Merge parent variables into included workflow
             included_workflow.variables.update(all_variables)
             included_workflow.variables["previous_output"] = previous_output

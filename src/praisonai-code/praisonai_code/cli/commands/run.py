@@ -2646,6 +2646,11 @@ def run_main(
     # Check if target is a file or prompt (case-insensitive extension, shared
     # with the stdin-ingestion gate above so both decisions stay consistent).
     is_file = is_yaml_target
+    if is_file and (no_rules or _auto_rules_off_in_config()):
+        import os
+
+        # The agents are built from the file, so this is the way to reach all of them.
+        os.environ["PRAISON_NO_RULES"] = "1"
     # A session named by the file (not by --session/--continue) is reused by each
     # run, so the team restore must leave the tasks that are due again to run.
     reuse_declared = bool(declared_session) and not fork and not no_save

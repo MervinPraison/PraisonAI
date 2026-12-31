@@ -10,6 +10,7 @@ import logging
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
+from ._ops import created_meanwhile
 from ._sql_base import _SQLConversationStoreBase
 from .base import validate_identifier
 
@@ -144,7 +145,13 @@ class PostgresConversationStore(_SQLConversationStoreBase):
             for index_sql in self._session_indexes + self._message_indexes:
                 self._execute(conn, index_sql)
         
-        self._execute_with_retry(self._run_with_conn, create_schema_and_tables)
+        try:
+            self._execute_with_retry(self._run_with_conn, create_schema_and_tables)
+        except Exception as e:
+            if not created_meanwhile(e):
+                raise
+            # The other process has committed, so everything exists now.
+            self._execute_with_retry(self._run_with_conn, create_schema_and_tables)
     
     def _connect(self) -> Any:
         """Establish PostgreSQL connection pool."""

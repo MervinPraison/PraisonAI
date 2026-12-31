@@ -63,3 +63,31 @@ def test_slow_tool_is_stopped(use_async, monkeypatch):
     seen = str(model.requests[-1].messages)
     assert "timed out" in seen
     assert "slow tool finished" not in seen
+
+
+@pytest.mark.parametrize("limit, stopped", [(None, False), (0.2, True), (0, False)])
+@pytest.mark.parametrize("nested", [False, True])
+def test_the_limit_of_the_run_holds_in_an_included_recipe(tmp_path, monkeypatch, limit, stopped, nested):
+    recipe = tmp_path / "helper"
+    recipe.mkdir()
+    (recipe / "agents.yaml").write_text(STEPS + AGENTS.format(timeout=60))
+    (recipe / "tools.py").write_text(
+        "import time\n\ndef slow_tool() -> str:\n"
+        "    '''Take a while.'''\n    time.sleep(0.6)\n    return 'slow tool finished'\n")
+    (tmp_path / "outer").mkdir()
+    (tmp_path / "outer" / "agents.yaml").write_text("name: outer\nsteps:\n  - include: helper\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_ALLOW_LOCAL_TOOLS", "1")
+    model = ScriptedModel([ScriptedModel.tool_call("slow_tool"), "the end"])
+    monkeypatch.setattr(
+        yaml_parser, "Agent", lambda **kwargs: Agent(**{**kwargs, "llm": model}))
+    workflow = YAMLWorkflowParser().parse_string(
+        f"name: main\nsteps:\n  - include: {'outer' if nested else 'helper'}\n")
+    if limit is not None:
+        workflow._tool_timeout = limit
+
+    assert workflow.start("go")["output"] == "the end"
+
+    seen = str(model.requests[-1].messages)
+    assert ("timed out" in seen) is stopped
+    assert ("slow tool finished" in seen) is not stopped

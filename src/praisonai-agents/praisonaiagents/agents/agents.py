@@ -1262,10 +1262,13 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         # Pass user_id and autonomy to each agent
         for agent in agents:
-            agent.user_id = self.user_id
+            own_user_id = None
             # Once the agent or its team named a user, it never searches knowledge without one.
             if hasattr(agent, "_team_named_user"):  # a member of another class may not have it
                 agent._team_named_user = _user_named
+                own_user_id = agent._own_user_id
+            # A user named by the team wins; its default does not replace a user the agent named.
+            agent.user_id = self.user_id if _user_named else own_user_id or self.user_id
             # Propagate autonomy config to agents that don't already have it
             if self._autonomy is not None and self._autonomy is not False:
                 if not agent.autonomy_enabled:

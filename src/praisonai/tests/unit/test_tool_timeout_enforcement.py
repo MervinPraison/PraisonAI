@@ -1215,3 +1215,5 @@ def test_workflow_timeout_after_cli_merge(tmp_path, monkeypatch, argv, yaml_time
     config = generator._load_config()
     workflow, _ = generator._build_yaml_workflow(config)
     assert [step.agent._tool_timeout for step in workflow.steps] == expected
+    # Recipes that the workflow includes get only the limit of the command line.
+    assert workflow._tool_timeout == (float(argv[1]) if argv else None)
