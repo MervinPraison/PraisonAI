@@ -19,7 +19,7 @@ def _reply(content, call=False):
     return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
 
 
-def _stream(replies):
+def _stream(replies, **options):
     llm = LLM(model="ollama/llama3")
     sent, runs = [], []
 
@@ -32,7 +32,7 @@ def _stream(replies):
     llm._completion_with_retry = completion
     chunks = list(llm.get_response_stream(
         "weather?", tools=[lookup],
-        execute_tool_fn=lambda name, args, **kwargs: runs.append(name) or "sunny"))
+        execute_tool_fn=lambda name, args, **kwargs: runs.append(name) or "sunny", **options))
     return "".join(chunks), sent, runs
 
 
@@ -61,3 +61,11 @@ def test_a_call_repeated_with_new_words_goes_on():
         lambda n: _reply(f"Check {n}.", call=True) if n < 4 else _reply("Sunny."))
     assert runs == ["lookup"] * 3
     assert text.endswith("Sunny.")
+
+
+def test_a_call_asked_for_again_by_steering_runs_again():
+    notes = [[], ["look again"]]
+    _, _, runs = _stream(
+        lambda n: _reply("Let me check.", call=True) if n < 3 else _reply("Sunny."),
+        steering_drain=lambda: notes.pop(0) if notes else [])
+    assert runs == ["lookup"] * 2

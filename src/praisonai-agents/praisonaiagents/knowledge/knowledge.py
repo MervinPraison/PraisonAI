@@ -1114,7 +1114,6 @@ class Knowledge:
                 
                 # Count chunks and collect the new memory IDs for this file
                 new_memory_ids = []
-                named_ids = []  # every entry the store named, changed ones too
                 failed_chunks = 0
                 if add_result and isinstance(add_result, dict):
                     results_list = add_result.get('results', [])
@@ -1123,7 +1122,6 @@ class Knowledge:
                     total_chunks += stored or len(results_list)
                     for entry in results_list:
                         if isinstance(entry, dict) and entry.get('id') is not None:
-                            named_ids.append(entry['id'])
                             # mem0 also names entries it only changed: maybe another file's.
                             if entry.get('event', 'ADD') == 'ADD':
                                 new_memory_ids.append(entry['id'])
@@ -1154,10 +1152,7 @@ class Knowledge:
                 # cleanup). Any old IDs that failed to delete are retained so the
                 # next run retries them rather than leaving orphaned chunks.
                 file_info = tracker.get_file_info(filepath)
-                if delete_first:
-                    # One the store just changed holds new text now: keep it.
-                    failed = [i for i in old_ids if i not in named_ids]
-                if failed:
+                if not delete_first and failed:
                     file_info["stale_ids"] = failed
                 if failed_chunks:
                     file_info["hash"] = None  # incomplete: index it again next time

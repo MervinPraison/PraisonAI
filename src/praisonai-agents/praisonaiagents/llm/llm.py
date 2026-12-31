@@ -6798,7 +6798,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if _stream_is_cancelled():
                                 yield f"Task interrupted: {_stream_cancel_reason()}"
                                 return
-                            inject_steering(messages, steering_drain)
+                            if inject_steering(messages, steering_drain):
+                                last_tool_call_fingerprint = last_prose = None  # the user asked for more
                             self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
                             self._notify_llm_start(agent_name)
                         messages = self._manage_context_in_loop(messages)

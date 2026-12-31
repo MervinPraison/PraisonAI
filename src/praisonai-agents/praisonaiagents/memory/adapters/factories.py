@@ -23,6 +23,7 @@ from functools import lru_cache
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 from ..protocols import MemoryProtocol
+from ...errors import PraisonAIError
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +278,10 @@ def create_dakera_memory_adapter(**kwargs) -> MemoryProtocol:
     return DakeraMemoryAdapter(dakera_config=kwargs)
 
 
+class _UnusedProjectError(ValueError, PraisonAIError):
+    """A mem0 organisation or project setting that the client cannot take."""
+
+
 def _refuse_unused_project(client, **settings) -> None:
     """Refuse an organisation or project that this mem0 client cannot take.
 
@@ -288,7 +293,7 @@ def _refuse_unused_project(client, **settings) -> None:
         return
     refused = [name for name, value in settings.items() if value and name not in accepted]
     if refused:
-        raise ValueError(
+        raise _UnusedProjectError(
             f"This version of mem0ai does not accept {' and '.join(refused)}: it takes the "
             "project from the API key. Remove the setting and use the API key of that project."
         )
