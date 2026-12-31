@@ -5994,6 +5994,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             total_time = time.time() - start_time
             logger.debug(f"get_response completed in {total_time:.2f} seconds")
 
+    def _prepare_prompt(self, prompt, system_prompt=None, chat_history=None):
+        """The prompt a streamed turn sends; called once, when the stream is first read. A subclass may add to it."""
+        return prompt
+
     @_obey_passed_token
     def get_response_stream(
         self,
@@ -6119,6 +6123,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         try:
             import litellm
             
+            prompt = self._prepare_prompt(prompt, system_prompt, chat_history)
             formatted_tools = self._format_tools_for_litellm(tools)
             # Build messages using existing logic
             messages, original_prompt = self._build_messages(
