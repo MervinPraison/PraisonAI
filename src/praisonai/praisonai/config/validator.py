@@ -188,7 +188,9 @@ class ConfigValidator:
         tasks = config.get("tasks")
         if isinstance(roles, dict) and isinstance(tasks, list):
             targeted = {
-                task.get("agent") for task in tasks if isinstance(task, dict)
+                task.get("agent")
+                for task in tasks
+                if isinstance(task, dict) and isinstance(task.get("agent"), str)
             }
             config["roles"] = {
                 name: _agent_with_defaults(name, entry)
