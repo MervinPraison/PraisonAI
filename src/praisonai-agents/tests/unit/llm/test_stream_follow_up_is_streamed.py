@@ -87,6 +87,21 @@ def test_an_unreadable_follow_up_is_asked_for_once_more(monkeypatch):
     assert ran == [{"n": 1}]
 
 
+def test_a_truncated_plain_follow_up_continues_after_the_already_run_tool(monkeypatch):
+    def truncated(params):
+        assert not params["stream"]
+        message = SimpleNamespace(content="first ", tool_calls=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="length")], usage=None)
+
+    pieces, requests, ran, error = _run(
+        monkeypatch, CALL_1, _unreadable(), truncated, [_chunk("second", finish="stop")]
+    )
+    assert error is None
+    assert pieces == ["first ", "second"]
+    assert [request["stream"] for request in requests] == [True, True, False, True]
+    assert ran == [{"n": 1}]
+
+
 @pytest.mark.parametrize("reply", [
     _unreadable(_chunk("It ")),                                                  # text was already sent
     lambda params: (_ for _ in ()).throw(ConnectionError("connection reset")),   # not a reading problem

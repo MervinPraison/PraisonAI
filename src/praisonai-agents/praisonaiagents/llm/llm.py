@@ -6579,6 +6579,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # Terminal turn: no further tool calls. Its text
                                 # went out while it arrived.
                                 if not (follow_tool_calls and execute_tool_fn):
+                                    if follow_message is not None and _continuation.take(
+                                        messages, follow_content, is_cut(_finish_chunk)
+                                    ):
+                                        continue
                                     self._record_stream_finish(_finish_chunk)
                                     break
 
