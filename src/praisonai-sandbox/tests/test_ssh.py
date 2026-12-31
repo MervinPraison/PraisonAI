@@ -377,3 +377,108 @@ async def test_lost_connection_without_a_limit_is_a_failure(local_ssh):
 async def test_a_path_of_the_caller_does_not_hide_the_wrappers(local_ssh, limits):
     result = await local_ssh.run_command(["/bin/echo", "ok"], limits=limits, env={"PATH": "/nonexistent"})
     assert (result.status, result.stdout) == (SandboxStatus.COMPLETED, "ok\n")
+
+
+@pytest.mark.asyncio
+async def test_list_files_survives_unreadable_directory_exit_code():
+    mock_connection = AsyncMock()
+    mock_connection.run.return_value = SimpleNamespace(
+        exit_status=1,
+        stdout="/a b/x.txt\n/a b/sub/y.txt\n",
+        stderr="find: '/a b/root': Permission denied\n",
+    )
+    sandbox = SSHSandbox(host="test.example.com")
+    sandbox._connection = mock_connection
+    sandbox._is_running = True
+
+    files = await sandbox.list_files("/a b")
+
+    assert files == ["/a b/x.txt", "/a b/sub/y.txt"]
+    mock_connection.run.assert_called_once_with("find '/a b' -type f")
+
+
+@pytest.mark.asyncio
+async def test_list_files_preserves_spaces_and_handles_empty_or_error():
+    mock_connection = AsyncMock()
+    sandbox = SSHSandbox(host="test.example.com")
+    sandbox._connection = mock_connection
+    sandbox._is_running = True
+
+    mock_connection.run.return_value = SimpleNamespace(
+        exit_status=0,
+        stdout="/dir/a.txt\n/dir/trailing \n",
+        stderr="",
+    )
+    assert await sandbox.list_files("/dir") == ["/dir/a.txt", "/dir/trailing "]
+
+    mock_connection.run.return_value = SimpleNamespace(
+        exit_status=1,
+        stdout="",
+        stderr="find: '/missing': No such file or directory\n",
+    )
+    assert await sandbox.list_files("/missing") == []
+
+    mock_connection.run.return_value = SimpleNamespace(exit_status=0, stdout=None, stderr="")
+    assert await sandbox.list_files("/empty") == []
+
+    mock_connection.run.side_effect = RuntimeError("connection lost")
+    assert await sandbox.list_files("/dir") == []
+
+
+@pytest.mark.asyncio
+async def test_list_files_does_not_split_on_non_newline_line_breaks():
+    mock_connection = AsyncMock()
+    expected = [
+        "/dir/car\rreturn.txt",
+        "/dir/line\u2028sep.txt",
+        "/dir/vert\vtab.txt",
+        "/dir/form\ffeed.txt",
+        " /dir/leading ",
+    ]
+    mock_connection.run.return_value = SimpleNamespace(
+        exit_status=0,
+        stdout="\n".join(expected) + "\n",
+        stderr="",
+    )
+    sandbox = SSHSandbox(host="test.example.com")
+    sandbox._connection = mock_connection
+    sandbox._is_running = True
+
+    assert await sandbox.list_files("/dir") == expected
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="needs non-root POSIX permissions",
+)
+@pytest.mark.asyncio
+async def test_list_files_survives_unreadable_subdir_locally(local_ssh, tmp_path):
+    (tmp_path / "a.txt").write_text("")
+    (tmp_path / ".hidden").write_text("")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.txt").write_text("")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o000)
+
+    try:
+        files = await local_ssh.list_files(str(tmp_path))
+    finally:
+        locked.chmod(0o755)
+
+    assert sorted(files) == sorted([
+        str(tmp_path / ".hidden"),
+        str(tmp_path / "a.txt"),
+        str(tmp_path / "sub" / "b.txt"),
+    ])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX find")
+@pytest.mark.asyncio
+async def test_list_files_returns_all_files_beyond_100(local_ssh, tmp_path):
+    for i in range(120):
+        (tmp_path / f"f{i:03d}.txt").write_text("")
+
+    files = await local_ssh.list_files(str(tmp_path))
+
+    assert len(files) == 120

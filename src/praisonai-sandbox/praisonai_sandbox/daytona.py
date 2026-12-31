@@ -289,10 +289,11 @@ class DaytonaSandbox:
             return None
 
     async def list_files(self, path: str = "/") -> List[str]:
-        result = await self.run_command(f"find {shlex.quote(path)} -type f 2>/dev/null | head -100")
-        if not result.success:
-            return []
-        return [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+        # find ends with code 1 when it cannot read a subfolder while still
+        # printing the rest; keep stderr discarded because Daytona merges it
+        # into response.result.
+        result = await self.run_command(f"find {shlex.quote(path)} -type f 2>/dev/null")
+        return [line for line in (result.stdout or "").split("\n") if line.strip()]
 
     def get_status(self) -> Dict[str, Any]:
         return {

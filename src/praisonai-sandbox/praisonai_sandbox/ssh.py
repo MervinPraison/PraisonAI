@@ -424,10 +424,10 @@ class SSHSandbox:
             await self.start()
         
         try:
+            # find ends with code 1 when it cannot read a subfolder, while still
+            # printing the rest, so the exit status is not checked.
             result = await self._connection.run(f"find {shlex.quote(path)} -type f")
-            if result.exit_status == 0:
-                return result.stdout.strip().split('\n') if result.stdout.strip() else []
-            return []
+            return [line for line in (result.stdout or "").split("\n") if line.strip()]
             
         except Exception as e:
             logger.error(f"Failed to list files in {path}: {e}")
