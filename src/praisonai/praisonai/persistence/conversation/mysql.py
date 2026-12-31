@@ -7,7 +7,7 @@ Install: pip install mysql-connector-python
 
 import logging
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ._sql_base import _MySQLConversationStoreBase
 
@@ -70,8 +70,9 @@ class MySQLConversationStore(_MySQLConversationStoreBase):
             host = parsed.hostname or host
             port = parsed.port or port
             database = parsed.path.lstrip("/") or database
-            user = parsed.username or user
-            password = parsed.password or password
+            # Only the part from the address is encoded, a separate argument is not.
+            user = unquote(parsed.username) if parsed.username else user
+            password = unquote(parsed.password) if parsed.password else password
 
         self.host = host
         self.port = port

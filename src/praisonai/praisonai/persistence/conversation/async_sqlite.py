@@ -170,9 +170,9 @@ class AsyncSQLiteConversationStore(AsyncConversationStore):
         
         await self._conn.execute(f"""
             UPDATE {table} 
-            SET name = ?, state = ?, metadata = ?, updated_at = ?
+            SET user_id = ?, agent_id = ?, name = ?, state = ?, metadata = ?, updated_at = ?
             WHERE session_id = ?
-        """, (session.name,
+        """, (session.user_id, session.agent_id, session.name,
               json.dumps(session.state) if session.state else None,
               json.dumps(session.metadata) if session.metadata else None,
               session.updated_at, session.session_id))

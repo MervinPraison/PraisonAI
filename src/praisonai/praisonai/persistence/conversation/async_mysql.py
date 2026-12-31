@@ -81,13 +81,13 @@ class AsyncMySQLConversationStore(ConversationStore):
     
     def _parse_url(self, url: str):
         """Parse MySQL URL into components."""
-        from urllib.parse import urlparse
+        from urllib.parse import unquote, urlparse
         parsed = urlparse(url)
         self.host = parsed.hostname or "localhost"
         self.port = parsed.port or 3306
         self.database = parsed.path.lstrip('/') or "praisonai"
-        self.user = parsed.username or "root"
-        self.password = parsed.password or ""
+        self.user = unquote(parsed.username or "root")
+        self.password = unquote(parsed.password or "")
     
     async def init(self):
         """Initialize connection pool and create tables (idempotent, race-safe)."""
@@ -223,9 +223,9 @@ class AsyncMySQLConversationStore(ConversationStore):
             async with conn.cursor() as cur:
                 await cur.execute(f"""
                     UPDATE {table} 
-                    SET name = %s, state = %s, metadata = %s, updated_at = %s
+                    SET user_id = %s, agent_id = %s, name = %s, state = %s, metadata = %s, updated_at = %s
                     WHERE session_id = %s
-                """, (session.name,
+                """, (session.user_id, session.agent_id, session.name,
                       json.dumps(session.state) if session.state else None,
                       json.dumps(session.metadata) if session.metadata else None,
                       session.updated_at, session.session_id))
@@ -376,7 +376,9 @@ class AsyncMySQLConversationStore(ConversationStore):
         return run_sync(self.async_get_messages(session_id, limit, before, after))
     
     async def async_delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:
-        """Delete messages asynchronously."""
+        """Delete messages asynchronously. If message_ids is None, delete all messages in session."""
+        if message_ids is not None and not message_ids:
+            return 0
         if not self._initialized:
             await self.init()
         

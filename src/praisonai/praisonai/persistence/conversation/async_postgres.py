@@ -205,9 +205,9 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
         async with self._pool.acquire() as conn:
             await conn.execute(f"""
                 UPDATE {table} 
-                SET name = $2, state = $3, metadata = $4, updated_at = $5
+                SET user_id = $2, agent_id = $3, name = $4, state = $5, metadata = $6, updated_at = $7
                 WHERE session_id = $1
-            """, session.session_id, session.name,
+            """, session.session_id, session.user_id, session.agent_id, session.name,
                 json.dumps(session.state) if session.state else None,
                 json.dumps(session.metadata) if session.metadata else None,
                 session.updated_at)

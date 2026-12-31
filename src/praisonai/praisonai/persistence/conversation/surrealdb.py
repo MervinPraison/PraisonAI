@@ -2,18 +2,14 @@
 SurrealDB implementation of ConversationStore.
 
 Requires: surrealdb
-Install: pip install surrealdb
+Install: pip install "surrealdb>=1.0.8,<4"
 """
 
-import json
 import logging
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
+from .. import _surrealdb
 from .base import ConversationStore, ConversationSession, ConversationMessage, validate_identifier
-# Route sync wrappers through run_sync_or_offload so these methods are safe
-# from inside a running loop (FastAPI handler, async test, notebook); a bare
-# run_sync would raise RuntimeError there.
-from ..._async_bridge import run_sync_or_offload as run_sync
 
 logger = logging.getLogger(__name__)
 
@@ -45,14 +41,12 @@ class SurrealDBConversationStore(ConversationStore):
         auto_create_tables: bool = True,
     ):
         try:
-            from surrealdb import Surreal
+            import surrealdb  # noqa: F401
         except ImportError:
             raise ImportError(
-                "surrealdb is required for SurrealDB support. "
-                "Install with: pip install surrealdb"
+                f"surrealdb is required for SurrealDB support. {_surrealdb.INSTALL_HINT}"
             )
         
-        self._Surreal = Surreal
         self.url = url
         self.namespace = namespace
         self.database = database
@@ -62,77 +56,55 @@ class SurrealDBConversationStore(ConversationStore):
         self.table_prefix = table_prefix
         self.sessions_table = f"{table_prefix}sessions"
         self.messages_table = f"{table_prefix}messages"
-        self._client = None
-        
-        # Note: SurrealDB Python client is async, we'll use sync wrapper
-        self._init_sync()
+        self._client = _surrealdb.connect(url, namespace, database, username, password)
+        if auto_create_tables:
+            self._create_tables()
     
-    def _init_sync(self):
-        """Initialize synchronously using asyncio."""
-        import asyncio
-        
-        async def _init():
-            self._client = self._Surreal(self.url)
-            await self._client.connect()
-            if self.username and self.password:
-                await self._client.signin({"user": self.username, "pass": self.password})
-            await self._client.use(self.namespace, self.database)
-        
-        run_sync(_init())
+    def _create_tables(self) -> None:
+        """SurrealDB 3 refuses to read a table that nothing was written to yet."""
+        for table in (self.sessions_table, self.messages_table):
+            try:
+                self._query(f"DEFINE TABLE IF NOT EXISTS {table} SCHEMALESS")
+            except Exception as e:  # an old server, or a user who may not define tables
+                logger.warning(f"Table {table} was not defined: {e}")
     
-    def _run_sync(self, coro):
-        """Run async coroutine synchronously."""
-        return run_sync(coro)
+    def _query(self, statement: str, params: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """Run one statement and return its rows."""
+        return _surrealdb.plain_rows(_surrealdb.run(self._client, statement, params))
     
     def create_session(self, session: ConversationSession) -> ConversationSession:
-        self._run_sync(self._client.create(self.sessions_table, session.to_dict()))
+        self._query(f"CREATE {self.sessions_table} CONTENT $data", {"data": session.to_dict()})
         return session
     
     def get_session(self, session_id: str) -> Optional[ConversationSession]:
-        result = self._run_sync(
-            self._client.query(
-                f"SELECT * FROM {self.sessions_table} WHERE session_id = $sid",
-                {"sid": session_id}
-            )
+        rows = self._query(
+            f"SELECT * FROM {self.sessions_table} WHERE session_id = $sid", {"sid": session_id}
         )
-        if not result or not result[0].get("result"):
-            return None
-        return ConversationSession.from_dict(result[0]["result"][0])
+        return ConversationSession.from_dict(rows[0]) if rows else None
     
     def update_session(self, session: ConversationSession) -> ConversationSession:
-        self._run_sync(
-            self._client.query(
-                f"""UPDATE {self.sessions_table} SET 
-                    user_id = $user_id, agent_id = $agent_id, name = $name,
-                    state = $state, metadata = $metadata, updated_at = $updated_at
-                    WHERE session_id = $session_id""",
-                {
-                    "session_id": session.session_id,
-                    "user_id": session.user_id,
-                    "agent_id": session.agent_id,
-                    "name": session.name,
-                    "state": session.state,
-                    "metadata": session.metadata,
-                    "updated_at": session.updated_at,
-                }
-            )
+        self._query(
+            f"""UPDATE {self.sessions_table} SET 
+                user_id = $user_id, agent_id = $agent_id, name = $name,
+                state = $state, metadata = $metadata, updated_at = $updated_at
+                WHERE session_id = $session_id""",
+            {
+                "session_id": session.session_id,
+                "user_id": session.user_id,
+                "agent_id": session.agent_id,
+                "name": session.name,
+                "state": session.state,
+                "metadata": session.metadata,
+                "updated_at": session.updated_at,
+            }
         )
         return session
     
     def delete_session(self, session_id: str) -> bool:
-        self._run_sync(
-            self._client.query(
-                f"DELETE FROM {self.messages_table} WHERE session_id = $sid",
-                {"sid": session_id}
-            )
-        )
-        result = self._run_sync(
-            self._client.query(
-                f"DELETE FROM {self.sessions_table} WHERE session_id = $sid",
-                {"sid": session_id}
-            )
-        )
-        return True
+        self.delete_messages(session_id)
+        return bool(self._query(
+            f"DELETE FROM {self.sessions_table} WHERE session_id = $sid RETURN BEFORE", {"sid": session_id}
+        ))
     
     def list_sessions(
         self,
@@ -153,21 +125,15 @@ class SurrealDBConversationStore(ConversationStore):
         
         where = "WHERE " + " AND ".join(conditions) if conditions else ""
         
-        result = self._run_sync(
-            self._client.query(
-                f"SELECT * FROM {self.sessions_table} {where} ORDER BY updated_at DESC LIMIT $limit START $offset",
-                params
-            )
+        rows = self._query(
+            f"SELECT * FROM {self.sessions_table} {where} ORDER BY updated_at DESC LIMIT $limit START $offset",
+            params
         )
-        
-        if not result or not result[0].get("result"):
-            return []
-        
-        return [ConversationSession.from_dict(row) for row in result[0]["result"]]
+        return [ConversationSession.from_dict(row) for row in rows]
     
     def add_message(self, session_id: str, message: ConversationMessage) -> ConversationMessage:
         message.session_id = session_id
-        self._run_sync(self._client.create(self.messages_table, message.to_dict()))
+        self._query(f"CREATE {self.messages_table} CONTENT $data", {"data": message.to_dict()})
         return message
     
     def get_messages(
@@ -190,39 +156,22 @@ class SurrealDBConversationStore(ConversationStore):
         where = "WHERE " + " AND ".join(conditions)
         limit_clause = f"LIMIT {limit}" if limit else ""
         
-        result = self._run_sync(
-            self._client.query(
-                f"SELECT * FROM {self.messages_table} {where} ORDER BY created_at ASC {limit_clause}",
-                params
-            )
+        rows = self._query(
+            f"SELECT * FROM {self.messages_table} {where} ORDER BY created_at ASC {limit_clause}",
+            params
         )
-        
-        if not result or not result[0].get("result"):
-            return []
-        
-        return [ConversationMessage.from_dict(row) for row in result[0]["result"]]
+        return [ConversationMessage.from_dict(row) for row in rows]
     
     def delete_messages(self, session_id: str, message_ids: Optional[List[str]] = None) -> int:
         if message_ids is not None and not message_ids:
             return 0
+        where, params = "session_id = $sid", {"sid": session_id}
         if message_ids:
-            self._run_sync(
-                self._client.query(
-                    f"DELETE FROM {self.messages_table} WHERE session_id = $sid AND id IN $ids",
-                    {"sid": session_id, "ids": message_ids}
-                )
-            )
-            return len(message_ids)
-        else:
-            self._run_sync(
-                self._client.query(
-                    f"DELETE FROM {self.messages_table} WHERE session_id = $sid",
-                    {"sid": session_id}
-                )
-            )
-            return -1
+            where += " AND id IN $ids"
+            params["ids"] = [_surrealdb.record_id(self.messages_table, i) for i in message_ids]
+        return len(self._query(f"DELETE FROM {self.messages_table} WHERE {where} RETURN BEFORE", params))
     
     def close(self) -> None:
         if self._client:
-            self._run_sync(self._client.close())
+            _surrealdb.close(self._client)
             self._client = None

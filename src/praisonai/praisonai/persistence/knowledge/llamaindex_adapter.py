@@ -233,18 +233,28 @@ class LlamaIndexKnowledgeStore(KnowledgeStore):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
-        """Delete documents."""
+        """Delete documents by IDs. Returns the number of IDs sent; LlamaIndex reports no count."""
         refuse_filters(filters, "LlamaIndex", "delete")
         self._init_client()
         
-        if ids and hasattr(self._vector_store, 'delete'):
-            try:
-                self._vector_store.delete(ref_doc_id=ids[0] if len(ids) == 1 else None)
-                return len(ids)
-            except Exception as e:
-                logger.error(f"Delete failed: {e}")
+        if not ids:
+            return 0
         
-        return 0
+        # insert() stores each document as a node, so its ID is a node ID. The store's
+        # own delete() takes the ID of a source document, which these nodes do not have.
+        delete_nodes = getattr(self._vector_store, "delete_nodes", None)
+        try:
+            if delete_nodes is None:
+                raise NotImplementedError
+            delete_nodes(node_ids=list(ids))
+            return len(ids)
+        except NotImplementedError:
+            raise NotImplementedError(
+                f"{type(self._vector_store).__name__} cannot delete documents by ID (no delete_nodes)"
+            ) from None
+        except Exception as e:
+            logger.error(f"Delete failed: {e}")
+            return 0
     
     def count(self, collection: str) -> int:
         """Count documents."""

@@ -150,3 +150,40 @@ def test_empty_values_come_back_as_none(store):
     _call(store, "create_session", _session(state={}, metadata={}))
     session = _call(store, "get_session", "s1")
     assert (session.state, session.metadata) == (None, None)
+
+
+def test_update_session_saves_the_user_and_the_agent(store):
+    session = _session(user_id=None, agent_id=None)
+    _call(store, "create_session", session)
+    session.user_id, session.agent_id = "alice", "bot"
+    session.name, session.state = "Later", {"step": 2}
+    _call(store, "update_session", session)
+    assert _call(store, "get_session", "s1") == session
+    assert _call(store, "list_sessions", user_id="alice", agent_id="bot") == [session]
+    assert session.updated_at > 20.0
+
+
+def test_update_session_changes_only_the_named_session(store):
+    _call(store, "create_session", _session("s1"))
+    _call(store, "create_session", _session("s2"))
+    _call(store, "update_session", _session("s1", user_id="alice"))
+    assert _call(store, "get_session", "s1").user_id == "alice"
+    assert _call(store, "get_session", "s2") == _session("s2")
+
+
+def test_async_mysql_delete_messages_with_an_empty_list_sends_no_statement():
+    """MySQL rejects ``id IN ()``. SQLite accepts it, so the statements are recorded."""
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(SCHEMA)
+    conn.executemany("INSERT INTO praison_messages (id, session_id) VALUES (?, 's1')", [("m1",), ("m2",), ("m3",)])
+    conn.commit()
+    store = AsyncMySQLConversationStore()
+    store._pool = _Pool(conn)
+    store._initialized = True
+    statements = []
+    conn.set_trace_callback(statements.append)
+    assert _call(store, "delete_messages", "s1", []) == 0
+    assert statements == []
+    assert _call(store, "delete_messages", "s1", ["m1"]) == 1
+    assert _call(store, "delete_messages", "s1") == 2
+    conn.close()

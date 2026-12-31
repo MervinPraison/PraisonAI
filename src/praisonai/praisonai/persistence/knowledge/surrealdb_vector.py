@@ -2,17 +2,14 @@
 SurrealDB Vector implementation of KnowledgeStore.
 
 Requires: surrealdb
-Install: pip install surrealdb
+Install: pip install "surrealdb>=1.0.8,<4"
 """
 
 import logging
 from typing import Any, Dict, List, Optional
 
+from .. import _surrealdb
 from .base import KnowledgeStore, KnowledgeDocument, validate_dimension, validate_identifier, refuse_filters
-# Route sync wrappers through run_sync_or_offload so these methods are safe
-# from inside a running loop (FastAPI handler, async test, notebook); a bare
-# run_sync would raise RuntimeError there.
-from ..._async_bridge import run_sync_or_offload as run_sync
 
 logger = logging.getLogger(__name__)
 
@@ -76,28 +73,60 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
             return
         
         try:
-            from surrealdb import Surreal
+            import surrealdb  # noqa: F401
         except ImportError:
             raise ImportError(
-                "surrealdb is required for SurrealDB Vector support. "
-                "Install with: pip install surrealdb"
+                f"surrealdb is required for SurrealDB Vector support. {_surrealdb.INSTALL_HINT}"
             )
         
-        import asyncio
-        
-        async def connect():
-            client = Surreal(self.url)
-            await client.connect()
-            await client.signin({"user": self.username, "pass": self.password})
-            await client.use(self.namespace, self.database)
-            return client
-        
-        self._client = run_sync(connect())
+        self._client = _surrealdb.connect(
+            self.url, self.namespace, self.database, self.username, self.password
+        )
         self._initialized = True
     
-    def _run_async(self, coro):
-        """Run async coroutine synchronously."""
-        return run_sync(coro)
+    def _query(self, statement: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        """Run one statement and return its rows, or a dict for ``INFO``."""
+        return _surrealdb.run(self._client, statement, params)
+    
+    def _write(self, verb: str, collection: str, documents: List[KnowledgeDocument]) -> List[str]:
+        """Write documents with CREATE or UPSERT and return the IDs that were written."""
+        self._init_client()
+        
+        # Validate collection name to prevent SQL injection
+        validate_identifier(collection, "collection")
+        
+        ids = []
+        for doc in documents:
+            record = {
+                "content": doc.content,
+                "embedding": doc.embedding,
+                "metadata": doc.metadata or {},
+                "content_hash": doc.content_hash,
+                "created_at": doc.created_at,
+            }
+            
+            try:
+                self._query(
+                    f"{verb} $record CONTENT $data",
+                    {"record": _surrealdb.record_id(collection, doc.id), "data": record},
+                )
+                ids.append(doc.id)
+            except Exception as e:
+                logger.warning(f"Failed to {verb.lower()} document {doc.id}: {e}")
+        
+        return ids
+    
+    @staticmethod
+    def _document(row: Dict[str, Any], metadata: Optional[Dict[str, Any]]) -> KnowledgeDocument:
+        """Build a document from a row."""
+        return KnowledgeDocument(
+            id=row["id"],
+            content=row.get("content", ""),
+            embedding=row.get("embedding"),
+            metadata=metadata,
+            content_hash=row.get("content_hash"),
+            created_at=row.get("created_at", 0)
+        )
     
     def create_collection(
         self,
@@ -106,14 +135,16 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         distance: str = "cosine",
         metadata: Optional[Dict[str, Any]] = None
     ) -> None:
-        """Create a collection (SurrealDB creates tables on insert)."""
+        """Create a collection, which is a SurrealDB table."""
         self._init_client()
         
         # Validate collection name to prevent SQL injection
         validate_identifier(name, "collection name")
         
-        # SurrealDB creates tables automatically
-        logger.info(f"Collection '{name}' will be created on first insert")
+        try:
+            self._query(f"DEFINE TABLE IF NOT EXISTS {name} SCHEMALESS")
+        except Exception as e:  # an old server: the first insert creates the table
+            logger.warning(f"Table {name} was not defined: {e}")
     
     def delete_collection(self, name: str) -> bool:
         """Delete a collection."""
@@ -123,7 +154,7 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         validate_identifier(name, "collection name")
         
         try:
-            self._run_async(self._client.query(f"REMOVE TABLE {name}"))
+            self._query(f"REMOVE TABLE {name}")
             return True
         except Exception as e:
             logger.error(f"Failed to delete collection {name}: {e}")
@@ -136,21 +167,14 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         # Validate collection name to prevent SQL injection
         validate_identifier(name, "collection name")
         
-        try:
-            result = self._run_async(self._client.query(f"INFO FOR TABLE {name}"))
-            return bool(result)
-        except Exception:
-            return False
+        # INFO FOR TABLE also answers for a table that does not exist
+        return name in self.list_collections()
     
     def list_collections(self) -> List[str]:
         """List all collections."""
         self._init_client()
         try:
-            result = self._run_async(self._client.query("INFO FOR DB"))
-            if result and len(result) > 0:
-                tables = result[0].get("result", {}).get("tables", {})
-                return list(tables.keys())
-            return []
+            return list(self._query("INFO FOR DB").get("tables", {}))
         except Exception as e:
             logger.error(f"Failed to list collections: {e}")
             return []
@@ -161,30 +185,7 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         documents: List[KnowledgeDocument]
     ) -> List[str]:
         """Insert documents."""
-        self._init_client()
-        
-        # Validate collection name to prevent SQL injection
-        validate_identifier(collection, "collection")
-        
-        ids = []
-        for doc in documents:
-            record = {
-                "content": doc.content,
-                "embedding": doc.embedding,
-                "metadata": doc.metadata or {},
-                "content_hash": doc.content_hash,
-                "created_at": doc.created_at,
-            }
-            
-            try:
-                result = self._run_async(
-                    self._client.create(f"{collection}:{doc.id}", record)
-                )
-                ids.append(doc.id)
-            except Exception as e:
-                logger.warning(f"Failed to insert document {doc.id}: {e}")
-        
-        return ids
+        return self._write("CREATE", collection, documents)
     
     def upsert(
         self,
@@ -192,30 +193,7 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         documents: List[KnowledgeDocument]
     ) -> List[str]:
         """Upsert documents."""
-        self._init_client()
-        
-        # Validate collection name to prevent SQL injection
-        validate_identifier(collection, "collection")
-        
-        ids = []
-        for doc in documents:
-            record = {
-                "content": doc.content,
-                "embedding": doc.embedding,
-                "metadata": doc.metadata or {},
-                "content_hash": doc.content_hash,
-                "created_at": doc.created_at,
-            }
-            
-            try:
-                self._run_async(
-                    self._client.update(f"{collection}:{doc.id}", record)
-                )
-                ids.append(doc.id)
-            except Exception as e:
-                logger.warning(f"Failed to upsert document {doc.id}: {e}")
-        
-        return ids
+        return self._write("UPSERT", collection, documents)
     
     def search(
         self,
@@ -244,24 +222,12 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         """
         
         try:
-            result = self._run_async(self._client.query(query))
-            
             documents = []
-            if result and len(result) > 0:
-                for row in result[0].get("result", []):
-                    score = row.get("score", 0)
-                    if score_threshold and score < score_threshold:
-                        continue
-                    
-                    doc_id = str(row.get("id", "")).split(":")[-1]
-                    documents.append(KnowledgeDocument(
-                        id=doc_id,
-                        content=row.get("content", ""),
-                        embedding=row.get("embedding"),
-                        metadata={**(row.get("metadata") or {}), "score": score},
-                        content_hash=row.get("content_hash"),
-                        created_at=row.get("created_at", 0)
-                    ))
+            for row in _surrealdb.plain_rows(self._query(query)):
+                score = row.get("score", 0)
+                if score_threshold and score < score_threshold:
+                    continue
+                documents.append(self._document(row, {**(row.get("metadata") or {}), "score": score}))
             
             return documents
         except Exception as e:
@@ -282,17 +248,9 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         documents = []
         for doc_id in ids:
             try:
-                result = self._run_async(self._client.select(f"{collection}:{doc_id}"))
-                if result:
-                    row = result if isinstance(result, dict) else result[0]
-                    documents.append(KnowledgeDocument(
-                        id=doc_id,
-                        content=row.get("content", ""),
-                        embedding=row.get("embedding"),
-                        metadata=row.get("metadata"),
-                        content_hash=row.get("content_hash"),
-                        created_at=row.get("created_at", 0)
-                    ))
+                rows = self._query("SELECT * FROM $record", {"record": _surrealdb.record_id(collection, doc_id)})
+                for row in _surrealdb.plain_rows(rows):
+                    documents.append(self._document(row, row.get("metadata")))
             except Exception as e:
                 logger.warning(f"Failed to get document {doc_id}: {e}")
         
@@ -304,27 +262,23 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         ids: Optional[List[str]] = None,
         filters: Optional[Dict[str, Any]] = None
     ) -> int:
-        """Delete documents."""
-        refuse_filters(filters, "SurrealDB", "delete")
-        self._init_client()
-        
+        """Delete documents by IDs. No IDs delete nothing; delete_collection() removes everything."""
         # Validate collection name to prevent SQL injection
         validate_identifier(collection, "collection")
+        refuse_filters(filters, "SurrealDB", "delete")
+        if not ids:
+            return 0
+        self._init_client()
         
         count = 0
-        if ids:
-            for doc_id in ids:
-                try:
-                    self._run_async(self._client.delete(f"{collection}:{doc_id}"))
-                    count += 1
-                except Exception as e:
-                    logger.warning(f"Failed to delete {doc_id}: {e}")
-        else:
+        for doc_id in ids:
             try:
-                self._run_async(self._client.query(f"DELETE FROM {collection}"))
-                count = -1  # Unknown count
+                # RETURN BEFORE gives the deleted row, or nothing if there was none
+                count += len(self._query(
+                    "DELETE $record RETURN BEFORE", {"record": _surrealdb.record_id(collection, doc_id)}
+                ))
             except Exception as e:
-                logger.error(f"Failed to delete all: {e}")
+                logger.warning(f"Failed to delete {doc_id}: {e}")
         
         return count
     
@@ -336,12 +290,8 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         validate_identifier(collection, "collection")
         
         try:
-            result = self._run_async(
-                self._client.query(f"SELECT count() FROM {collection} GROUP ALL")
-            )
-            if result and len(result) > 0:
-                return result[0].get("result", [{}])[0].get("count", 0)
-            return 0
+            rows = self._query(f"SELECT count() FROM {collection} GROUP ALL")
+            return rows[0].get("count", 0) if rows else 0
         except Exception as e:
             logger.error(f"Count failed: {e}")
             return 0
@@ -349,6 +299,6 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
     def close(self) -> None:
         """Close the connection."""
         if self._client:
-            self._run_async(self._client.close())
+            _surrealdb.close(self._client)
             self._client = None
             self._initialized = False
