@@ -35,6 +35,37 @@ def _read_verdict(outcome: Any, content: Any) -> Tuple[bool, Any]:
     return True, content if value is None or isinstance(content, str) else value
 
 
+def _read_tool_verdict(outcome: Any, value: Any) -> Tuple[bool, Any, str]:
+    """``(ok, value to thread on, denial reason)`` from any form a tool guardrail may return.
+
+    The tool directions read a verdict exactly as ``_read_verdict`` reads one
+    for input/output -- a ``(ok, value)`` tuple, a bare bool, a
+    ``GuardrailResult``, a returned ``GuardrailRetry``, any of them awaited --
+    so an explicit denial is a denial, never an unpacking error for
+    ``fail_open`` to wave through. A success carrying no value keeps
+    ``value``. The reason is only the text the author gave; a denial echoing
+    the arguments back has none. Anything unreadable raises, for the caller
+    to settle by ``fail_open`` like any other guardrail error.
+    """
+    if inspect.isawaitable(outcome):
+        from ..utils.async_bridge import run_coroutine_from_any_context
+        outcome = run_coroutine_from_any_context(outcome)
+    if isinstance(outcome, GuardrailRetry):
+        return False, value, outcome.feedback
+    if isinstance(outcome, GuardrailResult):
+        if outcome.success:
+            return True, value if outcome.result is None else outcome.result, ""
+        return False, value, outcome.error or ""
+    if isinstance(outcome, bool):
+        return outcome, value, ""
+    if isinstance(outcome, (str, bytes, dict)):
+        raise TypeError(f"guardrail returned {type(outcome).__name__}; expected a verdict")
+    ok, data = outcome
+    if ok:
+        return True, value if data is None else data, ""
+    return False, value, data if isinstance(data, str) else ""
+
+
 def run_output_function(fn: Any, content: Any) -> Tuple[bool, Any]:
     """Check ``content`` with a plain ``fn(output)``, as ``Agent(guardrails=fn)`` does."""
     return _read_verdict(fn(_AnswerText(content) if isinstance(content, str) else content), content)
@@ -119,24 +150,20 @@ class GuardrailChain:
     def _validate_tool_direction(self, method_name: str, tool_name: str, value: Any, **kwargs) -> Tuple[bool, Any]:
         """Thread ``value`` through every member's tool verdict, async ones included.
 
-        A member may be ``async def`` here just as for input/output, and a
-        deliberate ``GuardrailRetry`` block is honoured whatever ``fail_open``
-        says -- the same discipline ``_validate_through_chain`` and the
-        per-tool chain already apply. Only an unexpected error follows
-        ``fail_open``.
+        A member may be ``async def`` here just as for input/output, and an
+        explicit denial in any verdict form -- bare ``False``, a
+        ``GuardrailResult``, a ``GuardrailRetry`` returned or raised -- is
+        honoured whatever ``fail_open`` says, the same discipline
+        ``_validate_through_chain`` and the per-tool chain apply. Only an
+        unexpected error (or an unreadable verdict) follows ``fail_open``.
         """
         for guardrail in self.guardrails:
             method = getattr(guardrail, method_name, None)
             if method is None:
                 continue
             try:
-                verdict = method(tool_name, value, **kwargs)
-                if inspect.isawaitable(verdict):
-                    from ..utils.async_bridge import run_coroutine_from_any_context
-                    verdict = run_coroutine_from_any_context(verdict)
-                if isinstance(verdict, GuardrailRetry):
-                    return False, value
-                is_valid, processed = verdict
+                is_valid, processed, _reason = _read_tool_verdict(
+                    method(tool_name, value, **kwargs), value)
             except GuardrailRetry:
                 return False, value
             except Exception:

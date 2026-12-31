@@ -202,6 +202,118 @@ def test_tool_retry_blocks_whatever_fail_open_says(fail_open, style):
     assert chain.validate_tool_result("lookup", "x") == (False, "x")
 
 
+class ToolVerdict:
+    """One verdict form (or a raised signal) from both tool directions."""
+
+    def __init__(self, outcome, asynchronous=False, raise_outcome=False):
+        self._outcome = outcome
+        self._asynchronous = asynchronous
+        self._raise_outcome = raise_outcome
+
+    def _give(self):
+        if self._raise_outcome:
+            raise self._outcome
+        return self._outcome
+
+    async def _give_async(self):
+        return self._give()
+
+    def validate_tool_call(self, tool_name, arguments, **kwargs):
+        return self._give_async() if self._asynchronous else self._give()
+
+    def validate_tool_result(self, tool_name, result, **kwargs):
+        return self._give_async() if self._asynchronous else self._give()
+
+
+# (kind, outcome from (value, rewrite), reason the per-tool chain reports;
+#  None there means the direction's default reason)
+TOOL_VERDICTS = [
+    ("deny", lambda v, r: (False, "no codes"), "no codes"),
+    ("deny", lambda v, r: (False, v), None),
+    ("allow-rewrite", lambda v, r: (True, r), ""),
+    ("allow-keep", lambda v, r: (True, None), ""),
+    ("deny", lambda v, r: False, None),
+    ("allow-keep", lambda v, r: True, ""),
+    ("deny", lambda v, r: GuardrailResult(success=False, result=None, error="no codes"), "no codes"),
+    ("deny", lambda v, r: GuardrailResult(success=False, result=None, error=""), None),
+    ("allow-rewrite", lambda v, r: GuardrailResult(success=True, result=r, error=""), ""),
+    ("allow-keep", lambda v, r: GuardrailResult(success=True, result=None, error=""), ""),
+    ("deny", lambda v, r: GuardrailRetry("no codes"), "no codes"),
+    ("deny", lambda v, r: GuardrailRetry("no codes"), "no codes"),  # raised below
+    ("error", lambda v, r: RuntimeError("unavailable"), None),
+    ("error", lambda v, r: None, None),
+    ("error", lambda v, r: "no codes", None),
+]
+TOOL_VERDICT_IDS = ["tuple-deny", "tuple-deny-value", "tuple-allow", "tuple-allow-none",
+                    "bool-deny", "bool-allow", "result-deny", "result-deny-no-error",
+                    "result-allow", "result-allow-none", "retry-returned", "retry-raised",
+                    "error-raised", "unreadable-none", "unreadable-text"]
+
+
+@pytest.mark.parametrize("case", range(len(TOOL_VERDICTS)), ids=TOOL_VERDICT_IDS)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("fail_open", [False, True])
+@pytest.mark.parametrize("direction", ["input", "output"])
+def test_tool_verdict_forms(case, asynchronous, fail_open, direction):
+    kind, make, reason = TOOL_VERDICTS[case]
+    value, rewrite = ({"q": "x"}, {"q": "y"}) if direction == "input" else ("x", "y")
+    outcome = make(value, rewrite)
+    member = ToolVerdict(outcome, asynchronous,
+                         raise_outcome=TOOL_VERDICT_IDS[case].endswith("-raised"))
+    method = "validate_tool_call" if direction == "input" else "validate_tool_result"
+
+    # An explicit denial blocks whatever fail_open says; only an error or an
+    # unreadable verdict follows it. A success without a value keeps it.
+    ok = kind != "deny" and (kind != "error" or fail_open)
+    threaded = rewrite if kind == "allow-rewrite" else value
+    chain = GuardrailChain([member], fail_open=fail_open)
+    assert getattr(chain, method)("lookup", value) == (ok, threaded if ok else value)
+
+    per_tool = build_tool_guardrails(
+        GuardrailChain([member], fail_open=fail_open), direction)
+    got_ok, got = getattr(per_tool, method)("lookup", value)
+    assert got_ok is ok
+    if ok:
+        assert got == threaded
+    elif kind == "deny":
+        # A denial echoing a string result back is read as its reason, as
+        # before; echoing the arguments dict carries no reason.
+        echoed = value if TOOL_VERDICT_IDS[case] == "tuple-deny-value" and isinstance(value, str) else None
+        assert got == (reason or echoed or f"rejected by an {direction} guardrail")
+    else:
+        assert "failed" in got
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("outcome", [
+    lambda text: False,
+    lambda text: (False, "no codes"),
+    lambda text: GuardrailResult(success=False, result=None, error="no codes"),
+    lambda text: GuardrailRetry("no codes"),
+], ids=["bool", "tuple", "result", "retry"])
+def test_text_denials_block_whatever_fail_open_says(outcome, asynchronous):
+    class Text:
+        def _give(self, content):
+            verdict = outcome(content)
+            if not asynchronous:
+                return verdict
+
+            async def give():
+                return verdict
+
+            return give()
+
+        def validate_input(self, content, **kwargs):
+            return self._give(content)
+
+        def validate_output(self, content, **kwargs):
+            return self._give(content)
+
+    chain = GuardrailChain([Text()], fail_open=True)
+    assert chain.validate_input("x")[0] is False
+    assert chain.validate_output("x")[0] is False
+
+
 @pytest.mark.parametrize("unchanged", [None, {"seen": 1}])
 def test_a_later_member_without_a_text_keeps_the_rewrite(unchanged):
     redact = Checks(lambda text: (True, text.replace("1234", "****")))
@@ -221,8 +333,13 @@ def test_a_rewritten_output_object_is_kept(later, request):
     assert agent._validate_with_guardrail(ANSWER) == (True, "the code is ****", None)
 
 
-def test_unreadable_verdict_blocks_as_without_a_plugin(guardrail_plugin):
-    assert _agent(lambda output: None)._validate_with_guardrail(ANSWER)[0] is False
+@pytest.mark.parametrize("verdict", [None, "ab", {"a": 1, "b": 2}], ids=["none", "text", "dict"])
+def test_unreadable_verdict_blocks_as_without_a_plugin(guardrail_plugin, verdict):
+    assert _agent(lambda output: verdict)._validate_with_guardrail(ANSWER)[0] is False
+    assert GuardrailChain([Checks(lambda text: verdict)]).validate_output(ANSWER)[0] is False
+    # In a chain it is an error like any other, so fail_open settles it.
+    chain = GuardrailChain([Checks(lambda text: verdict)], fail_open=True)
+    assert chain.validate_output(ANSWER) == (True, ANSWER)
 
 
 def test_failing_function_follows_fail_open():
