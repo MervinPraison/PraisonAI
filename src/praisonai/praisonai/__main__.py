@@ -56,6 +56,11 @@ _RUN_OUTPUT_MODES = frozenset(
     {"actions", "json", "jsonl", "plain", "silent", "stream", "stream-json", "text", "verbose"}
 )
 _LEGACY_OPTS_WITH_FILE = frozenset({"--framework", "--resume", "--quiet", "-q"})
+_LEGACY_PROMPT_OPTS = frozenset({"-p", "--prompt"})
+# Scoped env flag set while dispatching an explicit ``-p``/``--prompt`` through
+# modern ``run`` so a prompt string like ``agents.yaml`` or ``status`` is never
+# misinterpreted as a YAML workflow file or ``run`` job subcommand.
+_FORCE_DIRECT_PROMPT_ENV = "PRAISONAI_FORCE_DIRECT_PROMPT"
 # The options of the modern engine that legacy knows too. It ignores any other one.
 _COMMON_OPTS = _LEGACY_OPTS_WITH_FILE | {
     "--approval", "--approval-timeout", "--approve-all-tools", "--file", "-f", "--image",
@@ -493,6 +498,94 @@ def _file_prompt_needs_legacy(argv, value_opts):
     )
 
 
+def _extract_legacy_prompt_option(argv, value_opts=None):
+    """Extract an explicit ``-p``/``--prompt`` value for modern ``run`` routing.
+
+    Supports ``-p VAL``, ``--prompt VAL``, ``-p=VAL``, and ``--prompt=VAL``.
+    Returns ``(prompt_text, rest_argv)`` when a prompt option is present with
+    no other positional tokens and every occurrence has a value (preserving
+    argparse's last-value precedence when repeated).
+
+    Returns ``None`` when no prompt option is present, when a positional token
+    also exists (subcommands with their own ``-p`` flag or ambiguous shapes),
+    or when an occurrence lacks a value (preserving legacy exit-code-2 errors).
+    """
+    if not argv:
+        return None
+    scan_opts = set(value_opts or _dispatch_value_opts() or ()) | _LEGACY_PROMPT_OPTS
+    prompt_value = None
+    other = []
+    has_positional = False
+    pending_prompt_value = False
+    for arg, name, kind in _iter_argv_tokens(argv, scan_opts):
+        if pending_prompt_value:
+            if kind == "value":
+                prompt_value = arg
+                pending_prompt_value = False
+                continue
+            return None
+        if kind == "flag" and name in _LEGACY_PROMPT_OPTS:
+            if "=" in arg:
+                prompt_value = arg.split("=", 1)[1]
+            else:
+                pending_prompt_value = True
+            continue
+        if kind == "pos":
+            has_positional = True
+        other.append(arg)
+    if pending_prompt_value or not prompt_value or has_positional:
+        return None
+    return prompt_value, other
+
+
+def _explicit_prompt_supports_run(rest_argv):
+    """Return True when every flag alongside ``-p``/``--prompt`` is ``run``-supported."""
+    if not any(arg.startswith("-") for arg in rest_argv):
+        return True
+    dispatch_opts = _get_dispatch_option_names()
+    if dispatch_opts is None:
+        return False
+    supported, value_opts = dispatch_opts
+    flags = _flag_names(rest_argv, value_opts)
+    colliding = _LEGACY_COLLIDING_SHORT_OPTS
+    if "--file" in supported:
+        colliding = colliding - {"-f"}
+        if _has_prompt_file(rest_argv) and _file_prompt_needs_legacy(rest_argv, value_opts):
+            return False
+    if any(flag in colliding for flag in flags):
+        return False
+    return all(flag in supported for flag in flags)
+
+
+def _build_explicit_prompt_run_argv(prompt_text, rest_argv, value_opts):
+    """Build ``run`` argv for an explicit ``-p``/``--prompt`` invocation."""
+    global_flags, run_rest = _split_global_flags(rest_argv, value_opts)
+    flags = []
+    for arg, name, kind in _iter_argv_tokens(run_rest, value_opts):
+        if kind == "flag" and name == "-f" and "--file" in value_opts:
+            flags.append("--file" + arg[len("-f"):])
+        else:
+            flags.append(arg)
+    if prompt_text.startswith("-"):
+        return [*global_flags, "run", *flags, "--", prompt_text]
+    return [*global_flags, "run", prompt_text, *flags]
+
+
+def _run_typer_direct_prompt(run_argv):
+    """Dispatch an explicit ``-p``/``--prompt`` to ``run`` as a direct prompt."""
+    import os
+
+    prev = os.environ.get(_FORCE_DIRECT_PROMPT_ENV)
+    os.environ[_FORCE_DIRECT_PROMPT_ENV] = "1"
+    try:
+        _run_typer(run_argv)
+    finally:
+        if prev is None:
+            os.environ.pop(_FORCE_DIRECT_PROMPT_ENV, None)
+        else:
+            os.environ[_FORCE_DIRECT_PROMPT_ENV] = prev
+
+
 def _looks_like_bare_prompt(argv, first_cmd):
     """Return True when argv is a bare free-text prompt for the modern `run` path.
 
@@ -807,6 +900,43 @@ def main():
         dispatch_opts = _get_dispatch_option_names()
         if dispatch_opts is not None:
             value_opts = dispatch_opts[1]
+
+    # Explicit ``-p``/``--prompt`` is always a prompt string — never a
+    # subcommand, typo suggestion, or YAML workflow path. Route to modern
+    # ``run`` when all accompanying flags are supported by ``run``/global
+    # options; otherwise preserve the original ``argv`` for legacy fallback.
+    extracted_prompt = _extract_legacy_prompt_option(argv, value_opts)
+    if extracted_prompt is not None:
+        prompt_text, prompt_rest = extracted_prompt
+        if _explicit_prompt_supports_run(prompt_rest):
+            _run_typer_direct_prompt(
+                _build_explicit_prompt_run_argv(
+                    prompt_text, prompt_rest, value_opts or set()
+                )
+            )
+            return
+        if _count_prompt_files(argv, value_opts) > 1:
+            print(
+                "Error: this command needs the legacy engine, which reads only one --file.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if _flag_names(argv):
+            attach = " --file FILE" if _has_prompt_file(argv) else ""
+            print(
+                "Note: '{}' contains a flag {} the modern engine; "
+                "using the legacy engine. For session continuity, --output modes "
+                "and permissions, try: praisonai run \"{}\"{} ...".format(
+                    prompt_text,
+                    "not supported or handled differently by" if attach else "not supported by",
+                    prompt_text,
+                    attach,
+                ),
+                file=sys.stderr,
+            )
+        _run_legacy(argv)
+        return
+
     first_cmd = _find_first_command(argv, value_opts)
 
     if first_cmd is None and not _has_prompt_file(argv):

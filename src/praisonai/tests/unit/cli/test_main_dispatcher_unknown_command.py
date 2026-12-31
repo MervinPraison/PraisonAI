@@ -54,6 +54,114 @@ class TestDispatcherRouting(unittest.TestCase):
         self.assertEqual(self.route(["hello", "-o", "json"]),
                          ("typer", ["run", "hello", "-o", "json"]))
 
+    def test_legacy_prompt_flag_reaches_modern_run_in_all_forms(self):
+        self.assertEqual(self.route(["-p", "hello"]), ("typer", ["run", "hello"]))
+        self.assertEqual(
+            self.route(["-p", "hi", "--output", "json"]),
+            ("typer", ["run", "hi", "--output", "json"]),
+        )
+        self.assertEqual(
+            self.route(["--prompt", "hi", "--output", "json"]),
+            ("typer", ["run", "hi", "--output", "json"]),
+        )
+        self.assertEqual(
+            self.route(["--prompt=hi", "--output", "json"]),
+            ("typer", ["run", "hi", "--output", "json"]),
+        )
+        self.assertEqual(
+            self.route(["-p=hi", "--output", "json"]),
+            ("typer", ["run", "hi", "--output", "json"]),
+        )
+        self.assertEqual(
+            self.route(["-p", "hi", "--json"]),
+            ("typer", ["--json", "run", "hi"]),
+        )
+        self.assertEqual(
+            self.route(["--json", "-p=hi"]),
+            ("typer", ["--json", "run", "hi"]),
+        )
+        self.assertEqual(
+            self.route(["--output-format", "json", "-p", "hello"]),
+            ("typer", ["--output-format", "json", "run", "hello"]),
+        )
+        self.assertEqual(
+            self.route(["-p", "hello", "--output-format", "json"]),
+            ("typer", ["--output-format", "json", "run", "hello"]),
+        )
+        self.assertEqual(
+            self.route(["-o", "json", "-p", "hello"]),
+            ("typer", ["run", "hello", "-o", "json"]),
+        )
+        self.assertEqual(
+            self.route(["--output-format", "jsonl", "-p", "hello"]),
+            ("typer", ["--output-format", "jsonl", "run", "hello"]),
+        )
+
+    def test_prompt_flag_never_misroutes_subcommand_typo_or_yaml(self):
+        import os
+        import tempfile
+
+        # Subcommand name after -p is a prompt string, never the chat subcommand.
+        self.assertEqual(self.route(["-p", "chat"]), ("typer", ["run", "chat"]))
+        self.assertEqual(
+            self.route(["--prompt=chat", "--output", "json"]),
+            ("typer", ["run", "chat", "--output", "json"]),
+        )
+        # Mistyped command after -p is a prompt string, never exit-2 suggestion.
+        self.assertEqual(self.route(["-p", "deploi"]), ("typer", ["run", "deploi"]))
+        self.assertEqual(
+            self.route(["-p=deploi", "--output", "json"]),
+            ("typer", ["run", "deploi", "--output", "json"]),
+        )
+        # Legacy verb after -p is a prompt string, never legacy command dispatch.
+        self.assertEqual(self.route(["-p", "thinking"]), ("typer", ["run", "thinking"]))
+
+        # YAML filename after -p is a prompt string, never a YAML workflow file
+        # — even when the file exists on disk.
+        seen_force_env = []
+        with tempfile.TemporaryDirectory() as tmp:
+            yaml_path = os.path.join(tmp, "agents.yaml")
+            with open(yaml_path, "w", encoding="utf-8") as fh:
+                fh.write("framework: praisonai\n")
+
+            from praisonai_code.cli.commands import run as run_cmd
+
+            def fake_typer(args):
+                seen_force_env.append(
+                    (
+                        os.environ.get(dispatcher._FORCE_DIRECT_PROMPT_ENV),
+                        run_cmd._is_yaml_file(yaml_path),
+                    )
+                )
+
+            sys.argv = ["praisonai", "-p", yaml_path, "--output", "json"]
+            with mock.patch.object(dispatcher, "_run_typer", side_effect=fake_typer) as typer, \
+                 mock.patch.object(dispatcher, "_run_legacy") as legacy:
+                dispatcher.main()
+
+            typer.assert_called_once_with(["run", yaml_path, "--output", "json"])
+            legacy.assert_not_called()
+            self.assertEqual(seen_force_env, [("1", False)])
+            self.assertIsNone(os.environ.get(dispatcher._FORCE_DIRECT_PROMPT_ENV))
+            self.assertTrue(run_cmd._is_yaml_file(yaml_path))
+
+        self.assertEqual(
+            self.route(["-p", "agents.yaml"]),
+            ("typer", ["run", "agents.yaml"]),
+        )
+
+    def test_prompt_flag_preserves_legacy_fallback_with_original_argv(self):
+        for argv in (
+            ["-p", "hi", "--serve"],
+            ["--prompt=hi", "--serve"],
+            ["-p=hi", "--serve"],
+            ["-p", "hi", "--auto"],
+            ["-p", "hi", "-s"],
+            ["-p", "hi", "-p"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.route(argv), ("legacy", argv))
+
     def test_legacy_escape_hatch_survives(self):
         self.assertEqual(self.route(["agents.yaml", "--serve"]),
                          ("legacy", ["agents.yaml", "--serve"]))

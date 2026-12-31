@@ -18,6 +18,9 @@ from ..configuration.resolver import resolve_config
 from ..utils.env_utils import scopes_no_plugins
 
 _JOB_COMMANDS = frozenset({"submit", "status", "result", "cancel", "list", "stream"})
+# Set by the unified dispatcher while forwarding ``-p``/``--prompt`` through
+# ``run`` so values like ``agents.yaml`` or ``status`` stay direct prompts.
+_FORCE_DIRECT_PROMPT_ENV = "PRAISONAI_FORCE_DIRECT_PROMPT"
 
 
 class _RunGroup(TyperGroup):
@@ -25,7 +28,13 @@ class _RunGroup(TyperGroup):
     jobs server. Every other argument is a prompt or a file for ``run_main``."""
 
     def parse_args(self, ctx, args):
-        if args and args[0] in _JOB_COMMANDS:
+        import os
+
+        if (
+            args
+            and args[0] in _JOB_COMMANDS
+            and os.environ.get(_FORCE_DIRECT_PROMPT_ENV) != "1"
+        ):
             from ..features.jobs import handle_run_command
 
             handle_run_command(list(args))
@@ -355,6 +364,8 @@ def _is_yaml_file(target: Optional[str]) -> bool:
     downstream file/prompt routing so both decisions stay in lockstep.
     """
     import os
+    if os.environ.get(_FORCE_DIRECT_PROMPT_ENV) == "1":
+        return False
     return bool(
         target
         and os.path.exists(target)
