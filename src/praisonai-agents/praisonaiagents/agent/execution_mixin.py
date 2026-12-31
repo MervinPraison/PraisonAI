@@ -28,6 +28,8 @@ from ..errors import BudgetExceededError
 
 logger = get_logger(__name__)
 _PLANNING_FAILED = "planning_failed"
+# A provider/model agent reports a cut turn as text ("Task interrupted: ..."), with one of these.
+_CUT_REASONS = ("timeout", "cancelled")
 # The caller's schema describes the final answer of a plan, not each step.
 _NO_OUTPUT_SCHEMA = {"output_json": None, "output_pydantic": None}
 _planned_turn_block = contextvars.ContextVar("praisonai_planned_turn_block", default=None)
@@ -1022,7 +1024,7 @@ class ExecutionMixin:
     def _finish_planned_turn(self, result, turn):
         from .run_outcome import PROVIDER_BLOCK_REASONS
 
-        if self.last_stop_reason not in PROVIDER_BLOCK_REASONS:
+        if self.last_stop_reason not in (*PROVIDER_BLOCK_REASONS, *_CUT_REASONS):
             if turn.blocked:
                 return self._fail_planning(result, "A planned turn was blocked by a guardrail or hook")
             if result is None:
@@ -1149,7 +1151,7 @@ class ExecutionMixin:
         results = []
         for i, step in enumerate(plan.steps, start=1):
             result = await execute_prompt(self._plan_step_prompt(step, results), final=len(plan.steps) == 1)
-            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
+            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, *_CUT_REASONS, _PLANNING_FAILED):
                 return result
             results.append({"step": i, "description": step.description, "result": result})
 
@@ -1228,7 +1230,7 @@ class ExecutionMixin:
             
             # Execute the step
             result = execute_prompt(self._plan_step_prompt(step, results), final=len(plan.steps) == 1)
-            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, _PLANNING_FAILED):
+            if self.last_stop_reason in (*PROVIDER_BLOCK_REASONS, *_CUT_REASONS, _PLANNING_FAILED):
                 show(f"   [red]❌ Step {i + 1} failed; stopping plan[/red]")
                 return result
             results.append({"step": i + 1, "description": step.description, "result": result})
