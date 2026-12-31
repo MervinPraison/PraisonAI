@@ -391,3 +391,113 @@ class TestSavedStateIsKept:
         assert self._store(tmp_path).add(Suggestion(id="new", blueprint_name="new"))
         assert observed == [False]
         assert list(self._saved(tmp_path)) == ["new"]
+
+
+class TestDismissalLatch:
+    """Once dismissed, the same automation is not suggested again."""
+
+    def test_dismissed_suggestion_is_not_re_added(self, tmp_store):
+        s1 = Suggestion(id="sug_1", blueprint_name="morning-brief", slots={"hour": 8})
+        assert tmp_store.add(s1) is True
+        assert tmp_store.dismiss("sug_1") is True
+
+        s2 = Suggestion(id="sug_2", blueprint_name="morning-brief", slots={"hour": 8})
+        assert tmp_store.add(s2) is False
+        assert tmp_store.list_pending() == []
+
+    def test_dismissed_latch_persists_across_restart_and_dedup_window(self, tmp_store):
+        old_time = time.time() - (DEDUP_WINDOW_SEC * 2)
+        s1 = Suggestion(
+            id="sug_old",
+            blueprint_name="morning-brief",
+            slots={"hour": 8, "weekdays": "mon-fri"},
+            created_at=old_time,
+            expires_at=old_time + 60,
+        )
+        assert tmp_store.add(s1) is True
+        assert tmp_store.dismiss("sug_old") is True
+
+        # Fresh store instance simulates process restart after dedup window & TTL elapsed
+        restarted = SuggestionStore(path=tmp_store._path)
+        s2 = Suggestion(
+            id="sug_new",
+            blueprint_name="morning-brief",
+            slots={"weekdays": "mon-fri", "hour": 8},
+        )
+        assert restarted.add(s2) is False
+        assert restarted.list_pending() == []
+
+    def test_dismissed_latch_survives_prune_expired(self, tmp_store):
+        past = time.time() - 10
+        dismissed = Suggestion(
+            id="sug_dismissed",
+            blueprint_name="morning-brief",
+            slots={"hour": 8},
+            expires_at=past,
+        )
+        unhandled = Suggestion(
+            id="sug_unhandled",
+            blueprint_name="weekly-review",
+            slots={"hour": 17},
+            expires_at=past,
+        )
+        assert tmp_store.add(dismissed) is True
+        assert tmp_store.add(unhandled) is True
+        assert tmp_store.dismiss("sug_dismissed") is True
+
+        pruned = tmp_store.prune_expired()
+        assert pruned == 1
+        assert tmp_store.get("sug_unhandled") is None
+        assert tmp_store.get("sug_dismissed") is not None
+
+        retry = Suggestion(
+            id="sug_retry",
+            blueprint_name="morning-brief",
+            slots={"hour": 8},
+        )
+        assert tmp_store.add(retry) is False
+
+    def test_dismissed_latch_allows_different_slots_or_blueprint(self, tmp_store):
+        s1 = Suggestion(id="sug_1", blueprint_name="morning-brief", slots={"hour": 8})
+        assert tmp_store.add(s1) is True
+        assert tmp_store.dismiss("sug_1") is True
+
+        diff_slot = Suggestion(id="sug_2", blueprint_name="morning-brief", slots={"hour": 9})
+        diff_bp = Suggestion(id="sug_3", blueprint_name="weekly-review", slots={"hour": 8})
+        assert tmp_store.add(diff_slot) is True
+        assert tmp_store.add(diff_bp) is True
+
+    def test_dismissed_latch_matches_tuple_and_list_slots_across_reload(self, tmp_store):
+        s1 = Suggestion(
+            id="sug_1",
+            blueprint_name="weekly-review",
+            slots={"weekdays": ("mon", "tue")},
+        )
+        assert tmp_store.add(s1) is True
+        assert tmp_store.dismiss("sug_1") is True
+
+        restarted = SuggestionStore(path=tmp_store._path)
+        s2 = Suggestion(
+            id="sug_2",
+            blueprint_name="weekly-review",
+            slots={"weekdays": ("mon", "tue")},
+        )
+        s3 = Suggestion(
+            id="sug_3",
+            blueprint_name="weekly-review",
+            slots={"weekdays": ["mon", "tue"]},
+        )
+        assert restarted.add(s2) is False
+        assert restarted.add(s3) is False
+
+    def test_cross_instance_dismissal_reflected_in_list_pending_and_get(self, tmp_path):
+        path = str(tmp_path / "suggestions.json")
+        store1 = SuggestionStore(path=path)
+        store2 = SuggestionStore(path=path)
+
+        assert store1.add(Suggestion(id="sug_1", blueprint_name="morning-brief", slots={"hour": 8})) is True
+        assert store2.dismiss("sug_1") is True
+
+        assert store1.list_pending() == []
+        assert store1.get("sug_1").dismissed is True
+        assert store1.add(Suggestion(id="sug_2", blueprint_name="morning-brief", slots={"hour": 8})) is False
