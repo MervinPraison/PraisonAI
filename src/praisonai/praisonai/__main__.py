@@ -448,7 +448,7 @@ def _count_prompt_files(argv, value_opts):
     return sum(name in ("--file", "-f") for name in _flag_names(argv, value_opts))
 
 
-def _prompt_needs_legacy(argv, value_opts, *, explicit_prompt=False):
+def _prompt_needs_legacy(argv, value_opts, *, explicit_prompt_options=None):
     """Keep legacy prompt options whose meaning would change under modern run.
 
     Legacy handled explicit ``-p`` prompts and prompts with ``--file``, so the
@@ -464,23 +464,46 @@ def _prompt_needs_legacy(argv, value_opts, *, explicit_prompt=False):
       - ``-t=x``: Click reads the value as ``=x`` unless explicit prompt routing
         normalizes it.
 
-    Not when legacy would lose something: a second file, or an option it does not
-    know (``--dry-run``). There ``run`` refuses an ``--output`` it does not have.
-    A YAML file alone goes to ``run`` too, which refuses it.
+    For an explicit prompt, let legacy diagnose invalid ``--output`` values.
+    Legacy editor mode can coexist with global output flags. Reject modern
+    behavior options with editor mode before legacy can ignore those options.
+    Other compatibility cases keep modern routing when legacy would lose a
+    second file or an option it does not know.
 
     A test compares the options of both parsers, so a new common one is noticed.
     """
-    if (
-        _count_prompt_files(argv, value_opts) > 1
-        or not _COMMON_OPTS.issuperset(_flag_names(argv, value_opts))
-    ):
-        return False
     options = []
     for arg, name, kind in _iter_argv_tokens(argv, value_opts):
         if kind == "flag":
             options.append([name, arg.partition("=")[2], arg])
         elif kind == "value":
             options[-1][1] = arg
+    explicit_prompt = explicit_prompt_options is not None
+    flag_names = {name for name, _value, _arg in options}
+    if explicit_prompt:
+        legacy_output_values = {
+            value
+            for name, value, _arg in options
+            if name == "--output" and value not in _RUN_OUTPUT_MODES
+        }
+        if legacy_output_values:
+            if legacy_output_values == {"editor"}:
+                behavioral_flags = sorted(
+                    (flag_names & explicit_prompt_options)
+                    - _COMMON_OPTS - {"--json", "--output-format"}
+                )
+                if behavioral_flags:
+                    print(
+                        f"Error: --output editor cannot be combined with {', '.join(behavioral_flags)}.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
+            return True
+    if (
+        sum(name in ("--file", "-f") for name, _value, _arg in options) > 1
+        or not _COMMON_OPTS.issuperset(flag_names)
+    ):
+        return False
     if not explicit_prompt and _find_first_command(argv, value_opts) is None and any(
         name in ("--file", "-f") and value.lower().endswith((".yaml", ".yml"))
         for name, value, _arg in options
@@ -552,6 +575,8 @@ def _explicit_prompt_supports_run(rest_argv):
     if dispatch_opts is None:
         return False
     supported, value_opts = dispatch_opts
+    if _prompt_needs_legacy(rest_argv, value_opts, explicit_prompt_options=supported):
+        return False
     colliding = _LEGACY_COLLIDING_SHORT_OPTS
     if "--file" in supported:
         colliding = colliding - {"-f"}
@@ -564,9 +589,7 @@ def _explicit_prompt_supports_run(rest_argv):
             if name in colliding or name not in supported:
                 return False
             needs_legacy_value = name in _COMMON_OPTS and name in value_opts and "=" not in arg
-    return not needs_legacy_value and not _prompt_needs_legacy(
-        rest_argv, value_opts, explicit_prompt=True
-    )
+    return not needs_legacy_value
 
 
 def _build_explicit_prompt_run_argv(prompt_text, rest_argv, value_opts):
@@ -908,6 +931,7 @@ def main():
     #    used) when there are no dash-prefixed tokens or when introspection
     #    fails, so the fast/flagless path stays light and mis-routing is avoided.
     value_opts = None
+    dispatch_opts = None
     if any(arg.startswith("-") for arg in argv):
         dispatch_opts = _get_dispatch_option_names()
         if dispatch_opts is not None:
@@ -953,6 +977,10 @@ def main():
         if kind == "pos":
             break
         if name in _LEGACY_PROMPT_OPTS:
+            if dispatch_opts is not None:
+                # Legacy-only value options can prevent prompt extraction.
+                # Check for editor mode conflicts on this route too.
+                _prompt_needs_legacy(argv, value_opts, explicit_prompt_options=dispatch_opts[0])
             _run_legacy(argv)
             return
 

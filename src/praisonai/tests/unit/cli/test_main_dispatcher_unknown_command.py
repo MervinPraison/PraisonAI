@@ -198,6 +198,67 @@ class TestDispatcherRouting(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(self.route(argv), ("legacy", argv))
 
+    def test_explicit_prompt_rejects_invalid_output_with_global_flags(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        from praisonai.cli.legacy.dispatch.argparse_builder import build_argument_parser
+
+        for argv in (
+            ["-p", "hi", "--output", "typo", "--json"],
+            ["-p", "hi", "--output=typo", "--output-format", "json"],
+        ):
+            with self.subTest(argv=argv):
+                sys.argv = ["praisonai", *argv]
+                stderr = StringIO()
+                with redirect_stderr(stderr), mock.patch.object(dispatcher, "_run_typer") as typer, \
+                     mock.patch.object(dispatcher, "_run_legacy", side_effect=lambda _: build_argument_parser(False)):
+                    with self.assertRaises(SystemExit) as exit_info:
+                        dispatcher.main()
+                self.assertEqual(exit_info.exception.code, 2)
+                self.assertIn("argument --output: invalid choice: 'typo'", stderr.getvalue())
+                typer.assert_not_called()
+
+    def test_explicit_prompt_output_modes_with_global_flags(self):
+        for args in (
+            ["--output", "editor", "--json"],
+            ["--output=editor", "--output-format=json"],
+        ):
+            argv = ["-p", "hi", *args]
+            with self.subTest(argv=argv):
+                self.assertEqual(self.route(argv), ("legacy", argv))
+
+        for args, forwarded in (
+            (["--output", "jsonl", "--json"], ["--json", "run", "hi", "--output", "jsonl"]),
+            (["--output=actions", "--output-format", "json"],
+             ["--output-format", "json", "run", "hi", "--output=actions"]),
+        ):
+            argv = ["-p", "hi", *args]
+            with self.subTest(argv=argv):
+                self.assertEqual(self.route(argv), ("typer", forwarded))
+
+    def test_editor_output_rejects_a_modern_run_option_before_dispatch(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        for options, incompatible in (
+            (["--dry-run"], "--dry-run"),
+            (["--explain", "--llm=model-name"], "--explain"),
+            (["--explain", "--llm", "model-name"], "--explain"),
+        ):
+            argv = ["-p", "hi", "--output", "editor", *options]
+            with self.subTest(argv=argv):
+                sys.argv = ["praisonai", *argv]
+                stderr = StringIO()
+                with redirect_stderr(stderr), mock.patch.object(dispatcher, "_run_typer") as typer, \
+                     mock.patch.object(dispatcher, "_run_legacy") as legacy:
+                    with self.assertRaises(SystemExit) as exit_info:
+                        dispatcher.main()
+                self.assertEqual(exit_info.exception.code, 2)
+                self.assertIn(f"--output editor cannot be combined with {incompatible}", stderr.getvalue())
+                typer.assert_not_called()
+                legacy.assert_not_called()
+
     def test_explicit_prompt_keeps_legacy_compatible_variants(self):
         for args in (
             ["--resume", "chat-session"],
