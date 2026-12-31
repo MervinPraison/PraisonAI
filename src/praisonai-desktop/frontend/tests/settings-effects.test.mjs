@@ -44,9 +44,10 @@ function sseReader(frames) {
 
 async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMotion = false,
                                 failSettingsWrite = false, connectClients, connectors = [],
-                                failToggle = false } = {}) {
+                                failToggle = false, updatePost = null } = {}) {
   const calls = [];
   const bodies = [];
+  const invoked = [];
   const settings = {
     model: 'gpt-6-luna', theme: 'system', temperature: 0.7,
     approval_mode: 'ask', approval_timeout: 300, ...cfg,
@@ -56,6 +57,9 @@ async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMo
     calls.push(`${opts.method || 'GET'} ${path}`);
     if (opts.body) { try { bodies.push(JSON.parse(opts.body)); } catch {} }
     const u = String(url);
+    if (path === '/update' && opts.method === 'POST' && updatePost) {
+      return typeof updatePost === 'function' ? updatePost(opts) : updatePost;
+    }
     // Simulate the engine rejecting a settings write -- the very case the UI
     // itself warns about across a base_url/api_key change that restarts it.
     if (failSettingsWrite && (opts.method || 'GET') === 'POST' && u.includes('/settings')) {
@@ -89,7 +93,10 @@ async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMo
   const dom = new JSDOM(HTML, {
     runScripts: 'dangerously', resources: 'usable', url: ORIGIN + '/',
     beforeParse(w) {
-      w.__TAURI__ = { core: { invoke: async () => ({ state: 'ready', port: PORT, python: '/py' }) } };
+      w.__TAURI__ = { core: { invoke: async (cmd) => {
+        invoked.push(cmd);
+        return { state: 'ready', port: PORT, python: '/py' };
+      } } };
       w.fetch = fetchStub;
       w.requestAnimationFrame = (cb) => setTimeout(cb, 0);
       w.navigator.clipboard = { writeText: async () => {} };
@@ -109,7 +116,7 @@ async function boot(cfg = {}, { confirmAnswer = true, sse = [], prefersReducedMo
   });
   const { window } = dom;
   await pageReady(window, composerReady);
-  return { window, doc: window.document, calls, bodies, confirms: () => confirms };
+  return { window, doc: window.document, calls, bodies, invoked, confirms: () => confirms };
 }
 
 const click = (el) =>
@@ -500,4 +507,100 @@ test('the approval timeout stays visible in "Never ask": connector tools still a
   t.after(() => b.window.close());
   await openSettings(b, 'Safety');
   assert.match(b.doc.getElementById('setbody').textContent, /Approval timeout/);
+});
+
+// --- engine package update ---------------------------------------------------
+
+test('Update engine button calls POST /update, shows progress, and restarts on confirm', async (t) => {
+  let resolveUpdate;
+  const pending = new Promise((r) => { resolveUpdate = r; });
+  const b = await boot({ check_updates: true }, {
+    updatePost: () => pending.then(() => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        installer: 'uv',
+        current: '1.10.0',
+        updated_version: '1.12.0',
+        changed: true,
+        restart_required: true,
+        message: 'Engine packages updated (praisonaiagents 1.12.0). Restart the engine to load the new version.',
+      }),
+      text: async () => '',
+    })),
+  });
+  t.after(() => b.window.close());
+
+  assert.ok(b.doc.getElementById('updbar'), 'update banner should appear initially');
+  await openSettings(b, 'About');
+  const row = b.doc.getElementById('setting-engine_update');
+  assert.ok(row, 'Update engine row missing in About section');
+  const btn = row.querySelector('button');
+  assert.equal(btn.textContent, 'Update');
+
+  click(btn);
+  await until(() => btn.disabled);
+  assert.equal(btn.textContent, 'Updating…');
+
+  resolveUpdate();
+  await until(() => b.doc.querySelector('.confirm-back'));
+  assert.ok(b.calls.includes('POST /update'), 'POST /update was never called');
+  assert.equal(b.window.__PRAISONAI_AGENTS_VERSION__, '1.12.0');
+  assert.equal(b.doc.getElementById('updbar'), null, 'stale update banner was not cleared');
+
+  await answerConfirm(b, true);
+  await until(() => b.invoked.includes('restart_engine'));
+  assert.ok(b.invoked.includes('restart_engine'), 'engine restart was not invoked');
+});
+
+test('Update engine surfaces 409/500 errors inline and re-enables the button', async (t) => {
+  const b = await boot({}, {
+    updatePost: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({
+        ok: false,
+        error: 'An engine package update is already in progress.',
+      }),
+      text: async () => '',
+    }),
+  });
+  t.after(() => b.window.close());
+
+  await openSettings(b, 'About');
+  const row = b.doc.getElementById('setting-engine_update');
+  const btn = row.querySelector('button');
+  click(btn);
+  await until(() => row.querySelector('.warn').textContent.includes('already in progress'));
+  assert.equal(btn.disabled, false, 'button stayed disabled after failure');
+  assert.equal(btn.textContent, 'Update');
+  assert.equal(b.invoked.includes('restart_engine'), false, 'must not restart on failure');
+});
+
+test('Update engine skips restart prompt when already up to date', async (t) => {
+  const b = await boot({}, {
+    updatePost: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        installer: 'pip',
+        current: '1.12.0',
+        updated_version: '1.12.0',
+        changed: false,
+        restart_required: false,
+        message: 'Engine packages are already up to date (praisonaiagents 1.12.0).',
+      }),
+      text: async () => '',
+    }),
+  });
+  t.after(() => b.window.close());
+
+  await openSettings(b, 'About');
+  const row = b.doc.getElementById('setting-engine_update');
+  click(row.querySelector('button'));
+  await until(() => b.doc.getElementById('toast')?.textContent.includes('already up to date'));
+  assert.equal(b.doc.querySelector('.confirm-back'), null, 'prompted to restart when nothing changed');
+  assert.equal(b.invoked.includes('restart_engine'), false);
 });

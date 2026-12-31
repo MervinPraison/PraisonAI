@@ -2317,6 +2317,279 @@ def check_for_update(timeout: float = 4.0) -> dict:
                         if newer else "You are on the latest version.")}
 
 
+# Canonical allowlist of PraisonAI desktop engine packages that POST /update is
+# permitted to upgrade. Mirrors ENGINE_PACKAGES in src-tauri/src/provision.rs
+# and engine/floors.json. Request data can never introduce arbitrary packages,
+# pip flags, URLs, VCS refs, or local paths.
+DEFAULT_UPDATE_PACKAGES = (
+    "praisonaiagents",
+    "praisonai",
+    "pillow",
+    "google-auth",
+)
+ALLOWED_UPDATE_PACKAGES = frozenset(DEFAULT_UPDATE_PACKAGES)
+_CANONICAL_UPDATE_PACKAGES = {pkg: pkg for pkg in DEFAULT_UPDATE_PACKAGES}
+_VERSION_FLOOR_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}$")
+_UPDATE_TIMEOUT_SECS = 300
+_UPDATE_OUTPUT_LIMIT = 4000
+_update_lock = threading.Lock()
+
+
+class UpdateConflictError(RuntimeError):
+    """Raised when an engine package update is already running."""
+
+
+def _resolve_update_packages(requested=None) -> list:
+    """Validate package names strictly against ALLOWED_UPDATE_PACKAGES.
+
+    Returns canonical hardcoded package names so request input never flows into
+    subprocess arguments.
+    """
+    if requested is None:
+        return list(DEFAULT_UPDATE_PACKAGES)
+    if not isinstance(requested, list) or not requested:
+        raise ValueError(
+            "packages must be a non-empty list of allowed engine package names"
+        )
+    seen = set()
+    resolved = []
+    for raw in requested:
+        if not isinstance(raw, str) or raw != raw.strip():
+            raise ValueError(f"disallowed engine package: {raw!r}")
+        canonical = _CANONICAL_UPDATE_PACKAGES.get(raw.lower())
+        if canonical is None:
+            raise ValueError(f"disallowed engine package: {raw!r}")
+        if canonical not in seen:
+            seen.add(canonical)
+            resolved.append(canonical)
+    return resolved
+
+
+def _package_upgrade_specs(packages: list) -> list:
+    """Attach validated minimum floors from engine/floors.json when available."""
+    floors = {}
+    try:
+        from client import load_required_floors
+        floors = load_required_floors() or {}
+    except Exception:  # noqa: BLE001
+        floors = {}
+    specs = []
+    for pkg in packages:
+        canonical = _CANONICAL_UPDATE_PACKAGES.get(pkg)
+        if canonical is None:
+            raise ValueError(f"disallowed engine package: {pkg!r}")
+        floor = str(floors.get(canonical) or "").strip()
+        if _VERSION_FLOOR_RE.fullmatch(floor):
+            specs.append(f"{canonical}>={floor}")
+        else:
+            specs.append(canonical)
+    return specs
+
+
+def _find_uv_executable() -> "str | None":
+    """Locate a trusted uv binary (managed data_dir, standard dirs, or PATH)."""
+    import shutil
+
+    is_win = sys.platform.startswith("win")
+    exe = "uv.exe" if is_win else "uv"
+    bin_dir = "Scripts" if is_win else "bin"
+    candidates = [
+        DATA_DIR / bin_dir / exe,
+        pathlib.Path.home() / ".local" / "bin" / exe,
+    ]
+    if is_win:
+        candidates.extend([
+            pathlib.Path.home() / "AppData" / "Local" / "uv" / "bin" / exe,
+            pathlib.Path.home() / "AppData" / "Roaming" / "uv" / "bin" / exe,
+        ])
+    elif sys.platform == "darwin":
+        candidates.extend([
+            pathlib.Path("/opt/homebrew/bin/uv"),
+            pathlib.Path("/usr/local/bin/uv"),
+        ])
+    else:
+        candidates.extend([
+            pathlib.Path("/usr/local/bin/uv"),
+            pathlib.Path("/usr/bin/uv"),
+        ])
+    for cand in candidates:
+        if cand.is_absolute() and cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    found = shutil.which("uv")
+    if found:
+        p = pathlib.Path(found)
+        if p.is_absolute() and p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+def _build_update_command(
+    specs: list,
+    *,
+    python_exe: "str | None" = None,
+    uv_path: "str | None" = None,
+) -> tuple:
+    """Build list-argv command, env, and installer label for package upgrade."""
+    py = python_exe or sys.executable
+    env = dict(os.environ)
+    if uv_path:
+        env["UV_NATIVE_TLS"] = "true"
+        env["UV_CACHE_DIR"] = str(DATA_DIR / "uv-cache")
+        return (
+            [uv_path, "pip", "install", "--upgrade", "--python", py, *specs],
+            env,
+            "uv",
+        )
+    return (
+        [py, "-m", "pip", "install", "--upgrade", "--disable-pip-version-check", *specs],
+        env,
+        "pip",
+    )
+
+
+def _scrub_update_output(text: str) -> str:
+    """Bound and scrub installer output before returning it to the UI."""
+    if not text:
+        return ""
+    out = text.strip()
+    if len(out) > _UPDATE_OUTPUT_LIMIT:
+        out = out[-_UPDATE_OUTPUT_LIMIT:]
+    try:
+        from client import scrub_text
+        return scrub_text(out)
+    except Exception:  # noqa: BLE001
+        return out
+
+
+def update_engine_packages(
+    packages=None,
+    *,
+    timeout: float = _UPDATE_TIMEOUT_SECS,
+) -> dict:
+    """Upgrade installed PraisonAI engine packages in the current Python environment.
+
+    Strictly validates requested packages against `ALLOWED_UPDATE_PACKAGES`,
+    serializes concurrent runs with `_update_lock`, invokes uv or pip via
+    list argv (`shell=False`), and returns structured before/after versions.
+    """
+    resolved = _resolve_update_packages(packages)
+    specs = _package_upgrade_specs(resolved)
+
+    if not _update_lock.acquire(blocking=False):
+        raise UpdateConflictError("An engine package update is already in progress.")
+
+    try:
+        before = {pkg: _installed_version(pkg) for pkg in resolved}
+        uv_path = _find_uv_executable()
+        argv, env, installer = _build_update_command(specs, uv_path=uv_path)
+        log(f"engine update starting ({installer}): {', '.join(resolved)}")
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                shell=False,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_parts = []
+            for stream in (exc.stdout, exc.stderr):
+                if isinstance(stream, bytes):
+                    out_parts.append(stream.decode("utf-8", errors="replace"))
+                elif stream:
+                    out_parts.append(str(stream))
+            log(f"engine update timed out after {int(timeout)}s")
+            current_ver = before.get("praisonaiagents", _installed_version())
+            return {
+                "ok": False,
+                "installer": installer,
+                "packages": resolved,
+                "before": before,
+                "after": before,
+                "current": current_ver,
+                "updated_version": current_ver,
+                "changed": False,
+                "restart_required": False,
+                "output": _scrub_update_output("\n".join(out_parts)),
+                "error": f"Engine package update timed out after {int(timeout)}s.",
+                "_status": 504,
+            }
+        except OSError as exc:
+            log(f"engine update failed to launch {installer}: {exc}")
+            current_ver = before.get("praisonaiagents", _installed_version())
+            return {
+                "ok": False,
+                "installer": installer,
+                "packages": resolved,
+                "before": before,
+                "after": before,
+                "current": current_ver,
+                "updated_version": current_ver,
+                "changed": False,
+                "restart_required": False,
+                "output": "",
+                "error": f"Could not launch {installer}: {exc}",
+                "_status": 500,
+            }
+
+        combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+        output = _scrub_update_output(combined)
+
+        if proc.returncode != 0:
+            last_line = next(
+                (line.strip() for line in reversed(output.splitlines()) if line.strip()),
+                f"exit code {proc.returncode}",
+            )
+            log(f"engine update failed ({installer}, exit {proc.returncode}): {last_line}")
+            current_ver = before.get("praisonaiagents", _installed_version())
+            return {
+                "ok": False,
+                "installer": installer,
+                "packages": resolved,
+                "returncode": proc.returncode,
+                "before": before,
+                "after": before,
+                "current": current_ver,
+                "updated_version": current_ver,
+                "changed": False,
+                "restart_required": False,
+                "output": output,
+                "error": f"Engine package update failed (exit {proc.returncode}): {last_line}",
+                "_status": 500,
+            }
+
+        import importlib
+        importlib.invalidate_caches()
+        after = {pkg: _installed_version(pkg) for pkg in resolved}
+        changed = any(after[p] != before[p] for p in resolved)
+        current_ver = before.get("praisonaiagents", _installed_version())
+        updated_ver = after.get("praisonaiagents", _installed_version())
+        if changed:
+            msg = (
+                f"Engine packages updated (praisonaiagents {updated_ver}). "
+                "Restart the engine to load the new version."
+            )
+        else:
+            msg = f"Engine packages are already up to date (praisonaiagents {updated_ver})."
+        log(f"engine update complete ({installer}): changed={changed} agents={updated_ver}")
+        return {
+            "ok": True,
+            "installer": installer,
+            "packages": resolved,
+            "before": before,
+            "after": after,
+            "current": current_ver,
+            "updated_version": updated_ver,
+            "changed": changed,
+            "restart_required": changed,
+            "output": output,
+            "message": msg,
+        }
+    finally:
+        _update_lock.release()
+
+
 LAUNCH_AGENT = pathlib.Path(
     "~/Library/LaunchAgents/ai.praison.desktop.plist").expanduser()
 
@@ -4496,6 +4769,31 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # Redacted: this is the reply that carried the key in cleartext.
             self._json(redacted(saved))
+            return
+
+        if route == "/update":
+            raw = self._drain()
+            if raw.strip():
+                try:
+                    payload = json.loads(raw)
+                except (ValueError, TypeError):
+                    self._json({"ok": False, "error": "invalid JSON body"}, 400)
+                    return
+                if not isinstance(payload, dict):
+                    self._json({"ok": False, "error": "JSON object body required"}, 400)
+                    return
+            else:
+                payload = {}
+            try:
+                result = update_engine_packages(payload.get("packages"))
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)}, 400)
+                return
+            except UpdateConflictError as exc:
+                self._json({"ok": False, "error": str(exc)}, 409)
+                return
+            status_code = int(result.pop("_status", 200))
+            self._json(result, status_code)
             return
 
         if route == "/mcp":
