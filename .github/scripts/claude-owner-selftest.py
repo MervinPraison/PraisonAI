@@ -99,9 +99,9 @@ data = {"args": args, "cwd": str(Path.cwd()), "prompt": sys.stdin.read()}
 Path(os.environ["CLAUDE_LOG"]).write_text(json.dumps(data))
 assert "GH_TOKEN" not in os.environ
 assert "--restricted" in args and "--strict-mcp-config" in args
-assert args[args.index("--model") + 1] == "claude-opus-5-6"
+assert args[args.index("--model") + 1] == "claude-sonnet-5-6"
 assert args[args.index("--effort") + 1] == "high"
-assert os.environ["CLAUDE_CODE_SUBAGENT_MODEL"] == "claude-opus-5-6"
+assert os.environ["CLAUDE_CODE_SUBAGENT_MODEL"] == "claude-sonnet-5-6"
 assert os.environ["CLAUDE_CODE_SUBAGENT_MODEL_FORCE"] == os.environ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
 assert os.environ["CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"] == "1"
 assert os.environ["CLAUDE_CODE_DISABLE_FILE_MENTIONS"] == "1"
@@ -135,7 +135,7 @@ if os.environ.get("CLAUDE_STOPPED"):
 print(json.dumps({
     "type": "result", "result": answer.getvalue().rstrip("\n"), "duration_ms": 125000,
     "total_cost_usd": os.environ.get("CLAUDE_COST") or 1.239,
-    "modelUsage": {"claude-opus-5-6": usage}, "subagent_stats": {"spawned": 12},
+    "modelUsage": {"claude-sonnet-5-6": usage}, "subagent_stats": {"spawned": 12},
 }))
 raise SystemExit(int(os.environ.get("CLAUDE_EXIT", "0")))
 """
@@ -744,7 +744,7 @@ class PickOAuthTokenTest(unittest.TestCase):
             program.write_text(
                 f"#!{sys.executable}\nimport os, sys\n"
                 f"code, text = {self.REPLIES!r}[os.environ['CLAUDE_CODE_OAUTH_TOKEN'].split('-')[0]]\n"
-                "assert sys.argv[sys.argv.index('--model') + 1] == 'claude-opus-5-6'\n"
+                "assert sys.argv[sys.argv.index('--model') + 1] == 'claude-sonnet-5-6'\n"
                 "assert os.environ['CLAUDE_CODE_MAX_RETRIES'] == '5'\n"
                 "print(text)\nraise SystemExit(code)\n"
             )
