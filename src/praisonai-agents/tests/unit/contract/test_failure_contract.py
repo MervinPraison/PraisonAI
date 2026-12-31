@@ -170,7 +170,9 @@ def _agent(route, url, monkeypatch, fallbacks, **kwargs):
         kwargs.update(base_url=url, api_key="sk-local-fake")
     elif route == "native_responses":
         # The client uses /responses only when it knows of no base URL. Hide it there;
-        # the openai SDK still reads OPENAI_BASE_URL, so the requests stay local.
+        # the openai SDK still reads OPENAI_BASE_URL, so the requests stay local. The fast path
+        # (PRAISONAI_NATIVE=1) does not read it, so give it the stub as its default address.
+        monkeypatch.setattr("praisonaiagents.llm._fast_client._DEFAULT_BASE_URL", url)
         monkeypatch.setattr("praisonaiagents.llm.openai_client._env_base_url", lambda: None)
         # The shared client is cached by that hidden URL: drop the one for an earlier stub.
         monkeypatch.setattr("praisonaiagents.llm.openai_client._global_client", None)
@@ -352,7 +354,10 @@ def test_achat_that_streams_reports_a_broken_stream(server, monkeypatch, fault, 
 
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 @pytest.mark.parametrize("status", ["cancelled", "in_progress", "queued"])
-def test_unfinished_responses_result_is_a_failure(server, monkeypatch, mode, status):
+@pytest.mark.parametrize("native", ["0", "1"])
+def test_unfinished_responses_result_is_a_failure(server, monkeypatch, mode, status, native):
+    monkeypatch.setenv("PRAISONAI_NATIVE", native)
+
     def unfinished(body):
         return json.dumps(dict(json.loads(body), status=status, output=[]))
 

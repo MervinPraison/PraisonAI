@@ -106,6 +106,23 @@ def _build_agent_llm_spec(
     return spec
 
 
+def _served_by_builtin_client(raw_llm_spec: Any, model: Any, requested_max_tokens: Any) -> bool:
+    """True for a bare OpenAI model name with no other setting.
+
+    Agent serves such a name with its own OpenAI client, as in Python. A dict
+    always goes to LiteLLM, which takes seconds to import, so it is only for
+    agents that need it. A name of another vendor (``claude-...``) has no slash
+    either; LiteLLM finds its provider.
+    """
+    if requested_max_tokens is not None or not isinstance(model, str) or "/" in model:
+        return False
+    if isinstance(raw_llm_spec, dict) and set(raw_llm_spec) - {"model"}:
+        return False
+    from praisonaiagents.llm.model_providers import resolve_provider
+
+    return resolve_provider(model) == "openai"
+
+
 def _requested_output_budget(
     details: Dict[str, Any], cli_config: Optional[Dict[str, Any]] = None
 ) -> Any:
@@ -687,9 +704,6 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
             # ``llm.max_tokens``) and resolve an omitted value from that
             # agent's model ceiling.
             requested_max_tokens = _requested_output_budget(details, cli_config)
-            resolved_max_tokens = _resolve_output_budget(
-                agent_model, requested_max_tokens
-            )
             
             # Resolve per-agent runtime configuration
             agent_runtime = self._resolve_agent_runtime(details, config)
@@ -699,13 +713,17 @@ class PraisonAIAdapter(BaseFrameworkAdapter):
                 details, config, chosen_by_user=bool(cli_approval(cli_config or {}))
             )
             
-            # Preserve the complete YAML LLM mapping (endpoint, credentials,
-            # sampling, retries, and provider-specific options) while adding
-            # the resolved model/budget fields. Rebuilding from only ``model``
-            # silently discarded those settings.
-            agent_llm = _build_agent_llm_spec(
-                details.get('llm'), agent_model, resolved_max_tokens
-            )
+            if _served_by_builtin_client(details.get('llm'), agent_model, requested_max_tokens):
+                agent_llm = agent_model
+            else:
+                # Preserve the complete YAML LLM mapping (endpoint, credentials,
+                # sampling, retries, and provider-specific options) while adding
+                # the resolved model/budget fields. Rebuilding from only ``model``
+                # silently discarded those settings.
+                agent_llm = _build_agent_llm_spec(
+                    details.get('llm'), agent_model,
+                    _resolve_output_budget(agent_model, requested_max_tokens),
+                )
 
             # Create basic agent (pass both tools and toolsets)
             agent_kwargs = {

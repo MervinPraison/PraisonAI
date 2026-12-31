@@ -4,7 +4,7 @@ Email Bot implementation for PraisonAI.
 Provides an email bot runtime with IMAP polling and SMTP sending,
 command handling, and agent integration.
 
-Requires: pip install praisonai[email]
+Requires: pip install praisonai-bot
 """
 
 from __future__ import annotations

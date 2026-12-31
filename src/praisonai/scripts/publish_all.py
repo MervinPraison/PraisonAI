@@ -23,6 +23,7 @@ Requires: uv, git, UV_PUBLISH_TOKEN (or PYPI_TOKEN), clean working tree (or --fo
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from pathlib import Path
 
@@ -37,7 +38,7 @@ import bump_and_release as bump  # noqa: E402
 
 def _wait(package: str, version: str, max_wait: int, interval: int = 30) -> None:
     if not bump.wait_for_pypi_version(package, version, max_wait=max_wait, interval=interval):
-        raise SystemExit(f"Timeout waiting for {package}=={version} on PyPI")
+        raise RuntimeError(f"Timeout waiting for {package}=={version} on PyPI")
 
 
 def _plan_versions(
@@ -160,6 +161,57 @@ def _validate_kwargs(planned: dict[str, str], skip: dict[str, bool]) -> dict:
     }
 
 
+def _publish(
+    planned: dict[str, str],
+    current: dict[str, str],
+    skip: dict[str, bool],
+    args: argparse.Namespace,
+) -> None:
+    """Publish the selected packages in dependency order; raise RuntimeError at the first failure."""
+    root = lib.project_root()
+
+    # --- 1. praisonaiagents (core), then the small packages that depend on it ---
+    for key in ("agents", *lib.VERSION_FILES):
+        if skip[key]:
+            continue
+        pkg, ver = lib.PYPI_NAMES[key], planned[key]
+        already = lib.pypi_has_version(pkg, ver)
+        if already:
+            print(f"⏭️  {pkg}=={ver} already on PyPI")
+        else:
+            print(f"\n📦 Publishing {pkg} {ver}")
+            if key == "agents":
+                lib.bump_agents_files(ver)
+            else:
+                lib.raise_core_minimum(planned["agents"], (key,))
+                lib.bump_small_package_files(key, ver)
+            lib.publish_package(root / "src" / f"praisonai-{key}")
+        if not args.no_git:  # also after an earlier run that published but did not commit
+            files = (lib.small_package_release_files(key) if key != "agents"
+                     else [lib.CORE_PYPROJECT, "src/praisonai-agents/uv.lock"])
+            lib.git_commit_files(f"Bump {pkg} to {ver}", files, root)
+        if not already:  # after the commit: a wait that times out must not leave the files behind
+            _wait(pkg, ver, args.max_wait)
+
+    # --- 2. praisonai wrapper ---
+    if skip["wrapper"]:
+        return
+    pkg, ver = lib.PYPI_NAMES["wrapper"], planned["wrapper"]
+    if lib.pypi_has_version(pkg, ver):
+        print(f"⏭️  {pkg}=={ver} already on PyPI")
+        return
+    print(f"\n📦 Publishing {pkg} (wrapper) {ver}")
+    for key in ("agents", *lib.VERSION_FILES):
+        if not skip[key]:
+            _wait(lib.PYPI_NAMES[key], planned[key], args.max_wait)
+    bump.bump_version(ver, **_wrapper_bump_kwargs(planned, current, skip))
+    if not bump.validate_dependencies(max_retries=3, use_frozen=True, **_validate_kwargs(planned, skip)):
+        raise RuntimeError("The wrapper's dependencies could not be resolved")
+    if not args.no_git:
+        bump.release(ver, use_frozen_lock=True, no_add_all=True)
+    lib.publish_package(lib.wrapper_dir())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Publish PraisonAI monorepo packages to PyPI in dependency order",
@@ -258,208 +310,14 @@ def main() -> None:
         print("❌ Working directory has uncommitted changes. Commit/stash or use --force.")
         sys.exit(1)
 
-    def wait_published(key: str) -> None:
-        if not skip[key]:
-            _wait(lib.PYPI_NAMES[key], planned[key], args.max_wait)
-
-    # --- 1. praisonaiagents (core) ---
-    if not skip["agents"]:
-        pkg = lib.PYPI_NAMES["agents"]
-        ver = planned["agents"]
-        if lib.pypi_has_version(pkg, ver):
-            print(f"⏭️  {pkg}=={ver} already on PyPI")
-        else:
-            print(f"\n📦 Publishing {pkg} {ver}")
-            lib.bump_agents_files(ver)
-            lib.publish_package(lib.agents_dir())
-            _wait(pkg, ver, args.max_wait)
-            if not args.no_git:
-                lib.git_commit_files(
-                    f"Bump praisonaiagents to {ver}",
-                    ["src/praisonai-agents/pyproject.toml", "src/praisonai-agents/uv.lock"],
-                    root,
-                )
-
-    # --- 2. praisonai-code ---
-    if not skip["code"]:
-        pkg = lib.PYPI_NAMES["code"]
-        ver = planned["code"]
-        if lib.pypi_has_version(pkg, ver):
-            print(f"⏭️  {pkg}=={ver} already on PyPI")
-        else:
-            print(f"\n📦 Publishing {pkg} {ver}")
-            wait_published("agents")
-            lib.bump_code_files(ver)
-            lib.publish_package(lib.code_dir())
-            _wait(pkg, ver, args.max_wait)
-            if not args.no_git:
-                lib.git_commit_files(
-                    f"Bump praisonai-code to {ver}",
-                    [
-                        "src/praisonai-code/pyproject.toml",
-                        "src/praisonai-code/praisonai_code/__init__.py",
-                        "src/praisonai-code/uv.lock",
-                    ],
-                    root,
-                )
-
-    # --- 3. praisonai-bot ---
-    if not skip["bot"]:
-        pkg = lib.PYPI_NAMES["bot"]
-        ver = planned["bot"]
-        if lib.pypi_has_version(pkg, ver):
-            print(f"⏭️  {pkg}=={ver} already on PyPI")
-        else:
-            print(f"\n📦 Publishing {pkg} {ver}")
-            wait_published("agents")
-            lib.bump_bot_files(ver)
-            lib.publish_package(lib.bot_dir())
-            _wait(pkg, ver, args.max_wait)
-            if not args.no_git:
-                lib.git_commit_files(
-                    f"Bump praisonai-bot to {ver}",
-                    [
-                        "src/praisonai-bot/pyproject.toml",
-                        "src/praisonai-bot/praisonai_bot/_version.py",
-                        "src/praisonai-bot/uv.lock",
-                    ],
-                    root,
-                )
-
-    # --- 4. praisonai-train ---
-    if not skip["train"]:
-        pkg = lib.PYPI_NAMES["train"]
-        ver = planned["train"]
-        if lib.pypi_has_version(pkg, ver):
-            print(f"⏭️  {pkg}=={ver} already on PyPI")
-        else:
-            print(f"\n📦 Publishing {pkg} {ver}")
-            wait_published("agents")
-            lib.bump_train_files(ver)
-            lib.publish_package(lib.train_dir())
-            _wait(pkg, ver, args.max_wait)
-            if not args.no_git:
-                lib.git_commit_files(
-                    f"Bump praisonai-train to {ver}",
-                    [
-                        "src/praisonai-train/pyproject.toml",
-                        "src/praisonai-train/praisonai_train/_version.py",
-                        "src/praisonai-train/uv.lock",
-                    ],
-                    root,
-                )
-
-    # --- 5. praisonai-browser ---
-    if not skip["browser"]:
-        pkg = lib.PYPI_NAMES["browser"]
-        ver = planned["browser"]
-        if lib.pypi_has_version(pkg, ver):
-            print(f"⏭️  {pkg}=={ver} already on PyPI")
-        else:
-            print(f"\n📦 Publishing {pkg} {ver}")
-            wait_published("agents")
-            lib.bump_browser_files(ver)
-            lib.publish_package(lib.browser_dir())
-            _wait(pkg, ver, args.max_wait)
-            if not args.no_git:
-                lib.git_commit_files(
-                    f"Bump praisonai-browser to {ver}",
-                    [
-                        "src/praisonai-browser/pyproject.toml",
-                        "src/praisonai-browser/praisonai_browser/_version.py",
-                    ],
-                    root,
-                )
-
-    # --- 6. praisonai-mcp ---
-    if not skip["mcp"]:
-        pkg = lib.PYPI_NAMES["mcp"]
-        ver = planned["mcp"]
-        if lib.pypi_has_version(pkg, ver):
-            print(f"⏭️  {pkg}=={ver} already on PyPI")
-        else:
-            print(f"\n📦 Publishing {pkg} {ver}")
-            wait_published("agents")
-            lib.bump_mcp_files(ver)
-            lib.publish_package(lib.mcp_dir())
-            _wait(pkg, ver, args.max_wait)
-            if not args.no_git:
-                lib.git_commit_files(
-                    f"Bump praisonai-mcp to {ver}",
-                    [
-                        "src/praisonai-mcp/pyproject.toml",
-                        "src/praisonai-mcp/uv.lock",
-                        "src/praisonai-mcp/praisonai_mcp/_version.py",
-                    ],
-                    root,
-                )
-
-    # --- 7. praisonai-sandbox ---
-    if not skip["sandbox"]:
-        pkg = lib.PYPI_NAMES["sandbox"]
-        ver = planned["sandbox"]
-        if lib.pypi_has_version(pkg, ver):
-            print(f"⏭️  {pkg}=={ver} already on PyPI")
-        else:
-            print(f"\n📦 Publishing {pkg} {ver}")
-            wait_published("agents")
-            lib.bump_sandbox_files(ver)
-            lib.publish_package(lib.sandbox_dir())
-            _wait(pkg, ver, args.max_wait)
-            if not args.no_git:
-                lib.git_commit_files(
-                    f"Bump praisonai-sandbox to {ver}",
-                    [
-                        "src/praisonai-sandbox/pyproject.toml",
-                        "src/praisonai-sandbox/uv.lock",
-                        "src/praisonai-sandbox/praisonai_sandbox/_version.py",
-                    ],
-                    root,
-                )
-
-    # --- 8. praisonai-deploy ---
-    if not skip["deploy"]:
-        pkg = lib.PYPI_NAMES["deploy"]
-        ver = planned["deploy"]
-        if lib.pypi_has_version(pkg, ver):
-            print(f"⏭️  {pkg}=={ver} already on PyPI")
-        else:
-            print(f"\n📦 Publishing {pkg} {ver}")
-            wait_published("agents")
-            lib.bump_deploy_files(ver)
-            lib.publish_package(lib.deploy_dir())
-            _wait(pkg, ver, args.max_wait)
-            if not args.no_git:
-                lib.git_commit_files(
-                    f"Bump praisonai-deploy to {ver}",
-                    [
-                        "src/praisonai-deploy/pyproject.toml",
-                        "src/praisonai-deploy/uv.lock",
-                        "src/praisonai-deploy/praisonai_deploy/_version.py",
-                    ],
-                    root,
-                )
-
-    # --- 9. praisonai wrapper ---
-    if not skip["wrapper"]:
-        pkg = lib.PYPI_NAMES["wrapper"]
-        ver = planned["wrapper"]
-        if lib.pypi_has_version(pkg, ver):
-            print(f"⏭️  {pkg}=={ver} already on PyPI")
-        else:
-            print(f"\n📦 Publishing {pkg} (wrapper) {ver}")
-            for key in ("agents", "code", "bot", "train", "browser", "mcp", "sandbox", "deploy"):
-                wait_published(key)
-
-            bump.bump_version(ver, **_wrapper_bump_kwargs(planned, current, skip))
-            if not bump.validate_dependencies(max_retries=3, use_frozen=True, **_validate_kwargs(planned, skip)):
-                sys.exit(1)
-
-            if args.no_git:
-                lib.publish_package(lib.wrapper_dir())
-            else:
-                bump.release(ver, use_frozen_lock=True, no_add_all=True)
-                lib.publish_package(lib.wrapper_dir())
+    try:
+        _publish(planned, current, skip, args)
+    except RuntimeError as error:
+        print(f"\n❌ {error}")
+        # Name the versions, or the next run would bump the finished packages again.
+        versions = [arg for k in lib.PACKAGE_KEYS if not skip[k] for arg in (f"--{k}-version", planned[k])]
+        print(f"When that is repaired, continue with:\n  {shlex.join(['python', *sys.argv, *versions])}")
+        sys.exit(1)
 
     print("\n✅ Monorepo publish complete.")
     for key in lib.PACKAGE_KEYS:

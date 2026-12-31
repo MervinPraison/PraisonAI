@@ -61,6 +61,7 @@ _SDK_ONLY_ENV = frozenset(("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 _HTTPX_ERRORS = {"connect": "ConnectError", "connect_timeout": "ConnectTimeout", "read_timeout": "ReadTimeout",
                  "write_timeout": "WriteTimeout", "pool_timeout": "PoolTimeout", "read": "ReadError",
                  "write": "WriteError", "protocol": "RemoteProtocolError"}
+_DEFAULT_BASE_URL = "https://api.openai.com/v1"  # as in the SDK, when no base URL is set
 _SDK_DEFAULT_MAX_RETRIES = 2
 _SDK_DEFAULT_TIMEOUT = (5.0, 600.0)  # openai's Timeout(600, connect=5), per phase
 
@@ -587,7 +588,7 @@ class _FastClientBase:
         timeout = _timeout_pair(body.pop("timeout") if "timeout" in body else options["timeout"])
         if not body.keys() <= endpoint.fields:
             raise _Ineligible("unknown kwarg")
-        api_key, base, max_retries = options["api_key"], options["base_url"] or "https://api.openai.com/v1", \
+        api_key, base, max_retries = options["api_key"], options["base_url"] or _DEFAULT_BASE_URL, \
             options["max_retries"]
         if not isinstance(api_key, str) or not isinstance(base, str) \
                 or not base.startswith(("http://", "https://")) or "?" in base or "#" in base:

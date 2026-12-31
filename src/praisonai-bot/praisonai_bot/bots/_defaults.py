@@ -124,7 +124,7 @@ def apply_bot_smart_defaults(agent: Any, config: Optional[Any] = None, session_k
                 agent._approval_backend = AutoApproveBackend()
                 logger.debug(f"Bot: auto_approve_tools enabled for agent '{getattr(agent, 'name', '?')}'")
             except ImportError:
-                logger.warning("AutoApproveBackend not available - install praisonaiagents[approval]")
+                logger.warning("AutoApproveBackend not available - upgrade praisonaiagents")
     
     # Wire BotConfig.autonomy → Agent autonomy (if not already enabled)
     autonomy_val = None

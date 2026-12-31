@@ -213,10 +213,13 @@ flow = [
     "a2a-sdk[http-server]>=1.0.0",
     "fastapi-pagination>=0.12.34",
 ]
-lite = [
-    # Minimal installation without TUI, litellm - just core agent functionality
-    # Use: pip install praisonai[lite] for lightweight deployments
-]
+# Already in the default installation; kept so that the name can be installed.
+tui = ["textual>=0.47.0"]
+# The tool collection that many examples and documentation pages install by this name.
+tools = ["praisonai-tools>=0.1.0"]
+# Adds nothing and leaves nothing out: an extra can only add packages. Kept so that
+# old commands work. A small installation for Python code is `pip install praisonaiagents`.
+lite = []
 all = [
     # Full installation — trimmed to what `praisonai onboard` + gateway + core
     # agent loops actually need out of the box. Heavy UI/science/telemetry

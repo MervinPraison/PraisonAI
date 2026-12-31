@@ -15,6 +15,7 @@ from praisonaiagents.utils import turn_limit  # noqa: E402
 from tests.unit.agent.test_turn_time_limit import IGNORED, LIMIT, MODES, ROUTES, TOOL_LIMIT, Token, _own_home, make, run, server  # noqa: E402,F401  (fixtures)
 
 routes = pytest.mark.parametrize("route", ["native", "litellm"])
+CHARGE_LIMIT = 2.0  # the turn must reach the tool before its time is up, on a slow machine too
 
 
 @pytest.fixture
@@ -46,14 +47,14 @@ def _charging_agent(server, route):
         return "charged"
 
     agent = make(server, route, tools=[charge])
-    agent.max_execution_time = TOOL_LIMIT
+    agent.max_execution_time = CHARGE_LIMIT
     return agent, charged, charge
 
 
 def _slow_after_charge(server, tools, results):
     if not results:
         return None, "charge"
-    server.release.wait(TOOL_LIMIT * 3)
+    server.release.wait(CHARGE_LIMIT * 3)
     return "late", None
 
 

@@ -381,11 +381,10 @@ def test_yaml_declarative_session_id_full_cli_path(no_memory_models, monkeypatch
             usage=None,
         ),
     )
-    monkeypatch.setattr(
-        OpenAIClient,
-        "acreate_completion",
-        lambda *a, **k: OpenAIClient.create_completion(*a, **k),
-    )
+    async def answer_async(*a, **k):
+        return OpenAIClient.create_completion(*a, **k)
+
+    monkeypatch.setattr(OpenAIClient, "acreate_completion", answer_async)
 
     yaml_path = "agents.yaml"
     (tmp_path / yaml_path).write_text(

@@ -68,7 +68,10 @@ CREATE TABLE IF NOT EXISTS task_origins (
   task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
   origin TEXT NOT NULL,  -- JSON blob
   notified TEXT  -- outcome key of the last message
-);`;
+);
+
+-- Tasks that a server of Python made for whoever calls it. Python's dispatcher reads it.
+CREATE TABLE IF NOT EXISTS task_served (task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE);`;
 
 const INDEXES = `
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);

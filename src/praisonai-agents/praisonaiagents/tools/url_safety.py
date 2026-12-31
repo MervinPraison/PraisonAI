@@ -227,9 +227,12 @@ def _pin(url: str, allowlist: FrozenSet[str], allow_local: Optional[bool]):
 
 def _same_server(url: str, target: str) -> bool:
     """Whether a redirect stays on the server of *url*; from http to https on the usual ports it does."""
-    (old, old_host, old_port), (new, new_host, new_port) = (
-        (p.scheme, p.hostname, p.port or {"http": 80, "https": 443}.get(p.scheme))
-        for p in map(urllib.parse.urlsplit, (url, target)))
+    try:
+        (old, old_host, old_port), (new, new_host, new_port) = (
+            (p.scheme, p.hostname, p.port or {"http": 80, "https": 443}.get(p.scheme))
+            for p in map(urllib.parse.urlsplit, (url, target)))
+    except ValueError:  # a port that cannot exist; _pin refuses the URL
+        return False
     return old_host == new_host and ((old, old_port) == (new, new_port)
                                      or (old, old_port, new, new_port) == ("http", 80, "https", 443))
 

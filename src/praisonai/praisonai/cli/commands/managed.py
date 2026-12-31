@@ -70,7 +70,7 @@ def _build_managed(
         from praisonai import ManagedAgent, ManagedConfig
     except ImportError:
         typer.echo("Error: praisonai with managed agents support is required.")
-        typer.echo("Install with: pip install 'praisonai[managed]'")
+        typer.echo("Install with: pip install --upgrade praisonai")
         raise typer.Exit(1)
 
     # Build DB adapter if --db URL was provided

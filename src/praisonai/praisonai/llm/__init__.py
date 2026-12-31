@@ -87,7 +87,7 @@ def embedding(text, model="text-embedding-3-small", **kwargs):
         emb = embedding("Hello", model="text-embedding-3-large")
     
     Note:
-        Requires litellm. Install with: pip install praisonai[llm]
+        Requires litellm. Install with: pip install 'praisonaiagents[llm]'
     """
     try:
         from praisonaiagents.utils.deprecation import warn_deprecated_param
@@ -114,7 +114,7 @@ def embedding(text, model="text-embedding-3-small", **kwargs):
     except ImportError:
         raise ImportError(
             "litellm is required for embedding(). "
-            "Install with: pip install praisonai[llm] or pip install litellm"
+            "Install with: pip install 'praisonaiagents[llm]'"
         )
     
     # Handle single string vs list

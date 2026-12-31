@@ -5861,7 +5861,7 @@ Your Role: {self.role}
                         reranker=reranker,
                     )
                 except ImportError:
-                    logger.warning("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
+                    logger.warning("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
                     return None
         
         return self._rag_instance
@@ -5958,7 +5958,7 @@ Your Role: {self.role}
         
         rag = self.rag
         if not rag:
-            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
+            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
         
         kwargs = _knowledge_call(self, kwargs)
         
@@ -5994,7 +5994,7 @@ Your Role: {self.role}
         
         rag = self.rag
         if not rag:
-            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
+            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
         
         kwargs = _knowledge_call(self, kwargs)
         
@@ -6029,7 +6029,7 @@ Your Role: {self.role}
         
         rag = self.rag
         if not rag:
-            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[rag]'")
+            raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
         
         # Pass agent context
         kwargs = _knowledge_call(self, kwargs)
