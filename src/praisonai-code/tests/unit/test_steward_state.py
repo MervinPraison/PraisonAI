@@ -23,9 +23,9 @@ def _view(**over):
 
 
 def _threads(viewer="me"):
-    def node(tid, resolved=False, outdated=False, last="alice"):
+    def node(tid, resolved=False, outdated=False, last="alice", assoc="COLLABORATOR"):
         return {"id": tid, "isResolved": resolved, "isOutdated": outdated, "path": "a.py", "line": 3,
-                "comments": {"nodes": [{"author": {"login": last}, "body": f"fix {tid}"}]}}
+                "comments": {"nodes": [{"author": {"login": last}, "authorAssociation": assoc, "body": f"fix {tid}"}]}}
     return json.dumps({"data": {"viewer": {"login": viewer}, "repository": {"pullRequest": {"reviewThreads": {
         "nodes": [node("T1"), node("T2", resolved=True), node("T3", outdated=True), node("T4", last=viewer),
                   {**node("T5"), "comments": {"nodes": []}}]}}}}})
