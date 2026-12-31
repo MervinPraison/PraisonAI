@@ -12563,8 +12563,13 @@ class WebSocketGateway:
                 logger.debug("Outbound crash-recovery task failed: %s", exc)
             # Once more after the claim timeout: only then is a claim from
             # another host (an earlier container) known to be lost.
-            for wait in (0, 305):
+            session = getattr(bot, "_session", None) or getattr(bot, "_session_mgr", None)
+            journal = getattr(session, "_ingress_journal", None)
+            for wait in (0, max(0, getattr(journal, "claim_timeout", 300)) + 5):
                 await asyncio.sleep(wait)
+                running = getattr(self, "_channel_bots", None)
+                if running is not None and bot not in running.values():
+                    return  # the channel was removed or replaced
                 try:
                     await self._report_lost_messages(bot)
                 except Exception as exc:  # pragma: no cover — recovery is best-effort

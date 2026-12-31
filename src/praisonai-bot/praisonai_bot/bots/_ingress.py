@@ -696,7 +696,8 @@ class InboundJournal:
             """, (stale_cutoff,))
             stale = [JournalEntry(*row) for row in cur.fetchall()]
             if keep_lost:
-                stale = [e for e in stale if not self._owner_gone(e)]
+                # One that used up its attempts is still quarantined below.
+                stale = [e for e in stale if not self._owner_gone(e) or self._should_quarantine(e)]
 
             for entry in stale:
                 # Quarantine decision (Issue #3519): an exhausted entry is only

@@ -267,3 +267,32 @@ def test_a_cancelled_turn_gives_up_its_claim_at_once():
 
     asyncio.run(main())
     assert owners == [(None,)]
+
+
+def test_a_removed_channel_reports_nothing(monkeypatch):
+    run_turn("kill")
+    bot, sleep = Bot(), asyncio.sleep
+
+    async def no_wait(seconds):
+        await sleep(0)
+
+    async def main():
+        gateway = object.__new__(WebSocketGateway)
+        gateway._channel_bots = {}  # removed before the check ran
+        gateway._schedule_outbound_recovery(bot)
+        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
+
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
+    asyncio.run(main())
+    assert bot.sent == []
+
+
+def test_a_lost_message_out_of_attempts_is_quarantined_not_reported(tmp_path):
+    journal = InboundJournal(tmp_path / "poison.sqlite", claim_timeout=-1)
+    assert lost_after(journal, "another-host|1|other") == ["17"]
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE ingress_journal SET attempts = 99, ts = ts - 1000000")
+    journal.replay(keep_lost=True)
+    assert journal.lost() == []
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT status FROM ingress_journal").fetchall() == [("quarantined",)]

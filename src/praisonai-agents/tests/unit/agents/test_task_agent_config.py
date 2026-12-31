@@ -48,3 +48,12 @@ def test_the_tools_of_a_config_agent_run_where_the_team_runs(monkeypatch):
         team.start()
         offered = {t["function"]["name"] for t in model.requests[-1].tools}
         assert {"read_file", "write_file", "list_files"} <= offered
+
+
+def test_the_agent_of_a_config_takes_the_team_user():
+    other = Agent(name="Other", instructions="x")
+    team = AgentTeam(agents=[other], tasks=[Task(description="x")], memory={"user_id": "bob"}, output="silent")
+
+    agent = team._create_agent_from_config({"name": "Editor"})
+
+    assert (agent.user_id, agent._team_named_user) == ("bob", True)

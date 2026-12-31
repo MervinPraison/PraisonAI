@@ -1261,6 +1261,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         self.max_iter = _max_iter
 
         # Pass user_id and autonomy to each agent
+        self._user_named = _user_named
         for agent in agents:
             own_user_id = None
             # Once the agent or its team named a user, it never searches knowledge without one.
@@ -4693,6 +4694,11 @@ class AgentTeam(SpawnAnnounceProtocol):
         )
         if self.llm:
             agent._apply_default_llm(self.llm)
+        # The user and the autonomy that the members of the team were given.
+        agent._team_named_user = self._user_named
+        agent.user_id = self.user_id
+        if self._autonomy is not None and self._autonomy is not False and not agent.autonomy_enabled:
+            agent._init_autonomy(self._autonomy)
         if self.tools_run_on is not None:
             # Its tools run where the team's run, not on the host.
             agent._made_from_task_config = True
