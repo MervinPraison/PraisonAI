@@ -147,3 +147,12 @@ def test_model_settings_with_their_own_endpoint_keep_the_name():
     agent = Agent(instructions="x", llm={"model": "claude-sonnet-4-5", "base_url": "http://127.0.0.1:9/v1"},
                   api_key="k")
     assert agent.llm == "claude-sonnet-4-5"
+
+
+@pytest.mark.parametrize("key, value", [("api_base", "http://127.0.0.1:9/v1"), ("provider", "openai")])
+def test_settings_with_their_own_route_keep_fallback_and_switch_names(key, value):
+    agent = Agent(instructions="x", llm={"model": "gpt-4o-mini", key: value},
+                  fallback_models=["claude-haiku-4-5"], api_key="k")
+    assert agent.fallback_models == ["claude-haiku-4-5"]
+    agent.switch_model("claude-sonnet-4-5")
+    assert agent.llm == "claude-sonnet-4-5"

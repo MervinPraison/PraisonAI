@@ -11,7 +11,7 @@ from praisonaiagents.rag.pipeline import store_reranks
 
 MODEL = "cohere/rerank-v3"
 RERANKER = {"provider": "cohere", "config": {"model": MODEL}, "default_rerank": True}
-WARNING = "is not used: only a mem0 store"
+WARNING = "is not used: the knowledge store does not run it"
 
 
 @pytest.fixture(autouse=True)

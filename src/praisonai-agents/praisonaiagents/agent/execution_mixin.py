@@ -1281,8 +1281,8 @@ Write the complete compiled report:"""
             new_model: The new model name to switch to (e.g., "gpt-4o", "claude-3-sonnet")
         """
         own_route = getattr(self, "_llm_init_params", None) or {}
-        if not (self._openai_base_url or own_route.get("base_url") or own_route.get("auth")):
-            from ..llm.model_providers import own_provider_model_name
+        from ..llm.model_providers import names_own_route, own_provider_model_name
+        if not (self._openai_base_url or names_own_route(own_route)):
             new_model = own_provider_model_name(new_model)
         # Serialise against an in-flight sync model fallback (which also swaps
         # self.llm / self._unified_dispatcher) so the two can't interleave.
