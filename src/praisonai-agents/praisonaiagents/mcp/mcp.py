@@ -988,14 +988,16 @@ class MCP:
         # Returning an empty iterable here would let Agent(tools=mcp) run as a
         # tool-less chat and hallucinate answers (issue #4375). Distinguish the
         # two empty cases:
-        #   * the server itself advertised zero tools  -> always fail closed,
-        #     even when a filter is configured (the filter removed nothing, so
-        #     it cannot be blamed for the empty result); versus
-        #   * a filter deliberately removed every tool  -> leave untouched, as
-        #     that is an intentional configuration by the caller.
-        server_advertised_tools = bool(getattr(self.runner, "tools", None))
+        #   * the server advertised no callable capabilities, even before
+        #     filtering -> fail closed; versus
+        #   * a filter deliberately removed every tool, including helpers for
+        #     advertised resources or prompts -> keep the caller's selection.
+        server_has_callables = any(
+            getattr(self.runner, capability, None)
+            for capability in ("tools", "resources", "resource_templates", "prompts")
+        )
         filter_configured = self.allowed_tools is not None or bool(self.disabled_tools)
-        if not self._tools and not (filter_configured and server_advertised_tools):
+        if not self._tools and not (filter_configured and server_has_callables):
             err = getattr(self.runner, "_init_error", None)
             raise RuntimeError(
                 f"MCP server produced 0 tools (command={cmd!r} args={arguments!r}). "

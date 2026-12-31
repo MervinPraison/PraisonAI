@@ -1,7 +1,10 @@
 """Unit tests for empty names=[] and allowed_tools=[] handling in MCP loader and MCP."""
 
+import importlib
 import json
 from types import SimpleNamespace
+
+import pytest
 
 from praisonaiagents.mcp.loader import build_mcp, load_mcp_tools
 from praisonaiagents.mcp.mcp import MCP
@@ -145,3 +148,22 @@ def test_build_mcp_preserves_empty_allowed_tools():
 
     build_mcp({"command": "echo", "allowed_tools": []}, name="srv", cls=_CaptureMCP)
     assert captured["kwargs"]["allowed_tools"] == []
+
+@pytest.mark.parametrize("capability", ["resources", "resource_templates", "prompts"])
+def test_empty_allowlist_keeps_stdio_with_synthetic_tools(monkeypatch, capability):
+    module = importlib.import_module("praisonaiagents.mcp.mcp")
+    runner = SimpleNamespace(
+        initialized=SimpleNamespace(wait=lambda **kwargs: True),
+        tools=[],
+        resources=[],
+        resource_templates=[],
+        prompts=[],
+        _init_error=None,
+    )
+    setattr(runner, capability, [object()])
+    monkeypatch.setattr(module, "MCP_AVAILABLE", True)
+    monkeypatch.setattr(module, "StdioServerParameters", lambda **kwargs: kwargs, raising=False)
+    monkeypatch.setattr(module, "MCPToolRunner", lambda *args, **kwargs: runner)
+
+    with module.MCP("fake-command", allowed_tools=[]) as client:
+        assert list(client) == []
