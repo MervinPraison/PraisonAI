@@ -53,7 +53,7 @@ TOOL = [_event({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
 class _Server:
     """Sends ``pieces`` as a chunked event stream; a float is a pause, ``None`` cuts the connection."""
 
-    def __init__(self, pieces, status=200):
+    def __init__(self, pieces, status=200, headers=None):
         self.connections, self.requests = set(), []
         outer = self
 
@@ -66,6 +66,10 @@ class _Server:
                 self.send_response(status)
                 self.send_header("content-type", "text/event-stream")
                 self.send_header("transfer-encoding", "chunked")
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                    if k.lower() == "connection" and v.lower() == "close":
+                        self.close_connection = True
                 self.end_headers()
                 try:
                     for piece in pieces:
@@ -285,7 +289,16 @@ def test_interruptible_read_survives_pauses_reuses_connection_and_wakes_without_
     proxy_sock._sock = real_sock
     assert time.monotonic() - started < 1.5
 
-    # 3. True read timeout on the fast stream surfaces as a timeout error.
+    # 3. Connection: close responses keep the socket open until the body finishes, then close it.
+    closing = serve(ANSWER, headers={"Connection": "close"})
+    closing_client = OpenAIClient(base_url=closing.url).sync_client
+    closing_stream = closing_client.chat.completions.create(**ARGS)
+    assert isinstance(closing_stream, FastStream)
+    closing_sock = closing_stream._body.sock
+    assert len(list(closing_stream)) == 4
+    assert closing_sock.fileno() == -1
+
+    # 4. True read timeout on the fast stream surfaces as a timeout error.
     timeout_server = serve(ANSWER[:1] + [2.0])
     timeout_client = OpenAIClient(base_url=timeout_server.url).sync_client
     timeout_stream = timeout_client.chat.completions.create(**ARGS, timeout=0.15)

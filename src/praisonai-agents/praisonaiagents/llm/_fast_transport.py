@@ -728,13 +728,16 @@ class _InterruptibleRawIO(io.RawIOBase):
     """Raw socket reader that polls with ``select`` so a wake event unblocks reads on Windows.
 
     Avoids short socket timeouts on ``socket.SocketIO`` (which permanently poison the stream
-    with ``_timeout_occurred``) and honours buffered TLS bytes via ``sock.pending()``.
+    with ``_timeout_occurred``), owns the original ``makefile`` wrapper so ``Connection: close``
+    keeps the descriptor open until the body closes, and uses non-blocking ``recv_into`` on TLS
+    sockets so a stalled partial TLS record still checks ``_wake``.
     """
 
-    def __init__(self, sock, wake, poll=_WAKE_POLL_SECONDS):
+    def __init__(self, sock, wake, poll=_WAKE_POLL_SECONDS, owner=None):
         self._sock = sock
         self._wake = wake
         self._poll = poll
+        self._owner = owner
 
     def readable(self):
         return True
@@ -744,9 +747,14 @@ class _InterruptibleRawIO(io.RawIOBase):
             raise OSError(errno.EBADF, "stream closed")
         timeout = self._sock.gettimeout()
         pending = getattr(self._sock, "pending", None)
-        if timeout == 0 or (pending is not None and pending() > 0):
+        is_tls = pending is not None
+        if timeout == 0 or (is_tls and pending() > 0):
             return self._sock.recv_into(b)
         deadline = None if timeout is None else time.monotonic() + timeout
+        want_read = None
+        if is_tls:
+            import ssl
+            want_read = ssl.SSLWantReadError
         while True:
             if self._wake.is_set():
                 raise OSError(errno.EBADF, "stream closed")
@@ -766,6 +774,16 @@ class _InterruptibleRawIO(io.RawIOBase):
             if ready or err:
                 if self._wake.is_set():
                     raise OSError(errno.EBADF, "stream closed")
+                if is_tls:
+                    try:
+                        self._sock.settimeout(0.0)
+                        try:
+                            return self._sock.recv_into(b)
+                        finally:
+                            with suppress(OSError):
+                                self._sock.settimeout(timeout)
+                    except (BlockingIOError, want_read):
+                        continue
                 try:
                     return self._sock.recv_into(b)
                 except BlockingIOError:
@@ -773,7 +791,12 @@ class _InterruptibleRawIO(io.RawIOBase):
 
     def close(self):
         self._wake.set()
-        super().close()
+        try:
+            super().close()
+        finally:
+            if self._owner is not None:
+                owner, self._owner = self._owner, None
+                owner.close()
 
 
 def _interruptible_response_class(base_cls, wake):
@@ -782,9 +805,9 @@ def _interruptible_response_class(base_cls, wake):
     class _InterruptibleHTTPResponse(base_cls):
         def __init__(self, sock, debuglevel=0, method=None, url=None):
             super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
-            old_fp = self.fp
-            self.fp = io.BufferedReader(_InterruptibleRawIO(sock, wake, _WAKE_POLL_SECONDS))
-            old_fp.close()
+            self.fp = io.BufferedReader(
+                _InterruptibleRawIO(sock, wake, _WAKE_POLL_SECONDS, owner=self.fp)
+            )
 
     return _InterruptibleHTTPResponse
 
@@ -851,9 +874,6 @@ class _SyncBody:
         if response.will_close or not response.isclosed():
             response.close()
             conn.close()
-            if self._wake is not None:
-                with suppress(OSError):
-                    self.sock.close()
         else:
             self._transport._checkin(self._key, conn)
 
@@ -869,9 +889,6 @@ class _SyncBody:
         self._conn.close()
         with suppress(OSError):
             self._response.close()  # after ``Connection: close`` it holds the socket, not the connection
-        if self._wake is not None:
-            with suppress(OSError):
-                self.sock.close()
         if self._key[0] == "https":
             _clear_tls_errors()
 
