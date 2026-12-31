@@ -139,7 +139,7 @@ function normalizeTool(given: Record<string, any>, place: string, key?: string):
         return lastOf(result as AsyncIterable<unknown>, context?.signal);
       }
       // Tools of `createMCP()` and `@ai-sdk/mcp` give the answer as MCP sends it.
-      return (tool.inputSchema || MCP_TOOL in tool) && isToolCallResult(result) ? toolCallOutput(name, result, context?.pictures) : result;
+      return (tool.inputSchema || MCP_TOOL in tool) && isToolCallResult(result) ? toolCallOutput(name, result, context?.addPicture) : result;
     },
     tool,
   };

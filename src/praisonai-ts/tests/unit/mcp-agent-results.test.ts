@@ -82,7 +82,7 @@ it.each<[string, () => Promise<any>]>([
   const shown = { role: 'user', content: [expect.objectContaining({ type: 'text' }), { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }] };
   expect(await call(tools, 'photo')).toEqual({ ok: [true], told: 'the door\n[image: image/png]' });
   expect(lastMessage()).toEqual(shown);
-  expect(await call(tools, 'measured')).toEqual({ ok: [true], told: '{"width":3}\n[image: image/png]' });
+  expect(await call(tools, 'measured')).toEqual({ ok: [true], told: '{"width":3}' });
   expect(lastMessage()).toEqual(shown);
   expect((await call(tools, 'broken')).ok).toEqual([false]);
   expect(lastMessage().role).toBe('tool');

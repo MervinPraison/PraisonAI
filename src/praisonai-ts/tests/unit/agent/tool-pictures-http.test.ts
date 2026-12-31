@@ -2,6 +2,7 @@
 import { startModelServer, type ModelScript, type ModelServer, type RecordedRequest } from '../../helpers/http-model-server';
 import { Agent, type SimpleAgentConfig } from '../../../src/agent/simple';
 import { RouterAgent } from '../../../src/agent/router';
+import { HooksManager } from '../../../src/hooks';
 import { toolCallOutput } from '../../../src/mcp/result';
 import { MemoryDbAdapter } from '../../../src/db/memory-adapter';
 import { resetObservabilityAdapter, setObservabilityAdapter } from '../../../src/observability';
@@ -73,13 +74,18 @@ describe('a picture that a tool returns', () => {
     ['a link', [{ type: 'image_url', image_url: { url: 'http://127.0.0.1/x.png' } }]],
     ['search results', [{ type: 'image', url: 'https://example.com/x.png', title: 'X' }]],
     ['text parts', [{ type: 'text', text: 'a' }]],
-    ['a list with something else in it', [shot(), { id: 1 }]],
     ['data that is no base64', { type: 'image', data: '<svg>' }],
     ['a plain object', { width: 1, height: 2 }],
     ['an empty list', []],
   ])('is not made of %s: that stays as it was', async (_, result) => {
     await agentWith(() => result, once()).chat('go');
     expect(server.requests[1].messages[server.requests[1].messages.length - 1]).toMatchObject({ role: 'tool', content: JSON.stringify(result) });
+  });
+
+  it('is shown when it stands beside something else, which becomes text', async () => {
+    await agentWith(() => [shot(), { id: 1 }, { type: 'image', data: '<svg>' }], once()).chat('go');
+    expect(server.requests[1].toolMessages[0].content).toBe('[image: image/png]\n{"id":1}\n[image: not shown]');
+    expect(shownIn(server.requests[1])).toEqual([png()]);
   });
 
   it('is only named when no model takes it', async () => {
@@ -93,11 +99,15 @@ describe('a picture that a tool returns', () => {
   it('may be left out by a tool that is called by something else', async () => {
     const look = tool({
       name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
-      execute: async (_args: unknown, context) => (context?.pictures ? shot() : 'a picture'),
+      execute: async (_args: unknown, context) => {
+        context?.addPicture?.(shot() as { type: 'image'; data: string });
+        return 'a picture';
+      },
     });
     expect(await look.execute({})).toBe('a picture');
     await agentWith(() => 1, once(), { tools: [look] }).chat('go');
     expect(shownIn(server.requests[1])).toEqual([png()]);
+    expect(server.requests[1].toolMessages[0].content).toBe('a picture');
   });
 
   it('is not cut by outputLimit', async () => {
@@ -230,6 +240,38 @@ describe('what is kept of a picture', () => {
 
 it('an MCP picture that cannot be read is a marker, and the others are shown', () => {
   const good = { type: 'image', data: png(), mimeType: 'image/png' };
-  expect(toolCallOutput('look', { content: [good, { type: 'image', data: '<svg>', mimeType: 'image/svg+xml' }] }, true))
-    .toEqual([good, { type: 'text', text: '[image: image/svg+xml]' }]);
+  const addPicture = jest.fn();
+  expect(toolCallOutput('look', { content: [good, { type: 'image', data: '<svg>', mimeType: 'image/svg+xml' }] }, addPicture))
+    .toBe('[image: image/png]\n[image: image/svg+xml]');
+  expect(addPicture.mock.calls).toEqual([[good]]);
 });
+
+it.each([
+  ['and leaves the picture with it', undefined, [png()]],
+  ['and lets them keep the picture back', 'redacted', []],
+])('gives the hooks of a screenshot or MCP tool the text they got before, %s', async (_, replacement, shown) => {
+  const seen: unknown[] = [];
+  const hooks = new HooksManager();
+  const look = tool({
+    name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+    execute: async (_args: unknown, context) => { context?.addPicture?.(shot() as { type: 'image'; data: string }); return 'text'; },
+  });
+  hooks.register('post_tool_call', (context: any) => {
+    seen.push(context.result);
+    if (replacement) context.result = replacement;
+  });
+  await agentWith(() => 1, once(), { tools: [look], hooks }).chat('go');
+  expect(seen).toEqual(['text']);
+  expect(server.requests[1].toolMessages[0].content).toBe(replacement ?? 'text');
+  expect(shownIn(server.requests[1])).toEqual(shown);
+});
+
+it('keeps the pictures for the next model when leaving them out did not help', async () => {
+  let asked = 0;
+  const down = { status: 404, error: { message: 'no such model' } };
+  const script = [{ tools: [{ name: 'look', args: {} }] }, down, down, { text: 'I see it.' }];
+  const agent = agentWith(() => shot(), () => script[asked++], { llm: { model: 'gpt-4o-mini', fallbackModels: ['gpt-4o'] } } as any);
+  expect(await agent.chat('go')).toBe('I see it.');
+  expect(shownIn(server.requests[server.requests.length - 1])).toEqual([png()]);
+});
+

@@ -7,6 +7,7 @@ import { connectionOf, getEnv } from './openaiClientOptions';
 import { PROVIDER_DEFAULT_MODELS, resolveDefaultModel } from './default-model';
 import { ModelRouter, type ModelRouterOptions } from './model-router';
 import { withUsage } from './answer-outcome';
+import { PICTURE_NOTES } from './providers/image-parts';
 import { Logger } from '../utils/logger';
 import type {
   GenerateObjectOptions, GenerateObjectResult, GenerateTextOptions, GenerateTextResult, LLMProvider, StreamChunk, StreamTextOptions, TokenUsage,
@@ -223,14 +224,12 @@ function answeredBy<R extends { usage?: Partial<TokenUsage> }>(model: string, re
   return result.usage ? { ...result, usage: { ...result.usage, model } } : result;
 }
 
-/** How the messages begin that bring the pictures of tools, see `agent/features/tool-pictures.ts`. */
-const FROM_TOOLS = /^\((An earlier picture was here|The pictures of the tools)|^Returned by the tool /;
-
 /** The text of the last message that the user wrote. */
 function lastQuestion(messages: GenerateTextOptions['messages']): string {
   const textOf = (content: any): string => (typeof content === 'string' ? content
     : Array.isArray(content) ? content.map((part) => part?.text ?? '').join(' ') : '');
   // Right after a tool result, the agent's own picture message is not a question.
-  const asked = messages.filter(({ role, content }, i) => role === 'user' && !(messages[i - 1]?.role === 'tool' && FROM_TOOLS.test(textOf(content))));
+  const fromAgent = (content: unknown) => Object.values(PICTURE_NOTES).some((note) => textOf(content).startsWith(note));
+  const asked = messages.filter(({ role, content }, i) => role === 'user' && !(messages[i - 1]?.role === 'tool' && fromAgent(content)));
   return textOf(asked.pop()?.content);
 }

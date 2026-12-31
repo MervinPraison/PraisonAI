@@ -1,4 +1,5 @@
 /** What a call of an MCP tool gives to an agent: the same as in the Python SDK. */
+import type { ToolContext } from '../tools/decorator';
 
 interface ContentBlock { type?: string; text?: string; data?: unknown; mimeType?: string; uri?: string; resource?: { text?: string; uri?: string } }
 
@@ -22,7 +23,7 @@ const hasText = (block: ContentBlock) => Boolean((block.text ?? block.resource?.
 
 /** A picture block with data that can be read; any other stays a short marker. */
 const isPicture = (block: ContentBlock) =>
-  block?.type === 'image' && typeof block.data === 'string' && /^[A-Za-z0-9+/\s]+={0,2}\s*$/.test(block.data);
+  block?.type === 'image' && typeof block.data === 'string' && /^[A-Za-z0-9+/\s]+(?:=\s*){0,2}$/.test(block.data);
 
 /** Whether `text` is only the JSON of `value`, as the MCP specification asks servers to send it. */
 function isJsonOf(text: string, value: unknown): boolean {
@@ -36,17 +37,16 @@ function isJsonOf(text: string, value: unknown): boolean {
 /**
  * The text of every block. The structured content instead when there is no text,
  * or when the text only repeats it. Throws when the server says that the tool failed.
- * With `pictures`, for a caller that can show them (`ToolContext.pictures`), a result
- * with pictures is a list of text and image parts.
+ * The pictures go to `addPicture`, for a caller that can show them; the text is the same without it.
  */
-export function toolCallOutput(name: string, result: any, pictures = false): any {
+export function toolCallOutput(name: string, result: any, addPicture?: ToolContext['addPicture']): any {
   const text = Array.isArray(result?.content) ? result.content.map(blockText).join('\n') : '';
   if (result?.isError) throw new Error(text.trim() || `MCP tool '${name}' reported an error`);
   const structured = result?.structuredContent;
-  if (pictures && result?.content?.some(isPicture)) {
-    const parts = result.content.map((block: ContentBlock) =>
-      (isPicture(block) ? { type: 'image', data: block.data, mimeType: block.mimeType } : { type: 'text', text: blockText(block) }));
-    return structured && !result.content.some(hasText) ? [{ type: 'text', text: JSON.stringify(structured) }, ...parts] : parts;
+  if (addPicture) {
+    for (const block of result?.content ?? []) {
+      if (isPicture(block)) addPicture({ type: 'image', data: block.data, mimeType: block.mimeType });
+    }
   }
   if (structured && (!result.content?.some(hasText) || isJsonOf(text, structured))) return structured;
   return Array.isArray(result?.content) && result.content.length > 0 ? text : result;

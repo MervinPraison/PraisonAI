@@ -18,7 +18,7 @@ const ask = (tools: Record<string, any>) => new Agent({
 it.each([['base64', PNG], ['a data URI', `data:image/png;base64,${PNG}`]])('as a picture, given as %s', async (_, base64) => {
   expect(await ask(computer(base64))).toBe('a login page');
   const [result, shown] = server.requests[1].messages.slice(-2);
-  expect(result).toMatchObject({ role: 'tool', content: '{"width":3,"height":2,"hasImage":true}\n[image: image/png]' });
+  expect(result).toMatchObject({ role: 'tool', content: '{"width":3,"height":2,"hasImage":true}' });
   expect(shown).toMatchObject({ role: 'user', content: [{ type: 'text' }, { type: 'image_url', image_url: { url: `data:image/png;base64,${PNG}` } }] });
 });
 

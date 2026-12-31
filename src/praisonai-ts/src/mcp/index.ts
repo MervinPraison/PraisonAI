@@ -29,6 +29,7 @@
  * ```
  */
 
+import type { ToolContext } from '../tools/decorator';
 import { randomUUID } from '../utils/uuid';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { OAuthClientProvider as SDKOAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
@@ -411,10 +412,9 @@ export class MCPClient {
                 description: tool.description ?? `Call ${tool.name}`,
                 parameters: tool.inputSchema ?? { type: 'object', properties: {} },
             },
-            execute: async (args: any, context?: { signal?: AbortSignal; pictures?: boolean }) => {
-                const output = toolCallOutput(tool.name, await this.callTool(tool.name, args, { signal: context?.signal }), context?.pictures);
-                // A list is made of text and pictures, for an Agent to show to its model.
-                return typeof output === 'string' || (context?.pictures && Array.isArray(output)) ? output : JSON.stringify(output);
+            execute: async (args: any, context?: Pick<ToolContext, 'signal' | 'addPicture'>) => {
+                const output = toolCallOutput(tool.name, await this.callTool(tool.name, args, { signal: context?.signal }), context?.addPicture);
+                return typeof output === 'string' ? output : JSON.stringify(output);
             },
         }));
     }

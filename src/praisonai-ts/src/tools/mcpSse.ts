@@ -74,7 +74,7 @@ export class MCPTool extends BaseTool<any, any> {
       const result = await this.client.callTool({ name: this.remoteName, arguments: args ?? {} }, undefined, {
         signal: context?.signal, timeout: this.settings.timeout, ...moreTimeOnProgress,
       });
-      return toolCallOutput(this.name, result, context?.pictures);
+      return toolCallOutput(this.name, result, context?.addPicture);
     } catch (error) {
       throw new Error(`Failed to execute tool ${this.name}: ${error instanceof Error ? error.message : String(error)}`);
     }

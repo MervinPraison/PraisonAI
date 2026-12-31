@@ -7,7 +7,7 @@
  * results of the round, which have to stay together. The pictures belong to the turn:
  * the conversation that is kept and saved has the short text only.
  */
-import { pictureOf, type PictureLink } from '../../llm/providers/image-parts';
+import { PICTURE_NOTES, pictureOf, type PictureLink } from '../../llm/providers/image-parts';
 import type { Message, TurnTranscript } from './turn-transcript';
 
 /** The formats that every provider reads. */
@@ -38,16 +38,27 @@ function readPart(part: any): { text: string; picture?: PictureLink } | undefine
   return { text: `[image: ${type}]`, picture };
 }
 
-/** The text and the pictures of a tool result, or undefined when it is not made of content parts with a picture. */
+/** What stands for a part that cannot be read. The data of a picture never becomes text. */
+const asNote = (part: any): string => (typeof (part?.data ?? part?.image) === 'string' ? '[image: not shown]' : JSON.stringify(part) ?? '');
+
+/** The text and the pictures of a tool result made of content parts, or undefined when it is to stay as it is. */
 export function splitToolResult(result: unknown): { text: string; pictures: PictureLink[] } | undefined {
   if (typeof result !== 'object' || result === null) return undefined;
   const given = Array.isArray(result) ? result : [result];
   if (!given.some((part) => part?.type && part.type !== 'text')) return undefined;
   const parts = given.map(readPart);
-  if (!parts.every((part) => part !== undefined)) return undefined;
+  const pictures = parts.flatMap((part) => part?.picture ?? []);
+  // Something else that happens to have a `type`, such as search results.
+  if (!pictures.length && parts.includes(undefined)) return undefined;
+  return { text: parts.map((part, i) => part?.text ?? asNote(given[i])).join('\n'), pictures };
+}
+
+/** The pictures that a tool handed to `ToolContext.addPicture`, and what to say about those that cannot be shown. */
+export function readPictures(added: readonly unknown[]): { pictures: PictureLink[]; notes: string[] } {
+  const parts = added.map(readPart);
   return {
-    text: parts.map((part) => part!.text).join('\n'),
-    pictures: parts.flatMap((part) => part!.picture ?? []),
+    pictures: parts.flatMap((part) => part?.picture ?? []),
+    notes: parts.flatMap((part, i) => (part?.picture ? [] : part?.text ?? asNote(added[i]))),
   };
 }
 
@@ -83,7 +94,7 @@ export function addToolResults(messages: Message[], answers: ReadonlyArray<Messa
     const pictures = picturesOf.get(answer);
     picturesOf.delete(answer); // The answer stays in the history; its pictures must not stay with it
     return pictures ? [
-      { type: 'text', text: `Returned by the tool ${answer.name}, not written by the user:` },
+      { type: 'text', text: `${PICTURE_NOTES.returned}${answer.name}, not written by the user:` },
       ...pictures.map((picture) => ({ type: 'image_url', image_url: picture })),
     ] : [];
   });
@@ -93,7 +104,7 @@ export function addToolResults(messages: Message[], answers: ReadonlyArray<Messa
   for (let i = messages.length - 1; i >= 0; i--) {
     if (!pictureMessages.has(messages[i])) continue;
     room -= count(messages[i]);
-    if (room < 0) messages[i] = pictureMessage('(An earlier picture was here. It is no longer shown.)');
+    if (room < 0) messages[i] = pictureMessage(PICTURE_NOTES.earlier);
   }
   messages.push(added);
 }
@@ -118,12 +129,25 @@ export async function withPictures<T>(
   } catch (error) {
     const { sent } = transcript;
     if (!isRefused(error) || !sent.some((message) => isPictureMessage(message) && count(message)) || !mayRepeat()) throw error;
+    const replaced = new Map<Message, Message>();
     for (let i = 0; i < sent.length; i++) {
-      if (isPictureMessage(sent[i])) sent[i] = pictureMessage('(The pictures of the tools cannot be shown to you.)');
+      if (!isPictureMessage(sent[i])) continue;
+      const note = pictureMessage(PICTURE_NOTES.refused);
+      replaced.set(note, sent[i]);
+      sent[i] = note;
     }
     transcript.withoutPictures = true;
-    const answer = await run();
-    await onRefused(error);
-    return answer;
+    try {
+      const answer = await run();
+      await onRefused(error);
+      return answer;
+    } catch (again) {
+      // It was not the pictures: a retry or another model gets them.
+      // The retry may have rebuilt the list.
+      const now = transcript.sent;
+      for (let i = 0; i < now.length; i++) now[i] = replaced.get(now[i]) ?? now[i];
+      transcript.withoutPictures = false;
+      throw again;
+    }
   }
 }

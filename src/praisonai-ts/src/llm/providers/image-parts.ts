@@ -31,7 +31,7 @@ function toLink(image: unknown, mediaType?: string): string {
   if (image instanceof URL) return image.href;
   if (typeof image === 'string' && /^(https?:|data:)/i.test(image)) return image;
   const base64 = typeof image === 'string' ? image : base64Of(image);
-  if (!base64 || !/^[A-Za-z0-9+/\s]+={0,2}\s*$/.test(base64)) {
+  if (!base64 || !/^[A-Za-z0-9+/\s]+(?:=\s*){0,2}$/.test(base64)) {
     throw new TypeError(
       `Cannot read the picture ${typeof image === 'string' ? JSON.stringify(image.slice(0, 80)) : `(${typeof image})`}. ` +
       'Give an http(s) link, a data URI, base64 text, bytes, or the path of an existing file to createImagePart().'
@@ -45,6 +45,13 @@ function base64Of(value: unknown): string | undefined {
   if (value instanceof ArrayBuffer) return toBase64(new Uint8Array(value));
   return ArrayBuffer.isView(value) ? toBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) : undefined;
 }
+
+/** How the messages begin that an Agent makes about the pictures of tools. The router reads past them. */
+export const PICTURE_NOTES = {
+  returned: 'Returned by the tool ',
+  earlier: '(An earlier picture was here. It is no longer shown.)',
+  refused: '(The pictures of the tools cannot be shown to you.)',
+} as const;
 
 /** Message content for an OpenAI-compatible API; anything but a picture stays as it is. */
 export function toOpenAIContent<T>(content: T): T {

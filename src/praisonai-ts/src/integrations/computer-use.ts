@@ -263,8 +263,9 @@ export class ComputerUseClient {
         execute: async (_args?: unknown, context?: ToolContext) => {
           const result = await this.screenshot();
           const text = JSON.stringify({ width: result.width, height: result.height, hasImage: !!result.base64 });
-          // An Agent shows its model the picture. Any other caller gets the text.
-          return context?.pictures && result.base64 ? [{ type: 'text', text }, { type: 'image', image: result.base64 }] : text;
+          // An Agent shows its model the picture. Hooks and any other caller get the text.
+          if (result.base64) context?.addPicture?.({ type: 'image', image: result.base64 });
+          return text;
         },
       },
       computer_click: {

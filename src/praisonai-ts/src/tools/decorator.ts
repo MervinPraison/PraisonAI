@@ -139,8 +139,11 @@ export interface ToolContext {
   resumed?: boolean;
   /** Set by an Agent whose own `approval` already let this call through, so the tool does not ask again. */
   approved?: boolean;
-  /** Set by an Agent: its model is shown a picture that the tool returns, as `{ type: 'image', data, mimeType }`. Other callers get text. */
-  pictures?: boolean;
+  /**
+   * Set by an Agent: shows its model a picture along with the result. A tool can also
+   * just return the picture, as `{ type: 'image', data, mimeType }`, alone or in a list.
+   */
+  addPicture?: (picture: { type: 'image'; data?: string; image?: string; mimeType?: string }) => void;
 }
 
 /**
