@@ -84,17 +84,17 @@ def test_a_wrong_combination_is_explained(server):
     assert server == []
 
 
-def test_force_direct_prompt_env_bypasses_job_and_yaml_routing(monkeypatch, prompts, server, tmp_path):
-    """Explicit -p/--prompt sets PRAISONAI_FORCE_DIRECT_PROMPT=1 so values stay prompts."""
+def test_direct_prompt_mode_bypasses_job_and_yaml_routing(prompts, server, tmp_path):
     yaml_file = tmp_path / "agents.yaml"
     yaml_file.write_text("framework: praisonai\n", encoding="utf-8")
 
     assert run._is_yaml_file(str(yaml_file)) is True
 
-    monkeypatch.setenv(run._FORCE_DIRECT_PROMPT_ENV, "1")
-    assert run._is_yaml_file(str(yaml_file)) is False
+    with run._direct_prompt_mode():
+        assert run._is_yaml_file(str(yaml_file)) is False
+        result = CliRunner().invoke(run.app, ["status"])
 
-    result = CliRunner().invoke(run.app, ["status"])
     assert result.exit_code == 0, result.output
+    assert run._is_yaml_file(str(yaml_file)) is True
     assert prompts == ["status"]
     assert server == []

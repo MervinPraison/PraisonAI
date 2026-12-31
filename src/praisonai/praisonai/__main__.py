@@ -57,10 +57,6 @@ _RUN_OUTPUT_MODES = frozenset(
 )
 _LEGACY_PROMPT_COMPAT_OPTS = frozenset({"--framework", "--resume", "--quiet", "-q"})
 _LEGACY_PROMPT_OPTS = frozenset({"-p", "--prompt"})
-# Scoped env flag set while dispatching an explicit ``-p``/``--prompt`` through
-# modern ``run`` so a prompt string like ``agents.yaml`` or ``status`` is never
-# misinterpreted as a YAML workflow file or ``run`` job subcommand.
-_FORCE_DIRECT_PROMPT_ENV = "PRAISONAI_FORCE_DIRECT_PROMPT"
 # The options of the modern engine that legacy knows too. It ignores any other one.
 _COMMON_OPTS = _LEGACY_PROMPT_COMPAT_OPTS | {
     "--approval", "--approval-timeout", "--approve-all-tools", "--file", "-f", "--image",
@@ -499,6 +495,15 @@ def _prompt_needs_legacy(argv, value_opts, *, explicit_prompt=False):
     )
 
 
+def _legacy_accepts_separated_value(arg):
+    """Match argparse positional values when a legacy option needs an operand."""
+    if not arg.startswith("-") or arg == "-" or " " in arg:
+        return True
+    import re
+
+    return re.fullmatch(r"-(?:\d+|\d*\.\d+)", arg) is not None
+
+
 def _extract_legacy_prompt_option(argv, value_opts=None):
     """Extract an explicit ``-p``/``--prompt`` value for modern ``run`` routing.
 
@@ -520,16 +525,8 @@ def _extract_legacy_prompt_option(argv, value_opts=None):
     pending_prompt_value = False
     for arg, name, kind in _iter_argv_tokens(argv, scan_opts):
         if pending_prompt_value:
-            if kind != "value":
+            if kind != "value" or not _legacy_accepts_separated_value(arg):
                 return None
-            # Argparse allows a lone dash, negative numbers and quoted text
-            # containing spaces here. An option-looking token is a missing
-            # prompt value. Inline --prompt=TEXT handles other dash prefixes.
-            if arg.startswith("-") and arg != "-" and " " not in arg:
-                import re
-
-                if not re.fullmatch(r"-(?:\d+|\d*\.\d+)", arg):
-                    return None
             prompt_value = arg
             pending_prompt_value = False
             continue
@@ -555,13 +552,21 @@ def _explicit_prompt_supports_run(rest_argv):
     if dispatch_opts is None:
         return False
     supported, value_opts = dispatch_opts
-    flags = _flag_names(rest_argv, value_opts)
     colliding = _LEGACY_COLLIDING_SHORT_OPTS
     if "--file" in supported:
         colliding = colliding - {"-f"}
-    if any(flag in colliding or flag not in supported for flag in flags):
-        return False
-    return not _prompt_needs_legacy(rest_argv, value_opts, explicit_prompt=True)
+    needs_legacy_value = False
+    for arg, name, kind in _iter_argv_tokens(rest_argv, value_opts):
+        if needs_legacy_value and not _legacy_accepts_separated_value(arg):
+            return False
+        needs_legacy_value = False
+        if kind == "flag":
+            if name in colliding or name not in supported:
+                return False
+            needs_legacy_value = name in _COMMON_OPTS and name in value_opts and "=" not in arg
+    return not needs_legacy_value and not _prompt_needs_legacy(
+        rest_argv, value_opts, explicit_prompt=True
+    )
 
 
 def _build_explicit_prompt_run_argv(prompt_text, rest_argv, value_opts):
@@ -582,18 +587,15 @@ def _build_explicit_prompt_run_argv(prompt_text, rest_argv, value_opts):
 
 
 def _run_typer_direct_prompt(run_argv):
-    """Dispatch an explicit ``-p``/``--prompt`` to ``run`` as a direct prompt."""
-    import os
-
-    prev = os.environ.get(_FORCE_DIRECT_PROMPT_ENV)
-    os.environ[_FORCE_DIRECT_PROMPT_ENV] = "1"
+    """Dispatch an explicit prompt if the installed Code package supports it."""
     try:
+        from praisonai_code.cli.commands.run import _direct_prompt_mode
+    except ImportError:
+        return False  # Older Code versions cannot distinguish the prompt from a command.
+
+    with _direct_prompt_mode():
         _run_typer(run_argv)
-    finally:
-        if prev is None:
-            os.environ.pop(_FORCE_DIRECT_PROMPT_ENV, None)
-        else:
-            os.environ[_FORCE_DIRECT_PROMPT_ENV] = prev
+    return True
 
 
 def _looks_like_bare_prompt(argv, first_cmd):
@@ -918,12 +920,9 @@ def main():
     extracted_prompt = _extract_legacy_prompt_option(argv, value_opts)
     if extracted_prompt is not None:
         prompt_text, prompt_rest = extracted_prompt
-        if _explicit_prompt_supports_run(prompt_rest):
-            _run_typer_direct_prompt(
-                _build_explicit_prompt_run_argv(
-                    prompt_text, prompt_rest, value_opts or set()
-                )
-            )
+        if _explicit_prompt_supports_run(prompt_rest) and _run_typer_direct_prompt(
+            _build_explicit_prompt_run_argv(prompt_text, prompt_rest, value_opts or set())
+        ):
             return
         if _count_prompt_files(argv, value_opts) > 1:
             print(
