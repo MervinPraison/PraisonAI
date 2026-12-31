@@ -326,3 +326,15 @@ def test_tool_execution_error_from_a_hook_still_ends_an_async_turn(stub, route):
 
     with pytest.raises(ToolExecutionError, match="stop here"):
         _turn(_agent(route, stub, tools=[lookup], hooks=[refuse]), "achat")
+
+
+def test_a_long_error_is_cut_as_text_and_a_key_error_is_named():
+    from praisonaiagents import Agent
+    from praisonaiagents.agent.tool_execution import _raised_error
+
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", output="silent")
+    cut = agent._truncate_tool_result("load", _raised_error(RuntimeError("E" * 300000)))
+
+    assert cut["error"].startswith("EEEE") and len(cut["error"]) < 20000
+    assert _raised_error(KeyError("amount"))["error"] == "KeyError: 'amount'"
+    assert _raised_error(AssertionError())["error"] == "AssertionError"

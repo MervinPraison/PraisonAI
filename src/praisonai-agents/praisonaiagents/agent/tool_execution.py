@@ -348,7 +348,12 @@ class _FinalToolError(dict):
 
 def _raised_error(exc):
     """The error dict for a tool body that raised ``exc``, named by its type if it has no message."""
-    error = {"error": str(exc) or type(exc).__name__, "_praison_retryable": _raised_retry_verdict(exc)}
+    message = str(exc)
+    if not message.strip():
+        message = type(exc).__name__
+    elif isinstance(exc, KeyError):  # str() is only the quoted key
+        message = f"KeyError: {message}"
+    error = {"error": message, "_praison_retryable": _raised_retry_verdict(exc)}
     if _stopped_inside(exc):
         error["interrupted"] = True
     if getattr(exc, "policy_denied", False) is True:  # final, although its text says "network"
@@ -2100,7 +2105,10 @@ class ToolExecutionMixin:
             return result if note == result.note else dataclasses.replace(result, note=note)
         try:
             result_str = str(result)
-            
+            error = result.get("error") if isinstance(result, dict) else None
+            if isinstance(error, str) and len(error) * 2 > len(result_str):
+                result_str = error  # cut the text of the error, not the printed dict around it
+
             # Get configured limit
             limit = getattr(self, 'tool_output_limit', DEFAULT_TOOL_OUTPUT_LIMIT)
             
