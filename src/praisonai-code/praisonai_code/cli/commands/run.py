@@ -2446,6 +2446,7 @@ def run_main(
     preloaded_agent_config = None
     custom_agent_model = None
     custom_agent_base_url = None
+    max_tokens_explicit = max_tokens is not None
     if target or agent or command:  # Any execution surface may need model/budget resolution
         import sys
         from praisonai_code.llm.credentials import ensure_configured_or_onboard
@@ -2647,6 +2648,7 @@ def run_main(
             tools=tools,
             toolset=toolset,
             max_tokens=max_tokens,
+            max_tokens_explicit=max_tokens_explicit,
             output_mode=output_mode,
             approval=approval,
             approve_all_tools=approve_all_tools,
@@ -2866,6 +2868,7 @@ def run_main(
             tools=tools,
             toolset=toolset,
             max_tokens=max_tokens,
+            max_tokens_explicit=max_tokens_explicit,
             output_mode=output_mode,
             approval=approval,
             approve_all_tools=approve_all_tools,
@@ -3220,6 +3223,7 @@ def _run_prompt(
     *,
     create_session: bool = False,
     attached_text: Optional[str] = None,
+    max_tokens_explicit: Optional[bool] = None,
 ):
     """Run a direct prompt. ``attached_text`` is the part of it that came from ``--file``."""
     output = get_output_controller()
@@ -3370,13 +3374,18 @@ def _run_prompt(
         # The warm runtime saves each turn of a session, so --no-save with a
         # session runs here.
         stateful_attach = bool(session_id) and not fork and not no_save
+        has_explicit_max_tokens = (
+            max_tokens not in (None, DEFAULT_MAX_TOKENS)
+            if max_tokens_explicit is None
+            else max_tokens_explicit
+        )
         runtime_eligible = (
             ((no_save and not session_id) or stateful_attach)
             and thinking_budget is None
-            # The warm runtime API has no per-request output-budget field. A
-            # resolved non-default budget must stay in-process so it cannot be
-            # silently replaced by the runtime's own default.
-            and max_tokens == DEFAULT_MAX_TOKENS
+            # The warm runtime API has no per-request output-budget field, so an
+            # explicit --max-tokens override stays in-process. A model's own
+            # resolved default ceiling is not an override and remains eligible.
+            and not has_explicit_max_tokens
             and not isolated
             and not append_system_prompt
             and not _rules_disabled(no_rules)
@@ -3615,8 +3624,7 @@ def _run_prompt(
         args.tools = tools
         args.toolset = toolset
         args.max_tokens = max_tokens
-        # An omitted --max-tokens has become the default by now.
-        args._max_tokens_explicit = max_tokens not in (None, DEFAULT_MAX_TOKENS)
+        args._max_tokens_explicit = has_explicit_max_tokens
         args.web_search = False
         args.web_fetch = False
         args.prompt_caching = False
