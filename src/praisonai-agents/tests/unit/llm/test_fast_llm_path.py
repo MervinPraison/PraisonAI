@@ -746,6 +746,51 @@ def test_assigned_client_options_reach_both_routes(monkeypatch, transport):
     assert fast._sdk_client.api_key == "sk-newer"
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+def test_organization_and_project_stay_with_the_client(monkeypatch, transport, is_async):
+    _set_mode(monkeypatch, True)
+    monkeypatch.setenv("OPENAI_ORG_ID", "org-original")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "project-original")
+    server = ScriptedServer([(200, {}, completion())])
+
+    async def run():
+        owner = OpenAIClient(base_url=server.url, max_retries=0)
+        client = owner.async_client if is_async else owner.sync_client
+        monkeypatch.setenv("OPENAI_ORG_ID", "org-later")
+        monkeypatch.setenv("OPENAI_PROJECT_ID", "project-later")
+
+        async def send(**kwargs):
+            result = client.chat.completions.create(
+                model="m", messages=[{"role": "user", "content": "x"}], **kwargs
+            )
+            if is_async:
+                await result
+
+        await send()
+        await send(extra_headers={"X": "fallback"})
+        client.organization, client.project = "org-assigned", "project-assigned"
+        await send()
+        await send(extra_headers={"X": "fallback"})
+        if is_async:
+            await client.close()
+        else:
+            client.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.close()
+
+    assert len(transport.calls) == 2
+    assert [(headers.get("openai-organization"), headers.get("openai-project"))
+            for _, headers, _ in server.requests] == [
+        ("org-original", "project-original"),
+        ("org-original", "project-original"),
+        ("org-assigned", "project-assigned"),
+        ("org-assigned", "project-assigned"),
+    ]
+
+
 def _logprobs_completion():
     body = completion("see [1]")
     body["choices"][0]["logprobs"] = {"content": [{"token": "see", "logprob": -0.25, "bytes": [115],

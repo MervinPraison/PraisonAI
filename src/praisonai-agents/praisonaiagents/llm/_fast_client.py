@@ -494,7 +494,14 @@ class _Chat:
 
 
 # Options the SDK stores unchanged; base_url and timeout come back normalised, so they read from it.
-_LOCAL_TYPES = {"api_key": str, "max_retries": int}
+_SCOPE_FIELDS = (
+    ("organization", "OPENAI_ORG_ID", "OpenAI-Organization"),
+    ("project", "OPENAI_PROJECT_ID", "OpenAI-Project"),
+)
+_LOCAL_TYPES = {
+    "api_key": (str,), "max_retries": (int,),
+    "organization": (str, type(None)), "project": (str, type(None)),
+}
 
 
 def _option(name):
@@ -502,7 +509,7 @@ def _option(name):
     def get(self):
         with self._sdk_lock:
             client, value = self._sdk_client, self._options[name]
-        if client is None and name in _LOCAL_TYPES and type(value) is _LOCAL_TYPES[name]:
+        if client is None and type(value) in _LOCAL_TYPES.get(name, ()):
             return value  # same value and type the SDK client would give; no need to build it
         return getattr(self._sdk() if client is None else client, name)
 
@@ -529,12 +536,15 @@ class _FastClientBase:
     """What :class:`FastOpenAIClient` and :class:`AsyncFastOpenAIClient` share."""
 
     api_key, base_url, timeout, max_retries = (_option(n) for n in ("api_key", "base_url", "timeout", "max_retries"))
+    organization = _option("organization")
+    project = _option("project")
 
     def __init__(self, api_key, base_url, max_retries, timeout, sdk_factory):
         self._sdk_factory = sdk_factory
         self._options = {"api_key": api_key, "base_url": base_url,
                          "max_retries": _SDK_DEFAULT_MAX_RETRIES if max_retries is None else max_retries,
                          "timeout": _DEFAULT if timeout is None else timeout}
+        self._options.update((name, os.environ.get(env)) for name, env, _ in _SCOPE_FIELDS)
         self._assigned = {}  # options set after construction; applied to the SDK client too
         self._sdk_client = None
         self._closed = False
@@ -547,7 +557,9 @@ class _FastClientBase:
             if self._sdk_client is None:
                 logger.debug("Fast LLM path: building the openai SDK client")
                 client = self._sdk_factory()
-                for name, value in self._assigned.items():
+                options = {name: self._options[name] for name, _, _ in _SCOPE_FIELDS}
+                options.update(self._assigned)
+                for name, value in options.items():
                     setattr(client, name, value)
                 if self._closed and not isinstance(self, AsyncFastOpenAIClient):
                     client.close()  # used after close(): fail as a closed SDK client does
@@ -604,9 +616,12 @@ class _FastClientBase:
         data = json.dumps(_wire(body), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
                    "Accept": "application/json"}
-        for env, header in (("OPENAI_ORG_ID", "OpenAI-Organization"), ("OPENAI_PROJECT_ID", "OpenAI-Project")):
-            if os.environ.get(env):
-                headers[header] = os.environ[env]
+        for name, _, header in _SCOPE_FIELDS:
+            value = options[name]
+            if value is not None:
+                if not isinstance(value, str):
+                    raise _Ineligible(f"{name} type")
+                headers[header] = value
         return transport, (url, headers, data, timeout, max_retries)
 
     @staticmethod
