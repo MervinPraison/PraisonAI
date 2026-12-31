@@ -2104,7 +2104,7 @@ class ToolExecutionMixin:
             note = f"{start}{self._truncate_tool_result(function_name, text, tool_call_id)}{end}"
             return result if note == result.note else dataclasses.replace(result, note=note)
         try:
-            result_str = str(result)
+            full_str = result_str = str(result)
             error = result.get("error") if isinstance(result, dict) else None
 
             # Get configured limit
@@ -2154,8 +2154,8 @@ class ToolExecutionMixin:
                         )
                         
                         # Store the full output
-                        artifact_ref = self._artifact_store.store(result_str, metadata)
-                        logger.debug(f"Stored {function_name} output ({len(result_str)} bytes) as artifact {artifact_ref.artifact_id}")
+                        artifact_ref = self._artifact_store.store(full_str, metadata)  # with the flags beside an error
+                        logger.debug(f"Stored {function_name} output ({len(full_str)} bytes) as artifact {artifact_ref.artifact_id}")
                         
                         # Register artifact retrieval tools if not already registered
                         if not hasattr(self, '_artifact_tools_registered'):

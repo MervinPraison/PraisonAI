@@ -3685,7 +3685,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 request_limiter = (
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=True) else None
                 )
-                with self._next_model_binding(llm, current, index, lambda: not tools_ran), \
+                with self._next_model_binding(llm, current, index,
+                                              lambda: not (tools_ran or heard["answer_streamed"])), \
                         self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token), \
                         adopt(llm, llm) if internal else contextlib.nullcontext():
                     if request_limiter is None:

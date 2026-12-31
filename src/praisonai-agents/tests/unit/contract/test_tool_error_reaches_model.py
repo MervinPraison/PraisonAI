@@ -348,3 +348,19 @@ def test_an_error_beside_a_long_field_is_still_cut():
     result = {"error": "E" * 9000, "log": "L" * 8000}
 
     assert len(str(agent._truncate_tool_result("load", result))) < len(str(result))
+
+
+def test_the_stored_output_of_a_long_error_keeps_the_flags_beside_it():
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", output="silent")
+    agent.tool_output_limit = 1000
+    stored = []
+
+    class Store:
+        def store(self, text, metadata):
+            stored.append(text)
+            raise RuntimeError("kept for the test only")
+
+    agent._artifact_store = Store()
+    agent._truncate_tool_result("load", {"error": "E" * 5000, "cursor": "page-17"})
+
+    assert "page-17" in stored[0]
