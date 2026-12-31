@@ -9,6 +9,7 @@
 import { forkAgent, isSdkAgent, isSdkTeam, prepareAgent, sharesMemory } from '../agent/fork';
 import type { Agent } from '../agent/simple';
 import { linkAbortSignal } from '../utils/abort-link';
+import { markServesOthers } from '../utils/serves-others';
 
 /** What a route needs from an agent. */
 export interface RouteAgent {
@@ -118,6 +119,7 @@ async function forRequest(agent: any, history: Turn[], shared: boolean): Promise
 
 async function startRequest(source: RouteAgentSource, body: unknown): Promise<{ own: RouteAgent; prompt: string }> {
   const { prompt, history } = readBody(body);
+  markServesOthers();
   const made = typeof source === 'function' && !('chat' in source);
   return { own: await forRequest(made ? await source() : source, history, !made), prompt };
 }

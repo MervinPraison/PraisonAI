@@ -67,6 +67,7 @@ import { linkAbortSignal } from '../utils/abort-link';
 import { Logger } from '../utils/logger';
 import { nodeRequire } from '../utils/node-require';
 import { isMissingPackage, MissingPackageError, optionalImport } from '../utils/optional-import';
+import { markServesOthers } from '../utils/serves-others';
 
 /** For serve(): a bundler can include it. */
 async function importExpress(): Promise<any> {
@@ -235,6 +236,7 @@ export class AgentOS implements AgentOSProtocol {
      * @returns Express app instance
      */
     private _createApp(): any {
+        markServesOthers(); // tasks made through any route are made for others
         const express = this._express ??= loadExpress();
         const app = express();
 

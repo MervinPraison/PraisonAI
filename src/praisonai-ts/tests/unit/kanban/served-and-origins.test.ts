@@ -2,9 +2,18 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { Agent } from '../../../src/agent';
+import { createPagesHandler, createRouteHandler } from '../../../src/ai/nextjs';
+import { createHonoHandler } from '../../../src/ai/server';
 import { openTurns, type TurnApproval } from '../../../src/ai/tool-approval';
+import { startWebhookServer } from '../../../src/bots/http';
 import { openWithAnyDriver } from '../../../src/db/sqlite-driver';
 import { getKanbanTools, SQLiteKanbanStore } from '../../../src/kanban';
+import { MCPServer } from '../../../src/mcp/server';
+import { AgentSessions } from '../../../src/os/agent-sessions';
+import { AgentOS } from '../../../src/os/agentos';
+import { A2A } from '../../../src/ui/a2a';
+import { servesOthers } from '../../../src/utils/serves-others';
 import { hasPython, inPython } from './python';
 
 let dir: string;
@@ -268,5 +277,70 @@ result = {"local": t_local.id, "served": t_served.id, "origin": t_origin.id}`);
       user_id: 'U1',
       user_name: 'bob',
     });
+  });
+});
+
+/** A lookup that finds nothing answers `undefined` in one SQLite driver and `null` in the other. */
+describe.each(['node', 'better-sqlite3'])('with the %s driver', (driver) => {
+  it('a local task is not made for others', async () => {
+    process.env.PRAISONAI_SQLITE_DRIVER = driver;
+    const store = new SQLiteKanbanStore({ path: join(dir, 'driver.db') });
+    try {
+      const task = await store.createTask({ title: 'Local task' });
+      expect(await store.madeForOthers(task.id)).toBe(false);
+      expect(await store.madeForOthers('no-such-task')).toBe(false);
+      await store.markServed(task.id);
+      expect(await store.madeForOthers(task.id)).toBe(true);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+// Last: what a server marks holds for the rest of the process.
+describe('a process with a server', () => {
+  it('records its tasks as made for others, also outside a bot turn', async () => {
+    new AgentSessions(1);
+    const task = await board.createTask({ title: 'From a server', status: 'ready' });
+    expect(await board.madeForOthers(task.id)).toBe(true);
+    const local = await board.createTask({ title: 'Explicit local' }, { served: false });
+    expect(await board.madeForOthers(local.id)).toBe(false);
+  });
+});
+
+describe('a server marks the process as serving others', () => {
+  const flag = Symbol.for('praisonai.servesOthers');
+  const forget = () => { delete (globalThis as { [flag]?: boolean })[flag]; };
+  afterEach(forget);
+
+  const starts: Array<[string, () => unknown]> = [
+    ['a route handler of your own', () => createRouteHandler({ handler: async () => 'ok' })],
+    ['a pages handler', () => createPagesHandler({ handler: async () => 'ok' })],
+    ['a server handler', () => createHonoHandler({ handler: async () => 'ok' })],
+    ['an endpoint mounted in a server of your own', () => new A2A({ agent: new Agent({ instructions: 'Help.' }) })],
+    ['a webhook server', async () => (await startWebhookServer(async () => new Response('ok'), {
+      port: 0, host: '127.0.0.1', path: '/hook', name: 'test', secret: 'test-secret',
+    })).close()],
+    ['an MCP server over HTTP', async () => {
+      const server = new MCPServer({ name: 'test' });
+      await server.startHttp(0);
+      await server.stop();
+    }],
+    ['an AgentOS app', () => new AgentOS({ agents: [] }).getApp()],
+  ];
+
+  it.each(starts)('%s', async (_name, start) => {
+    forget();
+    expect(servesOthers()).toBe(false);
+    await start();
+    expect(servesOthers()).toBe(true);
+    const task = await board.createTask({ title: 'Asked for over the network' });
+    expect(await board.madeForOthers(task.id)).toBe(true);
+  });
+
+  it('leaves the process as it was when the route handler cannot be made', () => {
+    forget();
+    expect(() => createRouteHandler({})).toThrow('needs an `agent` or a `handler`');
+    expect(servesOthers()).toBe(false);
   });
 });

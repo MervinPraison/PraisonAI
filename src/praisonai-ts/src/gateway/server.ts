@@ -41,6 +41,7 @@ import type { Members, Seat } from './members';
 import { GatewayMetrics } from './metrics';
 import type { GatewayReloads, ReloadStatus } from './reload';
 import type { SuspendedTurn } from './suspended-runs';
+import { markServesOthers } from '../utils/serves-others';
 
 export type { OperatorGrant, OperatorScope } from './access';
 
@@ -322,6 +323,7 @@ export class WebSocketGateway {
     // @ts-ignore - optional dependency
     const ws: any = await optionalImport('ws', () => import('ws'), { neededBy: 'The gateway' });
     if (this.options.sessionVisibility === 'shared') this.Members = (await import('./members')).Members;
+    markServesOthers();
     const { createServer } = await import('http');
     const Sockets = ws.WebSocketServer ?? ws.default.WebSocketServer;
     const sockets = new Sockets({ noServer: true, maxPayload: this.options.maxPayload ?? 1024 * 1024 });

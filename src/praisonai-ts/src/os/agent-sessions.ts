@@ -24,6 +24,7 @@ import { Logger } from '../utils/logger';
 import { forkAgent, isSdkAgent, prepareAgent, sharesMemory } from '../agent/fork';
 import { servedEvents, type Answerer, type ServedEvent } from '../agent/served-events';
 import type { Agent, AgentStreamOptions } from '../agent/simple';
+import { markServesOthers } from '../utils/serves-others';
 
 export interface ChatAgent extends Answerer {
     chat: (message: string, ...rest: any[]) => Promise<string>;
@@ -54,7 +55,9 @@ export class AgentSessions {
     private nextAgentId = 0;
 
     /** @param maxSessions Conversations kept in memory; the least recently used idle one goes first. */
-    constructor(private readonly maxSessions: number, private readonly server = 'AgentOS') {}
+    constructor(private readonly maxSessions: number, private readonly server = 'AgentOS') {
+        markServesOthers();
+    }
 
     /** Conversations currently kept in memory. */
     get size(): number {

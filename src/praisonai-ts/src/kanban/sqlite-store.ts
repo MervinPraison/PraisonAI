@@ -11,6 +11,7 @@ import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { turnApproval } from '../ai/tool-approval';
 import { openWithAnyDriver, type SqliteConnection, type SqliteParam } from '../db/sqlite-driver';
+import { servesOthers } from '../utils/serves-others';
 import { randomUUID } from '../utils/uuid';
 import {
   KANBAN_RUN_OUTCOMES,
@@ -49,7 +50,7 @@ export interface SQLiteKanbanStoreOptions {
   board?: string;
   /**
    * Whether tasks created through this store are recorded in `task_served`.
-   * When omitted, detected from an active bot turn or `PRAISONAI_KANBAN_SERVED`.
+   * When omitted, true in a process that serves others (a server or a bot), or with `PRAISONAI_KANBAN_SERVED`.
    */
   served?: boolean;
 }
@@ -79,8 +80,8 @@ const DEFAULT_MAX_RETRIES = 3;
 const PATIENCE_MS = 30_000;
 const TRUTHY_ENV = new Set(['1', 'true', 'yes', 'on']);
 
-function servesOthers(): boolean {
-  if (turnApproval() !== undefined) return true;
+function createdForOthers(): boolean {
+  if (servesOthers() || turnApproval() !== undefined) return true;
   return TRUTHY_ENV.has((process.env.PRAISONAI_KANBAN_SERVED || '').trim().toLowerCase());
 }
 
@@ -443,7 +444,7 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
   async createTask(task: NewKanbanTask, { idempotencyKey, served, origin }: CreateKanbanTaskOptions = {}): Promise<KanbanTask> {
     const { status = 'todo', board = this.board, tenant = 'default', max_retries } = task;
     checkStatus(status);
-    const isServed = served ?? this.served ?? servesOthers();
+    const isServed = served ?? this.served ?? createdForOthers();
     const serializedOrigin = serializeOrigin(origin);
     const now = timeText();
     const row: Record<string, SqliteParam> = {
@@ -475,7 +476,7 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
   madeForOthers(id: string): Promise<boolean> {
     return this.read((db) => db.prepare(
       'SELECT 1 FROM task_served WHERE task_id = ? UNION SELECT 1 FROM task_origins WHERE task_id = ?',
-    ).get(id, id) !== undefined);
+    ).get(id, id) != null);
   }
 
   /** Record that the task was created for a remote caller (bot, gateway, or server). */

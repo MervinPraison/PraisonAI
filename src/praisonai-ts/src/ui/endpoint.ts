@@ -7,6 +7,7 @@ import type { Answerer } from '../agent/served-events';
 import { FOREIGN_PAGE, isFromForeignPage, requireBindToken, tokenMatches } from '../utils/bind-guard';
 import { setHidden } from '../utils/hidden';
 import { corsHeaders, errorResponse, jsonResponse, sendResponse, toNodeHandler, type NodeHandler } from '../utils/web-server';
+import { markServesOthers } from '../utils/serves-others';
 
 export interface EndpointOptions {
   /** The agent that answers. Each conversation gets its own copy of it. */
@@ -51,6 +52,7 @@ export abstract class AgentEndpoint {
     this.corsOrigins = options.corsOrigins;
     this.maxSessions = options.maxSessions ?? 1000;
     setHidden(this, { agent: options.agent, agents: options.agents, authToken: options.authToken, server: undefined });
+    markServesOthers(); // also when mounted in a server of one's own
   }
 
   /** The answer to a request for one of this server's routes, or `undefined`. */

@@ -10,6 +10,7 @@ import {
   type CorsRules,
 } from '../utils/web-server';
 import { redactError } from '../observability/redact';
+import { markServesOthers } from '../utils/serves-others';
 
 export interface ServerHandler {
   /** Handle a request */
@@ -100,6 +101,7 @@ function setHeaders(res: any, headers: Record<string, string>): void {
  * ```
  */
 export function createHttpHandler(config: ServerHandlerConfig): ServerHandler {
+  markServesOthers();
   return {
     handle: async (req: IncomingMessage, res: ServerResponse) => {
       const json = (body: unknown, status = 200) => {
@@ -144,6 +146,7 @@ export function createHttpHandler(config: ServerHandlerConfig): ServerHandler {
  * ```
  */
 export function createExpressHandler(config: ServerHandlerConfig): (req: any, res: any) => Promise<void> {
+  markServesOthers();
   return async (req: any, res: any) => {
     // Without express.json() the body is still to be read.
     const read = async () => (req.body === undefined && req.readable ? parseJsonBody(req) : req.body);
@@ -184,6 +187,7 @@ async function sendThrough(config: ServerHandlerConfig, read: () => Promise<unkn
  * ```
  */
 export function createHonoHandler(config: ServerHandlerConfig): (c: any) => Promise<Response> {
+  markServesOthers();
   return async (c: any) => {
     const headers = corsHeaders(config.cors, c.req.header?.('origin'));
     if (config.cors && c.req.method === 'OPTIONS') return new Response(null, { status: 204, headers });
@@ -222,6 +226,7 @@ export function createHonoHandler(config: ServerHandlerConfig): (c: any) => Prom
  * ```
  */
 export function createFastifyHandler(config: ServerHandlerConfig): (request: any, reply: any) => Promise<void> {
+  markServesOthers();
   return async (request: any, reply: any) => {
     for (const [name, value] of Object.entries(corsHeaders(config.cors, request.headers?.origin))) reply.header(name, value);
     if (config.cors && request.method === 'OPTIONS') return reply.status(204).send();
@@ -263,6 +268,7 @@ export function createFastifyHandler(config: ServerHandlerConfig): (request: any
  * ```
  */
 export function createNestHandler(config: ServerHandlerConfig): (body: any, res: any) => Promise<void> {
+  markServesOthers();
   return async (body: any, res: any) => {
     await sendThrough(config, async () => body, body, res);
   };
