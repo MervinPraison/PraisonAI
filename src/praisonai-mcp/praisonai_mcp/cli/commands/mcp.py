@@ -234,6 +234,30 @@ def mcp_remove(
         output.print_success(f"Removed MCP server: {name}")
 
 
+def _raw_server_entries(data: Any) -> Dict[str, Any]:
+    """Mirror ``parse_mcp_servers`` container extraction to inspect raw fields."""
+    if not isinstance(data, dict):
+        return {}
+    for key in ("mcpServers", "servers", "mcp_servers"):
+        if isinstance(data.get(key), dict):
+            return data[key]
+    nested = data.get("mcp")
+    if isinstance(nested, dict) and isinstance(nested.get("servers"), dict):
+        return nested["servers"]
+    return data
+
+
+def _timeout_from_sec(raw_entry: Any) -> bool:
+    """Return True when the effective timeout field in ``raw_entry`` came from ``tool_timeout_sec``."""
+    if not isinstance(raw_entry, dict):
+        return False
+    last_key = None
+    for key in raw_entry:
+        if key in ("timeout", "tool_timeout_sec"):
+            last_key = key
+    return last_key == "tool_timeout_sec"
+
+
 @app.command("import")
 def mcp_import(
     editor: Optional[str] = typer.Argument(None, help="Editor id (e.g. cursor, claude-desktop, claude-code, vscode, codex)"),
@@ -262,7 +286,9 @@ def mcp_import(
         has_std = any(isinstance(data.get(k), dict) for k in ("mcpServers", "servers", "mcp_servers")) or (
             isinstance(data.get("mcp"), dict) and isinstance(data["mcp"].get("servers"), dict)
         )
-        servers = parse_mcp_servers(node if isinstance(node, dict) else (data if (client is None or has_std) else {}))
+        raw_input = node if isinstance(node, dict) else (data if (client is None or has_std) else {})
+        raw_entries = _raw_server_entries(raw_input)
+        servers = parse_mcp_servers(raw_input)
     except (KeyError, config_io.ConfigError, ValueError) as exc:
         output.print_error(str(exc))
         raise typer.Exit(1)
@@ -288,6 +314,17 @@ def mcp_import(
             skipped.append(name)
             continue
         stored: Dict[str, Any] = {**entry, "enabled": entry.get("enabled", True), "type": "remote" if "url" in entry else "local"}
+        if "timeout" in stored and _timeout_from_sec(raw_entries.get(name)):
+            raw_timeout = stored["timeout"]
+            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+                stored["timeout"] = int(round(raw_timeout * 1000))
+            elif isinstance(raw_timeout, str):
+                try:
+                    parsed_timeout = float(raw_timeout)
+                except ValueError:
+                    parsed_timeout = None
+                if parsed_timeout is not None:
+                    stored["timeout"] = int(round(parsed_timeout * 1000))
         if stored["type"] == "local":
             stored.setdefault("args", [])
             stored.setdefault("env", {})
@@ -993,9 +1030,9 @@ def mcp_logout(
         
         auth_storage = MCPAuthStorage()
         
-        # Check if there are credentials to remove
+        # Check if there are credentials or client metadata to remove
         entry = auth_storage.get(name)
-        if not entry or not entry.get("tokens"):
+        if not entry:
             output.print_info(f"No credentials stored for: {name}")
             return
         

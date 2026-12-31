@@ -163,3 +163,115 @@ def test_listing_and_search_print_the_same_tool_rows(capsys, monkeypatch):
     for row in (first, second):
         assert row.startswith("  • praisonai.") and row.count("\n    ") == 1
     assert more.startswith("More results available. Use --cursor ")
+
+
+def test_write_client_config_preserves_user_env_on_regenerate(tmp_path, monkeypatch):
+    from praisonai_mcp.mcp_server.recipe_cli import write_client_config
+
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    target = tmp_path / "claude_desktop_config.json"
+    target.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "praisonai": {
+                        "command": "old-praisonai",
+                        "args": ["mcp", "serve"],
+                        "env": {"OPENAI_API_KEY": "sk-user", "CUSTOM_FLAG": "1"},
+                    },
+                    "other": {"command": "npx", "args": ["other"]},
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    assert MCPServerCLI().handle(
+        ["config-generate", "--client", "claude-desktop", "--output", str(target)]
+    ) == 0
+    written = json.loads(target.read_text(encoding="utf-8"))
+    assert written["mcpServers"]["other"] == {"command": "npx", "args": ["other"]}
+    assert written["mcpServers"]["praisonai"] == {
+        "command": "praisonai",
+        "args": ["mcp", "serve", "--transport", "stdio"],
+        "env": {"OPENAI_API_KEY": "sk-user", "CUSTOM_FLAG": "1"},
+    }
+
+    # Merging incoming env keeps user-only keys while letting incoming keys apply/override
+    incoming = {
+        "mcpServers": {
+            "praisonai": {
+                "command": "praisonai-mcp",
+                "args": ["serve", "--transport", "stdio"],
+                "env": {"CUSTOM_FLAG": "2", "NEW_KEY": "added"},
+            }
+        }
+    }
+    write_client_config(str(target), incoming)
+    merged = json.loads(target.read_text(encoding="utf-8"))
+    assert merged["mcpServers"]["praisonai"]["env"] == {
+        "OPENAI_API_KEY": "sk-user",
+        "CUSTOM_FLAG": "2",
+        "NEW_KEY": "added",
+    }
+    # Caller's config dict was not mutated
+    assert incoming["mcpServers"]["praisonai"]["env"] == {
+        "CUSTOM_FLAG": "2",
+        "NEW_KEY": "added",
+    }
+
+
+def test_write_client_config_preserves_env_for_vscode_and_generic_same_name(tmp_path):
+    from praisonai_mcp.mcp_server.recipe_cli import write_client_config
+
+    vscode_file = tmp_path / "settings.json"
+    vscode_file.write_text(
+        json.dumps(
+            {
+                "mcp.servers": {
+                    "my-recipe": {
+                        "command": "old",
+                        "args": [],
+                        "env": {"SECRET": "keep-me"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_client_config(
+        str(vscode_file),
+        {"mcp.servers": {"my-recipe": {"command": "praisonai-mcp", "args": ["serve-recipe", "my-recipe"]}}},
+    )
+    vscode_out = json.loads(vscode_file.read_text(encoding="utf-8"))
+    assert vscode_out["mcp.servers"]["my-recipe"]["env"] == {"SECRET": "keep-me"}
+
+    # Generic single-server format: preserve env for same server name, do not leak across different names
+    generic_file = tmp_path / "generic.json"
+    generic_file.write_text(
+        json.dumps(
+            {
+                "server": {
+                    "name": "r1",
+                    "command": "old",
+                    "args": [],
+                    "env": {"RECIPE_KEY": "v1"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_client_config(
+        str(generic_file),
+        {"server": {"name": "r1", "command": "praisonai-mcp", "args": ["serve-recipe", "r1"]}},
+    )
+    same_out = json.loads(generic_file.read_text(encoding="utf-8"))
+    assert same_out["server"]["env"] == {"RECIPE_KEY": "v1"}
+
+    write_client_config(
+        str(generic_file),
+        {"server": {"name": "r2", "command": "praisonai-mcp", "args": ["serve-recipe", "r2"]}},
+    )
+    diff_out = json.loads(generic_file.read_text(encoding="utf-8"))
+    assert "env" not in diff_out["server"]
