@@ -6,6 +6,7 @@ with fewer branches.
 """
 import pytest
 
+from praisonaiagents import Agent
 from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 
 
@@ -13,9 +14,9 @@ from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_MODEL_NAME", "MODEL_NAME"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(Agent, "_default_model", "gpt-4o-mini")
+    monkeypatch.setattr(Agent, "_default_model_checked", True)
+
 
 AGENTS = """
 name: fan-out
