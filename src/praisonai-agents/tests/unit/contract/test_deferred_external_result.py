@@ -128,3 +128,14 @@ def test_late_result_does_not_outlive_its_call(stub, mode, monkeypatch):  # noqa
     get_deferred_resolver().resolve(f"cleared-{mode}", LATE)
     clearing.join(10)
     assert agent.chat_history == []
+
+
+def test_truncate_deferred_result_never_raises(stub):  # noqa: F811
+    """An error while truncating a deferred result returns it unchanged."""
+    class _BrokenNote:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+    agent = _agent("openai_client", stub)
+    deferred = defer(note=_BrokenNote(), handle_id="broken-note")
+    assert agent._truncate_tool_result("local_lookup", deferred) is deferred

@@ -2167,19 +2167,19 @@ class ToolExecutionMixin:
         and async tool paths so both send the model the same bounded result.
         Never raises: on any failure the result is returned unchanged.
         """
-        from ..tools.call_executor import DeferredToolResult
-        if isinstance(result, DeferredToolResult):
-            # Only the note goes to the model now; the handle brings the late result.
-            from ..tools.trust import EXTERNAL_CONTENT_FENCE_CLOSE, EXTERNAL_CONTENT_FENCE_OPEN
-            note = str(result.note)
-            start, end = f"{EXTERNAL_CONTENT_FENCE_OPEN}\n", f"\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
-            if not (result.external and note.startswith(start) and note.endswith(end)):
-                start = end = ""
-            # The limits are for the note itself: its two marker lines always stay.
-            text = note[len(start):len(note) - len(end)]
-            note = f"{start}{self._truncate_tool_result(function_name, text, tool_call_id)}{end}"
-            return result if note == result.note else dataclasses.replace(result, note=note)
         try:
+            from ..tools.call_executor import DeferredToolResult
+            if isinstance(result, DeferredToolResult):
+                # Only the note goes to the model now; the handle brings the late result.
+                from ..tools.trust import EXTERNAL_CONTENT_FENCE_CLOSE, EXTERNAL_CONTENT_FENCE_OPEN
+                note = str(result.note)
+                start, end = f"{EXTERNAL_CONTENT_FENCE_OPEN}\n", f"\n{EXTERNAL_CONTENT_FENCE_CLOSE}"
+                if not (result.external and note.startswith(start) and note.endswith(end)):
+                    start = end = ""
+                # The limits are for the note itself: its two marker lines always stay.
+                text = note[len(start):len(note) - len(end)]
+                note = f"{start}{self._truncate_tool_result(function_name, text, tool_call_id)}{end}"
+                return result if note == result.note else dataclasses.replace(result, note=note)
             full_str = result_str = str(result)
             error = result.get("error") if isinstance(result, dict) else None
 
