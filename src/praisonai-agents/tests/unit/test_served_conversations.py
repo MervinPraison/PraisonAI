@@ -152,8 +152,9 @@ def test_tasks_of_other_contexts_need_the_token(server, method):
     with client_of("agent", "a2a-send") as client:
         say(client, "a2a-send", "a", "ALICE")
         assert rpc(client, method, {}).json()["error"]["code"] == -32602
-        assert "ALICE" not in rpc(client, method, {"contextId": "b"}).text
-        assert "ctx" not in rpc(client, method, {"contextId": "a"}).json().get("error", "")
+        other = rpc(client, method, {"contextId": "b"}).json()
+        assert "result" in other and "ALICE" not in str(other)
+        assert "ALICE" in str(rpc(client, method, {"contextId": "a"}).json()["result"])
     with client_of("agent", "a2a-send", auth_token="secret") as client:
         assert "result" in rpc(client, method, {}, Authorization="Bearer secret").json()
 

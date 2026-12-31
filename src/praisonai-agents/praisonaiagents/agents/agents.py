@@ -3650,13 +3650,15 @@ class AgentTeam(SpawnAnnounceProtocol):
                 "leave the session out to keep them apart.",
                 ", ".join(repr(members[key].name) for key in stored),
             )
-        for key in members:
+        for key in set(members) - stored:  # a stored session keeps its own messages
             histories.setdefault(key, AsyncSafeState([]))
         try:
             with self._batch_item_histories(histories):
                 yield
         finally:
-            for key in set(histories) - set(members):  # made for this run, and their ids are free again
+            # An agent that the run made stays if a task keeps it (agent_config); the others' ids are free again.
+            kept = set(members) | {id(task.agent) for task in self.tasks.values()}
+            for key in set(histories) - kept:
                 del histories[key]
 
     def _join_batch_item(self, agent):

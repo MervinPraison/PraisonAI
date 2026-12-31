@@ -8,7 +8,7 @@ import asyncio
 from praisonaiagents._logging import get_logger
 from typing import Dict, List, Optional, TYPE_CHECKING
 
-from praisonaiagents.ui._access import access_check
+from praisonaiagents.ui._access import access_check, cors_headers
 from praisonaiagents.ui._conversations import Conversations
 from praisonaiagents.ui.a2a import wire
 from praisonaiagents.ui.a2a.types import AgentCard
@@ -188,7 +188,7 @@ class A2A:
     
     def _create_router(self) -> "APIRouter":
         """Create FastAPI router with A2A endpoints."""
-        from fastapi import APIRouter, Depends, Request
+        from fastapi import APIRouter, Depends, Request, Response
         from fastapi.responses import JSONResponse
         
         router = APIRouter(prefix=self.prefix, tags=self.tags)
@@ -214,8 +214,16 @@ class A2A:
         # JSON-RPC 2.0 endpoint for A2A protocol
         # Only this endpoint checks its caller, not the discovery endpoints
         check = access_check("A2A", self.auth_token or None, self.allowed_origins)
-        @router.post("/a2a", dependencies=[Depends(check)])
-        async def handle_jsonrpc(request: Request):
+        def cors(request: Request) -> dict:
+            origin, host = request.headers.get("origin"), request.headers.get("host")
+            return cors_headers(origin, host, self.allowed_origins)
+
+        @router.options("/a2a")
+        async def preflight(request: Request):
+            """Tell a browser whether its page may call POST /a2a."""
+            return Response(status_code=204, headers=cors(request))
+
+        async def answer_request(request: Request):
             """
             Handle A2A JSON-RPC 2.0 requests.
             
@@ -284,17 +292,29 @@ class A2A:
                 return _jsonrpc_error(
                     request_id, -32601, f"Method not found: {method}"
                 )
-        
+
+        @router.post("/a2a", dependencies=[Depends(check)])
+        async def handle_jsonrpc(request: Request):
+            response = await answer_request(request)
+            response.headers.update(cors(request))  # an allowed page may read the answer
+            return response
+
         return router
     
-    def _answer(self, context_id: str, user_input: str):
+    def _answer(self, context_id: str, user_input: str, task_id: str):
         """Run the agent or team on ``context_id``'s own history. Returns the reply and that history."""
         from praisonaiagents.ui.a2a.conversion import chat_in_turn
 
         entity = self._conversations.get(context_id)
         if self.agent:
             return chat_in_turn(entity, user_input)
-        return entity.start(user_input), None
+        return entity.start(user_input, wanted=lambda: not self._is_cancelled(task_id)), None
+
+    def _is_cancelled(self, task_id: str) -> bool:
+        from praisonaiagents.ui.a2a.types import TaskState
+
+        task = self.task_store.get_task(task_id)
+        return task is not None and task.status.state == TaskState.CANCELLED
 
     async def _handle_message_send(self, request_id, params: dict, v1: bool = False):
         """Handle message/send — create task, run agent, return result."""
@@ -334,7 +354,7 @@ class A2A:
             async def _background_process(task_id, user_input_text):
                 try:
                     self.task_store.update_status(task_id, TaskState.WORKING)
-                    response, history = await asyncio.to_thread(self._answer, task.context_id, user_input_text)
+                    response, history = await asyncio.to_thread(self._answer, task.context_id, user_input_text, task_id)
                     response_msg = praisonai_to_a2a_message(str(response), task_id=task_id)
                     artifact = create_response_artifact(str(response), chat_history=history)
                     self.task_store.add_to_history(task_id, response_msg)
@@ -369,7 +389,7 @@ class A2A:
             user_input = extract_user_input([message])
             
             # Run agent or agents (offload sync call to thread pool)
-            response, history = await asyncio.to_thread(self._answer, task.context_id, user_input)
+            response, history = await asyncio.to_thread(self._answer, task.context_id, user_input, task.id)
             
             # Create response message and artifact
             response_msg = praisonai_to_a2a_message(

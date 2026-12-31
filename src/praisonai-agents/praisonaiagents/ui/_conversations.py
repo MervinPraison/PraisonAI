@@ -67,7 +67,7 @@ def _copy_agent(agent: Any, conversation_id: str) -> Any:
                 setattr(copy, name, value)
     # One budget, usage total and request rate for all callers.
     copy._rate_limiter = agent._rate_limiter
-    copy._record_llm_usage, copy._budget_cost = agent._record_llm_usage, agent._budget_cost
+    copy._record_llm_usage, copy._budget_cost = _usage_recorder(agent, copy), agent._budget_cost
     copy._hooks_registry_param = agent._hooks_registry_param
     copy._runtime_config = agent._runtime_config
     copy.stream_emitter = agent.stream_emitter  # callbacks that the host added
@@ -80,6 +80,18 @@ def _copy_agent(agent: Any, conversation_id: str) -> Any:
         digest = hashlib.sha256(conversation_id.encode("utf-8", "surrogatepass")).hexdigest()[:16]
         copy._bind_channel_session(f"{stored or agent.name}-{digest}")
     return copy
+
+
+def _usage_recorder(agent: Any, copy: Any) -> Any:
+    def record(prompt_tokens, completion_tokens, cost_usd):
+        with copy._cost_lock:  # its own totals, which its stored session saves
+            copy._total_tokens_in += prompt_tokens
+            copy._total_tokens_out += completion_tokens
+            copy._total_cost += cost_usd
+            copy._llm_call_count += 1
+        agent._record_llm_usage(prompt_tokens, completion_tokens, cost_usd)
+
+    return record
 
 
 class _TeamConversation:
@@ -95,8 +107,11 @@ class _TeamConversation:
         scope = getattr(type(self._team), "_conversation_histories", None)
         return scope(self._team, self._histories) if scope else nullcontext()
 
-    def start(self, content: Any) -> Any:
+    def start(self, content: Any, wanted: Any = None) -> Any:
+        """Run the team. ``wanted`` is asked after the wait: False leaves the turn out."""
         with self._turn, self._scope():
+            if wanted is not None and not wanted():
+                return None
             return self._team.start(content)
 
     async def _astart(self, content: Any) -> Any:

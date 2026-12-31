@@ -176,3 +176,11 @@ def test_the_setting_travels_from_the_config_file(tmp_path, monkeypatch):
     assert ChannelConfigSchema(**channel).sender_auth_server == SERVER
     bot = WebSocketGateway()._build_channel_adapter("email", "t", None, BotConfig(token="t"), channel)
     assert bot._sender_auth_server == SERVER
+
+
+def test_a_single_bot_file_keeps_the_sender_server():
+    from praisonai_bot.bots._config_schema import validate_bot_config
+
+    config = validate_bot_config({"platform": "email", "token": "t", "sender_auth_server": "mx.example.com"})
+
+    assert config.channels["email"].sender_auth_server == "mx.example.com"

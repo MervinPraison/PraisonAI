@@ -3116,6 +3116,18 @@
       "title": "Auto Enable From Env",
       "type": "boolean"
     },
+    "sender_auth_server": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sender Auth Server"
+    },
     "platforms": {
       "anyOf": [
         {

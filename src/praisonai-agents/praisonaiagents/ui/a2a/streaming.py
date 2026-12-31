@@ -182,11 +182,14 @@ async def stream_agent_response(
         # terminal (and evictable) before we finish.
         task_store._pinned.add(task_id)
     
+    def cancelled():
+        task = task_store.get_task(task_id) if task_store is not None else None
+        return task is not None and task.status.state == TaskState.CANCELLED
+
     def stop_if_cancelled():
         # tasks/cancel may land while we are suspended at a yield, before
         # the call is registered: don't report work and don't start it.
-        task = task_store.get_task(task_id) if task_store is not None else None
-        if task is not None and task.status.state == TaskState.CANCELLED:
+        if cancelled():
             raise asyncio.CancelledError()
 
     fut = None
@@ -207,7 +210,11 @@ async def stream_agent_response(
         if hasattr(agent, "chat"):
             call = partial(chat_in_turn, agent)
         else:
+            from praisonaiagents.ui._conversations import _TeamConversation
+
             def call(prompt):
+                if isinstance(agent, _TeamConversation):  # it may wait behind another caller
+                    return agent.start(prompt, wanted=lambda: not cancelled()), None
                 return agent.start(prompt), None
         fut = asyncio.ensure_future(asyncio.to_thread(call, user_input))
         if running is not None:

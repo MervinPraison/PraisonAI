@@ -2980,6 +2980,17 @@ Your Role: {self.role}
                 current_owners = dict(getattr(clone, "_plugin_tool_owners", {}) or {})
                 current_owners.update(inherited_owners)
                 clone._plugin_tool_owners = current_owners
+        # llm= as a dictionary, a panel or a model object is not a clone argument.
+        clone._using_custom_llm = self._using_custom_llm
+        clone._llm_init_params = copy.copy(self._llm_init_params)
+        if self._panel_descriptor is not None:
+            clone._panel_descriptor = self._panel_descriptor
+            clone._panel_llm_kwargs = self._panel_llm_kwargs
+        elif self._llm_init_params is None and self._llm_instance is not None:
+            model = self._llm_instance
+            if type(model).__module__.startswith("praisonaiagents.llm."):
+                model = copy.copy(model)  # each agent wires its own history callback onto it
+            clone.llm, clone._llm_instance = self.llm, model
         return clone
 
     def _clone_for_bound_channel(self, session_id: str, *, session_store_factory=None) -> "Agent":

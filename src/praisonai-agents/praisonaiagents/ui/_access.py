@@ -39,12 +39,16 @@ def access_check(server: str, auth_token: Optional[str], allowed_origins: Option
     async def check(request: Request) -> None:
         nonlocal warned
         if auth_token is not None:
+            def refuse(detail: str) -> HTTPException:  # an allowed page may read why
+                origin, host = request.headers.get("origin"), request.headers.get("host")
+                return HTTPException(401, detail, headers=cors_headers(origin, host, allowed_origins))
+
             authorization = request.headers.get("authorization")
             if authorization is None:
-                raise HTTPException(status_code=401, detail="Authorization required")
+                raise refuse("Authorization required")
             scheme, _, supplied = authorization.partition(" ")
             if scheme.lower() != "bearer" or not token_matches(supplied, auth_token):
-                raise HTTPException(status_code=401, detail="Invalid token")
+                raise refuse("Invalid token")
             return
         if not origin_allowed(request.headers.get("origin"), request.headers.get("host"), allowed_origins):
             raise HTTPException(
@@ -71,6 +75,6 @@ def cors_headers(origin: Optional[str], host: Optional[str], allowed: Optional[L
     return {
         "Access-Control-Allow-Origin": origin,
         "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
-        "Access-Control-Allow-Headers": "authorization, content-type",
+        "Access-Control-Allow-Headers": "authorization, content-type, a2a-version",
         "Vary": "Origin",
     }
