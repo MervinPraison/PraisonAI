@@ -4,16 +4,23 @@ from __future__ import annotations
 
 
 
+def _always_served() -> bool:
+    """Return True so cards created through the web bridge carry the served marker."""
+    return True
+
+
 def get_kanban_store_factory():
     """Return kanban store factory for PraisonAIUI injection."""
     try:
         from praisonai_bot.kanban.sqlite_store import SQLiteKanbanStore
-        
+
         def _kanban_store_factory():
             """Create SQLite kanban store instance."""
             # Reads PRAISONAI_KANBAN_BOARD env var for board selection
-            return SQLiteKanbanStore()
-        
+            store = SQLiteKanbanStore()
+            store._serves_others = _always_served
+            return store
+
         return _kanban_store_factory
     except ImportError:
         return None
