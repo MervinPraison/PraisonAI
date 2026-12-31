@@ -79,6 +79,23 @@ def test_top_level_task_reaches_an_agent_with_an_empty_body(bucket):
 
 
 @pytest.mark.parametrize("bucket", ["agents", "roles"])
+@pytest.mark.parametrize("body", [None, {}, {"role": "Writer"}])
+def test_grafted_empty_agent_gets_role_and_goal_defaults(bucket, body):
+    # The grafted agent is promoted to ``roles``, where the shorthand
+    # defaults no longer run; without them validation rejects the run
+    # for missing role/goal even though the task survived.
+    config = {
+        bucket: {"writer": body},
+        "tasks": [{"name": "draft", "agent": "writer", "description": "Write."}],
+    }
+    writer = _normalize_yaml_config(config, strict=False)["roles"]["writer"]
+    assert writer["role"] == "Writer"
+    assert writer["goal"]
+    assert writer["backstory"]
+    assert writer["tasks"]["draft"]["description"] == "Write."
+
+
+@pytest.mark.parametrize("bucket", ["agents", "roles"])
 def test_top_level_task_reaches_an_agent_with_an_empty_tasks_section(bucket):
     # An empty ``tasks:`` section loads as None, which the schema accepts
     # (``tasks`` is optional); grafting a top-level task onto it must not

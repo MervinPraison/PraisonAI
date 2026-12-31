@@ -148,6 +148,7 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
         bucket = existing_roles or config.get("agents") or {}
         if not isinstance(bucket, dict):
             bucket = {}
+        grafted = set()
         for i, task in enumerate(tasks):
             if not isinstance(task, dict):
                 continue
@@ -186,6 +187,12 @@ def _normalize_yaml_config(config: dict, strict: bool | None = None) -> dict:
             entry[task_name] = {
                 k: v for k, v in task.items() if k != "agent"
             }
+            grafted.add(agent_key)
+        # A grafted agent lands in ``roles``, where _prepare_for_run no
+        # longer applies the shorthand defaults; fill them here so an
+        # empty-bodied agent does not fail role/goal validation.
+        for agent_key in grafted:
+            bucket[agent_key] = _agent_with_defaults(agent_key, bucket[agent_key])
         # Always merge the grafted bucket back into ``roles`` so an initially
         # empty ``roles: {}`` never leaves the run with zero agents.
         if not bucket_from_roles and bucket:
