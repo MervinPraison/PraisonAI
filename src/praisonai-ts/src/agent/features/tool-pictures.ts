@@ -45,7 +45,12 @@ function readPart(part: any): { text: string; picture?: PictureLink } | undefine
 const asNote = (part: any): string => {
   // A type of data says it is media, such as audio; a plain object with a `data` field says nothing of the kind.
   const media = /^(image|file|audio|video)$/.test(part?.type) || typeof (part?.mimeType ?? part?.mediaType) === 'string';
-  return media && typeof (part.data ?? part.image) === 'string' ? '[image: not shown]' : JSON.stringify(part) ?? '';
+  if (media && typeof (part.data ?? part.image) === 'string') return '[image: not shown]';
+  try {
+    return JSON.stringify(part) ?? '';
+  } catch {
+    return '[not shown]'; // a bigint, or an object that contains itself: the result and its picture stay
+  }
 };
 
 /** The text and the pictures of a tool result made of content parts, or undefined when it is to stay as it is. */

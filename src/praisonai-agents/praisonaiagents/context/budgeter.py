@@ -67,6 +67,7 @@ MODEL_LIMITS: Dict[str, int] = {
     # Google
     "gemini-4": 1048576,
     "gemini-3": 1048576,
+    "gemini-3-pro-image": 65536,
     "gemini-2.0-flash": 1048576,
     "gemini-1.5-pro": 2097152,
     "gemini-1.5-flash": 1000000,

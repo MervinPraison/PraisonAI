@@ -58,6 +58,14 @@ def test_a_name_that_only_looks_like_a_family_does_not_get_its_size(model):
     assert rag_budget.get_model_context_window(model) < 100000
 
 
+def test_the_picture_model_has_its_own_size_everywhere():
+    for name in ("gemini-3-pro-image", "gemini/gemini-3-pro-image-preview"):
+        assert budgeter.get_model_limit(name) == 65536
+        assert rag_budget.get_model_context_window(name) == 65536
+        assert eval_tokens.get_context_length(name) == 65536
+    assert eval_tokens.get_context_length("gemini-3.8-live") == 128000
+
+
 def test_dotted_and_capital_names_in_a_table_are_found():
     assert rag_budget.get_model_context_window("claude-3.7-sonnet-20250219") == 200000
     assert budgeter.closest_entry({"claude-3.7": 7}, "claude-3.7-sonnet") == 7

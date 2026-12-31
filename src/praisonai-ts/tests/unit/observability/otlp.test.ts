@@ -199,8 +199,11 @@ describe('vendors that take OpenTelemetry traces', () => {
     process.env.SIGNOZ_INGESTION_KEY = 'from-the-environment';
     try {
       const adapter = await createObservabilityAdapter('signoz', { name: 'signoz', baseUrl: address, apiKey: '' });
-      adapter.startTrace!('job').end();
+      const trace = adapter.startTrace!('job');
+      trace.startSpan('job', 'agent').end();
+      trace.end();
       await adapter.shutdown!();
+      expect(received).toHaveLength(1); // [] equals [undefined] below
       expect(received.map(({ headers }) => headers['signoz-ingestion-key'])).toEqual([undefined]);
     } finally {
       delete process.env.SIGNOZ_INGESTION_KEY;

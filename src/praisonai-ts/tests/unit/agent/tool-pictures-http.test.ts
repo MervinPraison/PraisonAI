@@ -99,6 +99,12 @@ describe('a picture that a tool returns', () => {
     expect(server.requests[1].toolMessages[0].content).toBe('[image: image/png]\n[image: not shown]');
   });
 
+  it('stays when a part beside it cannot be written as JSON', async () => {
+    await agentWith(() => [shot(), { data: 'ok', count: BigInt(1) }], once()).chat('go');
+    expect(server.requests[1].toolMessages[0].content).toBe('[image: image/png]\n[not shown]');
+    expect(shownIn(server.requests[1])).toEqual([png()]);
+  });
+
   it('is only named when no model takes it', async () => {
     const big = 'iVBOR'.padEnd(5_000_000, 'A');
     await agentWith(() => [{ type: 'image', data: 'AAAA', mimeType: 'image/tiff' }, { type: 'image', data: big, mimeType: 'image/png' }], once()).chat('go');
