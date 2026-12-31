@@ -9,6 +9,19 @@ import { Chunking } from '../../../src/knowledge/chunking';
 
 describe('Chunking', () => {
   describe('Text Chunking', () => {
+    it.each<[string, string[]]>([
+      ['The item costs $3.99. Delivery is free.', ['The item costs $3.99.', 'Delivery is free.']],
+      ['Use version 1.2.3. Then restart.', ['Use version 1.2.3.', 'Then restart.']],
+    ])('keeps numeric periods inside a sentence: %s', (text, expected) => {
+      const chunker = new Chunking({ strategy: 'sentence' });
+      for (const chunks of [chunker.chunk(text), chunker.chunkBySentence(text)]) {
+        expect(chunks.map(({ content }) => content)).toEqual(expected);
+        for (const chunk of chunks) {
+          expect(text.slice(chunk.startOffset, chunk.endOffset)).toBe(chunk.content);
+        }
+      }
+    });
+
     it.each([
       { chunkSize: 0 }, { chunkSize: -1 }, { chunkSize: NaN },
       { chunkSize: Infinity }, { chunkSize: 1.5 },

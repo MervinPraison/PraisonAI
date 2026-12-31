@@ -291,8 +291,9 @@ export class Chunking {
    */
   chunkBySentence(text: string): Chunk[] {
     const chunks: Chunk[] = [];
+    // Periods between digits stay inside numbers, not at sentence boundaries.
     // Include the unterminated tail and punctuation-only spans as well.
-    for (const match of text.matchAll(/[^.!?]+[.!?]*|[.!?]+/g)) {
+    for (const match of text.matchAll(/(?:\d\.(?=\d)|[^.!?])+[.!?]*|[.!?]+/g)) {
       const content = match[0].trim();
       if (!content) continue;
       const startOffset = match.index + match[0].indexOf(content);
