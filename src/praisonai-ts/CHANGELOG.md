@@ -11,6 +11,9 @@ What changed in each release of the `praisonai` npm package.
   when it ends, so one that never ends is not sent, and a metric without a `traceId` is not sent.
 - `context: true` uses the full context of current Claude and Gemini models, and the real one of the
   smaller GPT-5 models. Long chats with these Claude and Gemini models send more tokens than before.
+- `FileMemory`: a write that fails changes nothing, and can be repeated. An entry that is being added
+  while `clear()` runs no longer comes back after a restart, and a failed `fromJSON()` keeps the old
+  entries. A `clear()` or `fromJSON()` asked for after an `add()` or `update()` wins over it.
 
 ## 1.15.0 (December 2026)
 
