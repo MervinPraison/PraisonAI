@@ -981,7 +981,8 @@ class ChatMixin:
         ``run_autonomous`` timeout become the token's deadline.
         """
         limit = getattr(self, "max_execution_time", None)
-        if limit and getattr(self, "_using_custom_llm", False):
+        cancelled = getattr(source, "is_set", None)
+        if limit and getattr(self, "_using_custom_llm", False) and not (cancelled and cancelled()):
             # Loading LiteLLM takes seconds the first time: it is not the turn's time.
             with contextlib.suppress(Exception):  # the turn itself reports what is wrong
                 self.llm_instance

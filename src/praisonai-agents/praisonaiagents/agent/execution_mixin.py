@@ -2397,7 +2397,8 @@ Write the complete compiled report:"""
                     # never steer our retry loop.
                     if (not retry_policy.should_retry(error_type, attempt)
                             and (result.get("_praison_retryable") is not True
-                                 or error_type in _RETRY_ON_KINDS)):
+                                 or error_type in _RETRY_ON_KINDS
+                                 or getattr(result, "kind", None) not in (None, *retry_policy.retry_on))):
                         return await _finish(result)
                     
                     # Don't retry on last attempt
@@ -3104,10 +3105,8 @@ Write the complete compiled report:"""
                 error = self._raised_call_error(e, function_name, func, bind_target, call_arguments)
                 # The retry loop decides on this raw error; what the model gets of
                 # it goes through _raised_error_for_model_async.
-                return {
-                    **error,
-                    "_praison_raised": True,
-                }
+                error["_praison_raised"] = True  # kept as it is: its class says how it is retried
+                return error
 
         except ToolExecutionError:
             # A loop-guard HALT must propagate to stop the run, mirroring the sync

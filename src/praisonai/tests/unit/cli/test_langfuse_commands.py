@@ -595,6 +595,13 @@ def test_an_ipv6_address_is_in_brackets_in_links_and_checks(start):
     assert "Web UI: http://[::1]:3000" in result.output
 
 
+@pytest.mark.parametrize("args, port", [(["start"], "8080"), (["start", "--port", "8081"], "8081")])
+def test_options_before_start_are_kept(start, args, port):
+    result, ports = start("--port", "8080", *args)
+    assert result.exit_code == 0, result.output
+    assert ports[1] == f"127.0.0.1:{port}:3000"
+
+
 def test_a_later_start_changes_address_and_port(start):
     for args, mapping in [(["--port", "8080"], "127.0.0.1:8080:3000"),
                           (["--port", "8081", "--host", "::1"], "[::1]:8081:3000"),

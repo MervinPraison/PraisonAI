@@ -350,6 +350,14 @@ class _FinalToolError(dict):
     """An error that is never retried, whatever its text says: the tool is unavailable, or its author said so."""
 
 
+class _TransientToolError(dict):
+    """The error of a timeout or a connection failure, which keeps its ``kind`` when its text does not say it."""
+
+    def __init__(self, error, kind):
+        super().__init__(error)
+        self.kind = kind
+
+
 def _raised_error(exc):
     """The error dict for a tool body that raised ``exc``, named by its type if it has no message."""
     message = str(exc)
@@ -364,6 +372,12 @@ def _raised_error(exc):
         error["policy_denied"] = True
     if isinstance(exc, ToolExecutionError) and error["_praison_retryable"] is False:
         return _FinalToolError(error)
+    if error["_praison_retryable"] is True:
+        names = [c.__name__ for c in type(exc).__mro__]
+        if isinstance(exc, TimeoutError) or any("Timeout" in name for name in names):
+            return _TransientToolError(error, "timeout")
+        if isinstance(exc, ConnectionError) or any("Connection" in name for name in names):
+            return _TransientToolError(error, "connection_error")
     return error
 
 
@@ -2612,6 +2626,9 @@ class ToolExecutionMixin:
                                     and self._is_tool_idempotent(function_name))
                                 or (result.get("_praison_retryable") is True
                                     and error_type not in inner_policy.retry_on | _RETRY_ON_KINDS
+                                    # nor for a timeout or connection failure that
+                                    # retry_on does not name, whatever its text says
+                                    and getattr(result, "kind", None) in (None, *inner_policy.retry_on)
                                     # The body already ran and may have completed
                                     # its side effect before raising. Honour an
                                     # explicit non-idempotent declaration here, as
@@ -6095,7 +6112,7 @@ class ToolExecutionMixin:
                     deferrable_tools=deferrable_tools,
                     config=self._tool_search_config
                 )
-                return json.dumps(result, indent=2)
+                return self._note_tool_result(json.dumps(result, indent=2))
             except ImportError:
                 return "Tool search module not available"
             except Exception as e:
@@ -6112,7 +6129,7 @@ class ToolExecutionMixin:
                     tool_name=tool_name,
                     deferrable_tools=deferrable_tools
                 )
-                return json.dumps(result, indent=2)
+                return self._note_tool_result(json.dumps(result, indent=2))
             except ImportError:
                 return "Tool search module not available"
             except Exception as e:

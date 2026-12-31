@@ -25,7 +25,8 @@ def _runs(retry_on, error, use_async):
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-@pytest.mark.parametrize("error", [TimeoutError("it timed out"), ConnectionError("connection reset")])
+@pytest.mark.parametrize("error", [TimeoutError("it timed out"), ConnectionError("connection reset"),
+                                   TimeoutError("boom"), ConnectionError("boom")])
 @pytest.mark.parametrize("retry_on, runs", [
     ({"rate_limit"}, 1), (set(), 1), ({"timeout", "connection_error"}, 3),
 ])

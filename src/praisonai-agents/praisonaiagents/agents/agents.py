@@ -589,6 +589,7 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
     # Create agent from agent_config if provided and no agent assigned
     if executor_agent is None and getattr(task, 'agent_config', None):
         executor_agent = agents_instance._create_agent_from_config(task.agent_config)
+        executor_agent._made_by_team = True  # its whole history comes from the team's runs
         task.agent = executor_agent
         agents_instance._join_batch_item(executor_agent)
     

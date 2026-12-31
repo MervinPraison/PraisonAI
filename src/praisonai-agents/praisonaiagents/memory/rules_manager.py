@@ -810,6 +810,8 @@ class RulesManager:
                 rule.priority += bonus
                 found.setdefault(key, (place, rule))
         for key, (_, rule) in sorted(found.items(), key=lambda item: item[1][0]):
+            if key in self._rules:  # the Git root's AGENTS.md holds that name
+                key = f"{key}:rules"
             self._rules[key] = rule
         
         for path in self._extra_rule_files:

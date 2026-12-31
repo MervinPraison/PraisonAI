@@ -80,6 +80,14 @@ class LLMGuardrail:
         with adopt(self.llm):
             return self.llm.get_response(*prompt, **options)
 
+    @staticmethod
+    def _response_text(response) -> str:
+        """The text of a model's reply: its ``content`` or ``text``, else the reply itself."""
+        text = getattr(response, 'content', None)
+        if text is None:
+            text = getattr(response, 'text', None)
+        return str(response if text is None else text).strip()
+
     def _other_method(self) -> Optional[Callable[[str], Any]]:
         """How to ask a model object that has no ``get_response``, else ``None``."""
         for name in ('complete', 'invoke'):
@@ -175,7 +183,7 @@ Your response:"""
                 )
             
             # Parse response
-            response = str(response).strip()
+            response = self._response_text(response)
             
             if response.upper().startswith("PASS"):
                 return True, task_output
@@ -302,17 +310,7 @@ Your response:"""
             else:
                 return False, "Invalid LLM instance"
             
-            # Extract text from response
-            if hasattr(response, 'content'):
-                response_text = response.content
-            elif hasattr(response, 'text'):
-                response_text = response.text  
-            elif isinstance(response, str):
-                response_text = response
-            else:
-                response_text = str(response)
-            
-            response_text = response_text.strip()
+            response_text = self._response_text(response)
             
             # Parse response
             if response_text.upper().startswith("PASS"):

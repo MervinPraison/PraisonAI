@@ -109,6 +109,7 @@ def langfuse_start(
 
 @app.command("start")
 def langfuse_start_command(
+    ctx: typer.Context,
     port: int = typer.Option(3000, "--port", "-p", help="Port to listen on"),
     host: str = typer.Option("127.0.0.1", "--host", "-H", help="Host to bind to"),
     detach: bool = typer.Option(True, "--detach/--no-detach", help="Run in background"),
@@ -117,6 +118,13 @@ def langfuse_start_command(
     password: str = typer.Option(None, "--password", "-pw", help="Initial admin password (default: a random one, shown once)"),
 ):
     """Start local Langfuse server (same as `praisonai langfuse`)."""
+    before = ctx.parent.params if ctx.parent else {}  # `praisonai langfuse --port 8080 start`
+    values = {"port": port, "host": host, "detach": detach, "data_dir": data_dir,
+              "email": email, "password": password}
+    for name in values:
+        if name in before and ctx.get_parameter_source(name).name == "DEFAULT":
+            values[name] = before[name]
+    port, host, detach, data_dir, email, password = values.values()
     _start_server(port, host, detach, data_dir, email, password)
 
 

@@ -120,34 +120,49 @@ class _AgentAnswerModel:
 def _run_histories(find_agents, runs, fresh=True):
     """Start a run of a team or workflow without the messages of its earlier runs.
 
-    ``runs`` belongs to the team or workflow. It holds, for each agent, the history
-    before and after the last run, so the messages stay readable until the next run.
+    ``runs`` belongs to the team or workflow. It holds, for each agent, the messages
+    that its runs added, so they stay readable until the next run. Only those are
+    removed then: a message that anything else put in the history stays.
     With ``fresh=False`` (a resumed run) the agents still see them. An agent with a
     session, a database or a memory keeps its history.
     """
     lasting = ("_session_id", "_owner_session_id", "_db", "auto_save", "_memory_instance")
 
-    def histories():
-        return {id(agent): (agent, list(agent.chat_history)) for agent in find_agents()
+    def agents():
+        return {id(agent): agent for agent in find_agents()
                 if isinstance(agent, Agent) and isinstance(agent.chat_history, list)
                 and all(getattr(agent, name, None) in (None, False) for name in lasting)}
 
     before = {}
-    for key, (agent, history) in histories().items():
-        owner, start, end = runs.get(key, (None, None, None))
-        if owner is agent and history[:len(end)] == end:
-            history = start + history[len(end):]
-            if fresh:
-                agent.chat_history = list(history)
-        before[key] = history
+    for key, agent in agents().items():
+        owner, added = runs.get(key, (None, []))
+        if owner is not agent:
+            added = []
+        own = {id(message) for message in added}
+        state = agent._history_lock
+        with state.lock():
+            history = state.value
+            added = [message for message in history if id(message) in own]
+            if fresh and added:
+                state.value = history = [message for message in history if id(message) not in own]
+                added = []
+            before[key] = (added, list(history))  # the list keeps these ids in use
     try:
         yield
     finally:
         # Look again: the run may have created the agent of a task.
-        for key, (agent, history) in histories().items():
+        for key, agent in agents().items():
             # A history of an inner scope ends with that scope.
-            if agent._history_lock is agent._history_state_for(None):
-                runs[key] = (agent, before.get(key, []), history)
+            if agent._history_lock is not agent._history_state_for(None):
+                continue
+            if key in before:
+                added, known = before[key]
+            elif getattr(agent, "_made_by_team", False):  # created by this run
+                added, known = [], []
+            else:  # given to a task during the run: what it already had stays
+                continue
+            known = {id(message) for message in known}
+            runs[key] = (agent, added + [m for m in agent.chat_history if id(m) not in known])
 
 
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
