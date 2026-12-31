@@ -7,6 +7,7 @@ import type { Answerer } from '../agent/served-events';
 import { FOREIGN_PAGE, isFromForeignPage, requireBindToken, tokenMatches } from '../utils/bind-guard';
 import { setHidden } from '../utils/hidden';
 import { corsHeaders, errorResponse, jsonResponse, sendResponse, toNodeHandler, type NodeHandler } from '../utils/web-server';
+import { markServesOthers } from '../utils/serves-others';
 
 export interface EndpointOptions {
   /** The agent that answers. Each conversation gets its own copy of it. */
@@ -71,6 +72,7 @@ export abstract class AgentEndpoint {
     this.requireAgent();
     this.authToken ||= process.env.PRAISONAI_LAUNCH_AUTH_TOKEN || undefined;
     requireBindToken(host, this.authToken, { server: `${this.kind}.serve()`, hint: `Pass new ${this.kind}({ authToken }) or set PRAISONAI_LAUNCH_AUTH_TOKEN` });
+    markServesOthers();
     const { createServer } = await import('http');
     const router = this.getRouter();
     const server = createServer((req, res) => {

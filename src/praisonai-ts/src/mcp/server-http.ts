@@ -16,6 +16,7 @@ import { timerDelay } from '../utils/timers';
 import { randomUUID } from '../utils/uuid';
 import { requestUrl } from '../utils/web-server';
 import type { MCPSecurity } from './security';
+import { markServesOthers } from '../utils/serves-others';
 
 export interface HttpHostOptions {
   port: number;
@@ -58,6 +59,7 @@ export async function startHttpHost(options: HttpHostOptions): Promise<HttpHost>
   requireBindToken(host, authToken ?? (security?.requiresAuthentication ? 'security' : undefined), {
     server: 'MCPServer HTTP', hint: 'Set authToken (or PRAISONAI_MCP_AUTH_TOKEN)',
   });
+  markServesOthers();
   const sessions = new Map<string, Session>();
 
   /** Counts an open request or stream. A session expires only when it has none for `sessionTtl`. */

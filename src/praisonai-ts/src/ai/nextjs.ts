@@ -9,6 +9,7 @@ import { redactError } from '../observability/redact';
 import {
   corsHeaders, errorText, hasText, HttpError, sendResponse, sseEvent, streamResponse, textEvents, textPieces, wholeAnswer,
 } from '../utils/web-server';
+import { markServesOthers } from '../utils/serves-others';
 
 export interface RouteHandlerConfig {
   /**
@@ -261,6 +262,7 @@ function timeLimit(seconds?: number): TimeLimit {
 /** The function that answers a request body: the handler, or the agent. */
 function resolveRun(config: RouteHandlerConfig): (body: any, signal: AbortSignal, deadline?: AbortSignal) => Promise<any> {
   const { agent, handler } = config;
+  markServesOthers();
   if (typeof handler === 'function') return (body, signal) => handler(body, { signal });
   if (typeof agent === 'function' || typeof agent?.chat === 'function') {
     return async (body, signal, deadline) => {

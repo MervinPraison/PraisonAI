@@ -5,6 +5,7 @@
 import type { IncomingMessage, Server, ServerResponse } from 'http';
 import { requireBindToken } from '../utils/bind-guard';
 import { requestUrl } from '../utils/web-server';
+import { markServesOthers } from '../utils/serves-others';
 
 /** An answer of a platform's API that says the call failed. */
 export class PlatformApiError extends Error {
@@ -90,6 +91,7 @@ export interface WebhookServer {
 /** Serve one webhook path, and `/health`, on a Node server. */
 export async function startWebhookServer(handler: WebhookHandler, options: WebhookServerOptions): Promise<WebhookServer> {
   requireBindToken(options.host, options.secret, { server: options.name, hint: 'Set the webhook secret of the platform' });
+  markServesOthers();
   const http = await import('http');
   const server: Server = http.createServer((req, res) => {
     const path = requestUrl(req.url).pathname;

@@ -10,6 +10,7 @@ import {
   type CorsRules,
 } from '../utils/web-server';
 import { redactError } from '../observability/redact';
+import { markServesOthers } from '../utils/serves-others';
 
 export interface ServerHandler {
   /** Handle a request */
@@ -46,6 +47,7 @@ async function answer(
   client: AbortController,
   headers?: Record<string, string>,
 ): Promise<{ stream: Response } | { json: unknown }> {
+  markServesOthers();
   const result = await config.handler(input, { signal: client.signal });
   const pieces = textPieces(result);
   // A finished `text` beside the stream has always been sent as JSON, unless asked otherwise.

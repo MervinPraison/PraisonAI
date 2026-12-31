@@ -2,10 +2,16 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { createPagesHandler, createRouteHandler } from '../../../src/ai/nextjs';
+import { createHonoHandler } from '../../../src/ai/server';
 import { openTurns, type TurnApproval } from '../../../src/ai/tool-approval';
+import { startWebhookServer } from '../../../src/bots/http';
 import { openWithAnyDriver } from '../../../src/db/sqlite-driver';
 import { getKanbanTools, SQLiteKanbanStore } from '../../../src/kanban';
+import { MCPServer } from '../../../src/mcp/server';
 import { AgentSessions } from '../../../src/os/agent-sessions';
+import { AgentOS } from '../../../src/os/agentos';
+import { servesOthers } from '../../../src/utils/serves-others';
 import { hasPython, inPython } from './python';
 
 let dir: string;
@@ -297,5 +303,38 @@ describe('a process with a server', () => {
     expect(await board.madeForOthers(task.id)).toBe(true);
     const local = await board.createTask({ title: 'Explicit local' }, { served: false });
     expect(await board.madeForOthers(local.id)).toBe(false);
+  });
+});
+
+describe('a server marks the process as serving others', () => {
+  const flag = Symbol.for('praisonai.servesOthers');
+  const forget = () => { delete (globalThis as { [flag]?: boolean })[flag]; };
+  afterEach(forget);
+
+  const starts: Array<[string, () => unknown]> = [
+    ['a route handler of your own', () => createRouteHandler({ handler: async () => 'ok' })],
+    ['a pages handler', () => createPagesHandler({ handler: async () => 'ok' })],
+    ['a server handler, once it answers', () => createHonoHandler({ handler: async () => 'ok' })({
+      req: { method: 'POST', json: async () => ({}), header: () => undefined, raw: new Request('http://x/', { method: 'POST', body: '{}' }) },
+      header: () => {}, json: (value: unknown) => value, body: (value: unknown) => value,
+    })],
+    ['a webhook server', async () => (await startWebhookServer(async () => new Response('ok'), {
+      port: 0, host: '127.0.0.1', path: '/hook', name: 'test', secret: 'test-secret',
+    })).close()],
+    ['an MCP server over HTTP', async () => {
+      const server = new MCPServer({ name: 'test' });
+      await server.startHttp(0);
+      await server.stop();
+    }],
+    ['an AgentOS app', () => new AgentOS({ agents: [] }).getApp()],
+  ];
+
+  it.each(starts)('%s', async (_name, start) => {
+    forget();
+    expect(servesOthers()).toBe(false);
+    await start();
+    expect(servesOthers()).toBe(true);
+    const task = await board.createTask({ title: 'Asked for over the network' });
+    expect(await board.madeForOthers(task.id)).toBe(true);
   });
 });

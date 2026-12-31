@@ -5,6 +5,7 @@ import { redactError } from '../../observability/redact';
 import { isLoopbackRequest, requireBindToken, tokenMatches } from '../../utils/bind-guard';
 import { setHidden } from '../../utils/hidden';
 import { jsonResponse, readAnyJsonBody, toNodeHandler } from '../../utils/web-server';
+import { markServesOthers } from '../../utils/serves-others';
 
 export interface N8NConfig {
   baseUrl?: string;
@@ -328,6 +329,7 @@ return input;
         return jsonResponse({ error: 'Internal server error' }, 500);
       }
     });
+    markServesOthers();
     const server = http.createServer((req, res) => {
       if (!token && !isLoopbackRequest(req)) {
         res.writeHead(403);
