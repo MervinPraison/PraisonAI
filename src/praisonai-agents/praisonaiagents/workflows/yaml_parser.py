@@ -1227,7 +1227,7 @@ class YAMLWorkflowParser:
         parallel_steps = []
         for item in parallel_config:
             self._refuse_pause(item)
-            if isinstance(item, dict) and item.get('agent') in self._agents:
+            if isinstance(item, dict) and 'agent' in item:
                 # position 0: only the run knows whether earlier output exists, so
                 # a specialized agent's default prompt is settled there.
                 parallel_steps.append(self._parse_agent_step(item, len(parallel_steps), position=0))
