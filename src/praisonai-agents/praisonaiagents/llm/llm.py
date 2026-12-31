@@ -8823,9 +8823,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         logger.debug(f"Using Gemini native structured output with schema: {json.dumps(schema, indent=2)}")
                 else:
                     # OpenAI and other models use response_format
+                    from ._strict_schema import strict_schema
                     # Handle Pydantic model
                     if schema_model and hasattr(schema_model, 'model_json_schema'):
-                        schema = schema_model.model_json_schema()
+                        schema = strict_schema(schema_model.model_json_schema(), close_maps=False)
                         # Use json_schema format for strict validation
                         params['response_format'] = {
                             "type": "json_schema",
@@ -8843,7 +8844,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             "type": "json_schema",
                             "json_schema": {
                                 "name": "structured_output",
-                                "schema": schema_model,
+                                "schema": strict_schema(schema_model, close_maps=False),
                                 "strict": True
                             }
                         }
@@ -9287,11 +9288,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if supports_structured_outputs(request_model):
                 schema = schema_model.model_json_schema() if hasattr(schema_model, 'model_json_schema') else schema_model
                 if isinstance(schema, dict):
+                    from ._strict_schema import strict_schema
                     params['text'] = {
                         "format": {
                             "type": "json_schema",
                             "name": getattr(schema_model, '__name__', 'structured_output' if isinstance(schema_model, dict) else 'response'),
-                            "schema": schema,
+                            "schema": strict_schema(schema, close_maps=False),
                             "strict": True,
                         }
                     }

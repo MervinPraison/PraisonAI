@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import BaseModel
 
+from praisonaiagents.llm._strict_schema import strict_schema
 from praisonaiagents.llm.llm import LLM
 
 
@@ -52,7 +53,7 @@ async def test_public_structured_output_uses_request_model(mode, schema_kind, co
     elif format_kind == 'openai':
         assert 'response_schema' not in request
         assert 'response_mime_type' not in request
-        assert request['response_format']['json_schema']['schema'] == Answer.model_json_schema()
+        assert request['response_format']['json_schema']['schema'] == strict_schema(Answer.model_json_schema())
     else:
         assert all(name not in request for name in ('response_format', 'response_schema', 'response_mime_type'))
 
@@ -88,7 +89,7 @@ async def test_public_responses_schema_uses_request_model(mode, schema_kind, con
     request = requests[0]
     assert request['model'] == requested
     if has_schema:
-        assert request['text']['format']['schema'] == Answer.model_json_schema()
+        assert request['text']['format']['schema'] == strict_schema(Answer.model_json_schema())
         assert request['text']['format']['type'] == 'json_schema'
         assert request['text']['format']['strict'] is True
     else:

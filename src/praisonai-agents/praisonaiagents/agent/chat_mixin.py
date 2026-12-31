@@ -1781,27 +1781,8 @@ class ChatMixin:
         if not schema_model:
             return None
         
-        def _add_additional_properties_false(schema):
-            """Recursively add additionalProperties: false and required array to all object schemas."""
-            if isinstance(schema, dict):
-                if schema.get('type') == 'object':
-                    schema['additionalProperties'] = False
-                    # Add required array with all property keys (OpenAI strict mode requirement)
-                    if 'properties' in schema:
-                        schema['required'] = list(schema['properties'].keys())
-                # Recurse into properties
-                if 'properties' in schema:
-                    for prop in schema['properties'].values():
-                        _add_additional_properties_false(prop)
-                # Recurse into items (for arrays)
-                if 'items' in schema:
-                    _add_additional_properties_false(schema['items'])
-                # Recurse into $defs
-                if '$defs' in schema:
-                    for def_schema in schema['$defs'].values():
-                        _add_additional_properties_false(def_schema)
-            return schema
-        
+        from ..llm._strict_schema import strict_schema
+
         def _wrap_array_in_object(schema):
             """Wrap array schema in object since OpenAI requires root type to be object."""
             if schema.get('type') == 'array':
@@ -1817,8 +1798,7 @@ class ChatMixin:
         
         # Handle Pydantic model
         if hasattr(schema_model, 'model_json_schema'):
-            schema = schema_model.model_json_schema()
-            schema = _add_additional_properties_false(schema)
+            schema = strict_schema(schema_model.model_json_schema())
             schema = _wrap_array_in_object(schema)
             name = getattr(schema_model, '__name__', 'response')
             return {
@@ -1832,8 +1812,7 @@ class ChatMixin:
         
         # Handle dict schema (inline JSON schema from YAML)
         if isinstance(schema_model, dict):
-            schema = schema_model.copy()
-            schema = _add_additional_properties_false(schema)
+            schema = strict_schema(schema_model)
             schema = _wrap_array_in_object(schema)
             return {
                 "type": "json_schema",
