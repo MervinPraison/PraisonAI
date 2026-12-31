@@ -137,3 +137,32 @@ def test_an_input_that_is_not_text_reaches_a_steps_recipe_as_text(make_recipe, c
 
     assert result.ok, result.error
     assert chats[0][1].rstrip() == f"Process the input: {text}".rstrip()
+
+
+
+
+@pytest.mark.parametrize("tools", ["[read_file]", "read_file"])
+def test_a_single_agent_gets_its_model_tools_and_instructions(make_recipe, chats, tools):
+    text = SINGLE + f"llm: gpt-4o-mini\ninstructions: Answer in rhymes\ntools: {tools}\n"
+
+    assert recipe.run(make_recipe(text), input="hi").ok
+
+    agent = chats[0][0]
+    assert agent.llm == "gpt-4o-mini"
+    assert agent.instructions == "Answer in rhymes"
+    assert [tool.__name__ for tool in agent.tools] == ["read_file"]
+    assert (agent.name, agent.role) == ("Solo", "Poet")
+
+
+@pytest.mark.parametrize("permissions", ["", "tools: {deny: [read_file]}\n"])
+def test_a_single_agent_without_them_runs_as_before(make_recipe, chats, permissions):
+    assert recipe.run(make_recipe(SINGLE + permissions), input="hi").ok
+    assert not chats[0][0].tools
+
+
+def test_a_single_agent_may_not_use_a_denied_tool(make_recipe, chats):
+    result = recipe.run(make_recipe(SINGLE + "tools: [execute_command]\n"), input="hi")
+
+    assert result.status == "policy_denied"
+    assert "execute_command" in result.error
+    assert chats == []
