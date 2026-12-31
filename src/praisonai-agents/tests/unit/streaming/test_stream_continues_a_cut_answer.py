@@ -199,3 +199,28 @@ def test_a_continuation_without_an_end_is_not_reported_as_cut(stub, parts, monke
     except Exception:  # an incomplete stream may be raised
         pass
     assert agent.last_stop_reason != "length_truncated"
+
+
+@pytest.mark.parametrize("with_tool", [False, True])
+def test_a_native_continuation_without_an_end_is_reported_as_a_lost_stream(stub, parts, monkeypatch, with_tool):
+    parts[:] = ["one, ", "two."]
+    last_request = 3 if with_tool else 2
+    send = server._Handler._send
+
+    def no_end_on_the_last(handler, status, body, *args):
+        if len(REQUESTS) == last_request:
+            body = body.replace('"finish_reason": "stop"', '"finish_reason": null')
+        return send(handler, status, body, *args)
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    monkeypatch.setattr(server._Handler, "_send", no_end_on_the_last)
+    agent = _agent("openai_client", stub, **({"tools": [lookup]} if with_tool else {}))
+    try:
+        _turn(agent, "stream")
+    except Exception:  # an incomplete stream may be raised
+        pass
+    assert len(REQUESTS) == last_request
+    assert agent.last_stop_reason != "length_truncated"

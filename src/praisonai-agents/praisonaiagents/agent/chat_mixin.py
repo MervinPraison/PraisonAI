@@ -8573,6 +8573,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         except Exception:
                             logger.debug("Failed to close native provider stream", exc_info=True)
 
+                    def _new_part():
+                        nonlocal _finish
+                        _finish = None  # each part reports its own end
+
                     def _continue_with(sent_args, record_usage):
                         """Return the function that asks for the rest of a cut answer."""
                         def send(stream_messages):
@@ -8597,6 +8601,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # What was shown stays, reported as cut at the length limit.
                                 logger.warning("Could not continue the cut answer: %s", error)
                                 return None
+                            _new_part()
                             return more if _model_middleware is None else _model_middleware.tee(more)
                         return send
 
