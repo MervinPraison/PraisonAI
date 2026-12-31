@@ -82,13 +82,13 @@ _RESPONSE_FIELDS = {
                             "delta", "text", "arguments", "name", "refusal",
                             "code", "message", "param", "status", "input"),
 }
-# Which ResponseStreamEvent "type" tags carry each nested model field (tuples: unhashable JSON stays safe).
+# Which ResponseStreamEvent "type" tags carry each nested model field in every supported openai SDK
+# (1.68.2 .. 3.x); newer event types fall through to _sdk_object() so older SDKs stay consistent.
 _EVENT_CHILD_TYPES = {
     "response": ("response.created", "response.in_progress", "response.completed",
-                 "response.failed", "response.incomplete", "response.queued"),
+                 "response.failed", "response.incomplete"),
     "item": ("response.output_item.added", "response.output_item.done"),
-    "part": ("response.content_part.added", "response.content_part.done",
-             "response.reasoning_summary_part.added", "response.reasoning_summary_part.done"),
+    "part": ("response.content_part.added", "response.content_part.done"),
 }
 _BY_TYPE = frozenset(("OutputItem", "OutputPart", "ResponseStreamEvent"))  # unions: which fields exist depends on "type"
 _DELEGATED = ("to_dict", "to_json")
@@ -191,6 +191,8 @@ def _model_for(annotation, data):
 
 def build_sdk_object(data, cls=None):
     """The object the openai SDK builds from this JSON (a ChatCompletion unless ``cls`` says otherwise)."""
+    if cls is dict:
+        return data
     if cls is None:
         from openai.types.chat import ChatCompletion
         cls = ChatCompletion
@@ -412,8 +414,10 @@ def _response_class(origin, kind="Response"):
         return getattr(responses, kind)
     above, parent_raw, parent_kind, name = origin
     # not from the parent's SDK object: building that builds this one, if it was assigned to the parent
-    annotation = _model_for(_response_class(above, parent_kind), parent_raw).model_fields[name].annotation
-    return _item_type(annotation) if (parent_kind, name) in _LISTS else annotation
+    field = _model_for(_response_class(above, parent_kind), parent_raw).model_fields.get(name)
+    if field is None:
+        return dict
+    return _item_type(field.annotation) if (parent_kind, name) in _LISTS else field.annotation
 
 
 _NO_NATIVE = object()

@@ -567,7 +567,6 @@ def _compare_responses(monkeypatch, serve, run, fast_type, pieces, **extra):
     RESP_TOOL,
     RESP_REASONING_AND_REFUSAL,
     RESP_FAILED,
-    RESP_ERROR_EVENT,
     [b"".join(RESP_TEXT)],
     [bytes([byte]) for byte in b"".join(RESP_TEXT)],
     [b": keep-alive\r\n\r\n", b"".join(RESP_TEXT).replace(b"\n", b"\r\n")],
@@ -587,7 +586,7 @@ def _compare_responses(monkeypatch, serve, run, fast_type, pieces, **extra):
     })],
     [_resp_sse("response.odd", {"type": ["odd"], "response": {"a": 1}}),
      _resp_sse("response.completed", {"type": "response.completed", "sequence_number": 1, "response": "bad"})],
-], ids=["text", "tool", "reasoning-and-refusal", "failed", "error-event",
+], ids=["text", "tool", "reasoning-and-refusal", "failed",
         "one-read", "byte-by-byte", "crlf-and-comment", "unfinished", "done-marker", "future-event",
         "logprobs-and-annotation", "unusual-payloads"])
 def test_responses_stream_events_match_the_sdk(monkeypatch, serve, run, fast_type, pieces):
@@ -608,6 +607,58 @@ def test_responses_stream_events_match_the_sdk(monkeypatch, serve, run, fast_typ
             assert cloned == sdk_evt and cloned.model_dump() == sdk_evt.model_dump()
     if pieces is RESP_TEXT:
         assert fast_events[-1].response.output_text == sdk_events[-1].response.output_text == "Hello w\u00f6rld"
+
+
+@pytest.mark.parametrize("run,fast_type", RESP_RUNNERS)
+def test_responses_stream_error_event(monkeypatch, serve, run, fast_type):
+    """``event: error`` with a flat ``type='error'`` payload yields a ResponseErrorEvent view.
+
+    openai 1.68.2's Stream.__stream__ wrapped ``event: error`` into ``{"data": ..., "event": "error"}``
+    via the legacy Assistants branch; newer SDKs yield the flat ResponseErrorEvent directly.
+    """
+    results = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("PRAISONAI_NATIVE", flag)
+        monkeypatch.setattr(openai_client, "_global_client", None)
+        stream, events, outcome = run(serve(RESP_ERROR_EVENT).url)
+        assert isinstance(stream, fast_type) is (flag == "1")
+        results.append((events, outcome))
+    (sdk_events, sdk_out), (fast_events, fast_out) = results
+    assert fast_out[1] is None and len(fast_events) == 2
+    err_evt = fast_events[-1]
+    assert type(err_evt) is _fast_views.ResponseView
+    assert err_evt.type == "error" and err_evt.code == "rate_limit_exceeded"
+    assert err_evt.message == "Slow down" and err_evt.param is None and err_evt.sequence_number == 1
+    assert err_evt.model_dump() == {
+        "code": "rate_limit_exceeded", "message": "Slow down", "param": None,
+        "type": "error", "sequence_number": 1,
+    }
+    for cloned in (copy.copy(err_evt), copy.deepcopy(err_evt), pickle.loads(pickle.dumps(err_evt))):
+        assert cloned == err_evt and cloned.model_dump() == err_evt.model_dump()
+    if getattr(sdk_events[-1], "type", None) == "error":  # openai >= 1.69
+        assert fast_out == sdk_out
+        assert err_evt == sdk_events[-1] and str(err_evt) == str(sdk_events[-1])
+
+
+def test_response_view_repr_never_raises_key_error_on_missing_or_partial_fields():
+    """Child views whose parent event lacks the field on an older SDK fall back to dict instead of KeyError."""
+    # Partial dicts at root and nested levels
+    for view in (
+        _fast_views.ResponseView({}, "Response"),
+        _fast_views.ResponseView({}, "ResponseStreamEvent"),
+        _fast_views.ResponseView({"type": "response.output_text.delta"}, "ResponseStreamEvent"),
+        _fast_views.ResponseView({"type": "summary_text", "text": ""}, "OutputPart",
+                                 origin=(None, {"type": "response.unknown_in_old_sdk"}, "ResponseStreamEvent", "part")),
+    ):
+        assert isinstance(repr(view), str)
+        assert isinstance(str(view), str)
+    # Child view under an unknown parent event degrades to a dict SDK object matching plain dict access
+    orphan = _fast_views.ResponseView(
+        {"type": "summary_text", "text": "hi"}, "OutputPart",
+        origin=(None, {"type": "response.unknown_in_old_sdk"}, "ResponseStreamEvent", "part"),
+    )
+    assert orphan._sdk_object() == {"type": "summary_text", "text": "hi"}
+    assert repr(orphan) == "{'type': 'summary_text', 'text': 'hi'}"
 
 
 @pytest.mark.parametrize("run,fast_type", RESP_RUNNERS)
