@@ -1,25 +1,30 @@
-"""The token that this package's own clients send to the bridge server."""
+"""How this package's own clients connect to the bridge server."""
 
+import inspect
 import logging
 import os
-from urllib.parse import quote, urlsplit
+from typing import Any
+from urllib.parse import urlsplit
 
-# For the connections that carry the token: ``websockets`` writes the whole
-# request address to its log at debug level.
-connection_logger = logging.getLogger("praisonai_browser.bridge.connection")
-connection_logger.setLevel(logging.INFO)
+# ``websockets`` writes the request and its headers to its log at debug level.
+_logger = logging.getLogger("praisonai_browser.bridge.connection")
+_logger.setLevel(logging.INFO)
 
 
-def with_bridge_token(ws_url: str) -> str:
-    """``ws_url`` with ``PRAISONAI_BROWSER_TOKEN`` added when it is set.
+def connect_to_bridge(ws_url: str, **options: Any) -> Any:
+    """``websockets.connect(ws_url)`` with ``PRAISONAI_BROWSER_TOKEN`` when it is set.
 
-    The bridge asks every client for it then, local ones included. It is added
-    only for this machine or an encrypted ``wss://`` address. Use the result only
-    to connect, with ``logger=connection_logger``, so that the token stays out of
-    messages and logs.
+    The bridge asks every client for it then, local ones included. It goes in a
+    header, because servers write the address to their logs, and only to this
+    machine or an encrypted ``wss://`` address.
     """
+    import websockets
+
     token = os.environ.get("PRAISONAI_BROWSER_TOKEN")
     url = urlsplit(ws_url)
-    if url.scheme != "wss" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
-        return ws_url
-    return f"{ws_url}?token={quote(token, safe='')}" if token else ws_url
+    if token and (url.scheme == "wss" or url.hostname in ("localhost", "127.0.0.1", "::1")):
+        # Named ``extra_headers`` before websockets 14.
+        new = "additional_headers" in inspect.signature(websockets.connect).parameters
+        options["additional_headers" if new else "extra_headers"] = {"Authorization": f"Bearer {token}"}
+        options["logger"] = _logger
+    return websockets.connect(ws_url, **options)

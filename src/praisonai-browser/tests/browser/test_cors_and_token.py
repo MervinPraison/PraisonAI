@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import asyncio
 import logging
 import pytest
 
@@ -139,38 +140,43 @@ async def test_loopback_without_token_preserves_default_behavior():
     ws.close.assert_not_awaited()
 
 
-def test_own_clients_send_the_configured_token(monkeypatch):
-    from praisonai_browser._bridge_auth import with_bridge_token
-
-    url = "ws://localhost:8765/ws"
-    assert with_bridge_token(url) == url
-    monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "a b&c+d")
-    client = TestClient(BrowserServer(host="127.0.0.1")._get_app())
-    with client.websocket_connect(with_bridge_token(url), headers={"Origin": EXT_ALLOWED}):
-        pass
-
-
-def test_the_token_is_not_sent_unencrypted_to_another_machine(monkeypatch):
-    from praisonai_browser._bridge_auth import with_bridge_token
-
-    monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "tok")
-    assert with_bridge_token("ws://192.0.2.7:8765/ws") == "ws://192.0.2.7:8765/ws"
-    assert with_bridge_token("wss://bridge.example/ws") == "wss://bridge.example/ws?token=tok"
-
-
 @pytest.mark.asyncio
-async def test_the_token_stays_out_of_debug_logs(monkeypatch, caplog):
-    websockets = pytest.importorskip("websockets")
+async def test_own_clients_connect_with_the_token_and_keep_it_out_of_logs(monkeypatch, caplog):
+    pytest.importorskip("websockets")
+    uvicorn = pytest.importorskip("uvicorn")
     from praisonai_browser.diagnostics import check_bridge_websocket
 
-    async def bridge(ws):
-        await ws.send('{"type": "status", "status": "connected"}')
-
     monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "secret-tok")
-    server_logger = logging.getLogger("test.bridge.server")
-    server_logger.setLevel(logging.INFO)
-    async with websockets.serve(bridge, "127.0.0.1", 0, logger=server_logger) as server:
-        with caplog.at_level(logging.DEBUG):
-            result = await check_bridge_websocket("127.0.0.1", server.sockets[0].getsockname()[1])
+    app = BrowserServer(host="127.0.0.1")._get_app()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="info", log_config=None))
+    with caplog.at_level(logging.DEBUG):
+        running = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        result = await check_bridge_websocket("127.0.0.1", port)
+        server.should_exit = True
+        await running
     assert result.status.value == "pass", result
+    assert "[accepted]" in caplog.text
     assert "secret-tok" not in caplog.text
+
+
+@pytest.mark.parametrize("url, sent", [
+    ("ws://localhost:8765/ws", True), ("wss://bridge.example/ws", True), ("ws://192.0.2.7:8765/ws", False),
+])
+@pytest.mark.parametrize("name", ["additional_headers", "extra_headers"])
+def test_the_token_is_not_sent_unencrypted_to_another_machine(monkeypatch, url, sent, name):
+    websockets = pytest.importorskip("websockets")
+    from praisonai_browser._bridge_auth import connect_to_bridge
+
+    def new(uri, *, additional_headers=None, logger=None):
+        return additional_headers
+
+    def old(uri, *, extra_headers=None, logger=None):
+        return extra_headers
+
+    monkeypatch.setattr(websockets, "connect", new if name == "additional_headers" else old)
+    assert connect_to_bridge(url) is None
+    monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "tok")
+    assert connect_to_bridge(url) == ({"Authorization": "Bearer tok"} if sent else None)

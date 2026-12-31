@@ -244,10 +244,10 @@ async def check_bridge_websocket(host: str = "localhost", port: int = 8765) -> D
     
     ws_url = f"ws://{host}:{port}/ws"
     
-    from ._bridge_auth import connection_logger, with_bridge_token
+    from ._bridge_auth import connect_to_bridge
 
     try:
-        async with websockets.connect(with_bridge_token(ws_url), logger=connection_logger, close_timeout=5) as ws:
+        async with connect_to_bridge(ws_url, close_timeout=5) as ws:
             # Wait for welcome message
             message = await asyncio.wait_for(ws.recv(), timeout=5)
             import json

@@ -609,10 +609,10 @@ def run_agent(
             port = 8765
             ws_url = f"ws://localhost:{port}/ws"
             
-            from praisonai_browser._bridge_auth import connection_logger, with_bridge_token
+            from praisonai_browser._bridge_auth import connect_to_bridge
 
             try:
-                async with websockets.connect(with_bridge_token(ws_url), logger=connection_logger, ping_interval=30) as ws:
+                async with connect_to_bridge(ws_url, ping_interval=30) as ws:
                     console.print("[dim]Connected to server[/dim]")
                     
                     # Send start_session
@@ -712,10 +712,10 @@ def run_agent(
         ws_url = f"ws://localhost:{port}/ws"
         session_manager = SessionManager()
         
-        from praisonai_browser._bridge_auth import connection_logger, with_bridge_token
+        from praisonai_browser._bridge_auth import connect_to_bridge
 
         try:
-            async with websockets.connect(with_bridge_token(ws_url), logger=connection_logger, ping_interval=30) as ws:
+            async with connect_to_bridge(ws_url, ping_interval=30) as ws:
                 # Start session
                 msg = json.dumps({"type": "start_session", "goal": goal, "model": model, "max_steps": max_steps})
                 await ws.send(msg)
