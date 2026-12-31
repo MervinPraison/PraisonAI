@@ -32,6 +32,7 @@ def box(monkeypatch, tmp_path):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
     for name in ("HOME", "USERPROFILE"):
         monkeypatch.setenv(name, str(tmp_path / "home"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "home/AppData/Roaming"))
     monkeypatch.setenv(shell_exec.MODE_ENV_VAR, "sandboxed")
     monkeypatch.setenv("PRAISONAI_WORKSPACE", str(tmp_path / "workspace"))
     monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "true")
