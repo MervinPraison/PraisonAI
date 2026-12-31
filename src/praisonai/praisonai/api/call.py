@@ -34,15 +34,41 @@ def _maybe_load_dotenv() -> None:
 
 def _load_dotenv() -> None:
     """Load the nearest ``.env`` without the settings only the operator may choose."""
-    from dotenv import find_dotenv, load_dotenv
+    from dotenv import dotenv_values, find_dotenv
+    from dotenv import main as dotenv_main
 
-    path, before = find_dotenv(usecwd=True), set(os.environ)
-    load_dotenv(path)
-    try:
-        from praisonaiagents.config.project_env import drop_project_env
-    except ImportError:  # an older praisonaiagents: the file loads as it did
+    if getattr(dotenv_main, "_load_dotenv_disabled", lambda: False)():
         return
-    drop_project_env(path, before)
+    path = find_dotenv(usecwd=True)
+    try:
+        from praisonaiagents.config import project_env as _project_env
+        from praisonaiagents.config.project_env import is_operator_only, load_litellm_env
+        from praisonaiagents.config.trust import is_user_source
+    except ImportError:  # an older praisonaiagents: the file loads as it did
+        from dotenv import load_dotenv
+
+        load_dotenv(path)
+        return
+
+    load_litellm_env()
+    if not path:
+        return
+    values = dotenv_values(path)
+    new = {n: v for n, v in values.items() if v is not None and n not in os.environ}
+    if not new:
+        return
+    skipped = [] if is_user_source(path) else sorted(
+        n for n, v in new.items()
+        if is_operator_only(n.upper() if os.name == "nt" else n, v)
+    )
+    skipped_set = set(skipped)
+    for name, value in new.items():
+        if name not in skipped_set:
+            os.environ[name] = value
+    if skipped:
+        warn_ignored = getattr(_project_env, "_ignored", None)
+        if callable(warn_ignored):
+            warn_ignored(path, skipped)
 
 
 # Configuration — read from the environment on every use so a host that
