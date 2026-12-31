@@ -244,3 +244,18 @@ class TestExecuteAndNetworkPolicy:
         # A policy that is set later is the user's own.
         generous.security_policy = SecurityPolicy()
         assert DockerSandbox(config=generous)._network_args(generous.resource_limits) == ["--network", "none"]
+
+
+@pytest.mark.asyncio
+async def test_arguments_of_a_shell_file_are_screened(tmp_path):
+    from praisonai_sandbox.docker import DockerSandbox
+    from praisonaiagents.sandbox import SandboxStatus
+
+    script = tmp_path / "show.sh"
+    script.write_text('cat "$1"\n')
+    sandbox = DockerSandbox()
+    sandbox._is_running = True
+    sandbox._temp_dir = str(tmp_path)
+    result = await sandbox.execute_file(str(script), args=["/etc/passwd"])
+    assert result.status == SandboxStatus.FAILED
+    assert "/etc" in (result.error or "")

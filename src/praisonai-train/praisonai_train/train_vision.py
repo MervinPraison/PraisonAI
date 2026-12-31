@@ -779,7 +779,7 @@ class TrainVisionModel:
                                                  or self._flag(self.config.get("huggingface_save_gguf"))):
             from praisonai_train._hub import push_card
             push_card(self.config.get("final_model_dir") or DEFAULT_FINAL_MODEL_DIR,
-                      self.config["hf_model_name"])
+                      self.config["hf_model_name"], self.config)
         if self._flag(self.config.get("ollama_save")) and self.config.get("ollama_model"):
             self.create_and_push_ollama_model()
 

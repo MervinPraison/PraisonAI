@@ -102,21 +102,34 @@ def hf_push_errors(repo):
         raise_hf_push_error(exc, repo)
 
 
-def push_card(folder, repo):
+def commit_kwargs(config):
+    """``commit_message`` for an upload; empty when unset, so the Hub writes its own."""
+    message = config.get("commit_message")
+    text = "" if message is None else str(message).strip()
+    return {"commit_message": text} if text else {}
+
+
+def push_card(folder, repo, config=None):
     """Upload ``folder/README.md`` (the run's model card) to ``repo``.
 
     unsloth's merged / GGUF pushes upload a README of their own; this puts
-    the run's card over it. False when there is no card to send."""
+    the run's card over it. ``tags`` of ``config`` are added, because the card
+    may be from a training run that did not have them. False when there is no
+    card to send."""
+    config = config or {}
     path = os.path.join(str(folder or ""), "README.md")
     if not repo or not os.path.isfile(path):
+        if repo and config.get("tags"):
+            print(f"WARNING: tags were not sent: there is no model card at {path}.")
         return False
     from praisonai_train import _privacy
+    from praisonai_train.train.model_card import add_tags
     with open(path, encoding="utf-8") as fh:
-        card = _privacy.scrub(fh.read()).encode()
+        card = _privacy.scrub(add_tags(fh.read(), config)).encode()
     from huggingface_hub import HfApi
     with hf_push_errors(repo):
         HfApi(token=os.getenv("HF_TOKEN")).upload_file(
-            path_or_fileobj=card, path_in_repo="README.md", repo_id=repo)
+            path_or_fileobj=card, path_in_repo="README.md", repo_id=repo, **commit_kwargs(config))
     return True
 
 

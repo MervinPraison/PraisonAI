@@ -37,13 +37,13 @@ def hub(monkeypatch):
         def create_repo(self, *a, **k):
             pass
 
-        def upload_folder(self, repo_id, folder_path, ignore_patterns=None):
+        def upload_folder(self, repo_id, folder_path, ignore_patterns=None, commit_message=None):
             for name in os.listdir(folder_path):
                 if name not in (ignore_patterns or []):
                     with open(os.path.join(folder_path, name), "rb") as fh:
                         sent[name] = fh.read()
 
-        def upload_file(self, path_or_fileobj, path_in_repo, repo_id):
+        def upload_file(self, path_or_fileobj, path_in_repo, repo_id, commit_message=None):
             sent[path_in_repo] = path_or_fileobj
 
     utils = types.SimpleNamespace(HfHubHTTPError=type("HfHubHTTPError", (Exception,), {}))

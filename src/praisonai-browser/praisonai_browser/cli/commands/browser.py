@@ -1459,12 +1459,17 @@ app.add_typer(chrome_app, name="chrome")
 def chrome_start(
     port: int = typer.Option(9222, "--port", "-p", help="Remote debugging port"),
     headless: bool = typer.Option(False, "--headless", help="Run in headless mode"),
-    profile: Optional[str] = typer.Option(None, "--profile", help="Chrome profile directory"),
+    profile: Optional[str] = typer.Option(
+        None, "--profile", help="Chrome profile directory. Default: ~/.praisonai/browser_profile"
+    ),
     new_window: bool = typer.Option(True, "--new/--existing", help="Open new window or use existing"),
 ):
     """Start Chrome with remote debugging enabled.
     
     Launches Chrome with --remote-debugging-port for CDP automation.
+    Chrome 136 and newer ignore that option for your everyday profile, so a
+    separate profile is used: --profile, or ~/.praisonai/browser_profile, the
+    same one as "praisonai browser launch".
     
     Example:
         praisonai browser chrome start              # Default port 9222
@@ -1474,6 +1479,7 @@ def chrome_start(
     import subprocess
     import platform
     import shutil
+    from praisonai_browser.launcher import BrowserLauncher
     
     system = platform.system()
     
@@ -1521,8 +1527,8 @@ def chrome_start(
     if headless:
         cmd.append("--headless=new")
     
-    if profile:
-        cmd.append(f"--user-data-dir={profile}")
+    profile_dir = profile or BrowserLauncher.DEFAULT_PROFILE_PATH
+    cmd.append(f"--user-data-dir={profile_dir}")
     
     if new_window:
         cmd.append("--new-window")
@@ -1547,8 +1553,11 @@ def chrome_start(
     
     console.print(f"[cyan]Starting Chrome on port {port}...[/cyan]")
     console.print(f"[dim]{' '.join(cmd[:3])}...[/dim]")
+    console.print(f"Profile: {profile_dir} (your usual tabs and logins are not in it)", markup=False, soft_wrap=True)
     
     try:
+        Path(profile_dir).mkdir(parents=True, exist_ok=True)
+        
         # Start Chrome in background
         process = subprocess.Popen(
             cmd,
@@ -1574,22 +1583,28 @@ def chrome_start(
         
         # Chrome didn't respond - check if it's still running but on wrong port
         if process.poll() is not None:
-            stderr = process.stderr.read().decode() if process.stderr else ""
+            stderr = process.stderr.read().decode(errors="replace") if process.stderr else ""
             console.print("[yellow]Chrome exited immediately.[/yellow]")
-            console.print("This usually means Chrome is already running.")
-            if "already running" in stderr.lower() or stderr:
-                console.print(f"[dim]{stderr[:200]}[/dim]")
+            console.print("This usually means that a Chrome with this profile is already open.")
+            if stderr:
+                console.print(stderr[:200], style="dim", markup=False)
             console.print("")
             console.print("[bold]To fix:[/bold]")
-            console.print("  1. Close all Chrome windows completely")
-            console.print("  2. Or restart Chrome with debug port manually:")
-            console.print(f"     /Applications/Google\\ Chrome.app/Contents/MacOS/Google\\ Chrome --remote-debugging-port={port} &")
+            console.print("  1. Close the Chrome windows of this profile and try again")
+            console.print("  2. Or use another folder: --profile <folder>", markup=False)
+            console.print("  3. Or start Chrome yourself:")
+            console.print(
+                f'     "{chrome_path}" --remote-debugging-port={port} --user-data-dir="{profile_dir}"',
+                markup=False, soft_wrap=True,
+            )
         else:
             console.print("[yellow]Chrome started but CDP not responding.[/yellow]")
             console.print("The debug port may be blocked or Chrome crashed.")
             
         raise typer.Exit(1)
             
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error starting Chrome:[/red] {e}")
         raise typer.Exit(1)
@@ -1632,7 +1647,9 @@ def chrome_status(
 def chrome_stop(
     port: int = typer.Option(9222, "--port", "-p", help="Chrome debug port"),
 ):
-    """Stop Chrome browser via CDP.
+    """Stop Chrome browser via CDP. All windows of that Chrome are closed.
+    
+    Ends with exit code 1 when Chrome could not be stopped.
     
     Example:
         praisonai browser chrome stop
@@ -1640,20 +1657,36 @@ def chrome_stop(
     import asyncio
     
     async def stop():
-        try:
-            import aiohttp
-            async with aiohttp.ClientSession() as session:
-                async with session.get(f"http://localhost:{port}/json/close", timeout=aiohttp.ClientTimeout(total=3)) as resp:
-                    if resp.status == 200:
-                        console.print(f"[green]Chrome stopped[/green]")
-                        return
-        except Exception:
-            pass
-        
+        import aiohttp
+        version_url = f"http://localhost:{port}/json/version"
+        timeout = aiohttp.ClientTimeout(total=3)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            try:
+                async with session.get(version_url) as resp:
+                    browser_url = (await resp.json())["webSocketDebuggerUrl"]
+                async with session.ws_connect(browser_url) as ws:
+                    await ws.send_json({"id": 1, "method": "Browser.close"})
+                    # Chrome answers, or closes the connection right away
+                    await ws.receive(timeout=3)
+            except Exception:
+                return False
+            # Chrome needs a moment to save its profile. The port goes last.
+            for _ in range(20):
+                try:
+                    async with session.get(version_url):
+                        pass
+                except aiohttp.ClientConnectorError:
+                    return True
+                except Exception:
+                    pass
+                await asyncio.sleep(0.25)
+        return False
+    
+    if not asyncio.run(stop()):
         console.print(f"[yellow]Could not stop Chrome on port {port}[/yellow]")
         console.print("Chrome may not be running or may need manual termination.")
-    
-    asyncio.run(stop())
+        raise typer.Exit(1)
+    console.print("[green]Chrome stopped[/green]")
 
 
 # Extension management commands
@@ -1889,7 +1922,7 @@ def doctor_chrome(
     except requests.exceptions.ConnectionError:
         console.print(f"[red]❌ Chrome not running with --remote-debugging-port={port}[/red]")
         console.print("   Start Chrome with:")
-        console.print(f'   google-chrome --remote-debugging-port={port}')
+        console.print(f"   praisonai browser chrome start -p {port}")
         raise typer.Exit(1)
     except Exception as e:
         console.print(f"[red]❌ Chrome error:[/red] {e}")

@@ -13,7 +13,7 @@ import shlex
 import tempfile
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from praisonaiagents.sandbox import (
     SandboxConfig,
@@ -22,6 +22,8 @@ from praisonaiagents.sandbox import (
     ResourceLimits,
 )
 from praisonaiagents.sandbox.config import SecurityPolicy
+
+from .subprocess import _drain_and_wait
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +76,7 @@ async def _kill_container(container_name: str, proc) -> None:
         proc.kill()
     except ProcessLookupError:
         pass
-    await proc.wait()
+    await _drain_and_wait(proc)
 
 
 class DockerSandbox:
@@ -300,6 +302,18 @@ class DockerSandbox:
         working_dir: Optional[str] = None,
     ) -> SandboxResult:
         """Execute code in the sandbox."""
+        return await self._run_script(code, language, (), limits, env, working_dir)
+    
+    async def _run_script(
+        self,
+        code: str,
+        language: str,
+        args: Sequence[str],
+        limits: Optional[ResourceLimits],
+        env: Optional[Dict[str, str]],
+        working_dir: Optional[str] = None,
+    ) -> SandboxResult:
+        """Write *code* to a script and run it with *args*."""
         if not self._is_running:
             await self.start()
         
@@ -310,7 +324,7 @@ class DockerSandbox:
         # written. A bash script is a command; anything else runs under Python,
         # where only the interpreter itself is a command.
         policy_error = self._validate_command_against_policy(
-            ["bash", "-c", code] if language == "bash" else ["python"],
+            ["bash", "-c", code, *map(str, args)] if language == "bash" else ["python"],
             self.config.security_policy,
             working_dir,
         )
@@ -338,6 +352,7 @@ class DockerSandbox:
             env=env,
             working_dir=working_dir,
             container_name=container_name,
+            args=args,
         )
         
         started_at = time.time()
@@ -414,7 +429,10 @@ class DockerSandbox:
         with open(file_path, "r") as f:
             code = f.read()
         
-        return await self.execute(code, limits=limits, env=env)
+        language = "bash" if os.fspath(file_path).endswith((".sh", ".bash")) else "python"
+        return await self._run_script(
+            code, language, [str(arg) for arg in args or ()], limits, env
+        )
     
     async def run_command(
         self,
@@ -654,6 +672,7 @@ class DockerSandbox:
         env: Optional[Dict[str, str]] = None,
         working_dir: Optional[str] = None,
         container_name: str = "",
+        args: Sequence[str] = (),
     ) -> List[str]:
         """Build the Docker run command.
 
@@ -702,5 +721,6 @@ class DockerSandbox:
             docker_cmd.extend(["bash", script_path])
         else:
             docker_cmd.extend(["python", script_path])
+        docker_cmd.extend(args)
         
         return docker_cmd

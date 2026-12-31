@@ -383,19 +383,24 @@ class FileSnapshot:
         
         # Check if there are changes
         status = self._run_git("status", "--porcelain")
+        # A project without files still needs a snapshot that restore() accepts:
+        # the initial commit is refused, so it gets an empty commit of its own.
+        empty = False
         if not status.stdout.strip():
-            # No changes, return current HEAD
-            head = self._run_git("rev-parse", "HEAD")
-            return SnapshotInfo(
-                commit_hash=head.stdout.strip(),
-                session_id=self.session_id,
-                message="No changes",
-                files_changed=0,
-            )
+            head = self._run_git("rev-parse", "HEAD").stdout.strip()
+            empty = self._history_excluded is None and self._is_initial(head)
+            if not empty:
+                # No changes, return current HEAD
+                return SnapshotInfo(
+                    commit_hash=head,
+                    session_id=self.session_id,
+                    message="No changes",
+                    files_changed=0,
+                )
         
         # Commit changes
         commit_msg = message or f"Snapshot at {time.strftime('%Y-%m-%d %H:%M:%S')}"
-        self._run_git("commit", "-m", commit_msg)
+        self._run_git("commit", *(["--allow-empty"] if empty else []), "-m", commit_msg)
         
         # Get commit hash
         head = self._run_git("rev-parse", "HEAD")
@@ -590,8 +595,8 @@ class FileSnapshot:
         Restore files from a snapshot.
 
         The initial snapshot only marks the start of the history and holds no
-        files, so restoring it fails instead of emptying the project. This is
-        also the snapshot that ``track()`` returns for a project without files.
+        files, so restoring it fails instead of emptying the project. ``track()``
+        on a project without files makes a snapshot of its own, which restores.
 
         Args:
             commit_hash: The commit hash to restore from

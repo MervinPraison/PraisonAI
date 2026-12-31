@@ -625,3 +625,14 @@ def test_restore_replays_committed_ignored_file_tracked_by_project_git(tmp_path)
     assert snapshot.restore(target.commit_hash)
     assert tracked.read_text() == "saved baseline"
     assert extra.read_text() == "local contents"
+
+
+def test_a_snapshot_of_a_project_without_files_can_be_restored(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    snapshots = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "shadow"))
+    empty = snapshots.track(message="before")
+    (project / "made.txt").write_text("x")
+    snapshots.track(message="after")
+    assert snapshots.restore(empty.commit_hash)
+    assert list(project.iterdir()) == []

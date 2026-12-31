@@ -59,7 +59,7 @@ class _Api:
     def create_repo(self, *a, **k):
         pass
 
-    def upload_folder(self, repo_id, folder_path, ignore_patterns=None):
+    def upload_folder(self, repo_id, folder_path, ignore_patterns=None, commit_message=None):
         import fnmatch
         import os
         for root, _d, files in os.walk(folder_path):  # filtered as huggingface_hub does
@@ -69,7 +69,7 @@ class _Api:
                     with open(os.path.join(root, name), "rb") as fh:
                         self.sent[rel] = fh.read()
 
-    def upload_file(self, path_or_fileobj, path_in_repo, repo_id):
+    def upload_file(self, path_or_fileobj, path_in_repo, repo_id, commit_message=None):
         self.sent[path_in_repo] = path_or_fileobj
 
 

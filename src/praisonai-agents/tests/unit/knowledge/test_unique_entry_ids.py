@@ -9,6 +9,7 @@ from praisonaiagents.knowledge.adapters.factories import ChromaKnowledgeAdapter
 @pytest.fixture(autouse=True)
 def frozen_clock(monkeypatch):
     monkeypatch.setattr("time.time_ns", lambda: 123)
+    monkeypatch.setenv("ANONYMIZED_TELEMETRY", "False")  # Knowledge() sets it; put back after
 
 
 def test_sqlite_keeps_every_entry(monkeypatch, tmp_path):
