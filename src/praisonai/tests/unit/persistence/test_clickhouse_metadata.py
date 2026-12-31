@@ -139,3 +139,19 @@ def test_an_upsert_that_cannot_be_written_deletes_nothing():
     with pytest.raises(TypeError):
         store.upsert("docs", [_document(metadata={"lookup": {(1, 2): "value"}})])
     assert deleted == []
+
+
+def test_an_upsert_whose_column_check_fails_deletes_nothing():
+    client = _Client()
+    store = _store(client)
+    store.create_collection("docs", dimension=2)
+    store.insert("docs", [_document()])
+    store._metadata_tables.clear()
+
+    def unreachable(*args, **kwargs):
+        raise ConnectionError("no answer")
+
+    client.query = unreachable
+    with pytest.raises(ConnectionError):
+        store.upsert("docs", [_document()])
+    assert not [sql for sql in client.statements if " DELETE WHERE " in sql]

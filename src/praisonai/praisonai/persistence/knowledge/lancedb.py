@@ -159,6 +159,7 @@ class LanceDBKnowledgeStore(KnowledgeStore):
             if doc.embedding is None:
                 raise ValueError(f"Document {doc.id} has no embedding")
             metadata_to_text(doc.metadata)
+        self._add_metadata_column(collection)
         self.delete(collection, ids)
         return self.insert(collection, documents)
     

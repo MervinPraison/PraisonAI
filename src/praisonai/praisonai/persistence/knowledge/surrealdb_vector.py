@@ -144,7 +144,7 @@ class SurrealDBVectorKnowledgeStore(KnowledgeStore):
         try:
             self._query(f"DEFINE TABLE IF NOT EXISTS {name} SCHEMALESS")
         except Exception as e:  # an old server: the first insert creates the table
-            logger.debug(f"Table {name} was not defined: {e}")
+            logger.warning(f"Table {name} was not defined: {e}")
     
     def delete_collection(self, name: str) -> bool:
         """Delete a collection."""

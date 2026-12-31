@@ -145,3 +145,24 @@ def test_a_keyspace_with_capitals_is_looked_up_in_lower_case():
     store.create_collection("docs", dimension=2)
     store.insert("docs", [_document()])
     assert ("praisonai", "docs") in asked
+
+
+def test_a_batch_that_cannot_be_written_writes_nothing():
+    session = _Session()
+    store = _store(session)
+    store.create_collection("docs", dimension=2)
+    bad = KnowledgeDocument(id="2", content="text", embedding=[1.0, 0.5], metadata={"lookup": {(1, 2): "value"}})
+    with pytest.raises(TypeError):
+        store.insert("docs", [_document(), bad])
+    assert not [cql for cql in session.statements if cql.startswith("INSERT")]
+
+
+def test_tables_are_found_in_a_keyspace_written_with_capitals():
+    session = _Session()
+    store = _store(session)
+    store.keyspace = "PraisonAI"
+    asked = []
+    session.execute = lambda cql, values=(): asked.append(values) or []
+    store.list_collections()
+    store.collection_exists("Docs")
+    assert asked == [("praisonai",), ("praisonai", "docs")]

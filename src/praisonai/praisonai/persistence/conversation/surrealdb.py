@@ -66,7 +66,7 @@ class SurrealDBConversationStore(ConversationStore):
             try:
                 self._query(f"DEFINE TABLE IF NOT EXISTS {table} SCHEMALESS")
             except Exception as e:  # an old server, or a user who may not define tables
-                logger.debug(f"Table {table} was not defined: {e}")
+                logger.warning(f"Table {table} was not defined: {e}")
     
     def _query(self, statement: str, params: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """Run one statement and return its rows."""

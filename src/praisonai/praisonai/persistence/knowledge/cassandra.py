@@ -123,14 +123,14 @@ class CassandraKnowledgeStore(KnowledgeStore):
         result = self._session.execute("""
             SELECT table_name FROM system_schema.tables 
             WHERE keyspace_name = %s AND table_name = %s
-        """, (self.keyspace, name))
+        """, (self.keyspace.lower(), name.lower()))
         return len(list(result)) > 0
     
     def list_collections(self) -> List[str]:
         """List all tables."""
         result = self._session.execute("""
             SELECT table_name FROM system_schema.tables WHERE keyspace_name = %s
-        """, (self.keyspace,))
+        """, (self.keyspace.lower(),))
         return [row.table_name for row in result]
     
     def _has_metadata_column(self, table: str) -> bool:
@@ -169,14 +169,15 @@ class CassandraKnowledgeStore(KnowledgeStore):
         with_metadata = self._add_metadata_column(collection)
         if with_metadata:
             columns += ", metadata"
-        ids = []
-        for doc in documents:
+        for doc in documents:  # fail before anything is written
             if doc.embedding is None:
                 raise ValueError(f"Document {doc.id} has no embedding")
-            
+        texts = [metadata_to_text(doc.metadata) if with_metadata else None for doc in documents]
+        ids = []
+        for doc, text in zip(documents, texts):
             values = (doc.id, doc.content, doc.content_hash or "", doc.created_at, doc.embedding)
             if with_metadata:
-                values += (metadata_to_text(doc.metadata),)
+                values += (text,)
             marks = ", ".join(["%s"] * len(values))
             self._session.execute(f"""
                 INSERT INTO {collection} ({columns})

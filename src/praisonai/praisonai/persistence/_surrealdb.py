@@ -3,6 +3,7 @@
 Works with the blocking client of surrealdb 1.0.8 and later, 2.x and 3.x.
 """
 
+import contextlib
 from typing import Any, Dict, List, Optional
 
 INSTALL_HINT = 'Install with: pip install "surrealdb>=1.0.8,<4"'
@@ -20,7 +21,8 @@ def connect(
             client.signin({"username": username, "password": password})
         client.use(namespace, database)
     except Exception:
-        close(client)
+        with contextlib.suppress(Exception):  # the first error is the one to report
+            close(client)
         raise
     return client
 
