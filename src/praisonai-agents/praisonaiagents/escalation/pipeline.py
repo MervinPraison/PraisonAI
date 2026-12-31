@@ -56,13 +56,15 @@ class EscalationPipeline:
         Args:
             config: Pipeline configuration
             agent: Agent instance for execution
-            tools: Available tools
+            tools: Tools for the stages after DIRECT, which has none; HEURISTIC gets a
+                selection. Default: the agent's own
             checkpoint_service: Service for checkpoints
             on_stage_change: Callback for stage transitions
         """
         self.config = config or EscalationConfig()
         self.agent = agent
         self.tools = tools or []
+        self._tools_given = tools is not None  # [] may be what an allow or deny list left
         self.checkpoint_service = checkpoint_service
         self.on_stage_change = on_stage_change
         
@@ -161,6 +163,7 @@ class EscalationPipeline:
         current_stage = stage
         
         response = ""
+        failure = ""  # why the last stage failed
         errors: List[str] = []
         warnings: List[str] = []
         
@@ -171,7 +174,8 @@ class EscalationPipeline:
                 
                 response = stage_result.get("response", "")
                 success = stage_result.get("success", False)
-                
+                failure = "" if success else response or "Stage failed"
+
                 # Record action for doom loop detection
                 self.doom_detector.record_action(
                     action_type=f"stage_{current_stage.name}",
@@ -199,7 +203,7 @@ class EscalationPipeline:
                         errors.append("Max recovery attempts reached")
                         break
                     
-                    self.doom_detector.apply_backoff()
+                    await asyncio.to_thread(self.doom_detector.apply_backoff)
                 
                 # Check if we should escalate
                 if not success and self.config.auto_escalate:
@@ -237,7 +241,9 @@ class EscalationPipeline:
         except Exception as e:
             errors.append(str(e))
             logger.exception("Error in escalation pipeline")
-        
+        if failure:
+            errors.append(failure)
+
         # Build result
         elapsed = time.time() - start_time
         
@@ -290,8 +296,17 @@ class EscalationPipeline:
 
         ``asyncio.to_thread`` copies contextvars, so request-scoped state
         (user, trace, budget) survives, and the event loop stays responsive.
+        A turn without a reply, such as a failed model call, raises.
+        ``tools=None`` means the agent's own tools.
         """
-        return await asyncio.to_thread(self.agent.chat, prompt, **kwargs)
+        from ..agent.chat_mixin import _chat_or_raise
+
+        if kwargs.get("tools") is None or not hasattr(self.agent, "tools"):
+            kwargs.pop("tools", None)
+        reply = await asyncio.to_thread(_chat_or_raise, self.agent, prompt, **kwargs)
+        if reply is None:
+            raise RuntimeError("Agent produced no output")
+        return reply
     
     async def _execute_direct(self, prompt: str) -> Dict[str, Any]:
         """
@@ -307,8 +322,8 @@ class EscalationPipeline:
         
         try:
             # Direct chat without tools
-            response = await self._run_chat(prompt)
-            
+            response = await self._run_chat(prompt, tools=[])
+
             self._current_context.add_step(
                 action="direct_response",
                 result=response[:100] if response else "",
@@ -319,6 +334,8 @@ class EscalationPipeline:
                 "response": response,
                 "success": True,
             }
+        except InterruptedError:  # out of time or cancelled: ends the run
+            raise
         except Exception as e:
             return {
                 "response": str(e),
@@ -346,10 +363,7 @@ class EscalationPipeline:
             
             # Execute with selected tools passed per call, never mutating
             # the shared, caller-owned agent (safe under concurrent execute()).
-            if hasattr(self.agent, 'tools'):
-                response = await self._run_chat(prompt, tools=selected_tools)
-            else:
-                response = await self._run_chat(prompt)
+            response = await self._run_chat(prompt, tools=selected_tools)
             
             self._current_context.add_step(
                 action="heuristic_response",
@@ -361,6 +375,8 @@ class EscalationPipeline:
                 "response": response,
                 "success": True,
             }
+        except InterruptedError:  # out of time or cancelled: ends the run
+            raise
         except Exception as e:
             return {
                 "response": str(e),
@@ -386,7 +402,7 @@ class EscalationPipeline:
 
 Respond with numbered steps, then execute them."""
             
-            response = await self._run_chat(plan_prompt)
+            response = await self._run_chat(plan_prompt, tools=self.tools if self._tools_given else None)
             
             self._current_context.add_step(
                 action="planned_response",
@@ -398,6 +414,8 @@ Respond with numbered steps, then execute them."""
                 "response": response,
                 "success": True,
             }
+        except InterruptedError:  # out of time or cancelled: ends the run
+            raise
         except Exception as e:
             return {
                 "response": str(e),
@@ -432,7 +450,7 @@ Respond with numbered steps, then execute them."""
 
 Use all available tools as needed. Verify your work before completing."""
             
-            response = await self._run_chat(autonomous_prompt)
+            response = await self._run_chat(autonomous_prompt, tools=self.tools if self._tools_given else None)
             
             self._current_context.add_step(
                 action="autonomous_response",
@@ -447,6 +465,8 @@ Use all available tools as needed. Verify your work before completing."""
                 "response": response,
                 "success": True,
             }
+        except InterruptedError:  # out of time or cancelled: ends the run
+            raise
         except Exception as e:
             return {
                 "response": str(e),
@@ -456,11 +476,16 @@ Use all available tools as needed. Verify your work before completing."""
     def _select_tools_heuristically(self) -> List[Any]:
         """
         Select tools based on detected signals.
-        
+
+        A pipeline that was given no ``tools`` selects from the agent's own.
+
         Returns:
             List of selected tools
         """
-        if not self.tools:
+        tools = self.tools
+        if not tools and not self._tools_given:
+            tools = list(getattr(self.agent, "tools", None) or [])
+        if not tools:
             return []
         
         signals = self._current_context.signals
@@ -483,14 +508,14 @@ Use all available tools as needed. Verify your work before completing."""
                 tool_names.update(tool_map[signal])
         
         # Filter tools
-        for tool in self.tools:
+        for tool in tools:
             tool_name = getattr(tool, '__name__', str(tool)).lower()
             if any(name in tool_name for name in tool_names):
                 selected.append(tool)
         
         # If no specific tools matched, return first few tools
-        if not selected and self.tools:
-            selected = self.tools[:3]
+        if not selected:
+            selected = tools[:3]
         
         return selected
     

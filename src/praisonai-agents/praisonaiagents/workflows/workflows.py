@@ -586,6 +586,32 @@ def _produced_nothing(step: Any, output: Any) -> bool:
     )
 
 
+def _require_reply(turns: Any, agent: Any, reply: Any) -> Any:
+    """Return ``reply``, or raise why ``agent``'s turn has none, for ``WorkflowManager``.
+
+    The step is not run again: the agent did its own retries, and its tools may have run.
+    """
+    from ..agent.chat_mixin import _raise_if_failed
+    try:
+        if _raise_if_failed(turns, agent, reply) is not None:
+            return reply
+        error = RuntimeError(_NO_OUTPUT_ERROR)
+    except InterruptedError:
+        raise
+    except Exception as e:
+        error = RuntimeError(redact_outbound(str(e)) or type(e).__name__)
+        error.__cause__ = e
+    error.is_retryable = False
+    raise error
+
+
+def _manager_step_chat(agent: Any, prompt: Any, _method: str = "chat") -> Any:
+    """``agent.chat(...)`` for a ``WorkflowManager`` step; a turn without a reply raises."""
+    from ..agent.chat_mixin import _record_turns
+    with _record_turns() as turns:
+        return _require_reply(turns, agent, getattr(agent, _method)(prompt))
+
+
 # Agents run through their own method (speech, generate, extract, research), not
 # chat(). Their default prompt is the data to process, not a conversation.
 _SPECIALIZED_AGENTS = frozenset(
@@ -6819,12 +6845,14 @@ class WorkflowManager:
                     **(checkpoint_data.get("variables") or {}),
                     **(variables or {}),
                 }
-                start_step = checkpoint_data.get("completed_steps", 0)
-                # Checkpoints written by older versions counted a failed
-                # on_error="stop" step as completed. Rewind so it is re-run and
-                # drop its stale failure from the restored results.
+                next_step = checkpoint_data.get("next_step")
+                start_step = checkpoint_data.get("completed_steps", 0) if next_step is None else next_step
+                # Checkpoints written by older versions name no next step, and
+                # counted a failed on_error="stop" step as completed. Rewind so it
+                # is re-run and drop its stale failure from the restored results.
                 if (
-                    results
+                    next_step is None
+                    and results
                     and 0 < start_step <= len(workflow.steps)
                     and results[-1].get("status") == "failed"
                 ):
@@ -6860,6 +6888,8 @@ class WorkflowManager:
             "results": state["results"],
             "variables": state["all_variables"],
         }
+        if state.get("error"):
+            result["error"] = state["error"]
         # Surface resume provenance so a resumed run is visible after the fact.
         if state.get("resumed_from_step") is not None:
             result["resumed_from_step"] = state["resumed_from_step"]
@@ -6896,6 +6926,22 @@ class WorkflowManager:
         current_step_idx = state["start_step"]
         max_iterations = len(workflow.steps) * 10  # Prevent infinite loops
         iteration = 0
+
+        def save(next_step: int, done: bool = True) -> None:
+            """Checkpoint after step ``i``, once it is known which step runs next.
+
+            A step that is not ``done`` runs again on resume, so its result is left out.
+            """
+            if checkpoint:
+                self._save_checkpoint(
+                    name=checkpoint,
+                    workflow_name=workflow_name,
+                    completed_steps=i + 1 if done else i,
+                    results=results if done else results[:-1],
+                    variables=all_variables,
+                    definition_fingerprint=state.get("definition_fingerprint"),
+                    next_step=next_step,
+                )
 
         while current_step_idx < len(workflow.steps) and iteration < max_iterations:
             iteration += 1
@@ -6940,6 +6986,7 @@ class WorkflowManager:
 
                         if not step_result["success"] and step.on_error == "stop":
                             state["success"] = False
+                            state["error"] = step_result.get("error") or f"step '{step.name}' failed"
                             loop_stopped = True
                             break
 
@@ -6960,21 +7007,13 @@ class WorkflowManager:
                 # A stop-on-error inside the loop aborts the whole workflow,
                 # not just the inner item iteration.
                 if loop_stopped:
+                    save(i, done=False)
                     break
 
                 # Persist checkpoint after a completed loop step so resume does
                 # not re-run every loop item (parity with single-step saves).
-                if checkpoint:
-                    self._save_checkpoint(
-                        name=checkpoint,
-                        workflow_name=workflow_name,
-                        completed_steps=i + 1,
-                        results=results,
-                        variables=all_variables,
-                        definition_fingerprint=state.get("definition_fingerprint")
-                    )
-
                 current_step_idx += 1
+                save(current_step_idx)
                 continue
 
             # Callback before step
@@ -7006,25 +7045,17 @@ class WorkflowManager:
                 self._log(f"Workflow stopped early at step '{step.name}'")
                 break
 
-            if checkpoint:
-                # Save even on the first failure so resume can retry it.
-                retry_step = not step_result["success"] and step.on_error == "stop"
-                self._save_checkpoint(
-                    name=checkpoint,
-                    workflow_name=workflow_name,
-                    completed_steps=i if retry_step else i + 1,
-                    results=results[:-1] if retry_step else results,
-                    variables=all_variables,
-                    definition_fingerprint=state.get("definition_fingerprint")
-                )
-
             # Handle failure
             if not step_result["success"]:
                 if step.on_error == "stop":
                     state["success"] = False
+                    state["error"] = step_result.get("error") or f"step '{step.name}' failed"
+                    # Save even on the first failure so resume can retry it.
+                    save(i, done=False)
                     break
                 elif step.on_error == "continue":
                     current_step_idx += 1
+                    save(current_step_idx)
                     continue
 
             # Handle branching
@@ -7041,6 +7072,7 @@ class WorkflowManager:
                 target = step.get_next_task(when_context)
                 if target and target in step_lookup:
                     current_step_idx, _ = step_lookup[target]
+                    save(current_step_idx)
                     continue
 
             if branch_condition and step_result["output"]:
@@ -7061,6 +7093,11 @@ class WorkflowManager:
                 current_step_idx = next_step_idx
             else:
                 current_step_idx += 1
+            save(current_step_idx)
+        else:  # not reached by a break
+            if current_step_idx < len(workflow.steps):
+                state["success"] = False
+                state["error"] = f"stopped after {max_iterations} steps without reaching the end"
 
     def _prepare_step_context(
         self,
@@ -7270,13 +7307,13 @@ class WorkflowManager:
             if step_agent:
                 if planning and hasattr(step_agent, 'start'):
                     def agent_executor(prompt, agent=step_agent):
-                        return _step_chat(agent, prompt, _method="start")
+                        return _manager_step_chat(agent, prompt, _method="start")
                     step_executor = agent_executor
                 else:
                     def agent_executor(prompt, agent=step_agent):
-                        return _step_chat(agent, prompt)
+                        return _manager_step_chat(agent, prompt)
                     step_executor = agent_executor
-        
+
         if step_executor is None:
             return {
                 "success": False,
@@ -7306,10 +7343,12 @@ class WorkflowManager:
                 break
             except Exception as e:
                 error = str(e)
+                if not getattr(e, "is_retryable", True):  # as in AgentFlow
+                    break
                 retries += 1
                 if retries <= step.max_retries:
                     self._log(f"Step '{step.name}' failed, retrying ({retries}/{step.max_retries})")
-        
+
         # Shared finalize: variable propagation + on_result callback + return dict
         return self._finalize_step_result(
             step, output, step_success, error, all_variables, results, on_result
@@ -7475,18 +7514,19 @@ class WorkflowManager:
             if step_agent:
                 # Prefer a genuinely async chat method when available
                 if hasattr(step_agent, 'achat') and asyncio.iscoroutinefunction(getattr(step_agent, 'achat', None)):
-                    from ..agent.chat_mixin import _achat_or_raise_if_cut
+                    from ..agent.chat_mixin import _record_turns
 
                     async def async_agent_executor(prompt, agent=step_agent):
-                        return await _achat_or_raise_if_cut(agent, prompt)
+                        with _record_turns() as turns:
+                            return _require_reply(turns, agent, await agent.achat(prompt))
                     step_executor = async_agent_executor
                 elif planning and hasattr(step_agent, 'start'):
                     def agent_executor(prompt, agent=step_agent):
-                        return _step_chat(agent, prompt, _method="start")
+                        return _manager_step_chat(agent, prompt, _method="start")
                     step_executor = agent_executor
                 else:
                     def agent_executor(prompt, agent=step_agent):
-                        return _step_chat(agent, prompt)
+                        return _manager_step_chat(agent, prompt)
                     step_executor = agent_executor
 
         if step_executor is None:
@@ -7525,6 +7565,8 @@ class WorkflowManager:
                 break
             except Exception as e:
                 error = str(e)
+                if not getattr(e, "is_retryable", True):  # as in AgentFlow
+                    break
                 retries += 1
                 if retries <= step.max_retries:
                     self._log(f"Step '{step.name}' failed, retrying ({retries}/{step.max_retries})")
@@ -7721,7 +7763,8 @@ class WorkflowManager:
         completed_steps: int,
         results: List[Dict[str, Any]],
         variables: Dict[str, Any],
-        definition_fingerprint: Optional[str] = None
+        definition_fingerprint: Optional[str] = None,
+        next_step: Optional[int] = None
     ) -> str:
         """
         Save workflow checkpoint for later resumption.
@@ -7734,7 +7777,9 @@ class WorkflowManager:
             variables: Current variable state
             definition_fingerprint: Stable hash of the workflow definition,
                 compared on resume to refuse a stale step index after edits
-            
+            next_step: Index of the step that a resumed run starts at, which a
+                branch can set. Default: the one after the completed steps
+
         Returns:
             Path to checkpoint file
         """
@@ -7747,6 +7792,7 @@ class WorkflowManager:
             "name": name,
             "workflow_name": workflow_name,
             "completed_steps": completed_steps,
+            "next_step": next_step,
             "results": results,
             "variables": variables,
             "definition_fingerprint": definition_fingerprint,
