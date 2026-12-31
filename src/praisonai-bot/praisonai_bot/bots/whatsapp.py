@@ -69,6 +69,7 @@ logger = logging.getLogger(__name__)
 # Meta Graph API version. Meta switches a version off about two years after the
 # next one is out (developers.facebook.com/docs/graph-api/changelog/versions).
 GRAPH_API_VERSION = "v26.0"
+GRAPH_API_BASE = f"https://graph.facebook.com/{GRAPH_API_VERSION}"  # the name earlier code imports
 
 
 def graph_api_base(version: Any = "") -> str:
@@ -1427,21 +1428,18 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         # Rate limit before sending
         await self._rate_limiter.acquire(to)
 
-        try:
-            async with self._http_session.post(url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    result = await resp.json()
-                    if "error" in result:
-                        logger.error(f"WhatsApp template error: {result['error']}")
-                    msg_id = result.get("messages", [{}])[0].get("id", "")
-                    return BotMessage(
-                        message_id=msg_id,
-                        content=f"[Template: {template_name}]",
-                        sender=self._bot_user,
-                        channel=BotChannel(channel_id=to, channel_type="dm"),
-                    )
-        except Exception as e:
-            logger.error(f"Failed to send template: {e}")
-            return BotMessage(content=f"[Template: {template_name}]")
+        async with self._http_session.post(url, headers=headers, json=payload,
+                                           timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            result = await resp.json()
+        if "error" in result:
+            # Raised like send_message(): a refused template never went out.
+            raise RuntimeError(f"WhatsApp template error: {result['error']}")
+        return BotMessage(
+            message_id=result.get("messages", [{}])[0].get("id", ""),
+            content=f"[Template: {template_name}]",
+            sender=self._bot_user,
+            channel=BotChannel(channel_id=to, channel_type="dm"),
+        )
 
     async def send_reaction(self, to: str, message_id: str, emoji: str) -> None:
         """Send a reaction to a message."""
