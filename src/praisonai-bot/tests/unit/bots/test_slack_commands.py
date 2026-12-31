@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,6 +15,7 @@ from praisonai_bot.bots.slack import SlackBot
 
 
 def _start(monkeypatch, handlers=None, **settings):
+    monkeypatch.setenv("PRAISONAI_HOME", tempfile.mkdtemp())  # no session or pairing store of this machine
     """Start a SlackBot on a stand-in for slack_bolt. Returns the bot and its listeners."""
     listeners = {}
 
@@ -142,3 +144,12 @@ def test_reply_to_a_mention_fires_the_sent_hook(monkeypatch):
     bot.afire_message_sent = AsyncMock()
     _send(listeners, _event("<@UBOT> hello"), "app_mention")
     bot.afire_message_sent.assert_awaited_once_with("C1", "answer")
+
+
+def test_a_built_in_command_acts_on_the_routed_agent(monkeypatch):
+    bot, _ = _start(monkeypatch)
+    order = []
+    bot.route_turn = AsyncMock(side_effect=lambda message: order.append("route"))
+    bot._format_status = lambda: order.append("status") or "all fine"
+    assert asyncio.run(bot._run_text_command("/status", _event("/status"), AsyncMock(), MagicMock()))
+    assert order == ["route", "status"]

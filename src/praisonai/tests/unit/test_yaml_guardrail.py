@@ -71,3 +71,27 @@ def test_false_means_no_guardrail(where):
 def test_true_is_refused(where):
     with pytest.raises(ValueError, match="guardrails"):
         build(**{where: "guardrails: true"})
+
+
+def test_false_wins_over_the_older_key_for_every_framework():
+    from praisonai.framework_adapters.base import dropped_safety_fields
+
+    assert dropped_safety_fields({"guardrail": TEXT, "guardrails": False}, frozenset({"role"})) == []
+
+
+def test_an_adapter_that_declares_nothing_cannot_drop_a_task_guardrail(monkeypatch):
+    class Undeclared:
+        name = "langgraph"
+        SUPPORTED_YAML_FIELDS = frozenset()
+
+    from praisonai.framework_adapters import validators
+
+    monkeypatch.setattr(validators, "assert_framework_available", lambda *a, **k: None)
+    generator = AgentsGenerator(
+        "", "langgraph", [{"model": "gpt-4o-mini"}],
+        agent_yaml=YAML.format(agent="", task=f"        guardrails: {TEXT}"), cli_config={},
+    )
+    monkeypatch.setattr(generator, "_select_framework", lambda name, config: Undeclared())
+    monkeypatch.setattr(generator._adapter_registry, "resolve_or_default", lambda name: "langgraph")
+    with pytest.raises(ValueError, match="guardrails"):
+        generator._prepare_for_run(generator._load_config())

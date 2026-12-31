@@ -1536,6 +1536,9 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         if self._is_repeated_command(event):
             return True
 
+        # A gateway picks the agent by route: /undo, /learn and /model must act on
+        # the agent of this message, not on the one an earlier message left.
+        await self.route_turn(bot_message)
         route = {
             "account": getattr(self.config, "account", "default"),
             "chat_id": str(event.get("channel", "")),
@@ -1581,7 +1584,6 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         elif name == "tasks":
             reply = handle_tasks_command(user_id, argument)
         else:  # retry
-            await self.route_turn(bot_message)
             last_user_msg = get_last_user_message(self._session, user_id, **route)
             if last_user_msg:
                 await say(text="🔁 Retrying your last message…", thread_ts=thread_ts)

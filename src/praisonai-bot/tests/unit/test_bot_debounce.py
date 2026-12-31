@@ -241,7 +241,7 @@ class TestBotConfigDebounce:
 async def test_discard_drops_only_this_senders_waiting_text():
     from praisonai_bot.bots._debounce import InboundDebouncer
 
-    d = InboundDebouncer(debounce_ms=50)
+    d = InboundDebouncer(debounce_ms=2000)  # no flush before discard(), also on a slow runner
     tasks = [asyncio.create_task(d.debounce(key, text)) for key, text in [
         (("u", 5, None), "a"), (("u", 5, None), "b"), (("u", 6, None), "c"), (("v", 5, None), "d")]]
     await asyncio.sleep(0.01)

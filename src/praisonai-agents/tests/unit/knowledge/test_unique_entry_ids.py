@@ -11,7 +11,8 @@ def frozen_clock(monkeypatch):
     monkeypatch.setattr("time.time_ns", lambda: 123)
 
 
-def test_sqlite_keeps_every_entry():
+def test_sqlite_keeps_every_entry(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)  # k.db does not belong in the checkout
     knowledge = Knowledge(config={"vector_store": {"provider": "sqlite", "config": {"db_path": "k.db"}}})
     try:
         stored = [knowledge.store(text, user_id="u") for text in ("first chunk", "second chunk")]

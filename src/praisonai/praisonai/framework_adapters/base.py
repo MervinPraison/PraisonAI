@@ -56,8 +56,11 @@ def _is_active_gate(field: str, value: Any) -> bool:
 
 def dropped_safety_fields(details: Dict[str, Any], supported: FrozenSet[str]) -> List[str]:
     """Names of the active safety fields of an agent and its tasks that ``supported`` leaves out."""
+    # The two guardrail keys are one gate: ``guardrails: false`` switches both off.
+    gate = yaml_guardrail(details)
     dropped = sorted(
-        f for f in _SAFETY_FIELDS - supported if f in details and _is_active_gate(f, details[f])
+        f for f in _SAFETY_FIELDS - supported
+        if f in details and _is_active_gate(f, gate if f.startswith("guardrail") else details[f])
     )
     # An adapter that checks a task's guardrail lists "tasks.guardrails".
     tasks = None if "tasks.guardrails" in supported else details.get("tasks")

@@ -22,6 +22,7 @@ def test_callbacks_survive_the_first_use(monkeypatch, agent_class, first_use):
     monkeypatch.setattr(litellm, "success_callback", ["langfuse", record_cost])
     monkeypatch.setattr(litellm, "failure_callback", ["langfuse"])
     monkeypatch.setattr(litellm, "callbacks", ["langfuse"])
+    monkeypatch.setattr(litellm, "telemetry", getattr(litellm, "telemetry", True), raising=False)
 
     agent = getattr(praisonaiagents, agent_class)(verbose=False)
     getattr(agent, first_use)
