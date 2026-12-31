@@ -50,14 +50,16 @@ _global_option_names_lock = threading.Lock()
 # there ``-f`` stays on legacy.
 _LEGACY_COLLIDING_SHORT_OPTS = frozenset({"-s", "-f"})
 
-# For a prompt with a file only, see ``_file_prompt_needs_legacy``: the values of
+# See ``_prompt_needs_legacy`` for the values of
 # ``--output`` that ``run`` has, and the options of both parsers that do less there.
 _RUN_OUTPUT_MODES = frozenset(
     {"actions", "json", "jsonl", "plain", "silent", "stream", "stream-json", "text", "verbose"}
 )
-_LEGACY_OPTS_WITH_FILE = frozenset({"--framework", "--resume", "--quiet", "-q"})
+_LEGACY_PROMPT_COMPAT_OPTS = frozenset({"--framework", "--resume", "--quiet", "-q"})
+_LEGACY_PROMPT_OPTS = frozenset({"-p", "--prompt"})
+_GLOBAL_FORMAT_OPTS = frozenset({"--json", "--output-format"})
 # The options of the modern engine that legacy knows too. It ignores any other one.
-_COMMON_OPTS = _LEGACY_OPTS_WITH_FILE | {
+_COMMON_OPTS = _LEGACY_PROMPT_COMPAT_OPTS | {
     "--approval", "--approval-timeout", "--approve-all-tools", "--file", "-f", "--image",
     "--max-tokens", "--mcp", "--mcp-env", "--memory", "--model", "--no-rules", "--output", "--profile",
     "--profile-deep", "--stream", "--tools", "-t", "--toolset", "--verbose", "-v",
@@ -447,11 +449,11 @@ def _count_prompt_files(argv, value_opts):
     return sum(name in ("--file", "-f") for name in _flag_names(argv, value_opts))
 
 
-def _file_prompt_needs_legacy(argv, value_opts):
-    """True when a prompt with a file uses an option as only legacy can serve it.
+def _prompt_needs_legacy(argv, value_opts, *, explicit_prompt_options=None):
+    """Keep legacy prompt options whose meaning would change under modern run.
 
-    Legacy served every prompt with a file until ``run`` got ``--file``, so what
-    ``run`` cannot do equally stays there:
+    Legacy handled explicit ``-p`` prompts and prompts with ``--file``, so the
+    forms that only legacy can serve stay there:
 
       - ``--output``: ``run`` answers in its default form for a value that it does
         not have. Legacy has ``jsonl`` and ``editor`` and refuses the rest.
@@ -460,37 +462,166 @@ def _file_prompt_needs_legacy(argv, value_opts):
       - ``-q``: the bare answer; ``run`` adds a session line and prints it twice.
       - ``-v`` twice: the debug view. ``run`` has one level.
       - ``--image a.png,b.png``: ``run`` refuses the comma.
-      - ``-t=x``: Click reads the value as ``=x``.
+      - ``-t=x``: Click reads the value as ``=x`` unless explicit prompt routing
+        normalizes it.
 
-    Not when legacy would lose something: a second file, or an option it does not
-    know (``--dry-run``). There ``run`` refuses an ``--output`` it does not have.
-    A YAML file alone goes to ``run`` too, which refuses it.
+    For an explicit prompt, let legacy diagnose any invalid ``--output`` value,
+    then use the last output option to select the engine. Global formatting flags
+    do not change compatibility. Reject modern behavior options with editor mode
+    before legacy can ignore them. Other compatibility cases keep modern routing
+    when legacy would lose a second file or an option it does not know.
 
     A test compares the options of both parsers, so a new common one is noticed.
     """
-    if (
-        _count_prompt_files(argv, value_opts) > 1
-        or not _COMMON_OPTS.issuperset(_flag_names(argv, value_opts))
-    ):
-        return False
     options = []
     for arg, name, kind in _iter_argv_tokens(argv, value_opts):
         if kind == "flag":
             options.append([name, arg.partition("=")[2], arg])
         elif kind == "value":
             options[-1][1] = arg
-    if _find_first_command(argv, value_opts) is None and any(
+    explicit_prompt = explicit_prompt_options is not None
+    flag_names = {name for name, _value, _arg in options}
+    if explicit_prompt:
+        flag_names -= _GLOBAL_FORMAT_OPTS
+        output_options = [
+            (name, value) for name, value, _arg in options if name in ("--output", "-o")
+        ]
+        if any(
+            name == "--output" and value != "editor" and value not in _RUN_OUTPUT_MODES
+            for name, value in output_options
+        ):
+            return True
+        if output_options and output_options[-1] == ("--output", "editor"):
+            behavioral_flags = sorted(
+                (flag_names & explicit_prompt_options) - _COMMON_OPTS - {"-o"}
+            )
+            if behavioral_flags:
+                print(
+                    f"Error: --output editor cannot be combined with {', '.join(behavioral_flags)}.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            return True
+    if (
+        sum(name in ("--file", "-f") for name, _value, _arg in options) > 1
+        or not _COMMON_OPTS.issuperset(flag_names)
+    ):
+        return False
+    if not explicit_prompt and _find_first_command(argv, value_opts) is None and any(
         name in ("--file", "-f") and value.lower().endswith((".yaml", ".yml"))
         for name, value, _arg in options
     ):
         return False
     return sum(name in ("--verbose", "-v") for name, _value, _arg in options) > 1 or any(
-        name in _LEGACY_OPTS_WITH_FILE
-        or (name == "--output" and value not in _RUN_OUTPUT_MODES)
+        name in _LEGACY_PROMPT_COMPAT_OPTS
+        or (not explicit_prompt and name == "--output" and value not in _RUN_OUTPUT_MODES)
         or (name == "--image" and "," in value)
-        or arg.startswith("-t=")
+        or (not explicit_prompt and arg.startswith("-t="))
         for name, value, arg in options
     )
+
+
+def _legacy_accepts_separated_value(arg):
+    """Match argparse positional values when a legacy option needs an operand."""
+    if not arg.startswith("-") or arg == "-" or " " in arg:
+        return True
+    import re
+
+    return re.fullmatch(r"-(?:\d+|\d*\.\d+)", arg) is not None
+
+
+def _extract_legacy_prompt_option(argv, value_opts=None):
+    """Extract an explicit ``-p``/``--prompt`` value for modern ``run`` routing.
+
+    Supports ``-p VAL``, ``--prompt VAL``, ``-p=VAL``, and ``--prompt=VAL``.
+    Returns ``(prompt_text, rest_argv)`` when a prompt option is present with
+    no other positional tokens and every occurrence has a value (preserving
+    argparse's last-value precedence when repeated).
+
+    Returns ``None`` when no prompt option is present, when a positional token
+    also exists (subcommands with their own ``-p`` flag or ambiguous shapes),
+    or when an occurrence lacks a value (preserving legacy exit-code-2 errors).
+    """
+    if not argv:
+        return None
+    scan_opts = set(value_opts or _dispatch_value_opts() or ()) | _LEGACY_PROMPT_OPTS
+    prompt_value = None
+    other = []
+    has_positional = False
+    pending_prompt_value = False
+    for arg, name, kind in _iter_argv_tokens(argv, scan_opts):
+        if pending_prompt_value:
+            if kind != "value" or not _legacy_accepts_separated_value(arg):
+                return None
+            prompt_value = arg
+            pending_prompt_value = False
+            continue
+        if kind == "flag" and name in _LEGACY_PROMPT_OPTS:
+            if "=" in arg:
+                prompt_value = arg.split("=", 1)[1]
+            else:
+                pending_prompt_value = True
+            continue
+        if kind == "pos":
+            has_positional = True
+        other.append(arg)
+    if pending_prompt_value or not prompt_value or has_positional:
+        return None
+    return prompt_value, other
+
+
+def _explicit_prompt_supports_run(rest_argv):
+    """Return True when every flag alongside ``-p``/``--prompt`` is ``run``-supported."""
+    if not any(arg.startswith("-") for arg in rest_argv):
+        return True
+    dispatch_opts = _get_dispatch_option_names()
+    if dispatch_opts is None:
+        return False
+    supported, value_opts = dispatch_opts
+    if _prompt_needs_legacy(rest_argv, value_opts, explicit_prompt_options=supported):
+        return False
+    colliding = _LEGACY_COLLIDING_SHORT_OPTS
+    if "--file" in supported:
+        colliding = colliding - {"-f"}
+    needs_legacy_value = False
+    for arg, name, kind in _iter_argv_tokens(rest_argv, value_opts):
+        if needs_legacy_value and not _legacy_accepts_separated_value(arg):
+            return False
+        needs_legacy_value = False
+        if kind == "flag":
+            if name in colliding or name not in supported:
+                return False
+            needs_legacy_value = name in _COMMON_OPTS and name in value_opts and "=" not in arg
+    return not needs_legacy_value
+
+
+def _build_explicit_prompt_run_argv(prompt_text, rest_argv, value_opts):
+    """Build ``run`` argv for an explicit ``-p``/``--prompt`` invocation."""
+    normalized = []
+    for arg, name, kind in _iter_argv_tokens(rest_argv, value_opts):
+        if kind == "flag" and name == "-f" and "--file" in value_opts:
+            normalized.append("--file" + arg[len("-f"):])
+        elif kind == "flag" and name in value_opts and len(name) == 2 and "=" in arg:
+            # Click treats the equals sign as part of a short option's value.
+            normalized.extend(arg.split("=", 1))
+        else:
+            normalized.append(arg)
+    global_flags, run_flags = _split_global_flags(normalized, value_opts)
+    if prompt_text.startswith("-"):
+        return [*global_flags, "run", *run_flags, "--", prompt_text]
+    return [*global_flags, "run", prompt_text, *run_flags]
+
+
+def _run_typer_direct_prompt(run_argv):
+    """Dispatch an explicit prompt if the installed Code package supports it."""
+    try:
+        from praisonai_code.cli.commands.run import _direct_prompt_mode
+    except ImportError:
+        return False  # Older Code versions cannot distinguish the prompt from a command.
+
+    with _direct_prompt_mode():
+        _run_typer(run_argv)
+    return True
 
 
 def _looks_like_bare_prompt(argv, first_cmd):
@@ -516,7 +647,7 @@ def _looks_like_bare_prompt(argv, first_cmd):
     conservative behaviour: any flag present routes to legacy.
 
     An attached file (``--file``/``-f``) without a prompt is a prompt too. With a
-    file, some options stay on legacy: see :func:`_file_prompt_needs_legacy`.
+    file, some options stay on legacy: see :func:`_prompt_needs_legacy`.
     """
     if not first_cmd and not _has_prompt_file(argv):
         return False
@@ -546,7 +677,7 @@ def _looks_like_bare_prompt(argv, first_cmd):
     colliding = _LEGACY_COLLIDING_SHORT_OPTS
     if "--file" in supported:
         colliding = colliding - {"-f"}
-        if _has_prompt_file(argv) and _file_prompt_needs_legacy(argv, value_opts):
+        if _has_prompt_file(argv) and _prompt_needs_legacy(argv, value_opts):
             return False
     if any(flag in colliding for flag in flags):
         return False
@@ -803,10 +934,59 @@ def main():
     #    used) when there are no dash-prefixed tokens or when introspection
     #    fails, so the fast/flagless path stays light and mis-routing is avoided.
     value_opts = None
+    dispatch_opts = None
     if any(arg.startswith("-") for arg in argv):
         dispatch_opts = _get_dispatch_option_names()
         if dispatch_opts is not None:
             value_opts = dispatch_opts[1]
+
+    # Explicit ``-p``/``--prompt`` is always a prompt string — never a
+    # subcommand, typo suggestion, or YAML workflow path. Route to modern
+    # ``run`` when all accompanying flags are supported by ``run``/global
+    # options; otherwise preserve the original ``argv`` for legacy fallback.
+    extracted_prompt = _extract_legacy_prompt_option(argv, value_opts)
+    if extracted_prompt is not None:
+        prompt_text, prompt_rest = extracted_prompt
+        if _explicit_prompt_supports_run(prompt_rest) and _run_typer_direct_prompt(
+            _build_explicit_prompt_run_argv(prompt_text, prompt_rest, value_opts or set())
+        ):
+            return
+        if _count_prompt_files(argv, value_opts) > 1:
+            print(
+                "Error: this command needs the legacy engine, which reads only one --file.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if _flag_names(argv):
+            attach = " --file FILE" if _has_prompt_file(argv) else ""
+            print(
+                "Note: '{}' contains a flag {} the modern engine; "
+                "using the legacy engine. For session continuity, --output modes "
+                "and permissions, try: praisonai run \"{}\"{} ...".format(
+                    prompt_text,
+                    "not supported or handled differently by" if attach else "not supported by",
+                    prompt_text,
+                    attach,
+                ),
+                file=sys.stderr,
+            )
+        _run_legacy(argv)
+        return
+
+    # If a prompt flag came before any command but couldn't be extracted,
+    # let argparse diagnose the original invocation. A positional command
+    # that owns its own -p option still follows ordinary command routing.
+    for _, name, kind in _iter_argv_tokens(argv, value_opts):
+        if kind == "pos":
+            break
+        if name in _LEGACY_PROMPT_OPTS:
+            if dispatch_opts is not None:
+                # Legacy-only value options can prevent prompt extraction.
+                # Check for editor mode conflicts on this route too.
+                _prompt_needs_legacy(argv, value_opts, explicit_prompt_options=dispatch_opts[0])
+            _run_legacy(argv)
+            return
+
     first_cmd = _find_first_command(argv, value_opts)
 
     if first_cmd is None and not _has_prompt_file(argv):

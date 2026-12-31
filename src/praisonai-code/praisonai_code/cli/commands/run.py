@@ -6,6 +6,7 @@ Provides agent execution commands.
 
 import logging
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any, Dict, Optional, List
 
@@ -18,6 +19,17 @@ from ..configuration.resolver import resolve_config
 from ..utils.env_utils import scopes_no_plugins
 
 _JOB_COMMANDS = frozenset({"submit", "status", "result", "cancel", "list", "stream"})
+_force_direct_prompt = ContextVar("force_direct_prompt", default=False)
+
+
+@contextmanager
+def _direct_prompt_mode():
+    """Keep explicit prompt routing local to this invocation and its context."""
+    token = _force_direct_prompt.set(True)
+    try:
+        yield
+    finally:
+        _force_direct_prompt.reset(token)
 
 
 class _RunGroup(TyperGroup):
@@ -25,7 +37,7 @@ class _RunGroup(TyperGroup):
     jobs server. Every other argument is a prompt or a file for ``run_main``."""
 
     def parse_args(self, ctx, args):
-        if args and args[0] in _JOB_COMMANDS:
+        if args and args[0] in _JOB_COMMANDS and not _force_direct_prompt.get():
             from ..features.jobs import handle_run_command
 
             handle_run_command(list(args))
@@ -355,6 +367,8 @@ def _is_yaml_file(target: Optional[str]) -> bool:
     downstream file/prompt routing so both decisions stay in lockstep.
     """
     import os
+    if _force_direct_prompt.get():
+        return False
     return bool(
         target
         and os.path.exists(target)

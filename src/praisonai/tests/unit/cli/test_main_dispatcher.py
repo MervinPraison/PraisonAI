@@ -1013,7 +1013,7 @@ class TestPromptFileRouting(unittest.TestCase):
         """A new option of both parsers needs a line in one of the lists above.
 
         Run it on both with a file. When ``run`` cannot do the same, add it to
-        ``_file_prompt_needs_legacy``.
+        ``_prompt_needs_legacy``.
         """
         from praisonai.cli.legacy.dispatch import argparse_builder
 
@@ -1163,6 +1163,65 @@ class TestImplementedLegacyVerbRouting(unittest.TestCase):
             dispatcher._get_legacy_verbs(),
             frozenset(_verbs.LEGACY_SPECIAL_COMMANDS),
         )
+
+
+class TestExtractLegacyPromptOption(unittest.TestCase):
+    VALUE_OPTS = {"--model", "-m", "--output", "-o", "--output-format"}
+
+    def test_short_prompt_flag_extracts_value(self):
+        self.assertEqual(
+            dispatcher._extract_legacy_prompt_option(
+                ["-p", "hello world", "--model", "gpt-4o"], self.VALUE_OPTS
+            ),
+            ("hello world", ["--model", "gpt-4o"]),
+        )
+
+    def test_long_prompt_flag_extracts_value(self):
+        self.assertEqual(
+            dispatcher._extract_legacy_prompt_option(
+                ["--prompt", "two words", "-o", "jsonl"], self.VALUE_OPTS
+            ),
+            ("two words", ["-o", "jsonl"]),
+        )
+
+    def test_inline_equals_forms_extract_value(self):
+        self.assertEqual(
+            dispatcher._extract_legacy_prompt_option(
+                ["--prompt=hi", "--output", "json"], self.VALUE_OPTS
+            ),
+            ("hi", ["--output", "json"]),
+        )
+        self.assertEqual(
+            dispatcher._extract_legacy_prompt_option(
+                ["-p=hi", "--output", "json"], self.VALUE_OPTS
+            ),
+            ("hi", ["--output", "json"]),
+        )
+
+    def test_repeated_prompt_preserves_last_value(self):
+        self.assertEqual(
+            dispatcher._extract_legacy_prompt_option(
+                ["-p", "first", "--prompt=second"], self.VALUE_OPTS
+            ),
+            ("second", []),
+        )
+
+    def test_leaves_argv_when_positional_already_present(self):
+        self.assertIsNone(
+            dispatcher._extract_legacy_prompt_option(["hi", "-p", "bye"], self.VALUE_OPTS)
+        )
+        self.assertIsNone(
+            dispatcher._extract_legacy_prompt_option(
+                ["standardise", "report", "-p", "."], self.VALUE_OPTS
+            )
+        )
+
+    def test_rejects_incomplete_or_empty_prompt_option(self):
+        for argv in (["-p"], ["-p", "hi", "-p"], ["--prompt="], ["-p="]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(
+                    dispatcher._extract_legacy_prompt_option(argv, self.VALUE_OPTS)
+                )
 
 
 class TestBuildRunArgv(unittest.TestCase):
