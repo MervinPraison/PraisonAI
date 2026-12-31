@@ -307,9 +307,15 @@ class TestFileIdentityResolver:
         assert r.links_for("carol") == []
         assert r.links_for("dave") == []
 
-    @pytest.mark.parametrize("version", [1, 3, "2", True])
+    @pytest.mark.parametrize("version", [1, 3, "2", True, None])
     def test_unknown_version_not_decoded_or_overwritten(self, tmp_path, version):
-        """A format this build does not understand is left untouched."""
+        """A format this build does not understand is left untouched.
+
+        Only an absent ``version`` field means legacy; an explicit
+        ``null`` is a present, unrecognised version. Mutations raise
+        instead of reporting success for a change that cannot persist,
+        and leave both the file and the in-memory links unchanged.
+        """
         import json
 
         from praisonaiagents.session.identity import FileIdentityResolver
@@ -322,7 +328,11 @@ class TestFileIdentityResolver:
         r = FileIdentityResolver(path=path)
         assert r.resolve("telegram", "12345") == "telegram:12345"
 
-        r.link("discord", "snowflake-1", "alice")
+        with pytest.raises(ValueError, match="unsupported identity file format"):
+            r.link("discord", "snowflake-1", "alice")
+        with pytest.raises(ValueError, match="unsupported identity file format"):
+            r.unlink("telegram", "12345")
+        assert r.resolve("discord", "snowflake-1") == "discord:snowflake-1"
         assert path.read_text(encoding="utf-8") == original
 
     def test_file_permissions_restricted(self, tmp_path):
