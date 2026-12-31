@@ -1885,7 +1885,7 @@ class ToolExecutionMixin:
         injection context — including the cooperative ``cancel_event`` — avoiding
         drift where one path silently omits injected state.
         """
-        from ..tools.injected import AgentState, current_conversation_id
+        from ..tools.injected import AgentState, current_conversation_id, get_host_metadata
         from .chat_mixin import _turn_results
         from .turn_lock import _current_turn_id
 
@@ -1919,7 +1919,8 @@ class ToolExecutionMixin:
             previous_tool_results=list(_turn_results(self) or ()),
             memory=getattr(self, '_memory_instance', None),
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
-            metadata={'agent_name': self.name, 'idempotency_key': idempotency_key or retry_key or uuid4().hex},
+            metadata={**get_host_metadata(), 'agent_name': self.name,
+                      'idempotency_key': idempotency_key or retry_key or uuid4().hex},
             cancel_event=self._current_cancel_event(),
             artifact_store=getattr(self, '_artifact_store', None),
         )

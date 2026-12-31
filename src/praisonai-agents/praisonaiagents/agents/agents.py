@@ -3624,17 +3624,42 @@ class AgentTeam(SpawnAnnounceProtocol):
         return item_input
 
     @contextlib.contextmanager
-    def _batch_item_histories(self):
+    def _batch_item_histories(self, states=None):
         """Scope in which the agents keep one batch item's messages from the next item."""
         from ..agent.agent import _agents_with_private_history, _isolate_agent_histories
         agents = _agents_with_private_history([*(self.agents or []), *(task.agent for task in self.tasks.values())])
         # A Session() object saves its agents' history itself, after the batch.
         agents = [agent for agent in agents if getattr(agent, "_owner_session_id", None) is None]
-        with _isolate_agent_histories(agents, None) as self._batch_item_agent_ids:
+        with _isolate_agent_histories(agents, None, states) as self._batch_item_agent_ids:
             try:
                 yield
             finally:
                 self._batch_item_agent_ids = None
+
+    @contextlib.contextmanager
+    def _conversation_histories(self, histories):
+        """Scope in which the agents see only ``histories``, the messages of one conversation."""
+        from ..agent.agent import AsyncSafeState, _agents_with_private_history
+        members = {id(a): a for a in [*(self.agents or []), *(task.agent for task in self.tasks.values())]
+                   if isinstance(a, Agent)}
+        stored = set(members) - {id(a) for a in _agents_with_private_history(members.values())}
+        if stored and not getattr(self, "_warned_stored_history", False):
+            self._warned_stored_history = True
+            logger.warning(
+                "%s of this team keep a stored session. All callers of this server share it: "
+                "leave the session out to keep them apart.",
+                ", ".join(repr(members[key].name) for key in stored),
+            )
+        for key in set(members) - stored:  # a stored session keeps its own messages
+            histories.setdefault(key, AsyncSafeState([]))
+        try:
+            with self._batch_item_histories(histories):
+                yield
+        finally:
+            # An agent that the run made stays if a task keeps it (agent_config); the others' ids are free again.
+            kept = set(members) | {id(task.agent) for task in self.tasks.values()}
+            for key in set(histories) - kept:
+                del histories[key]
 
     def _join_batch_item(self, agent):
         """Keep the messages of an agent that a batch item created in that item too."""

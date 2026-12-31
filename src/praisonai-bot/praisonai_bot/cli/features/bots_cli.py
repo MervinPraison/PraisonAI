@@ -421,6 +421,7 @@ class BotHandler:
                 email_address=channel.email_address or "",
                 imap_server=channel.imap_server or "",
                 smtp_server=channel.smtp_server or "",
+                sender_auth_server=channel.sender_auth_server,
             )
         elif platform == "agentmail":
             self.start_agentmail(
@@ -968,6 +969,7 @@ class BotHandler:
         email_address: Optional[str] = None,
         imap_server: Optional[str] = None,
         smtp_server: Optional[str] = None,
+        sender_auth_server: Optional[str] = None,
     ) -> None:
         """Start an Email bot (IMAP/SMTP).
         
@@ -979,6 +981,7 @@ class BotHandler:
             email_address: Email address to use
             imap_server: IMAP server hostname
             smtp_server: SMTP server hostname
+            sender_auth_server: Mail server whose sender check counts
         """
         self._load_dotenv()
         token = token or os.environ.get("EMAIL_APP_PASSWORD")
@@ -1003,6 +1006,7 @@ class BotHandler:
             email_address=email_address or None,
             imap_server=imap_server or None,
             smtp_server=smtp_server or None,
+            sender_auth_server=sender_auth_server,
             config=self._policy_config(token, capabilities),
         )
         

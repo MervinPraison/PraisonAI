@@ -54,7 +54,7 @@ def test_a_turn_out_of_time_is_a_failed_task(server, route, way):
 @pytest.mark.parametrize("way", ["send", "background", "stream"])
 def test_an_answer_that_reads_like_the_notice_is_an_answer(server, monkeypatch, way):
     agent = make(server, "litellm")
-    monkeypatch.setattr(agent.llm_instance, "get_response", lambda **kwargs: NOTICE)
+    monkeypatch.setattr(type(agent.llm_instance), "get_response", lambda self, **kwargs: NOTICE)
     agent.max_execution_time = 60
     task, _ = asyncio.run(_ask(A2A(agent=agent), way))
     assert task.status.state.value == "completed"

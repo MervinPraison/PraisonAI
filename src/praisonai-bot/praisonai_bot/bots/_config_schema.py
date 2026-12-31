@@ -683,6 +683,10 @@ class ChannelConfigSchema(BaseModel):
     email_address: Optional[str] = None  # Email
     imap_server: Optional[str] = None  # Email  
     smtp_server: Optional[str] = None  # Email
+    sender_auth_server: Optional[str] = Field(
+        default=None,
+        description='Email: the name your mail server writes in its Authentication-Results header, such as mx.google.com. Mail whose sender it did not confirm is dropped.',
+    )
     inbox_id: Optional[str] = None  # AgentMail
     domain: Optional[str] = None  # AgentMail
     
@@ -1451,6 +1455,9 @@ class GatewayConfigSchema(BaseModel):
     # restore the strict "must declare a channel" behaviour.
     auto_enable_from_env: bool = True
     
+    # A top-level ``platform: email``: whose sender check counts (see ChannelConfigSchema).
+    sender_auth_server: Optional[str] = None
+
     # Platform dict for BotOS compatibility
     platforms: Optional[Dict[str, Dict[str, Any]]] = None
     
@@ -1600,6 +1607,9 @@ class GatewayConfigSchema(BaseModel):
             # channel from starting.
             if declared_platform == "slack" and self.app_token is not None:
                 channel_kwargs["app_token"] = self.app_token
+            # A security setting must not be dropped in silence (empty is refused by the adapter).
+            if declared_platform == "email" and self.sender_auth_server is not None:
+                channel_kwargs["sender_auth_server"] = self.sender_auth_server
             # Carry the top-level single-bot access settings (Issue #5093) onto
             # the synthesised channel so ``praisonai bot start`` wires them into
             # BotConfig. Only forward when set so channel defaults/validation are

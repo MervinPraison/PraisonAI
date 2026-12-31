@@ -4,10 +4,13 @@ AGUI - Main AG-UI Interface Class
 Exposes PraisonAI Agents via the AG-UI protocol.
 """
 
+import asyncio
 from praisonaiagents._logging import get_logger
 import uuid
 from typing import AsyncIterator, List, Optional, TYPE_CHECKING
 
+from praisonaiagents.ui._access import access_check, cors_headers
+from praisonaiagents.ui._conversations import Conversations
 from praisonaiagents.ui.agui.types import (
     BaseEvent,
     RunAgentInput,
@@ -16,6 +19,8 @@ from praisonaiagents.ui.agui.conversion import (
     agui_messages_to_praisonai,
     validate_state,
     extract_user_input,
+    earlier_messages,
+    with_context,
 )
 from praisonaiagents.ui.agui.streaming import (
     _run_failed_event,
@@ -51,13 +56,15 @@ class AGUI:
         app = FastAPI()
         app.include_router(agui.get_router())
 
-        # The router has no authentication of its own. When the server is only
-        # for this machine, wrap the app so it refuses requests whose Host or
-        # Origin names another site (the same guard a2a and mcp apply):
+        # When the server is only for this machine, wrap the app so it refuses
+        # requests whose Host or Origin names another site:
         uvicorn.run(guard_loopback_requests(app, "127.0.0.1"), host="127.0.0.1")
 
-    Expose it to other machines only behind authentication (a bearer token, or
+    Expose it to other machines only behind authentication (``auth_token``, or
     an authenticating reverse proxy); see SECURITY.md.
+
+    Each ``threadId`` is a conversation with a history of its own. Whoever knows
+    a threadId can continue it, so use ids that cannot be guessed.
 
     Args:
         agent: Single PraisonAI Agent instance
@@ -66,6 +73,11 @@ class AGUI:
         description: Description of the agent
         prefix: URL prefix for the router (e.g., "/api/v1")
         tags: OpenAPI tags for the router
+        auth_token: Bearer token that POST /agui requires, sent as
+            ``Authorization: Bearer <token>``
+        allowed_origins: Origins of web pages that may read the answers, such as
+            ``["https://app.example.com"]``. Pages of this machine and of the
+            server itself always may. Without a token, other pages are refused.
     """
     
     def __init__(
@@ -76,6 +88,8 @@ class AGUI:
         description: Optional[str] = None,
         prefix: str = "",
         tags: Optional[List[str]] = None,
+        auth_token: Optional[str] = None,
+        allowed_origins: Optional[List[str]] = None,
     ):
         if agent is None and agents is None:
             raise ValueError("AGUI requires an agent or agents instance")
@@ -84,6 +98,9 @@ class AGUI:
         self.agents = agents
         self.prefix = prefix
         self.tags = tags or ["AGUI"]
+        self.auth_token = auth_token
+        self.allowed_origins = allowed_origins
+        self._conversations = Conversations(self)
         
         # Set name from agent if not provided
         if name:
@@ -127,12 +144,22 @@ class AGUI:
     
     def _attach_routes(self, router: "APIRouter") -> None:
         """Attach AG-UI routes to the router."""
+        from fastapi import Depends, Request, Response
         from fastapi.responses import StreamingResponse
         
         encoder = EventEncoder()
+        check = access_check("AG-UI", self.auth_token or None, self.allowed_origins)
         
-        @router.post("/agui")
-        async def run_agent_agui(run_input: RunAgentInput):
+        def cors(request: Request) -> dict:
+            return cors_headers(request.headers.get("origin"), request.headers.get("host"), self.allowed_origins)
+        
+        @router.options("/agui")
+        async def preflight(request: Request):
+            """Tell a browser whether its page may call POST /agui."""
+            return Response(status_code=204, headers=cors(request))
+        
+        @router.post("/agui", dependencies=[Depends(check)])
+        async def run_agent_agui(run_input: RunAgentInput, request: Request):
             """Run the agent via AG-UI protocol."""
             async def event_generator():
                 async for event in self._run_agent(run_input):
@@ -144,9 +171,7 @@ class AGUI:
                 headers={
                     "Cache-Control": "no-cache",
                     "Connection": "keep-alive",
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
-                    "Access-Control-Allow-Headers": "*",
+                    **cors(request),
                 },
             )
         
@@ -172,8 +197,8 @@ class AGUI:
             # Convert messages
             messages = run_input.messages or []
             
-            # Extract user input
-            user_input = extract_user_input(messages)
+            # The last user message, after the context entries of the request
+            user_input = with_context(extract_user_input(messages), run_input.context)
             
             # Validate state
             session_state = validate_state(run_input.state, thread_id)
@@ -183,25 +208,34 @@ class AGUI:
             if run_input.forwarded_props and isinstance(run_input.forwarded_props, dict):
                 user_id = run_input.forwarded_props.get("user_id")
             
-            # Run appropriate handler
+            # Run appropriate handler, with the history of this thread only
+            if self.agent or self.agents:
+                entity = await asyncio.to_thread(self._conversations.get, thread_id)
             if self.agent:
+                # A client that sends the whole conversation decides what was
+                # said; one that sends only the new message keeps our history.
+                history = earlier_messages(messages)
+                if history and entity is not self.agent and hasattr(entity, "_replace_chat_history"):
+                    entity._replace_chat_history(history)
                 async for event in async_stream_agent_response(
-                    agent=self.agent,
+                    agent=entity,
                     user_input=user_input,
                     thread_id=thread_id,
                     run_id=run_id,
                     session_state=session_state,
                     messages=agui_messages_to_praisonai(messages),
+                    forwarded_props=run_input.forwarded_props,
                 ):
                     yield event
             
             elif self.agents:
                 async for event in async_stream_agents_response(
-                    agents=self.agents,
+                    agents=entity,
                     user_input=user_input,
                     thread_id=thread_id,
                     run_id=run_id,
                     session_state=session_state,
+                    forwarded_props=run_input.forwarded_props,
                 ):
                     yield event
             

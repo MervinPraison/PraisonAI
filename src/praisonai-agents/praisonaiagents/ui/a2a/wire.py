@@ -32,6 +32,7 @@ METHODS = {
     "GetTask": "tasks/get",
     "ListTasks": "tasks/list",
     "CancelTask": "tasks/cancel",
+    "SubscribeToTask": "tasks/resubscribe",
     "GetExtendedAgentCard": "agent/getExtendedCard",
     "CreateTaskPushNotificationConfig": "tasks/pushNotificationConfig/set",
     "GetTaskPushNotificationConfig": "tasks/pushNotificationConfig/get",

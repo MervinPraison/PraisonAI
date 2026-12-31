@@ -32,6 +32,7 @@ from praisonaiagents.ui.agui.types import (
 from praisonaiagents._logging import get_logger
 from praisonaiagents.ui.protocols import is_a2ui_mime_type
 from praisonaiagents.streaming.events import StreamEventType as _SE
+from praisonaiagents.tools.injected import set_host_metadata
 
 logger = get_logger(__name__)
 
@@ -527,6 +528,27 @@ def stream_event_to_agui_events(
     )
 
 
+class _SharedState:
+    """The ``state`` of a run: tools change it, the client gets it back."""
+
+    def __init__(self, state: Optional[Dict[str, Any]], forwarded_props: Any = None):
+        self.state = dict(state or {})
+        self._sent = self._dump()
+        self.metadata: Dict[str, Any] = {"state": self.state}
+        if forwarded_props is not None:
+            self.metadata["forwarded_props"] = forwarded_props
+
+    def _dump(self) -> str:
+        return json.dumps(self.state, sort_keys=True, default=str)
+
+    def changes(self) -> Iterator[BaseEvent]:
+        """A snapshot, when the state changed since the last one."""
+        now = self._dump()
+        if now != self._sent:
+            self._sent = now
+            yield create_state_snapshot_event(json.loads(now))
+
+
 def _infer_a2ui_surface_id(result: Dict[str, Any]) -> str:
     """Infer surface id from send_a2ui_messages result (inline, no UI-layer deps)."""
     for msg in result.get("messages") or []:
@@ -546,7 +568,8 @@ async def async_stream_agent_response(
     thread_id: str,
     run_id: str,
     session_state: Optional[Dict[str, Any]] = None,
-    messages: Optional[List[Dict[str, Any]]] = None
+    messages: Optional[List[Dict[str, Any]]] = None,
+    forwarded_props: Any = None,
 ) -> AsyncIterator[BaseEvent]:
     """
     Stream an agent's response as AG-UI events.
@@ -575,6 +598,7 @@ async def async_stream_agent_response(
     errored = False
     original_emitter = getattr(agent, "stream_emitter", None)
     owner = object()
+    shared = _SharedState(session_state, forwarded_props)
 
     def on_stream_event(event: Any) -> None:
         # Drop events emitted by another concurrent run on the same agent.
@@ -589,6 +613,7 @@ async def async_stream_agent_response(
         # Tasks run in a copy of the creator's context, so this set is local
         # to the chat task and never leaks into the caller's context.
         _RUN_OWNER.set(owner)
+        set_host_metadata(shared.metadata)
         try:
             # chat()/achat() return None when the model call fails; these raise the cause.
             from praisonaiagents.agent.chat_mixin import _achat_or_raise, _chat_or_raise
@@ -618,6 +643,9 @@ async def async_stream_agent_response(
                 if isinstance(agui_event, TextMessageStartEvent):
                     text_started = True
                 yield agui_event
+                if isinstance(agui_event, ToolCallResultEvent):
+                    for state_event in shared.changes():
+                        yield state_event
 
         response = await chat_task
         if errored:
@@ -633,6 +661,8 @@ async def async_stream_agent_response(
             for agui_event in create_text_message_events(str(response)):
                 yield agui_event
 
+        for agui_event in shared.changes():
+            yield agui_event
         yield create_run_finished_event(thread_id, run_id)
 
     except Exception as e:
@@ -648,7 +678,8 @@ async def async_stream_agents_response(
     user_input: str,
     thread_id: str,
     run_id: str,
-    session_state: Optional[Dict[str, Any]] = None
+    session_state: Optional[Dict[str, Any]] = None,
+    forwarded_props: Any = None,
 ) -> AsyncIterator[BaseEvent]:
     """
     Stream a Agents workflow response as AG-UI events.
@@ -667,6 +698,8 @@ async def async_stream_agents_response(
     yield create_run_started_event(thread_id, run_id)
     
     message_id = str(uuid.uuid4())
+    shared = _SharedState(session_state, forwarded_props)
+    set_host_metadata(shared.metadata)
     
     try:
         # Check if agents has async start method
@@ -701,6 +734,8 @@ async def async_stream_agents_response(
             yield TextMessageContentEvent(message_id=message_id, delta=content)
         
         yield TextMessageEndEvent(message_id=message_id)
+        for state_event in shared.changes():
+            yield state_event
         
         # Emit run finished
         yield create_run_finished_event(thread_id, run_id)

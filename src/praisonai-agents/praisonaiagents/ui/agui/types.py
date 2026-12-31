@@ -175,6 +175,7 @@ class RunAgentInput(WireModel):
     run_id: Optional[str] = None
     messages: Optional[List[Message]] = Field(default_factory=list)
     state: Any = None
+    context: Optional[List[Any]] = None
     forwarded_props: Any = None
 
 

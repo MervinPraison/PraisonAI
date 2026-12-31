@@ -174,9 +174,13 @@ _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
 
 @contextlib.contextmanager
-def _isolate_agent_histories(agents, branch_agents):
-    """Keep the original agents and isolate only their histories in this scope."""
-    scope = ({id(agent) for agent in agents}, branch_agents or {}, {}, _SCOPED_CHAT_HISTORY.get())
+def _isolate_agent_histories(agents, branch_agents, states=None):
+    """Keep the original agents and isolate only their histories in this scope.
+
+    ``states`` holds the histories by ``id(agent)``. Pass it again to go on with them.
+    """
+    states = {} if states is None else states
+    scope = ({id(agent) for agent in agents}, branch_agents or {}, states, _SCOPED_CHAT_HISTORY.get())
     token = _SCOPED_CHAT_HISTORY.set(scope)
     try:
         yield scope[0]  # an agent created in this scope joins it by its id
@@ -2911,6 +2915,11 @@ Your Role: {self.role}
             from dataclasses import replace
             clone_kwargs['execution'] = replace(clone_kwargs['execution'], max_steps=max_steps)
 
+        if getattr(clone_kwargs['web'], 'fetch', None) and not self.web_fetch:
+            # A default that was turned off for this model is no explicit wish of the clone.
+            from dataclasses import replace
+            clone_kwargs['web'] = replace(clone_kwargs['web'], fetch=False)
+
         # Create new Agent instance. Plugin tools are shallow-copied above so
         # callable identity and their ownership metadata can be carried over;
         # otherwise the constructor's name-collision guard would treat a copied
@@ -2971,6 +2980,17 @@ Your Role: {self.role}
                 current_owners = dict(getattr(clone, "_plugin_tool_owners", {}) or {})
                 current_owners.update(inherited_owners)
                 clone._plugin_tool_owners = current_owners
+        # llm= as a dictionary, a panel or a model object is not a clone argument.
+        clone._using_custom_llm = self._using_custom_llm
+        clone._llm_init_params = copy.copy(self._llm_init_params)
+        if self._panel_descriptor is not None:
+            clone._panel_descriptor = self._panel_descriptor
+            clone._panel_llm_kwargs = self._panel_llm_kwargs
+        elif self._llm_init_params is None and self._llm_instance is not None:
+            model = self._llm_instance
+            if type(model).__module__.startswith("praisonaiagents.llm."):
+                model = copy.copy(model)  # each agent wires its own history callback onto it
+            clone.llm, clone._llm_instance = self.llm, model
         return clone
 
     def _clone_for_bound_channel(self, session_id: str, *, session_store_factory=None) -> "Agent":

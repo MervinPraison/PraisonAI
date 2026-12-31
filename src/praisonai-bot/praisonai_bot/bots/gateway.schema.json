@@ -789,6 +789,19 @@
           "default": null,
           "title": "Smtp Server"
         },
+        "sender_auth_server": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Email: the name your mail server writes in its Authentication-Results header, such as mx.google.com. Mail whose sender it did not confirm is dropped.",
+          "title": "Sender Auth Server"
+        },
         "inbox_id": {
           "anyOf": [
             {
@@ -3102,6 +3115,18 @@
       "default": true,
       "title": "Auto Enable From Env",
       "type": "boolean"
+    },
+    "sender_auth_server": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sender Auth Server"
     },
     "platforms": {
       "anyOf": [
