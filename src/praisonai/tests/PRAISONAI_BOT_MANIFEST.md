@@ -39,7 +39,7 @@ praisonaiagents → praisonai-code + praisonai-bot → praisonai (wrapper)
 
 Console script: `praisonai-bot`
 
-## Companion infra (package-adjacent — not PyPI)
+## Companion infra (shipped in the wheel)
 
 Gateway Kubernetes packaging lives under `src/praisonai-bot/praisonai_bot/infra/`, inside the wheel.
 

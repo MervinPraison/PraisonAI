@@ -59,7 +59,8 @@ def dropped_safety_fields(details: Dict[str, Any], supported: FrozenSet[str]) ->
     dropped = sorted(
         f for f in _SAFETY_FIELDS - supported if f in details and _is_active_gate(f, details[f])
     )
-    tasks = details.get("tasks")
+    # An adapter that checks a task's guardrail lists "tasks.guardrails".
+    tasks = None if "tasks.guardrails" in supported else details.get("tasks")
     dropped += [
         f"tasks.{name}.guardrails" for name, task in (tasks.items() if isinstance(tasks, dict) else ())
         if isinstance(task, dict) and yaml_guardrail(task)

@@ -50,8 +50,8 @@ class BlueprintAgent(_BlueprintCost):
         from praisonai._async_bridge import run_sync
         from praisonai.scheduler._dispatch import adispatch_agent
         agent = self._watch(Agent(instructions=self.prompt_text))
-        # The scheduler watches the time around this call.
-        return run_sync(adispatch_agent(agent, self.prompt_text), timeout=None)
+        # The scheduler's limit, so that a run it gave up on does not go on for ever.
+        return run_sync(adispatch_agent(agent, self.prompt_text), timeout=self.run_limit)
 
 
 class AgentScheduler(_BaseAgentScheduler):
@@ -106,6 +106,8 @@ class AgentScheduler(_BaseAgentScheduler):
         self.on_success = on_success
         self.on_failure = on_failure
         self.timeout = timeout
+        if isinstance(agent, _BlueprintCost):
+            agent.run_limit = timeout or None
         self.max_cost = max_cost
         # Fall back to a ``deliver`` recorded in the config dict (e.g. from
         # ``from_blueprint`` / YAML) so a target set there is honoured too.

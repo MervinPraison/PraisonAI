@@ -125,7 +125,8 @@ flowchart TB
 
 ### Templates shipped in the packages
 
-Deployment packaging that stays in the git checkout, not in any tier-2 wheel:
+Deployment templates that ship inside the tier-2 wheels, so that `deploy create`, `compose` and `helm`
+work from a PyPI install (`docker/` stays in the git checkout):
 
 | Path | Runtime owner | Orchestration |
 |------|---------------|---------------|
@@ -134,8 +135,6 @@ Deployment packaging that stays in the git checkout, not in any tier-2 wheel:
 | `src/praisonai-deploy/praisonai_deploy/infra/compose/agents-stack/` | Docker Compose | `praisonai deploy compose up/down` |
 | `src/praisonai-deploy/praisonai_deploy/infra/starters/` | Starter scaffolds | `praisonai deploy create --template` |
 | `docker/` | Mixed (wrapper/bot dev stacks) | Not C14 — see bot manifest for `docker/bots/` |
-
-Same boundary as C14: Helm/K8s manifests are **repo infra**, not `pip install praisonai-deploy` content.
 
 **Config kernel:** Phase 0 `praisonai/common/` was skipped; shared config lives in
 `praisonai_code/cli/configuration/` and is reached by the bot tier via lazy

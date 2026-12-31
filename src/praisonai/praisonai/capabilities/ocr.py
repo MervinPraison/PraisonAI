@@ -155,8 +155,6 @@ async def aocr(
     
     See ocr() for full documentation.
     """
-    import asyncio
-
     import litellm
 
     # Reading a local file would block the event loop.

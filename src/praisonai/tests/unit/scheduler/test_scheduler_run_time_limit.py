@@ -70,3 +70,12 @@ def test_a_blueprint_is_not_cut_early(monkeypatch, wrapper):
     monkeypatch.setattr("praisonaiagents.Agent", lambda instructions: SimpleNamespace(
         name="a", total_cost=0.0, astart=SlowAgent(0.5).astart))
     assert wrapper("say hi", "b").start("x") == "done"
+
+
+@pytest.mark.parametrize("scheduler, wrapper", [
+    (AgentScheduler, BlueprintAgent), (AsyncAgentScheduler, AsyncBlueprintAgent),
+])
+def test_a_blueprint_run_ends_at_the_schedulers_limit(scheduler, wrapper):
+    agent = wrapper("do it", "morning-brief")
+    scheduler(agent, "x", timeout=7)
+    assert agent.run_limit == 7

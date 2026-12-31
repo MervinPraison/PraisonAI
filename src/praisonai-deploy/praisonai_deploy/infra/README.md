@@ -1,6 +1,6 @@
 # PraisonAI deployment infra (C14 — shipped in the package)
 
-Checkout-only deployment assets for `praisonai-deploy`. Not shipped in the PyPI wheel.
+Deployment assets of `praisonai-deploy`, shipped in the PyPI wheel.
 
 | Path | Purpose |
 |------|---------|
@@ -38,7 +38,7 @@ helm install praisonai-api ./src/praisonai-deploy/praisonai_deploy/infra/helm/pr
   --set auth.existingSecret=praisonai-api-auth \
   --set postgres.auth.existingSecret=praisonai-postgres-auth
 
-# Or use CLI wrappers (monorepo checkout)
+# Or use CLI wrappers (also from a PyPI install)
 praisonai deploy helm --chart gateway --release praisonai-gateway
 praisonai deploy create --template docker-compose --dir ./my-project
 ```

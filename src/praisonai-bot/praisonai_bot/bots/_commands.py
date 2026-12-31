@@ -832,15 +832,20 @@ def handle_stop_command(
         was_cancelled = session_manager.cancel_run(
             user_id, "user_stop_command", **({"chat_id": chat_id} if chat_id else {})
         )
-        if was_cancelled or waiting:
+        if was_cancelled:
             return "✅ Current task cancelled. Send a new message to start fresh."
-        # With a shared turn lock the run may be on another gateway replica.
+        # With a shared turn lock the run may be on another gateway replica,
+        # also when text of this user was still waiting here.
         request_remote_stop = getattr(session_manager, "request_remote_stop", None)
         if request_remote_stop is not None and request_remote_stop(user_id, chat_id):
+            if waiting:
+                return "⏳ Waiting messages dropped. A stop request was sent to the other gateway replicas."
             return (
                 "⏳ No task runs on this gateway replica. "
                 "A stop request was sent to the others."
             )
+        if waiting:
+            return "✅ Current task cancelled. Send a new message to start fresh."
         return "ℹ️ No active task to cancel."
 
     else:

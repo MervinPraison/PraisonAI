@@ -369,6 +369,8 @@ def build_from_blueprint(
 class _BlueprintCost:
     """What a blueprint spent. Each run has a new agent; a call cut by a timeout is counted late."""
 
+    run_limit: Optional[float] = None  # the scheduler's ``timeout``, which it sets here
+
     def __init__(self):
         self._settled, self._recent, self._cost_lock = 0.0, deque(), threading.Lock()
 

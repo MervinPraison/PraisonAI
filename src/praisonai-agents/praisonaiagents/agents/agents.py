@@ -5248,7 +5248,7 @@ class AgentTeam(SpawnAnnounceProtocol):
                 from ..agent.chat_mixin import _chat_or_raise
                 try:
                     # Execute the task with the sub-agent; a failed model call raises
-                    prompt = task.description if hasattr(task, 'description') else str(task)
+                    prompt = self._spawn_prompt(task)
                     result = _chat_or_raise(agent, prompt, _method="start")
 
                     # Announce successful completion
@@ -5458,7 +5458,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             leave_turn()  # it outlives the turn that spawned it
             try:
                 # Use agent's async start method; a failed model call raises
-                prompt = task.description if hasattr(task, 'description') else str(task)
+                prompt = self._spawn_prompt(task)
                 result = await _achat_or_raise(agent, prompt, _method="astart")
                 await self.aannounce_completion(agent_id, task_id, result, success=True)
             except Exception as e:
