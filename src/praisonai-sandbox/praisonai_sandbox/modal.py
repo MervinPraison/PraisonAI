@@ -158,7 +158,9 @@ class ModalSandbox:
                 # The name goes to Modal as it is. Modal refuses a name that it
                 # does not know, so nobody pays for another card by mistake.
                 gpu=self.gpu or None,
-                timeout=self.timeout,
+                # Longer than one run may take, so a run that hits its limit
+                # is still reported as a timeout, with what it printed.
+                timeout=self.timeout + 10,
                 # Modal renamed these on 2025-02-24 and the old spellings now
                 # raise rather than warn, so `run_in="modal"` failed before the
                 # sandbox was ever built. Both names are passed through a
