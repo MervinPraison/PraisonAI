@@ -994,7 +994,7 @@ class MCP:
         #   * a filter deliberately removed every tool  -> leave untouched, as
         #     that is an intentional configuration by the caller.
         server_advertised_tools = bool(getattr(self.runner, "tools", None))
-        filter_configured = bool(self.allowed_tools or self.disabled_tools)
+        filter_configured = self.allowed_tools is not None or bool(self.disabled_tools)
         if not self._tools and not (filter_configured and server_advertised_tools):
             err = getattr(self.runner, "_init_error", None)
             raise RuntimeError(
@@ -1230,7 +1230,7 @@ class MCP:
         tool is neither advertised nor callable by name.
         """
         allowed = getattr(self, "allowed_tools", None)
-        if allowed:
+        if allowed is not None:
             return name in allowed
         return name not in (getattr(self, "disabled_tools", None) or ())
 
@@ -1268,7 +1268,7 @@ class MCP:
             Filtered tool list
         """
         self._apply_tool_approvals(raw_tools)
-        if not self.allowed_tools and not self.disabled_tools:
+        if self.allowed_tools is None and not self.disabled_tools:
             return raw_tools
             
         # Import filter functions
@@ -1287,7 +1287,7 @@ class MCP:
                 continue
         
         # Include wins over exclude - apply allowlist exclusively if provided
-        if self.allowed_tools:
+        if self.allowed_tools is not None:
             tool_defs = filter_tools_by_allowlist(tool_defs, self.allowed_tools)
         elif self.disabled_tools:
             tool_defs = filter_disabled_tools(tool_defs, self.disabled_tools)
@@ -1324,7 +1324,7 @@ class MCP:
             self.allowed_tools = allowed_tools
         if disabled_tools is not None:
             self.disabled_tools = disabled_tools
-        if self.allowed_tools or self.disabled_tools:
+        if self.allowed_tools is not None or self.disabled_tools:
             self._tools = self._apply_tool_filters(self._tools)
         return self
 

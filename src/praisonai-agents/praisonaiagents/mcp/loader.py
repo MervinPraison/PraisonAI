@@ -143,7 +143,7 @@ def build_mcp(entry: Any, name: str = "server", cls: type = MCP, expand_env: boo
         timeout = float(timeout)
         kwargs["timeout"] = timeout / 1000 if timeout >= 1000 else timeout  # 1000+ is ms (code schema)
     for key in ("allowed_tools", "disabled_tools"):
-        if entry.get(key):
+        if entry.get(key) is not None:
             kwargs[key] = entry[key]
     approval = entry.get("approval")
     if approval is not None:
@@ -214,13 +214,13 @@ def load_mcp_tools(
     if configs is not None:
         # Use injected configs from wrapper (TOML loading)
         target_configs = configs
-        if names:
-            # Filter by names if specified
+        if names is not None:
+            # Filter by names if specified (an empty list selects nothing)
             target_configs = [c for c in configs if c.name in names]
     else:
         # Load from MCPConfigManager (JSON files)
         manager = MCPConfigManager()
-        if names:
+        if names is not None:
             target_configs = [manager.get_config(name) for name in names]
             target_configs = [c for c in target_configs if c and c.enabled]
         else:
@@ -256,9 +256,13 @@ def load_mcp_tools(
         # Apply include/exclude tool filtering if configured (B3).
         # Filters may be declared on the config (forward-compatible via
         # getattr so older MCPConfig objects without these fields work).
-        allowed = getattr(config, "allowed_tools", None) or getattr(config, "include_tools", None)
-        disabled = getattr(config, "disabled_tools", None) or getattr(config, "exclude_tools", None)
-        if allowed or disabled:
+        allowed = getattr(config, "allowed_tools", None)
+        if allowed is None:
+            allowed = getattr(config, "include_tools", None)
+        disabled = getattr(config, "disabled_tools", None)
+        if disabled is None:
+            disabled = getattr(config, "exclude_tools", None)
+        if allowed is not None or disabled is not None:
             mcp.apply_tool_filters(allowed_tools=allowed, disabled_tools=disabled)
 
         loaded.append((config, mcp))
