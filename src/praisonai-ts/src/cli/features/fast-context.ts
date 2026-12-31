@@ -163,6 +163,7 @@ export interface CacheEntry {
 export class FastContext {
   private config: FastContextConfig;
   private cache: Map<string, CacheEntry> = new Map();
+  private cacheVersion = 0;
   private sources: Map<string, ContextSource[]> = new Map();
   private embeddings: WeakMap<ContextSource, number[]> = new WeakMap();
 
@@ -239,6 +240,7 @@ export class FastContext {
     }
 
     // Gather relevant sources
+    const cacheVersion = this.cacheVersion;
     const relevantSources = await this.gatherRelevantSources(query);
 
     // Build context within token limit
@@ -252,8 +254,8 @@ export class FastContext {
       latencyMs: Date.now() - startTime
     };
 
-    // Cache result
-    if (this.config.cacheEnabled) {
+    // Cache result, unless the sources changed while it was built
+    if (this.config.cacheEnabled && cacheVersion === this.cacheVersion) {
       this.addToCache(query, result);
     }
 
@@ -433,6 +435,7 @@ export class FastContext {
    * Clear cache
    */
   clearCache(): void {
+    this.cacheVersion++;
     this.cache.clear();
   }
 

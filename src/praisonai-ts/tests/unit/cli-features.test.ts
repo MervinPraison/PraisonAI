@@ -534,6 +534,23 @@ describe('Fast Context', () => {
     expect((await fc.getContext('refunds')).context).toBe('');
   });
 
+  test('an answer still being built when a source changes is not cached', async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const embed = jest.fn(async () => { await held; return [1, 0]; });
+    const fc = createFastContext({ embeddingProvider: { embed } });
+    fc.registerSource('faq', 'custom', [refunds]);
+
+    const early = fc.getContext('refunds');
+    fc.registerSource('faq', 'custom', ['Refunds are paid within two days']);
+    release();
+    await early;
+
+    const later = await fc.getContext('refunds');
+    expect(later.cached).toBe(false);
+    expect(later.context).toBe('Refunds are paid within two days');
+  });
+
   test('getQuickContext helper works', async () => {
     const context = await getQuickContext('test', ['Source 1', 'Source 2']);
     expect(context).toBeDefined();
