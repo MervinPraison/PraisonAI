@@ -41,7 +41,7 @@ function readPart(part: any): { text: string; picture?: PictureLink } | undefine
   return { text: `[image: ${type}]`, picture };
 }
 
-/** What stands for a part that cannot be read. The data of a picture never becomes text. */
+/** What stands for a part that cannot be read, beside parts that can. */
 const asNote = (part: any): string => (typeof (part?.data ?? part?.image) === 'string' ? '[image: not shown]' : JSON.stringify(part) ?? '');
 
 /** The text and the pictures of a tool result made of content parts, or undefined when it is to stay as it is. */

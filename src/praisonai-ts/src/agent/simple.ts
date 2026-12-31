@@ -2372,7 +2372,7 @@ export class Agent {
       turn.transcript,
       agent.llm,
       mayRepeat,
-      (error) => Logger.warn(`Agent ${this.name}: ${agent.llm} refused the pictures that a tool returned, and got the text only. Use a model that can read pictures.`, error),
+      (error) => Logger.warn(`Agent ${this.name}: ${agent.llm} refused the pictures that a tool returned, and got the text only. If it cannot read pictures, use a model that can.`, error),
     );
     // Asks for the answer; again, shorter or of another model when that fails. A tool that ran does not run again.
     const ask = async () => (this.retryConfig || this._llmConfig?.fallbackModels
