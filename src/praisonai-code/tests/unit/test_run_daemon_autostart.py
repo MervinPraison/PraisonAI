@@ -58,11 +58,7 @@ def test_json_envelope_spawns_because_it_attaches(monkeypatch, spawn_env):
 
 
 def test_json_run_command_starts_a_runtime(monkeypatch, tmp_path, isolated_config_env):
-    """``run --output json`` through the command, with the model call faked.
-
-    A model with an output limit of its own never uses a warm runtime, so the
-    model named by the shell, or kept from an earlier test, is hidden.
-    """
+    """``run --output json`` through the command starts a warm runtime."""
     from typer.testing import CliRunner
 
     import praisonaiagents
@@ -100,6 +96,58 @@ def test_json_run_command_starts_a_runtime(monkeypatch, tmp_path, isolated_confi
     monkeypatch.setenv("OPENAI_API_KEY", "not-needed")
     monkeypatch.setattr(praisonaiagents, "Agent", FakeAgent)
     result = CliRunner().invoke(app, ["run", "--output", "json", "--no-save", "hello"])
+    assert result.exit_code == 0, result.output
+    assert '"status": "ok"' in result.output
+    assert len(launches) == 1
+
+
+def test_json_run_command_with_known_model_starts_a_runtime(
+    monkeypatch, tmp_path, isolated_config_env
+):
+    """Choosing a known model with its own output ceiling still autostart-spawns."""
+    from typer.testing import CliRunner
+
+    import praisonaiagents
+    from praisonai_code.cli.app import app, register_commands
+    from praisonai_code.cli.configuration import resolver
+
+    class FakeAgent:
+        last_stop_reason = "completed"
+
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self, *args, **kwargs):
+            return "hi"
+
+    launches = []
+    popen = subprocess.Popen
+
+    class Popen(popen):
+        def __init__(self, cmd, *args, **kwargs):
+            if "praisonai_code.runtime" in cmd:
+                launches.append(cmd)
+                cmd = [cmd[0], "-c", ""]
+            super().__init__(cmd, *args, **kwargs)
+
+    register_commands()
+    monkeypatch.setattr(resolver, "_default_resolver", None)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    lock = tmp_path / "runtime" / "runtime.json"
+    monkeypatch.setattr(descriptor_mod, "get_runtime_lock_path", lambda *a, **k: lock)
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    monkeypatch.setenv(run_cmd._DAEMON_AUTOSTART_ENV, "1")
+    monkeypatch.setenv("OPENAI_API_KEY", "not-needed")
+    monkeypatch.setattr(
+        "praisonaiagents.llm.model_capabilities.max_output_tokens",
+        lambda model: 16384,
+    )
+    monkeypatch.setattr(praisonaiagents, "Agent", FakeAgent)
+    result = CliRunner().invoke(
+        app, ["run", "--output", "json", "--no-save", "--model", "gpt-4o", "hello"]
+    )
     assert result.exit_code == 0, result.output
     assert '"status": "ok"' in result.output
     assert len(launches) == 1

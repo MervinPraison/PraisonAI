@@ -248,6 +248,173 @@ def test_run_skips_warm_runtime_when_thinking_budget_set(monkeypatch):
     assert attach_calls == []
 
 
+@pytest.mark.parametrize("ceiling", [8192, 16384, 64000])
+def test_run_attaches_warm_runtime_for_known_model_without_explicit_max_tokens(
+    monkeypatch, tmp_path, ceiling
+):
+    """A known model's resolved output ceiling must not disqualify warm attach.
+
+    ``_resolve_max_tokens`` resolves an omitted ``--max-tokens`` to the model's
+    known ceiling (e.g. 8192, 16384, 64000), which differs from the 16000
+    unknown-model fallback. That resolved default is not a user override and
+    must remain eligible for the warm runtime.
+    """
+    from typer.testing import CliRunner
+    from praisonai_code.cli.commands import run as run_cmd
+    from praisonai_code.cli.configuration import resolver
+
+    attach_calls = []
+
+    def _fake_attach(prompt, **kwargs):
+        attach_calls.append((prompt, kwargs))
+        return True
+
+    monkeypatch.setattr(resolver, "_default_resolver", None)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    for env_var in ("OPENAI_MODEL_NAME", "MODEL_NAME", "PRAISONAI_MODEL", "PRAISONAI_AGENT_MODEL"):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", _fake_attach)
+    monkeypatch.setattr(
+        "praisonaiagents.llm.model_capabilities.max_output_tokens",
+        lambda model: ceiling,
+    )
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda **kwargs: kwargs.get("model"),
+    )
+
+    result = CliRunner().invoke(
+        run_cmd.app, ["--no-save", "--model", "gpt-4o", "hello"]
+    )
+    assert result.exit_code == 0, result.output
+    assert len(attach_calls) == 1
+    assert attach_calls[0][0] == "hello"
+    assert attach_calls[0][1]["model"] == "gpt-4o"
+
+
+def test_run_attaches_warm_runtime_for_known_default_model_and_session(
+    monkeypatch, tmp_path
+):
+    """A known model from default resolution or --session also attaches warm."""
+    from typer.testing import CliRunner
+    from praisonai_code.cli.commands import run as run_cmd
+    from praisonai_code.cli.configuration import resolver
+    from praisonai_code.cli.state import project_sessions
+
+    attach_calls = []
+
+    def _fake_attach(prompt, **kwargs):
+        attach_calls.append((prompt, kwargs))
+        return True
+
+    monkeypatch.setattr(resolver, "_default_resolver", None)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    for env_var in ("OPENAI_MODEL_NAME", "MODEL_NAME", "PRAISONAI_MODEL", "PRAISONAI_AGENT_MODEL"):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", _fake_attach)
+    monkeypatch.setattr(
+        "praisonaiagents.llm.model_capabilities.max_output_tokens",
+        lambda model: 64000,
+    )
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda **kwargs: kwargs.get("model"),
+    )
+    monkeypatch.setattr(
+        "praisonai_code.cli.configuration.model_resolver.explain_default_model",
+        lambda **kwargs: ("anthropic/claude-sonnet-4-20250514", "config"),
+    )
+    monkeypatch.setattr(project_sessions, "session_exists_anywhere", lambda sid: sid == "sess-1")
+    monkeypatch.setattr(project_sessions, "find_session_model", lambda sid: None)
+
+    res_default = CliRunner().invoke(run_cmd.app, ["--no-save", "hello"])
+    assert res_default.exit_code == 0, res_default.output
+    assert len(attach_calls) == 1
+    assert attach_calls[0][1]["model"] == "anthropic/claude-sonnet-4-20250514"
+
+    res_session = CliRunner().invoke(
+        run_cmd.app, ["--session", "sess-1", "--model", "gpt-4o", "follow up"]
+    )
+    assert res_session.exit_code == 0, res_session.output
+    assert len(attach_calls) == 2
+    assert attach_calls[1][1]["session_id"] == "sess-1"
+    assert attach_calls[1][1]["model"] == "gpt-4o"
+
+
+@pytest.mark.parametrize("explicit_budget", ["2048", "16000"])
+def test_run_skips_warm_runtime_when_max_tokens_explicitly_set(
+    monkeypatch, tmp_path, explicit_budget
+):
+    """An explicit ``--max-tokens`` (even 16000) must stay in-process."""
+    import importlib
+    from typer.testing import CliRunner
+    from praisonai_code.cli.commands import run as run_cmd
+    from praisonai_code.cli.configuration import resolver
+
+    attach_calls = []
+
+    def _fake_attach(*args, **kwargs):
+        attach_calls.append(True)
+        return True
+
+    monkeypatch.setattr(resolver, "_default_resolver", None)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    for env_var in ("OPENAI_MODEL_NAME", "MODEL_NAME", "PRAISONAI_MODEL", "PRAISONAI_AGENT_MODEL"):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", _fake_attach)
+    monkeypatch.setattr(
+        "praisonaiagents.llm.model_capabilities.max_output_tokens",
+        lambda model: 64000,
+    )
+    monkeypatch.setattr(
+        "praisonai_code.llm.credentials.ensure_configured_or_onboard",
+        lambda **kwargs: kwargs.get("model"),
+    )
+
+    mock_praison = type(
+        "P", (), {"config_list": [{}], "handle_direct_prompt": lambda self, p: "ok"}
+    )()
+    main_mod = importlib.import_module("praisonai.cli.main")
+    monkeypatch.setattr(main_mod, "PraisonAI", lambda **_: mock_praison)
+
+    result = CliRunner().invoke(
+        run_cmd.app,
+        ["--no-save", "--model", "gpt-4o", "--max-tokens", explicit_budget, "hello"],
+    )
+    assert result.exit_code == 0, result.output
+    assert attach_calls == []
+
+
+def test_run_prompt_direct_explicit_max_tokens_stays_in_process(monkeypatch):
+    """Direct ``_run_prompt`` callers passing a non-default max_tokens stay in-process."""
+    import importlib
+
+    attach_calls = []
+    monkeypatch.setattr(
+        "praisonai.cli.commands.run._try_attach_runtime",
+        lambda *a, **k: attach_calls.append(True) or False,
+    )
+    mock_praison = type(
+        "P", (), {"config_list": [{}], "handle_direct_prompt": lambda self, p: "ok"}
+    )()
+    main_mod = importlib.import_module("praisonai.cli.main")
+    monkeypatch.setattr(main_mod, "PraisonAI", lambda **_: mock_praison)
+    mock_output = type(
+        "O", (), {"is_json_mode": False, "emit_result": lambda *a, **k: None}
+    )()
+    monkeypatch.setattr(
+        "praisonai.cli.commands.run.get_output_controller", lambda: mock_output
+    )
+
+    from praisonai.cli.commands.run import _run_prompt
+
+    _run_prompt("hello", no_save=True, model="gpt-4o", max_tokens=2048)
+    assert attach_calls == []
+
+
 @pytest.mark.allow_sleep
 def test_server_roundtrip(monkeypatch):
     """Boot the real stdlib server with a stubbed agent and round-trip a prompt."""

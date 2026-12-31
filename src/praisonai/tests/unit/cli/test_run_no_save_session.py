@@ -60,11 +60,6 @@ def model(monkeypatch, tmp_path):
     # so keep every route off the Responses API.
     for name in ("MODEL_NAME", "OPENAI_MODEL_NAME", "OPENAI_API_BASE"):
         monkeypatch.delenv(name, raising=False)
-    # A model's known output limit, when one resolves, keeps the run off the warm runtime.
-    monkeypatch.setattr(
-        run_cmd, "_resolve_max_tokens",
-        lambda model, requested, **kwargs: requested or run_cmd.DEFAULT_MAX_TOKENS,
-    )
     monkeypatch.setattr(LLM, "_supports_responses_api", lambda self: False)
     monkeypatch.setattr(OpenAIClient, "_supports_responses_api", staticmethod(lambda model: False))
     monkeypatch.setenv("HOME", str(tmp_path))
