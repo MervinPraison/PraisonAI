@@ -7,6 +7,7 @@ Install: pip install motor
 
 import asyncio
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -162,7 +163,7 @@ class AsyncMongoDBStateStore(StateStore):
         
         query = {}
         if prefix:
-            query["_id"] = {"$regex": f"^{prefix}"}
+            query["_id"] = {"$regex": f"^{re.escape(prefix)}"}
         
         cursor = self._collection.find(query, {"_id": 1})
         keys = []
@@ -181,7 +182,7 @@ class AsyncMongoDBStateStore(StateStore):
         
         query = {}
         if prefix:
-            query["_id"] = {"$regex": f"^{prefix}"}
+            query["_id"] = {"$regex": f"^{re.escape(prefix)}"}
         
         result = await self._collection.delete_many(query)
         return result.deleted_count
@@ -204,7 +205,6 @@ class AsyncMongoDBStateStore(StateStore):
         if pattern == "*":
             cursor = self._collection.find({}, {"_id": 1})
         else:
-            import re
             regex = re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".")
             cursor = self._collection.find({"_id": {"$regex": f"^{regex}$"}}, {"_id": 1})
 
