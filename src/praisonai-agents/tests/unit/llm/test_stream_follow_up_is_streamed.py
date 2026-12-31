@@ -177,3 +177,38 @@ def test_a_written_call_in_a_cut_reply_runs_instead_of_a_continuation(monkeypatc
     _, requests, ran, error = _run(monkeypatch, *before, written, ANSWER)
     assert error is None and ran == [{"n": 1}] * len(before) + [{"n": 2}]
     assert requests[-1]["messages"][-1]["role"] == "tool"
+
+
+def test_a_written_call_can_finish_in_a_continuation(monkeypatch):
+    partial = [_chunk('Next. <tool_call>{"name":"lookup","arguments":{"n":', finish="length")]
+
+    def complete(params):
+        assert params["messages"][-1]["role"] == "user"
+        return iter([_chunk("2}}</tool_call>", finish="length")])
+
+    def answer_or_wrong_call(params):
+        if params["messages"][-1]["role"] == "user":
+            return iter([_chunk(call=3, finish="tool_calls")])
+        return iter(ANSWER)
+
+    with pytest.warns(UserWarning, match="Answer cut off"):
+        pieces, requests, ran, error = _run(
+            monkeypatch, CALL_1, partial, complete, answer_or_wrong_call, ANSWER,
+        )
+
+    assert error is None
+    assert ran == [{"n": 1}, {"n": 2}]
+    assert pieces == ["Next. ", "It ", "is ", "done."]
+    assert len(requests) == 4
+
+
+def test_a_truncated_streamed_follow_up_continues_as_prose(monkeypatch):
+    first = [_chunk("first ", finish="length")]
+    second = [_chunk("second", finish="stop")]
+    with pytest.warns(UserWarning, match="Answer cut off"):
+        pieces, requests, ran, error = _run(monkeypatch, CALL_1, first, second)
+
+    assert error is None
+    assert ran == [{"n": 1}]
+    assert pieces == ["first ", "second"]
+    assert len(requests) == 3

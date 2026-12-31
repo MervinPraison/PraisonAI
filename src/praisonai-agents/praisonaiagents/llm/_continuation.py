@@ -81,9 +81,10 @@ def continue_cut_stream(
 
     The reader sees one long stream. ``send(messages)`` opens the next one, or returns None to
     stop. ``close(stream)`` must not raise. An answer that calls a tool is never continued;
-    ``calls_in_text(text)`` finds the calls a model wrote as text.
+    ``calls_in_text(text)`` finds complete written calls in the reply so far.
     """
     messages = list(messages)
+    reply_parts = []
     while True:
         text, cut, calls_tool = [], False, False
         try:
@@ -99,7 +100,8 @@ def continue_cut_stream(
             close(stream)
         answer = "".join(text)
         if cut and not calls_tool and calls_in_text is not None:
-            calls_tool = bool(calls_in_text(answer))
+            reply_parts.append(answer)
+            calls_tool = bool(calls_in_text("".join(reply_parts)))
         if not continuation.take(messages, answer, cut and not calls_tool):
             return
         stream = send(messages)
