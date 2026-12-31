@@ -1218,7 +1218,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:760",
+        "location": "src/praisonai-agents/praisonaiagents/agent/agent.py:764",
         "resolved_class": "Agent"
       },
       "ts_only": [
