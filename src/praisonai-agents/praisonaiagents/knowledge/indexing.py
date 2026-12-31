@@ -229,6 +229,9 @@ class IgnoreMatcher:
             keeps, pattern = rule.startswith("!"), rule.removeprefix("!")
             if not self._matches(path, pattern, is_folder):
                 continue
+            # "!*/" brings back folders only: it says nothing about the files in them.
+            if keeps and pattern.endswith("/") and not is_folder and any(mark in pattern for mark in "*?["):
+                continue
             through_folder = (
                 "/" in pattern and not pattern.startswith("/") and not pattern.endswith("/")
                 and "**" not in pattern and bool(folder) and self._matches(folder, pattern, True)

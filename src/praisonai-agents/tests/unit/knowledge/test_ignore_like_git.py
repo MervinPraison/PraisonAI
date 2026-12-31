@@ -51,6 +51,9 @@ LISTS = [
     (["apps/web", "!apps/web"], "apps/web/a.txt", False),
     (["!a.log", "*.log"], "a.log", True),
     (["*.log", "!a.log"], "a.log", False),
+    (["*", "!*/", "!*.txt"], "src/secret.key", True),
+    (["*", "!*/", "!*.txt"], "src/a.txt", False),
+    (["*", "!src/**/", "!*.txt"], "src/lib/secret.key", True),
 ]
 
 

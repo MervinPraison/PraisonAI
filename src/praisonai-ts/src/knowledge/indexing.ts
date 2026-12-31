@@ -415,6 +415,8 @@ export class IgnoreMatcher {
       const keeps = this.rules[index].startsWith('!');
       const pattern = keeps ? this.rules[index].slice(1) : this.rules[index];
       if (!this.matches(normalized, pattern, isFolder)) continue;
+      // "!*/" brings back folders only: it says nothing about the files in them.
+      if (keeps && pattern.endsWith('/') && !isFolder && /[*?[]/.test(pattern)) continue;
       const throughFolder = pattern.includes('/') && !pattern.startsWith('/') && !pattern.endsWith('/')
         && !pattern.includes('**') && folder !== '' && this.matches(folder, pattern, true);
       if (throughFolder && (keeps || folderKept)) {

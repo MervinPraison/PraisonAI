@@ -50,6 +50,9 @@ describe('IgnoreMatcher matches what git matches', () => {
     [['apps/web', '!apps/web'], 'apps/web/a.txt', false],
     [['!a.log', '*.log'], 'a.log', true],
     [['*.log', '!a.log'], 'a.log', false],
+    [['*', '!*/', '!*.txt'], 'src/secret.key', true],
+    [['*', '!*/', '!*.txt'], 'src/a.txt', false],
+    [['*', '!src/**/', '!*.txt'], 'src/lib/secret.key', true],
   ])('%j in that order and %s', (rules, file, ignored) => {
     expect(new IgnoreMatcher(rules).shouldIgnore(file)).toBe(ignored);
   });
