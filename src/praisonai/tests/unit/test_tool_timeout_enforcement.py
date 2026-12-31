@@ -1128,6 +1128,136 @@ def test_sync_timeout_retry_shares_single_deadline():
     assert waits == [5.0, 1.0]
 
 
+def _leak_one_worker(gen, release):
+    """Time out a sync tool that is certain to be running, so its worker leaks."""
+    from concurrent.futures import ThreadPoolExecutor
+    from praisonai.agents_generator import ToolTimeoutError
+
+    started = threading.Event()
+
+    class _StartedPool(ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            future = super().submit(fn, *args, **kwargs)
+            assert started.wait(5)
+            return future
+
+    def stuck():
+        started.set()
+        release.wait(30)
+
+    pool = gen._tool_timeout_executor = _StartedPool(max_workers=1)
+    with pytest.raises(ToolTimeoutError) as exc_info:
+        gen._wrap_tool_with_timeout(stuck, 0.1)()
+    assert exc_info.value.background_work_may_continue is True
+    return pool
+
+
+def _pool_warnings(caplog):
+    return [r for r in caplog.records if r.name == "praisonai.agents_generator"]
+
+
+def test_leaked_workers_and_pool_recycle_are_logged_with_counts(caplog):
+    """Operators must see how many workers stuck tools hold, and the total must
+    survive the recycle that resets the per-pool count (#8936)."""
+    gen, release = _make_generator(), threading.Event()
+    gen._max_leaked_workers = 1
+    gen._tool_timeout_workers = 4  # not from the environment
+    try:
+        with caplog.at_level(logging.WARNING, logger="praisonai.agents_generator"):
+            first = _leak_one_worker(gen, release)
+            assert gen._wrap_tool_with_timeout(lambda: "ok", 5)() == "ok"
+            assert gen._tool_timeout_executor is not first
+            _leak_one_worker(gen, release)
+
+        leaked, recycled, leaked_again = _pool_warnings(caplog)
+        assert leaked.extra_data == {
+            "tool_name": "stuck", "timeout_seconds": 0.1,
+            "leaked_workers": 1, "leaked_workers_total": 1,
+        }
+        assert "1 since the last pool recycle, 1 in total" in leaked.getMessage()
+        assert "Recycled" in recycled.getMessage()
+        assert recycled.extra_data == {"leaked_workers": 1, "leaked_workers_total": 1}
+        assert "1 since the last pool recycle, 2 in total" in leaked_again.getMessage()
+    finally:
+        release.set()
+        gen.close()
+
+
+def test_a_retired_pool_does_not_add_leaks_to_its_replacement(caplog):
+    from concurrent.futures import Future
+    from praisonai.agents_generator import ToolTimeoutError
+
+    gen = _make_generator()
+    gen._tool_timeout_workers = 2
+    gen._max_leaked_workers = 1
+
+    class FinishesAfterReplacement(Future):
+        def result(self, timeout=None):
+            gen._leaked_workers = 1
+            gen._get_tool_timeout_executor()
+            return super().result(timeout=0)
+
+    class RetiredPool:
+        def submit(self, *args, **kwargs):
+            future = FinishesAfterReplacement()
+            assert future.set_running_or_notify_cancel()
+            return future
+
+        def shutdown(self, **kwargs):
+            pass
+
+    gen._tool_timeout_executor = RetiredPool()
+    try:
+        with pytest.raises(ToolTimeoutError):
+            gen._wrap_tool_with_timeout(lambda: None, 5)()
+        assert gen._leaked_workers == 0
+        assert gen._leaked_workers_total == 1
+        assert _pool_warnings(caplog)[-1].extra_data["leaked_workers"] == 0
+    finally:
+        gen.close()
+
+
+def test_borrowed_generator_reports_leaks_on_the_owner(caplog):
+    """``praisonai serve`` rebinds the leak callback to its cached generator, so
+    the total must add up there across per-request generators (#8936)."""
+    owner, release = _make_generator(), threading.Event()
+    pools = []
+    try:
+        with caplog.at_level(logging.WARNING, logger="praisonai.agents_generator"):
+            for _ in range(2):
+                request_gen = _make_generator()
+                request_gen._owns_tool_timeout_executor = False
+                request_gen._get_tool_timeout_executor = (
+                    lambda gen=request_gen: gen._tool_timeout_executor
+                )
+                request_gen._note_leaked_worker = owner._note_leaked_worker
+                pools.append(_leak_one_worker(request_gen, release))
+        assert [r.extra_data["leaked_workers_total"] for r in _pool_warnings(caplog)] == [1, 2]
+        assert request_gen._leaked_workers_total == 0
+    finally:
+        release.set()
+        for pool in pools:
+            pool.shutdown()
+
+
+def test_tool_raising_timeout_error_is_not_counted_as_leaked():
+    """A finished tool holds no worker, whatever exception it raised (#8936)."""
+    import concurrent.futures
+
+    gen = _make_generator()
+
+    def gives_up():
+        raise concurrent.futures.TimeoutError("upstream timed out")
+
+    try:
+        with pytest.raises(TimeoutError) as exc_info:
+            gen._wrap_tool_with_timeout(gives_up, 5)()
+        assert exc_info.value.background_work_may_continue is False
+        assert gen._leaked_workers == gen._leaked_workers_total == 0
+    finally:
+        gen.close()
+
+
 def test_run_sync_or_offload_cancels_submitted_work_when_worker_never_joins(monkeypatch):
     """If the worker thread does not finish within the join window, the async
     work must already be submitted so it can be cancelled rather than left
