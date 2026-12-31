@@ -16,7 +16,7 @@ def test_send_a2ui_messages_without_a2a_parent(monkeypatch):
     monkeypatch.delitem(sys.modules, "a2ui.a2a.parts", raising=False)
 
     messages = [{"createSurface": {"surfaceId": "main", "catalogId": "basic"}}]
-    assert send_a2ui_messages(messages) == {
+    assert send_a2ui_messages(messages=messages) == {
         "mime_type": "application/a2ui+json",
         "messages": messages,
         "a2ui_part": {"messages": messages},
@@ -44,3 +44,23 @@ def test_the_type_does_not_depend_on_the_sdk_release(monkeypatch):
         v0_8 = send_a2ui_messages([{"beginRendering": {"surfaceId": "main", "root": "r"}}])
         assert current["mime_type"] == "application/a2ui+json"
         assert v0_8["mime_type"] == "application/json+a2ui"
+
+
+def test_send_a2ui_messages_accepts_message_key_kwargs(monkeypatch):
+    """Models guided by A2UI prompts often pass createSurface/updateComponents as kwargs."""
+    from praisonaiagents.tools.a2ui_tools import send_a2ui_messages
+
+    sdk = ModuleType("a2ui")
+    sdk.__spec__ = ModuleSpec("a2ui", loader=None, is_package=True)
+    sdk.__path__ = []
+    monkeypatch.setitem(sys.modules, "a2ui", sdk)
+    monkeypatch.delitem(sys.modules, "a2ui.a2a", raising=False)
+    monkeypatch.delitem(sys.modules, "a2ui.a2a.parts", raising=False)
+
+    uc = {
+        "surfaceId": "main",
+        "components": [{"id": "root", "component": "Text", "text": "Hello"}],
+    }
+    result = send_a2ui_messages(updateComponents=uc)
+    assert result["messages"] == [{"updateComponents": uc}]
+    assert result["mime_type"] == "application/a2ui+json"

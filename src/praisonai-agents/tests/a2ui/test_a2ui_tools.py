@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from praisonaiagents.tools.a2ui_tools import _unwrap_messages
+from praisonaiagents.tools.a2ui_tools import _messages_from_tool_args, _unwrap_messages
 
 try:
     import a2ui  # noqa: F401
@@ -39,6 +39,38 @@ class TestUnwrapMessages:
     def test_invalid_shape_raises(self):
         with pytest.raises(ValueError, match="must be"):
             _unwrap_messages(123)
+
+
+class TestMessagesFromToolArgs:
+    def test_kwargs_single_update_components(self):
+        uc = {"surfaceId": "main", "components": []}
+        got = _messages_from_tool_args(None, {"updateComponents": uc})
+        assert got == [{"updateComponents": uc}]
+
+    def test_kwargs_create_then_update_ordered(self):
+        cs = {"surfaceId": "main", "catalogId": "basic"}
+        uc = {"surfaceId": "main", "components": []}
+        got = _messages_from_tool_args(
+            None,
+            {"updateComponents": uc, "createSurface": cs},
+        )
+        assert got == [{"createSurface": cs}, {"updateComponents": uc}]
+
+    def test_messages_arg_wins_over_empty_kwargs(self):
+        assert _messages_from_tool_args([SAMPLE_MSG], {}) == [SAMPLE_MSG]
+
+    def test_empty_messages_list_falls_back_to_kwargs(self):
+        uc = {"surfaceId": "main", "components": []}
+        got = _messages_from_tool_args([], {"updateComponents": uc})
+        assert got == [{"updateComponents": uc}]
+
+    def test_unknown_kwargs_type_error(self):
+        with pytest.raises(TypeError, match="unexpected keyword"):
+            _messages_from_tool_args(None, {"foo": 1})
+
+    def test_missing_messages_and_kwargs(self):
+        with pytest.raises(ValueError, match="messages is required"):
+            _messages_from_tool_args(None, {})
 
 
 @pytest.mark.skipif(not HAS_A2UI_SDK, reason="a2ui-agent-sdk not installed")
