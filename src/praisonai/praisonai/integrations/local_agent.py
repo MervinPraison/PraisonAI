@@ -57,7 +57,7 @@ class LocalAgent(LocalManagedAgent):
     
     Note:
         The legacy provider= parameter is not supported on LocalAgent constructors.
-        Use config.model= for LLM selection (e.g., "gpt-6-luna", "gemini/gemini-2.0-flash", "ollama/llama3").
+        Use config.model= for LLM selection (e.g., "gpt-6-luna", "gemini/gemini-3.8-flash", "ollama/llama3").
     """
     
     def __init__(
@@ -99,7 +99,7 @@ class LocalAgent(LocalManagedAgent):
                 f"LocalAgent() does not accept provider='{provider_value}'. "
                 f"Use config.model= for LLM selection instead. "
                 f"For example: LocalAgentConfig(model='gpt-6-luna') or "
-                f"LocalAgentConfig(model='gemini/gemini-2.0-flash')",
+                f"LocalAgentConfig(model='gemini/gemini-3.8-flash')",
                 DeprecationWarning,
                 stacklevel=2
             )

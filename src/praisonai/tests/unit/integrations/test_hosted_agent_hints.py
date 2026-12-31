@@ -38,6 +38,32 @@ def test_llm_provider_hint_points_at_local_agent_model():
     assert "LocalAgentConfig(model=" in msg
 
 
+def test_llm_provider_and_local_agent_hints_recommend_live_gemini_model():
+    import warnings
+    from praisonai.integrations.local_agent import LocalAgent, LocalAgentConfig
+
+    msg = HostedAgent._unavailable_provider_message("gemini")
+    assert "gemini/gemini-3.8-flash" in msg
+    assert "gemini-2.0-flash" not in msg
+    assert "gemini-pro" not in msg
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        LocalAgent(provider="gemini", config=LocalAgentConfig(model="gpt-6-luna"))
+
+    dep_messages = [
+        str(rec.message)
+        for rec in recorded
+        if issubclass(rec.category, DeprecationWarning) and "provider=" in str(rec.message)
+    ]
+    assert len(dep_messages) == 1
+    assert "gemini/gemini-3.8-flash" in dep_messages[0]
+    assert "gemini-2.0-flash" not in dep_messages[0]
+    assert "gemini-pro" not in dep_messages[0]
+    assert "gemini/gemini-3.8-flash" in (LocalAgent.__doc__ or "")
+    assert "gemini-2.0-flash" not in (LocalAgent.__doc__ or "")
+
+
 def test_compute_discovery_failure_falls_back_to_generic_hint():
     with patch(_BRIDGE, side_effect=RuntimeError("boom")):
         msg = HostedAgent._unavailable_provider_message("acme-cloud")

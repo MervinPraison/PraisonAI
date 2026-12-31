@@ -282,3 +282,27 @@ def test_compare_reports_typed_failure_and_preserves_empty_success():
 
     assert (failed.output, failed.error) == ("", "Backend unavailable")
     assert (succeeded.output, succeeded.error) == ("None", None)
+
+
+def test_migration_spec_recommends_live_gemini_models():
+    from praisonai_code.cli.features.migration_spec import PRAISONAI_REFERENCE
+    from praisonai_code.llm.catalogue import (
+        FALLBACK_MODELS,
+        PROVIDER_ENV_CATALOGUE,
+        _DEPRECATED_MODEL_PREFIXES,
+    )
+
+    canonical_gemini = PROVIDER_ENV_CATALOGUE["gemini"][1]
+    assert canonical_gemini == "gemini/gemini-3.8-flash"
+    assert canonical_gemini in PRAISONAI_REFERENCE
+
+    live_google_ids = {m.id for m in FALLBACK_MODELS if m.provider == "google"}
+    assert "gemini-3.8-flash" in live_google_ids
+    assert "gemini-3.5-flash-lite" in live_google_ids
+    assert "gemini/gemini-3.5-flash-lite" in PRAISONAI_REFERENCE
+
+    assert "gemini-2.0-flash" not in PRAISONAI_REFERENCE
+    assert "gemini-pro" not in PRAISONAI_REFERENCE
+    for deprecated_prefix in _DEPRECATED_MODEL_PREFIXES:
+        if deprecated_prefix.startswith("gemini-"):
+            assert deprecated_prefix not in PRAISONAI_REFERENCE
