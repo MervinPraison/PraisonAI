@@ -429,9 +429,10 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
     the call runs in an instance-owned bounded thread pool obtained from
     ``executor_factory``; on timeout we best-effort cancel the future. Note: a
     synchronous call that has already started cannot be forcibly interrupted, so
-    background work may continue executing. When the cancel fails (the worker is
+    background work may continue executing. When it is still running (the worker is
     leaked), ``on_leaked`` is invoked so the owning generator can recycle its
-    pool before every worker is permanently starved.
+    pool before every worker is permanently starved. The counts it returns, if
+    any, are added to the logged warning.
 
     On timeout the wrapper raises :class:`ToolTimeoutError` rather than returning
     a JSON string, so a tool's declared return-type contract is never silently
@@ -546,21 +547,27 @@ def _wrap_with_timeout(tool, timeout_seconds: float, executor_factory, on_leaked
                     # A started sync call cannot be interrupted, so warn operators that
                     # the worker may keep running (and its side effects may still occur).
                     cancelled = future.cancel()
-                    if not cancelled and on_leaked is not None:
+                    # done(): a tool that raised its own TimeoutError lands here
+                    # too (same class since Python 3.11) but holds no worker.
+                    stuck = not cancelled and not future.done()
+                    message = "Tool %r exceeded %.1fs (cancel=%s)."
+                    args = [tool_name, timeout_seconds, cancelled]
+                    data = {"tool_name": tool_name, "timeout_seconds": timeout_seconds}
+                    if stuck:
+                        message += " Worker may continue executing in the background."
                         # The worker is stuck and OS-owned; let the generator recycle
                         # the pool so new submissions are not permanently queued behind
                         # leaked threads.
-                        on_leaked()
-                    logger.warning(
-                        "Tool %r exceeded %.1fs (cancel=%s); worker may continue "
-                        "executing in the background.",
-                        tool_name,
-                        timeout_seconds, cancelled,
-                    )
+                        counts = on_leaked() if on_leaked is not None else None
+                        if counts:
+                            message += " Leaked workers: %d since the last pool recycle, %d in total."
+                            args += [counts["leaked_workers"], counts["leaked_workers_total"]]
+                            data.update(counts)
+                    logger.warning(message, *args, extra={"extra_data": data})
                     raise ToolTimeoutError(
                         tool_name=tool_name,
                         timeout_seconds=timeout_seconds,
-                        background_work_may_continue=not cancelled,
+                        background_work_may_continue=stuck,
                     )
                 except concurrent.futures.CancelledError:
                     # A concurrent pool recycle (shutdown(cancel_futures=True))
@@ -671,6 +678,10 @@ class _FailedWorkflowOutput(str):
 
 
 class AgentsGenerator:
+    # Workers this generator ever lost to a stuck sync tool, across pool
+    # recycles. Not lowered when such a tool returns after all.
+    _leaked_workers_total = 0
+
     def __init__(self, agent_file, framework, config_list, log_level=None, agent_callback=None, task_callback=None, agent_yaml=None, tools=None, cli_config=None, adapter_registry=None, tool_timeout_executor=None, tool_resolver=None, adapter=None, strict_validation=None, tool_timeout_workers=None):
         """
         Initialize the AgentsGenerator object.
@@ -831,6 +842,7 @@ class AgentsGenerator:
         """
         import concurrent.futures
 
+        recycled = None
         with self._tool_timeout_executor_lock:
             # Refuse to resurrect the pool after close(). Without this a tool
             # object still reachable past the `with ... as gen:` block (via a
@@ -854,6 +866,7 @@ class AgentsGenerator:
             if recycle:
                 self._tool_timeout_executor.shutdown(wait=False, cancel_futures=True)
                 self._tool_timeout_executor = None
+                recycled = self._leak_counts()
                 self._leaked_workers = 0
             if self._tool_timeout_executor is None:
                 # Resolve once so the pool size and the leak threshold that
@@ -868,12 +881,29 @@ class AgentsGenerator:
                 self._owns_tool_timeout_executor = True
             # Capture the reference inside the lock so a concurrent close() can
             # never null the attribute out between the check and the return.
-            return self._tool_timeout_executor
+            executor = self._tool_timeout_executor
+        if recycled:  # logged after the lock is released: a handler may block
+            logger.warning(
+                "Recycled the tool-timeout pool after %d leaked workers (%d in "
+                "total); any still stuck run until their tools return.",
+                recycled["leaked_workers"], recycled["leaked_workers_total"],
+                extra={"extra_data": recycled},
+            )
+        return executor
 
-    def _note_leaked_worker(self):
-        """Record a worker permanently held by a stuck sync tool."""
+    def _leak_counts(self) -> dict:
+        """Leak counts for log records; call with the executor lock held."""
+        return {
+            "leaked_workers": self._leaked_workers,
+            "leaked_workers_total": self._leaked_workers_total,
+        }
+
+    def _note_leaked_worker(self) -> dict:
+        """Record a worker held by a stuck sync tool and return the counts."""
         with self._tool_timeout_executor_lock:
             self._leaked_workers += 1
+            self._leaked_workers_total += 1
+            return self._leak_counts()
 
     def _wrap_tool_with_timeout(self, tool, timeout_seconds, native_delegates_to_core=None):
         """Wrap a tool with this generator's instance-owned timeout executor.
