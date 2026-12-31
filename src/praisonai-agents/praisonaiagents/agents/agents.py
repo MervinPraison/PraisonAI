@@ -3403,7 +3403,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             # Use proper process orchestration with verbose callbacks
             try:
                 if self.planning:
-                    self._run_with_planning()
+                    self._run_with_planning(show_progress=True)
                 else:
                     self.run_all_tasks()
             finally:
@@ -3423,7 +3423,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         else:
             # Silent mode: Run tasks without display
             if self.planning:
-                self._run_with_planning()
+                self._run_with_planning(show_progress=False)
             else:
                 self.run_all_tasks()
         
@@ -4765,13 +4765,19 @@ class AgentTeam(SpawnAnnounceProtocol):
             )
         return self._planning_agent
     
-    async def _create_plan(self, request: str = None, context: str = None):
+    async def _create_plan(
+        self,
+        request: str = None,
+        context: str = None,
+        verbose: Optional[bool] = None,
+    ):
         """
         Create an implementation plan.
         
         Args:
             request: The request/goal to plan for
             context: Optional additional context
+            verbose: Optional per-call verbosity override
             
         Returns:
             Plan instance
@@ -4785,12 +4791,17 @@ class AgentTeam(SpawnAnnounceProtocol):
             first_task = list(self.tasks.values())[0]
             request = first_task.description
             
-        plan = await planner.create_plan(
-            request=request,
-            agents=self.agents,
-            tasks=list(self.tasks.values()),
-            context=context
-        )
+        from ..planning.planner import _accepts_verbose
+
+        plan_kwargs = {
+            "request": request,
+            "agents": self.agents,
+            "tasks": list(self.tasks.values()),
+            "context": context,
+        }
+        if _accepts_verbose(planner.create_plan):
+            plan_kwargs["verbose"] = verbose
+        plan = await planner.create_plan(**plan_kwargs)
         
         self._current_plan = plan
         
@@ -4800,13 +4811,19 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         return plan
     
-    def _create_plan_sync(self, request: str = None, context: str = None):
+    def _create_plan_sync(
+        self,
+        request: str = None,
+        context: str = None,
+        verbose: Optional[bool] = None,
+    ):
         """
         Synchronous version of _create_plan.
         
         Args:
             request: The request/goal to plan for
             context: Optional additional context
+            verbose: Optional per-call verbosity override
             
         Returns:
             Plan instance
@@ -4820,12 +4837,17 @@ class AgentTeam(SpawnAnnounceProtocol):
             first_task = list(self.tasks.values())[0]
             request = first_task.description
             
-        plan = planner.create_plan_sync(
-            request=request,
-            agents=self.agents,
-            tasks=list(self.tasks.values()),
-            context=context
-        )
+        from ..planning.planner import _accepts_verbose
+
+        plan_kwargs = {
+            "request": request,
+            "agents": self.agents,
+            "tasks": list(self.tasks.values()),
+            "context": context,
+        }
+        if _accepts_verbose(planner.create_plan_sync):
+            plan_kwargs["verbose"] = verbose
+        plan = planner.create_plan_sync(**plan_kwargs)
         
         self._current_plan = plan
         
@@ -4912,7 +4934,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             return result
         return False
     
-    def _run_with_planning(self):
+    def _run_with_planning(self, *, show_progress: Optional[bool] = None):
         """
         Run tasks with planning mode enabled.
         
@@ -4924,16 +4946,23 @@ class AgentTeam(SpawnAnnounceProtocol):
            (with memory, callbacks, guardrails, structured output, etc.)
         5. Tracks progress as items are completed
         """
-        from rich.console import Console
-        from rich.panel import Panel
-        from rich.markdown import Markdown
-        from ..task import Task
-        
-        console = Console()
+        if show_progress is None:
+            show_progress = bool(self.verbose)
+
+        console = None
+        if show_progress:
+            from rich.console import Console
+            from rich.markdown import Markdown
+            from rich.panel import Panel
+            console = Console()
+
+        def show(message):
+            if console is not None:
+                console.print(message)
         
         # Step 1: Create the plan
-        console.print("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
-        console.print("[dim]Creating implementation plan...[/dim]\n")
+        show("\n[bold blue]📋 PLANNING PHASE[/bold blue]")
+        show("[dim]Creating implementation plan...[/dim]\n")
         
         # Reset any plan tasks from a previous run so result collection never
         # reads stale executed tasks after a fallback/rejected plan.
@@ -4942,43 +4971,45 @@ class AgentTeam(SpawnAnnounceProtocol):
         # Build request from tasks
         task_descriptions = [task.description for task in self.tasks.values()]
         request = " AND ".join(task_descriptions)
-        
-        plan = self._create_plan_sync(request=request)
+
+        plan = self._create_plan_sync(request=request, verbose=show_progress)
         
         if not plan:
-            console.print("[yellow]⚠️ Planning failed, falling back to normal execution[/yellow]")
+            show("[yellow]⚠️ Planning failed, falling back to normal execution[/yellow]")
             self.run_all_tasks()
             self._plan_tasks = self.tasks
             return
         
         # Display the plan
-        console.print(Panel(
-            Markdown(plan.to_markdown()),
-            title="[bold green]Generated Plan[/bold green]",
-            border_style="green"
-        ))
+        if console is not None:
+            console.print(Panel(
+                Markdown(plan.to_markdown()),
+                title="[bold green]Generated Plan[/bold green]",
+                border_style="green"
+            ))
         
         # Step 2: Request approval if not auto-approve
         if not self.auto_approve_plan:
             approved = self._request_approval_sync(plan)
             if not approved:
-                console.print("[red]❌ Plan rejected. Aborting execution.[/red]")
+                show("[red]❌ Plan rejected. Aborting execution.[/red]")
                 self._plan_tasks = self.tasks
                 return
         else:
             plan.approve()
-            console.print("[green]✅ Plan auto-approved[/green]")
+            show("[green]✅ Plan auto-approved[/green]")
         
         # Step 3: Create todo list for tracking
         from ..planning import TodoList
         self._todo_list = TodoList.from_plan(plan)
         
-        console.print("\n[bold blue]📝 TODO LIST[/bold blue]")
-        console.print(Panel(
-            Markdown(self._todo_list.to_markdown()),
-            title="[bold cyan]Tasks to Complete[/bold cyan]",
-            border_style="cyan"
-        ))
+        if console is not None:
+            console.print("\n[bold blue]📝 TODO LIST[/bold blue]")
+            console.print(Panel(
+                Markdown(self._todo_list.to_markdown()),
+                title="[bold cyan]Tasks to Complete[/bold cyan]",
+                border_style="cyan"
+            ))
         
         # Emit planning event for trace observers
         try:
@@ -4997,7 +5028,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.debug("Could not emit plan_created trace event", exc_info=True)
         
         # Step 4: Create proper Task objects from plan steps
-        console.print("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
+        show("\n[bold blue]🚀 EXECUTION PHASE[/bold blue]\n")
 
         # Store original tasks and build plan-step tasks via the shared helper
         # so start() and astart() always construct identical plan tasks.
@@ -5014,15 +5045,16 @@ class AgentTeam(SpawnAnnounceProtocol):
             if i < len(self._todo_list.items):
                 item = self._todo_list.items[i]
                 
-                # Display progress bar
-                progress = self._todo_list.progress
-                bar_length = 30
-                filled = int(bar_length * progress)
-                bar = "█" * filled + "░" * (bar_length - filled)
-                console.print(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
-                
-                console.print(f"\n[bold]📌 Step {i + 1}/{len(self.tasks)}:[/bold] {task.description[:60]}...")
-                console.print(f"[dim]   Agent: {task.agent.display_name if task.agent else 'Unknown'}[/dim]")
+                if console is not None:
+                    # Display progress bar
+                    progress = self._todo_list.progress
+                    bar_length = 30
+                    filled = int(bar_length * progress)
+                    bar = "█" * filled + "░" * (bar_length - filled)
+                    console.print(f"[dim]Progress: [{bar}] {progress * 100:.0f}%[/dim]")
+                    
+                    console.print(f"\n[bold]📌 Step {i + 1}/{len(self.tasks)}:[/bold] {task.description[:60]}...")
+                    console.print(f"[dim]   Agent: {task.agent.display_name if task.agent else 'Unknown'}[/dim]")
                 
                 # Mark as in progress
                 self._todo_list.start(item.id)
@@ -5035,9 +5067,9 @@ class AgentTeam(SpawnAnnounceProtocol):
                 if task.status == "completed":
                     if i < len(self._todo_list.items):
                         self._todo_list.complete(self._todo_list.items[i].id)
-                    console.print("[green]   ✅ Completed[/green]")
+                    show("[green]   ✅ Completed[/green]")
                 else:
-                    console.print(f"[yellow]   ⚠️ Task status: {task.status}[/yellow]")
+                    show(f"[yellow]   ⚠️ Task status: {task.status}[/yellow]")
             except _TaskStopped:
                 self._team_stopped = True
                 break
@@ -5046,14 +5078,15 @@ class AgentTeam(SpawnAnnounceProtocol):
                 raise
             except Exception as e:
                 from ..secrets import redact_outbound
-                console.print(f"[red]   ❌ Error: {redact_outbound(str(e))}[/red]")
+                show(f"[red]   ❌ Error: {redact_outbound(str(e))}[/red]")
                 logger.error(f"Error executing plan task {task_id}: {e}")
         
         # Final progress
-        completed_count = len([t for t in self.tasks.values() if t.status == "completed"])
-        console.print(f"\n[bold green]🎉 EXECUTION COMPLETE[/bold green]")
-        console.print(f"[dim]Progress: [{'█' * 30}] 100%[/dim]")
-        console.print(f"[green]Completed {completed_count}/{len(self.tasks)} tasks![/green]\n")
+        if console is not None:
+            completed_count = len([t for t in self.tasks.values() if t.status == "completed"])
+            console.print(f"\n[bold green]🎉 EXECUTION COMPLETE[/bold green]")
+            console.print(f"[dim]Progress: [{'█' * 30}] 100%[/dim]")
+            console.print(f"[green]Completed {completed_count}/{len(self.tasks)} tasks![/green]\n")
         
         # Keep plan-step tasks/results under _plan_tasks for introspection,
         # then restore the user's original task set as the canonical self.tasks.

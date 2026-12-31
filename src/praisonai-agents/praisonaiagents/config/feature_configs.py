@@ -1365,20 +1365,14 @@ class ToolConfig:
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ToolConfig":
-        """Create ToolConfig from dictionary."""
-        return cls(
-            timeout=data.get("timeout"),
-            retry_policy=data.get("retry_policy"),
-            parallel=data.get("parallel"),
-            output_limit=data.get("output_limit", DEFAULT_TOOL_OUTPUT_LIMIT),
-            output_max_lines=data.get("output_max_lines"),
-            output_direction=data.get("output_direction", "both"),
-            enable_artifacts=data.get("enable_artifacts", False),
-            artifact_retention_days=data.get("artifact_retention_days", 7),
-            artifact_store=data.get("artifact_store"),
-            redact_secrets=data.get("redact_secrets", True),
-            allow_global_tools=data.get("allow_global_tools", False),
-        )
+        """Create ToolConfig from dictionary; an unknown key raises TypeError."""
+        valid = list(cls.__dataclass_fields__)
+        unknown = [key for key in data if key not in valid]
+        if unknown:
+            raise TypeError(
+                f"Unknown keys for tool_config: {unknown}. Valid keys: {valid}."
+            )
+        return cls(**data)
 
 
 @dataclass

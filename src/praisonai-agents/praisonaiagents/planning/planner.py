@@ -13,6 +13,7 @@ Features:
 - Context analysis
 """
 
+import inspect
 import json
 from praisonaiagents._logging import get_logger
 from typing import List, Optional, Dict, Any, TYPE_CHECKING
@@ -168,46 +169,71 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         self._completer = None
         self._count_usage = None  # the owning agent's, for the research agent's requests
         
+    def _effective_verbose(self, verbose: Optional[bool] = None) -> int:
+        if verbose is None:
+            return int(self.verbose or 0)
+        return int(verbose)
+
+    def _llm_request_options(self, verbose: Optional[bool] = None) -> Dict[str, Any]:
+        """Display options for direct LLM calls; a silent planner stays silent."""
+        return {"verbose": bool(self._effective_verbose(verbose)), "stream": False}
+
     def _get_llm(self):
         """Lazy load LLM instance."""
         if self._llm is None:
             from ..llm import LLM
             self._llm = LLM(model=self.llm_model, **self._model_options)
+            if not self.verbose and hasattr(self._llm, "verbose") and "verbose" not in self._model_options:
+                self._llm.verbose = False
         return self._llm
     
-    def _get_agent(self):
+    def _build_agent(self, verbose: Optional[bool] = None):
+        from ..agent.agent import Agent
+
+        effective_verbose = bool(self._effective_verbose(verbose))
+        connection = {
+            key: self._model_options[key]
+            for key in ("base_url", "api_key", "auth")
+            if key in self._model_options
+        }
+        model = self.llm_model
+        if self._model_options.keys() - connection.keys():
+            model = {"model": model, **self._model_options}
+        agent = Agent(
+            name="Planning Research Agent",
+            role="Research and Planning Specialist",
+            goal="Research information and create detailed implementation plans",
+            model=model,
+            tools=self.tools,
+            output="verbose" if effective_verbose else "silent",
+            **connection,
+        )
+        if self._count_usage is not None:
+            agent._record_model_llm_usage = self._count_usage
+        return agent
+
+    def _get_agent(self, verbose: Optional[bool] = None):
         """
         Lazy load Agent instance for tool-enabled planning.
-        
+
+        When ``verbose`` differs from ``self.verbose``, returns a helper Agent
+        configured with that verbosity without mutating ``self._agent``.
+
         Returns:
             Agent instance if tools are provided, None otherwise
         """
         if not self.tools:
             return None
-            
-        if self._agent is None:
-            from ..agent.agent import Agent
 
-            connection = {
-                key: self._model_options[key]
-                for key in ("base_url", "api_key", "auth")
-                if key in self._model_options
-            }
-            model = self.llm_model
-            if self._model_options.keys() - connection.keys():
-                model = {"model": model, **self._model_options}
-            self._agent = Agent(
-                name="Planning Research Agent",
-                role="Research and Planning Specialist",
-                goal="Research information and create detailed implementation plans",
-                model=model,
-                tools=self.tools,
-                output="verbose" if self.verbose > 0 else "silent",
-                **connection,
-            )
-            if self._count_usage is not None:
-                self._agent._record_model_llm_usage = self._count_usage
-        return self._agent
+        effective_verbose = bool(self._effective_verbose(verbose))
+        if verbose is None or effective_verbose == bool(self.verbose):
+            if self._agent is None:
+                self._agent = self._build_agent(verbose=bool(self.verbose))
+            return self._agent
+
+        if self._agent is not None and bool(getattr(self._agent, "verbose", False)) == effective_verbose:
+            return self._agent
+        return self._build_agent(verbose=effective_verbose)
 
     def _format_agents_info(self, agents: List['Agent']) -> str:
         """
@@ -319,14 +345,14 @@ Provide a concise analysis that will help in creating an implementation plan.'''
                 steps=[PlanStep(description=response[:500])]
             )
     
-    def _format_planning_prompt(self, request, agents, tasks, context):
+    def _format_planning_prompt(self, request, agents, tasks, context, verbose: Optional[bool] = None):
         prompt = self.PLANNING_PROMPT.format(
             request=request,
             agents_info=self._format_agents_info(agents),
             tasks_info=self._format_tasks_info(tasks),
             context=context or "No additional context provided",
         )
-        if self.verbose >= 2:
+        if self._effective_verbose(verbose) >= 2:
             logger.info(f"Creating plan for: {request[:100]}...")
         return prompt
 
@@ -335,7 +361,8 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         request: str,
         agents: List['Agent'],
         tasks: Optional[List['Task']] = None,
-        context: Optional[str] = None
+        context: Optional[str] = None,
+        verbose: Optional[bool] = None,
     ) -> Plan:
         """
         Create an implementation plan for the given request.
@@ -345,21 +372,22 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             agents: List of available agents
             tasks: Optional list of predefined tasks
             context: Optional additional context
+            verbose: Optional per-call verbosity override
             
         Returns:
             Plan instance with steps
         """
         llm = self._get_llm()
         
-        prompt = self._format_planning_prompt(request, agents, tasks, context)
+        prompt = self._format_planning_prompt(request, agents, tasks, context, verbose=verbose)
 
         # Get LLM response
-        response = await llm.get_response_async(prompt)
+        response = await llm.get_response_async(prompt, **self._llm_request_options(verbose=verbose))
         
         # Parse response into Plan
         plan = self._parse_plan_response(response)
         
-        if self.verbose >= 1:
+        if self._effective_verbose(verbose) >= 1:
             logger.info(f"Created plan '{plan.name}' with {len(plan.steps)} steps")
             
         return plan
@@ -369,7 +397,8 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         request: str,
         agents: List['Agent'],
         tasks: Optional[List['Task']] = None,
-        context: Optional[str] = None
+        context: Optional[str] = None,
+        verbose: Optional[bool] = None,
     ) -> Plan:
         """
         Synchronous version of create_plan.
@@ -379,32 +408,32 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             agents: List of available agents
             tasks: Optional list of predefined tasks
             context: Optional additional context
+            verbose: Optional per-call verbosity override
             
         Returns:
             Plan instance with steps
         """
         # Format the prompt
-        prompt = self.PLANNING_PROMPT.format(
-            request=request,
-            agents_info=self._format_agents_info(agents),
-            tasks_info=self._format_tasks_info(tasks),
-            context=context or "No additional context provided"
-        )
-        
-        if self.verbose >= 2:
-            logger.info(f"Creating plan for: {request[:100]}...")
+        prompt = self._format_planning_prompt(request, agents, tasks, context, verbose=verbose)
         
         if self._completer is not None:
-            response = self._completer(prompt)
-        elif (agent := self._get_agent()) is not None:
-            response = agent.chat(prompt)
+            if verbose is not None:
+                response = self._completer(prompt, verbose=bool(verbose))
+            else:
+                response = self._completer(prompt)
+        elif (agent := self._get_agent(verbose=verbose)) is not None:
+            try:
+                response = agent.chat(prompt)
+            finally:
+                if agent is not self._agent and hasattr(agent, "close"):
+                    agent.close()
         else:
-            response = self._get_llm().get_response(prompt)
+            response = self._get_llm().get_response(prompt, **self._llm_request_options(verbose=verbose))
         
         # Parse response into Plan
         plan = self._parse_plan_response(response)
         
-        if self.verbose >= 1:
+        if self._effective_verbose(verbose) >= 1:
             logger.info(f"Created plan '{plan.name}' with {len(plan.steps)} steps")
             
         return plan
@@ -412,7 +441,8 @@ Provide a concise analysis that will help in creating an implementation plan.'''
     async def refine_plan(
         self,
         plan: Plan,
-        feedback: str
+        feedback: str,
+        verbose: Optional[bool] = None,
     ) -> Plan:
         """
         Refine an existing plan based on feedback.
@@ -420,6 +450,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         Args:
             plan: Original plan to refine
             feedback: User feedback for refinement
+            verbose: Optional per-call verbosity override
             
         Returns:
             Refined Plan instance
@@ -432,11 +463,11 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             feedback=feedback
         )
         
-        if self.verbose >= 2:
+        if self._effective_verbose(verbose) >= 2:
             logger.info(f"Refining plan based on feedback: {feedback[:100]}...")
             
         # Get LLM response
-        response = await llm.get_response_async(prompt)
+        response = await llm.get_response_async(prompt, **self._llm_request_options(verbose=verbose))
         
         # Parse response into Plan
         refined = self._parse_plan_response(response)
@@ -444,7 +475,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         # Preserve original ID
         refined.id = plan.id
         
-        if self.verbose >= 1:
+        if self._effective_verbose(verbose) >= 1:
             logger.info(f"Refined plan '{refined.name}' with {len(refined.steps)} steps")
             
         return refined
@@ -452,7 +483,8 @@ Provide a concise analysis that will help in creating an implementation plan.'''
     def refine_plan_sync(
         self,
         plan: Plan,
-        feedback: str
+        feedback: str,
+        verbose: Optional[bool] = None,
     ) -> Plan:
         """
         Synchronous version of refine_plan.
@@ -460,6 +492,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         Args:
             plan: Original plan to refine
             feedback: User feedback for refinement
+            verbose: Optional per-call verbosity override
             
         Returns:
             Refined Plan instance
@@ -472,11 +505,11 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             feedback=feedback
         )
         
-        if self.verbose >= 2:
+        if self._effective_verbose(verbose) >= 2:
             logger.info(f"Refining plan based on feedback: {feedback[:100]}...")
             
         # Get LLM response
-        response = llm.get_response(prompt)
+        response = llm.get_response(prompt, **self._llm_request_options(verbose=verbose))
         
         # Parse response into Plan
         refined = self._parse_plan_response(response)
@@ -484,20 +517,22 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         # Preserve original ID
         refined.id = plan.id
         
-        if self.verbose >= 1:
+        if self._effective_verbose(verbose) >= 1:
             logger.info(f"Refined plan '{refined.name}' with {len(refined.steps)} steps")
             
         return refined
     
     async def analyze_context(
         self,
-        context: str
+        context: str,
+        verbose: Optional[bool] = None,
     ) -> str:
         """
         Analyze context and provide insights for planning.
         
         Args:
             context: Context to analyze (e.g., codebase summary)
+            verbose: Optional per-call verbosity override
             
         Returns:
             Analysis string
@@ -506,22 +541,24 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         
         prompt = self.ANALYSIS_PROMPT.format(context=context)
         
-        if self.verbose >= 2:
+        if self._effective_verbose(verbose) >= 2:
             logger.info("Analyzing context...")
             
-        response = await llm.get_response_async(prompt)
+        response = await llm.get_response_async(prompt, **self._llm_request_options(verbose=verbose))
         
         return response
     
     def analyze_context_sync(
         self,
-        context: str
+        context: str,
+        verbose: Optional[bool] = None,
     ) -> str:
         """
         Synchronous version of analyze_context.
         
         Args:
             context: Context to analyze
+            verbose: Optional per-call verbosity override
             
         Returns:
             Analysis string
@@ -530,10 +567,10 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         
         prompt = self.ANALYSIS_PROMPT.format(context=context)
         
-        if self.verbose >= 2:
+        if self._effective_verbose(verbose) >= 2:
             logger.info("Analyzing context...")
             
-        response = llm.get_response(prompt)
+        response = llm.get_response(prompt, **self._llm_request_options(verbose=verbose))
         
         return response
     
@@ -550,3 +587,20 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if not self.read_only:
             return True
         return tool_name in self.allowed_tools
+
+
+def _accepts_verbose(fn) -> bool:
+    """Return True if *fn* accepts a ``verbose`` keyword argument."""
+    if getattr(fn, "__func__", None) in (
+        PlanningAgent.create_plan,
+        PlanningAgent.create_plan_sync,
+    ):
+        return True
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == "verbose" or p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
