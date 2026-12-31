@@ -27,6 +27,7 @@ def _isolated(monkeypatch, tmp_path):
             monkeypatch.delenv(name)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
     monkeypatch.setenv("OPENAI_MAX_RETRIES", "0")
+    monkeypatch.delenv("PRAISONAI_NATIVE", raising=False)  # the default, whatever the run was started with
     monkeypatch.setattr(openai_client, "_global_client", None)
     monkeypatch.setattr(_fast_client, "_transport", FastTransport())
 
