@@ -675,10 +675,12 @@ from praisonaiagents.hooks import add_hook, before_tool, after_tool
 @before_tool
 def validate_args(event):
     print(f"Calling: {event.tool_name}")
+    return event
 
 @after_tool
 def log_result(event):
     print(f"Result: {event.result}")
+    return event
 
 # Or functional style
 hook_id = add_hook("before_tool", my_handler)
