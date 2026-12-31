@@ -18,21 +18,21 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 719 |
-| ✅ Agent | 22 | 67 | 21186 |
+| ✅ Agent | 22 | 67 | 21199 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3571 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
 | ✅ Approval | 1 | 10 | 5468 |
 | ✅ Audio | 2 | 12 | 1076 |
 | ✅ Auto Generation | 5 | 12 | 4148 |
-| ✅ Autonomy | 3 | 7 | 3174 |
+| ✅ Autonomy | 3 | 7 | 3176 |
 | ✅ Bots | 7 | 42 | 17968 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39891 |
+| ✅ CLI | 5 | 128 | 39917 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4752 |
 | ✅ Conditions | 1 | 3 | 1651 |
-| ✅ Configuration | 3 | 8 | 3453 |
+| ✅ Configuration | 3 | 8 | 3461 |
 | ✅ Context Management | 16 | 37 | 13206 |
 | ✅ Deep Research | 8 | 2 | 614 |
 | ✅ Display | 6 | 3 | 631 |
@@ -44,19 +44,19 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Files | 2 | 7 | 2936 |
 | ✅ Flow | 1 | 3 | 815 |
 | ✅ Gateway | 7 | 118 | 45562 |
-| ✅ Guardrails | 5 | 5 | 2805 |
+| ✅ Guardrails | 5 | 5 | 2807 |
 | ✅ Handoffs | 11 | 6 | 2724 |
 | ✅ Hooks | 2 | 9 | 5557 |
-| ✅ Image | 1 | 12 | 1935 |
+| ✅ Image | 1 | 12 | 1934 |
 | ✅ Knowledge | 4 | 17 | 5388 |
-| ✅ LLM | 3 | 19 | 7457 |
-| ✅ Loops | 4 | 5 | 1699 |
-| ✅ MCP | 1 | 72 | 19470 |
+| ✅ LLM | 3 | 19 | 7459 |
+| ✅ Loops | 4 | 5 | 1703 |
+| ✅ MCP | 1 | 72 | 19550 |
 | ✅ Memory | 6 | 18 | 6828 |
 | ✅ OCR | 2 | 1 | 255 |
 | ✅ Observability | 2 | 24 | 2980 |
 | ✅ Optimizer | 1 | 2 | 821 |
-| ✅ Output | 3 | 6 | 1666 |
+| ✅ Output | 3 | 6 | 1706 |
 | ✅ Parallel Execution | 3 | 2 | 547 |
 | ✅ Planning | 6 | 7 | 2079 |
 | ✅ Plugins | 8 | 10 | 5759 |
@@ -70,7 +70,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Routing | 1 | 2 | 434 |
 | ✅ Sandbox | 5 | 7 | 4001 |
 | ✅ Security | 1 | 3 | 3434 |
-| ✅ Sessions | 4 | 20 | 8861 |
+| ✅ Sessions | 4 | 20 | 8889 |
 | ✅ Skills | 6 | 15 | 5977 |
 | ✅ Tasks | 2 | 10 | 3360 |
 | ✅ Telemetry | 1 | 2 | 644 |
