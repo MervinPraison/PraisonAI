@@ -26,14 +26,45 @@ logger = logging.getLogger(__name__)
 
 GB = 1024 ** 3
 
+# GGUF / Ollama quantization methods supported by Unsloth's exporter. Validated up
+# front so a typo (e.g. "q4km") fails fast with a clear message instead of after a
+# long training run when the export step finally rejects it.
+#
+# A literal, not an import: this validates a config long before the ML stack loads,
+# and importing unsloth here would pull torch into `praisonai-train llm --dry-run`.
+# A test asserts the two agree.
+ALLOWED_QUANTS = frozenset({
+    "bf16", "f16", "f32", "fast_quantized", "not_quantized", "q2_k",
+    "q2_k_l", "q3_k_l", "q3_k_m", "q3_k_s", "q3_k_xs", "q4_0",
+    "q4_1", "q4_k", "q4_k_m", "q4_k_s", "q5_0", "q5_1",
+    "q5_k", "q5_k_m", "q5_k_s", "q6_k", "q8_0", "quantized",
+})
+
+# Importance-matrix quants. unsloth resolves the matrix itself,
+# downloading it from unsloth/<base>-GGUF when none is supplied.
+IMATRIX_QUANTS = frozenset({
+    "iq1_m", "iq1_s", "iq2_m", "iq2_s", "iq2_xs", "iq2_xxs",
+    "iq3_m", "iq3_s", "iq3_xxs", "iq4_nl", "iq4_xs",
+})
+
+VALID_QUANTIZATION_METHODS = ALLOWED_QUANTS | IMATRIX_QUANTS
+
+# Unsloth shorthand aliases -> canonical llama.cpp / Ollama GGUF quant types.
+GGUF_QUANT_ALIASES = {
+    "not_quantized": "f16",
+    "fast_quantized": "q8_0",
+    "quantized": "q4_k_m",
+}
+
 # Size of a GGUF relative to the 16-bit weights, per quantization type
 # (bits per weight / 16, rounded up a little for the non-quantized tensors).
 _QUANT_RATIO = {
-    "f32": 2.0, "f16": 1.0, "bf16": 1.0, "fast_quantized": 0.31,
-    "q8_0": 0.54, "q6_k": 0.42, "q5_k_m": 0.36, "q5_k_s": 0.35, "q5_0": 0.35,
-    "q5_1": 0.38, "q4_k_m": 0.31, "q4_k_s": 0.29, "q4_0": 0.29, "q4_1": 0.32,
-    "q3_k_l": 0.27, "q3_k_m": 0.25, "q3_k_s": 0.22, "q2_k": 0.20,
-    "iq4_xs": 0.27, "iq4_nl": 0.29, "iq3_xxs": 0.20, "iq2_xxs": 0.14,
+    "f32": 2.0, "f16": 1.0, "bf16": 1.0,
+    "q8_0": 0.54, "q6_k": 0.42, "q5_k": 0.36, "q5_k_m": 0.36, "q5_k_s": 0.35, "q5_0": 0.35,
+    "q5_1": 0.38, "q4_k": 0.31, "q4_k_m": 0.31, "q4_k_s": 0.29, "q4_0": 0.29, "q4_1": 0.32,
+    "q3_k_l": 0.27, "q3_k_m": 0.25, "q3_k_s": 0.22, "q3_k_xs": 0.21, "q2_k_l": 0.23, "q2_k": 0.20,
+    "iq4_xs": 0.27, "iq4_nl": 0.29, "iq3_m": 0.23, "iq3_s": 0.22, "iq3_xxs": 0.20,
+    "iq2_m": 0.18, "iq2_s": 0.16, "iq2_xs": 0.15, "iq2_xxs": 0.14, "iq1_m": 0.12, "iq1_s": 0.11,
 }
 # Unsloth writes a BF16 GGUF first; GGUF metadata + untied embeddings make it a
 # little larger than the safetensors (measured ~1.07x on Qwen4-35B-A3B).
@@ -46,14 +77,54 @@ ROUTES = ("unsloth", "direct")
 LORA_GGUF_OUTTYPES = ("f32", "f16", "bf16", "q8_0", "auto")
 
 
+def normalize_quantization_method(
+    quant,
+    default: Optional[str] = None,
+    *,
+    resolve_alias: bool = False,
+) -> Optional[str]:
+    """Validate and normalize a GGUF ``quantization_method``.
+
+    Accepts case/whitespace variations and the legacy single-element list form
+    ``["q4_k_m"]``. ``None`` returns ``default`` (or ``None`` when unset). With
+    ``resolve_alias=True``, Unsloth's shorthand aliases resolve to their
+    canonical llama.cpp / Ollama types (``f16``/``q8_0``/``q4_k_m``).
+    """
+    raw = quant
+    if isinstance(quant, (list, tuple)) and len(quant) == 1:
+        quant = quant[0]
+    if quant is None:
+        if default is None:
+            return None
+        quant = default
+    if not isinstance(quant, str):
+        raise ValueError(
+            f"quantization_method '{raw}' is not valid. Choose one of: "
+            f"{', '.join(sorted(VALID_QUANTIZATION_METHODS))}."
+        )
+    norm = quant.strip().lower()
+    if norm not in VALID_QUANTIZATION_METHODS:
+        raise ValueError(
+            f"quantization_method '{raw}' is not valid. Choose one of: "
+            f"{', '.join(sorted(VALID_QUANTIZATION_METHODS))}."
+        )
+    return GGUF_QUANT_ALIASES.get(norm, norm) if resolve_alias else norm
+
+
 def lora_gguf_outtype(quant, route=None) -> str:
     """Outtype for ``gguf_lora: true`` (unset = f16). unsloth swaps any other
     type for f16 with only a warning; here it is refused."""
+    raw = quant
     if isinstance(quant, (list, tuple)) and len(quant) == 1:
         quant = quant[0]
-    out = str(quant or "f16").lower()
+    if quant is None:
+        out = "f16"
+    elif isinstance(quant, str):
+        out = quant.strip().lower()
+    else:
+        out = ""
     if out not in LORA_GGUF_OUTTYPES:
-        raise ValueError(f"quantization_method '{quant}' is not a LoRA GGUF type. With gguf_lora: "
+        raise ValueError(f"quantization_method '{raw}' is not a LoRA GGUF type. With gguf_lora: "
                          f"true choose one of: {', '.join(LORA_GGUF_OUTTYPES)} (default f16).")
     if str(route or "").strip().lower() == "direct":
         raise ValueError("gguf_route: direct converts a merged model; gguf_lora: true exports "
@@ -62,9 +133,14 @@ def lora_gguf_outtype(quant, route=None) -> str:
 _UNLIMITED = 1 << 60  # cgroup v1 reports "no limit" as ~2^63
 
 
+def _canonical_quant(quant: Optional[str], default: str = "q8_0") -> str:
+    q = str(quant or default).strip().lower()
+    return GGUF_QUANT_ALIASES.get(q, q)
+
+
 def quant_ratio(quant: Optional[str]) -> float:
     """GGUF size / 16-bit size for ``quant`` (unknown types count as q8_0)."""
-    return _QUANT_RATIO.get(str(quant or "q8_0").lower(), _QUANT_RATIO["q8_0"])
+    return _QUANT_RATIO.get(_canonical_quant(quant, "q8_0"), _QUANT_RATIO["q8_0"])
 
 
 # --------------------------------------------------------------------------- size
@@ -156,7 +232,7 @@ class DiskPlan:
 def disk_plan(model_bytes: int, quant: Optional[str], route: str,
               intermediate: str = "q8_0") -> DiskPlan:
     """Peak bytes an export writes before anything is cleaned up."""
-    quant = str(quant or "q8_0").lower()
+    quant = _canonical_quant(quant, "q8_0")
     steps = {"16-bit merge": model_bytes}
     if route == "unsloth":
         steps["BF16 GGUF (intermediate)"] = int(model_bytes * _BF16_GGUF_RATIO)
@@ -166,8 +242,9 @@ def disk_plan(model_bytes: int, quant: Optional[str], route: str,
         if quant in CONVERT_OUTTYPES:
             steps[f"{quant} GGUF"] = int(model_bytes * quant_ratio(quant))
         else:
-            steps[f"{intermediate} GGUF (intermediate)"] = int(
-                model_bytes * quant_ratio(intermediate))
+            inter = _canonical_quant(intermediate, "q8_0")
+            steps[f"{inter} GGUF (intermediate)"] = int(
+                model_bytes * quant_ratio(inter))
             steps[f"{quant} GGUF"] = int(model_bytes * quant_ratio(quant))
     return DiskPlan(route, steps)
 

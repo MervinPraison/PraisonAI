@@ -51,10 +51,8 @@ def _template_and_parameters(model_name):
     return template, parameters.strip().splitlines()
 
 
-def test_fallback_qwen_and_llava_write_the_same_template_with_their_own_stops():
+def test_fallback_qwen_template_and_stops():
     qwen, qwen_parameters = _template_and_parameters("unsloth/Qwen2.5-7B")
-    llava, llava_parameters = _template_and_parameters("llava-hf/llava-1.5-7b-hf")
-    assert qwen == llava
     lines = qwen.splitlines()
     assert len(lines) == 47
     assert lines[:3] == [
@@ -66,5 +64,34 @@ def test_fallback_qwen_and_llava_write_the_same_template_with_their_own_stops():
         "SYSTEM You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
         "PARAMETER num_ctx 32768", "PARAMETER stop <|im_end|>",
         "PARAMETER stop <|im_start|>", "PARAMETER stop <|endoftext|>"]
+
+
+def test_fallback_llava_uses_llava_template_not_qwen_chatml():
+    llava, llava_parameters = _template_and_parameters("llava-hf/llava-1.5-7b-hf")
+    assert "USER: {{ .Content }}" in llava
+    assert "ASSISTANT: {{ .Content }}" in llava
+    assert "USER: {{ .Prompt }}" in llava
+    assert "ASSISTANT: {{ .Response }}" in llava
+    assert "</s>" in llava
+    assert "{{- if .System }}" in llava
+    assert "<|im_start|>" not in llava
+    assert "<|im_end|>" not in llava
+    assert "<|fim_prefix|>" not in llava
+    assert "<tool_call>" not in llava
+    # Dedented cleanly to column 0.
+    assert not any(line.startswith("    ") for line in llava.splitlines())
     assert llava_parameters == [
         "PARAMETER stop </s>", "PARAMETER stop USER:", "PARAMETER stop ASSISTANT:"]
+
+
+def test_fallback_chatml_llava_variant_gets_chatml():
+    tok = types.SimpleNamespace(
+        chat_template="{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+    )
+    content = _tm("llava-hf/llava-onevision-qwen2-7b-ov-hf", tok).prepare_modelfile_content()
+    head, template, parameters = content.split('"""')
+    assert head == "FROM out_model\nTEMPLATE "
+    assert "<|im_start|>user" in template and "<|im_start|>assistant" in template
+    assert "USER:" not in template
+    assert "SYSTEM You are Qwen" not in parameters
+    assert "PARAMETER stop <|im_end|>" in parameters

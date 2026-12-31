@@ -332,9 +332,19 @@ def build_convert_cmd(python: str, script: str, model_dir, outfile, outtype: str
             "--outtype", str(outtype)]
 
 
-def build_quantize_cmd(binary: str, src, dst, quant: str) -> List[str]:
+def build_quantize_cmd(
+    binary: str,
+    src,
+    dst,
+    quant: str,
+    imatrix_file: Optional[str] = None,
+) -> List[str]:
+    cmd = [str(binary)]
+    if imatrix_file:
+        cmd += ["--imatrix", str(imatrix_file)]
     # Requantizing a q8_0 file needs --allow-requantize; harmless from f16/bf16.
-    return [str(binary), "--allow-requantize", str(src), str(dst), str(quant).upper()]
+    cmd += ["--allow-requantize", str(src), str(dst), str(quant).upper()]
+    return cmd
 
 
 def _run_step(cmd: List[str], what: str, run) -> None:
@@ -353,6 +363,7 @@ def export_gguf_direct(
     python: Optional[str] = None,
     convert_script: Optional[str] = None,
     quantize_bin: Optional[str] = None,
+    imatrix_file: Optional[str] = None,
     run=subprocess.run,
 ) -> Path:
     """Convert a merged 16-bit HF folder to ``<out_dir>/<name>.<QUANT>.gguf``.
@@ -363,8 +374,9 @@ def export_gguf_direct(
     """
     import sys
 
-    quant = str(quant or "q8_0").lower()
-    from ._export_preflight import CONVERT_OUTTYPES
+    from ._export_preflight import CONVERT_OUTTYPES, normalize_quantization_method
+
+    quant = normalize_quantization_method(quant, default="q8_0", resolve_alias=True)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     stem = name or Path(str(merged_dir)).name or "model"
@@ -378,7 +390,7 @@ def export_gguf_direct(
             _run_step(build_convert_cmd(py, script, merged_dir, staged_final, quant),
                       "convert_hf_to_gguf.py", run)
         else:
-            inter_type = str(intermediate or "q8_0").lower()
+            inter_type = str(intermediate or "q8_0").strip().lower()
             if inter_type not in CONVERT_OUTTYPES:
                 raise ValueError(f"gguf_intermediate '{intermediate}' must be one of "
                                  f"{', '.join(sorted(CONVERT_OUTTYPES))}.")
@@ -386,7 +398,8 @@ def export_gguf_direct(
             inter = staging / f"{stem}.{inter_type.upper()}.intermediate.gguf"
             _run_step(build_convert_cmd(py, script, merged_dir, inter, inter_type),
                       "convert_hf_to_gguf.py", run)
-            _run_step(build_quantize_cmd(quantizer, inter, staged_final, quant),
+            _run_step(build_quantize_cmd(quantizer, inter, staged_final, quant,
+                                         imatrix_file=imatrix_file),
                       "llama-quantize", run)
         staged_final.replace(final)
     return final
