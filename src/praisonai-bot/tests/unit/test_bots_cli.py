@@ -17,6 +17,7 @@ def _isolated_env(tmp_path, monkeypatch):
     work = tmp_path / "work"
     home.mkdir()
     work.mkdir()
+    (work / ".env").write_text("", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("PRAISONAI_HOME", str(home / ".praisonai"))
@@ -562,6 +563,7 @@ class TestAgentFile:
         from praisonai_bot.cli.features.bots_cli import BotCapabilities
 
         monkeypatch.setenv("BOT_MODEL", "m3")
+        monkeypatch.delenv("UNSET_WORD", raising=False)
         monkeypatch.setitem(sys.modules, "praisonai_code", None)
         with patch("praisonaiagents.Agent") as agent_class:
             path = self._write(tmp_path, {"model": "${BOT_MODEL}", "instructions": "Say ${UNSET_WORD}"})
