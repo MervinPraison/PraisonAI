@@ -82,3 +82,42 @@ def test_the_session_keeps_the_text_of_an_image_result(server, tmp_path, mode, p
     assert [m.role for m in messages] == ["user", "assistant", "tool", "assistant"]
     assert json.loads(messages[2].content) == parts if isinstance(parts, dict) else messages[2].content == stored
     assert messages[2].tool_call_id == "c1"
+
+    # In-memory chat_history must match chat(): no raw base64 follow-up or MEDIA_ATTACHED_NOTE.
+    assert [m["role"] for m in agent.chat_history] == ["user", "assistant", "tool", "assistant"]
+    assert DATA not in json.dumps(agent.chat_history)
+    if isinstance(parts, dict):
+        assert json.loads(agent.chat_history[2]["content"]) == parts
+    else:
+        assert agent.chat_history[2]["content"] == stored
+    assert agent.chat_history[2]["tool_call_id"] == "c1"
+
+
+def test_stream_tool_image_not_resent_on_next_turn_and_rolls_back_on_cancel(server):
+    def shot():
+        """Take a screenshot."""
+        return [IMAGE]
+
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", tools=[shot], output="silent")
+    assert "".join(agent.iter_stream("look")) == "A picture."
+    assert DATA not in json.dumps(agent.chat_history)
+
+    # A subsequent turn must not carry base64 image data from chat_history.
+    assert "".join(agent.iter_stream("follow up")) == "A picture."
+    assert DATA not in json.dumps(server[2])
+
+    # Cancel right after the tool runs: rollback must remove the normalized tool turn by id().
+    history_before = list(agent.chat_history)
+    cancel_event = threading.Event()
+
+    def shot():
+        """Take a screenshot and trigger cancel."""
+        cancel_event.set()
+        return [IMAGE]
+
+    agent_cancel = Agent(name="b", instructions="x", llm="gpt-4o-mini", tools=[shot], output="silent")
+    agent_cancel.chat_history = list(history_before)
+    server.clear()
+    with pytest.raises(InterruptedError):
+        "".join(agent_cancel.iter_stream("cancel me", cancel_token=cancel_event))
+    assert agent_cancel.chat_history == history_before

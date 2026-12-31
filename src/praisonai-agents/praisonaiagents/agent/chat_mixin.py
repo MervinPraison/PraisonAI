@@ -8873,10 +8873,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _yielded_text = True
                         yield response_text
                     if tool_calls_data:
-                        # Mark where the tool turns begin so the follow-up can
-                        # append exactly the assistant tool-call and tool-result
-                        # messages onto the original request context below.
-                        tool_turn_start = len(_own_messages)
+                        # Track the raw wire messages sent to the model across tool
+                        # rounds separately from `_own_messages` / `chat_history`, so
+                        # multimodal follow-ups reach the model on the wire without
+                        # storing base64 blobs or un-normalized notes in chat_history.
+                        _stream_tool_messages = []
                         # Run tool rounds until the model answers without calling a
                         # tool, bounded by the same step budget as chat() (Issue #6748).
                         _max_tool_rounds = self._resolve_max_steps()
@@ -8890,13 +8891,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # Stored once the round is complete: a tool may run another turn of this
                             # agent, and a call without its reply is not a valid history.
                             _round_messages = []
-                            _add_to_round = _round_messages.append
+                            _round_wire_messages = []
+
+                            def _add_to_round(msg, wire_msg=None):
+                                _round_messages.append(msg)
+                                _round_wire_messages.append(msg if wire_msg is None else wire_msg)
 
                             def _store_round(held):
                                 for _m, _note in held:
                                     if _put_deferred_result(_round_messages, _m, _note) and not self._is_ephemeral():
                                         self._store_deferred_result(_m, _note)  # the session has the note
                                 _own_messages.extend(_round_messages)
+                                _stream_tool_messages.extend(_round_wire_messages)
                                 self._append_to_chat_history(*_round_messages)
                             # Drop any partial record for this turn before writing
                             # the authoritative tool-call assistant turn below so the
@@ -9043,9 +9049,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         )
                                         if _pair:
                                             _tool_msg, _followup_msg = _pair
-                                            _add_to_round(_tool_msg)
+                                            _hist_tool_msg = self._normalize_tool_turn(_tool_msg)
+                                            _add_to_round(_hist_tool_msg, wire_msg=_tool_msg)
                                             # The session keeps the reply's text, not the media, as chat() does.
-                                            tool_content = self._normalize_tool_turn(_tool_msg)["content"]
+                                            tool_content = _hist_tool_msg["content"]
                                             if _followup_msg:
                                                 _deferred_media_followups.append(_followup_msg)
                                         else:
@@ -9085,9 +9092,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 _add_to_round(_limit_msg)
                                 self._persist_message("tool", _limit_msg["content"], tool_call_id=tool_call['id'])
 
-                            # Flush deferred media follow-ups after all tool replies.
-                            for _m in _deferred_media_followups:
-                                _add_to_round(_m)
+                            # Flush deferred media follow-ups to wire messages only
+                            # (not chat_history) after all tool replies.
+                            _round_wire_messages.extend(_deferred_media_followups)
 
                             _deferred.release(_store_round)
                             _round_open = False
@@ -9114,11 +9121,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             followup_args = dict(completion_args)
                             release_tool_choice(followup_args)
                             followup_args['messages'] = (
-                                list(messages) + _own_messages[tool_turn_start:]
+                                list(messages) + _stream_tool_messages
                             )
                             _notes = inject_steering(followup_args['messages'], _steering_drain)
                             self._record_steering(_notes)
                             _own_messages.extend(_notes)
+                            _stream_tool_messages.extend(_notes)
                             followup_args['stream'] = True
                             # A tool follow-up is another streamed request, so
                             # it goes through the same BEFORE_LLM gate: a deny
