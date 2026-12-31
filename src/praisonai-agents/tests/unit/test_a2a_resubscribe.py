@@ -55,3 +55,19 @@ def test_an_unknown_and_an_ended_task_are_errors(server, method):
     with serve(ui) as client:
         assert rpc(client, method, {"id": "nope"}).json()["error"]["code"] == -32001
         assert rpc(client, method, {"id": task.id}).json()["error"]["code"] == -32004
+
+
+@pytest.mark.parametrize("encoder", [None, A2AWireEncoder(1)])
+def test_subscribe_task_evicted_before_first_lookup_ends_cleanly(server, encoder):
+    ui = A2A(agent=make())
+
+    async def run():
+        return [e async for e in subscribe_task("evicted-task", ui.task_store, encoder)]
+
+    loop = asyncio.new_event_loop()
+    try:
+        events = loop.run_until_complete(run())
+    finally:
+        loop.close()
+    expected = [d] if (d := (encoder or __import__("praisonaiagents.ui.a2a.streaming", fromlist=["A2AEventEncoder"]).A2AEventEncoder()).encode_done()) else []
+    assert events == expected

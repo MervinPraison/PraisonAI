@@ -1877,6 +1877,38 @@ class ToolExecutionMixin:
             return False
         return True
 
+    class _HostSyncedMetadata(dict):
+        """Per-call metadata dict that propagates rebinds of host-shared keys."""
+
+        __slots__ = ("_host", "_shared_keys")
+
+        def __init__(self, host: Dict[str, Any], extras: Dict[str, Any]):
+            super().__init__(host)
+            super().update(extras)
+            self._host = host
+            self._shared_keys = frozenset(k for k in host if k not in extras)
+
+        def __setitem__(self, key: str, value: Any) -> None:
+            super().__setitem__(key, value)
+            if key in self._shared_keys:
+                self._host[key] = value
+
+        def update(self, *args: Any, **kwargs: Any) -> None:
+            other = dict(*args, **kwargs)
+            super().update(other)
+            for key, value in other.items():
+                if key in self._shared_keys:
+                    self._host[key] = value
+
+        def __ior__(self, other: Any):
+            self.update(other)
+            return self
+
+        def setdefault(self, key: str, default: Any = None) -> Any:
+            if key not in self:
+                self[key] = default
+            return self[key]
+
     def _build_agent_state(self, retry_key=None):
         """Construct the AgentState injected into tools for the current call.
 
@@ -1910,6 +1942,12 @@ class ToolExecutionMixin:
             resolved_session_id = conversation_id or owner_session_id or own_session_id
         else:
             resolved_session_id = own_session_id or owner_session_id or conversation_id or 'default'
+        host = get_host_metadata()
+        extras = {
+            'agent_name': self.name,
+            'idempotency_key': idempotency_key or retry_key or uuid4().hex,
+        }
+        metadata = self._HostSyncedMetadata(host, extras) if host else extras
         return AgentState(
             agent_id=self.name,
             run_id=run_id or getattr(self, '_current_run_id', 'unknown'),
@@ -1919,8 +1957,7 @@ class ToolExecutionMixin:
             previous_tool_results=list(_turn_results(self) or ()),
             memory=getattr(self, '_memory_instance', None),
             learn_manager=getattr(getattr(self, '_memory_instance', None), 'learn', None),
-            metadata={**get_host_metadata(), 'agent_name': self.name,
-                      'idempotency_key': idempotency_key or retry_key or uuid4().hex},
+            metadata=metadata,
             cancel_event=self._current_cancel_event(),
             artifact_store=getattr(self, '_artifact_store', None),
         )

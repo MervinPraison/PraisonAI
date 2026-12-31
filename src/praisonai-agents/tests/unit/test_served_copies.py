@@ -93,3 +93,31 @@ def test_an_allowed_page_may_read_a_refusal_and_preflight_a2a():
     served = client.post("/a2a", headers={**origin, "authorization": "Bearer secret"},
                          json={"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"id": "none"}})
     assert served.headers["access-control-allow-origin"] == "https://app.example"
+
+
+def test_copy_warns_on_closure_chat_override_and_rebinds_bound_method(caplog):
+    import logging
+    import types
+
+    # 1. Plain function / closure override warns via module logger
+    agent = Agent(name="warn-agent", instructions="i")
+    agent.chat = lambda prompt, **kw: f"closed:{prompt}"
+    with caplog.at_level(logging.WARNING, logger="praisonaiagents.ui._conversations"):
+        copy = _copy(agent)
+    assert copy.chat("hi") == "closed:hi"
+    assert "warn-agent" in caplog.text and "chat" in caplog.text
+
+    # 2. Bound method on agent is rebound to the copy so self is the per-conversation copy
+    caplog.clear()
+    agent2 = Agent(name="rebind-agent", instructions="i")
+
+    def custom_chat(self, prompt, **kw):
+        return self
+
+    agent2.chat = types.MethodType(custom_chat, agent2)
+    with caplog.at_level(logging.WARNING, logger="praisonaiagents.ui._conversations"):
+        copy2 = _copy(agent2)
+    assert isinstance(copy2.chat, types.MethodType)
+    assert copy2.chat.__self__ is copy2
+    assert copy2.chat("hi") is copy2
+    assert caplog.text == ""
