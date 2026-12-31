@@ -1510,6 +1510,7 @@ class Handoff:
         
         try:
             if semaphore is not None:
+                self._refuse_waiting_target(source_agent)  # not after a wait for its own slot
                 async with semaphore:
                     result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             else:

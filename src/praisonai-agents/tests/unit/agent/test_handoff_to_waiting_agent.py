@@ -138,7 +138,7 @@ def test_handoff_back_is_refused_at_once(model_server, route, entry):
     assert any("alpha is waiting for this handoff" in text for text in _tool_messages(server))
 
 
-def test_direct_async_handoff_back_is_refused():
+def test_direct_async_handoff_back_is_refused(model_server):
     front, alpha, beta = _agent("front"), _agent("alpha"), _agent("beta")
     raised = []
 

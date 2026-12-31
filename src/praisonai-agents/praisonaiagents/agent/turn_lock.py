@@ -301,7 +301,7 @@ def holding_turn(agent, timeout=None):
     """Hold ``agent``'s turn around steps of which a ``chat()`` is one, such as a swap
     of its history. Yields False, holding nothing, if ``timeout`` seconds pass first."""
     held = _held.get()
-    if held.get(id(agent)):
+    if held.get(id(agent)) or not hasattr(agent, "__dict__"):  # slotted: it can keep no lock
         yield True
         return
     lock = _thread_lock(agent)
@@ -325,7 +325,7 @@ def holding_turn(agent, timeout=None):
 async def holding_aturn(agent):
     """:func:`holding_turn` for steps of which an ``achat()`` is one."""
     held = _held.get()
-    if held.get(id(agent)):
+    if held.get(id(agent)) or not hasattr(agent, "__dict__"):
         yield
         return
     lock = _loop_lock(agent)

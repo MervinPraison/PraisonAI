@@ -265,7 +265,8 @@ class _LoopTurns:
     def __init__(self, agents):
         self.agents = list({id(a): a for a in agents
                             if getattr(a, "_owner_session_id", None) is not None}.values())
-        self._known = {id(a): {id(m) for m in a.chat_history} for a in self.agents}
+        # The enclosing branch's clone, when this loop runs inside one.
+        self._known = {id(a): {id(m) for m in _branch_agent(a).chat_history} for a in self.agents}
 
     def of_item(self) -> list:
         """The current item's new messages; call this before its private history is left."""
@@ -276,7 +277,7 @@ class _LoopTurns:
     def keep(items) -> None:
         for turns in items:
             for agent, messages in turns:
-                agent._append_to_chat_history(*messages)
+                _branch_agent(agent)._append_to_chat_history(*messages)
 
 
 def _enter_branch(shared_agents) -> "contextvars.Token":

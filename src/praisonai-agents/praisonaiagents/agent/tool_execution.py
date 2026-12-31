@@ -1268,8 +1268,9 @@ class ToolExecutionMixin:
             if isinstance(result, dict) and result.get("mime_type"):
                 from ..ui.protocols import is_a2ui_mime_type
                 if is_a2ui_mime_type(result["mime_type"]):  # a surface is of no use cut short
-                    tool_call["a2ui"] = {"mime_type": result["mime_type"],
-                                         "messages": result.get("messages", [])}
+                    tool_call["a2ui"] = {key: result[key] for key in ("surface_id", "surfaceId") if key in result}
+                    tool_call["a2ui"].update(mime_type=result["mime_type"],
+                                             messages=result.get("messages", []))
         return StreamEvent(
             type=event_type,
             tool_call=tool_call,

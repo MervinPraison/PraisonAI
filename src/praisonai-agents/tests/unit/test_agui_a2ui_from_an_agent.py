@@ -1,5 +1,5 @@
 """An AG-UI client gets the A2UI surface that a tool of a real agent sends (PY-B5)."""
-from praisonaiagents import Agent, tool
+from praisonaiagents import Agent
 from praisonaiagents.model_harness import ScriptedModel
 from praisonaiagents.ui.agui.streaming import EventBuffer, stream_event_to_agui_events
 from praisonaiagents.ui.protocols import A2UI_MIME_TYPE
@@ -7,7 +7,6 @@ from praisonaiagents.ui.protocols import A2UI_MIME_TYPE
 SURFACES = [{"createSurface": {"surfaceId": "main", "catalogId": "c" * 600}}]
 
 
-@tool
 def show() -> dict:
     """Show a surface."""
     return {"mime_type": A2UI_MIME_TYPE, "messages": SURFACES}

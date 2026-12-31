@@ -11,6 +11,11 @@ pytest.importorskip("aiohttp")
 ARGUMENTS = {"amount": 500, "to": "bob", "test_only": True}
 
 
+@pytest.fixture(autouse=True)
+def _no_allowlist(monkeypatch):
+    monkeypatch.delenv("WEBHOOK_APPROVERS", raising=False)
+
+
 class _Webhook(WebhookApproval):
     """Answers without a network, at once or when it is asked for the status."""
 

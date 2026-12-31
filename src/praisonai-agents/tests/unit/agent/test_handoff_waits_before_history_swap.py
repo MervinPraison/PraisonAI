@@ -10,6 +10,12 @@ from praisonaiagents.model_harness import ScriptedModel
 WAIT = 10
 
 
+@pytest.fixture(autouse=True)
+def _own_folders(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 def _busy_target():
     """A target whose chat() is inside a tool until ``release`` is set."""
     inside, release = threading.Event(), threading.Event()
@@ -45,3 +51,13 @@ def test_a_handoff_that_times_out_drops_nothing_of_a_running_chat():
     chat.join(WAIT)
     assert not chat.is_alive()
     assert "the question" in _contents(target) and "the reply" in _contents(target)
+
+
+def test_a_target_with_slots_needs_no_turn_lock():
+    from praisonaiagents.agent.turn_lock import holding_turn
+
+    class Slotted:
+        __slots__ = ()
+
+    with holding_turn(Slotted()) as held:
+        assert held

@@ -61,3 +61,21 @@ def test_an_agent_without_a_session_keeps_none(monkeypatch, tmp_path, parallel):
               variables={"items": ["one", "two"]}).start("go")
 
     assert agent.chat_history == [] and seen == [[], []]
+
+
+@pytest.mark.parametrize("inner_parallel", [False, True])
+def test_a_loop_inside_a_parallel_loop_keeps_each_turn_once(monkeypatch, tmp_path, inner_parallel):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    seen = []
+    agent = Session(session_id="s-nested").Agent(name="A", role="r", llm="gpt-4o-mini")
+    monkeypatch.setattr(Agent, "chat", _scripted(agent, seen))
+    inner = loop(agent, over="parts", parallel=inner_parallel, var_name="part")
+
+    AgentFlow(steps=[loop(inner, over="items", parallel=True)],
+              variables={"items": ["one", "two"], "parts": ["x", "y"]}).start("go {{item}}")
+
+    asked = _asked(agent)
+    assert len(asked) == 4 and len({id(m) for m in agent.chat_history}) == len(agent.chat_history)
+    # No inner item was sent a turn of the other outer item.
+    assert all(len(sent) == 0 for sent in seen)

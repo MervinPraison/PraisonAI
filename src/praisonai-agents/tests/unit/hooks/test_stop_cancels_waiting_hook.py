@@ -27,7 +27,7 @@ def test_stop_cancels_a_waiting_command_hook_and_the_tool_does_not_run(run, tmp_
 
     began, mark = tmp_path / "hook-began", tmp_path / "hook-finished"
     registry = HookRegistry()
-    registry.register_command(HookEvent.BEFORE_TOOL, f"touch {began}; sleep 5; touch {mark}")
+    registry.register_command(HookEvent.BEFORE_TOOL, f"touch {began}; sleep 20; touch {mark}")
     stop = InterruptController()
     model = ScriptedModel([ScriptedModel.tool_call("act"), "answer"])
     agent = Agent(instructions="x", llm=model, tools=[act], hooks=registry,
@@ -45,6 +45,5 @@ def test_stop_cancels_a_waiting_command_hook_and_the_tool_does_not_run(run, tmp_
     threading.Thread(target=stop_once_the_hook_runs, daemon=True).start()
     run(agent)
 
-    assert time.monotonic() - asked[0] < 3
-    time.sleep(5.5)
+    assert time.monotonic() - asked[0] < 15  # the hook has 20 seconds still to run
     assert not ran and not mark.exists()

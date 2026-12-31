@@ -1074,6 +1074,7 @@ class Knowledge:
                 tracker.save()
                 saved = time_module.monotonic()
             delete_first = False
+            removed = False  # whether earlier text is gone before the new text is in
             try:
                 # Old chunks that an earlier run could not delete: try them again,
                 # also when the file has not changed since.
@@ -1098,7 +1099,9 @@ class Knowledge:
                 delete_first = bool(old_ids) and getattr(self.memory, "merges_entries", False)
                 if delete_first:
                     stale = self._unshared_chunks(tracker, filepath, old_ids)
+                    had = len(old_ids)
                     old_ids = self._delete_stale_chunks(stale, filepath)
+                    removed = len(old_ids) < had
                     tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=old_ids)
 
                 # Index the file
@@ -1168,7 +1171,7 @@ class Knowledge:
                 result.errors.append(f"{filepath}: {str(e)}")
             except Exception as e:
                 lost = ("; its earlier text was already removed (this store merges entries), "
-                        "and the next run indexes it again") if delete_first else ""
+                        "and the next run indexes it again") if removed else ""
                 result.errors.append(f"{filepath}: {str(e)}{lost}")
             except BaseException:  # Ctrl+C
                 tracker.save()
