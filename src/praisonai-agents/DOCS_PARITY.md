@@ -70,7 +70,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Routing | 1 | 2 | 434 |
 | ✅ Sandbox | 5 | 7 | 4001 |
 | ✅ Security | 1 | 3 | 3434 |
-| ✅ Sessions | 4 | 20 | 8787 |
+| ✅ Sessions | 4 | 20 | 8861 |
 | ✅ Skills | 6 | 15 | 5977 |
 | ✅ Tasks | 2 | 10 | 3360 |
 | ✅ Telemetry | 1 | 2 | 644 |
