@@ -91,3 +91,36 @@ async def test_a_path_object_is_accepted(tmp_path):
 
     result = await _run(Path(_write(tmp_path, "a.py", "print('ok')")))
     assert result.status == SandboxStatus.COMPLETED, result.error
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("run.sh", True),
+        ("run.bash", True),
+        ("RUN.SH", True),
+        ("dir/script.BASH", True),
+        ("app.py", False),
+        ("script.sh.bak", False),
+        ("", False),
+    ],
+)
+def test_is_shell_script_helper(path, expected):
+    from pathlib import Path
+    from praisonai_sandbox._shell import is_shell_script
+
+    assert is_shell_script(path) is expected
+    if path:
+        assert is_shell_script(Path(path)) is expected
+
+
+def test_backends_share_is_shell_script_helper():
+    from pathlib import Path
+    import praisonai_sandbox
+
+    pkg_dir = Path(praisonai_sandbox.__file__).parent
+    for name in ("docker.py", "subprocess.py", "daytona.py", "e2b.py", "novita.py", "sandlock.py", "modal.py"):
+        text = (pkg_dir / name).read_text(encoding="utf-8")
+        assert '.endswith((".sh", ".bash"))' not in text, f"{name} duplicates shell extension check"
+        assert ".endswith(('.sh', '.bash'))" not in text, f"{name} duplicates shell extension check"
+        assert "is_shell_script" in text, f"{name} does not use shared is_shell_script helper"

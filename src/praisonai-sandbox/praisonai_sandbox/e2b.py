@@ -301,8 +301,10 @@ class E2BSandbox:
             with open(file_path, "r", encoding="utf-8") as f:
                 code = f.read()
             
+            from ._shell import is_shell_script
+
             # Everything that is not a shell file is run as Python
-            language = "bash" if file_path.endswith((".sh", ".bash")) else "python"
+            language = "bash" if is_shell_script(file_path) else "python"
             if not args:
                 return await self.execute(code, language=language, limits=limits, env=env)
             

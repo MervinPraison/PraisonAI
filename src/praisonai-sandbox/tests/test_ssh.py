@@ -371,6 +371,43 @@ async def test_lost_connection_without_a_limit_is_a_failure(local_ssh):
     assert (result.status, result.error) == (SandboxStatus.FAILED, "connection timed out")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "limits",
+    [ResourceLimits(timeout_seconds=30), ResourceLimits(timeout_seconds=0)],
+)
+async def test_lost_connection_with_a_limit_is_a_failure(local_ssh, limits):
+    local_ssh._connection = AsyncMock()
+    local_ssh._connection.run.side_effect = asyncio.TimeoutError("connection timed out")
+
+    res_cmd = await local_ssh.run_command("true", limits=limits)
+    assert (res_cmd.status, res_cmd.error) == (SandboxStatus.FAILED, "connection timed out")
+
+    res_file = await local_ssh.execute_file("/bin/true", limits=limits)
+    assert (res_file.status, res_file.error) == (SandboxStatus.FAILED, "connection timed out")
+
+    with patch.object(SSHSandbox, "write_file", AsyncMock(return_value=True)):
+        res_exec = await local_ssh.execute("print(1)", "python", limits=limits)
+    assert (res_exec.status, res_exec.error) == (SandboxStatus.FAILED, "connection timed out")
+
+
+@pytest.mark.asyncio
+async def test_wait_timeout_still_classified_as_command_timeout(local_ssh):
+    async def hang(_cmd):
+        await asyncio.sleep(5)
+
+    local_ssh._connection = SimpleNamespace(run=hang)
+    limits = ResourceLimits(timeout_seconds=0.1)
+
+    res_cmd = await local_ssh.run_command("sleep 5", limits=limits)
+    assert res_cmd.status == SandboxStatus.TIMEOUT
+    assert res_cmd.error == "Command timed out after 0.1s"
+
+    res_file = await local_ssh.execute_file("/bin/sleep", args=["5"], limits=limits)
+    assert res_file.status == SandboxStatus.TIMEOUT
+    assert res_file.error == "Command timed out after 0.1s"
+
+
 @needs_shell
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limits", LIMITS)

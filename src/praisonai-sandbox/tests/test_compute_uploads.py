@@ -11,6 +11,7 @@ pytest.importorskip("aiohttp")
 from aiohttp import web
 
 from praisonai_sandbox.compute import flyio as flyio_mod
+from praisonai_sandbox.compute._sync_base import limit_argv
 from praisonai_sandbox.compute.flyio import FlyioCompute
 from praisonai_sandbox.compute.modal_compute import ModalCompute
 
@@ -136,13 +137,16 @@ def test_flyio_refuses_a_file_that_would_take_too_long(tmp_path, monkeypatch, ca
     assert "at most 10 can be uploaded" in caplog.text
 
 
-@pytest.mark.parametrize("timeout, sent", [(30, 30), (1.2, 2), (900, 600), (None, 600)])
-def test_flyio_command_and_limit(timeout, sent, monkeypatch):
+@pytest.mark.parametrize(
+    "timeout, limit, sent",
+    [(30, 30, 40), (1.2, 2, 12), (900, 600, 600), (None, None, 600)],
+)
+def test_flyio_command_and_limit(timeout, limit, sent, monkeypatch):
     api = _FlyApi()
     result = _with_fly(
         api, monkeypatch, lambda compute: compute.execute("box", "echo out; exit 3", timeout=timeout))
     assert result == {"stdout": "out\n", "stderr": "", "exit_code": 3}
-    assert api.requests == [{"command": ["sh", "-c", "echo out; exit 3"], "timeout": sent}]
+    assert api.requests == [{"command": limit_argv("echo out; exit 3", limit), "timeout": sent}]
 
 
 def test_flyio_reports_a_command_that_a_signal_ended(monkeypatch):

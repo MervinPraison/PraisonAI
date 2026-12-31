@@ -7,7 +7,14 @@ sandbox execution. Supports auto-shutdown after idle timeout.
 Requires: ``pip install docker``
 """
 
-from ._sync_base import SyncComputeProvider, timed_out
+from ._sync_base import (
+    LIMIT_GRACE_S,
+    LIMIT_SCRIPT,
+    SyncComputeProvider,
+    is_timeout_exit,
+    limit_argv,
+    timed_out,
+)
 import asyncio
 import contextlib
 import json
@@ -41,15 +48,9 @@ _REGISTRY_DIR = os.path.join(
 )
 _REGISTRY_PATH = os.path.join(_REGISTRY_DIR, "registry.json")
 
-# Docker cannot limit or stop a command started with ``exec``, so the ``timeout``
-# program of the image does it. $1 is the limit in seconds, $2 the command. An
-# image without a usable ``timeout`` runs the command without it.
-_LIMIT_SCRIPT = (
-    'if timeout -k 1 1 true >/dev/null 2>&1; then exec timeout -k 5 "$1" sh -c "$2"; fi; '
-    'exec sh -c "$2"'
-)
-# How long to go on waiting after the limit, for ``timeout`` to end the command.
-_LIMIT_GRACE_S = 10
+# Kept as module globals so tests can tune the grace window via monkeypatch.
+_LIMIT_SCRIPT = LIMIT_SCRIPT
+_LIMIT_GRACE_S = LIMIT_GRACE_S
 
 # Age-based GC default: entries unused for this long are prunable.
 _DEFAULT_MAX_AGE_S = 14 * 24 * 3600
@@ -518,9 +519,7 @@ class DockerCompute(SyncComputeProvider):
         if not info:
             return {"stdout": "", "stderr": "Instance not found", "exit_code": -1}
 
-        argv = ["sh", "-c", command]
-        if timeout:
-            argv = ["sh", "-c", _LIMIT_SCRIPT, "sh", str(math.ceil(timeout)), command]
+        argv = limit_argv(command, math.ceil(timeout) if timeout else None)
         answer: Dict[str, Any] = {}
 
         def _run() -> None:
@@ -549,9 +548,7 @@ class DockerCompute(SyncComputeProvider):
         exit_code, output = answer["value"]
         stdout = output[0].decode(errors="replace") if output and output[0] else ""
         stderr = output[1].decode(errors="replace") if output and output[1] else ""
-        # 124 and 137 come from GNU timeout, 143 from the one in BusyBox. A command
-        # can end with these codes itself, so the time must have passed too.
-        if timeout and exit_code in (124, 137, 143) and time.monotonic() - started >= timeout:
+        if is_timeout_exit(exit_code, time.monotonic() - started, timeout):
             return timed_out(stdout, stderr)
         return {"stdout": stdout, "stderr": stderr, "exit_code": exit_code}
 

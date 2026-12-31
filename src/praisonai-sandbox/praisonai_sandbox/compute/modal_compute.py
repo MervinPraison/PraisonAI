@@ -8,7 +8,13 @@ Requires: ``pip install modal``
 Authentication: ``modal token set`` or ``MODAL_TOKEN_ID`` + ``MODAL_TOKEN_SECRET``
 """
 
-from ._sync_base import SyncComputeProvider, timed_out
+from ._sync_base import (
+    LIMIT_GRACE_S,
+    SyncComputeProvider,
+    is_timeout_exit,
+    limit_argv,
+    timed_out,
+)
 import logging
 import math
 import os
@@ -111,12 +117,13 @@ class ModalCompute(SyncComputeProvider):
         if apt_pkgs:
             image = image.apt_install(*apt_pkgs)
 
-        # Modal bills what is reserved, so ask only for what differs from the
-        # provider-agnostic defaults, as for the image above.
+        # Forward configured cpu/memory_mb whenever positive (including explicit
+        # ComputeConfig defaults like cpu=1, memory_mb=1024, which Modal would
+        # otherwise downgrade to its 0.125 CPU / 128 MiB defaults).
         resources: Dict[str, Any] = {}
-        if config.cpu != _CC.cpu:
+        if config.cpu:
             resources["cpu"] = float(config.cpu)
-        if config.memory_mb != _CC.memory_mb:
+        if config.memory_mb:
             resources["memory"] = int(config.memory_mb)
         if config.gpu:
             resources["gpu"] = config.gpu
@@ -200,16 +207,19 @@ class ModalCompute(SyncComputeProvider):
 
         sandbox = info["sandbox"]
         limit = math.ceil(timeout) if timeout else None  # Modal takes whole seconds
+        exec_timeout = limit + LIMIT_GRACE_S if limit else None
+        argv = limit_argv(command, limit)
         started = time.monotonic()
         try:
-            proc = sandbox.exec("sh", "-c", command, timeout=limit)
+            proc = sandbox.exec(*argv, timeout=exec_timeout)
             stdout = proc.stdout.read()
             stderr = proc.stderr.read()
             proc.wait()
             # At the limit Modal ends both streams and wait() gives -1, which no
-            # command can return. A kill on Modal's side can arrive first: 128 + signal.
+            # command can return. In-container ``timeout`` returns 124/137/143
+            # (and terminates grandchildren too); Modal's own kill can return 137/143.
             code = proc.returncode
-            if limit and (code == -1 or (code in (137, 143) and time.monotonic() - started >= limit)):
+            if limit and (code == -1 or is_timeout_exit(code, time.monotonic() - started, timeout)):
                 return timed_out(stdout or "", stderr or "")
             return {
                 "stdout": stdout or "",
