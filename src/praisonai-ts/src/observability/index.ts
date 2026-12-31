@@ -3,11 +3,9 @@
  * 
  * Delivery status, as of this version:
  *
- * - Langfuse   - delivers, via the optional `langfuse` SDK. `isEnabled` is true
- *                only once initialize() has built a client from that SDK.
  * - LangSmith  - delivers over HTTP, once an API key is set.
- * - LangWatch, Arize, Axiom, Braintrust, Helicone, Laminar, Maxim, Scorecard,
- *   SigNoz, Traceloop and Weave - deliver over HTTP with OpenTelemetry's
+ * - Langfuse, LangWatch, Arize, Axiom, Braintrust, Helicone, Laminar, Maxim,
+ *   Scorecard, SigNoz, Traceloop and Weave - deliver over HTTP with OpenTelemetry's
  *   protocol, once their key is set. No package is needed.
  * - console    - prints traces locally (built-in).
  * - memory     - keeps traces in process (built-in).
@@ -20,7 +18,7 @@
  * ```typescript
  * import { createObservabilityAdapter, setObservabilityAdapter } from 'praisonai';
  * 
- * // Enable observability. Check isEnabled: an adapter without its key or package
+ * // Enable observability. Check isEnabled: an adapter without its key
  * // reports false and will not send your traces anywhere.
  * const adapter = await createObservabilityAdapter('langfuse');
  * if (!adapter.isEnabled) {

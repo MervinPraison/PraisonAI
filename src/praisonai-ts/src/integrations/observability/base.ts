@@ -44,6 +44,9 @@ export interface Metric {
   type: 'counter' | 'gauge' | 'histogram';
   timestamp: number;
   tags?: Record<string, string>;
+  /** The trace and span it measures. Langfuse keeps only metrics that have a trace. */
+  traceId?: string;
+  spanId?: string;
 }
 
 /**

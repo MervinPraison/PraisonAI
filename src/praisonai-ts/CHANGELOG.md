@@ -2,6 +2,16 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## Unreleased
+
+- Langfuse gets the traces of agents again. They went through the `langfuse` package, which sends to a
+  route that Langfuse Cloud has removed. They are now sent by OpenTelemetry, and no package is needed.
+  A server of your own needs Langfuse 3.22.0 or later. Spans recorded by hand with
+  `createLangfuseObservability()` arrive too, and a refused batch is reported. Such a span is sent
+  when it ends, so one that never ends is not sent, and a metric without a `traceId` is not sent.
+- `context: true` uses the full context of current Claude and Gemini models, and the real one of the
+  smaller GPT-5 models. Long chats with these Claude and Gemini models send more tokens than before.
+
 ## 1.15.0 (December 2026)
 
 - `Task` takes `maxRetryDelay`, the longest wait in seconds between two tries with `retryDelay`. It is 300 by default,

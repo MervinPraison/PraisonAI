@@ -53,7 +53,7 @@ const { SIMPLE, MODERATE, COMPLEX, VERY_COMPLEX } = TaskComplexity;
 const TOOLS = ['text', 'function-calling'];
 const VISION = ['text', 'vision', 'function-calling'];
 
-/** Prices and limits as in Python, December 2026. Pass your own `models` for others. */
+/** Prices and limits of December 2026. Pass your own `models` for others. */
 export const DEFAULT_MODEL_PROFILES: readonly ModelProfile[] = [
   { name: 'gpt-6-luna', provider: 'openai', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.0003, strengths: ['speed', 'cost-effective', 'multimodal', 'basic-reasoning'], capabilities: VISION, contextWindow: 1000000 },
   { name: 'gpt-4o-mini', provider: 'openai', complexityRange: [SIMPLE, MODERATE], costPer1kTokens: 0.000375, strengths: ['speed', 'cost-effective', 'basic-reasoning'], capabilities: TOOLS, contextWindow: 128000 },
@@ -63,9 +63,9 @@ export const DEFAULT_MODEL_PROFILES: readonly ModelProfile[] = [
   { name: 'gpt-6-sol', provider: 'openai', complexityRange: [MODERATE, COMPLEX], costPer1kTokens: 0.006, strengths: ['reasoning', 'code-generation', 'general-purpose'], capabilities: VISION, contextWindow: 1050000 },
   // OpenAI switches off gpt-4o and gpt-4o-mini on 14 January 2027.
   { name: 'gpt-4o', provider: 'openai', complexityRange: [MODERATE, COMPLEX], costPer1kTokens: 0.00625, strengths: ['reasoning', 'code-generation', 'general-purpose'], capabilities: VISION, contextWindow: 128000 },
-  { name: 'claude-sonnet-5-5', provider: 'anthropic', complexityRange: [MODERATE, VERY_COMPLEX], costPer1kTokens: 0.006, strengths: ['reasoning', 'code-generation', 'analysis', 'writing'], capabilities: VISION, contextWindow: 200000 },
-  { name: 'gemini/gemini-3.8-flash', provider: 'google', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.00225, strengths: ['reasoning', 'long-context', 'multimodal'], capabilities: VISION, contextWindow: 2097152 },
-  { name: 'claude-opus-5-5', provider: 'anthropic', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.012, strengths: ['deep-reasoning', 'complex-analysis', 'creative-writing'], capabilities: VISION, contextWindow: 200000 },
+  { name: 'claude-sonnet-5-5', provider: 'anthropic', complexityRange: [MODERATE, VERY_COMPLEX], costPer1kTokens: 0.006, strengths: ['reasoning', 'code-generation', 'analysis', 'writing'], capabilities: VISION, contextWindow: 1000000 },
+  { name: 'gemini/gemini-3.8-flash', provider: 'google', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.00225, strengths: ['reasoning', 'long-context', 'multimodal'], capabilities: VISION, contextWindow: 1048576 },
+  { name: 'claude-opus-5-5', provider: 'anthropic', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.012, strengths: ['deep-reasoning', 'complex-analysis', 'creative-writing'], capabilities: VISION, contextWindow: 1000000 },
   { name: 'deepseek/deepseek-flash', provider: 'deepseek', complexityRange: [COMPLEX, VERY_COMPLEX], costPer1kTokens: 0.00075, strengths: ['reasoning', 'code-generation', 'mathematics'], capabilities: TOOLS, contextWindow: 1000000 },
 ];
 

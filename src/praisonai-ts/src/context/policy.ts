@@ -66,9 +66,10 @@ export type ModelOverrides = Record<string, Record<string, any>>;
 // ============================================================================
 
 /**
- * Model context-window sizes. Python parity with `MODEL_LIMITS` in
- * context/budgeter.py. Insertion order matters for the partial-match
- * fallback in {@link getModelLimit}, exactly as it does in Python.
+ * Model context-window sizes, as in `MODEL_LIMITS` in Python's
+ * context/budgeter.py and in LiteLLM's table, which Python asks first.
+ * A name that is not listed gets the size of the longest entry it contains, so
+ * `claude-opus-5` also stands for the next small version of that family.
  */
 export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   // OpenAI -- gpt-6 family
@@ -77,10 +78,15 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   'gpt-6.2-sol': 922000,
   'gpt-6.2-astra': 922000,
   'gpt-6': 922000,
-  // OpenAI -- gpt-5 family (1M context window)
-  'gpt-5': 1047576,
-  'gpt-5-mini': 1047576,
-  'gpt-5-nano': 1047576,
+  // OpenAI -- gpt-5 family (input tokens: the window less the 128K that an answer may take)
+  'gpt-5': 272000,
+  'gpt-5-mini': 272000,
+  'gpt-5-nano': 272000,
+  'gpt-5.4': 922000,
+  'gpt-5.4-mini': 272000,
+  'gpt-5.4-nano': 272000,
+  'gpt-5.5': 922000,
+  'gpt-5.6': 922000,
   // OpenAI -- gpt-4.1 family (1M context window)
   'gpt-4.1': 1047576,
   'gpt-4.1-mini': 1047576,
@@ -96,9 +102,20 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   'o3-mini': 200000,
   'o3': 200000,
   'o4-mini': 200000,
-  // Anthropic
-  'claude-sonnet-5-5': 1000000,
+  // Anthropic -- one million tokens from Opus 4.6 and Sonnet 4.6 on
+  'claude-fable-5': 1000000,
+  'claude-mythos-5': 1000000,
+  'claude-opus-5': 1000000,
   'claude-opus-5-5': 1000000,
+  'claude-sonnet-5': 1000000,
+  'claude-sonnet-5-5': 1000000,
+  'claude-haiku-5': 1000000,
+  'claude-opus-4-8': 1000000,
+  'claude-opus-4-7': 1000000,
+  'claude-opus-4-6': 1000000,
+  'claude-sonnet-4-6': 1000000,
+  'claude-opus-4': 200000,
+  'claude-sonnet-4': 200000,
   'claude-haiku-4-5': 200000,
   'claude-3-5-sonnet': 200000,
   'claude-3-5-haiku': 200000,
@@ -106,8 +123,13 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
   'claude-3-sonnet': 200000,
   'claude-3-haiku': 200000,
   // Google
+  'gemini-4': 1048576,
+  'gemini-3': 1048576,
   'gemini-3.8-flash': 1048576,
   'gemini-3.5-flash-lite': 1048576,
+  'gemini-2.5': 1048576,
+  'gemini-flash': 1048576,
+  'gemini-pro-latest': 1048576,
   'gemini-2.0-flash': 1048576,
   'gemini-1.5-pro': 2097152,
   'gemini-1.5-flash': 1048576,
@@ -116,9 +138,8 @@ export const MODEL_LIMITS: Readonly<Record<string, number>> = {
 };
 
 /**
- * Default output reserves by model family. Python parity with
- * `OUTPUT_RESERVES` in context/budgeter.py (insertion order matters for the
- * substring match in {@link getOutputReserve}).
+ * Default output reserves by model family, as in `OUTPUT_RESERVES` in Python's
+ * context/budgeter.py. The longest entry that a name contains counts.
  */
 export const OUTPUT_RESERVES: Readonly<Record<string, number>> = {
   'gpt-6': 32768,
@@ -131,13 +152,34 @@ export const OUTPUT_RESERVES: Readonly<Record<string, number>> = {
   'gpt-3.5-turbo': 4096,
   'o3': 100000,
   'o4-mini': 100000,
+  'claude-fable-5': 32768,
+  'claude-mythos-5': 32768,
   'claude-sonnet-5': 32768,
   'claude-opus-5': 32768,
+  'claude-haiku-5': 32768,
+  'claude-opus-4': 16384,
+  'claude-sonnet-4': 16384,
   'claude-haiku-4-5': 16384,
   'claude-3': 8192,
   'gemini': 8192,
   'default': 8000,
 };
+
+/** The value of the longest entry that the model's name contains. */
+function closest(table: Readonly<Record<string, number>>, model: string): number {
+  let name = model.toLowerCase();
+  // OpenRouter writes `claude-opus-4.6` for `claude-opus-4-6`.
+  if (name.includes('claude')) name = name.replace(/\./g, '-');
+  let best = 'default';
+  let length = 0;
+  for (const key of Object.keys(table)) {
+    if (key !== 'default' && key.length > length && name.includes(key)) {
+      best = key;
+      length = key.length;
+    }
+  }
+  return table[best];
+}
 
 /**
  * Get the context-window limit for a model.
@@ -148,17 +190,7 @@ export const OUTPUT_RESERVES: Readonly<Record<string, number>> = {
  * @returns Context window size in tokens
  */
 export function getModelLimit(model: string): number {
-  if (Object.prototype.hasOwnProperty.call(MODEL_LIMITS, model)) {
-    return MODEL_LIMITS[model];
-  }
-  // Partial match (e.g., "gpt-4o-2024-05-13" matches "gpt-4o")
-  const modelLower = model.toLowerCase();
-  for (const [key, limit] of Object.entries(MODEL_LIMITS)) {
-    if (modelLower.includes(key) || modelLower.startsWith(key)) {
-      return limit;
-    }
-  }
-  return MODEL_LIMITS['default'];
+  return closest(MODEL_LIMITS, model);
 }
 
 /**
@@ -169,13 +201,7 @@ export function getModelLimit(model: string): number {
  * @returns Output reserve in tokens
  */
 export function getOutputReserve(model: string): number {
-  const modelLower = model.toLowerCase();
-  for (const [key, reserve] of Object.entries(OUTPUT_RESERVES)) {
-    if (modelLower.includes(key)) {
-      return reserve;
-    }
-  }
-  return OUTPUT_RESERVES['default'];
+  return closest(OUTPUT_RESERVES, model);
 }
 
 // ============================================================================

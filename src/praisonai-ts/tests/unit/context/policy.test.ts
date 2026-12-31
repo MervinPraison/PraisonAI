@@ -339,6 +339,42 @@ describe('token estimation and model limits (Python parity)', () => {
     expect(MODEL_LIMITS['default']).toBe(128000);
     expect(OUTPUT_RESERVES['default']).toBe(8000);
   });
+
+  it.each([
+    ['claude-fable-5-2', 1000000, 32768],
+    ['claude-opus-5-6', 1000000, 32768],
+    ['claude-sonnet-5-6', 1000000, 32768],
+    ['anthropic/claude-haiku-5-5', 1000000, 32768],
+    ['claude-haiku-5-9-of-next-year', 1000000, 32768],
+    ['claude-sonnet-4-6', 1000000, 16384],
+    ['openrouter/anthropic/claude-opus-4.6', 1000000, 16384],
+    ['eu.anthropic.claude-opus-4-6-v1', 1000000, 16384],
+    ['claude-opus-4-5-20251101', 200000, 16384],
+    ['claude-sonnet-4-20250514', 200000, 16384],
+    ['claude-haiku-4-5-20251001', 200000, 16384],
+    ['claude-3.5-sonnet', 200000, 8192],
+    ['gemini-3.6-flash', 1048576, 8192],
+    ['gemini-4-neon', 1048576, 8192],
+    ['google/gemini-2.5-pro', 1048576, 8192],
+    ['gemini-flash-lite-latest', 1048576, 8192],
+    ['gpt-5', 272000, 32768],
+    ['gpt-5.2-2025-12-11', 272000, 32768],
+    ['gpt-5.4', 922000, 32768],
+    ['gpt-5.4-mini-2026-03-17', 272000, 32768],
+    ['gpt-5.6-luna', 922000, 32768],
+    ['gpt-6.2-sol', 922000, 32768],
+  ])('knows the size of %s', (model, limit, reserve) => {
+    expect(getModelLimit(model)).toBe(limit);
+    expect(getOutputReserve(model)).toBe(reserve);
+  });
+
+  it('takes the longest entry, wherever it stands in the table', () => {
+    for (const [table, lookup] of [[MODEL_LIMITS, getModelLimit], [OUTPUT_RESERVES, getOutputReserve]] as const) {
+      for (const [model, value] of Object.entries(table)) {
+        expect([model, lookup(`${model}-20990101`)]).toEqual([model, value]);
+      }
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

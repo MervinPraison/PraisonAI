@@ -99,7 +99,7 @@ describe('external observability adapters (discovered from disk)', () => {
     for (const { className, ctor } of adapters) {
       warnSpy.mockClear();
       const adapter = new ctor();
-      if (adapter.delivers) continue; // langfuse can deliver; it warns elsewhere
+      if (adapter.delivers) continue; // these warn when they are not connected
       const messages = warnSpy.mock.calls.map(c => String(c[0])).join('\n');
       expect(`${className}: ${messages.length > 0}`).toBe(`${className}: true`);
       expect(messages.toLowerCase()).toContain(adapter.name.toLowerCase());
@@ -178,7 +178,7 @@ describe('observability registry honesty', () => {
 });
 
 describe('LangfuseObservabilityAdapter delivery state', () => {
-  it('is not enabled without both keys, for which its SDK sends nothing', async () => {
+  it('is not enabled without both keys, and names the one that is missing', async () => {
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
     const { LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY } = process.env;
     delete process.env.LANGFUSE_PUBLIC_KEY;
@@ -196,34 +196,7 @@ describe('LangfuseObservabilityAdapter delivery state', () => {
     }
   });
 
-  it('is disabled while no client exists and enabled once one does', async () => {
-    const { LangfuseObservabilityAdapter } = require(path.join(EXTERNAL_DIR, 'langfuse'));
-    const adapter = new LangfuseObservabilityAdapter();
-    expect(adapter.isEnabled).toBe(false);
-    expect(adapter.delivers).toBe(true);
-
-    // Simulate a successfully constructed SDK client.
-    (adapter as any).client = { flushAsync: async () => {}, shutdownAsync: async () => {} };
-    expect(adapter.isEnabled).toBe(true);
-  });
-
-  it('reports disabled again after shutdown() so a reused instance never claims a dead transport', async () => {
-    const { LangfuseObservabilityAdapter } = require(path.join(EXTERNAL_DIR, 'langfuse'));
-    const adapter = new LangfuseObservabilityAdapter();
-    let shutdownCalled = false;
-    (adapter as any).client = {
-      flushAsync: async () => {},
-      shutdownAsync: async () => { shutdownCalled = true; }
-    };
-    expect(adapter.isEnabled).toBe(true);
-    await adapter.shutdown();
-    expect(shutdownCalled).toBe(true);
-    // The factory caches adapters; a stale client here would let the reused
-    // instance advertise a terminated connection as enabled.
-    expect(adapter.isEnabled).toBe(false);
-  });
-
-  it('warns on flush() when the SDK never produced a client', async () => {
+  it('warns on flush() when it was never connected', async () => {
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const { LangfuseObservabilityAdapter } = require(path.join(EXTERNAL_DIR, 'langfuse'));
@@ -470,7 +443,7 @@ describe('observability CLI reports delivery truthfully', () => {
       expect((await doctor('signoz')).status).toBe('missing_key');
       process.env.SIGNOZ_ENDPOINT = 'http://127.0.0.1:4318';
       expect(await doctor('signoz')).toMatchObject({ status: 'ready' });
-      expect([(await doctor('signoz')).package, (await doctor('langfuse')).package]).toEqual([undefined, 'langfuse']);
+      expect([(await doctor('signoz')).package, (await doctor('langfuse')).package]).toEqual([undefined, undefined]);
       logSpy.mockClear();
       await execute(['doctor', 'signoz'], { output: 'pretty' });
       expect(logSpy.mock.calls.flat().join('\n')).not.toMatch(/Missing|Package/);

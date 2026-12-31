@@ -14,7 +14,6 @@ import {
   ConsoleObservabilityAdapter, MemoryObservabilityAdapter, createObservabilityAdapter, clearAdapterCache,
   noopAdapter, resetObservabilityAdapter, setObservabilityAdapter, OBSERVABILITY_TOOLS,
 } from '../../../src/observability';
-import { LangfuseObservabilityAdapter } from '../../../src/observability/adapters/external/langfuse';
 import { LangSmithObservabilityAdapter } from '../../../src/observability/adapters/external/langsmith';
 import { Tracer } from '../../../src/observability/tracer';
 import { redactText } from '../../../src/observability/redact';
@@ -439,38 +438,6 @@ describe('every adapter', () => {
       vendor.closeAllConnections();
       await new Promise((resolve) => vendor.close(resolve));
     }
-  });
-
-  it('Langfuse receives nested observations, and keeps nothing once a trace is over', async () => {
-    const seen: any[] = [];
-    const node = (parent: any, type: string) => (opts: any) => {
-      const self: any = { type, parent, ...opts, metadata: { ...opts.metadata } };
-      seen.push(self);
-      const update = (more: any = {}) => { const { metadata, ...rest } = more; Object.assign(self.metadata, metadata); Object.assign(self, Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined))); };
-      return Object.assign(self, { update, end: (more: any) => { update(more); self.ended = true; }, span: node(self, 'span'), generation: node(self, 'generation'), event: node(self, 'event') });
-    };
-    const obs: any = new LangfuseObservabilityAdapter();
-    obs.client = { trace: node(null, 'trace'), flushAsync: async () => {}, shutdownAsync: async () => {} };
-    setObservabilityAdapter(obs, { recordOutputs: true });
-    await agent().chat('x');
-    expect(seen.map((s) => [s.type, s.name, s.parent?.name])).toEqual([
-      ['trace', 'agent-run-Support', undefined], ['span', 'Support', 'agent-run-Support'],
-      ['generation', 'llm-call', 'Support'], ['span', 'lookup', 'Support'], ['generation', 'llm-call', 'Support'],
-    ]);
-    expect(seen[0]).toMatchObject({ sessionId: expect.any(String), tags: ['agent:Support'] });
-    expect(seen[1]).toMatchObject({ ended: true, output: 'answer to x', metadata: { agentName: 'Support' } });
-    expect(seen[2]).toMatchObject({ model: 'gpt-4o-mini', usage: { promptTokens: 10, completionTokens: 2, totalTokens: 12 } });
-    expect(seen[1]).not.toHaveProperty('input');
-    expect([obs.traces.size, obs.spans.size]).toEqual([0, 0]);
-  });
-
-  it('Langfuse is only flushed once the batches it sends by itself have arrived', async () => {
-    const obs: any = new LangfuseObservabilityAdapter();
-    let arrived = false;
-    const batch = new Promise<void>((resolve) => setTimeout(() => { arrived = true; resolve(); }, 20));
-    obs.client = { flushAsync: async () => {}, pendingIngestionPromises: { batch } };
-    await obs.flush();
-    expect(arrived).toBe(true);
   });
 
   it('OpenTelemetry receives spans with parents once telemetry is on, content only on request', async () => {
