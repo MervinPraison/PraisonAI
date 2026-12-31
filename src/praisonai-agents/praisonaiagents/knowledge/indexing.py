@@ -621,7 +621,7 @@ def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> 
         return tracker
     others = sorted(glob(f"{escape(of_scope)}-*.json"), key=os.path.getmtime, reverse=True)
     entries = None
-    for state_file in [f"{of_scope}.json", *others, os.path.join(state_dir, ".index_state.json")]:
+    for state_file in [*others, f"{of_scope}.json", os.path.join(state_dir, ".index_state.json")]:  # newest first
         older = FileTracker(state_file, root)
         older.load()
         if not older._tracked:

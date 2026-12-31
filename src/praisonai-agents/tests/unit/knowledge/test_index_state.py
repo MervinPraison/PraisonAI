@@ -200,6 +200,20 @@ def test_a_record_from_before_there_was_one_for_each_store(knowledge, docs, tmp_
     assert texts(knowledge) == texts(other) == BOTH
 
 
+def test_the_newer_record_wins_over_the_older_one(knowledge, docs, tmp_path):
+    knowledge.index("docs", user_id="alice")
+    (state,) = states(docs)
+    state.rename(state.with_name(state.name.rpartition("-")[0] + ".json"))  # as an older version left it
+    knowledge.index("docs", user_id="alice")
+    (docs / "a.md").write_text("Refunds take 30 days.\n")
+    knowledge.index("docs", user_id="alice")
+
+    shutil.copy(tmp_path / "one.db", tmp_path / "moved.db")  # the store has another address now
+    moved = open_store(tmp_path / "moved.db")
+    assert moved.index("docs", user_id="alice").files_indexed == 0
+    assert texts(moved) == ["Refunds take 30 days.", "Shipping takes 3 days."]
+
+
 def test_a_store_that_cannot_list_keeps_its_older_record(docs):
     knowledge = open_store("unused.db")
     knowledge.index("docs", user_id="alice")
