@@ -588,17 +588,23 @@ def _wire_run_agent_config(
         # sets MemoryConfig for it).
         agent_config["memory"] = True
 
-    selected_tools = _resolve_tools_arg(tools, verbose=verbose)
+    selected_tools = _merge_tools_by_name([], _resolve_tools_arg(tools, verbose=verbose))
     if toolset:
         from praisonai_code.tool_resolver import resolve_toolsets as _resolve_toolsets
         toolset_names = [t.strip() for t in toolset.split(",") if t.strip()]
         if toolset_names:
-            selected_tools.extend(_resolve_toolsets(toolset_names))
-    selected_tools.extend(
-        _auto_discover_project_tools(selected_tools, verbose=verbose)
+            selected_tools = _merge_tools_by_name(
+                selected_tools, _resolve_toolsets(toolset_names)
+            )
+    selected_tools = _merge_tools_by_name(
+        selected_tools, _auto_discover_project_tools(selected_tools, verbose=verbose)
     )
     if selected_tools:
-        agent_config["tools"] = list(agent_config.get("tools", [])) + selected_tools
+        agent_config["tools"] = _merge_tools_by_name(
+            list(agent_config.get("tools", [])),
+            selected_tools,
+            prefer_incoming=True,
+        )
 
     # Last, so that an MCP tool never takes the name of another tool.
     if mcp or mcp_servers:
@@ -818,9 +824,62 @@ def _collect_mcp_servers_from_config(config) -> List[dict]:
 
 def _tool_name(tool) -> Optional[str]:
     """The name under which the model calls *tool*."""
+    if isinstance(tool, str):
+        return tool.strip() or None
     if getattr(tool, "__original_name__", None):
         return tool.__name__  # an MCP tool that was renamed; ``name`` is the one its server knows
     return getattr(tool, "name", None) or getattr(tool, "__name__", None)
+
+
+def _merge_tools_by_name(
+    existing: list,
+    incoming: list,
+    *,
+    prefer_incoming: bool = False,
+) -> list:
+    """Merge *incoming* tools into *existing* without duplicate advertised names.
+
+    Tools with a resolvable name (``_tool_name``) are deduplicated by name;
+    unnamed objects fall back to object identity. When *prefer_incoming* is
+    True, an incoming tool with the same name replaces the existing entry
+    in place so explicit ``--tools`` can override default tools without
+    triggering ``DuplicateToolNameError``.
+    """
+    merged: list = []
+    name_to_idx: Dict[str, int] = {}
+    seen_ids: set = set()
+
+    for tool in existing:
+        name = _tool_name(tool)
+        if name:
+            if name in name_to_idx:
+                continue
+            name_to_idx[name] = len(merged)
+        else:
+            if id(tool) in seen_ids:
+                continue
+            seen_ids.add(id(tool))
+        merged.append(tool)
+
+    seen_incoming_names: set = set()
+    for tool in incoming:
+        name = _tool_name(tool)
+        if name:
+            if name in seen_incoming_names:
+                continue
+            seen_incoming_names.add(name)
+            if name in name_to_idx:
+                if prefer_incoming:
+                    merged[name_to_idx[name]] = tool
+                continue
+            name_to_idx[name] = len(merged)
+        else:
+            if id(tool) in seen_ids:
+                continue
+            seen_ids.add(id(tool))
+        merged.append(tool)
+
+    return merged
 
 
 def _rename_mcp_tool(tool, server: str, taken: set):
