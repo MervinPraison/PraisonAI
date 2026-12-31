@@ -175,13 +175,15 @@ export async function reliabilityEval(config: ReliabilityEvalConfig): Promise<Ev
  * Calculate text similarity (simple Jaccard similarity)
  */
 function calculateSimilarity(a: string, b: string): number {
-  const wordsA = new Set(a.toLowerCase().split(/\s+/));
-  const wordsB = new Set(b.toLowerCase().split(/\s+/));
+  // Padding adds no empty "word": ' hello' and 'hello' are the same text.
+  const wordsA = new Set(a.toLowerCase().split(/\s+/).filter(Boolean));
+  const wordsB = new Set(b.toLowerCase().split(/\s+/).filter(Boolean));
 
   const intersection = new Set([...wordsA].filter(x => wordsB.has(x)));
   const union = new Set([...wordsA, ...wordsB]);
 
-  return union.size > 0 ? intersection.size / union.size : 0;
+  // Two empty texts match, as they did when '' counted as a shared word.
+  return union.size > 0 ? intersection.size / union.size : 1;
 }
 
 /**

@@ -27,6 +27,14 @@ describe('Evaluation Framework', () => {
       expect(result.passed).toBe(true);
     });
 
+    it('ignores padding around words, and two empty outputs match', async () => {
+      const padded = await accuracyEval({ input: '', expectedOutput: ' hello', actualOutput: 'hello' });
+      expect(padded.score).toBe(1);
+      expect(padded.passed).toBe(true);
+      expect((await accuracyEval({ input: '', expectedOutput: '', actualOutput: ' ' })).score).toBe(1);
+      expect((await accuracyEval({ input: '', expectedOutput: '', actualOutput: 'hello' })).score).toBe(0);
+    });
+
     it('should fail for different output', async () => {
       const result = await accuracyEval({
         input: 'What is 2+2?',
@@ -176,6 +184,12 @@ describe('Evaluation Framework', () => {
       expect(await keywords.evaluator('', 'the cat sat')).toBe(0.5);
       expect(await containsKeywordsCriterion([]).evaluator('', 'anything')).toBe(1);
       expect(await containsKeywordsCriterion(['', 'dog']).evaluator('', 'cat')).toBe(0);
+      // Whitespace-only is no keyword at all, not one always "found".
+      expect(await containsKeywordsCriterion([' ']).evaluator('', 'anything')).toBe(1);
+      expect(await containsKeywordsCriterion([' ', 'dog']).evaluator('', 'cat')).toBe(0);
+      // Padding must not make a present keyword miss, nor split a duplicate.
+      expect(await containsKeywordsCriterion([' cat ']).evaluator('', 'cat')).toBe(1);
+      expect(await containsKeywordsCriterion([' cat ', 'CAT', 'dog']).evaluator('', 'cat')).toBe(0.5);
     });
   });
 

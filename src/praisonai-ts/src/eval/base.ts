@@ -236,9 +236,10 @@ export function containsKeywordsCriterion(keywords: string[], weight: number = 1
         evaluator: (_, output) => {
             const lower = output.toLowerCase();
             // Distinct keywords only, as in reliabilityEval: a repeated (or
-            // empty, always "found") keyword must not inflate the score, and
+            // empty/whitespace-only, always "found") keyword must not inflate
+            // the score, padding around a keyword must not make it miss, and
             // no keywords is vacuously covered rather than 0 / 0 = NaN.
-            const distinct = new Set(keywords.map(k => k.toLowerCase()).filter(Boolean));
+            const distinct = new Set(keywords.map(k => k.trim().toLowerCase()).filter(Boolean));
             if (distinct.size === 0) return 1;
             const found = [...distinct].filter(k => lower.includes(k)).length;
             return found / distinct.size;
