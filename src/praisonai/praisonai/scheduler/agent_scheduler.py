@@ -13,7 +13,7 @@ from typing import Optional, Dict, Any, Callable
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 
 from .base import ScheduleParser, PraisonAgentExecutor
-from .shared import ScheduleTicker, backoff_delay  # noqa: F401 - backoff_delay stays importable here
+from .shared import ScheduleTicker, backoff_delay, safe_call  # noqa: F401 - backoff_delay stays importable here
 from ._base_scheduler import (
     _BaseAgentScheduler,
     _BlueprintCost,
@@ -360,6 +360,20 @@ class AgentScheduler(_BaseAgentScheduler):
                 logger.debug(f"Budget remaining: ${remaining:.4f}")
             self._stop_event.wait(interval)
     
+    def _report_delivery_outcome(
+        self, result: Any, *, run_label: str = "Scheduled run"
+    ) -> None:
+        """Deliver ``result`` and report the outcome through ``safe_call``."""
+        if self._finalize_delivery(result):
+            safe_call(self.on_success, result)
+        else:
+            logger.error(
+                "%s executed but its result could not be "
+                "delivered to the configured target",
+                run_label,
+            )
+            safe_call(self.on_failure, "scheduled result could not be delivered")
+
     def _execute_with_retry(self, max_retries: int):
         """Execute agent with retry logic and timeout."""
         # Guard here too (not just in the schedule loop) so the
@@ -431,26 +445,7 @@ class AgentScheduler(_BaseAgentScheduler):
                 # outcome into truthful accounting (Issue #4454): a run whose
                 # delivery ultimately fails is recorded ``undelivered`` and
                 # fires ``on_failure`` — it is no longer a silent success.
-                delivered_ok = self._finalize_delivery(result)
-
-                if delivered_ok:
-                    if self.on_success:
-                        try:
-                            self.on_success(result)
-                        except Exception as e:
-                            logger.error(f"Callback error in on_success: {e}")
-                else:
-                    logger.error(
-                        "Scheduled run executed but its result could not be "
-                        "delivered to the configured target"
-                    )
-                    if self.on_failure:
-                        try:
-                            self.on_failure(
-                                "scheduled result could not be delivered"
-                            )
-                        except Exception as e:
-                            logger.error(f"Callback error in on_failure: {e}")
+                self._report_delivery_outcome(result, run_label="Scheduled run")
 
                 # Update state file after successful execution
                 self._update_state_if_daemon()
@@ -478,11 +473,10 @@ class AgentScheduler(_BaseAgentScheduler):
                 self._total_cost += self._run_cost()[0]  # Failed calls are billed too
             logger.error(f"Agent execution failed after {attempts_made} attempts")
             
-            if self.on_failure:
-                try:
-                    self.on_failure(f"Failed after {attempts_made} attempts: {last_exc}")
-                except Exception as e:
-                    logger.error(f"Callback error in on_failure: {e}")
+            safe_call(
+                self.on_failure,
+                f"Failed after {attempts_made} attempts: {last_exc}",
+            )
             
             # Update state file even after failure
             self._update_state_if_daemon()
@@ -507,26 +501,7 @@ class AgentScheduler(_BaseAgentScheduler):
 
             # Fold the delivery outcome in so a one-time run is not silently
             # undelivered either (Issue #4454).
-            delivered_ok = self._finalize_delivery(result)
-
-            if delivered_ok:
-                if self.on_success:
-                    try:
-                        self.on_success(result)
-                    except Exception as e:
-                        logger.error(f"Callback error in on_success: {e}")
-            else:
-                logger.error(
-                    "One-time run executed but its result could not be "
-                    "delivered to the configured target"
-                )
-                if self.on_failure:
-                    try:
-                        self.on_failure(
-                            "scheduled result could not be delivered"
-                        )
-                    except Exception as e:
-                        logger.error(f"Callback error in on_failure: {e}")
+            self._report_delivery_outcome(result, run_label="One-time run")
 
             return result
         except Exception as e:
