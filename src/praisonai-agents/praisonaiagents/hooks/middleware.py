@@ -156,9 +156,10 @@ def _resolve(value: Any) -> Any:
 
 
 def _require(hook: Callable, value: Any) -> Any:
-    """Fail on a model hook that forgot to return what it was given."""
+    """Fail on a hook that forgot to return what it was given."""
     if value is None:
-        raise TypeError(f"Model middleware {getattr(hook, '__name__', hook)!r} returned None")
+        raise TypeError(f"Hook {getattr(hook, '__name__', hook)!r} returned None; "
+                        "it must return the request or response that it received")
     return value
 
 
@@ -661,13 +662,13 @@ class MiddlewareManager:
     def run_before_tool(self, request: ToolRequest) -> ToolRequest:
         """Run all before_tool hooks."""
         for hook in self._categorized['before_tool']:
-            request = _resolve(hook(request))
+            request = _require(hook, _resolve(hook(request)))
         return request
     
     def run_after_tool(self, response: ToolResponse) -> ToolResponse:
         """Run all after_tool hooks (in reverse order)."""
         for hook in reversed(self._categorized['after_tool']):
-            response = _resolve(hook(response))
+            response = _require(hook, _resolve(hook(response)))
         return response
     
     def execute_model_call(

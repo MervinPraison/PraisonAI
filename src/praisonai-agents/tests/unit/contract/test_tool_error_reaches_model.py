@@ -14,10 +14,13 @@ import pytest
 
 from praisonaiagents import Agent
 from praisonaiagents.agent import tool_execution
+from praisonaiagents.config import ExecutionConfig
+from praisonaiagents.errors import ToolExecutionError
+from praisonaiagents.hooks import after_tool, before_tool
 from praisonaiagents.tools import trust
 from praisonaiagents.tools.retry import RetryPolicy
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
-    REQUESTS, _agent, _cells, _tool_outputs, _turn, stub,
+    REQUESTS, STATE, _agent, _cells, _tool_outputs, _turn, stub,
 )
 
 ROUTES = ["openai_client", "litellm_chat"]
@@ -251,3 +254,75 @@ def test_the_parameter_names_are_those_of_the_method_that_runs():
     agent = Agent(name="a", instructions="x", llm="gpt-4o-mini", tools=[Both])
     assert agent._tool_parameter_hint(Both)["required"] == ["query"]
     assert agent._resolve_callable_signature_target(Both) is Both._run
+
+
+def _hook(kind, mode, is_async):
+    mark = before_tool if kind == "before_tool" else after_tool
+
+    def faulty(value):
+        if mode == "raises":
+            raise ValueError("no policy loaded")
+
+    async def faulty_async(value):
+        return faulty(value)
+
+    hook = faulty_async if is_async else faulty
+    hook.__name__ = "faulty"
+    return mark(hook)
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["def", "async def"])
+@pytest.mark.parametrize("fault,told", [("raises", "no policy loaded"), ("returns_none", "'faulty' returned None")])
+@pytest.mark.parametrize("kind", ["before_tool", "after_tool"])
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat", "litellm_responses"])
+@pytest.mark.parametrize("mode", ["chat", "achat", "stream"])
+def test_faulty_tool_hook_reaches_the_model_and_the_turn_goes_on(stub, mode, route, kind, fault, told, is_async):
+    calls = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        calls.append(query)
+        return "found it"
+
+    agent = _agent(route, stub, tools=[lookup], hooks=[_hook(kind, fault, is_async)])
+    assert _turn(agent, mode) == "hello"
+    assert len(calls) == (kind == "after_tool")
+    assert len(_tool_outputs()) == 1 and told in _tool_outputs()[0]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("route", ["litellm_chat", "litellm_responses"])
+def test_faulty_tool_hook_does_not_lose_the_other_results_of_the_round(stub, route, parallel):
+    STATE["tool_batch"] = 2
+    seen = []
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    @after_tool
+    def second_fails(response):
+        seen.append(response)
+        if len(seen) == 2:
+            raise ValueError("no policy loaded")
+        return response
+
+    agent = _agent(route, stub, tools=[lookup], hooks=[second_fails],
+                   execution=ExecutionConfig(parallel_tool_calls=parallel))
+    assert _turn(agent, "achat") == "hello"
+    outputs = " ".join(_tool_outputs())
+    assert len(_tool_outputs()) == 2 and "found it" in outputs and "no policy loaded" in outputs
+
+
+@pytest.mark.parametrize("route", ["litellm_chat", "litellm_responses"])
+def test_tool_execution_error_from_a_hook_still_ends_an_async_turn(stub, route):
+    @before_tool
+    def refuse(request):
+        raise ToolExecutionError("stop here", tool_name=request.tool_name)
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    with pytest.raises(ToolExecutionError, match="stop here"):
+        _turn(_agent(route, stub, tools=[lookup], hooks=[refuse]), "achat")

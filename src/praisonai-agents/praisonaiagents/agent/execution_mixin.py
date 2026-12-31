@@ -1949,6 +1949,12 @@ Write the complete compiled report:"""
         # concurrent turns on the same Agent don't corrupt the buffer (#3307).
         self._record_turn_tool(function_name)
 
+        # A high-priority steering note stops the call and is answered as its result (as on the sync path).
+        if hasattr(self, '_steering_refusal'):
+            refusal = self._steering_refusal(function_name)
+            if refusal is not None:
+                return refusal, None
+
         # Enforce BEFORE_TOOL security hooks for every async caller,
         # mirroring the sync execute_tool path in tool_execution.py. Without
         # this the primary async path (_execute_unified_achat_completion) would
