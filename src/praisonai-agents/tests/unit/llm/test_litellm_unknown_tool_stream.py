@@ -150,7 +150,7 @@ def test_unparseable_tool_arguments_followup_400_does_not_replay_non_streaming(m
     pieces, requests, executed, error = _run_stream(monkeypatch, [broken_call, reject, reject])
 
     assert error is not None
-    assert getattr(error, "_praisonai_stream_fallback_exhausted", False) is True
+    assert getattr(error, "_praisonai_tools_ran", False) is True
     assert executed == []
     assert [r["stream"] for r in requests] == [True, True]
     assert pieces == []
@@ -354,6 +354,8 @@ def test_agent_litellm_stream_unknown_tool_followup_400_sends_two_requests(monke
             output="silent",
             rules=False,
         )
+        seen_errors = []
+        agent.on_error = seen_errors.append
         with pytest.raises(Exception, match="ghost_tool"):
             list(agent.start("go", stream=True))
     finally:
@@ -361,3 +363,4 @@ def test_agent_litellm_stream_unknown_tool_followup_400_sends_two_requests(monke
         server.server_close()
 
     assert seen == [True, True]
+    assert len(seen_errors) == 1

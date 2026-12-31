@@ -6785,9 +6785,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # error text would pass for the model's answer.
                             _commit_stream()  # a tool turn is never replayed
                             try:
-                                e._praisonai_stream_fallback_exhausted = True
+                                e._praisonai_tools_ran = True
                             except (AttributeError, TypeError):
-                                logger.debug("Could not mark follow-up error as fallback-exhausted", exc_info=True)
+                                logger.debug("Could not mark follow-up error as post-tool", exc_info=True)
                             logger.error(
                                 "Follow-up response failed after retries (model=%s): %s",
                                 getattr(self, 'model', 'unknown'), e
