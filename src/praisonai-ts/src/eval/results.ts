@@ -175,6 +175,8 @@ export class EvalResults {
      */
     getTrend(windowMs: number = 60000): TrendPoint[] {
         if (this.results.length === 0) return [];
+        // A non-positive (or NaN) window never advances the loop below.
+        if (!(windowMs > 0)) return [];
 
         const sorted = [...this.results].sort((a, b) => a.timestamp - b.timestamp);
         const start = sorted[0].timestamp;

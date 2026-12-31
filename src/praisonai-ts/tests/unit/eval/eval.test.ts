@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, jest } from '@jest/globals';
-import { accuracyEval, performanceEval, reliabilityEval, EvalSuite } from '../../../src/eval';
+import { accuracyEval, performanceEval, reliabilityEval, EvalSuite, EvalResults } from '../../../src/eval';
 
 describe('Evaluation Framework', () => {
   describe('accuracyEval', () => {
@@ -159,6 +159,34 @@ describe('Evaluation Framework', () => {
 
       const summary = suite.getSummary();
       expect(summary.avgScore).toBe(1);
+    });
+  });
+
+  describe('EvalResults.getTrend', () => {
+    const makeResults = () => {
+      const results = new EvalResults();
+      results.import({
+        results: [
+          { id: '1', name: 'a', passed: true, score: 1, duration: 1, timestamp: 0 },
+          { id: '2', name: 'b', passed: true, score: 1, duration: 1, timestamp: 500 },
+          { id: '3', name: 'c', passed: false, score: 0, duration: 1, timestamp: 1500 },
+        ],
+      });
+      return results;
+    };
+
+    it('returns an empty trend for a non-positive or NaN window', () => {
+      const results = makeResults();
+      expect(results.getTrend(0)).toEqual([]);
+      expect(results.getTrend(-1)).toEqual([]);
+      expect(results.getTrend(NaN)).toEqual([]);
+    });
+
+    it('buckets results by a normal window', () => {
+      expect(makeResults().getTrend(1000)).toEqual([
+        { timestamp: 0, passRate: 1, avgScore: 1, testCount: 2 },
+        { timestamp: 1000, passRate: 0, avgScore: 0, testCount: 1 },
+      ]);
     });
   });
 });
