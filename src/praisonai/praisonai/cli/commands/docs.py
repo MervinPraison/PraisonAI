@@ -524,6 +524,52 @@ def docs_run_all(
     )
 
 
+def _get_default_sdk_package_path() -> Path:
+    """Auto-detect the praisonaiagents package directory."""
+    import importlib.util
+
+    spec = importlib.util.find_spec("praisonaiagents")
+    if spec is not None:
+        if spec.submodule_search_locations:
+            return Path(next(iter(spec.submodule_search_locations))).resolve()
+        if spec.origin:
+            return Path(spec.origin).resolve().parent
+
+    repo_candidate = Path(__file__).resolve().parents[4] / "praisonai-agents" / "praisonaiagents"
+    if repo_candidate.exists():
+        return repo_candidate
+
+    return Path.cwd() / "src" / "praisonai-agents" / "praisonaiagents"
+
+
+def _get_default_sdk_output_path(package_name: str = "praisonaiagents") -> Path:
+    """Resolve the default output directory for generated SDK reference docs."""
+    return Path.home() / "PraisonAIDocs" / "docs" / "sdk" / "reference" / package_name
+
+
+def _infer_docs_root(output_dir: Path) -> Path:
+    """Infer Mintlify docs repository root for a reference output directory."""
+    resolved = output_dir.resolve()
+    ancestors = (resolved, *resolved.parents)
+    for candidate in ancestors:
+        if (candidate / "docs" / "docs.json").exists():
+            return candidate
+    for candidate in ancestors:
+        if (candidate / "docs.json").exists():
+            return candidate
+    for candidate in resolved.parents:
+        if candidate.name == "docs" and candidate.parent != candidate:
+            return candidate.parent
+    return resolved
+
+
+def _load_reference_docs_generator():
+    """Lazily import the published reference docs generator from praisonai-tools."""
+    from praisonai_tools.docs_generator import generator as docs_gen
+
+    return docs_gen
+
+
 @app.command("generate")
 def docs_generate(
     package: Optional[Path] = typer.Option(
@@ -559,38 +605,53 @@ def docs_generate(
 ):
     """
     Generate SDK reference documentation from Python source code.
-    
-    Parses praisonaiagents package using griffe and generates Mintlify-compatible
-    MDX documentation for all public symbols in _LAZY_IMPORTS.
-    
+
+    Delegates to the published Mintlify reference generator in
+    ``praisonai_tools.docs_generator`` (granular modules/classes/functions layout).
+
     Examples:
         praisonai docs generate                    # Generate all reference docs
         praisonai docs generate --dry-run          # Preview without writing
         praisonai docs generate --module agent     # Generate only agent module
         praisonai docs generate --update-nav       # Also update docs.json
     """
-    import subprocess
     import time
-    
+
+    _ = force  # Published generator always overwrites existing files unless --dry-run
     start_time = time.time()
-    
-    # Default paths
-    default_package = Path("/Users/praison/praisonai-package/src/praisonai-agents/praisonaiagents")
-    default_output = Path("/Users/praison/PraisonAIDocs/docs/sdk/reference/praisonaiagents")
-    generator_script = Path("/Users/praison/PraisonAI-tools/scripts/generate-sdk-docs.py")
-    
-    pkg_path = package or default_package
-    out_path = output or default_output
-    
-    # Validate paths
-    if not pkg_path.exists():
+
+    pkg_path = (package or _get_default_sdk_package_path()).resolve()
+    package_name = pkg_path.name
+    out_path = (output or _get_default_sdk_output_path(package_name)).resolve()
+
+    if not pkg_path.exists() or not pkg_path.is_dir():
         typer.echo(f"❌ Package path not found: {pkg_path}")
         raise typer.Exit(2)
-    
-    if not generator_script.exists():
-        typer.echo(f"❌ Generator script not found: {generator_script}")
+
+    try:
+        docs_gen = _load_reference_docs_generator()
+    except ImportError:
+        typer.echo(
+            "❌ SDK docs generator requires 'praisonai-tools'. "
+            "Install with: pip install praisonai-tools"
+        )
         raise typer.Exit(2)
-    
+
+    docs_root = _infer_docs_root(out_path)
+    layout = docs_gen.LayoutType.GRANULAR
+    ref_gen = docs_gen.ReferenceDocsGenerator(
+        docs_root=str(docs_root),
+        source_root=str(pkg_path.parent),
+        layout=layout,
+    )
+
+    pkg_config = dict(
+        ref_gen.paths.get(package_name) or ref_gen.paths["praisonaiagents"]
+    )
+    pkg_config["source"] = pkg_path
+    pkg_config["output"] = out_path
+    pkg_config["import_prefix"] = package_name
+
     typer.echo("=" * 60)
     typer.echo("PraisonAI SDK Documentation Generator")
     typer.echo("=" * 60)
@@ -600,48 +661,45 @@ def docs_generate(
     if module:
         typer.echo(f"Module filter: {module}")
     typer.echo()
-    
-    # Build command (use sys.executable to ensure same Python environment)
-    import sys as _sys
-    cmd = [
-        _sys.executable,
-        str(generator_script),
-        "--package", str(pkg_path),
-        "--output", str(out_path),
-    ]
-    
-    if dry_run:
-        cmd.append("--dry-run")
-    if force:
-        cmd.append("--force")
-    if module:
-        cmd.extend(["--module", module])
-    if update_nav:
-        cmd.append("--update-nav")
-    
-    # Run generator
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=False,
-            text=True,
-            timeout=120,
-        )
-        
-        elapsed = time.time() - start_time
-        typer.echo(f"\nTotal time: {elapsed:.2f}s")
-        
-        if elapsed > 60:
-            typer.echo("⚠️ Warning: Generation took longer than 60s target")
-        
-        raise typer.Exit(result.returncode)
-        
-    except subprocess.TimeoutExpired:
-        typer.echo("❌ Generation timed out after 120s")
-        raise typer.Exit(1)
-    except FileNotFoundError:
-        typer.echo("❌ Python3 not found")
-        raise typer.Exit(1)
+
+    parser = docs_gen.PythonDocParser(pkg_path, package_name)
+    mdx_gen = docs_gen.MDXGenerator(
+        out_path,
+        package_name,
+        pkg_config,
+        layout=layout,
+        docs_root=docs_root,
+    )
+
+    skip_modules = set(getattr(docs_gen, "SKIP_MODULES", ()))
+    parsed_modules = []
+    for mod_path in parser.get_modules():
+        mod_short = mod_path.split(".")[-1] if "." in mod_path else mod_path
+        if mod_short in skip_modules:
+            continue
+        if module and module not in mod_path:
+            continue
+        info = parser.parse_module(mod_path)
+        if info:
+            parsed_modules.append(info)
+
+    mdx_gen._build_used_by_index(parsed_modules)
+
+    generated_count = 0
+    for info in parsed_modules:
+        for generated_file in mdx_gen.generate_module_doc(info, dry_run=dry_run):
+            generated_count += 1
+            action = "Would generate" if dry_run else "Generated"
+            typer.echo(f"  {action}: {generated_file.name}")
+
+    if update_nav and mdx_gen.generated_files and not dry_run:
+        ref_gen.update_docs_json(package_name, sorted(mdx_gen.generated_files))
+
+    elapsed = time.time() - start_time
+    typer.echo(f"\nGenerated {generated_count} files in {elapsed:.2f}s")
+
+    if elapsed > 60:
+        typer.echo("⚠️ Warning: Generation took longer than 60s target")
 
 
 @app.command("serve")
