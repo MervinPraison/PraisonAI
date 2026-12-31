@@ -18,6 +18,8 @@ from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
 from ._rate_limit import RateLimiter
 from ._resilience import (
     BackoffPolicy,
+    DeliveryOutcome,
+    classify_send_outcome,
     compute_backoff,
     is_recoverable_error,
     server_retry_after,
@@ -28,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 # Constant for permanent error detection
 PERMANENT_ERROR_PREFIX = "Permanent error:"
+# Prefix for a send that may already have been delivered; callers must not
+# blindly re-send it, and any later resend should be labelled as a possible duplicate.
+UNCERTAIN_ERROR_PREFIX = "Delivery uncertain:"
 
 # Prefix prepended to a crash-recovered outbound message that is re-sent without
 # positive reconciliation. Such a re-send may be a duplicate, so the copy the
@@ -366,12 +371,20 @@ async def deliver_with_retry(
         except Exception as e:
             last_error = str(e)
             
-            # Check if error is permanent
-            if not is_recoverable_error(e, platform):
+            # Three-way classification: only never-sent errors are safe to retry.
+            outcome = classify_send_outcome(e, platform)
+            if outcome is DeliveryOutcome.FAILED:
                 logger.error(
                     f"[{platform}] Permanent delivery failure to {channel_id}: {e}"
                 )
                 return False, f"{PERMANENT_ERROR_PREFIX} {last_error}"
+            if outcome is DeliveryOutcome.UNCERTAIN:
+                logger.warning(
+                    "[%s] Delivery outcome uncertain to %s (may already be "
+                    "delivered): %s; not re-sending to avoid duplicate",
+                    platform, channel_id, e,
+                )
+                return False, f"{UNCERTAIN_ERROR_PREFIX} {last_error}"
             
             # Extract the platform hint before the final-attempt exit. A durable
             # caller receives only the error text and uses it to schedule retry.
