@@ -65,6 +65,39 @@ def test_planning_agent_verbose_passes_verbose_true():
     assert mock_llm.get_response.call_args.kwargs == {"verbose": True, "stream": False}
 
 
+def test_planning_agent_per_call_verbose_override_does_not_mutate_state():
+    planner = PlanningAgent(verbose=2)
+    mock_llm = MagicMock()
+    mock_llm.get_response = MagicMock(return_value=PLAN_JSON)
+    mock_llm.get_response_async = AsyncMock(return_value=PLAN_JSON)
+    planner._llm = mock_llm
+
+    planner.create_plan_sync("req", [], verbose=False)
+    assert mock_llm.get_response.call_args.kwargs == {"verbose": False, "stream": False}
+    assert planner.verbose == 2
+
+    asyncio.run(planner.create_plan("req", [], verbose=False))
+    assert mock_llm.get_response_async.call_args.kwargs == {"verbose": False, "stream": False}
+    assert planner.verbose == 2
+
+    plan = Plan(name="Original", steps=[PlanStep(description="Step")])
+    planner.refine_plan_sync(plan, "feedback", verbose=False)
+    assert mock_llm.get_response.call_args.kwargs == {"verbose": False, "stream": False}
+    assert planner.verbose == 2
+
+    asyncio.run(planner.refine_plan(plan, "feedback", verbose=False))
+    assert mock_llm.get_response_async.call_args.kwargs == {"verbose": False, "stream": False}
+    assert planner.verbose == 2
+
+    planner.analyze_context_sync("ctx", verbose=False)
+    assert mock_llm.get_response.call_args.kwargs == {"verbose": False, "stream": False}
+    assert planner.verbose == 2
+
+    asyncio.run(planner.analyze_context("ctx", verbose=False))
+    assert mock_llm.get_response_async.call_args.kwargs == {"verbose": False, "stream": False}
+    assert planner.verbose == 2
+
+
 def test_planning_agent_silent_with_real_llm_prints_nothing(capsys):
     llm = LLM(model="groq/llama-3.1-8b-instant")
 
@@ -131,34 +164,81 @@ def test_agent_team_silent_planning_prints_nothing(capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_agent_team_verbose_run_silences_planning_and_restores_verbose(capsys):
+def test_agent_team_silent_run_does_not_mutate_verbose_while_running(capsys):
     worker = Agent(name="Worker", role="Worker", instructions="x", output="silent", rules=False)
     worker.chat = lambda prompt, **kwargs: "STEP_DONE"
     task = Task(description="Do thing", agent=worker)
     team = AgentTeam(agents=[worker], tasks=[task], planning=True, output="verbose")
-    assert team.verbose
+    initial_team_verbose = team.verbose
+    assert initial_team_verbose > 0
 
-    observed_verbose = []
+    observed = []
     mock_llm = MagicMock()
 
+    planner = team._get_planning_agent()
+    distinct_planner_verbose = initial_team_verbose + 1
+    planner.verbose = distinct_planner_verbose  # distinct from team.verbose; must never be mutated or clobbered
+    planner._llm = mock_llm
+
     def fake_get_response(prompt, **kwargs):
-        observed_verbose.append(kwargs.get("verbose"))
+        observed.append({
+            "call_verbose": kwargs.get("verbose"),
+            "team_verbose_during": team.verbose,
+            "planner_verbose_during": team._planning_agent.verbose,
+        })
         return PLAN_JSON
 
     mock_llm.get_response = MagicMock(side_effect=fake_get_response)
-    planner = team._get_planning_agent()
-    planner._llm = mock_llm
 
     with patch.object(team, "_request_approval_sync", return_value=True):
         result = team.run()
 
     assert result == "STEP_DONE"
-    assert observed_verbose == [False]
+    assert observed == [{
+        "call_verbose": False,
+        "team_verbose_during": initial_team_verbose,
+        "planner_verbose_during": distinct_planner_verbose,
+    }]
     assert capsys.readouterr().out == ""
-    assert team.verbose  # restored after silent run
+    assert team.verbose == initial_team_verbose
+    assert team._planning_agent.verbose == distinct_planner_verbose
 
 
-def test_agent_cached_tool_planner_respects_silent_override():
+def test_agent_team_lazy_llm_not_stuck_silent_after_silent_run(monkeypatch, capsys):
+    created = []
+
+    class _FakeLLM:
+        def __init__(self, *, model):
+            self.model = model
+            self.verbose = True
+            self.calls = []
+            created.append(self)
+
+        def get_response(self, prompt, **kwargs):
+            self.calls.append(kwargs.get("verbose"))
+            return PLAN_JSON
+
+    monkeypatch.setattr("praisonaiagents.llm.LLM", _FakeLLM)
+
+    worker = Agent(name="Worker", role="Worker", instructions="x", output="silent", rules=False)
+    worker.chat = lambda prompt, **kwargs: "STEP_DONE"
+    task = Task(description="Do thing", agent=worker)
+    team = AgentTeam(agents=[worker], tasks=[task], planning=True, output="verbose")
+    initial_team_verbose = team.verbose
+    assert initial_team_verbose > 0
+
+    with patch.object(team, "_request_approval_sync", return_value=True):
+        team._run_with_planning(show_progress=False)
+
+    assert len(created) == 1
+    assert created[0].calls == [False]
+    assert created[0].verbose is True  # not permanently tied to transient show_progress=False
+    assert team.verbose == initial_team_verbose
+    assert team._planning_agent.verbose == initial_team_verbose
+    assert capsys.readouterr().out == ""
+
+
+def test_agent_cached_tool_planner_respects_silent_override_without_mutation(monkeypatch):
     def search(query: str) -> str:
         """Search."""
         return query
@@ -171,18 +251,36 @@ def test_agent_cached_tool_planner_respects_silent_override():
     )
     try:
         planner = agent._get_planning_agent()
-        observed = []
-
         sub_agent = planner._get_agent()
         assert sub_agent.verbose is True
 
-        def fake_chat(prompt, **kwargs):
-            observed.append(sub_agent.verbose)
-            return PLAN_JSON
+        observed = []
+        real_build = planner._build_agent
 
-        sub_agent.chat = fake_chat
-        agent._ask_planner_agent(planner, {"prompt": "plan this", "verbose": False})
-        assert observed == [False]
-        assert sub_agent.verbose is True  # restored
+        def spy_build(verbose=None):
+            helper = real_build(verbose=verbose)
+            assert helper is not sub_agent
+
+            def fake_chat(prompt, **kwargs):
+                observed.append({
+                    "helper_verbose": helper.verbose,
+                    "cached_sub_agent_verbose_during": sub_agent.verbose,
+                    "planner_verbose_during": planner.verbose,
+                })
+                return PLAN_JSON
+
+            helper.chat = fake_chat
+            return helper
+
+        monkeypatch.setattr(planner, "_build_agent", spy_build)
+        reply = agent._ask_planner_agent(planner, {"prompt": "plan this", "verbose": False})
+        assert reply == PLAN_JSON
+        assert observed == [{
+            "helper_verbose": False,
+            "cached_sub_agent_verbose_during": True,
+            "planner_verbose_during": 1,
+        }]
+        assert sub_agent.verbose is True
+        assert planner._agent is sub_agent
     finally:
         agent.close()

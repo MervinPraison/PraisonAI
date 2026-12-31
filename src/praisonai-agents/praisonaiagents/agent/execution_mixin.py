@@ -901,11 +901,13 @@ class ExecutionMixin:
 
     def _ask_planner_agent(self, planner, request):
         """Plan with the planner's own agent, which has the planning tools."""
+        from .run_outcome import PROVIDER_BLOCK_REASONS
+
         messages = self._custom_llm_hook_messages(request)
-        agent = planner._get_agent()
+        req_verbose = request.get("verbose")
+        effective_verbose = bool(self.verbose) if req_verbose is None else bool(req_verbose)
+        agent = planner._get_agent(verbose=effective_verbose)
         agent._charge_to(self)  # each time: the budget may have changed
-        prev_verbose = agent.verbose
-        agent.verbose = bool(request.get("verbose", self.verbose))
 
         def middleware(**options):
             """This agent's model hooks for a turn of the research agent, whose reply is a plan."""
@@ -915,10 +917,16 @@ class ExecutionMixin:
         agent._model_middleware = middleware
         try:
             reply = agent.chat("\n\n".join(str(message.get("content") or "") for message in messages))
+            last_error = agent._last_error
+            last_stop_reason = agent.last_stop_reason
         finally:
-            agent.verbose = prev_verbose
-        if reply is None and agent._last_error is not None:
-            raise agent._last_error  # a failed request or model hook, not a plan
+            if agent is not planner._agent and hasattr(agent, "close"):
+                agent.close()
+        if reply is None:
+            if last_error is not None:
+                raise last_error  # a failed request or model hook, not a plan
+            if last_stop_reason in PROVIDER_BLOCK_REASONS:
+                self._last_stop_reason = last_stop_reason
         return reply
 
     def _planning_text(self, request):
@@ -942,6 +950,8 @@ class ExecutionMixin:
         llm = planner._get_llm()
         # The request is planning, not the answer: print it only for a verbose agent.
         options = {"verbose": self.verbose, "markdown": self.markdown, "stream": False, **request}
+        if options["verbose"] is None:
+            options["verbose"] = bool(self.verbose)
         self._check_budget_before_request(self._custom_llm_hook_messages(request), model=planner.llm_model)
         with self._llm_usage_sink(llm), self._bind_model_middleware(), adopt(llm):
             return llm.get_response(**options)
@@ -986,8 +996,6 @@ class ExecutionMixin:
                 ask = partial(self._ask_planner_model, planner)
             planner._completer = partial(self._request_plan, ask)
             self._planning_agent, self._planning_agent_model = planner, model
-        elif self._planning_agent is not None:
-            self._planning_agent.verbose = 1 if self.verbose else 0
         return self._planning_agent
 
     @serial_aturn
@@ -1143,6 +1151,8 @@ class ExecutionMixin:
                 return await execute_prompt(prompt)
             self._last_error = failure
             if not turn.blocked:
+                if self._last_stop_reason in PROVIDER_BLOCK_REASONS:
+                    return None
                 reason = (planner._agent.last_stop_reason if planner._agent is not None
                           else getattr(planner._llm, "_last_stop_reason", None))
                 if reason in PROVIDER_BLOCK_REASONS:
@@ -1200,9 +1210,14 @@ class ExecutionMixin:
         allowed, planning_prompt = self._prepare_before_agent_prompt(planning_prompt, kwargs.get("tools"))
         if not allowed:
             return self._fail_planning(None, "The planning input was blocked by a BEFORE_AGENT hook")
+        from ..planning.planner import _accepts_verbose
+
         planner = self._get_planning_agent()
+        plan_kwargs = {"request": planning_prompt, "agents": [self]}
+        if _accepts_verbose(planner.create_plan_sync):
+            plan_kwargs["verbose"] = bool(self.verbose) and bool(show_progress)
         with self._track_planned_turn() as turn:
-            plan = planner.create_plan_sync(request=planning_prompt, agents=[self])
+            plan = planner.create_plan_sync(**plan_kwargs)
         if turn.blocked:
             return self._fail_planning(None, "The planning model call was blocked by a hook")
 

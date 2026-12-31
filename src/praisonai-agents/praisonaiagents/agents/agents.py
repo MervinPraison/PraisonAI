@@ -4758,13 +4758,19 @@ class AgentTeam(SpawnAnnounceProtocol):
             )
         return self._planning_agent
     
-    async def _create_plan(self, request: str = None, context: str = None):
+    async def _create_plan(
+        self,
+        request: str = None,
+        context: str = None,
+        verbose: Optional[bool] = None,
+    ):
         """
         Create an implementation plan.
         
         Args:
             request: The request/goal to plan for
             context: Optional additional context
+            verbose: Optional per-call verbosity override
             
         Returns:
             Plan instance
@@ -4778,12 +4784,17 @@ class AgentTeam(SpawnAnnounceProtocol):
             first_task = list(self.tasks.values())[0]
             request = first_task.description
             
-        plan = await planner.create_plan(
-            request=request,
-            agents=self.agents,
-            tasks=list(self.tasks.values()),
-            context=context
-        )
+        from ..planning.planner import _accepts_verbose
+
+        plan_kwargs = {
+            "request": request,
+            "agents": self.agents,
+            "tasks": list(self.tasks.values()),
+            "context": context,
+        }
+        if _accepts_verbose(planner.create_plan):
+            plan_kwargs["verbose"] = verbose
+        plan = await planner.create_plan(**plan_kwargs)
         
         self._current_plan = plan
         
@@ -4793,13 +4804,19 @@ class AgentTeam(SpawnAnnounceProtocol):
         
         return plan
     
-    def _create_plan_sync(self, request: str = None, context: str = None):
+    def _create_plan_sync(
+        self,
+        request: str = None,
+        context: str = None,
+        verbose: Optional[bool] = None,
+    ):
         """
         Synchronous version of _create_plan.
         
         Args:
             request: The request/goal to plan for
             context: Optional additional context
+            verbose: Optional per-call verbosity override
             
         Returns:
             Plan instance
@@ -4813,12 +4830,17 @@ class AgentTeam(SpawnAnnounceProtocol):
             first_task = list(self.tasks.values())[0]
             request = first_task.description
             
-        plan = planner.create_plan_sync(
-            request=request,
-            agents=self.agents,
-            tasks=list(self.tasks.values()),
-            context=context
-        )
+        from ..planning.planner import _accepts_verbose
+
+        plan_kwargs = {
+            "request": request,
+            "agents": self.agents,
+            "tasks": list(self.tasks.values()),
+            "context": context,
+        }
+        if _accepts_verbose(planner.create_plan_sync):
+            plan_kwargs["verbose"] = verbose
+        plan = planner.create_plan_sync(**plan_kwargs)
         
         self._current_plan = plan
         
@@ -4942,22 +4964,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         # Build request from tasks
         task_descriptions = [task.description for task in self.tasks.values()]
         request = " AND ".join(task_descriptions)
-        
-        if not show_progress and (
-            self.verbose or (self._planning_agent is not None and self._planning_agent.verbose)
-        ):
-            prev_verbose = self.verbose
-            self.verbose = 0
-            if self._planning_agent is not None:
-                self._planning_agent.verbose = 0
-            try:
-                plan = self._create_plan_sync(request=request)
-            finally:
-                self.verbose = prev_verbose
-                if self._planning_agent is not None:
-                    self._planning_agent.verbose = prev_verbose
-        else:
-            plan = self._create_plan_sync(request=request)
+
+        plan = self._create_plan_sync(request=request, verbose=show_progress)
         
         if not plan:
             show("[yellow]⚠️ Planning failed, falling back to normal execution[/yellow]")
