@@ -372,7 +372,8 @@ class WorkerPool:
                 await asyncio.sleep(0)  # Yield control
         else:
             # No streaming available: yield full response at once (don't fake-stream)
-            result = await agent.achat(input_content)
+            from praisonaiagents.agent.chat_mixin import achat_or_raise_if_cut
+            result = await achat_or_raise_if_cut(agent, input_content)
             if result is not None:
                 yield result
     

@@ -193,7 +193,8 @@ class SplitTUI:
             sys.stderr = io.StringIO()
             
             try:
-                response = agent.start(prompt)
+                from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+                response = chat_or_raise_if_cut(agent, prompt, _method="start")
             finally:
                 # Restore stdout/stderr
                 sys.stdout = old_stdout

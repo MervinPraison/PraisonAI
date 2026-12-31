@@ -1892,7 +1892,8 @@ def _start_execution_worker(self, tools_list, console, session_state):
                                 raise  # a second run would repeat the finished tools
                             else:
                                 try:
-                                    response = agent.chat(prompt, stream=False)
+                                    from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+                                    response = chat_or_raise_if_cut(agent, prompt, stream=False)
                                 except Exception as chat_exc:
                                     # Reactive safety net: on a context-length
                                     # error, force a compaction (ignoring the
@@ -1914,7 +1915,8 @@ def _start_execution_worker(self, tools_list, console, session_state):
                                         # compacted history instead of the stale
                                         # oversized backstory.
                                         agent = _build_agent()
-                                        response = agent.chat(prompt, stream=False)
+                                        from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+                                        response = chat_or_raise_if_cut(agent, prompt, stream=False)
                                     else:
                                         raise
                                 response_str = str(response) if response else ""
@@ -2109,7 +2111,8 @@ def _process_interactive_prompt(self, prompt, tools_list, console, show_profilin
                 raise  # a second run would repeat the finished tools
             else:
                 # Nothing streamed yet: fall back to the non-streamed path.
-                response = agent.chat(prompt, stream=False)
+                from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+                response = chat_or_raise_if_cut(agent, prompt, stream=False)
                 response_str = str(response) if response else ""
                 if response_str:
                     console.print(response_str)

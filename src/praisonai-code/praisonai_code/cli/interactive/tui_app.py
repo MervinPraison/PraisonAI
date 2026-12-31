@@ -355,7 +355,8 @@ Available Commands:
                 context = "\n\n".join(attached_context)
                 prompt = f"[shell output]\n{context}\n\n{prompt}"
 
-            response = agent.start(prompt)
+            from praisonaiagents.agent.chat_mixin import chat_or_raise_if_cut
+            response = chat_or_raise_if_cut(agent, prompt, _method="start")
 
             # Model call succeeded: the attached context has been consumed.
             if attached_context:
