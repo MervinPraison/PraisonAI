@@ -567,6 +567,9 @@ _SECRET_SETTING = re.compile(
     "(password|passwd|secrets?|credentials?|token|(api|access|account|private|secret)[_-]?key(_id)?|^key)$", re.I)
 
 
+_SECRET_PARAMETER = re.compile(_SECRET_SETTING.pattern + "|^auth|(auth|signature)$|^sig$", re.I)
+
+
 def _store_identity(knowledge: Any) -> Any:
     """The settings of the knowledge store without its secrets."""
     def clean(value: Any) -> Any:
@@ -578,8 +581,8 @@ def _store_identity(knowledge: Any) -> Any:
             return value
         address = re.sub(r"(?<=://)[^/@]*@", "", str(value))
         # Only the parameters that log in; others, as a schema, can select another store
-        address = re.sub(r"(?<=[?&])[^=&]*(auth|password|passwd|secret|token|key|credential|signature)[^=&]*=[^&]*&?",
-                         "", address, flags=re.I)
+        address = re.sub(r"(?<=[?&])([^=&]*)=[^&]*&?",
+                         lambda m: "" if _SECRET_PARAMETER.search(m.group(1)) else m.group(0), address)
         return address.rstrip("?&")
     return clean((getattr(knowledge, "config", None) or {}).get("vector_store"))
 

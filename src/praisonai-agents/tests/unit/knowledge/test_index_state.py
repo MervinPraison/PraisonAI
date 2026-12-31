@@ -327,6 +327,15 @@ def test_a_setting_that_only_sounds_secret_tells_stores_apart(setting):
     assert identity("one") != identity("two")
 
 
+@pytest.mark.parametrize("name", ["keyspace", "tokenizer", "partition_key_path"])
+def test_an_address_parameter_that_only_sounds_secret_tells_stores_apart(name):
+    def identity(value):
+        config = {"vector_store": {"config": {"url": f"db://h/x?{name}={value}&sig=s"}}}
+        return _store_identity(type("K", (), {"config": config})())
+
+    assert identity("one") != identity("two")
+
+
 def test_a_new_credential_keeps_the_identity():
     def identity(secret):
         config = {"vector_store": {"config": {"api_key": secret, "secret_access_key": secret,
