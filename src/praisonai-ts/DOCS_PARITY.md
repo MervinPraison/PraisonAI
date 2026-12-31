@@ -19,15 +19,15 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 |----------|----------|------|-------|
 | ✅ AGUI | 2 | 1 | 189 |
 | ✅ AI SDK | 39 | 8 | 1147 |
-| ✅ Agent | 132 | 7 | 3543 |
+| ✅ Agent | 132 | 7 | 3546 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
-| ✅ Approval | 20 | 1 | 535 |
+| ✅ Approval | 20 | 1 | 612 |
 | ✅ Audio | 8 | 1 | 216 |
 | ✅ Auto Generation | 17 | 3 | 512 |
 | ✅ Autonomy | 7 | 1 | 341 |
-| ✅ Bots | 23 | 1 | 409 |
-| ✅ Budget | 2 | 1 | 392 |
+| ✅ Bots | 23 | 1 | 495 |
+| ✅ Budget | 2 | 1 | 393 |
 | ✅ CLI | 14 | 1 | 274 |
 | ✅ Caching | 2 | 1 | 108 |
 | ✅ Callbacks | 3 | 1 | 192 |
@@ -48,7 +48,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Failover | 5 | 1 | 141 |
 | ✅ Files | 18 | 1 | 156 |
 | ✅ Flow | 11 | 1 | 234 |
-| ✅ Gateway | 10 | 1 | 953 |
+| ✅ Gateway | 10 | 1 | 973 |
 | ✅ Guardrails | 19 | 3 | 673 |
 | ✅ Handoffs | 17 | 1 | 490 |
 | ✅ Hooks | 8 | 1 | 315 |
