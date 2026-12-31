@@ -39,14 +39,17 @@ def extract_skills_from_tools(tools: Optional[List]) -> List[AgentSkill]:
         if not callable(tool):
             continue
         
-        # Get function name
-        name = getattr(tool, '__name__', None)
-        if not name:
+        # Get function name; a tool object (BaseTool) has name, not __name__
+        name = getattr(tool, '__name__', None) or getattr(tool, 'name', None)
+        if not name or not isinstance(name, str):
             continue
         
-        # Get description from docstring
+        # Get description from docstring, else the tool's own description
         docstring = inspect.getdoc(tool)
-        description = docstring.split('\n')[0] if docstring else f"Tool: {name}"
+        description = (
+            docstring.split('\n')[0] if docstring
+            else getattr(tool, 'description', None) or f"Tool: {name}"
+        )
         
         # Create skill
         skill = AgentSkill(
