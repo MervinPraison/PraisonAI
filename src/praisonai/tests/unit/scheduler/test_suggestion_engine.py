@@ -88,6 +88,38 @@ class TestAcceptDismiss:
         pending_ids = {s.id for s in engine.pending()}
         assert sug_id not in pending_ids
 
+    def test_dismissed_automation_not_reproposed(self, engine):
+        sug_id = engine.propose("morning-brief", slots={"hour": 8}, reason="test")
+        assert sug_id is not None
+        assert engine.dismiss(sug_id) is True
+
+        # Same blueprint + slots must not be proposed again
+        assert engine.propose("morning-brief", slots={"hour": 8}, reason="again") is None
+        assert engine.pending() == []
+
+        # Different slots or different blueprint remain allowed
+        assert engine.propose("morning-brief", slots={"hour": 9}) is not None
+        assert engine.propose("weekly-review", slots={"hour": 8}) is not None
+
+    def test_dismissed_automation_not_reproposed_by_observe_or_after_restart(self, tmp_path):
+        store_path = str(tmp_path / "suggestions.json")
+        engine = SuggestionEngine(store_path=store_path)
+
+        assert engine.observe("morning-brief", slots={"hour": 8}, threshold=2) is None
+        sug_id = engine.observe("morning-brief", slots={"hour": 8}, threshold=2)
+        assert sug_id is not None
+        assert engine.dismiss(sug_id) is True
+
+        # Another burst in the same session must not re-propose
+        assert engine.observe("morning-brief", slots={"hour": 8}, threshold=2) is None
+        assert engine.observe("morning-brief", slots={"hour": 8}, threshold=2) is None
+        assert engine.pending() == []
+
+        # New engine instance (restart) must also respect the persisted dismissal
+        restarted = SuggestionEngine(store_path=store_path)
+        assert restarted.observe("morning-brief", slots={"hour": 8}, threshold=1) is None
+        assert restarted.pending() == []
+
     def test_get_suggestion(self, engine):
         sug_id = engine.propose("morning-brief", reason="test")
         s = engine.get_suggestion(sug_id)

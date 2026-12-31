@@ -13,6 +13,8 @@ The store enforces:
 * **Max-pending cap** (default 20) — prevents flooding.
 * **Dedup window** (24 h) — the same blueprint+slots won't be
   suggested twice within the window.
+* **Dismissal latch** — once dismissed by a principal, the same
+  blueprint+slots won't be suggested again to that principal.
 * **Atomic writes** — write to temp file, then replace.
 
 Storage location: ``~/.praisonai/suggestions.json``
@@ -54,6 +56,15 @@ DEDUP_WINDOW_SEC: float = 3600 * 24
 DEFAULT_TTL_SEC: float = 3600 * 24 * 3
 """Default TTL for a suggestion (3 days).  Expired suggestions are
 pruned from the pending list."""
+
+
+def _normalize_slots(value: Any) -> Any:
+    """Normalize slot payloads so tuples and lists compare equal after JSON round-trips."""
+    if isinstance(value, dict):
+        return {k: _normalize_slots(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_slots(v) for v in value]
+    return value
 
 
 # ── Suggestion dataclass ─────────────────────────────────────────────────────
@@ -189,17 +200,32 @@ class SuggestionStore:
 
         Returns:
             ``True`` if the suggestion was added, ``False`` if it was
-            rejected due to the (per-principal) pending cap or dedup window.
+            rejected due to the (per-principal) dismissal latch, pending cap,
+            or dedup window.
         """
         def change() -> bool:
             now = time.time()
+
+            owner = suggestion.principal or None
+            target_slots = _normalize_slots(suggestion.slots or {})
+
+            # Dismissal latch: once a principal dismisses a blueprint+slots
+            # suggestion, do not re-suggest the same automation to that
+            # principal (persists across restarts, dedup windows, and expiry).
+            for existing in self._suggestions.values():
+                if (
+                    existing.dismissed
+                    and (existing.principal or None) == owner
+                    and existing.blueprint_name == suggestion.blueprint_name
+                    and _normalize_slots(existing.slots or {}) == target_slots
+                ):
+                    return False
 
             # Only count active (non-dismissed, non-accepted, non-expired)
             # suggestions toward the cap and dedup window. Scope both to the
             # incoming suggestion's owner so one tenant's pending queue cannot
             # exhaust the cap (or its dedup window collide) for another —
             # ``principal is None`` keeps the pre-scoping global pool.
-            owner = suggestion.principal
             active = [
                 s for s in self._suggestions.values()
                 if not s.dismissed and not s.accepted
@@ -213,7 +239,7 @@ class SuggestionStore:
             for existing in active:
                 if (
                     existing.blueprint_name == suggestion.blueprint_name
-                    and existing.slots == suggestion.slots
+                    and _normalize_slots(existing.slots or {}) == target_slots
                     and (now - existing.created_at) < DEDUP_WINDOW_SEC
                 ):
                     return False
@@ -226,6 +252,7 @@ class SuggestionStore:
     def get(self, suggestion_id: str) -> Optional[Suggestion]:
         """Return a suggestion by ID, or ``None``."""
         with self._lock:
+            self._load()
             return self._suggestions.get(suggestion_id)
 
     def list_pending(self, principal: Optional[str] = None) -> List[Suggestion]:
@@ -239,6 +266,7 @@ class SuggestionStore:
         """
         now = time.time()
         with self._lock:
+            self._load()
             return [
                 s for s in self._suggestions.values()
                 if not s.dismissed and not s.accepted
@@ -289,13 +317,17 @@ class SuggestionStore:
         return self._mark(suggestion_id, principal, "dismissed")
 
     def prune_expired(self) -> int:
-        """Remove expired suggestions.  Returns count of pruned entries."""
+        """Remove expired unhandled suggestions.  Returns count of pruned entries.
+
+        Dismissed suggestions are retained as tombstones so they continue to
+        suppress re-proposing the same automation after expiry.
+        """
         def change() -> int:
             now = time.time()
             before = len(self._suggestions)
             self._suggestions = {
                 sid: s for sid, s in self._suggestions.items()
-                if s.expires_at == 0 or s.expires_at > now
+                if s.dismissed or s.expires_at == 0 or s.expires_at > now
             }
             return before - len(self._suggestions)
 

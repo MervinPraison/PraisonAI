@@ -117,6 +117,47 @@ class TestSuggestionPrincipal:
             Suggestion(id="b", blueprint_name="brief", slots={"hour": 8}, principal="bob")
         ) is True
 
+    def test_dismissal_latch_is_scoped_per_principal(self):
+        """Alice's dismissal blocks re-suggesting to Alice, not Bob or global."""
+        from praisonaiagents.scheduler.suggestion_store import Suggestion, SuggestionStore
+
+        store = self._store()
+        assert store.add(
+            Suggestion(id="a1", blueprint_name="brief", slots={"hour": 8}, principal="alice")
+        ) is True
+        assert store.dismiss("a1", principal="alice") is True
+
+        # Alice must not receive the same suggestion again (including after reload).
+        reloaded = SuggestionStore(path=store._path)
+        assert reloaded.add(
+            Suggestion(id="a2", blueprint_name="brief", slots={"hour": 8}, principal="alice")
+        ) is False
+
+        # Global (principal=None) and Bob are unaffected by Alice's dismissal.
+        assert reloaded.add(
+            Suggestion(id="g1", blueprint_name="brief", slots={"hour": 8}, principal=None)
+        ) is True
+        assert reloaded.add(
+            Suggestion(id="b1", blueprint_name="brief", slots={"hour": 8}, principal="bob")
+        ) is True
+
+    def test_global_dismissal_does_not_block_named_principal(self):
+        """A global (principal=None) dismissal suppresses global, not named users."""
+        from praisonaiagents.scheduler.suggestion_store import Suggestion
+
+        store = self._store()
+        assert store.add(
+            Suggestion(id="g1", blueprint_name="brief", slots={"hour": 8}, principal=None)
+        ) is True
+        assert store.dismiss("g1") is True
+
+        assert store.add(
+            Suggestion(id="g2", blueprint_name="brief", slots={"hour": 8}, principal=None)
+        ) is False
+        assert store.add(
+            Suggestion(id="a1", blueprint_name="brief", slots={"hour": 8}, principal="alice")
+        ) is True
+
 
 class TestScheduleJobPrincipal:
     """Per-identity scoping for the schedule stores."""

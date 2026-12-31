@@ -142,3 +142,59 @@ def test_create_from_blueprint_usage_when_empty():
     text = _automations.create_from_blueprint("")
     # Either usage help or unavailable message, but never a crash.
     assert isinstance(text, str) and text
+
+
+def test_dismiss_suggestion_blocks_reproposal_across_restarts_and_isolates_users(
+    tmp_path, monkeypatch
+):
+    """End-to-end bot flow: dismissing via _automations prevents re-suggesting
+    the same automation to that user (including across fresh engine instances),
+    without affecting another user."""
+    from praisonai.scheduler.suggestion_engine import SuggestionEngine
+    from praisonaiagents.session.context import (
+        clear_session_context,
+        set_session_context,
+    )
+
+    store_path = str(tmp_path / "suggestions.json")
+    # Mirror production: _engine() constructs a fresh SuggestionEngine per call.
+    monkeypatch.setattr(_automations, "_engine", lambda: SuggestionEngine(store_path=store_path))
+
+    alice_sug = SuggestionEngine(store_path=store_path).propose(
+        "morning-brief", slots={"hour": 8}, principal="alice", reason="Daily pattern"
+    )
+    assert alice_sug is not None
+
+    # Alice sees her suggestion and dismisses it via the bot helper.
+    tok = set_session_context(unified_user_id="alice")
+    try:
+        items = _automations.list_suggestions()
+        assert [i["id"] for i in items] == [alice_sug]
+
+        reply = _automations.dismiss_suggestion(alice_sug)
+        assert "Dismissed" in reply
+        assert _automations.list_suggestions() == []
+    finally:
+        clear_session_context(tok)
+
+    # Re-proposing or observing the same automation for Alice after restart fails.
+    fresh = SuggestionEngine(store_path=store_path)
+    assert fresh.propose("morning-brief", slots={"hour": 8}, principal="alice") is None
+    assert fresh.observe("morning-brief", slots={"hour": 8}, principal="alice", threshold=1) is None
+
+    tok = set_session_context(unified_user_id="alice")
+    try:
+        assert _automations.list_suggestions() == []
+    finally:
+        clear_session_context(tok)
+
+    # Bob is unaffected by Alice's dismissal and can still receive the same suggestion.
+    bob_sug = fresh.propose("morning-brief", slots={"hour": 8}, principal="bob")
+    assert bob_sug is not None
+
+    tok = set_session_context(unified_user_id="bob")
+    try:
+        bob_items = _automations.list_suggestions()
+        assert [i["id"] for i in bob_items] == [bob_sug]
+    finally:
+        clear_session_context(tok)
