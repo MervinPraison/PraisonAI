@@ -8,6 +8,7 @@ event handling, and agent integration.
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 import logging
 import os
 import re
@@ -55,6 +56,7 @@ def _is_missing_metadata_scope(err: BaseException) -> bool:
 from .media import split_media_from_output, is_audio_file
 from ._failure import failure_reply_text
 from ._group_policy import decide_group_admission, record_passive_group_message
+from ._debounce import ArrivalOrder
 from praisonaiagents.bots.admission import MentionFacts
 from ._commands import (
     format_status, 
@@ -588,8 +590,18 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             adapter=self
         )
         
+        # A text must not overtake the sender's voice note that is still being transcribed.
+        orders = defaultdict(ArrivalOrder)
+
+        def place_of(event):
+            return orders[(event.get("user"), event.get("channel"), event.get("thread_ts"))].join()
+
         @self._app.event("message")
         async def handle_message(event, say):
+            with place_of(event) as place:
+                await run_message(event, say, place)
+
+        async def run_message(event, say, place):
             _subtype = event.get("subtype")
             if _subtype == "message_deleted":
                 # A deletion is not a turn: it must neither count as a hop nor
@@ -781,6 +793,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                             return
                         text = batch.final
 
+                    await place.reached()
                     # Streaming path: progressively edit a placeholder in place
                     # using the shared DraftStreamer, mirroring Telegram/Discord
                     # (Issue #5415). Returns None when streaming is disabled.
@@ -833,6 +846,10 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         
         @self._app.event("app_mention")
         async def handle_mention(event, say):
+            with place_of(event) as place:
+                await run_mention(event, say, place)
+
+        async def run_mention(event, say, place):
             bot_author = _slack_author_bot_id(event)
             if bot_author:
                 # Bot-authored @mention: drop unless the channel opts in (#5062).
@@ -906,6 +923,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 try:
                     user_id = event.get("user", "unknown")
                     logger.info(f"@mention received: {text[:100]}...")
+                    await place.reached()
 
                     # Streaming path: progressively edit a placeholder in place
                     # using the shared DraftStreamer (Issue #5415). Returns None

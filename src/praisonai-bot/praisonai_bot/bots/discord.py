@@ -8,6 +8,7 @@ message handling, and agent integration.
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 import inspect
 import logging
 import time
@@ -47,6 +48,7 @@ from ._commands import (
     build_command_access_policy,
 )
 from ._failure import failure_reply_text
+from ._debounce import ArrivalOrder
 from ._media import sticker_label_part
 from ._group_policy import decide_group_admission, record_passive_group_message
 from praisonaiagents.bots.admission import MentionFacts
@@ -282,8 +284,15 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             except Exception as e:  # noqa: BLE001 — menu is best-effort, never fatal
                 logger.debug(f"Failed to publish Discord command menu (non-fatal): {e}")
         
+        # A text must not overtake the sender's voice note that is still being transcribed.
+        orders = defaultdict(ArrivalOrder)
+
         @self._client.event
         async def on_message(message):
+            with orders[(message.author.id, message.channel.id)].join() as place:
+                await run_message(message, place)
+
+        async def run_message(message, place):
             _conversation_id = str(getattr(message.channel, "id", "") or "")
             if message.author.bot:
                 # Never react to ourselves. Other bots are dropped unless the
@@ -566,6 +575,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
                         # Control/empty/media-bearing message: never held in
                         # the debounce window, dispatch as its own turn.
 
+                        await place.reached()
                         # Streaming path: progressively edit a placeholder in
                         # place using the shared DraftStreamer, mirroring Telegram
                         # (Issue #5415). Only engaged when streaming is configured.
