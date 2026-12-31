@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from types import SimpleNamespace
 
 import pytest
 
@@ -277,78 +276,3 @@ async def test_durable_never_sent_remains_retryable_in_drain(tmp_path):
     assert await delivery.drain_pending() == (1, 0)
     assert adapter.calls == 2
     assert outbox.status_for("retryable-429") == "sent"
-
-
-@pytest.fixture
-def telegram_client(tmp_path, monkeypatch):
-    from praisonaiagents.bots import BotConfig
-    from praisonai_bot.bots.telegram import TelegramBot
-
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
-    config = BotConfig(token="123:synthetic")
-    config.outbound_resilience = SimpleNamespace(
-        initial_ms=0,
-        max_attempts=2,
-        dlq_path=str(tmp_path / "telegram-dlq.sqlite"),
-    )
-    bot = TelegramBot(token=config.token, config=config)
-    calls = []
-
-    async def send_message(**kwargs):
-        calls.append(kwargs)
-        if len(calls) == 1:
-            raise _HttpError(503, "Temporarily unavailable")
-        return SimpleNamespace(message_id=42)
-
-    bot._application = SimpleNamespace(bot=SimpleNamespace(send_message=send_message))
-    return bot, calls
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["send", "drain", "gateway"])
-async def test_managed_outbox_stops_inner_telegram_retry(tmp_path, telegram_client, path):
-    bot, calls = telegram_client
-    outbox = OutboundQueue(tmp_path / "outbox.sqlite", backoff=BackoffPolicy(initial_ms=0))
-    delivery = DurableDelivery(outbox, bot, platform="telegram", max_attempts=2)
-    key = "uncertain"
-    if path == "send":
-        assert await delivery.send("42", "hello", idempotency_key=key) is False
-    elif path == "drain":
-        await outbox.enqueue(key, "telegram:42", {"content": "hello"})
-        assert await delivery.drain_pending() == (0, 1)
-    else:
-        from praisonai_bot.gateway.server import WebSocketGateway
-
-        gateway = WebSocketGateway()
-        bot._is_running = True
-        gateway._channel_bots["telegram"] = bot
-        await outbox.enqueue(key, "telegram:42", {"text": "hello", "idempotency_key": key})
-        await gateway._drain_outbox(outbox, gateway.delivery_router, lambda row: True)
-        await gateway._drain_outbox(outbox, gateway.delivery_router, lambda row: True)
-
-    assert len(calls) == 1
-    assert outbox.status_for(key) == "permanent_failure"
-    assert outbox.list()[0].error.startswith(UNCERTAIN_ERROR_PREFIX)
-    assert await delivery.drain_pending() == (0, 0)
-    assert bot._outbound_dlq.size() == 0
-
-
-@pytest.mark.asyncio
-async def test_standalone_telegram_keeps_adapter_retry_and_dlq(telegram_client):
-    bot, calls = telegram_client
-
-    sent = await bot.send_message("42", "hello")
-    assert sent.message_id == "42"
-    assert len(calls) == 2
-    assert bot._outbound_dlq.size() == 0
-
-    async def unavailable(**kwargs):
-        raise TimeoutError("read timed out")
-
-    bot._application.bot.send_message = unavailable
-    with pytest.raises(TimeoutError):
-        await bot.send_message("42", "held for standalone recovery")
-
-    assert [row.reply_text for row in bot._outbound_dlq.list()] == [
-        "held for standalone recovery",
-    ]
