@@ -213,6 +213,17 @@ describe('Tavily and Perplexity without their packages', () => {
     ]);
   });
 
+  it('sends X-Pplx-Integration header alongside authorization for Perplexity', async () => {
+    const { requests } = await serve(() => ({
+      body: { id: '1', results: [{ title: 'P', url: 'https://p', snippet: 's' }] },
+    }));
+    process.env.PERPLEXITY_API_KEY = 'pk-test';
+    await perplexitySearch().execute({ query: 'praisonai' });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].headers.authorization).toBe('Bearer pk-test');
+    expect(requests[0].headers['x-pplx-integration']).toBe('praisonai');
+  });
+
   it('names the missing key', async () => {
     await expect(tavilySearch().execute({ query: 'q' })).rejects.toThrow(/TAVILY_API_KEY/);
     await expect(perplexitySearch().execute({ query: 'q' })).rejects.toThrow(/PERPLEXITY_API_KEY/);
