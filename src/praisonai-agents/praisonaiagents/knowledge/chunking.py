@@ -138,7 +138,11 @@ class Chunking:
         try:
             from chonkie.embeddings import AutoEmbeddings
         except ImportError as e:
-            if importlib.util.find_spec("chonkie") is None:
+            try:
+                has_chonkie = importlib.util.find_spec("chonkie") is not None
+            except (ImportError, ValueError):
+                has_chonkie = False
+            if not has_chonkie:
                 raise ImportError(
                     "chonkie package not found. Please install it using: pip install 'praisonaiagents[knowledge]'"
                 ) from e
