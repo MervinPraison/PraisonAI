@@ -677,7 +677,13 @@ class DraftStreamer:
             
         elif event.type in (StreamEventType.DELTA_TOOL_CALL, StreamEventType.TOOL_CALL_START) and event.tool_call:
             if self._config.mode == StreamingMode.PROGRESS and self._config.show_tool_progress:
-                self._current_tool = event.tool_call.get("name", "unknown_tool")
+                # Only the first delta of a streamed call carries the name; the
+                # argument chunks after it have name=None and must not clear it.
+                name = event.tool_call.get("name")
+                if name:
+                    self._current_tool = name
+                elif self._current_tool is None:
+                    self._current_tool = "unknown_tool"
                 if self._feed_style:
                     self._fold_progress_event(event)
                 await self._schedule_update()
