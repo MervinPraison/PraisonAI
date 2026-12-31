@@ -13,7 +13,7 @@ from praisonai_mcp.cli.commands.mcp import (
     mcp_status,
     mcp_sync,
     mcp_test,
-    mcp_tools,
+    _list_indexed_tools,
 )
 from praisonai_mcp.connect.connectors_catalog import CONNECTOR_CATALOG, get_connector, list_connectors
 
@@ -101,7 +101,7 @@ def connectors_tools(
     json_output: bool = typer.Option(False, "--json", help="Output JSON"),
 ):
     """List indexed tools exposed by configured connectors."""
-    mcp_tools(server=name, json_output=json_output)
+    _list_indexed_tools(name, json_output)
 
 @app.command("status")
 def connectors_status(

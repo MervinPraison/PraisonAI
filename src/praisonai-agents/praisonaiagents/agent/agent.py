@@ -1820,7 +1820,9 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
         # Otherwise, fall back to OpenAI environment/name (cached for performance)
         else:
             # OPENAI_MODEL_NAME and PRAISONAI_MODEL may hold a bare Claude or Gemini name.
-            model_name = llm or own_provider_model_name(Agent._get_default_model())
+            # With an endpoint given here, the name goes to that server as it is.
+            model_name = llm or (Agent._get_default_model() if base_url or auth
+                                 else own_provider_model_name(Agent._get_default_model()))
             # Pointing at a non-OpenAI endpoint without naming a model leaves the
             # OpenAI default in place, so the endpoint is asked for a model it
             # has never heard of -- Ollama answers 404 "model 'gpt-4o-mini' not

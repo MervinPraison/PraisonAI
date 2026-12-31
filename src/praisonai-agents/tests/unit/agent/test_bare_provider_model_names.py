@@ -126,3 +126,12 @@ def test_an_endpoint_inside_the_model_settings_gets_the_bare_names():
     assert agent.fallback_models == ["claude-haiku-4-5"]
     agent.switch_model("claude-sonnet-4-5")
     assert agent.llm == "claude-sonnet-4-5"
+
+
+def test_base_url_gets_the_environment_model_bare_without_litellm(monkeypatch):
+    from praisonaiagents.config import agent_init
+
+    monkeypatch.setattr(agent_init, "_plain_endpoint_without_litellm", lambda *args: True)
+    monkeypatch.setattr(Agent, "_get_default_model", classmethod(lambda cls: "claude-sonnet-4-5"))
+    agent = Agent(instructions="x", base_url="http://127.0.0.1:9/v1", api_key="k")
+    assert (agent.llm, agent._using_custom_llm) == ("claude-sonnet-4-5", False)

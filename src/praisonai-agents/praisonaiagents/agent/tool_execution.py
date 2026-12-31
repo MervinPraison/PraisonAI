@@ -4974,6 +4974,17 @@ class ToolExecutionMixin:
                 return tool_obj
         return None
 
+    def _find_run_tool(self, function_name, tools=None):
+        """The tool object whose own checks apply to a call of this name.
+
+        The declared tool; without one, the global tool that dispatch would run
+        instead (never with the caller's own tool list, nor before an MCP tool).
+        """
+        tool = self._find_declared_tool(function_name, tools)
+        if tool is None and tools is None and self._find_mcp_tool(function_name) is None:
+            tool = self._find_global_tool(function_name)
+        return tool
+
     def _check_per_tool_input_guardrails(self, function_name, arguments, tools=None):
         """Run the guardrails declared on THIS tool against its arguments.
 
@@ -5000,7 +5011,7 @@ class ToolExecutionMixin:
         with the possibly-rewritten arguments when allowed. Zero overhead for
         tools that declared no guardrail: one attribute read, then out.
         """
-        tool_obj = self._find_declared_tool(function_name, tools)
+        tool_obj = self._find_run_tool(function_name, tools)
         if tool_obj is None:
             return None, arguments
         from ..guardrails.tool_guardrails import get_tool_guardrail_chain, INPUT
@@ -5049,7 +5060,7 @@ class ToolExecutionMixin:
         Returns the (possibly substituted) result, or an error dict tagged
         ``guardrail_denied`` when blocked. Never raises.
         """
-        tool_obj = self._find_declared_tool(function_name, tools)
+        tool_obj = self._find_run_tool(function_name, tools)
         if tool_obj is None:
             return result
         from ..guardrails.tool_guardrails import get_tool_guardrail_chain, OUTPUT
@@ -5087,7 +5098,7 @@ class ToolExecutionMixin:
         """
         from ..tools.schema import _tool_availability
         asked = _named_actions(arguments)
-        available, reason = _tool_availability(self._find_declared_tool(function_name, tools))
+        available, reason = _tool_availability(self._find_run_tool(function_name, tools))
         # Without a list of its own a call goes to an MCP tool of that name first.
         if not available and (tools is not None or self._find_mcp_tool(function_name) is None):
             error = f"Tool '{function_name}' is not available" + (f": {reason}" if reason else "")
@@ -5215,7 +5226,7 @@ class ToolExecutionMixin:
         # so an agent with no agent-wide result guardrail must still run them -
         # bailing out on the agent-wide list alone would make
         # ``@tool(output_guardrails=...)`` silently dead for the common case.
-        if not guardrails and self._find_declared_tool(function_name, tools) is None:
+        if not guardrails and self._find_run_tool(function_name, tools) is None:
             return result
         # Only skip results the framework itself already gated/denied — those
         # carry an explicit control marker and were never real tool output. An

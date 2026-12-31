@@ -518,7 +518,11 @@ def mcp_tools(
     unknown = [server, *ctx.args] if (server or "").startswith("-") else ctx.args
     if unknown:
         ctx.fail(f"Got unexpected extra arguments: {' '.join(unknown)}")
+    _list_indexed_tools(server, json_output)
 
+
+def _list_indexed_tools(server: Optional[str], json_output: bool) -> None:
+    """Print the tools indexed for one synced server, or for all of them."""
     _require_code()
     output = get_output_controller()
     

@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from praisonaiagents import Agent
+from praisonaiagents import Agent, tool
 from praisonaiagents.model_harness import ScriptedModel
 from praisonaiagents.config.feature_configs import ToolConfig
 from praisonaiagents.errors import ToolExecutionError
@@ -126,3 +126,32 @@ def test_an_urgent_note_stops_the_next_tool(mode):
 
     assert result == "ok" and ran == ["first"]
     assert "stop here" in str(model.requests[-1].messages)
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_global_tools_own_guardrail_is_applied(mode):
+    ran = []
+
+    def only_home(arguments):
+        return (True, arguments) if arguments["to"] == "home" else (False, "not that address")
+
+    @tool(input_guardrails=[only_home])
+    def send_note_guarded(to: str) -> str:
+        """Send a note."""
+        ran.append(to)
+        return "sent"
+
+    model = ScriptedModel([ScriptedModel.tool_call("send_note_guarded", {"to": "away"}), "ok"])
+    def own_tool(text: str) -> str:
+        """A tool of the agent's own, so that tool calls are run."""
+        return text
+
+    agent = Agent(name="a", instructions="x", llm=model, output="silent", tools=[own_tool],
+                  tool_config=ToolConfig(allow_global_tools=True))
+    try:
+        result = asyncio.run(agent.achat("go")) if mode == "achat" else agent.chat("go")
+    finally:
+        get_registry().unregister("send_note_guarded")
+
+    assert result == "ok" and ran == []
+    assert "not that address" in str(model.requests[-1].messages)
