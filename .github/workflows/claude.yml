@@ -1,11 +1,14 @@
 name: Claude Assistant
 run-name: "Claude ${{ inputs.mode || (github.event_name == 'pull_request' && 'review-pr') || (github.event_name == 'issue_comment' && 'fix-pr') || ((github.event_name == 'issues' && ((github.event.action == 'opened' && github.event.issue.user.type == 'User' && (github.event.issue.author_association == 'OWNER' || github.event.issue.author_association == 'MEMBER' || github.event.issue.author_association == 'COLLABORATOR' || github.event.issue.author_association == 'CONTRIBUTOR') && (github.triggering_actor == github.actor || github.triggering_actor == 'MervinPraison')) || (github.event.action == 'labeled' && github.event.label.name == 'claude' && github.actor == 'MervinPraison' && github.actor_id == '454862' && github.triggering_actor == 'MervinPraison'))) && 'fix-issue' || 'triage-issue') }} #${{ inputs.number || github.event.issue.number || github.event.pull_request.number }}${{ inputs.head_sha && format(' at {0}', inputs.head_sha) || '' }}"
 
+# PAUSED (Dec 31): automatic PR review and automatic fixing of new issues.
+# Owner requests still work: the `claude` label on an issue, an @claude comment on
+# a PR, and workflow_dispatch. To resume, restore `opened` under `issues:` and add
+#   pull_request:
+#     types: [opened, synchronize, ready_for_review, reopened]
 on:
   issues:
-    types: [opened, labeled]
-  pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
+    types: [labeled]
   issue_comment:
     types: [created]
   workflow_dispatch:
