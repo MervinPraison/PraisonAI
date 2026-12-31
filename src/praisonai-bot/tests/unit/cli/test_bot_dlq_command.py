@@ -62,7 +62,36 @@ def test_the_old_default_file_is_still_read(bots, tmp_path):
     assert "from before" in run("list")
 
 
-def test_purge_empties_the_chosen_platform_then_all(bots):
+@pytest.mark.parametrize("use_env", [True, False])
+@pytest.mark.parametrize("command", [["list"], ["purge", "--yes"]])
+def test_a_platform_cannot_filter_a_named_file(bots, monkeypatch, use_env, command):
+    path = str(bots["discord"].path)
+    if use_env:
+        monkeypatch.setenv("PRAISONAI_DLQ_PATH", path)
+    run(*command, "--platform", "telegram", *([] if use_env else ["--path", path]), code=2)
+    assert bots["discord"].size() == 1
+
+
+def test_purge_without_a_question_needs_a_choice_among_files(bots):
+    out = run("purge", "--yes", code=2)
+    assert "--platform" in out
+    assert (bots["telegram"].size(), bots["discord"].size()) == (1, 1)
+
+
+def test_replay_names_the_old_file_that_it_leaves(tmp_path, monkeypatch):
+    from praisonai_bot.bots import InboundDLQ
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_DLQ_PATH", raising=False)
+    InboundDLQ(path=tmp_path / "dlq.sqlite").enqueue(
+        platform="slack", user_id="u1", prompt="from before", error="boom")
+    config = tmp_path / "bot.yaml"
+    config.write_text("platform: slack\nagent: {name: a, instructions: hi}\n")
+    out = run("replay", "--config", str(config))
+    assert "dlq.sqlite" in out and "--path" in out
+
+
+def test_purge_empties_the_chosen_platform_then_the_rest(bots):
     assert "Purged 1" in run("purge", "--yes", "--platform", "telegram")
     assert (bots["telegram"].size(), bots["discord"].size()) == (0, 1)
     assert "Purged 1" in run("purge", "--yes")

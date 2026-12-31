@@ -53,6 +53,10 @@ def model(monkeypatch, tmp_path):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+    # The server speaks chat completions only. A model named in the environment (as CI does)
+    # sends the turn through LiteLLM to the Responses API.
+    for name in ("MODEL_NAME", "OPENAI_MODEL_NAME", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)

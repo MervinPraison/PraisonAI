@@ -73,6 +73,26 @@ def _break_streams(monkeypatch, error):
     monkeypatch.setattr(LLM, "_acompletion_with_retry", broken)
 
 
+def test_a_listener_gets_the_answer_of_a_stream_that_is_asked_again(stub, monkeypatch):
+    original = LLM._acompletion_with_retry
+
+    async def broken(self, **params):
+        reply = await original(self, **params)
+        if not params.get("stream"):
+            return reply
+
+        async def error_at_once():
+            raise json.JSONDecodeError("Expecting property name", "{", 1)
+            yield  # makes this a generator
+        return error_at_once()
+    monkeypatch.setattr(LLM, "_acompletion_with_retry", broken)
+    agent = _agent("litellm_chat", stub)
+    events = _listen(agent)
+    assert asyncio.run(agent.achat("go", stream=True)) == "hello"
+    assert "".join(e.content or "" for e in events if e.type.name in ("FIRST_TOKEN", "DELTA_TEXT")) == "hello"
+    assert _names(events)[-1] == "STREAM_END"
+
+
 def test_an_unreadable_chunk_is_asked_again_without_streaming(stub, monkeypatch):
     _break_streams(monkeypatch, json.JSONDecodeError("Expecting property name", "{", 1))
     assert asyncio.run(_agent("litellm_chat", stub).achat("go", stream=True)) == "hello"

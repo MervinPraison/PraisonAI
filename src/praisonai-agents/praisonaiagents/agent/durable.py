@@ -324,11 +324,18 @@ class DurableRunContext:
         arguments: Dict[str, Any],
         tool_call_id: Optional[str],
     ) -> Optional[Tuple[str, Any]]:
-        """The entry of this same call from before a restart, or None if it must run."""
-        entry = self._journalled_results.get(str(tool_call_id)) if tool_call_id else None
-        if entry is None or entry[0] != self._fingerprint(function_name, arguments):
+        """The entry of this same call from before a restart, or None if it must run.
+
+        Handed out once: a server that reuses ids sends the same id again for a new
+        call, and a polling tool must then run.
+        """
+        if not tool_call_id:
             return None
-        return entry
+        with self._lock:
+            entry = self._journalled_results.get(str(tool_call_id))
+            if entry is None or entry[0] != self._fingerprint(function_name, arguments):
+                return None
+            return self._journalled_results.pop(str(tool_call_id))
 
     def _is_inflight_call(
         self,

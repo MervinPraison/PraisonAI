@@ -61,6 +61,9 @@ def prompt(created, monkeypatch):
     (["--max-tokens", "77", "--router"], {"model": "gpt-4o-mini", "max_tokens": 77}),
     (["--max-tokens", "77", "--router", "--llm", "gpt-4o"], {"model": "gpt-4o-mini", "max_tokens": 77}),
     (["--router"], "gpt-4o-mini"),
+    (["--temperature", "0.2", "--router"], {"model": "gpt-4o-mini", "temperature": 0.2}),
+    (["--temperature", "0.2", "--max-tokens", "77", "--router"],
+     {"model": "gpt-4o-mini", "max_tokens": 77, "temperature": 0.2}),
     (["--router", "--llm", "gpt-4o"], "gpt-4o-mini"),
     ([], None),
 ])

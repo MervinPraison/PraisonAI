@@ -436,7 +436,7 @@ def _run_parallel(
                 code_hash=item.code_hash,
             )
         result = runner.run(item)
-        if fail_fast and result.status == "failed":
+        if fail_fast and result.status in ("failed", "timeout"):
             stop.set()
         return result
     

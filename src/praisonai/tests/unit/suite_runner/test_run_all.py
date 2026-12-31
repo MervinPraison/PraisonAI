@@ -156,7 +156,7 @@ def test_examples_parallel(examples):
     assert "✅ beta: ✅0 ❌0 ⏭️1 ⏱️0 ⚠️0\n" in result.output
 
 
-def test_group_error_is_reported_and_left_out(examples, monkeypatch):
+def test_group_error_is_reported_and_counted_as_a_failure(examples, monkeypatch):
     from praisonai.suite_runner.executor import SuiteExecutor
 
     run = SuiteExecutor.run

@@ -126,7 +126,8 @@ class ImageAgent(Agent):
         from ..utils.model_alias import resolve_model_connection
         chosen = kwargs.get("model") if llm is None else llm
         image_model, api_base, api_key = resolve_model_connection(
-            chosen, None, "ImageAgent", api_base or kwargs.get("base_url"), api_key
+            chosen, None, "ImageAgent", api_base or kwargs.get("base_url"), api_key,
+            also_reads=("api_version",),
         )
         if isinstance(chosen, dict):
             api_version = api_version or chosen.get("api_version")

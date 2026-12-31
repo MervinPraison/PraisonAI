@@ -7338,6 +7338,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if not self._provider_adapter.supports_streaming():
                             use_streaming = False
                     
+                    broken_stream = None  # the events of a stream that is asked again whole
                     if use_streaming:
                         # Streaming approach (with or without tools)
                         tool_calls = []
@@ -7376,6 +7377,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 raise
                             logger.warning(f"The stream broke, asking again without streaming: {streaming_error}")
                             use_streaming = False
+                            broken_stream = events
 
                     if use_streaming:
                         reasoning = _reasoning_key(self.model, None, tool_calls)
@@ -7406,6 +7408,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         tool_calls = _field(_tool_msg, "tool_calls") or []
                         reasoning_content = _message_reasoning(_tool_msg) if reasoning_steps else None
                         reasoning = _reasoning_key(self.model, _tool_msg, tool_calls)
+                        if broken_stream is not None:
+                            # The listener heard the request start: give it the answer and the end.
+                            from types import SimpleNamespace
+                            broken_stream.delta(SimpleNamespace(
+                                content=response_content, reasoning_content=None, tool_calls=None))
+                            broken_stream.end()
 
                         # Debug logging for Gemini responses
                         if self._is_gemini_model():

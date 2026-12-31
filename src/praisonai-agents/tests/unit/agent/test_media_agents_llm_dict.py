@@ -117,6 +117,14 @@ def test_video_agent_takes_the_api_version_of_the_dict():
     assert agent.api_version == "2025-04-01"
 
 
+@pytest.mark.parametrize("cls", CLASSES)
+def test_an_api_version_that_an_agent_does_not_use_is_named(cls, caplog):
+    cls(llm={**SETTINGS, "api_version": "2025-04-01"}, verbose=False)
+
+    warned = "ignores these llm settings: api_version" in caplog.text
+    assert warned == (cls.__name__ not in ("VideoAgent", "ImageAgent"))
+
+
 def test_image_agent_sends_the_address_and_key_of_the_dict():
     calls = []
 

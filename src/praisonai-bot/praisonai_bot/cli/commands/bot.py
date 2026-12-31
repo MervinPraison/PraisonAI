@@ -624,6 +624,21 @@ _DLQ_PATH_HELP = "Path to one DLQ sqlite file. Default: the files of all platfor
 _DLQ_PLATFORM_HELP = "Only the DLQ of this platform, for example telegram."
 
 
+def _dlq_file(path: Optional[str]) -> Optional[str]:
+    """The one file that the user named, with ``--path`` or in the environment."""
+    import os
+
+    return path or os.environ.get("PRAISONAI_DLQ_PATH")
+
+
+def _check_one_selector(path: Optional[str], platform: Optional[str]) -> None:
+    """``--platform`` picks among the per-platform files. It cannot filter a named one."""
+    if platform and _dlq_file(path):
+        typer.echo("--platform cannot be combined with --path or PRAISONAI_DLQ_PATH: "
+                   "one file is used whole.", err=True)
+        raise typer.Exit(2)
+
+
 def _find_dlqs(path: Optional[str], platform: Optional[str]) -> tuple[list, str]:
     """The stores with entries, and where they were looked for.
 
@@ -636,7 +651,7 @@ def _find_dlqs(path: Optional[str], platform: Optional[str]) -> tuple[list, str]
 
     from praisonai_bot.bots import InboundDLQ
 
-    path = path or os.environ.get("PRAISONAI_DLQ_PATH")
+    path = _dlq_file(path)
     if path:
         files, place = [Path(path).expanduser()], os.path.expanduser(path)
     else:
@@ -658,6 +673,7 @@ def dlq_list(
     platform: Optional[str] = typer.Option(None, "--platform", help=_DLQ_PLATFORM_HELP),
 ):
     """List entries in the inbound DLQ (newest first)."""
+    _check_one_selector(path, platform)
     stores, place = _find_dlqs(path, platform)
     if not stores:
         typer.echo(f"DLQ empty (path={place})")
@@ -681,10 +697,18 @@ def dlq_purge(
     platform: Optional[str] = typer.Option(None, "--platform", help=_DLQ_PLATFORM_HELP),
 ):
     """Delete all entries from the DLQ."""
+    _check_one_selector(path, platform)
     stores, _ = _find_dlqs(path, platform)
     if not stores:
         typer.echo("DLQ already empty.")
         raise typer.Exit(0)
+    if yes and len(stores) > 1 and not platform:
+        # Without the question nobody sees which files would be emptied.
+        typer.echo("Several files hold failed messages. Choose one with --platform or --path, "
+                   "or leave out --yes:")
+        for store in stores:
+            typer.echo(f"  {store.path}")
+        raise typer.Exit(2)
 
     if not yes:
         n = sum(dlq.size() for dlq in stores)
@@ -715,6 +739,7 @@ def dlq_replay(
     the messages of one platform are replayed: ``--platform``, or ``platform``
     in the YAML.
     """
+    _check_one_selector(path, platform)
     import asyncio
     from praisonai_bot.bots import BotSessionManager
     from praisonai_bot.bots._config_compose import load_config_to_run
@@ -736,6 +761,11 @@ def dlq_replay(
     stores, _ = _find_dlqs(path, platform)
     if not stores:
         typer.echo("DLQ empty — nothing to replay.")
+        if not _dlq_file(path):
+            # Files that no platform owns: `dlq list` shows them, so say how to replay them.
+            for store in _find_dlqs(None, None)[0]:
+                if store.path.name == "dlq.sqlite" or store.path.parent.name == "state":
+                    typer.echo(f"{store.size()} entries are in {store.path}; replay them with --path.")
         raise typer.Exit(0)
     if len(stores) > 1:
         # One agent must not answer the messages of another bot.

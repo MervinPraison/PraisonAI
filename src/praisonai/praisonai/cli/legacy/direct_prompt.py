@@ -965,6 +965,11 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
                     from praisonai_code.cli.commands.run import _llm_spec_with_max_tokens, _resolve_max_tokens
                     agent_config["llm"] = _llm_spec_with_max_tokens(
                         selected_model, None, _resolve_max_tokens(selected_model, self.args.max_tokens))
+                if temperature is not None:
+                    spec = agent_config["llm"]
+                    spec = dict(spec) if isinstance(spec, dict) else {"model": spec}
+                    spec["temperature"] = temperature
+                    agent_config["llm"] = spec
 
             # --web and --web-search are one option, stored as "web". This stands
             # behind the router, because web fetch depends on the final model.
