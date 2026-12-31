@@ -47,6 +47,12 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Generic, List, Optional, Type, TypeVar, Union
 
+from ._resilience import (
+    UNCERTAIN_ERROR_PREFIX,
+    DeliveryOutcome,
+    classify_send_outcome,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -57,6 +63,9 @@ _DEFAULT_MAX_SIZE = 10_000
 
 # Starts a reply that is sent again after a restart.
 RECOVERED_NOTE = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
+# Starts a reply whose earlier delivery outcome was uncertain and that is being
+# re-sent later: the platform may already have the original copy.
+POSSIBLE_DUPLICATE_NOTE = "\u26a0\ufe0f Delivery was uncertain — this reply may be a duplicate.\n\n"
 
 # (file, row id) of the outbound rows this process is sending. Shared, because
 # two bots can open the same file.
@@ -367,6 +376,14 @@ class OutboundDLQEntry:
     attempts: int
 
 
+def _label_uncertain_entry(entry: OutboundDLQEntry) -> OutboundDLQEntry:
+    """Prefix a possible-duplicate note on a reply parked with uncertain outcome."""
+    text = entry.reply_text
+    if text.startswith(RECOVERED_NOTE) or text.startswith(POSSIBLE_DUPLICATE_NOTE):
+        return entry
+    return replace(entry, reply_text=POSSIBLE_DUPLICATE_NOTE + text)
+
+
 class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
     """SQLite-backed store for outbound bot messages that are not delivered yet.
 
@@ -437,9 +454,8 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         # error/ts are intentionally excluded: the same obligation re-parks with
         # a fresh error string and time on each failed redelivery attempt. So is
         # the note that the gateway puts before a redelivered reply.
-        return (
-            platform, channel_id, reply_text.removeprefix(RECOVERED_NOTE), f"{thread_id}\x00{reply_to}",
-        )
+        text = reply_text.removeprefix(RECOVERED_NOTE).removeprefix(POSSIBLE_DUPLICATE_NOTE)
+        return (platform, channel_id, text, f"{thread_id}\x00{reply_to}")
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -697,6 +713,10 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                 conn.rollback()
                 raise
 
+    def _set_error_sync(self, entry_id: int, error: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE outbound_entries SET error = ? WHERE id = ?", (error, entry_id))
+
     async def replay(
         self,
         handler: Callable[[OutboundDLQEntry], Awaitable[bool]],
@@ -717,6 +737,10 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         for entry in entries:
             if not self._claim(entry.id):
                 continue
+            # A reply parked after an uncertain send may already have reached
+            # the user; label any later replay as a possible duplicate.
+            if entry.error.startswith(UNCERTAIN_ERROR_PREFIX):
+                entry = _label_uncertain_entry(entry)
             try:
                 success = await handler(entry)
                 if success:
@@ -726,6 +750,10 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                     self._increment_attempts(entry.id)
             except Exception as e:
                 logger.warning(f"Replay handler error for entry {entry.id}: {e}")
+                if classify_send_outcome(e) is DeliveryOutcome.UNCERTAIN:
+                    self._set_error_sync(
+                        entry.id, f"{UNCERTAIN_ERROR_PREFIX} {type(e).__name__}: {e}"
+                    )
                 self._increment_attempts(entry.id)
             finally:
                 _sending.discard(self._key(entry.id))
@@ -786,6 +814,10 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             await send(entry)
             return True
         except Exception as e:  # noqa: BLE001 — keep the entry for a later boot
+            if classify_send_outcome(e) is DeliveryOutcome.UNCERTAIN:
+                self._set_error_sync(
+                    entry.id, f"{UNCERTAIN_ERROR_PREFIX} {type(e).__name__}: {e}"
+                )
             logger.warning(
                 "Outbound crash-recovery: redelivery of parked %s reply failed "
                 "(kept for retry): %s",

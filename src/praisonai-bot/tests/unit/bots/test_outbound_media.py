@@ -326,7 +326,7 @@ def test_send_media_retries_transient_upload_failure(tmp_path, monkeypatch):
         async def send_media(self, channel_id, path, caption=None):
             self.calls += 1
             if self.calls < 3:
-                raise ConnectionError("connection reset")
+                raise ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 443)")
 
     adapter = Adapter()
     router = _media_router(adapter)
@@ -354,7 +354,7 @@ def test_send_media_gives_up_after_max_attempts(tmp_path):
 
         async def send_media(self, channel_id, path, caption=None):
             self.calls += 1
-            raise ConnectionError("connection reset")
+            raise ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 443)")
 
     adapter = Adapter()
     router = _media_router(adapter)

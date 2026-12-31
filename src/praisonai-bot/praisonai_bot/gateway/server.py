@@ -12846,14 +12846,17 @@ class WebSocketGateway:
             return
 
         from praisonai_bot.bots._chunk import _calculate_length
-        from praisonai_bot.bots._dlq import RECOVERED_NOTE
+        from praisonai_bot.bots._dlq import POSSIBLE_DUPLICATE_NOTE, RECOVERED_NOTE
 
         capabilities = getattr(bot, "platform_capabilities", None)
         limit = getattr(capabilities, "max_message_length", 0)
         unit = getattr(capabilities, "length_unit", "codepoints")
 
         def _label(text: str) -> str:
-            labelled = text if text.startswith(RECOVERED_NOTE) else RECOVERED_NOTE + text
+            # An uncertain reply parked by OutboundDLQ.replay already carries
+            # its own possible-duplicate note; do not stack a second label on it.
+            already_labelled = text.startswith(RECOVERED_NOTE) or text.startswith(POSSIBLE_DUPLICATE_NOTE)
+            labelled = text if already_labelled else RECOVERED_NOTE + text
             if (
                 not isinstance(limit, int)
                 or limit <= 0

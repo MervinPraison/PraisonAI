@@ -341,10 +341,11 @@ class TestAgentMailBotIdempotency:
             opts = kwargs.get("request_options", {})
             seen_keys.append(opts.get("additional_headers", {}).get("Idempotency-Key"))
             call_count["n"] += 1
-            # Fail the first attempt with a recoverable timeout (the exact
-            # timeout-after-send case) so deliver_outbound() retries.
+            # Fail the first attempt before the request reaches the platform
+            # (native connection refusal is NEVER_SENT) so deliver_outbound()
+            # retries with the same idempotency key.
             if call_count["n"] == 1:
-                raise TimeoutError("simulated timeout after send")
+                raise ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 443)")
             return MagicMock(message_id="sent-123")
 
         mock_client = MagicMock()

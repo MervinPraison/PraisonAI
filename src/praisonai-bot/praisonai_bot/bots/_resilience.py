@@ -11,17 +11,36 @@ import asyncio
 import logging
 import random
 import re
+import socket
 import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, AsyncIterator, Awaitable, Callable, List, Optional, Sequence, Set
+from typing import Any, AsyncIterator, Awaitable, Callable, List, Optional, Sequence, Set, Union
 
 logger = logging.getLogger(__name__)
 _outbox_managed_send = ContextVar("outbox_managed_send", default=False)
 # A send from the outbox does not sit out a longer platform wait: the outbox can.
 _MAX_OUTBOX_WAIT = 120.0
+
+# Marker stored with a parked reply whose send outcome is unknown. A later
+# replay must not treat it as an ordinary failure: it may already have been
+# delivered, so it stays visibly marked and is labelled as a possible duplicate.
+UNCERTAIN_ERROR_PREFIX = "Delivery uncertain:"
+
+
+class UncertainDeliveryError(Exception):
+    """A send may have reached the platform; retrying can duplicate it.
+
+    Carries the underlying exception (when one exists) so callers keep the
+    original diagnostics while still being able to branch on uncertainty
+    without relying on fragile text matching.
+    """
+
+    def __init__(self, error: Union[BaseException, str]):
+        self.original = error if isinstance(error, BaseException) else None
+        super().__init__(str(error))
 
 
 @dataclass
@@ -235,6 +254,8 @@ def is_recoverable_error(err: BaseException, platform: str = "") -> bool:
     Returns:
         True if the error is likely transient
     """
+    if isinstance(err, UncertainDeliveryError):
+        return True
     msg = str(err).lower()
     err_type = type(err).__name__.lower()
     
@@ -493,14 +514,32 @@ def classify_send_outcome(err: BaseException, platform: str = "") -> DeliveryOut
     the request never left the client (DNS, connection refused, 429 throttling)
     remain safe to retry, and confirmed permanent errors fail immediately.
     """
+    if isinstance(err, UncertainDeliveryError):
+        return DeliveryOutcome.UNCERTAIN
+    # Native pre-send failures are classified by type, independent of their
+    # message or class name: connection refusal and DNS failure prove the
+    # request never reached the platform's accept boundary.
+    if isinstance(err, (ConnectionRefusedError, socket.gaierror)):
+        return DeliveryOutcome.NEVER_SENT
+    # A reset/abort or timeout happens after hand-off: the platform may already
+    # have accepted the message, regardless of the error text.
+    if isinstance(err, (ConnectionResetError, ConnectionAbortedError, asyncio.TimeoutError, TimeoutError)):
+        return DeliveryOutcome.UNCERTAIN
+    status = getattr(err, "status", None)
+    if status is None:
+        status = getattr(err, "status_code", None)
+    if status is None:
+        status = getattr(err, "error_code", None)
+    if isinstance(status, int):
+        if status == 429:
+            return DeliveryOutcome.NEVER_SENT
+        # A 5xx may be emitted by a proxy after the platform accepted the
+        # message, so it must win over every text fallback (for example an
+        # error phrased "temporarily unavailable" must stay UNCERTAIN).
+        if 500 <= status < 600:
+            return DeliveryOutcome.UNCERTAIN
     if is_credential_error(err, platform) or is_permanent_target_failure(err, platform):
         return DeliveryOutcome.FAILED
-    if (
-        getattr(err, "status", None) == 429
-        or getattr(err, "status_code", None) == 429
-        or getattr(err, "error_code", None) == 429
-    ):
-        return DeliveryOutcome.NEVER_SENT
     msg = str(err).lower()
     err_type = type(err).__name__.lower()
     if any(pattern in msg or pattern in err_type for pattern in _NEVER_SENT_PATTERNS):
@@ -695,7 +734,8 @@ async def deliver_with_retry(
         Result from successful send_func execution
         
     Raises:
-        The original exception if non-recoverable or max attempts exceeded
+        The original exception if non-recoverable, delivery-uncertain, or max
+        attempts exceeded
     """
     if _sending_preview.get():
         parked_store = None
@@ -722,16 +762,24 @@ async def deliver_with_retry(
         except Exception as dlq_exc:
             logger.error(f"[{platform}] Failed to store outbound message before its send: {dlq_exc}")
 
-    async def park(error: BaseException) -> None:
+    async def park(error: BaseException, *, uncertain: bool = False) -> None:
         if parked_store is None or row_id == -1:
             return
         reason = f"{type(error).__name__}: {error}"
+        if uncertain:
+            reason = f"{UNCERTAIN_ERROR_PREFIX} {reason}"
         try:
             if row_id is None:
                 await parked_store.enqueue_outbound(platform=platform, error=reason, **reply_data)
             else:
                 await parked_store.release_outbound(row_id, reason)
-            logger.info(f"[{platform}] Parked failed outbound message for later replay")
+            if uncertain:
+                logger.info(
+                    "[%s] Parked delivery-uncertain message (marked as possible duplicate for replay)",
+                    platform,
+                )
+            else:
+                logger.info(f"[{platform}] Parked failed outbound message for later replay")
         except Exception as dlq_exc:
             logger.error(f"Failed to park outbound message: {dlq_exc}")
 
@@ -745,9 +793,17 @@ async def deliver_with_retry(
                 await park(asyncio.CancelledError("stopped during the send"))
             raise
         except Exception as e:
-            # Not worth a retry, or no attempts left: keep it for later replay.
-            if not is_recoverable(e) or 0 < policy.max_attempts <= attempt:
-                await park(e)
+            # An uncertain outcome may already have been delivered by the
+            # platform; retrying here can duplicate the user-visible message.
+            uncertain = classify_send_outcome(e, platform) is DeliveryOutcome.UNCERTAIN
+            if uncertain:
+                logger.warning(
+                    "[%s] Outbound send outcome uncertain: %s; not retrying to avoid a duplicate",
+                    platform, e,
+                )
+            # Not worth a retry, uncertain, or no attempts left: keep it for later replay.
+            if uncertain or not is_recoverable(e) or 0 < policy.max_attempts <= attempt:
+                await park(e, uncertain=uncertain)
                 raise
             
             # Honour a server-mandated wait if present, else generic backoff.

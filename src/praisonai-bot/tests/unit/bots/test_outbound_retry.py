@@ -18,10 +18,10 @@ logger = logging.getLogger(__name__)
 
 
 class TransientError(Exception):
-    """Simulated transient platform error."""
+    """Simulated never-sent transient platform error (rate limited)."""
     def __init__(self):
-        self.status_code = 503
-        super().__init__("Service temporarily unavailable")
+        self.status_code = 429
+        super().__init__("Too Many Requests")
 
 
 class PermanentError(Exception):

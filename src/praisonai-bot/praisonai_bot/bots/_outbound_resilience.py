@@ -55,11 +55,15 @@ class OutboundResilienceMixin:
 
     The wrapper stores the reply in the adapter's outbound DLQ before the first
     attempt and removes it after success, so a process killed meanwhile can
-    replay it. It retries transient failures with bounded exponential backoff
-    (honouring any server ``Retry-After``). When retries are exhausted or the
-    error is permanent, the reply stays in the DLQ, and the original exception
-    is re-raised so callers keep their existing error semantics. The DLQ is on
-    by default at a canonical per-platform path (Issue #3446);
+    replay it. It retries transient never-sent failures with bounded
+    exponential backoff (honouring any server ``Retry-After``). When retries
+    are exhausted or the error is permanent, the reply stays in the DLQ, and
+    the original exception is re-raised so callers keep their existing error
+    semantics. A delivery-uncertain failure (a timeout/5xx after hand-off, so
+    the platform may already have accepted the message) is never repeated by
+    this loop; the reply is parked with an uncertainty marker and labelled as
+    a possible duplicate when it is later replayed. The DLQ is on by default at
+    a canonical per-platform path (Issue #3446);
     ``outbound_resilience.enabled = false`` opts out.
 
     Resilience state is initialised lazily from ``self.config.outbound_resilience``

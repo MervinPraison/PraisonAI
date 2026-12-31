@@ -142,7 +142,7 @@ async def test_initial_attempt_timeout_marks_the_outcome_unknown(monkeypatch, tm
     outbox = OutboundQueue(tmp_path / "outbox.sqlite")
     adapter = SlowAdapter()
     assert not await DurableDelivery(outbox, adapter).send("room", "reply", idempotency_key="k")
-    assert outbox.status_for("k") == "recovered"
+    assert outbox.status_for("k") == "uncertain"
     assert adapter.calls == [("room", "reply", "k")]
 
 

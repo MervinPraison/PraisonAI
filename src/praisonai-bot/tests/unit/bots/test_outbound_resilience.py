@@ -71,7 +71,9 @@ async def test_transient_error_is_retried():
     async def flaky():
         attempts["n"] += 1
         if attempts["n"] < 3:
-            raise ConnectionError("connection reset by peer")
+            # Native connection refusal is safe to retry (the request never
+            # reached the platform); a post-hand-off timeout is UNCERTAIN.
+            raise ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 443)")
         return "delivered"
 
     result = await adapter.deliver_outbound(
@@ -116,7 +118,7 @@ async def test_exhausted_retries_parked_in_dlq(tmp_path):
     adapter = _FakeAdapter(config=_resilience_config(dlq_path))
 
     async def always_transient():
-        raise ConnectionError("connection reset by peer")
+        raise ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 443)")
 
     with pytest.raises(ConnectionError):
         await adapter.deliver_outbound(
@@ -139,7 +141,7 @@ async def test_no_config_still_retries(monkeypatch, tmp_path):
     async def fails_once():
         if not getattr(fails_once, "called", False):
             fails_once.called = True
-            raise TimeoutError("timed out")
+            raise ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 443)")
         return "ok"
 
     result = await adapter.deliver_outbound(
@@ -368,7 +370,7 @@ async def test_reply_is_stored_while_it_is_sent(tmp_path):
     async def send():
         stored.append([e.reply_text for e in adapter._outbound_dlq.list()])
         if len(stored) == 1:
-            raise ConnectionError("connection reset by peer")
+            raise ConnectionRefusedError(111, "Connect call failed ('127.0.0.1', 443)")
         return "ok"
 
     assert await adapter.deliver_outbound(send, channel_id="c1", reply_text="the answer") == "ok"

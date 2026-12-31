@@ -19,6 +19,8 @@ from ._rate_limit import RateLimiter
 from ._resilience import (
     BackoffPolicy,
     DeliveryOutcome,
+    UNCERTAIN_ERROR_PREFIX,
+    UncertainDeliveryError,
     classify_send_outcome,
     compute_backoff,
     is_recoverable_error,
@@ -30,9 +32,6 @@ logger = logging.getLogger(__name__)
 
 # Constant for permanent error detection
 PERMANENT_ERROR_PREFIX = "Permanent error:"
-# Prefix for a send that may already have been delivered; callers must not
-# blindly re-send it, and any later resend should be labelled as a possible duplicate.
-UNCERTAIN_ERROR_PREFIX = "Delivery uncertain:"
 
 # Prefix prepended to a crash-recovered outbound message that is re-sent without
 # positive reconciliation. Such a re-send may be a duplicate, so the copy the
@@ -41,10 +40,15 @@ RECOVERED_PREFIX = (
     "\u267b\ufe0f Recovered reply \u2014 the gateway restarted during "
     "delivery, so this may be a duplicate.\n\n"
 )
+# Prefix prepended to a reply whose earlier send outcome was uncertain and that
+# is being re-sent later: the platform may already have the original copy.
+POSSIBLE_DUPLICATE_PREFIX = (
+    "\u26a0\ufe0f Delivery uncertain \u2014 this reply may be a duplicate.\n\n"
+)
 
 
-def _annotate_recovered_payload(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Prefix a recovered entry's textual content with ``RECOVERED_PREFIX``.
+def _annotate_payload(payload: Dict[str, Any], prefix: str) -> Dict[str, Any]:
+    """Prefix a textual payload with ``prefix`` once, preserving its shape.
 
     Only a string ``content`` (or ``text``, in the gateway's own outbox) is
     labelled; non-text payloads are returned unchanged so a media/structured
@@ -54,11 +58,23 @@ def _annotate_recovered_payload(entry: Any, payload: Dict[str, Any]) -> Dict[str
     """
     field = "content" if "content" in payload else "text"
     content = payload.get(field)
-    if not isinstance(content, str) or content.startswith(RECOVERED_PREFIX) or "chunks" in payload:
+    if not isinstance(content, str) or "chunks" in payload:
+        return payload
+    if content.startswith(prefix) or content.startswith(RECOVERED_PREFIX) or content.startswith(POSSIBLE_DUPLICATE_PREFIX):
         return payload
     annotated = dict(payload)
-    annotated[field] = f"{RECOVERED_PREFIX}{content}"
+    annotated[field] = f"{prefix}{content}"
     return annotated
+
+
+def _annotate_recovered_payload(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Prefix a recovered entry's textual content with ``RECOVERED_PREFIX``."""
+    return _annotate_payload(payload, RECOVERED_PREFIX)
+
+
+def _annotate_uncertain_payload(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Prefix an uncertain entry's textual content with ``POSSIBLE_DUPLICATE_PREFIX``."""
+    return _annotate_payload(payload, POSSIBLE_DUPLICATE_PREFIX)
 
 
 class _TransientDeliveryError(Exception):
@@ -617,9 +633,16 @@ class DurableDelivery:
             try:
                 success, error = await asyncio.wait_for(attempt, timeout=deadline - clock())
             except asyncio.TimeoutError:
-                # The adapter may have delivered before its response timed out.
-                # Let the usual recovered-row reconciliation decide before replay.
-                await self.outbox.mark_failed(key, "Initial delivery timed out", keep_recovered=True)
+                # The adapter may have delivered before its response timed out:
+                # record the outcome as uncertain so the next drain reconciles
+                # before any replay and labels a resend as a possible duplicate.
+                if hasattr(self.outbox, "mark_uncertain"):
+                    await self.outbox.mark_uncertain(
+                        key, f"{UNCERTAIN_ERROR_PREFIX} Initial delivery timed out"
+                    )
+                else:
+                    # Keep the legacy duck-typed queue contract.
+                    await self.outbox.mark_failed(key, "Initial delivery timed out", keep_recovered=True)
                 return False
         else:
             success, error = await attempt
@@ -627,6 +650,14 @@ class DurableDelivery:
         # Update status
         if success:
             await self.outbox.mark_sent(key)
+        elif error and error.startswith(UNCERTAIN_ERROR_PREFIX):
+            # The platform may already have accepted the message: record the
+            # uncertain outcome instead of an ordinary failed/transient row so
+            # drain reconciles before replaying and labels any permitted resend.
+            if hasattr(self.outbox, "mark_uncertain"):
+                await self.outbox.mark_uncertain(key, error)
+            else:
+                await self.outbox.mark_failed(key, error, permanent=False)
         else:
             # Check if permanent error
             permanent = error and error.startswith(PERMANENT_ERROR_PREFIX)
@@ -783,6 +814,12 @@ class DurableDelivery:
             if not success and error and error.startswith(PERMANENT_ERROR_PREFIX):
                 raise RuntimeError(error)
             
+            # Preserve delivery uncertainty as its own outcome: the outbox
+            # keeps the row uncertain (not an ordinary transient failure) so the
+            # next drain reconciles before replaying and labels any resend.
+            if not success and error and error.startswith(UNCERTAIN_ERROR_PREFIX):
+                raise UncertainDeliveryError(error)
+
             # Surface a transient failure (with its underlying error text) so the
             # outbox records it and its retry gate can honour any server
             # Retry-After hint carried in that text. Returning False would store
@@ -791,13 +828,22 @@ class DurableDelivery:
                 raise _TransientDeliveryError(error)
             
             return success
-        
-        annotator = _annotate_recovered_payload if self.mark_recovered else None
+
+        def annotate(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+            # An uncertain entry may already have been delivered by the
+            # platform, so any later resend is always labelled as a possible
+            # duplicate. A crash-recovered entry keeps its historic opt-in.
+            if getattr(entry, "status", "") == "uncertain":
+                return _annotate_uncertain_payload(entry, payload)
+            if self.mark_recovered:
+                return _annotate_recovered_payload(entry, payload)
+            return payload
+
         return await self.outbox.drain(
             sender,
             limit=limit,
             reconciler=self._build_reconciler(),
-            recovery_annotator=annotator,
+            recovery_annotator=annotate,
         )
 
 

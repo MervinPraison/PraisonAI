@@ -33,7 +33,7 @@ Storage schema::
         target TEXT,
         payload TEXT,
         metadata TEXT,
-        status TEXT,  -- 'pending', 'sending', 'recovered', 'sent', 'failed', 'permanent_failure'
+        status TEXT,  -- 'pending', 'sending', 'recovered', 'uncertain', 'sent', 'failed', 'permanent_failure'
         attempts INTEGER DEFAULT 0,
         last_attempt REAL,
         error TEXT,
@@ -46,6 +46,7 @@ Public API:
   - enqueue(idempotency_key, target, payload, metadata, *, lane_key=None) -> str
   - mark_sent(key)
   - mark_failed(key, error, permanent=False)
+  - mark_uncertain(key, error)
   - drain(sender, *, reconciler=None) -> (succeeded, failed)
 """
 
@@ -64,7 +65,9 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple, Union
 
 from ._resilience import (
+    UNCERTAIN_ERROR_PREFIX,
     BackoffPolicy,
+    UncertainDeliveryError,
     compute_backoff,
     is_permanent_target_failure,
     is_recoverable_error,
@@ -377,7 +380,7 @@ class OutboundQueue:
             cur = conn.execute("""
                 UPDATE outbound_queue 
                 SET status = 'sent', sent_at = ?
-                WHERE id = ? AND status IN ('pending', 'sending', 'recovered', 'failed')
+                WHERE id = ? AND status IN ('pending', 'sending', 'recovered', 'uncertain', 'failed')
             """, (time.time(), entry_id))
             conn.commit()
             
@@ -386,6 +389,29 @@ class OutboundQueue:
             
             return cur.rowcount > 0
     
+    async def mark_uncertain(self, key: str, error: str) -> bool:
+        """Record a send whose outcome is uncertain (may already be delivered).
+
+        The row stays retryable on a later drain, but it is reconciled before
+        replay and any permitted resend is labelled as a possible duplicate.
+        """
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, self._sync_mark_uncertain, key, error)
+
+    def _sync_mark_uncertain(self, key: str, error: str) -> bool:
+        """Synchronous version of mark_uncertain for thread pool execution."""
+        entry_id = self._extract_id_from_key(key)
+        with self._lock, closing(self._connect()) as conn:
+            cur = conn.execute("""
+                UPDATE outbound_queue
+                SET status = 'uncertain', error = ?, last_attempt = ?,
+                    attempts = attempts + 1
+                WHERE id = ? AND status IN ('pending', 'sending', 'recovered', 'uncertain', 'failed')
+            """, (error, time.time(), entry_id))
+            conn.commit()
+            self._active_claims.pop(key, None)
+            return cur.rowcount > 0
+
     async def mark_failed(
         self,
         key: str,
@@ -393,6 +419,7 @@ class OutboundQueue:
         permanent: bool = False,
         *,
         keep_recovered: bool = False,
+        keep_uncertain: bool = False,
     ) -> bool:
         """Mark a message as failed.
 
@@ -406,10 +433,13 @@ class OutboundQueue:
                 "possible duplicate after restart" semantics sticky across
                 retries, so a ``recovery_annotator`` still labels the copy on
                 the next drain. Ignored for permanent failures.
+            keep_uncertain: When True, a transient (non-permanent) failure of a
+                delivery-``uncertain`` entry preserves its ``uncertain`` status
+                so the possible-duplicate safeguard survives the retry.
         """
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(
-            None, self._sync_mark_failed, key, error, permanent, keep_recovered
+            None, self._sync_mark_failed, key, error, permanent, keep_recovered, keep_uncertain
         )
     
     def _sync_mark_failed(
@@ -418,6 +448,7 @@ class OutboundQueue:
         error: str,
         permanent: bool,
         keep_recovered: bool = False,
+        keep_uncertain: bool = False,
     ) -> bool:
         """Synchronous version of mark_failed for thread pool execution."""
         entry_id = self._extract_id_from_key(key)
@@ -435,7 +466,14 @@ class OutboundQueue:
             # 'failed', the recovered-only annotator would be skipped on the
             # next drain, and a later successful retry would deliver an
             # unlabelled duplicate.
-            if keep_recovered and not permanent:
+            if keep_uncertain and not permanent:
+                cur = conn.execute("""
+                    UPDATE outbound_queue
+                    SET status = 'uncertain', error = ?, last_attempt = ?,
+                        attempts = attempts + 1
+                    WHERE id = ? AND status IN ('sending', 'uncertain')
+                """, (error, time.time(), entry_id))
+            elif keep_recovered and not permanent:
                 cur = conn.execute("""
                     UPDATE outbound_queue
                     SET status = 'recovered', error = ?, last_attempt = ?,
@@ -446,7 +484,7 @@ class OutboundQueue:
                 cur = conn.execute("""
                     UPDATE outbound_queue
                     SET status = ?, error = ?, last_attempt = ?, attempts = attempts + 1
-                    WHERE id = ? AND status IN ('pending', 'sending', 'recovered', 'failed')
+                    WHERE id = ? AND status IN ('pending', 'sending', 'recovered', 'uncertain', 'failed')
                 """, (status, error, time.time(), entry_id))
             conn.commit()
             
@@ -539,10 +577,10 @@ class OutboundQueue:
             if claimed_at is None:
                 continue
             
-            # Effectively-once: an entry recovered from a mid-send crash may have
-            # already been delivered. Reconcile before re-dispatch so the user
-            # does not receive a duplicate.
-            if entry.status == "recovered" and reconciler is not None:
+            # Effectively-once: an entry recovered from a mid-send crash or
+            # left delivery-uncertain may have already been delivered. Reconcile
+            # before re-dispatch so the user does not receive a duplicate.
+            if entry.status in ("recovered", "uncertain") and reconciler is not None:
                 try:
                     if await reconciler(entry):
                         # Only treat as delivered if the terminal write actually
@@ -570,6 +608,7 @@ class OutboundQueue:
             # than demoting it to 'failed' and dropping the recovery label on the
             # next retry.
             was_recovered = entry.status == "recovered"
+            was_uncertain = entry.status == "uncertain"
 
             try:
                 # Attempt delivery
@@ -578,7 +617,7 @@ class OutboundQueue:
                 # positive reconciliation may be a duplicate, so let the caller
                 # visibly label it. Applied only on this unreconciled recovered
                 # branch — never to fresh pending/failed or reconciled entries.
-                if was_recovered and recovery_annotator is not None:
+                if (was_recovered or was_uncertain) and recovery_annotator is not None:
                     try:
                         # Hand the annotator its own fresh copy of the payload so
                         # a partial in-place mutation followed by a raise cannot
@@ -607,17 +646,30 @@ class OutboundQueue:
                     await self.mark_sent(key)
                     succeeded += 1
                 else:
-                    # Transient failure, will retry. Keep a recovered entry
-                    # 'recovered' so the duplicate label survives the retry.
+                    # Transient failure, will retry. Keep a recovered or
+                    # uncertain entry in its state so the duplicate label
+                    # survives the retry.
                     await self.mark_failed(
                         key,
                         "Delivery returned false",
                         permanent=False,
                         keep_recovered=was_recovered,
+                        keep_uncertain=was_uncertain,
                     )
                     failed += 1
                     
             except Exception as e:
+                error_text = str(e)
+                if isinstance(e, UncertainDeliveryError) or error_text.startswith(UNCERTAIN_ERROR_PREFIX):
+                    if not error_text.startswith(UNCERTAIN_ERROR_PREFIX):
+                        error_text = f"{UNCERTAIN_ERROR_PREFIX} {error_text}"
+                    await self.mark_uncertain(key, error_text)
+                    failed += 1
+                    logger.warning(
+                        "Delivery outcome uncertain for %s (may already be delivered): %s",
+                        key, e,
+                    )
+                    continue
                 mandated = server_retry_after(e)
                 # A platform that says when to try again has not refused for good.
                 permanent = mandated is None and not is_recoverable_error(e)
@@ -634,6 +686,7 @@ class OutboundQueue:
                     error_text,
                     permanent=permanent,
                     keep_recovered=was_recovered,
+                    keep_uncertain=was_uncertain,
                 )
                 failed += 1
                 
@@ -684,7 +737,7 @@ class OutboundQueue:
                     UPDATE outbound_queue
                     SET status = 'sending', last_attempt = ?
                     WHERE id = ? AND status = ? AND last_attempt IS ? AND (
-                        status IN ('pending', 'recovered', 'failed')
+                        status IN ('pending', 'recovered', 'uncertain', 'failed')
                         OR (
                             status = 'sending'
                             AND (last_attempt IS NULL OR last_attempt <= ?)
@@ -770,17 +823,17 @@ class OutboundQueue:
                     JOIN (
                         SELECT COALESCE(lane_key, target) AS lane, MIN(id) AS head_id
                         FROM outbound_queue
-                        WHERE status IN ('pending', 'recovered', 'failed', 'sending')
+                        WHERE status IN ('pending', 'recovered', 'uncertain', 'failed', 'sending')
                         GROUP BY COALESCE(lane_key, target)
                     ) h ON COALESCE(q.lane_key, q.target) = h.lane AND q.id = h.head_id
-                    WHERE q.status IN ('pending', 'recovered', 'failed')
+                    WHERE q.status IN ('pending', 'recovered', 'uncertain', 'failed')
                        OR (q.status = 'sending' AND (q.last_attempt IS NULL OR q.last_attempt <= ?))
                     ORDER BY q.ts ASC, q.id ASC
                 """
             else:
                 query = select_cols + """
                     FROM outbound_queue
-                    WHERE status IN ('pending', 'recovered', 'failed')
+                    WHERE status IN ('pending', 'recovered', 'uncertain', 'failed')
                        OR (status = 'sending' AND (last_attempt IS NULL OR last_attempt <= ?))
                     ORDER BY ts ASC
                 """
@@ -889,7 +942,7 @@ class OutboundQueue:
         """Get count of pending messages awaiting delivery."""
         with self._lock, closing(self._connect()) as conn:
             return int(conn.execute(
-                "SELECT COUNT(*) FROM outbound_queue WHERE status IN ('pending', 'recovered', 'failed')"
+                "SELECT COUNT(*) FROM outbound_queue WHERE status IN ('pending', 'recovered', 'uncertain', 'failed')"
             ).fetchone()[0])
     
     def dead_letter_count(self) -> int:
@@ -924,7 +977,7 @@ class OutboundQueue:
             with closing(self._connect()) as conn:
                 pending = int(conn.execute(
                     "SELECT COUNT(*) FROM outbound_queue "
-                    "WHERE status IN ('pending', 'recovered', 'failed')"
+                    "WHERE status IN ('pending', 'recovered', 'uncertain', 'failed')"
                 ).fetchone()[0])
                 dead = int(conn.execute(
                     "SELECT COUNT(*) FROM outbound_queue "
@@ -1023,13 +1076,13 @@ class OutboundQueue:
         requeued, False if the key is unknown, already terminal (``sent``),
         in-flight (``sending``), or crash-``recovered``.
 
-        A ``recovered`` entry is DELIBERATELY not manually retriable: it was
-        in-flight when the process last crashed, so its delivery outcome is
-        unknown and the next :meth:`drain` already handles it safely (reconcile
-        first, else re-send with the "possible duplicate" annotator). Flipping it
-        to ``pending`` here would strip that safeguard and risk an unlabelled
-        duplicate. ``key`` is the tracking key form ``target:idempotency:id`` and
-        is matched in full against the stored row.
+        A ``recovered`` or ``uncertain`` entry is DELIBERATELY not manually
+        retriable: its delivery outcome is unknown and the next :meth:`drain`
+        already handles it safely (reconcile first, else re-send with the
+        "possible duplicate" annotator). Flipping it to ``pending`` here would
+        strip that safeguard and risk an unlabelled duplicate. ``key`` is the
+        tracking key form ``target:idempotency:id`` and is matched in full
+        against the stored row.
         """
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, self._sync_retry, key)
