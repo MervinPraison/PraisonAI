@@ -11,6 +11,7 @@ pytest.importorskip("litellm")
 
 from praisonaiagents import Agent, CachingConfig, WebConfig
 from praisonaiagents.config import agent_init
+from praisonaiagents.tools import image_part, multimodal_content
 from praisonaiagents.llm import _litellm_loader
 from praisonaiagents.llm.llm import LLM
 from praisonaiagents.llm.model_capabilities import supports_web_search
@@ -20,8 +21,11 @@ SEARCH = WebConfig(search=True, fetch=False)
 
 
 @pytest.fixture(autouse=True)
-def the_real_litellm(monkeypatch):
+def the_real_litellm(monkeypatch, tmp_path):
     """A test that puts a stand-in LiteLLM in sys.modules can leave it, or its answers, cached."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))  # no settings of the developer
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
     monkeypatch.setattr(_litellm_loader, "_litellm_module", None)
     monkeypatch.setattr(_litellm_loader, "_litellm_import_attempted", False)
     supports_web_search.cache_clear()
@@ -188,3 +192,17 @@ def test_a_server_named_by_the_environment_keeps_the_built_in_client(monkeypatch
     assert Agent(instructions="x", model="openai/gpt-6-luna", web=SEARCH)._using_custom_llm is True
     monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
     assert Agent(instructions="x", model="gpt-6-luna", web=SEARCH)._using_custom_llm is True
+
+
+@pytest.mark.parametrize("how", ["chat", "achat"])
+def test_an_image_from_a_tool_reaches_the_model_on_this_route(requests_seen, how):
+    def add(a: int, b: int):
+        """Draw two numbers."""
+        return multimodal_content(image_part(b"\x89PNG\r\n\x1a\n" + b"0" * 16, mime="image/png"))
+
+    agent = Agent(instructions="x", model="gpt-6-luna", web=SEARCH, tools=[add])
+    if how == "achat":
+        asyncio.run(agent.achat("hi", stream=False))
+    else:
+        agent.chat("hi", stream=False)
+    assert "input_image" in json.dumps(requests_seen[1][1]["input"])

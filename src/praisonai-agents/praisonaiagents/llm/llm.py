@@ -5947,9 +5947,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # With tools this stream uses Chat Completions, where these models have no
             # web search. get_response() runs the tool loop over the Responses API.
             stream_turns = kwargs.pop("_tool_turns", None)
+            kwargs.pop("emit_events", None)
+            caller_callback = kwargs.pop("stream_callback", None)
             said = []  # also what the model writes before a tool call
 
             def collect(event):
+                if caller_callback is not None:
+                    caller_callback(event)
                 if event.type.value == "delta_text" and event.content and not event.is_reasoning:
                     said.append(event.content)
 
@@ -5965,8 +5969,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if stream_turns is not None:
                 stream_turns.extend(_tool_turns_for_response(captured, answer))
             spoken = "".join(said)
-            if answer and not spoken.rstrip().endswith(answer.rstrip()):
-                spoken = answer
+            if answer and answer.strip() not in spoken:
+                spoken += answer  # one that no event carried, e.g. at the step limit
             if spoken:
                 yield spoken
             return
