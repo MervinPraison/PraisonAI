@@ -207,6 +207,7 @@ class TestDispatcherRouting(unittest.TestCase):
         for argv in (
             ["-p", "hi", "--output", "typo", "--json"],
             ["-p", "hi", "--output=typo", "--output-format", "json"],
+            ["-p", "hi", "--output=typo", "--output", "json", "--dry-run"],
         ):
             with self.subTest(argv=argv):
                 sys.argv = ["praisonai", *argv]
@@ -243,10 +244,11 @@ class TestDispatcherRouting(unittest.TestCase):
 
         for options, incompatible in (
             (["--dry-run"], "--dry-run"),
+            (["--output", "json", "--dry-run"], "--dry-run"),
             (["--explain", "--llm=model-name"], "--explain"),
             (["--explain", "--llm", "model-name"], "--explain"),
         ):
-            argv = ["-p", "hi", "--output", "editor", *options]
+            argv = ["-p", "hi", *options, "--output", "editor"]
             with self.subTest(argv=argv):
                 sys.argv = ["praisonai", *argv]
                 stderr = StringIO()
@@ -258,6 +260,36 @@ class TestDispatcherRouting(unittest.TestCase):
                 self.assertIn(f"--output editor cannot be combined with {incompatible}", stderr.getvalue())
                 typer.assert_not_called()
                 legacy.assert_not_called()
+
+    def test_explicit_prompt_uses_the_last_output_mode(self):
+        for options, forwarded in (
+            (["--output", "json", "--dry-run"], ["--output", "json", "--dry-run"]),
+            (["-o=json", "--dry-run"], ["-o", "json", "--dry-run"]),
+            (["--output", "actions"], ["--output", "actions"]),
+        ):
+            argv = ["-p", "hi", "--output", "editor", *options]
+            with self.subTest(argv=argv):
+                self.assertEqual(
+                    self.route(argv),
+                    ("typer", ["run", "hi", "--output", "editor", *forwarded]),
+                )
+
+    def test_global_formatting_preserves_legacy_prompt_behavior(self):
+        for legacy_flags in (
+            ["--resume", "chat-session"],
+            ["-q"],
+            ["-v", "-v"],
+            ["--framework", "crewai"],
+        ):
+            for global_flags in (["--json"], ["--output-format", "json"]):
+                argv = ["-p", "hi", *legacy_flags, *global_flags]
+                with self.subTest(argv=argv):
+                    self.assertEqual(self.route(argv), ("legacy", argv))
+
+        self.assertEqual(
+            self.route(["-p", "hi", "--resume", "run-id", "--durable", "--json"]),
+            ("typer", ["--json", "run", "hi", "--resume", "run-id", "--durable"]),
+        )
 
     def test_explicit_prompt_keeps_legacy_compatible_variants(self):
         for args in (

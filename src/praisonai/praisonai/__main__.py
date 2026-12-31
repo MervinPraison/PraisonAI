@@ -57,6 +57,7 @@ _RUN_OUTPUT_MODES = frozenset(
 )
 _LEGACY_PROMPT_COMPAT_OPTS = frozenset({"--framework", "--resume", "--quiet", "-q"})
 _LEGACY_PROMPT_OPTS = frozenset({"-p", "--prompt"})
+_GLOBAL_FORMAT_OPTS = frozenset({"--json", "--output-format"})
 # The options of the modern engine that legacy knows too. It ignores any other one.
 _COMMON_OPTS = _LEGACY_PROMPT_COMPAT_OPTS | {
     "--approval", "--approval-timeout", "--approve-all-tools", "--file", "-f", "--image",
@@ -464,11 +465,11 @@ def _prompt_needs_legacy(argv, value_opts, *, explicit_prompt_options=None):
       - ``-t=x``: Click reads the value as ``=x`` unless explicit prompt routing
         normalizes it.
 
-    For an explicit prompt, let legacy diagnose invalid ``--output`` values.
-    Legacy editor mode can coexist with global output flags. Reject modern
-    behavior options with editor mode before legacy can ignore those options.
-    Other compatibility cases keep modern routing when legacy would lose a
-    second file or an option it does not know.
+    For an explicit prompt, let legacy diagnose any invalid ``--output`` value,
+    then use the last output option to select the engine. Global formatting flags
+    do not change compatibility. Reject modern behavior options with editor mode
+    before legacy can ignore them. Other compatibility cases keep modern routing
+    when legacy would lose a second file or an option it does not know.
 
     A test compares the options of both parsers, so a new common one is noticed.
     """
@@ -481,23 +482,25 @@ def _prompt_needs_legacy(argv, value_opts, *, explicit_prompt_options=None):
     explicit_prompt = explicit_prompt_options is not None
     flag_names = {name for name, _value, _arg in options}
     if explicit_prompt:
-        legacy_output_values = {
-            value
-            for name, value, _arg in options
-            if name == "--output" and value not in _RUN_OUTPUT_MODES
-        }
-        if legacy_output_values:
-            if legacy_output_values == {"editor"}:
-                behavioral_flags = sorted(
-                    (flag_names & explicit_prompt_options)
-                    - _COMMON_OPTS - {"--json", "--output-format"}
+        flag_names -= _GLOBAL_FORMAT_OPTS
+        output_options = [
+            (name, value) for name, value, _arg in options if name in ("--output", "-o")
+        ]
+        if any(
+            name == "--output" and value != "editor" and value not in _RUN_OUTPUT_MODES
+            for name, value in output_options
+        ):
+            return True
+        if output_options and output_options[-1] == ("--output", "editor"):
+            behavioral_flags = sorted(
+                (flag_names & explicit_prompt_options) - _COMMON_OPTS - {"-o"}
+            )
+            if behavioral_flags:
+                print(
+                    f"Error: --output editor cannot be combined with {', '.join(behavioral_flags)}.",
+                    file=sys.stderr,
                 )
-                if behavioral_flags:
-                    print(
-                        f"Error: --output editor cannot be combined with {', '.join(behavioral_flags)}.",
-                        file=sys.stderr,
-                    )
-                    sys.exit(2)
+                sys.exit(2)
             return True
     if (
         sum(name in ("--file", "-f") for name, _value, _arg in options) > 1
@@ -511,7 +514,7 @@ def _prompt_needs_legacy(argv, value_opts, *, explicit_prompt_options=None):
         return False
     return sum(name in ("--verbose", "-v") for name, _value, _arg in options) > 1 or any(
         name in _LEGACY_PROMPT_COMPAT_OPTS
-        or (name == "--output" and value not in _RUN_OUTPUT_MODES)
+        or (not explicit_prompt and name == "--output" and value not in _RUN_OUTPUT_MODES)
         or (name == "--image" and "," in value)
         or (not explicit_prompt and arg.startswith("-t="))
         for name, value, arg in options
