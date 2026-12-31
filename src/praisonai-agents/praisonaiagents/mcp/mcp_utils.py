@@ -125,8 +125,8 @@ def python_type_to_json_schema(python_type: Any) -> Dict[str, Any]:
             # Optional[T] case
             return python_type_to_json_schema(non_none_args[0])
         elif len(non_none_args) > 1:
-            # Union of multiple types
-            return {"oneOf": [python_type_to_json_schema(arg) for arg in non_none_args]}
+            # Union of multiple types; anyOf, since a value may match more than one
+            return {"anyOf": [python_type_to_json_schema(arg) for arg in non_none_args]}
         return {}
     
     # Handle tuple
