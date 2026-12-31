@@ -221,7 +221,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5896`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5897`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:2847`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 22
 
@@ -438,8 +438,8 @@ TS-only members: `options`?
 
 ### `FileTracker.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:384`
-- TypeScript: `src/praisonai-ts/src/knowledge/indexing.ts:631`
+- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:395`
+- TypeScript: `src/praisonai-ts/src/knowledge/indexing.ts:613`
 - Counts: 2 python params: 1 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 2
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
