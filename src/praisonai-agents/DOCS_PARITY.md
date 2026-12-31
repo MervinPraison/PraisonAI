@@ -21,11 +21,11 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Agent | 22 | 67 | 21481 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3571 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 793 |
-| ✅ Approval | 1 | 10 | 5642 |
+| ✅ Approval | 1 | 10 | 5645 |
 | ✅ Audio | 2 | 12 | 1076 |
 | ✅ Auto Generation | 5 | 12 | 4152 |
 | ✅ Autonomy | 3 | 7 | 3178 |
-| ✅ Bots | 7 | 44 | 18522 |
+| ✅ Bots | 7 | 44 | 18530 |
 | ✅ Budget | 1 | 1 | 287 |
 | ✅ CLI | 5 | 128 | 40179 |
 | ✅ Chunking | 2 | 1 | 295 |
@@ -43,16 +43,16 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 622 |
 | ✅ Files | 2 | 7 | 2970 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 119 | 46497 |
+| ✅ Gateway | 7 | 119 | 46553 |
 | ✅ Guardrails | 5 | 5 | 2892 |
 | ✅ Handoffs | 11 | 6 | 2771 |
 | ✅ Hooks | 2 | 9 | 5563 |
 | ✅ Image | 1 | 12 | 1955 |
 | ✅ Knowledge | 4 | 18 | 5830 |
-| ✅ LLM | 3 | 19 | 7685 |
+| ✅ LLM | 3 | 19 | 7714 |
 | ✅ Loops | 4 | 5 | 1705 |
 | ✅ MCP | 1 | 72 | 19643 |
-| ✅ Memory | 6 | 18 | 7029 |
+| ✅ Memory | 6 | 18 | 7039 |
 | ✅ OCR | 2 | 1 | 291 |
 | ✅ Observability | 2 | 24 | 3081 |
 | ✅ Optimizer | 1 | 2 | 821 |
@@ -81,7 +81,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Video | 2 | 13 | 2125 |
 | ✅ Vision | 2 | 1 | 354 |
 | ✅ Web | 3 | 10 | 3144 |
-| ✅ Workflows | 5 | 23 | 11106 |
+| ✅ Workflows | 5 | 23 | 11185 |
 
 ## Documentation Without Features
 
