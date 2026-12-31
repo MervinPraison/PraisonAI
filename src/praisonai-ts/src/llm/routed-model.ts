@@ -223,9 +223,14 @@ function answeredBy<R extends { usage?: Partial<TokenUsage> }>(model: string, re
   return result.usage ? { ...result, usage: { ...result.usage, model } } : result;
 }
 
-/** The text of the last message that the user wrote. What follows a tool result comes from the agent. */
+/** How the messages begin that bring the pictures of tools, see `agent/features/tool-pictures.ts`. */
+const FROM_TOOLS = /^\((An earlier picture was here|The pictures of the tools)|^Returned by the tool /;
+
+/** The text of the last message that the user wrote. */
 function lastQuestion(messages: GenerateTextOptions['messages']): string {
-  const content: unknown = messages.filter(({ role }, i) => role === 'user' && messages[i - 1]?.role !== 'tool').pop()?.content;
-  if (typeof content === 'string') return content;
-  return Array.isArray(content) ? content.map((part) => part?.text ?? '').join(' ') : '';
+  const textOf = (content: any): string => (typeof content === 'string' ? content
+    : Array.isArray(content) ? content.map((part) => part?.text ?? '').join(' ') : '');
+  // Right after a tool result, the agent's own picture message is not a question.
+  const asked = messages.filter(({ role, content }, i) => role === 'user' && !(messages[i - 1]?.role === 'tool' && FROM_TOOLS.test(textOf(content))));
+  return textOf(asked.pop()?.content);
 }

@@ -34,7 +34,7 @@ function readPart(part: any): { text: string; picture?: PictureLink } | undefine
   const type = /^data:([^;,]+)[;,]/.exec(picture?.url ?? '')?.[1];
   if (!picture || !type) return undefined;
   if (!FORMATS.test(picture.url)) return { text: `[image: ${type}, not shown: use PNG, JPEG, GIF or WebP]` };
-  if (picture.url.length > MAX_LENGTH) return { text: `[image: ${type}, not shown: larger than 5 MB]` };
+  if (picture.url.length > MAX_LENGTH) return { text: `[image: ${type}, not shown: larger than 5 MB as base64]` };
   return { text: `[image: ${type}]`, picture };
 }
 

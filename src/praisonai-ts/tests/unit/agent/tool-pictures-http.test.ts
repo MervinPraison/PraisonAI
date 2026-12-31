@@ -2,6 +2,7 @@
 import { startModelServer, type ModelScript, type ModelServer, type RecordedRequest } from '../../helpers/http-model-server';
 import { Agent, type SimpleAgentConfig } from '../../../src/agent/simple';
 import { RouterAgent } from '../../../src/agent/router';
+import { toolCallOutput } from '../../../src/mcp/result';
 import { MemoryDbAdapter } from '../../../src/db/memory-adapter';
 import { resetObservabilityAdapter, setObservabilityAdapter } from '../../../src/observability';
 import { MemoryObservabilityAdapter } from '../../../src/observability/adapters/memory';
@@ -85,7 +86,7 @@ describe('a picture that a tool returns', () => {
     const big = 'iVBOR'.padEnd(5_000_000, 'A');
     await agentWith(() => [{ type: 'image', data: 'AAAA', mimeType: 'image/tiff' }, { type: 'image', data: big, mimeType: 'image/png' }], once()).chat('go');
     expect(server.requests[1].messages[server.requests[1].messages.length - 1]).toMatchObject({
-      role: 'tool', content: '[image: image/tiff, not shown: use PNG, JPEG, GIF or WebP]\n[image: image/png, not shown: larger than 5 MB]',
+      role: 'tool', content: '[image: image/tiff, not shown: use PNG, JPEG, GIF or WebP]\n[image: image/png, not shown: larger than 5 MB as base64]',
     });
   });
 
@@ -163,6 +164,17 @@ describe('a model that cannot read pictures', () => {
     expect(warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'))).toHaveLength(0);
   });
 
+  it('is made shorter first when it is too long, and keeps its pictures', async () => {
+    let asked = 0;
+    const tooLong = { status: 400, error: { message: "This model's maximum context length is exceeded", code: 'context_length_exceeded' } };
+    const script = [{ text: 'a'.repeat(4000) }, { tools: [{ name: 'look', args: {} }] }, tooLong, { text: 'I see it.' }];
+    const agent = agentWith(() => shot(), () => script[asked++]);
+    await agent.chat('b'.repeat(4000));
+    expect(await agent.chat('go')).toBe('I see it.');
+    expect(shownIn(server.requests[server.requests.length - 1])).toEqual([png()]);
+    expect(warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'))).toHaveLength(0);
+  });
+
   it('does not lose the pictures of the user', async () => {
     const agent = agentWith(() => 1, () => ({ status: 400, error: { message: 'no' } }));
     await expect(agent.chat('go', { attachments: [url()] })).rejects.toThrow();
@@ -214,4 +226,10 @@ describe('what is kept of a picture', () => {
     const agent = agentWith(() => shot(), (_, index) => (index === 0 ? { text: 'Let me look.', tools: [{ name: 'look', args: {} }] } : { text: '' }), { maxIterations: 1 });
     expect(await agent.chat('go')).toBe('Let me look.');
   });
+});
+
+it('an MCP picture that cannot be read is a marker, and the others are shown', () => {
+  const good = { type: 'image', data: png(), mimeType: 'image/png' };
+  expect(toolCallOutput('look', { content: [good, { type: 'image', data: '<svg>', mimeType: 'image/svg+xml' }] }, true))
+    .toEqual([good, { type: 'text', text: '[image: image/svg+xml]' }]);
 });

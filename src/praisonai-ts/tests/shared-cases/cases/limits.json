@@ -95,7 +95,7 @@
     },
     "differs": {
       "python": {
-        "why": "Both tell the model in the answers of the tool that it repeats itself. Python then runs the eighth call and fails, with no stop reason of its own. JavaScript stops before the eighth and asks for an answer with what is there.",
+        "why": "Both tell the model in the answers of the tool that it repeats itself, Python from the third call on and JavaScript from the fourth equal result. Python then runs the eighth call and fails, with no stop reason of its own. JavaScript stops before the eighth and asks for an answer with what is there.",
         "expect": {
           "results": [{"failed": "…No progress detected…"}],
           "stopReasons": ["completed"],

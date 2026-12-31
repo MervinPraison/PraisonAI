@@ -20,7 +20,9 @@ export function isToolCallResult(value: any): boolean {
 
 const hasText = (block: ContentBlock) => Boolean((block.text ?? block.resource?.text)?.trim());
 
-const isPicture = (block: ContentBlock) => block?.type === 'image' && typeof block.data === 'string';
+/** A picture block with data that can be read; any other stays a short marker. */
+const isPicture = (block: ContentBlock) =>
+  block?.type === 'image' && typeof block.data === 'string' && /^[A-Za-z0-9+/\s]+={0,2}\s*$/.test(block.data);
 
 /** Whether `text` is only the JSON of `value`, as the MCP specification asks servers to send it. */
 function isJsonOf(text: string, value: unknown): boolean {

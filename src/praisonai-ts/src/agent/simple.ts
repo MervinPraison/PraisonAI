@@ -2361,16 +2361,17 @@ export class Agent {
     };
     // A cancelled run is not a transient failure.
     const mayRepeat = () => !signal?.aborted && turn.transcript.canRepeatModelCall();
-    const askOf = (agent: this) => ConversationWindow.attempt(
-      () => withPictures(
+    // A request that is too long is made shorter first; pictures are left out when that is not enough.
+    const askOf = (agent: this) => withPictures(
+      () => ConversationWindow.attempt(
         () => withTurnSeed(agent, turn.seed, () => agent.runTurnOnce(turn, countingSink, signal, onEvent)),
         turn.transcript,
         mayRepeat,
-        (error) => Logger.warn(`Agent ${this.name}: ${agent.llm} refused the pictures that a tool returned, and got the text only. Use a model that can read pictures.`, error),
+        (from, to) => Logger.warn(`Agent ${this.name}: the request was too long for ${agent.llm}. Trying again with less of the conversation (about ${from} -> ${to} tokens).`),
       ),
       turn.transcript,
       mayRepeat,
-      (from, to) => Logger.warn(`Agent ${this.name}: the request was too long for ${agent.llm}. Trying again with less of the conversation (about ${from} -> ${to} tokens).`),
+      (error) => Logger.warn(`Agent ${this.name}: ${agent.llm} refused the pictures that a tool returned, and got the text only. Use a model that can read pictures.`, error),
     );
     // Asks for the answer; again, shorter or of another model when that fails. A tool that ran does not run again.
     const ask = async () => (this.retryConfig || this._llmConfig?.fallbackModels

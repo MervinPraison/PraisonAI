@@ -37,9 +37,9 @@ const MAX_DEPTH = 12;
 const MAX_OBJECTS = 10_000;
 
 export function redactText(text: string): string {
-  const kept = text.length > TEXT_LIMIT ? `${text.slice(0, TEXT_LIMIT)}...[${text.length} chars]` : text;
+  const short = text.replace(BASE64, (data) => `[${data.length} characters of base64]`);
+  const kept = short.length > TEXT_LIMIT ? `${short.slice(0, TEXT_LIMIT)}...[${text.length} chars]` : short;
   return kept
-    .replace(BASE64, (data) => `[${data.length} characters of base64]`)
     .replace(HEADER_VALUE, `$1${REDACTED}$2`)
     .replace(URL_USER, `$1${REDACTED}@`)
     .replace(URL_BOT_TOKEN, `/bot${REDACTED}`)
