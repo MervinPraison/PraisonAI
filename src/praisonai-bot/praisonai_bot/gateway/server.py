@@ -6909,14 +6909,29 @@ class WebSocketGateway:
                                 session, agent, content, controller, timeout,
                                 **({"attachments": list(file_paths)} if files else {}),
                             )
+                except InterruptedError as e:
+                    logger.info("Agent turn interrupted in queue processor: %s", e)
+                    outcome_status = "error"
+                    try:
+                        turn_error = _turn_error_payload(e)
+                    except Exception:  # pragma: no cover - never mask the turn failure
+                        turn_error = None
+                    reason = (
+                        controller.reason
+                        or (
+                            "timeout"
+                            if turn_error is not None and turn_error.get("code") == "timeout"
+                            else "user"
+                        )
+                    )
+                    response = self._finalise_aborted_turn(controller, reason)
                 except Exception as e:
                     logger.error(f"Agent error in queue processor: {e}")
                     response = f"Error: {str(e)}"
                     outcome_status = "error"
                     try:
                         turn_error = _turn_error_payload(e)
-                        if not isinstance(e, InterruptedError):
-                            response = f"Error: {turn_error['message']}"
+                        response = f"Error: {turn_error['message']}"
                     except Exception:  # pragma: no cover - never mask the turn failure
                         turn_error = None
                 else:
