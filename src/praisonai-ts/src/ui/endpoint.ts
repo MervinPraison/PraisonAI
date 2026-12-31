@@ -52,6 +52,7 @@ export abstract class AgentEndpoint {
     this.corsOrigins = options.corsOrigins;
     this.maxSessions = options.maxSessions ?? 1000;
     setHidden(this, { agent: options.agent, agents: options.agents, authToken: options.authToken, server: undefined });
+    markServesOthers(); // also when mounted in a server of one's own
   }
 
   /** The answer to a request for one of this server's routes, or `undefined`. */
@@ -72,7 +73,6 @@ export abstract class AgentEndpoint {
     this.requireAgent();
     this.authToken ||= process.env.PRAISONAI_LAUNCH_AUTH_TOKEN || undefined;
     requireBindToken(host, this.authToken, { server: `${this.kind}.serve()`, hint: `Pass new ${this.kind}({ authToken }) or set PRAISONAI_LAUNCH_AUTH_TOKEN` });
-    markServesOthers();
     const { createServer } = await import('http');
     const router = this.getRouter();
     const server = createServer((req, res) => {

@@ -262,15 +262,15 @@ function timeLimit(seconds?: number): TimeLimit {
 /** The function that answers a request body: the handler, or the agent. */
 function resolveRun(config: RouteHandlerConfig): (body: any, signal: AbortSignal, deadline?: AbortSignal) => Promise<any> {
   const { agent, handler } = config;
+  if (typeof handler !== 'function' && typeof agent !== 'function' && typeof agent?.chat !== 'function') {
+    throw new Error('A route handler needs an `agent` or a `handler` function.');
+  }
   markServesOthers();
   if (typeof handler === 'function') return (body, signal) => handler(body, { signal });
-  if (typeof agent === 'function' || typeof agent?.chat === 'function') {
-    return async (body, signal, deadline) => {
-      const { runAgentRequest } = await import('./request-agent');
-      return runAgentRequest(agent, body, config.streaming === true, signal, deadline);
-    };
-  }
-  throw new Error('A route handler needs an `agent` or a `handler` function.');
+  return async (body, signal, deadline) => {
+    const { runAgentRequest } = await import('./request-agent');
+    return runAgentRequest(agent!, body, config.streaming === true, signal, deadline);
+  };
 }
 
 /** The answer to a request body in the format `useChat` reads. */

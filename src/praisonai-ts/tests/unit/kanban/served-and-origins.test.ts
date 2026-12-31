@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { Agent } from '../../../src/agent';
 import { createPagesHandler, createRouteHandler } from '../../../src/ai/nextjs';
 import { createHonoHandler } from '../../../src/ai/server';
 import { openTurns, type TurnApproval } from '../../../src/ai/tool-approval';
@@ -11,6 +12,7 @@ import { getKanbanTools, SQLiteKanbanStore } from '../../../src/kanban';
 import { MCPServer } from '../../../src/mcp/server';
 import { AgentSessions } from '../../../src/os/agent-sessions';
 import { AgentOS } from '../../../src/os/agentos';
+import { A2A } from '../../../src/ui/a2a';
 import { servesOthers } from '../../../src/utils/serves-others';
 import { hasPython, inPython } from './python';
 
@@ -314,10 +316,8 @@ describe('a server marks the process as serving others', () => {
   const starts: Array<[string, () => unknown]> = [
     ['a route handler of your own', () => createRouteHandler({ handler: async () => 'ok' })],
     ['a pages handler', () => createPagesHandler({ handler: async () => 'ok' })],
-    ['a server handler, once it answers', () => createHonoHandler({ handler: async () => 'ok' })({
-      req: { method: 'POST', json: async () => ({}), header: () => undefined, raw: new Request('http://x/', { method: 'POST', body: '{}' }) },
-      header: () => {}, json: (value: unknown) => value, body: (value: unknown) => value,
-    })],
+    ['a server handler', () => createHonoHandler({ handler: async () => 'ok' })],
+    ['an endpoint mounted in a server of your own', () => new A2A({ agent: new Agent({ instructions: 'Help.' }) })],
     ['a webhook server', async () => (await startWebhookServer(async () => new Response('ok'), {
       port: 0, host: '127.0.0.1', path: '/hook', name: 'test', secret: 'test-secret',
     })).close()],
@@ -336,5 +336,11 @@ describe('a server marks the process as serving others', () => {
     expect(servesOthers()).toBe(true);
     const task = await board.createTask({ title: 'Asked for over the network' });
     expect(await board.madeForOthers(task.id)).toBe(true);
+  });
+
+  it('leaves the process as it was when the route handler cannot be made', () => {
+    forget();
+    expect(() => createRouteHandler({})).toThrow('needs an `agent` or a `handler`');
+    expect(servesOthers()).toBe(false);
   });
 });
