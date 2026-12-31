@@ -715,3 +715,30 @@ def test_a_given_password_counts_while_there_is_no_login(tmp_path):
     assert _start(tmp_path, "--password", given)[1] == given
     (tmp_path / "langfuse" / ".env").write_text(f"LANGFUSE_INIT_USER_PASSWORD={saved}\n")
     assert _start(tmp_path)[1] == saved
+
+
+def test_a_start_keeps_the_other_settings_of_the_env_file(start):
+    env = start.repo / ".env"
+    env.write_text("# mine\nENCRYPTION_KEY=mine\nSALT=mysalt\nLANGFUSE_INIT_ORG_NAME=Acme\n")
+
+    for _ in range(2):
+        result, _ports = start()
+        assert result.exit_code == 0, result.output
+
+    lines = env.read_text().splitlines()
+    for line in ("# mine", "ENCRYPTION_KEY=mine", "SALT=mysalt", "LANGFUSE_INIT_ORG_NAME=Acme",
+                 "LANGFUSE_INIT_ORG_ID=default-org"):
+        assert lines.count(line) == 1
+
+
+@pytest.mark.parametrize("args", [["start", "--port", "8080"], ["init", "-pw", "mypass123", "--port", "8080"]])
+def test_start_and_init_start_the_server(tmp_path, args):
+    (tmp_path / "langfuse").mkdir()
+    (tmp_path / "langfuse" / "docker-compose.yml").write_text(COMPOSE)
+    done = MagicMock(returncode=0, stdout="", stderr="")
+    with patch("praisonai.cli.commands.langfuse.subprocess.run", return_value=done), \
+            patch("requests.get", return_value=MagicMock(status_code=200)):
+        result = runner.invoke(app, [*args, "--data-dir", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "LANGFUSE_INIT_USER_EMAIL=admin@langfuse.com" in (tmp_path / "langfuse" / ".env").read_text()

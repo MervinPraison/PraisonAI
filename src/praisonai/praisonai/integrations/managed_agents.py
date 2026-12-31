@@ -879,6 +879,9 @@ class AnthropicManagedAgent(ManagedBackendBase):
             if self.on_custom_tool:
                 try:
                     result = self.on_custom_tool(name, tool_input)
+                    if inspect.iscoroutine(result):
+                        from praisonaiagents.utils.async_bridge import run_coroutine_from_any_context
+                        result = run_coroutine_from_any_context(result, timeout=None)
                 except Exception as exc:
                     result = f"Error: {exc}"
                     logger.warning("[managed] custom tool error: %s", exc)
