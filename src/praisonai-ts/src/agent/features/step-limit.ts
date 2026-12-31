@@ -6,6 +6,7 @@
 import type { StopReason } from '../simple';
 import { stopReasonFor } from '../finish-reason';
 import { stableStringify } from './autonomy';
+import { isPictureMessage } from './tool-pictures';
 import { isReadTool } from './tool-round';
 
 type ToolChoice = 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
@@ -22,6 +23,8 @@ const REPEATING =
 
 /** Python `LoopGuardConfig.no_progress_halt`. */
 const MAX_REPEATS = 8;
+/** From this equal result on, the model is told (Python adds a `[loop-guard]` line). */
+const HINT_REPEATS = 4;
 
 /**
  * Ends a run whose model repeats one call and keeps getting one result. One per turn.
@@ -68,6 +71,12 @@ export class RepeatGuard {
       'It was not run again. Answer with what you already know.';
   }
 
+  /** What the model is told along with a result it keeps getting, so that it can change its way. */
+  hint(): string | undefined {
+    return this.runs < HINT_REPEATS ? undefined
+      : `"${this.tool}" has now given this same result ${this.runs} times in a row. Use what you have, or try something else.`;
+  }
+
   /** Note the results of a round, in call order. Another call or another result starts the count again. */
   record(toolCalls: readonly any[], answers: ReadonlyArray<{ content: string }>): void {
     this.begun = 0;
@@ -111,7 +120,7 @@ export function answerAtLimit(
     const reason = stopReasonFor(answer.finishReason, answer.text);
     return { text: answer.text, stopReason: reason === 'completed' ? stopReason : reason };
   }
-  for (let i = messages.length - 1; i >= 0 && messages[i].role !== 'user'; i--) {
+  for (let i = messages.length - 1; i >= 0 && (messages[i].role !== 'user' || isPictureMessage(messages[i])); i--) {
     const { role, content } = messages[i];
     if (role === 'assistant' && typeof content === 'string' && content.trim()) return { text: content, stopReason };
   }

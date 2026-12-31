@@ -18,6 +18,10 @@ beforeEach(async () => {
   model = await startModelServer();
   mcpServer = await startOfficialServer({ setup: server => {
     server.registerTool('silent', {}, async () => ({ content: [], isError: true }));
+    const picture = { type: 'image' as const, data: 'iVBORw0KGgo=', mimeType: 'image/png' };
+    server.registerTool('photo', {}, async () => ({ content: [{ type: 'text', text: 'the door' }, picture] }));
+    server.registerTool('measured', {}, async () => ({ content: [picture], structuredContent: { width: 3 } }));
+    server.registerTool('broken', {}, async () => ({ content: [picture], isError: true }));
   } });
   url = `${mcpServer.base}/mcp`;
 });
@@ -72,6 +76,25 @@ it.each<[string, () => Promise<any>]>([
   expect(silent.ok).toEqual([false]);
   expect(silent.told).toContain("MCP tool 'silent' reported an error");
   expect(await call(tools, 'add', { a: 1, b: 2 })).toEqual({ ok: [true], told: '3' });
+
+  // A picture goes to the model as a picture, and its text stays what it was.
+  const lastMessage = () => model.requests[model.requests.length - 1].messages.slice(-1)[0];
+  const shown = { role: 'user', content: [expect.objectContaining({ type: 'text' }), { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }] };
+  expect(await call(tools, 'photo')).toEqual({ ok: [true], told: 'the door\n[image: image/png]' });
+  expect(lastMessage()).toEqual(shown);
+  expect(await call(tools, 'measured')).toEqual({ ok: [true], told: '{"width":3}' });
+  expect(lastMessage()).toEqual(shown);
+  expect((await call(tools, 'broken')).ok).toEqual([false]);
+  expect(lastMessage().role).toBe('tool');
+});
+
+it('a picture stays a short text for a caller that is no Agent', async () => {
+  const client = new MCPClient({ serverUrl: url });
+  cleanups.push(() => client.disconnect());
+  const photo = (await client.getToolsAsAISDK()).find((each) => each.function.name === 'photo');
+  expect(await photo.execute({})).toBe('the door\n[image: image/png]');
+  const own = [...(await connect())].find((each: any) => each.name === 'photo') as any;
+  expect(await own.execute({})).toBe('the door\n[image: image/png]');
 });
 
 describe('a tool that needs approval', () => {

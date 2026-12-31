@@ -25,6 +25,8 @@ export interface LoopInput extends Pick<ModelRequest, 'tools' | 'toolChoice' | '
   repeats: Pick<RepeatGuard, 'stopped'>;
   /** Runs the calls of one round; resolves to one tool message for each. */
   runTools(calls: LoopToolCall[]): Promise<LoopMessage[]>;
+  /** Puts the results of a round into `messages`, when more goes with them than the results themselves. */
+  addResults?(results: LoopMessage[]): void;
   /** Before the model is asked again: make `messages` fit. */
   afterRound?(): unknown;
   /** Gets the rest of a reply that the output token limit cut off, and puts them together. */
@@ -65,8 +67,10 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
     return reply;
   };
 
+  const addResults = run.addResults ?? ((results: LoopMessage[]) => { messages.push(...results); });
+
   if (run.unanswered) {
-    messages.push(...await run.runTools(run.unanswered).catch((error) => { throw cancelledOr(error, signal); }));
+    addResults(await run.runTools(run.unanswered).catch((error) => { throw cancelledOr(error, signal); }));
     await run.afterRound?.();
   }
 
@@ -89,7 +93,7 @@ export async function runLoop(run: LoopInput): Promise<LoopEnd> {
     const calls = tools && !wrapUp && reply.toolCalls?.length ? reply.toolCalls : undefined;
     if (tools) messages.push({ role: 'assistant', content: reply.text, tool_calls: calls });
     if (calls) {
-      messages.push(...await run.runTools(calls).catch((error) => { throw cancelledOr(error, signal, reply.text); }));
+      addResults(await run.runTools(calls).catch((error) => { throw cancelledOr(error, signal, reply.text); }));
       await run.afterRound?.();
       continue;
     }

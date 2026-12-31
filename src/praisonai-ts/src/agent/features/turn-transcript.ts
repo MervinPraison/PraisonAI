@@ -38,6 +38,10 @@ export class TurnTranscript {
   /** Text that reached the caller, and where in it the latest model call begins. */
   private shown = '';
   private answerStart = 0;
+  /** The model that refused the pictures of tools in this turn: another one gets them. */
+  withoutPictures?: string;
+  /** A request without them got a reply. */
+  answeredWithout = false;
   /** True once a rejected answer and its reason are part of the conversation. */
   corrected = false;
 

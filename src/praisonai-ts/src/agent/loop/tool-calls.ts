@@ -8,6 +8,7 @@ import { ModelAnswerError } from '../../llm/answer-outcome';
 import { visitorText } from '../../llm/model-error';
 import { wait } from '../../llm/retry';
 import { parseToolArguments } from '../../tools/agent-tools';
+import type { PictureLink } from '../../llm/providers/image-parts';
 import type { ToolContext } from '../../tools/decorator';
 import { traced } from '../../trace/active';
 import { Logger } from '../../utils/logger';
@@ -18,6 +19,7 @@ import { loadNodeOnly } from '../features/node-only';
 import type { ToolPlaceLike } from '../features/placement';
 import type { RepeatGuard } from '../features/step-limit';
 import { executeWithToolConfig, truncateToolOutput, type ToolConfig } from '../features/tool-config';
+import { comparable, keepPictures, readPictures, splitToolResult } from '../features/tool-pictures';
 import { planToolRound, runToolRound } from '../features/tool-round';
 import type { ToolSearchAssembly } from '../features/tool-search';
 import { resolveUnderlyingCall } from '../features/tool-search-option';
@@ -82,6 +84,8 @@ export interface ToolCallOptions {
   onEvent?: (event: AgentEvent) => void;
   /** Filled with every call, at the position it has in the reply, for who reports the steps of a run. */
   record?: RunToolCall[];
+  /** The caller can show the model the pictures that a tool returns (features/tool-pictures.ts). */
+  pictures?: boolean;
 }
 
 /** `name` is part of it because providers other than OpenAI refuse a tool result without one. */
@@ -112,7 +116,7 @@ interface Call {
  * and a `durable` one whose journal cannot be written or that waits for a person.
  */
 export async function runToolCalls(
-  host: ToolHost, toolCalls: readonly LoopToolCall[], { turn, signal, onEvent, record }: ToolCallOptions = {},
+  host: ToolHost, toolCalls: readonly LoopToolCall[], { turn, signal, onEvent, record, pictures }: ToolCallOptions = {},
 ): Promise<ToolAnswer[]> {
   const answers: ToolAnswer[] = new Array(toolCalls.length);
   const durable = turn?.durable;
@@ -130,11 +134,14 @@ export async function runToolCalls(
     call.announced = true;
   };
   // `ok` is said, never guessed: a tool that failed with a message reads like one that succeeded with it.
-  const answer = ({ at, id, name, args, ahead }: Call, ok: boolean, content: string, failure?: unknown): Promise<undefined> | undefined => {
+  const answer = (
+    { at, id, name, args, ahead }: Call, ok: boolean, content: string, failure?: unknown, seen?: PictureLink[],
+  ): Promise<undefined> | undefined => {
     // Again, and for good, when the run goes on.
     if (ahead) return undefined;
     const tell = (): undefined => {
       answers[at] = { role: 'tool', tool_call_id: id, name, content };
+      keepPictures(answers[at], seen);
       if (record) record[at] = { callId: id, name, args, ok, output: content };
       onEvent?.({ type: 'tool_result', callId: id, name, ok, output: content, ...(failure !== undefined && { [MODEL_FAILURE]: failure }) });
     };
@@ -241,19 +248,33 @@ export async function runToolCalls(
         const noted = durable && await durable.begins({ id, name, args: input });
         let result: unknown;
         let content: string;
+        let seen: ReturnType<typeof splitToolResult>;
+        let shownWith: ReturnType<typeof readPictures> | undefined;
+        const added: unknown[] | undefined = pictures ? [] : undefined;
+        // The result as the tool gave it: a hook may change the object itself.
+        let own: string | undefined;
         const passesTo = durable && (host.suspends || shown?.run) && agentBehind(toolFunction(host, name, turn));
         const work = () => runToolWithHooks(host.agent, { ...hooked, args: input }, signal,
-          () => invokeTool(host, name, input, turn, signal, id, noted));
+          async () => {
+            const given = await invokeTool(host, name, input, turn, signal, id, noted, added);
+            if (added?.length) own = asText(given);
+            return given;
+          });
         try {
           result = await (passesTo ? durable.handing({ id, name, args: input }, passesTo, work) : work());
-          content = asText(result);
+          seen = pictures ? splitToolResult(result) : undefined;
+          content = seen?.text ?? asText(result);
+          // A hook that changed the result may have meant to take something out of it: the pictures go too.
+          if (added?.length && asText(result) === own) shownWith = readPictures(added);
+          if (shownWith?.notes.length) content += `\n${shownWith.notes.join('\n')}`;
           if (host.config) content = truncateToolOutput(host.config, content);
         } catch (error) {
           if (passesTo && isSuspended(error)) return void wait(call, error.pendingApprovals);
           return failed(call, error);
         }
-        await answer(call, true, content);
-        await Logger.debug(`Tool call result for ${name}:`, { result });
+        await answer(call, true, content, undefined, [...seen?.pictures ?? [], ...shownWith?.pictures ?? []]);
+        // The data of a picture is not for the log.
+        await Logger.debug(`Tool call result for ${name}:`, { result: seen ? content : result });
       };
     } catch (error) {
       await failed(call, error);
@@ -265,7 +286,10 @@ export async function runToolCalls(
   const alone = together ? planToolRound(asked, (name) => toolRunsAlone(host, name, turn)) : () => true;
   await runToolRound(asked.length, alone, begin, signal);
   if (waiting.length) throw durable!.suspended(waiting);
-  turn?.repeats?.record(asked, answers);
+  turn?.repeats?.record(asked, comparable(answers));
+  // The result that the model reads, and keeps, says that it repeats itself; events and the guard have the plain one.
+  const hint = turn?.repeats?.hint();
+  if (hint && asked.length) answers[asked.length - 1].content += `\n\n${hint}`;
 
   for (let at = asked.length; at < toolCalls.length; at++) {
     if (isRestored(at)) continue;
@@ -359,6 +383,7 @@ function refuseLoop(turn: ToolTurn | undefined, name: string, args: Args): strin
 /** Run a tool, where `toolsRunOn` says and within `toolConfig`. Every tool of an agent runs through here. */
 export function invokeTool(
   host: ToolHost, name: string, args: Args, turn?: ToolTurn, signal?: AbortSignal, callId?: string, noted?: DurableCall,
+  pictures?: unknown[],
 ): Promise<unknown> {
   // One for all attempts of `toolConfig`.
   const key = noted ?? durableCalls.inside?.(host.agent, turn?.prompt, turn, name, args);
@@ -371,7 +396,15 @@ export function invokeTool(
     const context = tool && contextOf(host, input, signal, callId, key);
     const run = handoff
       ? () => host.handOff(handoff, input, turn, signal)
-      : async () => (tool ? fn(input, context) : fn(input));
+      : async () => {
+        if (!tool) return fn(input);
+        if (!pictures) return fn(input, context);
+        // Each attempt has its own pictures: those of one that failed are not the call's.
+        const shown: unknown[] = [];
+        const result = await fn(input, { ...context!, addPicture: (picture: unknown) => void shown.push(picture) });
+        pictures.splice(0, pictures.length, ...shown);
+        return result;
+      };
     const here = key ? () => durableCalls.during!(key, run) : run;
     const placed = place ? () => place.runTool(name, input, here, tool, context) : here;
     return config ? executeWithToolConfig(config, name, placed, (ms) => wait(ms, signal), signal) : placed();

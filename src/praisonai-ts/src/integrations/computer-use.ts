@@ -9,6 +9,7 @@ import {
   createCLIApprovalPrompt as createToolApprovalPrompt,
   type ToolApprovalRequest,
 } from '../ai/tool-approval';
+import type { ToolContext } from '../tools/decorator';
 
 export interface ComputerUseConfig {
   /** Enable browser control */
@@ -259,9 +260,12 @@ export class ComputerUseClient {
         parallel: false,
         description: 'Take a screenshot of the current screen',
         parameters: { type: 'object', properties: {} },
-        execute: async () => {
+        execute: async (_args?: unknown, context?: ToolContext) => {
           const result = await this.screenshot();
-          return JSON.stringify({ width: result.width, height: result.height, hasImage: !!result.base64 });
+          const text = JSON.stringify({ width: result.width, height: result.height, hasImage: !!result.base64 });
+          // An Agent shows its model the picture. Hooks and any other caller get the text.
+          if (result.base64) context?.addPicture?.({ type: 'image', image: result.base64 });
+          return text;
         },
       },
       computer_click: {

@@ -7,6 +7,7 @@ import { connectionOf, getEnv } from './openaiClientOptions';
 import { PROVIDER_DEFAULT_MODELS, resolveDefaultModel } from './default-model';
 import { ModelRouter, type ModelRouterOptions } from './model-router';
 import { withUsage } from './answer-outcome';
+import { isPictureNote } from './providers/image-parts';
 import { Logger } from '../utils/logger';
 import type {
   GenerateObjectOptions, GenerateObjectResult, GenerateTextOptions, GenerateTextResult, LLMProvider, StreamChunk, StreamTextOptions, TokenUsage,
@@ -225,7 +226,9 @@ function answeredBy<R extends { usage?: Partial<TokenUsage> }>(model: string, re
 
 /** The text of the last message that the user wrote. */
 function lastQuestion(messages: GenerateTextOptions['messages']): string {
-  const content: unknown = [...messages].reverse().find(({ role }) => role === 'user')?.content;
-  if (typeof content === 'string') return content;
-  return Array.isArray(content) ? content.map((part) => part?.text ?? '').join(' ') : '';
+  const textOf = (content: any): string => (typeof content === 'string' ? content
+    : Array.isArray(content) ? content.map((part) => part?.text ?? '').join(' ') : '');
+  // Right after a tool result, the agent's own picture message is not a question.
+  const asked = messages.filter(({ role, content }, i) => role === 'user' && !(messages[i - 1]?.role === 'tool' && isPictureNote(textOf(content))));
+  return textOf(asked.pop()?.content);
 }

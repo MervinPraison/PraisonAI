@@ -269,6 +269,12 @@ describe('what a trace may contain', () => {
     const keys = ['sk-proj-abcdefghijkl', 'gsk_abcdefghijklmnop', 'AIzaSyabcdefghijklmnop', 'ghp_abcdefghijklmnop', 'xoxb-123456789012-ab', 'AKIAIOSFODNN7EXAMPLE'];
     for (const key of keys) expect(redactText(`refused: ${key}.`)).toBe('refused: [REDACTED].');
     expect(redactText('a task-list for gsk_ and AIza')).toBe('a task-list for gsk_ and AIza');
+    expect(redactText(`data:image/png;base64,${'A'.repeat(3000)}`)).toBe('data:image/png;base64,[3000 characters of base64]');
+    expect(redactText('A'.repeat(3000))).toBe('[3000 characters of base64]');
+    // A long secret goes as a whole, also when part of it could be base64.
+    expect(redactText(`at https://${'A'.repeat(2500)}:hunter2@host/`)).toBe('at https://[REDACTED]@host/');
+    expect(redactText(`api_key=${'A'.repeat(2500)}-tail`)).toBe('api_key=[REDACTED]');
+    expect(redactText(`Authorization: Bearer ${'A'.repeat(2500)}.tail1`)).not.toContain('tail1');
   });
 
   it.each([

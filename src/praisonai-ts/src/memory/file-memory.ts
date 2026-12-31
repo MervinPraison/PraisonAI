@@ -120,7 +120,8 @@ export class FileMemory {
   }
 
   /**
-   * Add a memory entry
+   * Add a memory entry. A clear() or fromJSON() asked for while it is being
+   * embedded wins: the entry is returned but not stored.
    */
   async add(
     content: string,
@@ -162,7 +163,8 @@ export class FileMemory {
   }
 
   /**
-   * Get a memory entry by ID
+   * Get a memory entry by ID. Waits for an update() of it that is still being
+   * embedded, as getVersions() does.
    */
   async get(id: string): Promise<MemoryEntry | undefined> {
     await this.settled(id);

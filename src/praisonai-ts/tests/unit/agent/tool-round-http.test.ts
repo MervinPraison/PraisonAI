@@ -322,6 +322,25 @@ describe('repeating one call', () => {
     expect(ran).toBe(8);
   });
 
+  it('tells the model from the 4th equal result on, and only the model', async () => {
+    const events: any[] = [];
+    const agent = agentWith({ tools: [named('poll', () => 'pending')] }, stuck);
+    await agent.start('go', undefined, () => undefined, undefined, (event) => events.push(event));
+    const told = server.requests[8].toolMessages.map((m) => m.content);
+    expect(told.slice(0, 3)).toEqual(['pending', 'pending', 'pending']);
+    expect(told.slice(3, 7)).toEqual([4, 5, 6, 7].map((n) =>
+      `pending\n\n"poll" has now given this same result ${n} times in a row. Use what you have, or try something else.`));
+    expect(events.filter((e) => e.type === 'tool_result').slice(0, 7).map((e) => e.output)).toEqual(Array(7).fill('pending'));
+  });
+
+  it('counts afresh after another result', async () => {
+    let ran = 0;
+    const agent = agentWith({ tools: [named('poll', () => (++ran === 4 ? 'moved' : 'pending'))] },
+      (_, index) => (index < 7 ? { tools: [{ name: 'poll', args: { id: 1 } }] } : { text: 'done' }));
+    expect(await agent.chat('go')).toBe('done');
+    expect(server.requests[7].rawBody).not.toContain('times in a row');
+  });
+
   it('also when the arguments can never be read', async () => {
     const agent = agentWith({ tools: [named('poll', () => 1)] },
       ({ body }) => (body.tool_choice === 'none' ? { text: 'I give up' } : { tools: [{ name: 'poll', args: '{"id":' }] }));

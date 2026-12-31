@@ -12,6 +12,7 @@ import type { BackendResolutionResult } from '../llm/backend-resolver';
 import { ApprovalManager, turnApproval } from '../ai/tool-approval';
 import { createDefaultApprovalManager, resolveApprovalOption } from './features/approval-gate';
 import { settledEvents } from './features/turn-transcript';
+import { addToolResults, leavingOutPictures, withPictures } from './features/tool-pictures';
 import { ranOutOfTime, resolveTimeLimit, runTurnUntil } from './features/turn-end';
 import { handoffTools, runToolCalls, toolObjects, type ToolAnswer, type ToolHost, type ToolTurn } from './loop/tool-calls';
 import { roundToolChoice } from './features/step-limit';
@@ -1818,7 +1819,7 @@ export class Agent {
   private processToolCalls(
     toolCalls: any[], signal?: AbortSignal, onEvent?: (event: AgentEvent) => void, turn?: ToolTurn,
   ): Promise<ToolAnswer[]> {
-    return runToolCalls(this.hostOfToolCalls(), toolCalls, { turn, signal, onEvent });
+    return runToolCalls(this.hostOfToolCalls(), toolCalls, { turn, signal, onEvent, pictures: true });
   }
 
   /**
@@ -2360,11 +2361,18 @@ export class Agent {
     };
     // A cancelled run is not a transient failure.
     const mayRepeat = () => !signal?.aborted && turn.transcript.canRepeatModelCall();
-    const askOf = (agent: this) => ConversationWindow.attempt(
-      () => withTurnSeed(agent, turn.seed, () => agent.runTurnOnce(turn, countingSink, signal, onEvent)),
+    // A request that is too long is made shorter first; pictures are left out when that is not enough.
+    const askOf = (agent: this) => withPictures(
+      () => ConversationWindow.attempt(
+        () => withTurnSeed(agent, turn.seed, () => agent.runTurnOnce(turn, countingSink, signal, onEvent)),
+        turn.transcript,
+        mayRepeat,
+        (from, to) => Logger.warn(`Agent ${this.name}: the request was too long for ${agent.llm}. Trying again with less of the conversation (about ${from} -> ${to} tokens).`),
+      ),
       turn.transcript,
+      agent.llm,
       mayRepeat,
-      (from, to) => Logger.warn(`Agent ${this.name}: the request was too long for ${agent.llm}. Trying again with less of the conversation (about ${from} -> ${to} tokens).`),
+      (error) => Logger.warn(`Agent ${this.name}: ${agent.llm} refused the pictures that a tool returned, and got the text only. If it cannot read pictures, use a model that can.`, error),
     );
     // Asks for the answer; again, shorter or of another model when that fails. A tool that ran does not run again.
     const ask = async () => (this.retryConfig || this._llmConfig?.fallbackModels
@@ -2574,7 +2582,7 @@ export class Agent {
       // Until the run ends, so that callers can tell a completed run from a truncated one.
       this.lastStopReason = turn.stopReason = null;
       const end = await runLoop({
-        port: this.portToOwnModel(),
+        port: leavingOutPictures(this.portToOwnModel(), transcript, this.llm),
         messages,
         tools,
         toolChoice: turn.toolChoice,
@@ -2593,6 +2601,7 @@ export class Agent {
           const run = () => this.processToolCalls(calls, signal, onEvent, turn);
           return turn.durable ? turn.durable.decided(messages[messages.length - 1].content, calls).then(run) : run();
         },
+        addResults: (results) => addToolResults(messages, results as ToolAnswer[]),
         afterRound: fitContext,
         rest: async (...cut) => (await import('./loop/continuation')).withRest(this, turn, ...cut),
       });

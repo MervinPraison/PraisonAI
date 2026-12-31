@@ -31,7 +31,7 @@ function toLink(image: unknown, mediaType?: string): string {
   if (image instanceof URL) return image.href;
   if (typeof image === 'string' && /^(https?:|data:)/i.test(image)) return image;
   const base64 = typeof image === 'string' ? image : base64Of(image);
-  if (!base64 || !/^[A-Za-z0-9+/\s]+={0,2}\s*$/.test(base64)) {
+  if (!base64 || !isBase64Data(base64)) {
     throw new TypeError(
       `Cannot read the picture ${typeof image === 'string' ? JSON.stringify(image.slice(0, 80)) : `(${typeof image})`}. ` +
       'Give an http(s) link, a data URI, base64 text, bytes, or the path of an existing file to createImagePart().'
@@ -45,6 +45,19 @@ function base64Of(value: unknown): string | undefined {
   if (value instanceof ArrayBuffer) return toBase64(new Uint8Array(value));
   return ArrayBuffer.isView(value) ? toBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) : undefined;
 }
+
+/** Whether this is the base64 of something, perhaps in lines. No two parts of the pattern can take the same space. */
+export const isBase64Data = (data: string): boolean => /^\s*[A-Za-z0-9+/][A-Za-z0-9+/\s]*(?:=\s*){0,2}$/.test(data);
+
+/** How the messages begin that an Agent makes about the pictures of tools. The router reads past them. */
+export const PICTURE_NOTES = {
+  returned: 'Returned by the tool ',
+  earlier: '(An earlier picture was here. It is no longer shown.)',
+} as const;
+
+/** Whether this is the whole beginning of such a message: a user can write the first words too. */
+export const isPictureNote = (text: string): boolean => text === PICTURE_NOTES.earlier
+  || (text.startsWith(PICTURE_NOTES.returned) && /^\S+, not written by the user:/.test(text.slice(PICTURE_NOTES.returned.length)));
 
 /** Message content for an OpenAI-compatible API; anything but a picture stays as it is. */
 export function toOpenAIContent<T>(content: T): T {
