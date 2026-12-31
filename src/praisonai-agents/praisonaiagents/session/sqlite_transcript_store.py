@@ -598,15 +598,10 @@ class SqliteTranscriptStore(DefaultSessionStore):
         """
         from contextlib import closing
 
-        from .protocols import SessionHit
-
-        query = (query or "").strip()
-        if not query or (limit is not None and limit <= 0):
+        collector = self._begin_search(query, limit=limit, window=window)
+        if collector is None:
             return []
-        window = max(window, 0)
-
-        needle = query.lower()
-        terms = [t for t in needle.split() if t]
+        consume, finalize = collector
 
         conn = self._connect()
         def records():
@@ -709,7 +704,6 @@ class SqliteTranscriptStore(DefaultSessionStore):
                 if temporary is not None:
                     temporary.cleanup()
 
-        hits: List[tuple] = []
         with closing(records()) as rows:
             for row in rows:
                 try:
@@ -718,76 +712,9 @@ class SqliteTranscriptStore(DefaultSessionStore):
                     continue
                 if not isinstance(data, dict):
                     continue
-                messages = self._searchable_messages(data)
-                if not messages:
-                    continue
+                consume("", data)
 
-                best_index = -1
-                best_score = 0.0
-                total_score = 0.0
-                for idx, msg in enumerate(messages):
-                    if not isinstance(msg, dict):
-                        continue
-                    content = str(msg.get("content", ""))
-                    if not content:
-                        continue
-                    lowered = content.lower()
-                    score = 0.0
-                    if needle in lowered:
-                        score += 2.0
-                    score += sum(1.0 for term in terms if term in lowered)
-                    total_score += score
-                    if score > best_score:
-                        best_score = score
-                        best_index = idx
-
-                if best_index < 0:
-                    continue
-
-                start = max(0, best_index - window)
-                end = min(len(messages), best_index + window + 1)
-                context = [
-                    {
-                        "index": i,
-                        "role": messages[i].get("role", ""),
-                        "content": messages[i].get("content", ""),
-                        "timestamp": messages[i].get("timestamp"),
-                        "archived": bool(messages[i].get("archived")),
-                    }
-                    for i in range(start, end)
-                    if isinstance(messages[i], dict)
-                ]
-
-                if self._is_automated_session(data, messages):
-                    total_score *= self.AUTOMATED_DEMOTION
-
-                hit = SessionHit(
-                    session_id=data.get("session_id", ""),
-                    title=self._session_title(data),
-                    when=data.get("updated_at") or data.get("created_at"),
-                    snippet=self._make_snippet(
-                        messages[best_index].get("content", ""), query
-                    ),
-                    score=total_score,
-                    anchor_index=best_index,
-                    messages=context,
-                    bookends=self._bookends(messages, self.BOOKEND_SIZE),
-                )
-                hits.append((self._lineage_key(data), hit))
-
-        hits.sort(key=lambda item: (item[1].score, item[1].when or ""), reverse=True)
-
-        deduped: List[Any] = []
-        seen_lineage: set = set()
-        for lineage, hit in hits:
-            if lineage is not None:
-                if lineage in seen_lineage:
-                    continue
-                seen_lineage.add(lineage)
-            deduped.append(hit)
-            if len(deduped) >= limit:
-                break
-        return deduped
+        return finalize()
 
     # Portable export/import overrides for DB-backed transcripts (Issue #5517)
     # live above on ``export_all``, ``_collect_lineage``, and
