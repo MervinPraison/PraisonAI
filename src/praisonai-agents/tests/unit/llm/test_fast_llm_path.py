@@ -2482,7 +2482,7 @@ def test_an_answer_is_freed_without_the_garbage_collector():
                 "role": "assistant", "content": None,
                 "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}}]}
     gc.collect()
-    was_enabled = gc.isenabled()
+    was_enabled, flags, kept = gc.isenabled(), gc.get_debug(), len(gc.garbage)
     gc.disable()
     try:
         answer = parse_completion(data)
@@ -2490,7 +2490,12 @@ def test_an_answer_is_freed_without_the_garbage_collector():
         assert call.function.name == "f" and answer.usage.total_tokens == 2
         call.model_dump()
         del answer, call
-        assert gc.collect() == 0
+        gc.set_debug(gc.DEBUG_SAVEALL)  # keep what the collector had to free, to look at it
+        gc.collect()
+        # only the views: other threads of the test process may leave their own cycles
+        assert [o for o in gc.garbage[kept:] if type(o).__module__ == parse_completion.__module__] == []
     finally:
+        gc.set_debug(flags)
+        del gc.garbage[kept:]
         if was_enabled:
             gc.enable()
