@@ -693,3 +693,27 @@ def test_daemon_service_configs_export_praisonai_home_when_set(
     for gen in (launchd._generate_plist, systemd._generate_unit, windows._generate_startup_script):
         with pytest.raises(ValueError, match="PRAISONAI_HOME"):
             gen(cfg)
+
+
+def test_kanban_paths_and_migration_work_without_praisonaiagents(tmp_path):
+    """Cross-language TS kanban tests import praisonai_bot.kanban without praisonaiagents."""
+    import subprocess
+    import sys
+
+    bot_src = Path(__file__).resolve().parents[3]
+    home = tmp_path / "custom-home"
+    code = (
+        "import sys\n"
+        "class _Block:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'praisonaiagents' or fullname.startswith('praisonaiagents.'):\n"
+        "            raise ModuleNotFoundError(fullname)\n"
+        "sys.meta_path.insert(0, _Block())\n"
+        "from praisonai_bot.kanban.paths import get_kanban_db_path\n"
+        "p = get_kanban_db_path()\n"
+        "assert str(p).endswith('kanban.db'), p\n"
+    )
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(bot_src), "PRAISONAI_HOME": str(home), "HOME": str(tmp_path)}
+    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+

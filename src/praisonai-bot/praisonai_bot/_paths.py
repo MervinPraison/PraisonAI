@@ -25,8 +25,31 @@ import threading
 from pathlib import Path, PureWindowsPath
 from typing import Iterator, List, Set
 
-from praisonaiagents.paths import DEFAULT_DIR_NAME, ENV_VAR
-from praisonaiagents.tools.path_safety import resolve_inside
+try:
+    from praisonaiagents.paths import DEFAULT_DIR_NAME, ENV_VAR
+    from praisonaiagents.tools.path_safety import resolve_inside
+except ImportError:
+    DEFAULT_DIR_NAME = ".praisonai"
+    ENV_VAR = "PRAISONAI_HOME"
+
+    def resolve_inside(
+        base: Path | str,
+        target: Path | str,
+        *,
+        reject_leaf_symlink: bool = False,
+    ) -> Path:
+        base_path = Path(base).resolve()
+        candidate = Path(target)
+        if not candidate.is_absolute():
+            candidate = base_path / candidate
+        if reject_leaf_symlink and candidate.is_symlink():
+            raise ValueError(f"Symlink refused: {candidate}")
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(base_path)
+        except ValueError as exc:
+            raise ValueError(f"Path {target} escapes root {base}") from exc
+        return resolved
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +155,12 @@ def _marker_path(target_root: Path) -> Path:
 @contextlib.contextmanager
 def _migration_file_lock(target_root: Path) -> Iterator[None]:
     """Serialize legacy migration across both threads and processes."""
-    from praisonaiagents.session.store import FileLock
+    try:
+        from praisonaiagents.session.store import FileLock
+    except ImportError:
+        with _MIGRATION_LOCK:
+            yield
+        return
 
     marker = _marker_path(target_root)
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -165,12 +193,24 @@ def _load_migrated_set(target_root: Path) -> Set[str]:
 
 
 def _save_migrated_set(target_root: Path, migrated: Set[str]) -> None:
-    from praisonaiagents.utils.atomic_io import atomic_write_json
-
     marker = _marker_path(target_root)
+    payload = {"migrated": sorted(migrated)}
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(str(marker), {"migrated": sorted(migrated)}, indent=2)
+        try:
+            from praisonaiagents.utils.atomic_io import atomic_write_json
+        except ImportError:
+            tmp_fd, tmp_name = tempfile.mkstemp(dir=str(marker.parent), prefix=".legacy_migrated.")
+            try:
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2)
+                os.replace(tmp_name, marker)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+        else:
+            atomic_write_json(str(marker), payload, indent=2)
     except OSError as exc:
         logger.error("Could not persist legacy migration marker %s: %s", marker, exc)
         raise LegacyMigrationError(
