@@ -91,11 +91,11 @@ class TestAccuracyEvaluator:
     
     def test_judge_output(self):
         """Test LLM judging of output."""
-        with patch('litellm.completion') as mock_completion:
+        with patch('praisonaiagents.llm.openai_client.get_openai_client') as mock_get_client:
             mock_response = MagicMock()
             mock_response.choices = [MagicMock()]
             mock_response.choices[0].message.content = "SCORE: 8\nREASONING: Good match"
-            mock_completion.return_value = mock_response
+            mock_get_client.return_value.create_completion.return_value = mock_response
             
             def test_func(x):
                 return "4"
@@ -112,11 +112,11 @@ class TestAccuracyEvaluator:
     
     def test_run_returns_accuracy_result(self):
         """Test that run returns AccuracyResult."""
-        with patch('litellm.completion') as mock_completion:
+        with patch('praisonaiagents.llm.openai_client.get_openai_client') as mock_get_client:
             mock_response = MagicMock()
             mock_response.choices = [MagicMock()]
             mock_response.choices[0].message.content = "SCORE: 9\nREASONING: Excellent"
-            mock_completion.return_value = mock_response
+            mock_get_client.return_value.create_completion.return_value = mock_response
             
             def test_func(x):
                 return "4"
@@ -134,11 +134,11 @@ class TestAccuracyEvaluator:
     
     def test_evaluate_output(self):
         """Test evaluate_output method for pre-generated outputs."""
-        with patch('litellm.completion') as mock_completion:
+        with patch('praisonaiagents.llm.openai_client.get_openai_client') as mock_get_client:
             mock_response = MagicMock()
             mock_response.choices = [MagicMock()]
             mock_response.choices[0].message.content = "SCORE: 10\nREASONING: Perfect"
-            mock_completion.return_value = mock_response
+            mock_get_client.return_value.create_completion.return_value = mock_response
             
             def test_func(x):
                 return "unused"
@@ -316,11 +316,11 @@ class TestCriteriaEvaluator:
     
     def test_judge_output_numeric(self):
         """Test numeric scoring."""
-        with patch('litellm.completion') as mock_completion:
+        with patch('praisonaiagents.llm.openai_client.get_openai_client') as mock_get_client:
             mock_response = MagicMock()
             mock_response.choices = [MagicMock()]
             mock_response.choices[0].message.content = "SCORE: 8\nREASONING: Good"
-            mock_completion.return_value = mock_response
+            mock_get_client.return_value.create_completion.return_value = mock_response
             
             def test_func(x):
                 return "test"
@@ -338,11 +338,11 @@ class TestCriteriaEvaluator:
     
     def test_judge_output_binary(self):
         """Test binary scoring."""
-        with patch('litellm.completion') as mock_completion:
+        with patch('praisonaiagents.llm.openai_client.get_openai_client') as mock_get_client:
             mock_response = MagicMock()
             mock_response.choices = [MagicMock()]
             mock_response.choices[0].message.content = "RESULT: PASS\nREASONING: Meets criteria"
-            mock_completion.return_value = mock_response
+            mock_get_client.return_value.create_completion.return_value = mock_response
             
             def test_func(x):
                 return "test"
@@ -359,11 +359,11 @@ class TestCriteriaEvaluator:
     
     def test_on_fail_callback(self):
         """Test on_fail callback is called."""
-        with patch('litellm.completion') as mock_completion:
+        with patch('praisonaiagents.llm.openai_client.get_openai_client') as mock_get_client:
             mock_response = MagicMock()
             mock_response.choices = [MagicMock()]
             mock_response.choices[0].message.content = "SCORE: 3\nREASONING: Poor"
-            mock_completion.return_value = mock_response
+            mock_get_client.return_value.create_completion.return_value = mock_response
             
             on_fail_called = []
             def on_fail(score):
@@ -385,11 +385,11 @@ class TestCriteriaEvaluator:
     
     def test_evaluate_output_criteria(self):
         """Test evaluate_output method."""
-        with patch('litellm.completion') as mock_completion:
+        with patch('praisonaiagents.llm.openai_client.get_openai_client') as mock_get_client:
             mock_response = MagicMock()
             mock_response.choices = [MagicMock()]
             mock_response.choices[0].message.content = "SCORE: 9\nREASONING: Great"
-            mock_completion.return_value = mock_response
+            mock_get_client.return_value.create_completion.return_value = mock_response
             
             def test_func(x):
                 return "unused"

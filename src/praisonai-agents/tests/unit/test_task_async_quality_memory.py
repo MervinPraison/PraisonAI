@@ -82,7 +82,7 @@ async def test_custom_quality_memory_runs_on_callers_thread():
 
 @pytest.mark.asyncio
 async def test_builtin_quality_llm_request_runs_in_worker(monkeypatch):
-    import litellm
+    from praisonaiagents.llm import openai_client
 
     expected_thread = threading.get_ident()
     evaluation_threads = []
@@ -93,7 +93,11 @@ async def test_builtin_quality_llm_request_runs_in_worker(monkeypatch):
         message = SimpleNamespace(content=json.dumps(quality))
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
-    monkeypatch.setattr(litellm, "completion", completion)
+    monkeypatch.setattr(
+        openai_client,
+        "get_openai_client",
+        lambda **kw: SimpleNamespace(create_completion=completion),
+    )
     memory = _ThreadRecordingMemory()
     evaluator = object.__new__(Memory)
     evaluator.cfg = {}

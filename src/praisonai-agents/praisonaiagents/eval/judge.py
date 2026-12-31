@@ -391,14 +391,10 @@ CRITERIA (the output must also meet these; lower the score if it does not):
         if not output:
             return self._failure("No output provided to judge", "", expected, criteria)
         
-        litellm = self._get_litellm()
-        
         prompt = self._build_judge_prompt(output, expected, criteria, input)
         
         try:
-            response = litellm.completion(
-                **self._completion_params([{"role": "user", "content": prompt}])
-            )
+            response = self._complete([{"role": "user", "content": prompt}])
             
             response_text = response.choices[0].message.content or ""
             result = self._parse_judge_response(response_text, output, expected, criteria)
@@ -407,7 +403,8 @@ CRITERIA (the output must also meet these; lower the score if it does not):
                 result.print_summary()
             
             return result
-            
+        except ImportError:
+            raise
         except Exception as e:
             logger.warning(f"Judge evaluation failed: {e}")
             return self._failure(f"Evaluation error: {str(e)}", output, expected, criteria)
@@ -451,14 +448,10 @@ CRITERIA (the output must also meet these; lower the score if it does not):
         if not output:
             return self._failure("No output provided to judge", "", expected, criteria)
         
-        litellm = self._get_litellm()
-        
         prompt = self._build_judge_prompt(output, expected, criteria, input)
         
         try:
-            response = await litellm.acompletion(
-                **self._completion_params([{"role": "user", "content": prompt}])
-            )
+            response = await self._acomplete([{"role": "user", "content": prompt}])
             
             response_text = response.choices[0].message.content or ""
             result = self._parse_judge_response(response_text, output, expected, criteria)
@@ -467,7 +460,8 @@ CRITERIA (the output must also meet these; lower the score if it does not):
                 result.print_summary()
             
             return result
-            
+        except ImportError:
+            raise
         except Exception as e:
             logger.warning(f"Async judge evaluation failed: {e}")
             return self._failure(f"Evaluation error: {str(e)}", output, expected, criteria)

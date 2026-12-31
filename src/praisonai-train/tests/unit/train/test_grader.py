@@ -33,14 +33,13 @@ class TestTrainingGrader:
         """Test grading returns a score between 1-10."""
         from praisonai_train.train.agents.grader import TrainingGrader
         
-        # Mock litellm module
-        mock_litellm = Mock()
+        mock_client = Mock()
         mock_response = Mock()
         mock_response.choices = [Mock()]
         mock_response.choices[0].message.content = "SCORE: 8\nREASONING: Good response"
-        mock_litellm.completion.return_value = mock_response
+        mock_client.create_completion.return_value = mock_response
         
-        with patch.dict(sys.modules, {'litellm': mock_litellm}):
+        with patch('praisonaiagents.llm.openai_client.get_openai_client', return_value=mock_client):
             grader = TrainingGrader()
             result = grader.grade(
                 input_text="What is Python?",
@@ -55,14 +54,13 @@ class TestTrainingGrader:
         """Test that scores are clamped to 1-10 range."""
         from praisonai_train.train.agents.grader import TrainingGrader
         
-        # Mock LLM returning out-of-range score
-        mock_litellm = Mock()
+        mock_client = Mock()
         mock_response = Mock()
         mock_response.choices = [Mock()]
         mock_response.choices[0].message.content = "SCORE: 15\nREASONING: Amazing"
-        mock_litellm.completion.return_value = mock_response
+        mock_client.create_completion.return_value = mock_response
         
-        with patch.dict(sys.modules, {'litellm': mock_litellm}):
+        with patch('praisonaiagents.llm.openai_client.get_openai_client', return_value=mock_client):
             grader = TrainingGrader()
             result = grader.grade(
                 input_text="Test",
@@ -75,13 +73,13 @@ class TestTrainingGrader:
         """Test grading without expected output (quality assessment only)."""
         from praisonai_train.train.agents.grader import TrainingGrader
         
-        mock_litellm = Mock()
+        mock_client = Mock()
         mock_response = Mock()
         mock_response.choices = [Mock()]
         mock_response.choices[0].message.content = "SCORE: 7\nREASONING: Decent quality"
-        mock_litellm.completion.return_value = mock_response
+        mock_client.create_completion.return_value = mock_response
         
-        with patch.dict(sys.modules, {'litellm': mock_litellm}):
+        with patch('praisonaiagents.llm.openai_client.get_openai_client', return_value=mock_client):
             grader = TrainingGrader()
             result = grader.grade(
                 input_text="Explain AI",
@@ -94,7 +92,7 @@ class TestTrainingGrader:
         """Test that grading returns improvement suggestions."""
         from praisonai_train.train.agents.grader import TrainingGrader
         
-        mock_litellm = Mock()
+        mock_client = Mock()
         mock_response = Mock()
         mock_response.choices = [Mock()]
         mock_response.choices[0].message.content = """SCORE: 6
@@ -103,9 +101,9 @@ SUGGESTIONS:
 - Add more detail
 - Include examples
 - Be more concise"""
-        mock_litellm.completion.return_value = mock_response
+        mock_client.create_completion.return_value = mock_response
         
-        with patch.dict(sys.modules, {'litellm': mock_litellm}):
+        with patch('praisonaiagents.llm.openai_client.get_openai_client', return_value=mock_client):
             grader = TrainingGrader()
             result = grader.grade(
                 input_text="Test",
@@ -118,13 +116,13 @@ SUGGESTIONS:
         """Test graceful handling of malformed LLM response."""
         from praisonai_train.train.agents.grader import TrainingGrader
         
-        mock_litellm = Mock()
+        mock_client = Mock()
         mock_response = Mock()
         mock_response.choices = [Mock()]
         mock_response.choices[0].message.content = "This is not formatted correctly"
-        mock_litellm.completion.return_value = mock_response
+        mock_client.create_completion.return_value = mock_response
         
-        with patch.dict(sys.modules, {'litellm': mock_litellm}):
+        with patch('praisonaiagents.llm.openai_client.get_openai_client', return_value=mock_client):
             grader = TrainingGrader()
             result = grader.grade(
                 input_text="Test",

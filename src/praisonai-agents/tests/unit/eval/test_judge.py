@@ -79,11 +79,11 @@ class TestJudgeClass:
         judge = Judge(criteria="Response is helpful")
         assert judge.criteria == "Response is helpful"
     
-    @patch('praisonaiagents.eval.judge.Judge._get_litellm')
-    def test_missing_score_does_not_use_the_scale(self, mock_litellm):
+    @patch('praisonaiagents.llm.openai_client.get_openai_client')
+    def test_missing_score_does_not_use_the_scale(self, mock_get_client):
         from praisonaiagents.eval import Judge
 
-        message = mock_litellm.return_value.completion.return_value.choices[0].message
+        message = mock_get_client.return_value.create_completion.return_value.choices[0].message
         judge = Judge(threshold=1.0)
         for value in (
             "N/A (out of 10)", "/10", "[**N/A** / 10]", "[\u00a0/10]",
@@ -117,11 +117,11 @@ class TestJudgeClass:
         ("-1", 1.0), ("7 (scale 1-10)", 7.0), ("8 (4/5 criteria met)", 8.0),
         ("8 (90% sure)", 8.0),
     ])
-    @patch('praisonaiagents.eval.judge.Judge._get_litellm')
-    def test_score_is_read_on_the_scale_it_names(self, mock_litellm, value, score):
+    @patch('praisonaiagents.llm.openai_client.get_openai_client')
+    def test_score_is_read_on_the_scale_it_names(self, mock_get_client, value, score):
         from praisonaiagents.eval import Judge
 
-        message = mock_litellm.return_value.completion.return_value.choices[0].message
+        message = mock_get_client.return_value.create_completion.return_value.choices[0].message
         message.content = f"SCORE: {value}\nREASONING: ok"
         result = Judge().run(output="4", expected="4")
         assert result.score == pytest.approx(score)
@@ -133,8 +133,8 @@ class TestJudgeClass:
         judge = Judge(model="gpt-4o")
         assert judge.model == "gpt-4o"
     
-    @patch('praisonaiagents.eval.judge.Judge._get_litellm')
-    def test_judge_run_with_output_and_expected(self, mock_litellm):
+    @patch('praisonaiagents.llm.openai_client.get_openai_client')
+    def test_judge_run_with_output_and_expected(self, mock_get_client):
         """Judge.run() should work with output and expected."""
         from praisonaiagents.eval import Judge
         
@@ -142,7 +142,7 @@ class TestJudgeClass:
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "SCORE: 9\nREASONING: Excellent match"
-        mock_litellm.return_value.completion.return_value = mock_response
+        mock_get_client.return_value.create_completion.return_value = mock_response
         
         judge = Judge()
         result = judge.run(output="4", expected="4")
@@ -151,15 +151,15 @@ class TestJudgeClass:
         assert result.passed is True
         assert "Excellent" in result.reasoning
     
-    @patch('praisonaiagents.eval.judge.Judge._get_litellm')
-    def test_judge_run_with_criteria(self, mock_litellm):
+    @patch('praisonaiagents.llm.openai_client.get_openai_client')
+    def test_judge_run_with_criteria(self, mock_get_client):
         """Judge.run() should work with custom criteria."""
         from praisonaiagents.eval import Judge
         
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "SCORE: 8\nREASONING: Meets criteria"
-        mock_litellm.return_value.completion.return_value = mock_response
+        mock_get_client.return_value.create_completion.return_value = mock_response
         
         judge = Judge(criteria="Response is helpful")
         result = judge.run(output="Hello, how can I help?")
@@ -167,12 +167,12 @@ class TestJudgeClass:
         assert result.score == 8.0
         assert result.passed is True
 
-    @patch('praisonaiagents.eval.judge.Judge._get_litellm')
-    def test_expected_and_criteria_both_reach_the_model(self, mock_litellm):
+    @patch('praisonaiagents.llm.openai_client.get_openai_client')
+    def test_expected_and_criteria_both_reach_the_model(self, mock_get_client):
         """Criteria given next to an expected output must be judged too."""
         from praisonaiagents.eval import Judge
 
-        completion = mock_litellm.return_value.completion
+        completion = mock_get_client.return_value.create_completion
         completion.return_value.choices[0].message.content = "SCORE: 2\nREASONING: Too long"
 
         for judge, criteria in (

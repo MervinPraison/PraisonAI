@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Literal, Optional
 
 from .base import BaseEvaluator
-from .grader import _normalize_litellm_params, parse_score_reasoning
+from .grader import _complete_eval, parse_score_reasoning
 from ..llm.model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
@@ -229,19 +229,17 @@ class MediaEvaluator(BaseEvaluator):
         # Use multimodal LLM to evaluate image
         if self.criteria or self.expected_content:
             try:
-                import litellm
                 from ..llm.openai_client import OpenAIClient
                 
                 eval_prompt = self.criteria or f"Does this image match the description: {self.expected_content}"
                 
-                response = litellm.completion(
-                    **_normalize_litellm_params({
-                        "model": getattr(self, "_explicit_model", None) or DEFAULT_MODEL,  # Multimodal model
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": f"""Evaluate this image based on the criteria.
+                response = _complete_eval({
+                    "model": getattr(self, "_explicit_model", None) or DEFAULT_MODEL,  # Multimodal model
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": f"""Evaluate this image based on the criteria.
 
 Criteria: {eval_prompt}
 
@@ -249,15 +247,14 @@ Score from 1-10 and explain your reasoning.
 Format:
 SCORE: [1-10]
 REASONING: [explanation]"""},
-                                    {"type": "image_url", "image_url": {
-                                        "url": OpenAIClient._normalise_responses_image_url(image_url)
-                                    }}
-                                ]
-                            }
-                        ],
-                        "max_tokens": 200,
-                    })
-                )
+                                {"type": "image_url", "image_url": {
+                                    "url": OpenAIClient._normalise_responses_image_url(image_url)
+                                }}
+                            ]
+                        }
+                    ],
+                    "max_tokens": 200,
+                })
                 
                 response_text = response.choices[0].message.content or ""
                 score, reasoning = parse_score_reasoning(response_text)
@@ -342,15 +339,12 @@ REASONING: [explanation]"""},
             )
         
         try:
-            import litellm
-            
-            response = litellm.completion(
-                **_normalize_litellm_params({
-                    "model": self.model,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": f"""Evaluate this text against the criteria.
+            response = _complete_eval({
+                "model": self.model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": f"""Evaluate this text against the criteria.
 
 Criteria: {self.criteria}
 
@@ -360,12 +354,11 @@ Score from 1-10 and explain your reasoning.
 Format:
 SCORE: [1-10]
 REASONING: [explanation]"""
-                        }
-                    ],
-                    "temperature": 0.1,
-                    "max_tokens": 200,
-                })
-            )
+                    }
+                ],
+                "temperature": 0.1,
+                "max_tokens": 200,
+            })
             
             response_text = response.choices[0].message.content or ""
             score, reasoning = parse_score_reasoning(response_text)

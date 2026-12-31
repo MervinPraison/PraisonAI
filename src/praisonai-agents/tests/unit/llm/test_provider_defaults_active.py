@@ -62,11 +62,10 @@ def test_model_router_defaults_replace_retired_anthropic_gemini_models():
 
 
 def test_memory_calculate_quality_metrics_openai_fallback_normalizes_gpt6_luna(monkeypatch):
-    import importlib.util
     import json
-    import sys
     import types
 
+    from praisonaiagents.llm import openai_client
     from praisonaiagents.memory.memory import Memory
 
     captured = {}
@@ -80,21 +79,11 @@ def test_memory_calculate_quality_metrics_openai_fallback_normalizes_gpt6_luna(m
             msg = types.SimpleNamespace(content=payload)
             return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
 
-    class _FakeOpenAI:
-        def __init__(self, **kwargs):
-            self.chat = types.SimpleNamespace(completions=_FakeCompletions())
-
-    real_find_spec = importlib.util.find_spec
-
-    def _fake_find_spec(name, *args, **kwargs):
-        if name == "litellm":
-            return None
-        if name == "openai":
-            return object()
-        return real_find_spec(name, *args, **kwargs)
-
-    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
-    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_FakeOpenAI))
+    client = OpenAIClient(api_key="sk-test", base_url="http://127.0.0.1:1234/v1")
+    client._sync_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=_FakeCompletions())
+    )
+    monkeypatch.setattr(openai_client, "get_openai_client", lambda **kw: client)
     monkeypatch.delenv("OPENAI_MODEL_NAME", raising=False)
 
     mem = Memory.__new__(Memory)
@@ -138,10 +127,10 @@ def test_memory_calculate_quality_metrics_litellm_normalizes_gpt6_luna(monkeypat
 
     mem = Memory.__new__(Memory)
     mem.cfg = {}
-    metrics = mem.calculate_quality_metrics("actual", "expected")
+    metrics = mem.calculate_quality_metrics("actual", "expected", llm="openai/gpt-6-luna")
 
     assert metrics == {"completeness": 1.0, "relevance": 0.9, "clarity": 0.95, "accuracy": 0.9}
-    assert captured["model"] == "gpt-6-luna"
+    assert captured["model"] == "openai/gpt-6-luna"
     assert captured["temperature"] == 0.3
     assert captured["reasoning_effort"] == "none"
     assert captured["allowed_openai_params"] == ["reasoning_effort"]
@@ -241,17 +230,18 @@ def test_eval_and_goal_litellm_calls_normalize_gpt6_luna(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(completion=_fake_completion))
 
-    BaseLLMGrader().grade("in", "out", "exp")
-    Judge().run(output="out", expected="exp")
-    CriteriaEvaluator(criteria="good", func=lambda x: "out")._judge_output("out")
-    AccuracyEvaluator(func=lambda x: "out", expected_output="out")._judge_output("out")
-    MediaEvaluator(criteria="good")._evaluate_text("hello")
-    MediaEvaluator(criteria="good")._evaluate_image("https://example.com/img.png")
+    BaseLLMGrader(model="openai/gpt-6-luna").grade("in", "out", "exp")
+    Judge(model="openai/gpt-6-luna").run(output="out", expected="exp")
+    CriteriaEvaluator(criteria="good", func=lambda x: "out", model="openai/gpt-6-luna")._judge_output("out")
+    AccuracyEvaluator(func=lambda x: "out", expected_output="out", model="openai/gpt-6-luna")._judge_output("out")
+    MediaEvaluator(criteria="good", model="openai/gpt-6-luna")._evaluate_text("hello")
+    MediaEvaluator(criteria="good", model="openai/gpt-6-luna")._evaluate_image("https://example.com/img.png")
     judge_goal(GoalState(goal="finish"), "done")
 
     assert len(calls) == 7
     for idx, kwargs in enumerate(calls):
-        assert kwargs["model"] == "gpt-6-luna"
+        expected_model = "gpt-6-luna" if idx == 6 else "openai/gpt-6-luna"
+        assert kwargs["model"] == expected_model
         assert "max_tokens" not in kwargs
         assert "max_completion_tokens" in kwargs
         if idx != 5:  # _evaluate_image does not pass temperature
@@ -419,28 +409,41 @@ def test_media_evaluator_evaluate_image_uses_multimodal_default_when_env_is_text
     import types
 
     from praisonaiagents.eval.media import MediaEvaluator
+    from praisonaiagents.llm import openai_client
 
-    calls = []
+    litellm_calls = []
+    openai_calls = []
 
     def _fake_completion(**kwargs):
-        calls.append(kwargs)
+        litellm_calls.append(kwargs)
         msg = types.SimpleNamespace(content="SCORE: 9\nREASONING: crisp image")
         return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
 
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            openai_calls.append(kwargs)
+            msg = types.SimpleNamespace(content="SCORE: 9\nREASONING: crisp image")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    client = OpenAIClient(api_key="sk-test", base_url="http://127.0.0.1:1234/v1")
+    client._sync_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=_FakeCompletions())
+    )
     monkeypatch.setenv("OPENAI_MODEL_NAME", "llama3.2")
+    monkeypatch.setattr(openai_client, "get_openai_client", lambda **kw: client)
     monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(completion=_fake_completion))
 
     evaluator = MediaEvaluator(criteria="clear image")
     assert evaluator.model == "llama3.2"
     res = evaluator._evaluate_image("https://example.com/img.png")
     assert res.passed is True
-    assert calls[0]["model"] == DEFAULT_MODEL
-    assert calls[0]["max_completion_tokens"] == 200
-    assert "max_tokens" not in calls[0]
+    assert openai_calls[0]["model"] == DEFAULT_MODEL
+    assert openai_calls[0]["max_completion_tokens"] == 200
+    assert "max_tokens" not in openai_calls[0]
 
-    # Explicit multimodal model argument is still honored
+    # Explicit multimodal model argument is still honored via LiteLLM
     explicit = MediaEvaluator(model="gemini/gemini-3.8-flash", criteria="clear image")
     explicit._evaluate_image("https://example.com/img.png")
-    assert calls[1]["model"] == "gemini/gemini-3.8-flash"
+    assert litellm_calls[0]["model"] == "gemini/gemini-3.8-flash"
 
 

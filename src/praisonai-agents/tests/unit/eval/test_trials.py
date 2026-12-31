@@ -271,14 +271,18 @@ def test_tool_assertion_scoring():
 def test_criteria_are_judged_next_to_an_expected_output(monkeypatch):
     """A case may set both; breaking a criterion must fail the attempt."""
     from types import SimpleNamespace
-    from praisonaiagents.eval import Judge
+    from praisonaiagents.llm import openai_client
 
     def completion(messages, **_):
         score = 2 if "exactly one word" in messages[0]["content"] else 10
         message = SimpleNamespace(content=f"SCORE: {score}\nREASONING: ok")
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
-    monkeypatch.setattr(Judge, "_get_litellm", lambda self: SimpleNamespace(completion=completion))
+    monkeypatch.setattr(
+        openai_client,
+        "get_openai_client",
+        lambda **kw: SimpleNamespace(create_completion=completion),
+    )
     cases = [
         EvalCase(name="both", input="hi", expected="Paris", criteria=["exactly one word"]),
         EvalCase(name="expected", input="hi", expected="Paris"),

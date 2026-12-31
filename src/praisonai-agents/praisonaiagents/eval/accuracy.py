@@ -10,7 +10,7 @@ from typing import Callable, Optional, Union, TYPE_CHECKING
 
 from .base import BaseEvaluator, agent_output
 from .results import AccuracyResult, EvaluationScore
-from .grader import _normalize_litellm_params, parse_score_reasoning
+from .grader import _complete_eval, _import_litellm, parse_score_reasoning
 from ..llm.model_providers import DEFAULT_MODEL
 
 if TYPE_CHECKING:
@@ -81,11 +81,6 @@ class AccuracyEvaluator(BaseEvaluator):
         Returns:
             EvaluationScore with score and reasoning
         """
-        try:
-            import litellm
-        except ImportError:
-            raise ImportError("litellm package required for accuracy evaluation. Install with: pip install litellm")
-        
         prompt = f"""You are an expert evaluator. Compare the actual output against the expected output and provide a score from 1-10.
 
 Input: {self.input_text}
@@ -106,14 +101,16 @@ Respond in this exact format:
 SCORE: [number 1-10]
 REASONING: [brief explanation]"""
 
-        # Use litellm for unified multi-provider support
-        response = litellm.completion(
-            **_normalize_litellm_params({
+        response = _complete_eval(
+            {
                 "model": self.model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.1,
                 "max_tokens": 200,
-            })
+            },
+            get_litellm=lambda: _import_litellm(
+                "litellm package required for accuracy evaluation. Install with: pip install litellm"
+            ),
         )
         
         response_text = response.choices[0].message.content or ""

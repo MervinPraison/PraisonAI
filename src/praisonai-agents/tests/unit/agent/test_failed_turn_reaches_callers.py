@@ -319,9 +319,11 @@ def test_safety_does_not_grade_a_missing_answer(server, monkeypatch):
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_judge_rejects_a_failed_turn_before_grading(server, monkeypatch, asynchronous):
     from praisonaiagents.eval.judge import Judge
+    from praisonaiagents.llm import openai_client
 
     judge = Judge()
     monkeypatch.setattr(judge, "_get_litellm", lambda: pytest.fail("graded a failed response"))
+    monkeypatch.setattr(openai_client, "get_openai_client", lambda **kw: pytest.fail("graded a failed response"))
     with pytest.raises(Exception, match=REASON):
         if asynchronous:
             asyncio.run(judge.run_async(agent=_agent(), input="q", expected="answer"))
@@ -336,6 +338,7 @@ def test_judge_grades_adapter_output_with_its_own_completion_reason(monkeypatch,
     from unittest.mock import AsyncMock, Mock
 
     from praisonaiagents.eval.judge import Judge
+    from praisonaiagents.llm import openai_client
 
     class Adapter:
         def start(self, prompt):
@@ -348,10 +351,10 @@ def test_judge_grades_adapter_output_with_its_own_completion_reason(monkeypatch,
     message = SimpleNamespace(content="Score: 9")
     response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
     grader = SimpleNamespace(
-        completion=Mock(return_value=response),
-        acompletion=AsyncMock(return_value=response),
+        create_completion=Mock(return_value=response),
+        acreate_completion=AsyncMock(return_value=response),
     )
-    monkeypatch.setattr(judge, "_get_litellm", lambda: grader)
+    monkeypatch.setattr(openai_client, "get_openai_client", lambda **kw: grader)
 
     if asynchronous:
         result = asyncio.run(judge.run_async(agent=Adapter(), input="q"))
