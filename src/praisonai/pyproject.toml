@@ -199,7 +199,7 @@ flow = [
     # Visual workflow builder powered by Langflow. Provides the
     # `praisonai flow` CLI (start/import/export/list) with PraisonAI
     # Agent + AgentTeam components pre-loaded. Heavy, opt-in only.
-    "langflow>=1.0.0",
+    "langflow>=1.13.5",
     "requests>=2.31.0",
     # Pin Langflow transitive deps that ship broken combos on Python 3.13:
     # a2a-sdk<1.0 lacks the `a2a.server.active_task` module Langflow imports,
@@ -364,8 +364,9 @@ override-dependencies = [
     "neo4j-graphrag ; sys_platform == 'never'",
 ]
 # [flow] (Langflow) conflicts with [dashboard]/[claw] (a2a-sdk<1.0 via A2UI),
-# [crewai]/[autogen] (tomli/json-repair/pydantic pins), and [sandbox] (rich>=14);
-# install separately.
+# [crewai]/[autogen]/[autogen-v4] (tomli/json-repair/pydantic/click pins),
+# [sandbox] (rich>=14), [agentops] (packaging<25), and [google-adk]
+# (litellm<1.106.3 / opentelemetry-sdk<=1.44); install separately.
 conflicts = [
     [
         { extra = "flow" },
@@ -385,7 +386,19 @@ conflicts = [
     ],
     [
         { extra = "flow" },
+        { extra = "autogen-v4" },
+    ],
+    [
+        { extra = "flow" },
         { extra = "sandbox" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "agentops" },
+    ],
+    [
+        { extra = "flow" },
+        { extra = "google-adk" },
     ],
     [
         { extra = "autogen" },
