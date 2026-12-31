@@ -6623,6 +6623,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     final_text = self._finalise_on_limit(
                                         messages, "", temperature=temperature,
                                         wrap_up_prompt=self.TOOL_LOOP_STALL_PROMPT, agent_name=agent_name,
+                                        output_json=output_json, output_pydantic=output_pydantic,
                                         **kwargs)
                                     if (final_text and final_text.strip()
                                             and final_text != self.STEP_LIMIT_FALLBACK_MESSAGE):
@@ -6634,7 +6635,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     break
                                 last_tool_call_fingerprint = fingerprint
                                 last_prose = follow_content
-                                last_round_invalid_tool = follow_invalid_tool
 
                                 if total_tool_calls_executed >= max_tool_calls_per_turn:
                                     logger.warning(
@@ -6643,8 +6643,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     yield _answer_at_cap([result.result for result in tool_results])
                                     break
                                 reasoning = _reasoning_key(self.model, follow_message, follow_tool_calls)
-                                follow_tool_calls, _ = split_at_tool_limit(
+                                follow_tool_calls, dropped_tool_calls = split_at_tool_limit(
                                     follow_tool_calls, max_tool_calls_per_turn, total_tool_calls_executed)
+                                last_round_invalid_tool = (
+                                    self._has_invalid_stream_tool_call(
+                                        follow_tool_calls, formatted_tools, is_ollama
+                                    )
+                                    if dropped_tool_calls else follow_invalid_tool
+                                )
                                 total_tool_calls_executed += len(follow_tool_calls)
 
                                 # Record the assistant turn, then execute the new
@@ -10104,10 +10110,26 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         for tool_call in tool_calls:
             function_name, arguments, _ = self._extract_tool_call_info(
                 tool_call, is_ollama)
-            try:
-                rendered = json.dumps(arguments, sort_keys=True, default=str)
-            except (TypeError, ValueError):
-                rendered = str(arguments)
+            if self._tool_arguments_parse_failed(arguments):
+                if isinstance(tool_call, dict):
+                    fn = tool_call.get("function")
+                    if isinstance(fn, dict) and "arguments" in fn:
+                        raw_args = fn.get("arguments")
+                    else:
+                        raw_args = tool_call.get("arguments")
+                else:
+                    raw_args = getattr(
+                        getattr(tool_call, "function", None), "arguments", None
+                    )
+                rendered = (
+                    _TOOL_ARGUMENTS_PARSE_FAILED,
+                    raw_args if isinstance(raw_args, str) else repr(raw_args),
+                )
+            else:
+                try:
+                    rendered = json.dumps(arguments, sort_keys=True, default=str)
+                except (TypeError, ValueError):
+                    rendered = str(arguments)
             fingerprint.append((function_name, rendered))
         return tuple(fingerprint)
 

@@ -20,9 +20,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel
 
 from praisonaiagents import Agent
 from praisonaiagents.llm.llm import LLM
+
+
+@pytest.fixture(autouse=True)
+def _isolate_home_and_cwd(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
 
 
 def lookup(query: str = "x") -> str:
@@ -36,6 +43,23 @@ def _chunk(content=None, tool_name=None, arguments="{}", call_id="c1", finish=No
         fn = SimpleNamespace(name=tool_name, arguments=arguments)
         calls = [SimpleNamespace(index=0, id=call_id, type="function", function=fn)]
     delta = SimpleNamespace(content=content, tool_calls=calls)
+    return SimpleNamespace(
+        choices=[SimpleNamespace(delta=delta, finish_reason=finish)],
+        usage=None,
+    )
+
+
+def _multi_call_chunk(calls_spec, finish="tool_calls"):
+    calls = [
+        SimpleNamespace(
+            index=idx,
+            id=call_id,
+            type="function",
+            function=SimpleNamespace(name=name, arguments=args),
+        )
+        for idx, (name, args, call_id) in enumerate(calls_spec)
+    ]
+    delta = SimpleNamespace(content=None, tool_calls=calls)
     return SimpleNamespace(
         choices=[SimpleNamespace(delta=delta, finish_reason=finish)],
         usage=None,
@@ -289,7 +313,124 @@ def test_ollama_vs_non_ollama_unknown_tool_single_recovery_request_count(
     assert executed == expected_execs
 
 
-def test_agent_litellm_stream_unknown_tool_followup_400_sends_two_requests(monkeypatch, tmp_path):
+def test_trimmed_batch_retaining_only_valid_tool_allows_400_fallback(monkeypatch):
+    """If split_at_tool_limit trims an unknown tool out, next round keeps bare-400 fallback."""
+    round1 = [_chunk(tool_name="lookup", arguments='{"query": "a"}', call_id="c1", finish="tool_calls")]
+    round2_mixed = [
+        _multi_call_chunk(
+            [
+                ("lookup", '{"query": "b"}', "c2"),
+                ("ghost_tool", '{"q": "x"}', "c3"),
+            ],
+            finish="tool_calls",
+        )
+    ]
+
+    def refuse_stream(params):
+        assert params["stream"]
+        err = RuntimeError("refused")
+        err.status_code = 400
+        raise err
+
+    def plain_answer(params):
+        assert not params["stream"]
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="recovered after trim", tool_calls=None),
+                    finish_reason="stop",
+                )
+            ],
+            usage=None,
+        )
+
+    pieces, requests, executed, error = _run_stream(
+        monkeypatch,
+        [round1, round2_mixed, refuse_stream, plain_answer],
+        max_tool_calls_per_turn=2,
+        max_iterations=5,
+    )
+
+    assert error is None
+    assert executed == [("lookup", {"query": "a"}), ("lookup", {"query": "b"})]
+    assert [r["stream"] for r in requests] == [True, True, True, False]
+    assert pieces == ["recovered after trim"]
+
+
+def test_distinct_malformed_json_arguments_do_not_falsely_trigger_stall(monkeypatch):
+    """Two different unparseable JSON attempts must not share a fingerprint and stall early."""
+    attempt1 = [_chunk(tool_name="lookup", arguments="{bad_1", call_id="c1", finish="tool_calls")]
+    attempt2 = [_chunk(tool_name="lookup", arguments="{bad_2", call_id="c2", finish="tool_calls")]
+    attempt3 = [_chunk(tool_name="lookup", arguments='{"query": "ok"}', call_id="c3", finish="tool_calls")]
+    final_reply = [_chunk(content="recovered", finish="stop")]
+
+    pieces, requests, executed, error = _run_stream(
+        monkeypatch,
+        [attempt1, attempt2, attempt3, final_reply],
+        max_tool_calls_per_turn=5,
+        max_iterations=5,
+    )
+
+    assert error is None
+    assert executed == [("lookup", {"query": "ok"})]
+    assert [r["stream"] for r in requests] == [True, True, True, True]
+    assert all("tools" in r for r in requests)
+    assert pieces == ["recovered"]
+
+    llm = LLM(model="openai/local-model", api_key="sk-test", max_retries=0)
+    fp1 = llm._tool_call_fingerprint(
+        [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{bad_1"}}]
+    )
+    fp2 = llm._tool_call_fingerprint(
+        [{"id": "c2", "type": "function", "function": {"name": "lookup", "arguments": "{bad_2"}}]
+    )
+    fp1_repeat = llm._tool_call_fingerprint(
+        [{"id": "c9", "type": "function", "function": {"name": "lookup", "arguments": "{bad_1"}}]
+    )
+    assert fp1 != fp2
+    assert fp1 == fp1_repeat
+
+
+@pytest.mark.parametrize("schema_param", ["output_json", "output_pydantic"])
+def test_stall_finalisation_forwards_structured_output_schema(monkeypatch, schema_param):
+    """Repeated-invalid-tool stall finalisation preserves output_json / output_pydantic."""
+
+    class AnswerSchema(BaseModel):
+        status: str
+
+    def reply(params):
+        if not params.get("tools"):
+            return _plain_dict(content='{"status": "unavailable"}')
+        return iter(
+            [
+                _chunk(
+                    tool_name="ghost_tool",
+                    arguments='{"q": "x"}',
+                    call_id=f"c{len(params['messages'])}",
+                    finish="tool_calls",
+                )
+            ]
+        )
+
+    pieces, requests, executed, error = _run_stream(
+        monkeypatch,
+        [reply, reply, reply],
+        model="gpt-4o",
+        max_tool_calls_per_turn=5,
+        max_iterations=5,
+        **{schema_param: AnswerSchema},
+    )
+
+    assert error is None
+    assert executed == [("ghost_tool", {"q": "x"})]
+    assert [r["stream"] for r in requests] == [True, True, False]
+    assert "tools" not in requests[-1]
+    assert requests[-1].get("response_format", {}).get("type") == "json_schema"
+    assert requests[-1]["response_format"]["json_schema"]["name"] == "AnswerSchema"
+    assert pieces == ['{"status": "unavailable"}']
+
+
+def test_agent_litellm_stream_unknown_tool_followup_400_sends_two_requests(monkeypatch):
     """End-to-end Agent.start(stream=True) on LiteLLM sends 2 requests, matching native OpenAI."""
     seen = []
 
@@ -341,7 +482,6 @@ def test_agent_litellm_stream_unknown_tool_followup_400_sends_two_requests(monke
     monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
     monkeypatch.setenv("OPENAI_BASE_URL", base)
     monkeypatch.setenv("OPENAI_API_BASE", base)
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
 
     try:
         agent = Agent(
