@@ -6290,9 +6290,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         nonlocal _finish_chunk
                         _finish_chunk = chunk
 
+                    def _calls_in_text(text):
+                        return execute_tool_fn and self._recover_text_tool_calls(text, formatted_tools)
+
                     _finish_chunk = None
                     stream_iterator = continue_cut_stream(
-                        _open_stream(messages), messages, _continuation, _continue_stream, self._close_sync_stream)
+                        _open_stream(messages), messages, _continuation, _continue_stream, self._close_sync_stream,
+                        _calls_in_text)
 
                     response_text, tool_calls = yield from self._stream_reply(
                         stream_iterator, formatted_tools, _commit_stream, _note_finish, verbose)
@@ -6544,7 +6548,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     follow_content, follow_tool_calls = yield from self._stream_reply(
                                         continue_cut_stream(
                                             _open_stream(messages), messages, _continuation, _continue_stream,
-                                            self._close_sync_stream),
+                                            self._close_sync_stream, _calls_in_text),
                                         formatted_tools, lambda: follow_sent.append(True), _note_finish, verbose,
                                         hide_calls=_hide_calls)
                                 except (BudgetExceededError, _AgentRequestCancelled):

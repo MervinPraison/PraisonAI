@@ -169,3 +169,11 @@ def test_a_refused_request_without_streaming_is_final(monkeypatch):
     _, requests, ran, error = _run(monkeypatch, CALL_1, refused, refused, refused)
     assert error is not None and ran == [{"n": 1}]
     assert [r["stream"] for r in requests] == [True, True, False]
+
+
+@pytest.mark.parametrize("before", [[], [CALL_1]], ids=["first reply", "follow-up"])
+def test_a_written_call_in_a_cut_reply_runs_instead_of_a_continuation(monkeypatch, before):
+    written = [_chunk('<tool_call>{"name": "lookup", "arguments": {"n": 2}}</tool_call>'), _chunk(finish="length")]
+    _, requests, ran, error = _run(monkeypatch, *before, written, ANSWER)
+    assert error is None and ran == [{"n": 1}] * len(before) + [{"n": 2}]
+    assert requests[-1]["messages"][-1]["role"] == "tool"
