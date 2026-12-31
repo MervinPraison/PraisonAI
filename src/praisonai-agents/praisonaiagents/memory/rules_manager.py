@@ -782,6 +782,10 @@ class RulesManager:
             if git_root and git_root != self.workspace_path:
                 add_rules_dir(git_root, rules_dir_name, f"gitroot_{dir_prefix}", 0)
         
+        # Praison's own rules of the Git root apply too, below the workspace's.
+        if git_root and git_root != self.workspace_path:
+            add_rules_dir(git_root, self.RULES_DIR_NAME, "gitroot", -25)
+
         # 6. Subdirectory rules (walk up from cwd to workspace/git root), with a
         # higher priority. Skipped when cwd is outside that tree, so ancestors
         # such as the user's home directory are never scanned.

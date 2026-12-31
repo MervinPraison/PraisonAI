@@ -102,3 +102,16 @@ def test_a_lock_file_of_another_user_is_given_up_at_once(tmp_path, monkeypatch):
     started = time.monotonic()
     assert lock.acquire() is False
     assert time.monotonic() - started < 5
+
+
+def test_the_git_root_rules_reach_a_nested_workspace(tmp_path, monkeypatch):
+    from praisonaiagents.memory.rules_manager import RulesManager
+
+    (tmp_path / ".git").mkdir()
+    for folder, name in ((tmp_path, "root"), (tmp_path / "a" / "b", "style")):
+        (folder / ".praisonai" / "rules").mkdir(parents=True)
+        (folder / ".praisonai" / "rules" / f"{name}.md").write_text("text", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path / "a" / "b")
+    rules = RulesManager(workspace_path=str(tmp_path / "a" / "b"))._rules
+    assert rules["gitroot:root"].priority < rules["workspace:style"].priority
