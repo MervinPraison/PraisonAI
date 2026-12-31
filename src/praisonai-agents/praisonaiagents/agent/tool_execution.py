@@ -2655,6 +2655,13 @@ class ToolExecutionMixin:
                                     # earns an outer retry pass under the single budget.
                                     result = {"error": f"Tool timed out after {tool_timeout}s", "timeout": True, "_outer_timeout": True}
                                     self._retire_tool_executor(executor)
+                                except KeyboardInterrupt:
+                                    abandoned.set()  # first: a late approval must see it
+                                    if _progress_active is not None:
+                                        _progress_active.clear()
+                                    future.cancel()
+                                    self._retire_tool_executor(executor)
+                                    raise
                                 finally:
                                     # As without a limit, the same call is not asked about again.
                                     from ..approval import get_approval_registry

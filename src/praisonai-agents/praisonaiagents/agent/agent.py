@@ -2140,8 +2140,11 @@ Your Role: {self.role}
         self._rules_config = None if isinstance(rules, bool) else rules
         self._rules_enabled = rules is not False
         
-        # Handle web_search fallback: inject DuckDuckGo tool for unsupported models
-        if web_search and not self._model_supports_web_search():
+        # Handle web_search fallback: inject a search tool whenever native web
+        # search will not run (either the model lacks native support, or this
+        # route stays on the built-in client which cannot send hosted tools,
+        # e.g. custom OPENAI_BASE_URL or LiteLLM unavailable).
+        if web_search and (not self._using_custom_llm or not self._model_supports_web_search()):
             tool_names = [getattr(t, '__name__', str(t)) for t in self.tools]
             # The preset's provider picks the tool (X-01). Only Tavily has a
             # built-in tool besides DuckDuckGo; anything else keeps DuckDuckGo

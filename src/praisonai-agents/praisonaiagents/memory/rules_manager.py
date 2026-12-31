@@ -943,8 +943,15 @@ class RulesManager:
             if key in self._rules:
                 return self._rules[key]
         
-        # Also check without scope prefix; the workspace's rule before the Git root's
-        for _, rule in sorted(self._rules.items(), key=lambda item: item[0].startswith("gitroot_")):
+        # Also check without scope prefix; the workspace's rule before the Git root's,
+        # and a colliding Git-root .praisonai/rules/ file (":rules") before AGENTS.md.
+        def _fallback_rank(item: tuple[str, Rule]) -> tuple[int, int]:
+            key = item[0]
+            is_gitroot = key.startswith(("gitroot:", "gitroot_"))
+            is_shadowed_root_file = key == f"gitroot:{name}" and f"{key}:rules" in self._rules
+            return (1 if is_gitroot else 0, 1 if is_shadowed_root_file else 0)
+
+        for _, rule in sorted(self._rules.items(), key=_fallback_rank):
             if rule.name == name:
                 return rule
         
