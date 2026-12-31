@@ -130,6 +130,16 @@ def merge_progress_line(
     state: Optional[str] = None
 
     if etype in (StreamEventType.TOOL_CALL_START, StreamEventType.DELTA_TOOL_CALL):
+        tool_call = getattr(event, "tool_call", None)
+        if (
+            etype == StreamEventType.DELTA_TOOL_CALL
+            and isinstance(tool_call, dict)
+            and not any(tool_call.get(key) for key in ("id", "call_id", "tool_call_id", "name"))
+        ):
+            # Streamed tool calls send the id and name in the first delta and
+            # only argument chunks after it; those belong to the line already
+            # shown for the call.
+            return lines
         kind, state = "tool", STATE_RUNNING
     elif etype in (StreamEventType.TOOL_CALL_END, StreamEventType.TOOL_CALL_RESULT):
         kind = "tool"
