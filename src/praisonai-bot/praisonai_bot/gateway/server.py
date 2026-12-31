@@ -14117,6 +14117,11 @@ class WebSocketGateway:
                     # inbound message was a voice/audio memo. Without this the
                     # ``voice.mode: match_inbound`` policy could never fire for
                     # gateway-owned Telegram channels.
+                    _reply_thread_id = (
+                        int(message.thread_id)
+                        if message.thread_id and getattr(update.message, "is_topic_message", False)
+                        else None
+                    )
                     await bot._send_response_with_media(
                         update.message.chat_id,
                         response,
@@ -14125,6 +14130,7 @@ class WebSocketGateway:
                             update.message.voice or update.message.audio
                         ),
                         **({"send_text": send_text} if streamer is not None else {}),
+                        **({"message_thread_id": _reply_thread_id} if _reply_thread_id is not None else {}),
                     )
                 else:
                     await update.message.reply_text(str(response))

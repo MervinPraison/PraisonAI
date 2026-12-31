@@ -967,11 +967,18 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         self._streaming_config and 
                         self._streaming_config.mode != StreamingMode.OFF
                     )
+                    topic_thread_id = (
+                        int(message.thread_id)
+                        if message.thread_id and getattr(update.message, "is_topic_message", False)
+                        else None
+                    )
                     
                     if streaming_enabled:
-                        topic_sender = None
-                        if message.thread_id and getattr(update.message, "is_topic_message", False):
-                            topic_sender = partial(self.send_message, thread_id=message.thread_id)
+                        topic_sender = (
+                            partial(self.send_message, thread_id=message.thread_id)
+                            if topic_thread_id is not None
+                            else None
+                        )
                         streamer = DraftStreamer(
                             adapter=self,
                             channel_id=str(update.message.chat_id),
@@ -1042,6 +1049,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                                 inbound_was_voice=bool(
                                     update.message.voice or update.message.audio
                                 ),
+                                **({"message_thread_id": topic_thread_id} if topic_thread_id is not None else {}),
                             )
                             
                             # Send media files separately (same as non-streaming path)
@@ -1052,13 +1060,16 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                                             from .media import is_audio_file
                                             if is_audio_file(media_path):
                                                 with open(media_path, "rb") as f:
+                                                    media_kwargs = {"chat_id": update.message.chat_id}
+                                                    if topic_thread_id is not None:
+                                                        media_kwargs["message_thread_id"] = topic_thread_id
                                                     if parsed.get("audio_as_voice", False):
                                                         await self._application.bot.send_voice(
-                                                            chat_id=update.message.chat_id, voice=f
+                                                            voice=f, **media_kwargs
                                                         )
                                                     else:
                                                         await self._application.bot.send_audio(
-                                                            chat_id=update.message.chat_id, audio=f
+                                                            audio=f, **media_kwargs
                                                         )
                                         except Exception as e:
                                             logger.error(f"Failed to send media: {e}")
@@ -1140,6 +1151,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                                 update.message.voice or update.message.audio
                             ),
                             footer_line=self._footer_line(turn_started_at),
+                            message_thread_id=topic_thread_id,
                         )
                         # If the agent attached a portable presentation
                         # (buttons/menus), render it natively as an inline
@@ -1276,11 +1288,17 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         )
                         if send_result["cancel"]:
                             return
+                        cmd_thread_id = (
+                            int(message.thread_id)
+                            if message.thread_id and getattr(update.message, "is_topic_message", False)
+                            else None
+                        )
                         await self._send_response_with_media(
                             update.message.chat_id,
                             send_result["content"],
                             reply_to=update.message.message_id,
                             footer_line=self._footer_line(cmd_turn_started_at),
+                            message_thread_id=cmd_thread_id,
                         )
                         try:
                             if presentation is not None:
@@ -1555,8 +1573,16 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 )
                 if send_result["cancel"]:
                     return
+                retry_thread_id = (
+                    int(message.thread_id)
+                    if message.thread_id and getattr(update.message, "is_topic_message", False)
+                    else None
+                )
                 await self._send_response_with_media(
-                    update.message.chat_id, send_result["content"], reply_to=update.message.message_id,
+                    update.message.chat_id,
+                    send_result["content"],
+                    reply_to=update.message.message_id,
+                    message_thread_id=retry_thread_id,
                 )
                 await self.afire_message_sent(route["chat_id"], send_result["content"])
             except Exception as e:  # noqa: BLE001 - surface a friendly message
@@ -1958,6 +1984,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         chat_id: int,
         text: str,
         reply_to: Optional[int] = None,
+        message_thread_id: Optional[int] = None,
     ) -> None:
         """Send a long message, splitting with markdown-aware chunking."""
         from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
@@ -1970,11 +1997,14 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         # rejected as "message too long", so use the platform's declared unit
         # (Issue #4319).
         length_unit = self.platform_capabilities.length_unit
+        thread_str = str(message_thread_id) if message_thread_id is not None else ""
 
         if _calculate_length(text, length_unit) <= max_len:
             kwargs = {"chat_id": chat_id, "text": text}
             if reply_to:
                 kwargs["reply_to_message_id"] = reply_to
+            if message_thread_id is not None:
+                kwargs["message_thread_id"] = message_thread_id
             
             # Use retry wrapper for reliable delivery
             # Create a lambda that captures kwargs properly
@@ -1987,6 +2017,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 reply_data={
                     "channel_id": str(chat_id),
                     "reply_text": text,
+                    "thread_id": thread_str,
                     "reply_to": str(reply_to) if reply_to else "",
                 }
             )
@@ -2003,12 +2034,17 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             # entire reply (Issue #4319).
             chunks = enforce_hard_cap(chunks, max_len, length_unit=length_unit)
             async with self.stored_parts(
-                chunks, channel_id=str(chat_id), reply_to=str(reply_to) if reply_to else "",
+                chunks,
+                channel_id=str(chat_id),
+                thread_id=thread_str,
+                reply_to=str(reply_to) if reply_to else "",
             ):
                 for i, chunk in enumerate(chunks):
                     kwargs = {"chat_id": chat_id, "text": chunk}
                     if i == 0 and reply_to:
                         kwargs["reply_to_message_id"] = reply_to
+                    if message_thread_id is not None:
+                        kwargs["message_thread_id"] = message_thread_id
                 
                     # Use retry wrapper for each chunk
                     send_kwargs = dict(kwargs)  # Copy to avoid closure issues
@@ -2020,6 +2056,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         reply_data={
                             "channel_id": str(chat_id),
                             "reply_text": chunk,
+                            "thread_id": thread_str,
                             "reply_to": str(reply_to) if reply_to and i == 0 else "",
                         }
                     )
@@ -2205,6 +2242,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         footer_line: str = "",
         *,
         send_text: bool = True,
+        message_thread_id: Optional[int] = None,
     ) -> None:
         """Send response, extracting and sending any MEDIA: files.
 
@@ -2223,7 +2261,10 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         # reply only; the pre-footer ``text`` is what feeds voice synthesis.
         if text and send_text:
             await self._send_long_message(
-                chat_id, append_footer(text, footer_line), reply_to=reply_to
+                chat_id,
+                append_footer(text, footer_line),
+                reply_to=reply_to,
+                **({"message_thread_id": message_thread_id} if message_thread_id is not None else {}),
             )
         elif footer_line:
             # Media-only reply: never emit a footer-only text bubble.
@@ -2236,7 +2277,10 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         # Skipped silently (text already sent) when disabled or synthesis fails.
         # Footer is intentionally excluded from the synthesised text.
         await self._maybe_send_voice_reply(
-            chat_id, text, inbound_was_voice=inbound_was_voice
+            chat_id,
+            text,
+            inbound_was_voice=inbound_was_voice,
+            **({"message_thread_id": message_thread_id} if message_thread_id is not None else {}),
         )
         
         # Send audio files
@@ -2248,12 +2292,15 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             if is_audio_file(media_path):
                 try:
                     with open(media_path, "rb") as f:
+                        media_kwargs = {"chat_id": chat_id}
+                        if message_thread_id is not None:
+                            media_kwargs["message_thread_id"] = message_thread_id
                         if audio_as_voice:
                             # Use retry wrapper for voice messages with proper seek
                             async def send_voice():
                                 f.seek(0)  # Reset file position before each attempt
                                 return await self._application.bot.send_voice(
-                                    chat_id=chat_id, voice=f
+                                    voice=f, **media_kwargs
                                 )
                             await deliver_with_retry(
                                 send_voice,
@@ -2266,7 +2313,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             async def send_audio():
                                 f.seek(0)  # Reset file position before each attempt
                                 return await self._application.bot.send_audio(
-                                    chat_id=chat_id, audio=f
+                                    audio=f, **media_kwargs
                                 )
                             await deliver_with_retry(
                                 send_audio,
@@ -2283,6 +2330,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         text: str,
         *,
         inbound_was_voice: bool = False,
+        message_thread_id: Optional[int] = None,
     ) -> None:
         """Synthesise and send ``text`` as a voice note per the ``voice`` policy.
 
@@ -2299,11 +2347,19 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         await deliver_voice_reply(
             text,
             self.config,
-            lambda path: self._deliver_voice_clip(chat_id, path),
+            lambda path: self._deliver_voice_clip(
+                chat_id, path, message_thread_id=message_thread_id
+            ),
             inbound_was_voice=inbound_was_voice,
         )
 
-    async def _deliver_voice_clip(self, chat_id: int, audio_path: str) -> None:
+    async def _deliver_voice_clip(
+        self,
+        chat_id: int,
+        audio_path: str,
+        *,
+        message_thread_id: Optional[int] = None,
+    ) -> None:
         """Send a single synthesised clip as a Telegram voice note, then delete.
 
         Shared by the whole-file and streaming voice-reply paths so both use the
@@ -2311,10 +2367,14 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         """
         try:
             with open(audio_path, "rb") as f:
+                voice_kwargs = {"chat_id": chat_id}
+                if message_thread_id is not None:
+                    voice_kwargs["message_thread_id"] = message_thread_id
+
                 async def send_voice_reply():
                     f.seek(0)
                     return await self._application.bot.send_voice(
-                        chat_id=chat_id, voice=f
+                        voice=f, **voice_kwargs
                     )
 
                 await deliver_with_retry(
