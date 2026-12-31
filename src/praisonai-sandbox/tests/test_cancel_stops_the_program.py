@@ -145,3 +145,24 @@ def test_docker_gets_the_configured_environment(tmp_path, docker_calls, monkeypa
     (run,) = docker_calls()
     assert "-e REGION=eu" in run
     assert "-e MODE=call" in run and "MODE=config" not in run
+
+
+def test_a_noisy_docker_client_does_not_hold_the_cancel(monkeypatch):
+    """Before Python 3.12 wait() also waits for unread pipes to close."""
+    from praisonai_sandbox.docker import _kill_container
+
+    async def run():
+        pipe = asyncio.subprocess.PIPE
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "while True: print('x' * 65536)", stdout=pipe, stderr=pipe
+        )
+        await asyncio.sleep(0.5)
+
+        async def no_docker(*_args, **_kwargs):
+            raise OSError("no docker here")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", no_docker)
+        done, _ = await asyncio.wait({asyncio.ensure_future(_kill_container("c", proc))}, timeout=10)
+        assert done
+
+    asyncio.run(run())

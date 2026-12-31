@@ -1294,3 +1294,16 @@ def test_a_reused_id_of_a_call_cut_by_a_crash_does_not_block_another_tool(mode):
     assert _call(resumed, mode, ran, "book_hotel", {}, "call_0") == "book_hotel 1"
     assert ran == [("book_hotel", "run-1:1:book_hotel")]
     journal.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_an_id_that_looks_suffixed_does_not_take_the_place_of_the_exact_one(mode):
+    journal, ran = RunJournal(":memory:"), []
+    journal.open_run("run-1", task="task")
+    context = DurableRunContext(journal, "run-1", replaying=False)
+    _call(context, mode, ran, "status", {}, "call-1")
+    _call(context, mode, ran, "status", {}, "call")
+
+    resumed = DurableRunContext(journal, "run-1", replaying=True)
+    assert _call(resumed, mode, ran, "status", {}, "call") == "status 2"
+    journal.close()

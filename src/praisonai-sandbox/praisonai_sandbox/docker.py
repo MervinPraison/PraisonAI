@@ -23,6 +23,8 @@ from praisonaiagents.sandbox import (
 )
 from praisonaiagents.sandbox.config import SecurityPolicy
 
+from .subprocess import _drain_and_wait
+
 logger = logging.getLogger(__name__)
 
 #: Where the sandbox's directory appears inside the container. Files written
@@ -74,7 +76,7 @@ async def _kill_container(container_name: str, proc) -> None:
         proc.kill()
     except ProcessLookupError:
         pass
-    await proc.wait()
+    await _drain_and_wait(proc)
 
 
 class DockerSandbox:

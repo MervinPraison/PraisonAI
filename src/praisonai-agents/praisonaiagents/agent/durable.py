@@ -334,10 +334,15 @@ class DurableRunContext:
         sent_id = str(tool_call_id)
         fingerprint = self._fingerprint(function_name, arguments)
         with self._lock:
-            for key, entry in self._journalled_results.items():
-                # A later call under a reused id was journalled as "<id>-<seq>".
-                reused = key.startswith(f"{sent_id}-") and key[len(sent_id) + 1:].isdigit()
-                if (key == sent_id or reused) and entry[0] == fingerprint:
+            # A later call under a reused id was journalled as "<id>-<seq>";
+            # an entry under the id itself comes first.
+            reused = [
+                key for key in self._journalled_results
+                if key.startswith(f"{sent_id}-") and key[len(sent_id) + 1:].isdigit()
+            ]
+            for key in (sent_id, *reused):
+                entry = self._journalled_results.get(key)
+                if entry is not None and entry[0] == fingerprint:
                     return self._journalled_results.pop(key)
         return None
 
