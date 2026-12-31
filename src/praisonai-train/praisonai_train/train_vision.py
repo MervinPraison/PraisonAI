@@ -753,11 +753,13 @@ class TrainVisionModel:
     def create_and_push_ollama_model(self):
         # Absolute import: launch.py runs this file as a script, where a
         # relative import has no parent package.
-        from praisonai_train.train._export_preflight import normalize_quantization_method
+        from praisonai_train.train._export_preflight import ollama_create_quantization
         from praisonai_train.train._ollama import create_and_push_ollama_model
         modelfile_content = self.prepare_modelfile_content()
-        quant = normalize_quantization_method(
-            self.config.get("quantization_method"), resolve_alias=True)
+        quant = ollama_create_quantization(
+            self.config.get("quantization_method"),
+            modelfile_content=modelfile_content,
+        )
         create_and_push_ollama_model(
             self.config['ollama_model'],
             self.config.get('model_parameters', 'latest'),

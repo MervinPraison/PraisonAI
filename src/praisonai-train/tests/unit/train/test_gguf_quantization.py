@@ -255,3 +255,122 @@ def test_vision_ollama_export_forwards_normalized_quantization(monkeypatch, cls)
     inst.create_and_push_ollama_model()
     assert captured["args"][1] == "latest"
     assert captured["kwargs"]["quantization"] == "q8_0"
+
+
+# ------------------------------------------------------------------ Ollama --quantize guard
+@pytest.mark.parametrize("raw, modelfile, expected", [
+    ("q4_k_m", "FROM ./model\n", "q4_k_m"),
+    ("Q4_K_S", "FROM ./model\n", "q4_k_s"),
+    ("FAST_QUANTIZED", "FROM ./model\n", "q8_0"),
+    ("not_quantized", "FROM ./model\n", "f16"),
+    ("f32", "FROM ./model.F16.gguf\n", "f32"),
+    ("q4_k_m", "FROM ./model.F16.gguf\n", "q4_k_m"),
+    ("q5_k_m", "FROM ./model\n", None),
+    ("iq4_xs", "FROM ./model\n", None),
+    ("bf16", "FROM ./model\n", None),
+    ("q4_k_m", "FROM ./model.Q4_K_M.gguf\n", None),
+    ("q8_0", "FROM ./model.gguf\n", None),
+    (None, "FROM ./model\n", None),
+])
+def test_ollama_create_quantization_guards_supported_and_unquantized(raw, modelfile, expected):
+    assert pre.ollama_create_quantization(raw, modelfile_content=modelfile) == expected
+
+
+def test_ollama_create_omits_quantize_flag_for_unsupported_or_quantized_gguf(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(_ollama, "ollama_cli_available", lambda: True)
+    monkeypatch.setattr(_ollama, "_check_ollama_disk", lambda *_a, **_k: None)
+    monkeypatch.setattr(_ollama, "ensure_ollama_running", lambda *_a, **_k: None)
+    seen = []
+
+    def fake_run(cmd, **kw):
+        if "create" in cmd:
+            seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(_ollama.subprocess, "run", fake_run)
+
+    for quant, mf in (
+        ("q5_k_m", "FROM ./model\n"),
+        ("iq4_xs", "FROM ./model\n"),
+        ("q4_k_m", "FROM ./model.Q4_K_M.gguf\n"),
+    ):
+        _ollama.create_and_push_ollama_model(
+            "me/m", "latest", mf, quantization=quant, push=False,
+        )
+    assert len(seen) == 3
+    assert all("--quantize" not in cmd for cmd in seen)
+
+
+@pytest.mark.parametrize("quant", ["q5_k_m", "iq4_xs"])
+@pytest.mark.parametrize("cls", [TrainModel, TrainVisionModel, UploadVisionModel])
+def test_trainers_omit_unsupported_ollama_create_quant(monkeypatch, cls, quant):
+    captured = {}
+    monkeypatch.setattr(_ollama, "ollama_cli_available", lambda: True)
+    monkeypatch.setattr(_ollama, "create_and_push_ollama_model",
+                        lambda *a, **k: captured.update(k))
+    inst = cls.__new__(cls)
+    inst.config = {
+        "model_name": "llava-hf/llava-1.5-7b-hf",
+        "hf_model_name": "me/m",
+        "ollama_model": "me/m",
+        "quantization_method": quant,
+    }
+    inst.hf_tokenizer = None
+    inst.create_and_push_ollama_model()
+    assert captured["quantization"] is None
+
+
+# ------------------------------------------------------------------ direct imatrix_file guard
+@pytest.mark.parametrize("bad_imatrix", [True, 123, ["a.dat"]])
+def test_direct_export_rejects_non_path_imatrix_before_converting(tmp_path, bad_imatrix):
+    def fail_if_called(*a, **kw):
+        pytest.fail("convert_hf_to_gguf.py must not run with invalid imatrix_file")
+
+    with pytest.raises(ValueError, match="imatrix"):
+        _llamacpp.export_gguf_direct(
+            tmp_path, tmp_path / "out", "q4_k_m",
+            python="py", convert_script="c.py", quantize_bin="q",
+            imatrix_file=bad_imatrix, run=fail_if_called,
+        )
+    with pytest.raises(ValueError, match="imatrix"):
+        _llamacpp.build_quantize_cmd("llama-quantize", "in.gguf", "out.gguf", "q4_k_m",
+                                     imatrix_file=bad_imatrix)
+
+
+def test_build_quantize_cmd_allows_false_and_pathlike_imatrix(tmp_path):
+    cmd_false = _llamacpp.build_quantize_cmd(
+        "llama-quantize", "in.gguf", "out.gguf", "q4_k_m", imatrix_file=False)
+    assert "--imatrix" not in cmd_false
+    cmd_path = _llamacpp.build_quantize_cmd(
+        "llama-quantize", "in.gguf", "out.gguf", "q4_k_m",
+        imatrix_file=tmp_path / "imatrix.dat")
+    assert cmd_path[:3] == ["llama-quantize", "--imatrix", str(tmp_path / "imatrix.dat")]
+
+
+def test_save_gguf_direct_rejects_boolean_imatrix_before_merging(tmp_path, monkeypatch):
+    tm = _tm(tmp_path, quantization_method="iq4_xs", imatrix_file=True,
+             gguf_route="direct", model_size_gb=1)
+    merged_called = []
+    tm.model.save_pretrained_merged = lambda *a, **kw: merged_called.append((a, kw))
+
+    with pytest.raises(ValueError, match="imatrix_file=True.*direct llama\\.cpp"):
+        tm._save_gguf_direct(str(tmp_path / "out"))
+    assert merged_called == []
+
+    monkeypatch.setattr(pre, "free_bytes", lambda d: 1000 * GB)
+    monkeypatch.setattr(pre, "memory_info", lambda: pre.MemoryInfo("host", available=1000 * GB))
+    monkeypatch.setattr(pre, "gpu_processes", lambda: [])
+    monkeypatch.setattr(_llamacpp, "direct_route_available", lambda: True)
+    with pytest.raises(ValueError, match="imatrix_file=True.*direct llama\\.cpp"):
+        tm.save_model_gguf()
+    assert merged_called == []
+
+    # Unsloth route still forwards boolean imatrix_file=True for auto-download.
+    tm_unsloth = _tm(tmp_path / "u", quantization_method="iq4_xs", imatrix_file=True,
+                     gguf_route="unsloth", model_size_gb=1)
+    tm_unsloth.save_model_gguf()
+    assert tm_unsloth.model.calls[0][1] == {
+        "quantization_method": "iq4_xs",
+        "imatrix_file": True,
+    }

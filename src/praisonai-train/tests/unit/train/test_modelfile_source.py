@@ -95,3 +95,34 @@ def test_fallback_chatml_llava_variant_gets_chatml():
     assert "USER:" not in template
     assert "SYSTEM You are Qwen" not in parameters
     assert "PARAMETER stop <|im_end|>" in parameters
+
+
+def test_hybrid_deepseek_qwen_model_keeps_deepseek_template(monkeypatch):
+    """A hybrid-named model like DeepSeek-R1-0528-Qwen3-8B must not be forced
+    into ChatML by the 'qwen' substring when 'deepseek' already matched."""
+    deepseek_tok = types.SimpleNamespace(
+        chat_template="{% for m in messages %}<｜User｜>{{ m.content }}<｜Assistant｜>{% endfor %}"
+    )
+    for tok in (deepseek_tok, None):
+        content = _tm("unsloth/DeepSeek-R1-0528-Qwen3-8B", tok).prepare_modelfile_content()
+        assert "<|im_start|>" not in content
+        assert "<|im_end|>" not in content
+        assert "PARAMETER stop <｜end▁of▁sentence｜>" in content
+
+    # Unsloth's own DeepSeek Modelfile is also preserved rather than rejected.
+    save = types.ModuleType("unsloth.save")
+    save.create_ollama_modelfile = (
+        lambda *a: 'FROM out_model\nTEMPLATE """<｜User｜>{{ .Prompt }}<｜Assistant｜>"""\n'
+                   'PARAMETER stop "<｜end▁of▁sentence｜>"\n'
+    )
+    monkeypatch.setitem(sys.modules, "unsloth", types.ModuleType("unsloth"))
+    monkeypatch.setitem(sys.modules, "unsloth.save", save)
+    content = _tm("unsloth/DeepSeek-R1-0528-Qwen3-8B", deepseek_tok).prepare_modelfile_content()
+    assert "<｜User｜>" in content and "<|im_start|>" not in content and "<|im_end|>" not in content
+
+    # Explicit config chat_template="chatml" still overrides the family fallback.
+    save.create_ollama_modelfile = lambda *a: None
+    tm = _tm("unsloth/DeepSeek-R1-0528-Qwen3-8B", deepseek_tok)
+    tm.config["chat_template"] = "chatml"
+    overridden = tm.prepare_modelfile_content()
+    assert "<|im_start|>assistant" in overridden and "<|im_end|>" in overridden

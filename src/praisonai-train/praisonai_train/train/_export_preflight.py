@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -55,6 +56,16 @@ GGUF_QUANT_ALIASES = {
     "fast_quantized": "q8_0",
     "quantized": "q4_k_m",
 }
+
+# Quantization levels accepted by `ollama create --quantize`. This is narrower
+# than Unsloth / llama.cpp's GGUF quant list: passing e.g. q5_k_m or iq4_xs
+# crashes Ollama (`unsupported quantization type`).
+OLLAMA_CREATE_QUANTS = frozenset({"f32", "f16", "q8_0", "q4_k_m", "q4_k_s"})
+
+# Unquantized GGUF filename markers (e.g. model.F16.gguf, model-bf16.gguf).
+_UNQUANTIZED_GGUF_RE = re.compile(
+    r"(?:^|[._-])(?:f16|fp16|bf16|f32|fp32)(?:[._-]|$)", re.I
+)
 
 # Size of a GGUF relative to the 16-bit weights, per quantization type
 # (bits per weight / 16, rounded up a little for the non-quantized tensors).
@@ -109,6 +120,54 @@ def normalize_quantization_method(
             f"{', '.join(sorted(VALID_QUANTIZATION_METHODS))}."
         )
     return GGUF_QUANT_ALIASES.get(norm, norm) if resolve_alias else norm
+
+
+def _modelfile_from_target(modelfile_content: Optional[str]) -> Optional[str]:
+    """Return the raw ``FROM`` target from a Modelfile, or None."""
+    if not modelfile_content:
+        return None
+    for line in modelfile_content.splitlines():
+        stripped = line.strip()
+        if stripped.upper().startswith("FROM "):
+            return stripped[5:].strip().strip('"').strip("'")
+    return None
+
+
+def _is_already_quantized_gguf(modelfile_content: Optional[str]) -> bool:
+    """True when the Modelfile's ``FROM`` points to an already-quantized GGUF."""
+    target = _modelfile_from_target(modelfile_content)
+    if not target or not target.lower().endswith(".gguf"):
+        return False
+    return _UNQUANTIZED_GGUF_RE.search(Path(target).stem) is None
+
+
+def ollama_create_quantization(
+    quant,
+    *,
+    modelfile_content: Optional[str] = None,
+) -> Optional[str]:
+    """Return the ``--quantize`` value to pass to ``ollama create``, or None.
+
+    Validates and normalizes ``quant`` first (resolving Unsloth aliases), then
+    returns None instead of crashing Ollama when:
+      - the Modelfile ``FROM`` target is already a quantized ``.gguf`` file, or
+      - the quantization type is not in ``OLLAMA_CREATE_QUANTS`` (e.g.
+        ``q5_k_m`` or ``iq4_xs``).
+    """
+    norm = normalize_quantization_method(quant, resolve_alias=True)
+    if norm is None:
+        return None
+    if _is_already_quantized_gguf(modelfile_content):
+        return None
+    if norm not in OLLAMA_CREATE_QUANTS:
+        logger.warning(
+            "ollama create --quantize does not support '%s' (supported: %s); "
+            "omitting --quantize.",
+            norm,
+            ", ".join(sorted(OLLAMA_CREATE_QUANTS)),
+        )
+        return None
+    return norm
 
 
 def lora_gguf_outtype(quant, route=None) -> str:

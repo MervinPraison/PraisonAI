@@ -423,8 +423,10 @@ def resolve_response_markers(chat_template, model_name=""):
 from .._export_preflight import (  # noqa: E402
     ALLOWED_QUANTS,
     IMATRIX_QUANTS,
+    OLLAMA_CREATE_QUANTS,
     VALID_QUANTIZATION_METHODS,
     normalize_quantization_method,
+    ollama_create_quantization,
 )
 
 
@@ -2404,6 +2406,9 @@ class TrainModel:
             direct_route_available(),
             intermediate=self.config.get("gguf_intermediate", "q8_0"),
         )
+        if route == "direct":
+            from .._llamacpp import normalize_direct_imatrix_file
+            normalize_direct_imatrix_file(self.config.get("imatrix_file"))
         if self._flag(self.config.get("export_check_memory"), default=True):
             for warning in pre.check_merge_memory(
                     model_bytes, pre.memory_info(), pre.gpu_processes()):
@@ -2443,9 +2448,10 @@ class TrainModel:
         Skips unsloth's full BF16 GGUF. The merged folder is removed afterwards
         unless keep_merged: true (or gguf_merged_dir names your own folder).
         """
-        from .._llamacpp import export_gguf_direct
+        from .._llamacpp import export_gguf_direct, normalize_direct_imatrix_file
 
         quant = self._resolved_quant()
+        imatrix_file = normalize_direct_imatrix_file(self.config.get("imatrix_file"))
         merged_dir = self.config.get("gguf_merged_dir")
         keep_merged = self._flag(self.config.get("keep_merged"))
         if merged_dir:
@@ -2461,8 +2467,7 @@ class TrainModel:
             path = export_gguf_direct(
                 merged, out_dir, quant, name=self._gguf_name(out_dir),
                 intermediate=self.config.get("gguf_intermediate", "q8_0"),
-                **({"imatrix_file": self.config["imatrix_file"]}
-                   if self.config.get("imatrix_file") else {}))
+                **({"imatrix_file": imatrix_file} if imatrix_file else {}))
             if keep_merged and not merged_dir:
                 print(f"Merged model kept in {merged}")
         self._write_modelfile_beside(path)
@@ -2555,18 +2560,20 @@ class TrainModel:
             return None
         return str(content).rstrip() + "\n"
 
-    def _is_chatml(self):
+    def _is_chatml(self, *, allow_model_name=True):
         """True when the served format is ChatML (<|im_start|> / <|im_end|>):
-        the tokenizer's own template says so, or the configured chat_template /
-        model name maps to the ChatML markers (Qwen, Qwen3.5, Qwen4 ...)."""
+        the tokenizer's own template says so, or the configured chat_template
+        (and when ``allow_model_name`` is True, the model name) maps to the
+        ChatML markers (Qwen, Qwen3.5, Qwen4 ...)."""
         tok = getattr(self, "hf_tokenizer", None)
         template = getattr(tok, "chat_template", None) if tok is not None else None
         if isinstance(template, str) and "<|im_start|>" in template:
             return True
         tpl = self.config.get("chat_template")
         source = None if wants_own_template(tpl) else tpl
+        model_name = self.config.get("model_name", "") if allow_model_name else ""
         try:
-            markers = resolve_response_markers(source, self.config.get("model_name", ""))
+            markers = resolve_response_markers(source, model_name)
         except (ValueError, KeyError):
             markers = None
         return bool(markers) and markers[1] == RESPONSE_MARKERS["chatml"][1]
@@ -2639,18 +2646,12 @@ class TrainModel:
 
     def prepare_modelfile_content(self):
         content = self._prepare_modelfile_content()
-        if self._is_chatml():
+        if "<|im_start|>" in content and self._is_chatml():
             content = self._check_chatml_modelfile(content)
         return content
 
     def _prepare_modelfile_content(self):
         output_model = self.config["hf_model_name"]
-        from_unsloth = self._unsloth_modelfile(output_model)
-        if from_unsloth and (not self._is_chatml() or "<|im_start|>" in from_unsloth):
-            return from_unsloth
-        if from_unsloth:
-            print("WARNING: unsloth's Modelfile is not ChatML for a ChatML model; "
-                  "using the built-in ChatML template instead.")
         model_name = self.config["model_name"].lower()
         # Mapping from model name keywords to their default TEMPLATE and stop tokens (and optional SYSTEM/num_ctx)
         mapping = {
@@ -2784,9 +2785,22 @@ class TrainModel:
             if key in model_name or key.replace("-", "") in squashed:
                 chosen = mapping[key]
                 break
-        if (chosen is None or "<|im_start|>" not in chosen["template"]) and self._is_chatml():
-            # A ChatML tokenizer (e.g. Qwen-backed LLaVA or an unrecognised name):
-            # serve ChatML, not a mismatched family template (no Qwen SYSTEM line).
+        # When a non-ChatML family already matched (e.g. DeepSeek-R1-Qwen3),
+        # only override with ChatML from the tokenizer's actual template or an
+        # explicit config["chat_template"], never from a model-name substring.
+        expects_chatml = self._is_chatml(
+            allow_model_name=(chosen is None or "<|im_start|>" in chosen["template"])
+        )
+        from_unsloth = self._unsloth_modelfile(output_model)
+        if from_unsloth and (not expects_chatml or "<|im_start|>" in from_unsloth):
+            return from_unsloth
+        if from_unsloth:
+            print("WARNING: unsloth's Modelfile is not ChatML for a ChatML model; "
+                  "using the built-in ChatML template instead.")
+        if (chosen is None or "<|im_start|>" not in chosen["template"]) and expects_chatml:
+            # A ChatML tokenizer (e.g. Qwen-backed LLaVA or an unrecognised name)
+            # or explicit ChatML config: serve ChatML, not a mismatched family
+            # template (no Qwen SYSTEM line).
             chosen = {k: v for k, v in mapping["qwen"].items() if k != "system"}
         if chosen is None:
             # No known family matched the model name — the generic Llama-style
@@ -2869,10 +2883,11 @@ class TrainModel:
         if not ollama_cli_available():
             return self._ollama_missing_export()
         modelfile_content = self.prepare_modelfile_content()
-        # Pass the configured quantization so `ollama create` quantizes on the way in
-        # (an unquantized f16 model can be many GB larger). None -> no --quantize.
-        quant = normalize_quantization_method(
-            self.config.get("quantization_method"), resolve_alias=True
+        # Pass the configured quantization when Ollama supports it and the
+        # Modelfile source is not already a quantized GGUF. None -> no --quantize.
+        quant = ollama_create_quantization(
+            self.config.get("quantization_method"),
+            modelfile_content=modelfile_content,
         )
         create_and_push_ollama_model(
             self.config['ollama_model'],
