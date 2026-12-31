@@ -308,7 +308,7 @@ def build_default_stt_fn(
             if not pcm_bytes:
                 return ""
             from openai import OpenAI
-            from praisonaiagents.llm.openai_client import _is_openai_url
+            from urllib.parse import urlparse
 
             client = OpenAI(**client_kwargs)
             wav_bytes = pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate, channels=1)
@@ -320,7 +320,9 @@ def build_default_stt_fn(
                 or os.environ.get("OPENAI_BASE_URL")
                 or "https://api.openai.com/v1/"
             )
-            if _is_openai_url(client_base):
+            host = (urlparse(client_base).hostname or "").lower()
+            is_openai = host == "api.openai.com" or host.endswith(".openai.com")
+            if is_openai:
                 try:
                     resp = client.audio.transcriptions.create(
                         model="gpt-transcribe",
