@@ -2628,6 +2628,8 @@ Your Role: {self.role}
                 fresh = type(mem_inst)(cfg)
                 if getattr(mem_inst, "owner_id", None):
                     fresh.owner_id = mem_inst.owner_id  # set on the instance, not in cfg
+                if getattr(mem_inst, "owner_session_id", None):
+                    fresh.owner_session_id = mem_inst.owner_session_id
                 return fresh
         except Exception:
             logger.debug("Could not build a fresh %s for the clone", type(mem_inst).__name__, exc_info=True)

@@ -57,13 +57,13 @@ def _execute_search(conn, table, query, limit, user_id=None, category=None):
     )
 
 
-def _metadata_owner(raw):
+def _metadata_owner(raw, key="user_id"):
     """Match the existing Python JSON reader, including non-finite values."""
     try:
         metadata = json.loads(raw) if raw else {}
     except (TypeError, ValueError):
         return None
-    return metadata.get("user_id") if isinstance(metadata, dict) else None
+    return metadata.get(key) if isinstance(metadata, dict) else None
 
 
 def _owner_key(user_id):
@@ -71,8 +71,8 @@ def _owner_key(user_id):
     return json.dumps(str(user_id), ensure_ascii=True)
 
 
-def _metadata_user_id(raw):
-    owner = _metadata_owner(raw)
+def _metadata_user_id(raw, key="user_id"):
+    owner = _metadata_owner(raw, key)
     return None if owner is None else _owner_key(owner)
 
 
@@ -358,6 +358,18 @@ class SqliteMemoryAdapter:
                 except Exception as e:
                     logger.warning(f"Adapter delete_memory (long_term) failed: {e}")
         return deleted
+
+    def delete_session_memories(self, session_id: str, tier: str) -> int:
+        """Delete the ``tier`` ("short" or "long") rows that name ``session_id``; return how many."""
+        conn, table = ((self._get_stm_conn(), "short_term_memory") if tier == "short"
+                       else (self._get_ltm_conn(), "long_term_memory"))
+        with self._write_lock, conn:
+            # Legacy Memory methods may have opened this connection.
+            conn.create_function(
+                "memory_session_id", 1, lambda raw: _metadata_user_id(raw, "session_id"), deterministic=True)
+            return conn.execute(
+                f"DELETE FROM {table} WHERE memory_session_id(metadata) = ?", (_owner_key(session_id),)
+            ).rowcount
 
     def reset_short_term(self) -> None:
         """Clear all short-term memories."""

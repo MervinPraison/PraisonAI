@@ -133,6 +133,7 @@ class Session:
             if memory_config:
                 default_memory_config.update(memory_config)
             self.memory_config = default_memory_config
+            self._own_chroma = "rag_db_path" not in (memory_config or {})
 
             default_knowledge_config = knowledge_config or {}
             self.knowledge_config = default_knowledge_config
@@ -171,6 +172,7 @@ class Session:
                 # Direct writes and an agent's recall belong to the user search_memory() is scoped to.
                 # Not set in the config: it would move the store.
                 memory.owner_id = self.user_id
+            memory.owner_session_id = self.session_id  # so clear_memory() finds direct and agent writes
             self._memory = memory
         return self._memory
 
@@ -733,15 +735,29 @@ class Session:
 
     def clear_memory(self, memory_type: str = "all") -> None:
         """
-        Clear session memory.
-        
+        Clear what this session stored. Other sessions keep their memories.
+
+        In a store that sessions share, such as SQLite, that is every record with this
+        session's id. Agents of older versions stored records without one: these stay.
+        ``session.memory.reset_all()`` empties the whole store.
+
         Args:
             memory_type: "short", "long", or "all"
+
+        Raises:
+            NotImplementedError: The memory provider cannot delete by session.
         """
-        if memory_type in ["short", "all"]:
-            self.memory.reset_short_term()
-        if memory_type in ["long", "all"]:
-            self.memory.reset_long_term()
+        memory = self.memory
+        # A reset of either tier empties both in Chroma, so it is for "all" only.
+        own_store = memory.provider == "in_memory" or (
+            memory.provider == "chroma" and self._own_chroma and memory_type == "all")
+        for tier in ("short", "long"):
+            if memory_type not in (tier, "all"):
+                continue
+            if own_store:
+                getattr(memory, f"reset_{tier}_term")()
+            else:
+                memory.delete_session_memories(self.session_id, tier)
 
     def get_context(self, query: str, max_items: int = 3) -> str:
         """
