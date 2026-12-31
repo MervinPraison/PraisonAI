@@ -150,6 +150,8 @@ def test_the_continue_command_names_the_skipped_packages(release):
     assert code == 1
     command = re.search(r"continue with:\n  python scripts/publish_all.py (.*)", out)[1].split()
     assert "--skip-train" in command and "--train-version" not in command
+    assert "commit any release file that is left changed and push main" in out
+    assert "restore it only if its version never reached PyPI" in out
 
 
 def test_the_continue_command_names_the_packages_that_detection_skipped(release):
