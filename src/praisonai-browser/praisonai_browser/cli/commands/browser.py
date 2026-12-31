@@ -2177,7 +2177,7 @@ def doctor_api_keys(
     Examples:
         praisonai browser doctor api-keys
         praisonai browser doctor api-keys --validate
-        praisonai browser doctor api-keys --model gemini/gemini-2.0-flash --validate
+        praisonai browser doctor api-keys --model gemini/gemini-3.8-flash --validate
     """
     from praisonai_browser.diagnostics import check_api_keys, check_api_key_valid
     
@@ -2262,7 +2262,7 @@ def doctor_agent(
     
     Examples:
         praisonai browser doctor agent
-        praisonai browser doctor agent --model gemini/gemini-2.0-flash
+        praisonai browser doctor agent --model gemini/gemini-3.8-flash
     """
     import asyncio
     from praisonai_browser.diagnostics import check_agent_llm, check_vision_capability

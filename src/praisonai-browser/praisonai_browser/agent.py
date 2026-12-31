@@ -372,7 +372,7 @@ class BrowserAgent:
         """Initialize browser agent.
         
         Args:
-            model: LLM model to use (e.g., "gpt-6-luna", "gemini/gemini-2.0-flash")
+            model: LLM model to use (e.g., "gpt-6-luna", "gemini/gemini-3.8-flash")
             max_steps: Maximum steps before stopping
             verbose: Enable verbose logging
             session_id: Session ID for Agent memory isolation

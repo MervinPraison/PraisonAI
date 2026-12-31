@@ -46,6 +46,21 @@ class TestCLIHelp:
         result = runner.invoke(app, ["doctor", "--help"])
         assert result.exit_code == 0
 
+    def test_doctor_examples_and_agent_doc_use_live_gemini_model(self):
+        """Doctor CLI help and BrowserAgent docstring recommend canonical Gemini model."""
+        from praisonai_browser.agent import BrowserAgent
+
+        for subcmd in (["doctor", "api-keys", "--help"], ["doctor", "agent", "--help"]):
+            result = runner.invoke(app, subcmd)
+            assert result.exit_code == 0
+            plain = Text.from_ansi(result.output).plain
+            assert "gemini/gemini-3.8-flash" in plain
+            assert "gemini-2.0-flash" not in plain
+
+        init_doc = BrowserAgent.__init__.__doc__ or ""
+        assert "gemini/gemini-3.8-flash" in init_doc
+        assert "gemini-2.0-flash" not in init_doc
+
 
 class TestCLISessionsCommand:
     """Test sessions command with mocked database."""

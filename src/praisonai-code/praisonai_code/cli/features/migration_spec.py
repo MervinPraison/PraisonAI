@@ -270,7 +270,7 @@ result = flow.run("Start the workflow")
 ## LLM Format
 Use "provider/model" format:
 - OpenAI: "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"
-- Google: "gemini/gemini-2.0-flash", "gemini/gemini-pro"
+- Google: "gemini/gemini-3.8-flash", "gemini/gemini-3.5-flash-lite"
 - Anthropic: "anthropic/claude-3-sonnet"
 - Ollama: "ollama/llama3"
 '''
