@@ -634,6 +634,103 @@ You are a professional research analyst. When conducting research:
         """Parse LiteLLM response (same structure as OpenAI)."""
         return self._parse_openai_response(response)
     
+    def _openai_create_params(
+        self,
+        query: str,
+        instructions: Optional[str] = None,
+        model: Optional[str] = None,
+        summary_mode: Optional[str] = None,
+        web_search: bool = True,
+        code_interpreter: bool = False,
+        mcp_servers: Optional[List[Dict[str, Any]]] = None,
+        file_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Build the OpenAI Responses API request shared by sync, stream, and async paths."""
+        input_messages = []
+        system_instructions = instructions or self.instructions
+        if system_instructions:
+            input_messages.append({
+                "role": "developer",
+                "content": [{"type": "input_text", "text": system_instructions}],
+            })
+        input_messages.append({
+            "role": "user",
+            "content": [{"type": "input_text", "text": query}],
+        })
+        tools = self._build_openai_tools(
+            web_search=web_search,
+            code_interpreter=code_interpreter,
+            mcp_servers=mcp_servers,
+            file_ids=file_ids,
+        )
+        return {
+            "model": model or self.model,
+            "input": input_messages,
+            "reasoning": {"summary": summary_mode or self.summary_mode},
+            "tools": tools if tools else None,
+        }
+
+    @staticmethod
+    def _import_litellm():
+        try:
+            import litellm
+            return litellm
+        except ImportError:
+            raise ImportError(
+                "litellm package is required for LiteLLM provider. "
+                "Install with: pip install litellm"
+            )
+
+    def _litellm_create_params(
+        self,
+        query: str,
+        instructions: Optional[str] = None,
+        model: Optional[str] = None,
+        summary_mode: Optional[str] = None,
+        web_search: bool = True,
+        code_interpreter: bool = False,
+        mcp_servers: Optional[List[Dict[str, Any]]] = None,
+        file_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Build the LiteLLM Responses API request shared by sync and async paths."""
+        tools = self._build_openai_tools(
+            web_search=web_search,
+            code_interpreter=code_interpreter,
+            mcp_servers=mcp_servers,
+            file_ids=file_ids,
+        )
+        system_instructions = instructions or self.instructions
+        input_content = f"{system_instructions}\n\n{query}" if system_instructions else query
+        return {
+            "model": model or self.model,
+            "input": input_content,
+            "tools": tools if tools else None,
+        }
+
+    def _resolve_research_options(
+        self,
+        summary_mode: Optional[str] = None,
+        web_search: Optional[bool] = None,
+        code_interpreter: Optional[bool] = None,
+        mcp_servers: Optional[List[Dict[str, Any]]] = None,
+        file_ids: Optional[List[str]] = None,
+        file_search: Optional[bool] = None,
+        file_search_stores: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Resolve per-call overrides against agent defaults."""
+        if self.provider == Provider.GEMINI:
+            return {
+                "file_search": file_search if file_search is not None else self.enable_file_search,
+                "file_search_stores": file_search_stores or self.file_search_stores,
+            }
+        return {
+            "summary_mode": summary_mode or self.summary_mode,
+            "web_search": web_search if web_search is not None else self.enable_web_search,
+            "code_interpreter": code_interpreter if code_interpreter is not None else self.enable_code_interpreter,
+            "mcp_servers": (mcp_servers or []) + self.mcp_servers,
+            "file_ids": file_ids,
+        }
+
     def _research_openai(
         self,
         query: str,
@@ -647,50 +744,19 @@ You are a professional research analyst. When conducting research:
         stream: bool = False,
     ) -> DeepResearchResponse:
         """Perform research using OpenAI Deep Research API."""
-        input_messages = []
-        
-        system_instructions = instructions or self.instructions
-        if system_instructions:
-            input_messages.append({
-                "role": "developer",
-                "content": [{"type": "input_text", "text": system_instructions}]
-            })
-        
-        input_messages.append({
-            "role": "user",
-            "content": [{"type": "input_text", "text": query}]
-        })
-        
-        tools = self._build_openai_tools(
-            web_search=web_search,
-            code_interpreter=code_interpreter,
-            mcp_servers=mcp_servers,
-            file_ids=file_ids
+        create_params = self._openai_create_params(
+            query, instructions, model, summary_mode,
+            web_search, code_interpreter, mcp_servers, file_ids,
         )
-        
         if stream:
-            return self._research_openai_streaming(
-                input_messages=input_messages,
-                model=model or self.model,
-                summary_mode=summary_mode or self.summary_mode,
-                tools=tools
-            )
-        
-        response = self.openai_client.responses.create(
-            model=model or self.model,
-            input=input_messages,
-            reasoning={"summary": summary_mode or self.summary_mode},
-            tools=tools if tools else None
-        )
-        
+            return self._research_openai_streaming(create_params)
+
+        response = self.openai_client.responses.create(**create_params)
         return self._parse_openai_response(response)
     
     def _research_openai_streaming(
         self,
-        input_messages: List[Dict[str, Any]],
-        model: str,
-        summary_mode: str,
-        tools: Optional[List[Dict[str, Any]]] = None,
+        create_params: Dict[str, Any],
     ) -> DeepResearchResponse:
         """
         Perform OpenAI research with streaming for real-time progress updates.
@@ -720,13 +786,7 @@ You are a professional research analyst. When conducting research:
         
         stream = None
         try:
-            stream = self.openai_client.responses.create(
-                model=model,
-                input=input_messages,
-                reasoning={"summary": summary_mode},
-                tools=tools if tools else None,
-                stream=True,
-            )
+            stream = self.openai_client.responses.create(**create_params, stream=True)
             for event in stream:
                 # Older OpenAI clients wrap named SSE errors in event/data.
                 event_type = getattr(event, "type", None) or getattr(event, "event", None)
@@ -847,33 +907,12 @@ You are a professional research analyst. When conducting research:
         file_ids: Optional[List[str]] = None,
     ) -> DeepResearchResponse:
         """Perform research using LiteLLM (OpenAI Responses API bridge)."""
-        try:
-            import litellm
-        except ImportError:
-            raise ImportError(
-                "litellm package is required for LiteLLM provider. "
-                "Install with: pip install litellm"
-            )
-        
-        tools = self._build_openai_tools(
-            web_search=web_search,
-            code_interpreter=code_interpreter,
-            mcp_servers=mcp_servers,
-            file_ids=file_ids
+        litellm = self._import_litellm()
+        create_params = self._litellm_create_params(
+            query, instructions, model, summary_mode,
+            web_search, code_interpreter, mcp_servers, file_ids,
         )
-        
-        # Build input for LiteLLM responses
-        input_content = query
-        if instructions or self.instructions:
-            system_instructions = instructions or self.instructions
-            input_content = f"{system_instructions}\n\n{query}"
-        
-        response = litellm.responses(
-            model=model or self.model,
-            input=input_content,
-            tools=tools if tools else None
-        )
-        
+        response = litellm.responses(**create_params)
         return self._parse_litellm_response(response)
     
     def _gemini_create_params(self, query: str, instructions: Optional[str] = None,
@@ -890,6 +929,49 @@ You are a professional research analyst. When conducting research:
         if tools:
             params["tools"] = tools
         return params
+
+    def _check_gemini_poll_status(
+        self, interaction: Any, start_time: float, *, is_async: bool = False
+    ) -> bool:
+        """Check polled Gemini interaction status; return True when completed."""
+        suffix = " (async)" if is_async else ""
+        if interaction.status == "completed":
+            if self.verbose:
+                self.logger.debug(f"Gemini research completed{suffix}")
+            return True
+        if interaction.status == "failed":
+            error = getattr(interaction, "error", "Unknown error")
+            raise RuntimeError(f"Gemini Deep Research failed: {error}")
+        if interaction.status == "cancelled":
+            raise RuntimeError("Gemini Deep Research was cancelled")
+        elapsed = time.time() - start_time
+        if elapsed > self.max_wait_time:
+            raise TimeoutError(
+                f"Gemini Deep Research timed out after {self.max_wait_time}s"
+            )
+        if self.verbose:
+            self.logger.debug(f"Research in progress{suffix}... ({elapsed:.0f}s)")
+        return False
+
+    def _consume_gemini_delta(
+        self, chunk: Any, reasoning_steps: List[ReasoningStep]
+    ) -> str:
+        """Extract streamed text and record thought summaries from a Gemini delta chunk."""
+        delta = getattr(chunk, "delta", None)
+        delta_type = getattr(delta, "type", None)
+        if delta_type == "text":
+            text = getattr(delta, "text", "") or ""
+            if self.verbose:
+                print(text, end="", flush=True)
+            return text
+        if delta_type == "thought_summary":
+            content = getattr(delta, "content", None)
+            thought = getattr(content, "text", None) or getattr(delta, "text", "") or ""
+            if thought:
+                reasoning_steps.append(ReasoningStep(text=thought))
+                if self.verbose:
+                    print(f"💭 {thought}", flush=True)
+        return ""
 
     def _research_gemini(
         self,
@@ -915,26 +997,8 @@ You are a professional research analyst. When conducting research:
         start_time = time.time()
         while True:
             interaction = self.gemini_client.interactions.get(interaction.id)
-            
-            if interaction.status == "completed":
-                if self.verbose:
-                    self.logger.debug("Gemini research completed")
+            if self._check_gemini_poll_status(interaction, start_time):
                 break
-            elif interaction.status == "failed":
-                error = getattr(interaction, 'error', 'Unknown error')
-                raise RuntimeError(f"Gemini Deep Research failed: {error}")
-            elif interaction.status == "cancelled":
-                raise RuntimeError("Gemini Deep Research was cancelled")
-            
-            elapsed = time.time() - start_time
-            if elapsed > self.max_wait_time:
-                raise TimeoutError(
-                    f"Gemini Deep Research timed out after {self.max_wait_time}s"
-                )
-            
-            if self.verbose:
-                self.logger.debug(f"Research in progress... ({elapsed:.0f}s)")
-            
             time.sleep(self.poll_interval)
         
         return self._parse_gemini_response(interaction)
@@ -951,9 +1015,6 @@ You are a professional research analyst. When conducting research:
         Async version of _research_gemini with non-blocking polling.
         Uses asyncio.sleep() to prevent blocking the event loop.
         """
-        import asyncio
-        import time
-        
         if self.provider != Provider.GEMINI:
             raise ValueError("This method requires GEMINI provider")
         
@@ -973,26 +1034,8 @@ You are a professional research analyst. When conducting research:
             interaction = await asyncio.to_thread(
                 self.gemini_client.interactions.get, interaction.id
             )
-            
-            if interaction.status == "completed":
-                if self.verbose:
-                    self.logger.debug("Gemini research completed (async)")
+            if self._check_gemini_poll_status(interaction, start_time, is_async=True):
                 break
-            elif interaction.status == "failed":
-                error = getattr(interaction, 'error', 'Unknown error')
-                raise RuntimeError(f"Gemini Deep Research failed: {error}")
-            elif interaction.status == "cancelled":
-                raise RuntimeError("Gemini Deep Research was cancelled")
-            
-            elapsed = time.time() - start_time
-            if elapsed > self.max_wait_time:
-                raise TimeoutError(
-                    f"Gemini Deep Research timed out after {self.max_wait_time}s"
-                )
-            
-            if self.verbose:
-                self.logger.debug(f"Research in progress (async)... ({elapsed:.0f}s)")
-            
             # Use async sleep to avoid blocking event loop
             await asyncio.sleep(self.poll_interval)
         
@@ -1049,25 +1092,7 @@ You are a professional research analyst. When conducting research:
                 
                 # Handle content deltas
                 if event_type in _GEMINI_DELTA_EVENTS:
-                    delta = chunk.delta
-                    if hasattr(delta, 'type'):
-                        if delta.type == "text":
-                            # Stream final report text
-                            text = delta.text if hasattr(delta, 'text') else ""
-                            final_text += text
-                            if self.verbose:
-                                print(text, end="", flush=True)
-                        elif delta.type == "thought_summary":
-                            # Show thinking/reasoning progress
-                            thought = ""
-                            if hasattr(delta, 'content') and hasattr(delta.content, 'text'):
-                                thought = delta.content.text
-                            elif hasattr(delta, 'text'):
-                                thought = delta.text
-                            if thought:
-                                reasoning_steps.append(ReasoningStep(text=thought))
-                                if self.verbose:
-                                    print(f"💭 {thought}", flush=True)
+                    final_text += self._consume_gemini_delta(chunk, reasoning_steps)
                 
                 # Check for completion
                 if event_type in _GEMINI_COMPLETE_EVENTS:
@@ -1119,6 +1144,12 @@ You are a professional research analyst. When conducting research:
             message += f" (interaction {interaction_id})"
         return TimeoutError(message)
 
+    def _gemini_remaining(self, deadline: float, interaction_id: Optional[str] = None) -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise self._gemini_timeout(interaction_id)
+        return seconds
+
     def _gemini_stream_interactions(self):
         from copy import copy
 
@@ -1147,9 +1178,7 @@ You are a professional research analyst. When conducting research:
     def _create_gemini_stream(self, create_params: Dict[str, Any], deadline: float):
         interactions, retries, codes = self._gemini_stream_interactions()
         while True:
-            timeout = deadline - time.monotonic()
-            if timeout <= 0:
-                raise self._gemini_timeout()
+            timeout = self._gemini_remaining(deadline)
             try:
                 return interactions.create(timeout=timeout, **create_params)
             except Exception as exc:
@@ -1184,18 +1213,16 @@ You are a professional research analyst. When conducting research:
         deadline: float,
     ) -> DeepResearchResponse:
         """Resume a Gemini stream after connection interruption."""
-        def remaining() -> float:
-            seconds = deadline - time.monotonic()
-            if seconds <= 0:
-                raise self._gemini_timeout(interaction_id)
-            return seconds
-
         max_retries = 3
         interactions, poll_retries, _ = self._gemini_stream_interactions()
         saw_completion = False
         for retry_count in range(1, max_retries + 1):
-            time.sleep(min(2, remaining()))
-            get_params = {"id": interaction_id, "stream": True, "timeout": remaining()}
+            time.sleep(min(2, self._gemini_remaining(deadline, interaction_id)))
+            get_params = {
+                "id": interaction_id,
+                "stream": True,
+                "timeout": self._gemini_remaining(deadline, interaction_id),
+            }
             if last_event_id:
                 get_params["last_event_id"] = last_event_id
 
@@ -1204,32 +1231,19 @@ You are a professional research analyst. When conducting research:
                 resume_stream = interactions.get(**get_params)
                 
                 for chunk in resume_stream:
-                    remaining()
+                    self._gemini_remaining(deadline, interaction_id)
                     if hasattr(chunk, 'event_id') and chunk.event_id:
                         last_event_id = chunk.event_id
                     
-                    if getattr(chunk, 'event_type', None) in _GEMINI_DELTA_EVENTS:
-                        delta = chunk.delta
-                        if hasattr(delta, 'type'):
-                            if delta.type == "text":
-                                text = delta.text if hasattr(delta, 'text') else ""
-                                accumulated_text += text
-                                if self.verbose:
-                                    print(text, end="", flush=True)
-                            elif delta.type == "thought_summary":
-                                thought = ""
-                                if hasattr(delta, 'content') and hasattr(delta.content, 'text'):
-                                    thought = delta.content.text
-                                if thought:
-                                    reasoning_steps.append(ReasoningStep(text=thought))
-                                    if self.verbose:
-                                        print(f"💭 {thought}", flush=True)
+                    event_type = getattr(chunk, 'event_type', None)
+                    if event_type in _GEMINI_DELTA_EVENTS:
+                        accumulated_text += self._consume_gemini_delta(chunk, reasoning_steps)
                     
-                    if getattr(chunk, 'event_type', None) in _GEMINI_COMPLETE_EVENTS:
+                    if event_type in _GEMINI_COMPLETE_EVENTS:
                         saw_completion = True
                         break
             except Exception as e:
-                remaining()
+                self._gemini_remaining(deadline, interaction_id)
                 if self._gemini_permanent_client_error(e):
                     raise
                 if self.verbose:
@@ -1266,29 +1280,23 @@ You are a professional research analyst. When conducting research:
         saw_completion: bool,
     ) -> DeepResearchResponse:
         """Resolve the stored result without resetting the stream deadline."""
-        def remaining() -> float:
-            seconds = deadline - time.monotonic()
-            if seconds <= 0:
-                raise self._gemini_timeout(interaction_id)
-            return seconds
-
         # Completion events can arrive before the result becomes readable.
         poll_interval = min(self.poll_interval, 1) if saw_completion else self.poll_interval
         retries_left = retries
         while True:
-            timeout = remaining()
+            timeout = self._gemini_remaining(deadline, interaction_id)
             try:
                 interaction = interactions.get(interaction_id, timeout=timeout)
             except Exception as exc:
                 from ..llm.error_classifier import extract_retry_after
-                budget = remaining()
+                budget = self._gemini_remaining(deadline, interaction_id)
                 if not retries_left or self._gemini_permanent_client_error(exc):
                     raise
                 retries_left -= 1
                 hint = extract_retry_after(exc, cap_seconds=budget)
                 time.sleep(hint if hint is not None else min(2 if saw_completion else 1, budget))
                 continue
-            remaining()
+            self._gemini_remaining(deadline, interaction_id)
             if not saw_completion:
                 retries_left = retries
             if interaction.status == "completed":
@@ -1301,7 +1309,7 @@ You are a professional research analyst. When conducting research:
                 )
             elif interaction.status in ["failed", "cancelled"]:
                 raise RuntimeError(f"Research {interaction.status}")
-            time.sleep(min(poll_interval, remaining()))
+            time.sleep(min(poll_interval, self._gemini_remaining(deadline, interaction_id)))
     
     def research(
         self,
@@ -1355,38 +1363,27 @@ You are a professional research analyst. When conducting research:
         if self.verbose and not stream:
             self.logger.debug(f"Starting {self.provider.value} deep research: {query[:100]}...")
         
+        opts = self._resolve_research_options(
+            summary_mode=summary_mode,
+            web_search=web_search,
+            code_interpreter=code_interpreter,
+            mcp_servers=mcp_servers,
+            file_ids=file_ids,
+            file_search=file_search,
+            file_search_stores=file_search_stores,
+        )
         try:
             if self.provider == Provider.GEMINI:
                 result = self._research_gemini(
-                    query=query,
-                    instructions=instructions,
-                    model=model,
-                    file_search=file_search if file_search is not None else self.enable_file_search,
-                    file_search_stores=file_search_stores or self.file_search_stores,
-                    stream=stream,
+                    query=query, instructions=instructions, model=model, stream=stream, **opts,
                 )
             elif self.provider == Provider.LITELLM:
                 result = self._research_litellm(
-                    query=query,
-                    instructions=instructions,
-                    model=model,
-                    summary_mode=summary_mode or self.summary_mode,
-                    web_search=web_search if web_search is not None else self.enable_web_search,
-                    code_interpreter=code_interpreter if code_interpreter is not None else self.enable_code_interpreter,
-                    mcp_servers=(mcp_servers or []) + self.mcp_servers,
-                    file_ids=file_ids,
+                    query=query, instructions=instructions, model=model, **opts,
                 )
             else:  # OpenAI
                 result = self._research_openai(
-                    query=query,
-                    instructions=instructions,
-                    model=model,
-                    summary_mode=summary_mode or self.summary_mode,
-                    web_search=web_search if web_search is not None else self.enable_web_search,
-                    code_interpreter=code_interpreter if code_interpreter is not None else self.enable_code_interpreter,
-                    mcp_servers=(mcp_servers or []) + self.mcp_servers,
-                    file_ids=file_ids,
-                    stream=stream,
+                    query=query, instructions=instructions, model=model, stream=stream, **opts,
                 )
         except Exception as e:
             self.logger.error(f"Deep Research error: {e}")
@@ -1423,69 +1420,33 @@ You are a professional research analyst. When conducting research:
         if self.verbose:
             self.logger.debug(f"Starting async {self.provider.value} deep research: {query[:100]}...")
         
+        opts = self._resolve_research_options(
+            summary_mode=summary_mode,
+            web_search=web_search,
+            code_interpreter=code_interpreter,
+            mcp_servers=mcp_servers,
+            file_ids=file_ids,
+            file_search=file_search,
+            file_search_stores=file_search_stores,
+        )
         try:
             if self.provider == Provider.GEMINI:
-                # Use async Gemini method for non-blocking polling
                 result = await self._research_gemini_async(
-                    query=query,
-                    instructions=instructions,
-                    model=model,
-                    file_search=file_search if file_search is not None else self.enable_file_search,
-                    file_search_stores=file_search_stores or self.file_search_stores,
+                    query=query, instructions=instructions, model=model, **opts,
                 )
             elif self.provider == Provider.LITELLM:
-                # LiteLLM async
-                try:
-                    import litellm
-                except ImportError:
-                    raise ImportError("litellm package required")
-                
-                tools = self._build_openai_tools(
-                    web_search=web_search if web_search is not None else self.enable_web_search,
-                    code_interpreter=code_interpreter if code_interpreter is not None else self.enable_code_interpreter,
-                    mcp_servers=(mcp_servers or []) + self.mcp_servers,
-                    file_ids=file_ids,
+                litellm = self._import_litellm()
+                create_params = self._litellm_create_params(
+                    query=query, instructions=instructions, model=model, **opts,
                 )
-                
-                input_content = query
-                if instructions or self.instructions:
-                    system_instructions = instructions or self.instructions
-                    input_content = f"{system_instructions}\n\n{query}"
-                
-                response = await litellm.aresponses(
-                    model=model or self.model,
-                    input=input_content,
-                    tools=tools if tools else None
-                )
-                result = self._parse_litellm_response(response)
+                result = self._parse_litellm_response(await litellm.aresponses(**create_params))
             else:  # OpenAI async
-                input_messages = []
-                system_instructions = instructions or self.instructions
-                if system_instructions:
-                    input_messages.append({
-                        "role": "developer",
-                        "content": [{"type": "input_text", "text": system_instructions}]
-                    })
-                input_messages.append({
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": query}]
-                })
-                
-                tools = self._build_openai_tools(
-                    web_search=web_search if web_search is not None else self.enable_web_search,
-                    code_interpreter=code_interpreter if code_interpreter is not None else self.enable_code_interpreter,
-                    mcp_servers=(mcp_servers or []) + self.mcp_servers,
-                    file_ids=file_ids,
+                create_params = self._openai_create_params(
+                    query=query, instructions=instructions, model=model, **opts,
                 )
-                
-                response = await self.async_openai_client.responses.create(
-                    model=model or self.model,
-                    input=input_messages,
-                    reasoning={"summary": summary_mode or self.summary_mode},
-                    tools=tools if tools else None
+                result = self._parse_openai_response(
+                    await self.async_openai_client.responses.create(**create_params)
                 )
-                result = self._parse_openai_response(response)
-                
         except Exception as e:
             self.logger.error(f"Async Deep Research error: {e}")
             raise
@@ -1528,6 +1489,24 @@ You are a professional research analyst. When conducting research:
         
         return self._parse_gemini_response(interaction)
     
+    def _run_prompt_helper(
+        self, prompt: str, query: str, model: Optional[str] = None
+    ) -> str:
+        """Execute a lightweight helper prompt (clarify / rewrite_query)."""
+        if self.provider == Provider.GEMINI:
+            interaction = self.gemini_client.interactions.create(
+                input=f"{prompt}\n\nUser query: {query}",
+                model=model or "gemini-3.8-flash",
+            )
+            text = interaction.outputs[-1].text if getattr(interaction, "outputs", None) else ""
+            return text or self._gemini_text_from_interaction(interaction)
+        response = self.openai_client.responses.create(
+            model=model or "gpt-6-luna",
+            instructions=prompt,
+            input=query,
+        )
+        return response.output_text
+
     def clarify(
         self,
         query: str,
@@ -1557,21 +1536,7 @@ GUIDELINES:
 6. Include examples where helpful
 7. Keep the tone conversational and helpful
 '''
-        
-        if self.provider == Provider.GEMINI:
-            interaction = self.gemini_client.interactions.create(
-                input=f"{clarifying_prompt}\n\nUser query: {query}",
-                model=model or "gemini-3.8-flash"
-            )
-            text = interaction.outputs[-1].text if getattr(interaction, "outputs", None) else ""
-            return text or self._gemini_text_from_interaction(interaction)
-        else:
-            response = self.openai_client.responses.create(
-                model=model or "gpt-6-luna",
-                instructions=clarifying_prompt,
-                input=query
-            )
-            return response.output_text
+        return self._run_prompt_helper(clarifying_prompt, query, model=model)
     
     def rewrite_query(
         self,
@@ -1602,21 +1567,7 @@ GUIDELINES:
 6. Include expected output format with appropriate headers
 7. Specify sources to prioritize if relevant
 '''
-        
-        if self.provider == Provider.GEMINI:
-            interaction = self.gemini_client.interactions.create(
-                input=f"{rewriting_prompt}\n\nUser query: {query}",
-                model=model or "gemini-3.8-flash"
-            )
-            text = interaction.outputs[-1].text if getattr(interaction, "outputs", None) else ""
-            return text or self._gemini_text_from_interaction(interaction)
-        else:
-            response = self.openai_client.responses.create(
-                model=model or "gpt-6-luna",
-                instructions=rewriting_prompt,
-                input=query
-            )
-            return response.output_text
+        return self._run_prompt_helper(rewriting_prompt, query, model=model)
     
     def __repr__(self):
         return f"DeepResearchAgent(name='{self.name}', provider='{self.provider.value}', model='{self.model}')"
