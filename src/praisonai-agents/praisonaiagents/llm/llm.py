@@ -7657,8 +7657,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return _prepare_return_value(response_text)
 
             if not self_reflect:
-                # Use final_response_text if we went through tool iterations
-                display_text = final_response_text if final_response_text else response_text
+                display_text = response_text  # the tool loop's answer, "" when only spaces
                 
                 # Display with stored reasoning content if available
                 if verbose and not interaction_displayed:
