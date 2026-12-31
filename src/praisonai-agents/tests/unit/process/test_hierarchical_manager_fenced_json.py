@@ -2,10 +2,18 @@
 
 from unittest.mock import patch
 
+import pytest
+
 from praisonaiagents import Agent, AgentTeam, Task
 from praisonaiagents.llm import LLM
 from praisonaiagents.process.manager_schema import ManagerInstructions
 from praisonaiagents.process.process import Process
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
 
 def _process():
