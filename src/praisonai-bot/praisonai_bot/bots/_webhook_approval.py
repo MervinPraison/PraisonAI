@@ -35,6 +35,7 @@ from ._approval_base import (
     explicit_approval,
     is_authorized_actor,
     normalize_approvers,
+    reply_edits,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,13 @@ class WebhookApproval(DurableApprovalMixin):
     Posts a JSON payload to ``webhook_url`` with the approval request details,
     then polls ``status_url`` (defaults to ``webhook_url/{request_id}``) for
     the decision.
+
+    The answer is a JSON object: ``approved`` (or a ``status`` such as
+    ``"approved"`` or ``"denied"``), and optionally ``reason``, ``approver``,
+    ``modified_args`` and ``removed_args``. ``modified_args`` is an object with
+    the arguments to change, ``removed_args`` a list of names to leave out; all
+    other arguments stay as they are. An approval whose changes cannot be read
+    refuses the call.
 
     Satisfies :class:`praisonaiagents.approval.protocols.ApprovalProtocol`.
 
@@ -114,6 +122,30 @@ class WebhookApproval(DurableApprovalMixin):
             None if approver is None else str(approver),
             self._allowed_approvers,
         )
+
+    @staticmethod
+    def _decision(data: Dict[str, Any], approved: bool, reason: str, request_id: str) -> Any:
+        """The decision in *data*, an answer of the webhook. *reason* is the default."""
+        from praisonaiagents.approval.protocols import ApprovalDecision
+
+        fields = {
+            "reason": data.get("reason", reason),
+            "approver": data.get("approver"),
+            "metadata": {"platform": "webhook", "request_id": request_id},
+        }
+        if not approved:
+            return ApprovalDecision(approved=False, **fields)
+        edits = {k: data[k] for k in ("modified_args", "removed_args") if data.get(k) is not None}
+        changed, removed = edits.get("modified_args", {}), edits.get("removed_args", [])
+        try:
+            if not isinstance(changed, dict):
+                raise ValueError(f"modified_args must be an object, not {type(changed).__name__}")
+            if not isinstance(removed, list) or not all(isinstance(name, str) for name in removed):
+                raise ValueError("removed_args must be a list of names")
+            return ApprovalDecision(approved=True, **fields, **reply_edits(edits))
+        except (TypeError, ValueError) as e:  # TypeError: a praisonaiagents without removed_args
+            fields["reason"] = f"Webhook answer cannot be used: {e}"
+            return ApprovalDecision(approved=False, **fields)
 
     # ── Internal HTTP helper ───────────────────────────────────────────
 
@@ -189,11 +221,9 @@ class WebhookApproval(DurableApprovalMixin):
                     if "approved" in post_data and self._approver_authorized(
                         post_data.get("approver")
                     ):
-                        decision = ApprovalDecision(
-                            approved=explicit_approval(post_data["approved"]),
-                            reason=post_data.get("reason", "Webhook immediate response"),
-                            approver=post_data.get("approver"),
-                            metadata={"platform": "webhook", "request_id": request_id},
+                        decision = self._decision(
+                            post_data, explicit_approval(post_data["approved"]),
+                            "Webhook immediate response", request_id,
                         )
                         await self._resolve_pending(request, decision)
                         return decision
@@ -274,27 +304,15 @@ class WebhookApproval(DurableApprovalMixin):
                     continue
 
                 if "approved" in data:
-                    return ApprovalDecision(
-                        approved=explicit_approval(data["approved"]),
-                        reason=data.get("reason", f"Webhook decision for {request_id}"),
-                        approver=data.get("approver"),
-                        metadata={"platform": "webhook", "request_id": request_id},
+                    return self._decision(
+                        data, explicit_approval(data["approved"]),
+                        f"Webhook decision for {request_id}", request_id,
                     )
 
                 if status in ("approved", "approve", "yes"):
-                    return ApprovalDecision(
-                        approved=True,
-                        reason=data.get("reason", "Approved via webhook"),
-                        approver=data.get("approver"),
-                        metadata={"platform": "webhook", "request_id": request_id},
-                    )
+                    return self._decision(data, True, "Approved via webhook", request_id)
                 if status in ("denied", "deny", "rejected", "no"):
-                    return ApprovalDecision(
-                        approved=False,
-                        reason=data.get("reason", "Denied via webhook"),
-                        approver=data.get("approver"),
-                        metadata={"platform": "webhook", "request_id": request_id},
-                    )
+                    return self._decision(data, False, "Denied via webhook", request_id)
 
             except Exception as e:
                 logger.warning(f"Webhook poll exception: {e}")

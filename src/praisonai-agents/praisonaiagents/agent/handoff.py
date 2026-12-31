@@ -219,6 +219,12 @@ _handoff_targets_var: "contextvars.ContextVar[Dict[int, Optional[float]]]" = con
     "handoff_targets", default={}
 )
 
+# Targets (by id) whose handoff waits for the code that runs in this context. The value is a
+# list that is emptied when the handoff ends, because a copied context may outlive it.
+_handoff_waiting_var: "contextvars.ContextVar[Dict[int, List[bool]]]" = contextvars.ContextVar(
+    "handoff_waiting", default={}
+)
+
 def _get_handoff_chain() -> List[str]:
     """Get current handoff chain for this task/thread."""
     chain = _handoff_chain_var.get()
@@ -838,6 +844,34 @@ class Handoff:
         if seeded:
             self.agent.chat_history = original
 
+    def _refuse_waiting_target(self, source_agent: 'Agent') -> None:
+        """Raise if the target waits for this handoff, which could then never start.
+
+        This is no choice, unlike ``detect_cycles``: the target's history is locked until its
+        own handoff ends.
+        """
+        if _handoff_waiting_var.get().get(id(self.agent)):
+            source_name = getattr(source_agent, "name", "unknown")
+            raise HandoffCycleError(
+                f"{self.agent.name} is waiting for this handoff, so it cannot take it. "
+                "Continue without it.",
+                source_agent=source_name,
+                target_agent=self.agent.name,
+                agent_id=source_name,
+                cycle_path=_get_handoff_chain() + [self.agent.name],
+            )
+
+    @contextmanager
+    def _mark_waiting(self):
+        """Around the target's turn: a handoff back to it from in here is refused."""
+        mark = [True]
+        token = _handoff_waiting_var.set({**_handoff_waiting_var.get(), id(self.agent): mark})
+        try:
+            yield
+        finally:
+            mark.clear()
+            _handoff_waiting_var.reset(token)
+
     @contextmanager
     def _seed_target_history(
         self, prior_messages: Optional[List[Any]], *, lock_timeout: Optional[float] = None
@@ -860,13 +894,21 @@ class Handoff:
         chat call are serialized per target agent via a ``DualLock`` so each
         seeded turn stays atomic. This is the synchronous variant.
         """
+        from .async_safety import _LockAcquireTimeout
+        from .turn_lock import holding_turn
+
         lock = _get_handoff_seed_lock(self.agent)
+        deadline = None if lock_timeout is None else time.monotonic() + lock_timeout
         with lock.sync(timeout=lock_timeout):
-            seeded, original = self._apply_seed(prior_messages)
-            try:
-                yield
-            finally:
-                self._restore_seed(seeded, original)
+            # The target's own turn first: a chat() that is running keeps its history.
+            with holding_turn(self.agent, _remaining(deadline)) as held:
+                if not held:
+                    raise _LockAcquireTimeout("The target's turn did not end in time")
+                seeded, original = self._apply_seed(prior_messages)
+                try:
+                    yield
+                finally:
+                    self._restore_seed(seeded, original)
 
     @asynccontextmanager
     async def _seed_target_history_async(self, prior_messages: Optional[List[Any]]):
@@ -884,14 +926,17 @@ class Handoff:
         nested ``sync()`` is treated as re-entrant on the same thread instead of
         self-deadlocking against the mutex the async side already holds.
         """
+        from .turn_lock import holding_aturn
+
         lock = _get_handoff_seed_lock(self.agent)
         async with lock.async_lock():
             with lock.sync():
-                seeded, original = self._apply_seed(prior_messages)
-                try:
-                    yield
-                finally:
-                    self._restore_seed(seeded, original)
+                async with holding_aturn(self.agent):
+                    seeded, original = self._apply_seed(prior_messages)
+                    try:
+                        yield
+                    finally:
+                        self._restore_seed(seeded, original)
 
     def _execute_with_runtime_resolution(
         self, 
@@ -946,7 +991,7 @@ class Handoff:
                     )
                 except _LockAcquireTimeout as exc:
                     raise expired() from exc
-                with reports_begin(started, self.agent):
+                with reports_begin(started, self.agent), self._mark_waiting():
                     # Look after the report: a caller that leaves now sees one or the other.
                     if _remaining(deadline) == 0.0 or abandoned():
                         started.clear()
@@ -997,6 +1042,7 @@ class Handoff:
             with self._seed_target_history(prior_messages):
                 return call()
 
+        self._refuse_waiting_target(source_agent)
         semaphore = self._sync_semaphore
         # Reject expired waits before allocating a worker thread.
         if semaphore is not None and not semaphore.acquire(timeout=_remaining(deadline)):
@@ -1081,12 +1127,13 @@ class Handoff:
         from .chat_mixin import _achat_or_raise_if_cut
         from .turn_lock import reports_begin
 
+        self._refuse_waiting_target(source_agent)
         started = started or threading.Event()
         async_chat = getattr(self.agent, 'achat', None)
         if not (callable(async_chat) and inspect.iscoroutinefunction(async_chat)):
             return await self._run_chat_on_thread(prompt, effective_tools, prior_messages, started)
         async with self._seed_target_history_async(prior_messages):
-            with reports_begin(started, self.agent):
+            with reports_begin(started, self.agent), self._mark_waiting():
                 response = await _achat_or_raise_if_cut(self.agent, prompt, tools=effective_tools)
             return self._raise_if_target_failed(response)
 
@@ -1463,6 +1510,7 @@ class Handoff:
         
         try:
             if semaphore is not None:
+                self._refuse_waiting_target(source_agent)  # not after a wait for its own slot
                 async with semaphore:
                     result = await _wait_for_handoff(_execute(), self.config.timeout_seconds)
             else:

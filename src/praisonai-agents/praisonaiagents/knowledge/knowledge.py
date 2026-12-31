@@ -1073,7 +1073,17 @@ class Knowledge:
             if time_module.monotonic() - saved > 1:
                 tracker.save()
                 saved = time_module.monotonic()
+            delete_first = False
+            removed = False  # whether earlier text is gone before the new text is in
             try:
+                # Old chunks that an earlier run could not delete: try them again,
+                # also when the file has not changed since.
+                pending = tracker.get_memory_ids(filepath, "stale_ids")
+                if pending:
+                    kept = self._delete_stale_chunks(
+                        self._unshared_chunks(tracker, filepath, pending), filepath)
+                    tracker._drop_memory_ids(filepath, [i for i in pending if i not in kept], kept)
+
                 # Check if file has changed (for incremental indexing)
                 if incremental and not force and not tracker.has_changed(filepath):
                     result.files_skipped += 1
@@ -1089,7 +1099,9 @@ class Knowledge:
                 delete_first = bool(old_ids) and getattr(self.memory, "merges_entries", False)
                 if delete_first:
                     stale = self._unshared_chunks(tracker, filepath, old_ids)
+                    had = len(old_ids)
                     old_ids = self._delete_stale_chunks(stale, filepath)
+                    removed = len(old_ids) < had
                     tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=old_ids)
 
                 # Index the file
@@ -1139,8 +1151,10 @@ class Knowledge:
 
                 # Mark as indexed (with memory IDs for future stale-chunk
                 # cleanup). Any old IDs that failed to delete are retained so the
-                # next re-index retries them rather than leaving orphaned chunks.
+                # next run retries them rather than leaving orphaned chunks.
                 file_info = tracker.get_file_info(filepath)
+                if not delete_first and failed:
+                    file_info["stale_ids"] = failed
                 if failed_chunks:
                     file_info["hash"] = None  # incomplete: index it again next time
                     file_info["partial_ids"] = [i for i in old_ids if i in partial_ids] + [
@@ -1156,7 +1170,9 @@ class Knowledge:
                 tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=kept)
                 result.errors.append(f"{filepath}: {str(e)}")
             except Exception as e:
-                result.errors.append(f"{filepath}: {str(e)}")
+                lost = ("; its earlier text was already removed (this store merges entries), "
+                        "and the next run indexes it again") if removed else ""
+                result.errors.append(f"{filepath}: {str(e)}{lost}")
             except BaseException:  # Ctrl+C
                 tracker.save()
                 raise

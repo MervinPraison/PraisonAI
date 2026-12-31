@@ -451,6 +451,13 @@ class FileTracker:
             record["memory_ids"] = list(memory_ids)
         self._tracked[self._key(filepath)] = record
 
+    def _drop_memory_ids(self, filepath: str, deleted: List[str], still_stale: List[str]) -> None:
+        """Take ``deleted`` out of the file's record; ``still_stale`` are to be tried again."""
+        record = self._tracked.get(self._key(filepath))
+        if record is not None:
+            record["memory_ids"] = [i for i in record.get("memory_ids") or [] if i not in deleted]
+            record["stale_ids"] = list(still_stale)
+
     def forget(self, filepath: str) -> None:
         """Drop the record of a file."""
         self._tracked.pop(self._key(filepath), None)

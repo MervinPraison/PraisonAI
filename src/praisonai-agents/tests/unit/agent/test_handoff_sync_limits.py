@@ -12,7 +12,7 @@ from praisonaiagents.agent.handoff import (
     HandoffConfig,
     _get_handoff_chain,
 )
-from praisonaiagents.errors import HandoffTimeoutError
+from praisonaiagents.errors import HandoffCycleError, HandoffTimeoutError
 
 
 @pytest.fixture(autouse=True)
@@ -211,8 +211,8 @@ def test_worker_on_another_thread_does_not_enter_target_after_nested_timeout():
     def right_chat(prompt, **kwargs):
         try:
             return inner.execute_programmatic(right, "nested").response
-        except HandoffTimeoutError:
-            return "inner timed out"
+        except HandoffCycleError:
+            return "inner refused"
         finally:
             inner_returned.set()
 

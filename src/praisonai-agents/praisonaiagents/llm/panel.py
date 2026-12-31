@@ -328,15 +328,20 @@ class PanelLLM(LLM):
 
     # -- overridden entry points -------------------------------------------
 
+    def _prepare_prompt(self, prompt, system_prompt=None, chat_history=None):
+        """Return ``prompt`` with the references' advice; ask them unless this turn has it already."""
+        if not (self._panel_enabled and self._panel_references):
+            return prompt
+        sig = self._panel_view_signature(prompt, system_prompt, chat_history)
+        guidance = self._panel_ref_cache.get(sig)
+        if guidance is None:
+            guidance = self._run_references_sync(
+                self._panel_trimmed_messages(prompt, system_prompt, chat_history))
+            self._cache_guidance(sig, guidance)
+        return self._inject_into_prompt(prompt, guidance)
+
     def get_response(self, prompt, system_prompt=None, chat_history=None, **kwargs):
-        if self._panel_enabled and self._panel_references:
-            view = self._panel_trimmed_messages(prompt, system_prompt, chat_history)
-            sig = self._panel_view_signature(prompt, system_prompt, chat_history)
-            guidance = self._panel_ref_cache.get(sig)
-            if guidance is None:
-                guidance = self._run_references_sync(view)
-                self._cache_guidance(sig, guidance)
-            prompt = self._inject_into_prompt(prompt, guidance)
+        prompt = self._prepare_prompt(prompt, system_prompt, chat_history)
         return super().get_response(
             prompt=prompt, system_prompt=system_prompt, chat_history=chat_history, **kwargs
         )

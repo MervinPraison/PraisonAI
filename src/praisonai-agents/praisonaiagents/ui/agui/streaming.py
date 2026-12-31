@@ -441,14 +441,15 @@ def stream_event_to_agui_events(
             *buffer.close_tool_call(tool_call_id),
             create_tool_result_event(buffer.wire_id(tool_call_id), str(content)),
         ]
-        if isinstance(raw_result, dict) and is_a2ui_mime_type(raw_result.get("mime_type")):
+        surface = event.tool_call.get("a2ui") or raw_result  # an agent's event cuts the result
+        if isinstance(surface, dict) and is_a2ui_mime_type(surface.get("mime_type")):
             events.append(
                 CustomEvent(
                     name="a2ui",
                     value={
-                        "mime_type": raw_result["mime_type"],
-                        "messages": raw_result.get("messages", []),
-                        "surface_id": _infer_a2ui_surface_id(raw_result),
+                        "mime_type": surface["mime_type"],
+                        "messages": surface.get("messages", []),
+                        "surface_id": _infer_a2ui_surface_id(surface),
                     },
                 )
             )

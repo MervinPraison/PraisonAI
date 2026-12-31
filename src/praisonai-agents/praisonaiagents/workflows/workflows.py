@@ -254,6 +254,32 @@ def _step_agents(
     return [a for child in children or [] for a in _step_agents(child, seen, include_composed=include_composed)]
 
 
+class _LoopTurns:
+    """The turns that loop items add to the agents of a Session.
+
+    Each item of a loop runs on a private history, so that it is not sent the
+    other items' text. A Session saves its agents' history, so theirs is put
+    back afterwards, in item order.
+    """
+
+    def __init__(self, agents):
+        self.agents = list({id(a): a for a in agents
+                            if getattr(a, "_owner_session_id", None) is not None}.values())
+        # The enclosing branch's clone, when this loop runs inside one.
+        self._known = {id(a): {id(m) for m in _branch_agent(a).chat_history} for a in self.agents}
+
+    def of_item(self) -> list:
+        """The current item's new messages; call this before its private history is left."""
+        return [(a, [m for m in _branch_agent(a).chat_history if id(m) not in self._known[id(a)]])
+                for a in self.agents]
+
+    @staticmethod
+    def keep(items) -> None:
+        for turns in items:
+            for agent, messages in turns:
+                _branch_agent(agent)._append_to_chat_history(*messages)
+
+
 def _enter_branch(shared_agents) -> "contextvars.Token":
     """Mark ``shared_agents`` for per-branch cloning in the current context."""
     clones = dict(_BRANCH_AGENTS.get() or {})
@@ -4941,6 +4967,8 @@ CONCISE SUMMARY:"""
             from ..trace.context_events import copy_context_to_callable, get_context_emitter
             
             failed_before = self._has_failed(all_variables)
+            loop_turns = _LoopTurns(_step_agents(steps_to_run))
+            item_turns: Dict[int, list] = {}
 
             def execute_item(idx_item_tuple, opt_prev=optimized_previous):
                 """Execute step(s) for a single item in thread."""
@@ -5014,6 +5042,7 @@ CONCISE SUMMARY:"""
                     }
                     return idx, final_result
                 finally:
+                    item_turns[idx] = loop_turns.of_item()
                     _BRANCH_AGENTS.reset(token)
                     emitter.clear_branch()
             
@@ -5045,6 +5074,7 @@ CONCISE SUMMARY:"""
                 
                 # Sort by index to maintain order
                 indexed_results.sort(key=lambda x: x[0])
+                loop_turns.keep(item_turns[idx] for idx in sorted(item_turns))
                 
                 stop_causes = []  # per stopped item: was it only a missing output?
                 iteration_deltas = []  # [(iteration_idx, {var: value}), ...] in item order
@@ -5104,6 +5134,8 @@ CONCISE SUMMARY:"""
                 from ..agent.agent import _agents_with_private_history, _isolate_agent_histories
 
                 loop_agents = _agents_with_private_history(loop_agents)
+            loop_turns = _LoopTurns(loop_agents)
+            item_turns = []
             try:
                 for idx, item in enumerate(items):
                     # Add current item (and loop_index / item.<key>) to variables
@@ -5135,22 +5167,25 @@ CONCISE SUMMARY:"""
                         if loop_agents else nullcontext()
                     )
                     with history_scope:
-                        for step_idx, step in enumerate(steps_to_run):
-                            step_result = self._execute_single_step_internal(
-                                step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
-                            )
-                            iteration_output = step_result.get("output")
-                            # The step writes into the dict it receives. Guard against self-update.
-                            step_vars = step_result.get("variables")
-                            if step_vars and step_vars is not all_variables:
-                                all_variables.update(step_vars)
-                            if step_result.get("failed"):
-                                loop_failed = True
-                                iteration_failure = step_result
-                            if step_result.get("stop"):
-                                iteration_stopped = True
-                                iteration_no_output = step_result.get("no_output_stop", False)
-                                break
+                        try:
+                            for step_idx, step in enumerate(steps_to_run):
+                                step_result = self._execute_single_step_internal(
+                                    step, iteration_output, input, all_variables, model, verbose, step_idx, stream=stream, depth=depth+1
+                                )
+                                iteration_output = step_result.get("output")
+                                # The step writes into the dict it receives. Guard against self-update.
+                                step_vars = step_result.get("variables")
+                                if step_vars and step_vars is not all_variables:
+                                    all_variables.update(step_vars)
+                                if step_result.get("failed"):
+                                    loop_failed = True
+                                    iteration_failure = step_result
+                                if step_result.get("stop"):
+                                    iteration_stopped = True
+                                    iteration_no_output = step_result.get("no_output_stop", False)
+                                    break
+                        finally:
+                            item_turns.append(loop_turns.of_item())
                     results.append(_nested_record(f"loop_{idx}", iteration_output, iteration_failure))
                     outputs.append(iteration_output)
                     previous_output = iteration_output
@@ -5162,6 +5197,7 @@ CONCISE SUMMARY:"""
                         no_output_stop = iteration_no_output
                         break
             finally:
+                loop_turns.keep(item_turns)
                 self._restore_loop_scope(
                     all_variables, control_saved, control_introduced, preexisting_writes
                 )
