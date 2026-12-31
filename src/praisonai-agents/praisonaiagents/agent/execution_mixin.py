@@ -2560,6 +2560,9 @@ Write the complete compiled report:"""
                     func = tool
                     break
 
+            if func is None and tools_override is None:
+                func = self._find_global_tool(function_name)
+
             # Name self-repair — parity with the sync path. A slightly hallucinated
             # tool name (e.g. 'WebSearch' for 'web_search') is re-matched instead of
             # hard-failing. Only over the agent's own active tools (no override).

@@ -1692,9 +1692,8 @@ class ToolExecutionMixin:
             return arguments
         from ..tools.base import BaseTool
         func = self._find_declared_tool(function_name, tools)
-        if func is None and tools is None and getattr(self, "_allow_global_tools", False):
-            from ..tools.registry import get_registry
-            func = get_registry().get(function_name)
+        if func is None and tools is None:
+            func = self._find_global_tool(function_name)
         if func is None and tools is None:  # dispatch finds it by a similar name, or in a named MCP server
             name, func = self._self_repair_tool_match(function_name) or (function_name, None)
             if name != function_name and self._find_mcp_tool(name) is not None:
@@ -2854,15 +2853,17 @@ class ToolExecutionMixin:
                         result = {"value": result, "_additional_context": _annotation}
 
             return result
-        except Exception as e:
+        except BaseException as e:
             # Emit tool call end with error for exceptions that escape the retry loop
             _duration_ms = (_time.time() - _tool_start_time) * 1000
-            _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e))
+            _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e) or type(e).__name__)
             if not _stream_closed and _stream_emitter is not None and _stream_emitter.has_callbacks:
                 _stream_emitter.emit(self._tool_stream_event(
                     StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
                     duration_ms=_duration_ms, error="Tool execution failed",
                 ))
+            if not isinstance(e, Exception):  # an interrupt, not a failed tool
+                raise
             
             # Wrap the exception if it's not already a ToolExecutionError
             if not isinstance(e, ToolExecutionError):
@@ -4929,6 +4930,18 @@ class ToolExecutionMixin:
             logger.warning(f"Tool '{function_name}' circuit breaker open: {e}")
             return self._circuit_breaker_open_result(function_name)
 
+    def _find_global_tool(self, function_name):
+        """The tool of this name in the process-global registry, or ``None``.
+
+        Only with ToolConfig(allow_global_tools=True): by default an agent is scoped
+        strictly to its declared ``tools=[...]`` and cannot execute an @tool-decorated
+        callable it was never given. Shared by the sync and the async dispatch.
+        """
+        if not getattr(self, "_allow_global_tools", False):
+            return None
+        from ..tools.registry import get_registry
+        return get_registry().get(function_name)
+
     def _find_declared_tool(self, function_name, tools=None):
         """Return the tool OBJECT named ``function_name``, or ``None``.
 
@@ -5333,17 +5346,8 @@ class ToolExecutionMixin:
                 func = tool
                 break
         
-        if func is None and getattr(self, '_allow_global_tools', False):
-            # Check the process-global tool registry for plugins. Gated behind
-            # ToolConfig(allow_global_tools=True) so an agent is scoped strictly
-            # to its declared tools=[...] by default (safe by default) and cannot
-            # execute an @tool-decorated callable it was never given.
-            try:
-                from ..tools.registry import get_registry
-                registry = get_registry()
-                func = registry.get(function_name)
-            except ImportError:
-                pass
+        if func is None:
+            func = self._find_global_tool(function_name)
         
         if func is None:
             # Tool not found in declared tools or registry — do not fall back to
