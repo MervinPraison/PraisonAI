@@ -258,7 +258,3 @@ def test_the_card_of_a_run_has_the_tags(tmp_path):
     from praisonai_train.train import model_card
     model_card.write(str(tmp_path), {"task": "embedding", "model_name": "org/base", "tags": ["tamil"]}, {})
     assert 'tags: [praisonai-train, embedding, "tamil"]' in (tmp_path / "README.md").read_text()
-
-
-cd src/praisonai-train
-python -m pytest tests/unit/train/test_hub_push.py tests/unit/train/test_privacy.py tests/unit/train/test_privacy_pushes.py tests/unit/train/test_privacy_gguf.py tests/unit/train/test_model_card.py tests/unit/train/test_model_card_wiring.py -q

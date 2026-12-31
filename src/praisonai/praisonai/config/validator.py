@@ -37,8 +37,8 @@ _KNOWN_TASK_FIELDS = frozenset(TaskConfig.model_fields.keys()) | {
     "create_directory",
 }
 # Task keys that only the workflow parser reads, from tasks under a role
-# (workflows/yaml_parser.py, _extract_steps_from_roles). A team ignores them, so
-# a ``guardrail`` there must warn.
+# (workflows/yaml_parser.py, _extract_steps_from_roles). A team ignores them, except
+# ``guardrail``, which a team checks as it checks ``guardrails``.
 _WORKFLOW_TASK_FIELDS = _KNOWN_TASK_FIELDS | {
     "action",
     "guardrail",
@@ -408,6 +408,9 @@ class ConfigValidator:
         # and names its agents under ``roles``.
         reads_tasks = runs_as_workflow(config) and not {'agents', 'steps'} & set(config)
         task_fields = _WORKFLOW_TASK_FIELDS if reads_tasks else _KNOWN_TASK_FIELDS
+        if runs_as_workflow(config) and not reads_tasks:
+            # The workflow runs its own steps, so nothing checks what a task asks for.
+            task_fields = task_fields - {"guardrail", "guardrails"}
 
         # Check top-level unknown fields (derived from YAMLConfig schema)
         for field in config:

@@ -98,10 +98,13 @@ def test_workflow_task_fields_are_known_only_in_a_workflow():
         result = _validator().validate_config(workflow, strict=True)
         assert result.valid, result.errors
 
-        # A team does not run the guardrail, so the author must hear about it.
-        # Neither does a workflow with steps of its own.
+        # A team checks the guardrail too, but it ignores the other workflow keys.
+        team = _validator().validate_config(config, strict=True)
+        assert not any("'guardrail'" in error for error in team.errors)
+        assert any("'on_error'" in error for error in team.errors)
+
+        # A workflow with steps of its own never reads the tasks.
         steps = [{"agent": "researcher", "action": "go"}]
-        for other in (config, {**workflow, "steps": steps}):
-            ignored = _validator().validate_config(other, strict=True)
-            assert not ignored.valid
-            assert any("'guardrail'" in error for error in ignored.errors)
+        ignored = _validator().validate_config({**workflow, "steps": steps}, strict=True)
+        assert not ignored.valid
+        assert any("'guardrail'" in error for error in ignored.errors)

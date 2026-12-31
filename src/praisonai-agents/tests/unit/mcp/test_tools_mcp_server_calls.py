@@ -123,7 +123,7 @@ def test_a_server_without_any_offered_tool_is_an_error():
 
 def test_the_stdio_server_leaves_stdout_to_the_protocol(monkeypatch, capsys):
     server = ToolsMCPServer(tools=[search])
-    monkeypatch.setattr(server.get_fastmcp(), "run", lambda: None)
+    monkeypatch.setattr(asyncio, "run", lambda serve: serve.close())  # do not serve
 
     server.run_stdio()
 
