@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.config.feature_configs import GuardrailConfig
 from praisonaiagents.guardrails import GuardrailChain, GuardrailResult, GuardrailRetry, build_tool_guardrails
 from praisonaiagents.plugins import get_plugin_manager
 from praisonaiagents.plugins.plugin import Plugin, PluginInfo, PluginType
@@ -414,3 +415,141 @@ def test_task_accepts_a_chain_of_functions():
     task = Task(description="d", agent=Agent(name="t", instructions="x"), guardrails=[GuardrailChain([as_tuple])])
     verdict = task._process_guardrail(TaskOutput(description="d", agent="t", raw=ANSWER))
     assert (verdict.success, verdict.error) == (False, "no codes")
+
+
+def lookup(q: str) -> str:
+    return f"result {q}"
+
+
+class CallableAsyncToolCheck:
+    """A callable output guardrail with async tool methods.
+
+    Being callable, it passes agent init unwrapped and is registered
+    directly for the tool surface, unlike a protocol-only object, which is
+    chain-wrapped. Its tool verdicts must still be awaited.
+    """
+
+    def __call__(self, output):
+        return True, output
+
+    async def validate_tool_call(self, tool_name, arguments, **kwargs):
+        if "1234" in str(arguments):
+            return False, "no codes"
+        return True, {"q": arguments["q"] + "!"}
+
+    async def validate_tool_result(self, tool_name, result, **kwargs):
+        if "1234" in str(result):
+            return False, "no codes"
+        return True, str(result).upper()
+
+
+def _direct_agent(guardrail):
+    return _agent(guardrail, tools=[lookup])
+
+
+def _function_with_async_tool_methods():
+    def check(output):
+        return True, output
+
+    async def validate_tool_call(tool_name, arguments, **kwargs):
+        if "1234" in str(arguments):
+            return False, "no codes"
+        return True, {"q": arguments["q"] + "!"}
+
+    async def validate_tool_result(tool_name, result, **kwargs):
+        if "1234" in str(result):
+            return False, "no codes"
+        return True, str(result).upper()
+
+    check.validate_tool_call = validate_tool_call
+    check.validate_tool_result = validate_tool_result
+    return check
+
+
+@pytest.mark.parametrize("make_guardrail", [
+    CallableAsyncToolCheck,
+    _function_with_async_tool_methods,
+    lambda: GuardrailConfig(validator=CallableAsyncToolCheck()),
+], ids=["callable-object", "function-with-methods", "config-validator"])
+def test_directly_registered_async_tool_guardrail_is_awaited(make_guardrail):
+    agent = _direct_agent(make_guardrail())
+    # Allow + rewrite in both directions, not a coroutine unpacking denial.
+    assert agent._check_tool_policy_and_guardrails("lookup", {"q": "fine"}) == (
+        None, {"q": "fine!"})
+    assert agent._apply_tool_result_guardrails("lookup", "the code is fine") == (
+        "THE CODE IS FINE")
+    # Deny + reason in both directions.
+    denied = agent._check_tool_policy_and_guardrails("lookup", {"q": "1234"})
+    assert denied["guardrail_denied"] is True and "no codes" in denied["error"]
+    denied = agent._apply_tool_result_guardrails("lookup", ANSWER)
+    assert denied["guardrail_denied"] is True and "no codes" in denied["error"]
+    # End to end: the rewrite reaches the tool, the denial stops it.
+    assert agent.execute_tool("lookup", {"q": "fine"}) == "RESULT FINE!"
+    denied = agent.execute_tool("lookup", {"q": "1234"})
+    assert isinstance(denied, dict) and denied["guardrail_denied"] is True
+
+
+class CallableToolVerdict:
+    """One verdict form from both tool directions of a callable guardrail."""
+
+    def __init__(self, make, asynchronous=False, raise_outcome=False):
+        self._make = make
+        self._asynchronous = asynchronous
+        self._raise_outcome = raise_outcome
+
+    def __call__(self, output):
+        return True, output
+
+    def _give(self, value, rewrite):
+        outcome = self._make(value, rewrite)
+        if self._raise_outcome:
+            raise outcome
+        return outcome
+
+    async def _give_async(self, value, rewrite):
+        return self._give(value, rewrite)
+
+    def validate_tool_call(self, tool_name, arguments, **kwargs):
+        if self._asynchronous:
+            return self._give_async(arguments, {"q": "y"})
+        return self._give(arguments, {"q": "y"})
+
+    def validate_tool_result(self, tool_name, result, **kwargs):
+        if self._asynchronous:
+            return self._give_async(result, "y")
+        return self._give(result, "y")
+
+
+@pytest.mark.parametrize("case", range(len(TOOL_VERDICTS)), ids=TOOL_VERDICT_IDS)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_directly_registered_tool_verdict_forms(case, asynchronous):
+    # The agent-wide surface has no fail_open: a denial blocks with its
+    # reason, an error or unreadable verdict fails closed, and a success
+    # threads its rewrite -- (True, None) keeping the arguments but
+    # rewriting the result to None, as in the chain.
+    kind, make, reason = TOOL_VERDICTS[case]
+    member = CallableToolVerdict(make, asynchronous,
+                                 raise_outcome=TOOL_VERDICT_IDS[case].endswith("-raised"))
+    agent = _direct_agent(member)
+
+    got = agent._check_tool_policy_and_guardrails("lookup", {"q": "x"})
+    if kind in ("deny", "error"):
+        assert isinstance(got, dict) and got["guardrail_denied"] is True
+        if reason:
+            assert reason in got["error"]
+    elif kind == "allow-rewrite":
+        assert got == (None, {"q": "y"})
+    else:
+        assert got == (None, {"q": "x"})
+
+    got = agent._apply_tool_result_guardrails("lookup", "x")
+    if kind in ("deny", "error"):
+        assert isinstance(got, dict) and got["guardrail_denied"] is True
+        if reason:
+            assert reason in got["error"]
+    elif kind == "allow-rewrite":
+        assert got == "y"
+    elif TOOL_VERDICT_IDS[case] == "tuple-allow-none":
+        assert got is None
+    else:
+        assert got == "x"
