@@ -89,6 +89,40 @@ def _check_step_condition(step: Dict[str, Any]) -> None:
                 raise ValueError("use membership to check if an environment variable is set.")
 
 
+def _extract_approval_from_args(args: List[str]) -> Optional[str]:
+    """Extract ``--approval <mode>`` / ``--approval=<mode>`` (or ``--plan``) from CLI args."""
+    approval: Optional[str] = None
+    has_plan = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--approval" and i + 1 < len(args):
+            approval = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--approval="):
+            value = arg.split("=", 1)[1].strip()
+            if value:
+                approval = value
+        elif arg == "--plan":
+            has_plan = True
+        i += 1
+    if approval is not None:
+        return approval
+    return "plan" if has_plan else None
+
+
+def _resolve_step_approval(approval: Any) -> Any:
+    """Resolve a workflow step approval mode into an ``Agent(approval=...)`` value."""
+    if approval is None:
+        return None
+    if isinstance(approval, str):
+        from ._approval_bridge import resolve_approval_config
+
+        return resolve_approval_config(approval)
+    return approval
+
+
 class JobWorkflowExecutor:
     """
     Execute a `type: job` workflow — ordered steps with optional AI integration.
@@ -109,7 +143,7 @@ class JobWorkflowExecutor:
     # Built-in actions registry
     BUILT_IN_ACTIONS = {"bump-version"}
 
-    def __init__(self, data: Dict[str, Any], file_path: str):
+    def __init__(self, data: Dict[str, Any], file_path: str, approval: Any = None):
         self._data = data
         self._file_path = file_path
         self._name = data.get("name", Path(file_path).stem)
@@ -118,6 +152,7 @@ class JobWorkflowExecutor:
         self._vars = data.get("vars", {})
         self._flag_defs = data.get("flags", {})
         self._cwd = str(Path(file_path).parent.resolve())
+        self._approval = approval
 
     # ------------------------------------------------------------------
     # Public API
@@ -133,6 +168,16 @@ class JobWorkflowExecutor:
         Returns:
             Result dict with status and step outcomes.
         """
+        cli_approval = _extract_approval_from_args(args)
+        prev_approval = self._approval
+        if cli_approval is not None:
+            self._approval = cli_approval
+        try:
+            return self._run_impl(args)
+        finally:
+            self._approval = prev_approval
+
+    def _run_impl(self, args: List[str]) -> Optional[Dict[str, Any]]:
         from rich.console import Console
         from rich.panel import Panel
 
@@ -616,13 +661,20 @@ class JobWorkflowExecutor:
         tools = self._resolve_agent_tools(agent_config.get("tools", []))
         
         try:
-            agent = Agent(
-                name=agent_name,
-                role=role,
-                instructions=instructions,
-                tools=tools,
-                llm=model,
+            agent_kwargs: Dict[str, Any] = {
+                "name": agent_name,
+                "role": role,
+                "instructions": instructions,
+                "tools": tools,
+                "llm": model,
+            }
+            step_approval = (
+                self._approval if self._approval is not None else agent_config.get("approval")
             )
+            resolved_approval = _resolve_step_approval(step_approval)
+            if resolved_approval is not None:
+                agent_kwargs["approval"] = resolved_approval
+            agent = Agent(**agent_kwargs)
             from ._approval_bridge import attach_file_permissions
             attach_file_permissions(agent, agent_config, self._data)
             
