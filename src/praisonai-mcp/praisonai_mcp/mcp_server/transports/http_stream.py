@@ -12,6 +12,7 @@ Implements the MCP Streamable HTTP transport (MCP 2025-11-25 spec):
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -203,18 +204,30 @@ class HTTPStreamTransport:
         except ImportError:
             raise ImportError("starlette required. Install with: pip install starlette")
         
+        def _caller_identity(api_key: Any, auth_header: str) -> str:
+            """Derive a stable caller identifier for an authenticated principal."""
+            if api_key is None:
+                return "env"
+            for attr in ("key_id", "grant", "id", "sub"):
+                val = getattr(api_key, attr, None)
+                if val:
+                    return f"{attr}:{val}"
+            return "tok:" + hashlib.sha256(auth_header.encode("utf-8")).hexdigest()[:16]
+
         def _check_auth(request: Request):
             """Check authentication for all HTTP verbs.
 
             Returns:
-                Tuple ``(error_response, granted_scopes)``:
+                Tuple ``(error_response, granted_scopes, caller_id)``:
                 - ``error_response`` is an error Response if auth fails, else None.
                 - ``granted_scopes`` is the list of scopes granted to the caller
                   (``["*"]`` for a wildcard key), or None when no auth is
                   configured (scope enforcement disabled — "allow all").
+                - ``caller_id`` is a stable identifier for the authenticated
+                  caller, or None when no auth is configured.
             """
             if self.api_key_auth is None:
-                return None, None
+                return None, None, None
 
             auth_header = request.headers.get("Authorization", "")
             is_valid, api_key = self.api_key_auth.validate_header(auth_header)
@@ -222,7 +235,7 @@ class HTTPStreamTransport:
                 # Point MCP clients at the sign-in (RFC 9728 resource_metadata).
                 challenge = getattr(self.api_key_auth, "www_authenticate", None)
                 headers = {"WWW-Authenticate": challenge("invalid_token" if auth_header else None)} if challenge else None
-                return JSONResponse({"error": "Unauthorized"}, status_code=401, headers=headers), None
+                return JSONResponse({"error": "Unauthorized"}, status_code=401, headers=headers), None, None
 
             # api_key is None only for the env-key path, which is wildcard by
             # construction. For a resolved key, honor its configured scopes
@@ -232,7 +245,7 @@ class HTTPStreamTransport:
                 granted = ["*"]
             else:
                 granted = list(getattr(api_key, "scopes", None) or [])
-            return None, granted
+            return None, granted, _caller_identity(api_key, auth_header)
         
         async def mcp_post(request: Request) -> Response:
             """Handle POST requests (client→server messages)."""
@@ -255,18 +268,23 @@ class HTTPStreamTransport:
                 )
             
             # Check authentication
-            auth_error, granted_scopes = _check_auth(request)
+            auth_error, granted_scopes, caller_id = _check_auth(request)
             if auth_error is not None:
                 return auth_error
             
             # Get or create session (check both header casings for compatibility)
             session_id = request.headers.get("MCP-Session-Id") or request.headers.get("Mcp-Session-Id")
-            if session_id and session_id not in self._sessions:
-                # Session expired
-                return JSONResponse(
-                    {"error": "Session not found"},
-                    status_code=404,
-                )
+            if session_id:
+                session_data = self._sessions.get(session_id)
+                if session_data is None or (
+                    session_data.get("caller_id") is not None
+                    and session_data.get("caller_id") != caller_id
+                ):
+                    # Unknown, expired, or owned by another caller
+                    return JSONResponse(
+                        {"error": "Session not found"},
+                        status_code=404,
+                    )
             
             # Parse request body
             try:
@@ -279,7 +297,10 @@ class HTTPStreamTransport:
             
             # Handle message (scope enforcement is a no-op when granted_scopes is None)
             response = await self.server.handle_message(
-                body, granted_scopes=granted_scopes, session_id=session_id
+                body,
+                granted_scopes=granted_scopes,
+                session_id=session_id,
+                caller_id=caller_id,
             )
 
             # Surface insufficient_scope as HTTP 403 with a WWW-Authenticate
@@ -305,6 +326,7 @@ class HTTPStreamTransport:
                 self._sessions[new_session_id] = {
                     "created_at": time.time(),
                     "last_activity": time.time(),
+                    "caller_id": caller_id,
                 }
                 
                 # Add session ID to response headers (MCP 2025-11-25 uses MCP-Session-Id)
@@ -352,13 +374,17 @@ class HTTPStreamTransport:
         async def mcp_get(request: Request) -> Response:
             """Handle GET requests (server→client SSE stream)."""
             # Check authentication first
-            auth_error, _ = _check_auth(request)
+            auth_error, _, caller_id = _check_auth(request)
             if auth_error is not None:
                 return auth_error
             
             # Check both header casings for compatibility
             session_id = request.headers.get("MCP-Session-Id") or request.headers.get("Mcp-Session-Id")
-            if not session_id or session_id not in self._sessions:
+            session_data = self._sessions.get(session_id) if session_id else None
+            if session_data is None or (
+                session_data.get("caller_id") is not None
+                and session_data.get("caller_id") != caller_id
+            ):
                 return JSONResponse(
                     {"error": "Session required"},
                     status_code=400,
@@ -395,7 +421,7 @@ class HTTPStreamTransport:
         async def mcp_delete(request: Request) -> Response:
             """Handle DELETE requests (session termination)."""
             # Check authentication first to prevent information disclosure
-            auth_error, granted_scopes = _check_auth(request)
+            auth_error, granted_scopes, _ = _check_auth(request)
             if auth_error is not None:
                 return auth_error
 
