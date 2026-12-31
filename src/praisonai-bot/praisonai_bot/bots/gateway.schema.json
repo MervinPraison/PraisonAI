@@ -462,13 +462,17 @@
         "streaming": {
           "anyOf": [
             {
+              "type": "boolean"
+            },
+            {
               "$ref": "#/$defs/StreamingConfigSchema"
             },
             {
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "title": "Streaming"
         },
         "home_channel": {
           "anyOf": [
@@ -554,16 +558,23 @@
         "stt": {
           "anyOf": [
             {
+              "type": "boolean"
+            },
+            {
               "$ref": "#/$defs/SttConfigSchema"
             },
             {
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "title": "Stt"
         },
         "voice": {
           "anyOf": [
+            {
+              "type": "boolean"
+            },
             {
               "$ref": "#/$defs/TtsConfigSchema"
             },
@@ -571,7 +582,8 @@
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "title": "Voice"
         },
         "allow_shell": {
           "default": false,
@@ -1359,6 +1371,63 @@
       "title": "GatewayExecutorSchema",
       "type": "object"
     },
+    "GatewayPreflightSchema": {
+      "additionalProperties": false,
+      "description": "``gateway.preflight``: the checks that ``gateway start`` runs first.",
+      "properties": {
+        "strict": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Strict"
+        },
+        "verify_turn": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verify Turn"
+        },
+        "verify_turn_prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verify Turn Prompt"
+        },
+        "verify_turn_timeout": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verify Turn Timeout"
+        }
+      },
+      "title": "GatewayPreflightSchema",
+      "type": "object"
+    },
     "HealthMonitorSchema": {
       "additionalProperties": false,
       "description": "Schema for the gateway channel health-monitor block (``gateway.health``).\n\nMirrors the knobs read by ``gateway/server.py`` (via\n``HealthMonitorConfig.from_dict``) so a misspelled threshold is caught at\nload time instead of silently falling back to the default.",
@@ -1723,6 +1792,108 @@
         "events"
       ],
       "title": "OutboundHookSchema",
+      "type": "object"
+    },
+    "PushSchema": {
+      "additionalProperties": false,
+      "description": "``gateway.push``. No code starts the rest of the push service yet, so\nonly ``redis`` is accepted.",
+      "properties": {
+        "redis": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RedisSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "PushSchema",
+      "type": "object"
+    },
+    "RedisSchema": {
+      "additionalProperties": false,
+      "description": "``gateway.push.redis``: the Redis server that several gateways share.",
+      "properties": {
+        "url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "port": {
+          "anyOf": [
+            {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Port"
+        },
+        "db": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Db"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "prefix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prefix"
+        }
+      },
+      "title": "RedisSchema",
       "type": "object"
     },
     "TokenGrantSchema": {
@@ -2327,6 +2498,17 @@
           "default": null,
           "title": "Turn Lock"
         },
+        "push": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PushSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "control": {
           "anyOf": [
             {
@@ -2398,6 +2580,17 @@
           "default": null,
           "title": "Lifecycle"
         },
+        "preflight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayPreflightSchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "logging": {
           "anyOf": [
             {
@@ -2451,6 +2644,20 @@
           ],
           "default": null,
           "title": "Max Concurrent Runs Per Scope"
+        },
+        "max_rss_mb": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Memory limit of the gateway process in MiB. New turns are refused above it. Above 90% of it they wait for a running turn to end, if max_concurrent_runs is set too. 0 = no limit.",
+          "title": "Max Rss Mb"
         },
         "revoke_on_secret_rotation": {
           "anyOf": [

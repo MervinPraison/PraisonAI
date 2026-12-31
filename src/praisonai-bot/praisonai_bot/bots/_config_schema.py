@@ -627,7 +627,7 @@ class ChannelConfigSchema(BaseModel):
     # no per-channel port collision. Setting an explicit port keeps the legacy
     # standalone-server behaviour (backward-compatible opt-out).
     webhook_port: Optional[int] = None
-    streaming: Optional[StreamingConfigSchema] = None
+    streaming: Optional[Union[bool, StreamingConfigSchema]] = None  # a bool becomes a block below
     home_channel: Optional[str] = None  # Default channel for this platform
     aliases: Dict[str, str] = Field(default_factory=dict)  # Friendly name -> channel_id mapping
     outbound_resilience: Optional[OutboundResilienceSchema] = None
@@ -646,12 +646,14 @@ class ChannelConfigSchema(BaseModel):
     # Inbound speech-to-text (Issue #2721): when a user sends a voice note,
     # adapters transcribe it and feed the transcript to the agent. On by
     # default; set ``stt.enabled: false`` to opt out.
-    stt: Optional[SttConfigSchema] = None
+    # ``stt: false`` is short for ``stt: {enabled: false}``.
+    stt: Optional[Union[bool, SttConfigSchema]] = None
     # Outbound voice reply (Issue #3623): when enabled, the gateway synthesises
     # the agent's reply and delivers it as a native voice note (the symmetric
     # counterpart to ``stt``). Off by default; ``voice.mode`` selects always vs.
     # match_inbound. ``tts`` is accepted as an alias via ``extra="allow"``.
-    voice: Optional[TtsConfigSchema] = None
+    # ``voice: true`` is short for ``voice: {enabled: true, mode: always}``.
+    voice: Optional[Union[bool, TtsConfigSchema]] = None
 
     # Shell execution opt-in for inbound channel bots (Slack/Telegram/etc.)
     allow_shell: bool = False
@@ -736,6 +738,16 @@ class ChannelConfigSchema(BaseModel):
         if isinstance(data, dict) and (policy := written_policy(data)):
             data = {**data, "unknown_user_policy": policy}
         return data
+
+    @field_validator("streaming", mode="before")
+    @classmethod
+    def read_streaming_switch(cls, v: Any) -> Any:
+        """``streaming: true`` is short for ``mode: draft``, ``false`` for ``mode: off``."""
+        if isinstance(v, (str, int)):  # a string comes from ``${STREAMING}``
+            word = str(v).strip().lower()  # the words Pydantic reads as a bool
+            v = (True if word in ("1", "true", "t", "yes", "y", "on")
+                 else False if word in ("0", "false", "f", "no", "n", "off", "") else v)
+        return {"mode": "draft" if v else "off"} if isinstance(v, bool) else v
 
     @field_validator("allowlist", "blocklist", "allowed_users", mode="before")
     @classmethod
@@ -1114,6 +1126,36 @@ class GatewayExecutorSchema(BaseModel):
     limits: Optional[GatewayExecutorLimitsSchema] = None
 
 
+class GatewayPreflightSchema(BaseModel):
+    """``gateway.preflight``: the checks that ``gateway start`` runs first."""
+    model_config = ConfigDict(extra="forbid")
+
+    strict: Optional[bool] = None
+    verify_turn: Optional[bool] = None
+    verify_turn_prompt: Optional[str] = None
+    verify_turn_timeout: Optional[float] = Field(None, gt=0)
+
+
+class RedisSchema(BaseModel):
+    """``gateway.push.redis``: the Redis server that several gateways share."""
+    model_config = ConfigDict(extra="forbid")
+
+    url: Optional[str] = None
+    host: Optional[str] = None
+    port: Optional[int] = Field(None, ge=1, le=65535)
+    db: Optional[int] = Field(None, ge=0)
+    password: Optional[str] = None
+    prefix: Optional[str] = None
+
+
+class PushSchema(BaseModel):
+    """``gateway.push``. No code starts the rest of the push service yet, so
+    only ``redis`` is accepted."""
+    model_config = ConfigDict(extra="forbid")
+
+    redis: Optional[RedisSchema] = None
+
+
 class GatewayServerSchema(BaseModel):
     """Typed schema for the ``gateway:`` server block (issue #3050).
 
@@ -1198,6 +1240,8 @@ class GatewayServerSchema(BaseModel):
     # (TurnLockConfig / EmergencyStopConfig); declared here so ``extra="forbid"``
     # accepts the documented ``gateway.turn_lock`` / ``gateway.control`` blocks.
     turn_lock: Optional[Dict[str, Any]] = None
+    # Shared by the turn lock, the webhook duplicate check and the sign-in limits.
+    push: Optional[PushSchema] = None
     control: Optional[Dict[str, Any]] = None
     # Crash/shutdown forensics (#2436)
     forensics: Optional[Dict[str, Any]] = None
@@ -1206,12 +1250,17 @@ class GatewayServerSchema(BaseModel):
     session: Optional[Dict[str, Any]] = None
     watchdog: Optional[Union[bool, str, Dict[str, Any]]] = None
     lifecycle: Optional[Dict[str, Any]] = None
+    preflight: Optional[GatewayPreflightSchema] = None
     logging: Optional[Dict[str, Any]] = None
     # Publish trace events of each WebSocket and channel turn on the default
     # EventBus (#8577). Read at start: a change needs a restart.
     tracing: Optional[bool] = None
     hooks_idempotency: Optional[Union[str, Dict[str, Any]]] = None
     max_concurrent_runs_per_scope: Optional[int] = Field(None, ge=0)
+    max_rss_mb: Optional[float] = Field(
+        None, ge=0, allow_inf_nan=False,
+        description="Memory limit of the gateway process in MiB. New turns are refused above it. Above 90% of it they wait for a running turn to end, if max_concurrent_runs is set too. 0 = no limit.",
+    )
     revoke_on_secret_rotation: Optional[bool] = None
     # Hooks may be nested under ``gateway:`` for grouping
     hooks: Optional[List["HookSchema"]] = None

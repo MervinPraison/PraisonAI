@@ -749,6 +749,12 @@ class TestVoiceReplyYaml:
 
         assert not resolve_tts_config(config).enabled
 
+    @pytest.mark.parametrize("switch", [True, False])
+    def test_switch_reaches_bot_config(self, start, switch):
+        from praisonai_bot.bots._tts import resolve_tts_config
+
+        assert resolve_tts_config(start("telegram", voice=switch)).enabled is switch
+
     def test_no_block_adds_no_metadata(self, start):
         assert "voice" not in start("telegram").metadata
 

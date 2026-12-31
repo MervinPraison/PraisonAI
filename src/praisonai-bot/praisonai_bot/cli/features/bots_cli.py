@@ -354,7 +354,8 @@ class BotHandler:
             bot_loop_protection=getattr(channel, "bot_loop_protection", None),
             # Only the written keys: the default ``enabled: False`` would switch
             # off a block that sets just ``mode``.
-            voice=channel.voice.model_dump(exclude_unset=True) if channel.voice is not None
+            voice=channel.voice if isinstance(channel.voice, bool)
+            else channel.voice.model_dump(exclude_unset=True) if channel.voice is not None
             else (channel.model_extra or {}).get("tts"),
         )
 

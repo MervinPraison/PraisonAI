@@ -97,8 +97,8 @@ def resolve_stt_config(config: Any) -> SttConfig:
     if raw is None:
         return SttConfig()
 
-    if isinstance(raw, bool):
-        return SttConfig(enabled=raw)
+    if isinstance(raw, (bool, str)):  # a string comes from ``stt: ${VAR}``
+        return SttConfig(enabled=_coerce_bool(raw, True))
 
     if isinstance(raw, SttConfig):
         return raw
