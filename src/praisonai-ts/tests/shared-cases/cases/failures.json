@@ -44,18 +44,7 @@
       },
       {"text": "Hello."}
     ],
-    "expect": {"results": [{"failed": "…no quota…"}], "stopReasons": ["error"], "order": ["request"], "requests": [{"messages": ["user: hi"]}]},
-    "differs": {
-      "python": {
-        "why": "Python tries every 429 again, also one that will not go away.",
-        "expect": {
-          "results": ["Hello."],
-          "stopReasons": ["completed"],
-          "order": ["request", "request"],
-          "requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi"]}]
-        }
-      }
-    }
+    "expect": {"results": [{"failed": "…no quota…"}], "stopReasons": ["error"], "order": ["request"], "requests": [{"messages": ["user: hi"]}]}
   },
   {
     "name": "the server stays busy",
@@ -90,12 +79,10 @@
     },
     "differs": {
       "python": {
-        "why": "With retries on, the client of Python sends each try up to three times.",
+        "why": "With retries on, Python's client makes its own two quick retries on the first try only, then adds the agent's retry (3 + 1 = 4 requests).",
         "expect": {
-          "order": ["request", "request", "request", "request", "request", "request"],
+          "order": ["request", "request", "request", "request"],
           "requests": [
-            {"messages": ["user: hi"]},
-            {"messages": ["user: hi"]},
             {"messages": ["user: hi"]},
             {"messages": ["user: hi"]},
             {"messages": ["user: hi"]},
@@ -150,12 +137,6 @@
       "stopReasons": ["completed"],
       "order": ["request", "request"],
       "requests": [{"messages": ["user: hi"]}, {"messages": ["user: hi"], "model": "gpt-4o"}]
-    },
-    "differs": {
-      "python": {
-        "why": "Python takes the fallback model for a server that is busy or down, not for a model that does not exist.",
-        "expect": {"results": [{"failed": "…no such model…"}], "stopReasons": ["error"], "order": ["request"], "requests": [{"messages": ["user: hi"]}]}
-      }
     }
   },
   {

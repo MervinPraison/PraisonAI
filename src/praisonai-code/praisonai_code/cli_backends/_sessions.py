@@ -8,7 +8,10 @@ to the tool.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 def json_objects(output: str) -> List[Dict[str, Any]]:
@@ -57,7 +60,13 @@ class ToolSessions:
     def to_resume(self, session: Any) -> Optional[str]:
         """The tool's own id to go on with, or None to start a new conversation."""
         if session and session.session_id and getattr(session, "is_resume", False):
-            return self._ids.get(session.session_id)
+            tool_id = self._ids.get(session.session_id)
+            if tool_id is None:
+                logger.warning(
+                    "Session %r not found in memory; starting a fresh backend conversation.",
+                    session.session_id,
+                )
+            return tool_id
         return None
 
     def remember(self, session: Any, reply: Tuple[str, Optional[str]]) -> str:

@@ -94,18 +94,34 @@ def add_tags(card: str, config: Mapping) -> str:
     if not tags:
         return card
     import yaml
-    line = re.search(r"^tags: \[praisonai-train, .*\]$", card, re.MULTILINE)
-    if not line:
+    front = re.match(r"\A---\r?\n(.*?)\r?\n---(?=\r?\n|$)", card, re.DOTALL)
+    line = None
+    if front:
+        line = re.search(r"^tags: \[([^\r\n]*)\](?=\r?$)", front.group(1), re.MULTILINE)
+    parsed = None
+    if line:
+        try:
+            parsed = yaml.safe_load(line.group())
+        except yaml.YAMLError:
+            parsed = None
+    existing = parsed.get("tags") if isinstance(parsed, dict) else None
+    if not isinstance(existing, list) or not existing or str(existing[0]) != "praisonai-train":
         print("WARNING: tags were not added: the model card was not written by praisonai-train. "
               "Add them to the card itself.")
         return card
-    present = [str(tag) for tag in yaml.safe_load(line.group())["tags"]]
+    present = [str(tag) for tag in existing]
+    added = []
     for tag in tags if isinstance(tags, (list, tuple, set)) else [tags]:
-        if str(tag).strip() and str(tag).strip() not in present:
-            present.append(str(tag).strip())
-    # JSON strings are YAML strings, also for a tag such as "no" or "license:mit".
-    quoted = [present[0], present[1], *(json.dumps(tag, ensure_ascii=False) for tag in present[2:])]
-    return f"{card[:line.start()]}tags: [{', '.join(quoted)}]{card[line.end():]}"
+        clean = str(tag).strip()
+        if clean and clean not in present:
+            present.append(clean)
+            # JSON strings are YAML strings, also for a tag such as "no" or "license:mit".
+            added.append(json.dumps(clean, ensure_ascii=False))
+    if not added:
+        return card
+    inner = line.group(1).rstrip().rstrip(",").rstrip()
+    start, end = front.start(1) + line.start(), front.start(1) + line.end()
+    return f"{card[:start]}tags: [{inner}, {', '.join(added)}]{card[end:]}"
 
 
 def render(out: str, config: Mapping, report: Mapping, where: str) -> str:
