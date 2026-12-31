@@ -16,7 +16,7 @@ import socket
 from typing import List, Dict, Union, Optional, Any
 from importlib import util
 import json
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urldefrag, urljoin, urlparse
 import re
 import os
 import hashlib
@@ -410,7 +410,8 @@ class SpiderTools:
                 
                 # Add new links to visit
                 for link in result.get('links', []):
-                    link_url = link['url']
+                    # ``page#section`` is the same document as ``page``.
+                    link_url = urldefrag(link['url'])[0]
                     parsed = urlparse(link_url)
                     
                     # Skip if not same domain and same_domain is True
