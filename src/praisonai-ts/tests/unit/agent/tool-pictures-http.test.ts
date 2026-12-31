@@ -2,6 +2,7 @@
 import { startModelServer, type ModelScript, type ModelServer, type RecordedRequest } from '../../helpers/http-model-server';
 import { Agent, type SimpleAgentConfig } from '../../../src/agent/simple';
 import { isPictureNote } from '../../../src/llm/providers/image-parts';
+import { splitToolResult } from '../../../src/agent/features/tool-pictures';
 import { RouterAgent } from '../../../src/agent/router';
 import { HooksManager } from '../../../src/hooks';
 import { toolCallOutput } from '../../../src/mcp/result';
@@ -147,6 +148,12 @@ describe('many pictures', () => {
 });
 
 describe('a model that cannot read pictures', () => {
+  const nvidiaKey = process.env.NVIDIA_API_KEY;
+  afterAll(() => {
+    if (nvidiaKey === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = nvidiaKey;
+  });
+
   const blind = (status: number): ModelScript => {
     let asked = 0;
     return ({ rawBody }) => {
@@ -183,6 +190,15 @@ describe('a model that cannot read pictures', () => {
     await expect(agentWith(() => shot(), script).chat('go')).rejects.toThrow('bad request');
     expect(server.requests.map((r) => shownIn(r).length)).toEqual([0, 1, 0, 0]);
     expect(warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'))).toHaveLength(1);
+  });
+
+  it('leaves the pictures to the next model when it fails later', async () => {
+    const calls = { tools: [{ name: 'look', args: {} }] };
+    const down = { status: 404, error: { message: 'no such model' } };
+    const script = [calls, { status: 400, error: { message: 'no pictures' } }, calls, down, { text: 'I see it.' }];
+    const agent = agentWith(() => shot(), script, { llm: { model: 'gpt-4o-mini', fallbackModels: ['gpt-4o'] } } as any);
+    expect(await agent.chat('go')).toBe('I see it.');
+    expect(shownIn(server.requests[server.requests.length - 1])).not.toEqual([]);
   });
 
   it('gets the text from a server that says so with status 500', async () => {
@@ -328,5 +344,10 @@ it('shows only the pictures of the attempt that succeeded', async () => {
   });
   await agentWith(() => 1, once(), { tools: [look], toolConfig: { retryPolicy: { maxAttempts: 2, initialDelay: 0.001 } } as any }).chat('go');
   expect(shownIn(server.requests[1])).toEqual([png(1)]);
+});
+
+it('calls a jpg a jpeg, which providers know', () => {
+  const found = splitToolResult({ type: 'image', data: png(), mimeType: 'image/jpg' });
+  expect(found?.pictures[0].url.startsWith('data:image/jpeg;base64,')).toBe(true);
 });
 

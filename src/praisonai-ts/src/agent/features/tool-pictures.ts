@@ -28,6 +28,8 @@ function readPart(part: any): { text: string; picture?: PictureLink } | undefine
   try {
     // MCP writes the data of a picture into `data`.
     picture = pictureOf(part?.type === 'image' && typeof part.data === 'string' ? { ...part, image: part.data } : part);
+    // A common wrong name, which providers refuse.
+    if (picture) picture = { ...picture, url: picture.url.replace(/^data:image\/jpg([;,])/, 'data:image/jpeg$1') };
   } catch {
     return undefined;
   }
@@ -89,7 +91,7 @@ const count = (message: Message): number =>
   (Array.isArray(message.content) ? message.content.filter((part) => part.type === 'image_url').length : 0);
 
 /** Add the results of one round to the request, then their pictures. Older pictures make room. */
-export function addToolResults(messages: Message[], answers: ReadonlyArray<Message & { name: string }>, transcript: TurnTranscript): void {
+export function addToolResults(messages: Message[], answers: ReadonlyArray<Message & { name: string }>): void {
   messages.push(...answers);
   const content = answers.flatMap((answer) => {
     const pictures = picturesOf.get(answer);
@@ -124,11 +126,11 @@ function isRefused(error: any): boolean {
  * `port`, without the messages with pictures once the provider has refused them: the request is
  * then the one a tool round without pictures makes, which every provider takes.
  */
-export function leavingOutPictures(port: ModelPort, transcript: TurnTranscript): ModelPort {
+export function leavingOutPictures(port: ModelPort, transcript: TurnTranscript, model: string): ModelPort {
   return {
     ...port,
     ask: async (request) => {
-      if (!transcript.withoutPictures) return port.ask(request);
+      if (transcript.withoutPictures !== model) return port.ask(request);
       const reply = await port.ask({ ...request, messages: request.messages.filter((message) => !isPictureMessage(message)) });
       transcript.answeredWithout = true;
       return reply;
@@ -141,14 +143,14 @@ export function leavingOutPictures(port: ModelPort, transcript: TurnTranscript):
  * tools, ask again without them: no list says which models can see.
  */
 export async function withPictures<T>(
-  run: () => Promise<T>, transcript: TurnTranscript, mayRepeat: () => boolean, onRefused: (error: unknown) => unknown,
+  run: () => Promise<T>, transcript: TurnTranscript, model: string, mayRepeat: () => boolean, onRefused: (error: unknown) => unknown,
 ): Promise<T> {
   try {
     return await run();
   } catch (error) {
     const shown = () => transcript.sent.some((message) => isPictureMessage(message) && count(message));
-    if (transcript.withoutPictures || !isRefused(error) || !shown() || !mayRepeat()) throw error;
-    transcript.withoutPictures = true;
+    if (transcript.withoutPictures === model || !isRefused(error) || !shown() || !mayRepeat()) throw error;
+    transcript.withoutPictures = model;
     transcript.answeredWithout = false;
     try {
       const answer = await run();
@@ -158,7 +160,7 @@ export async function withPictures<T>(
       // A model that answered without them could not take them. Otherwise it was something
       // else, and a retry or another model gets them.
       if (transcript.answeredWithout) await onRefused(error);
-      else transcript.withoutPictures = false;
+      else transcript.withoutPictures = undefined;
       throw again;
     }
   }

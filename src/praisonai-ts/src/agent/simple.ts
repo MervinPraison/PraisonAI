@@ -2370,6 +2370,7 @@ export class Agent {
         (from, to) => Logger.warn(`Agent ${this.name}: the request was too long for ${agent.llm}. Trying again with less of the conversation (about ${from} -> ${to} tokens).`),
       ),
       turn.transcript,
+      agent.llm,
       mayRepeat,
       (error) => Logger.warn(`Agent ${this.name}: ${agent.llm} refused the pictures that a tool returned, and got the text only. Use a model that can read pictures.`, error),
     );
@@ -2581,7 +2582,7 @@ export class Agent {
       // Until the run ends, so that callers can tell a completed run from a truncated one.
       this.lastStopReason = turn.stopReason = null;
       const end = await runLoop({
-        port: leavingOutPictures(this.portToOwnModel(), transcript),
+        port: leavingOutPictures(this.portToOwnModel(), transcript, this.llm),
         messages,
         tools,
         toolChoice: turn.toolChoice,
@@ -2600,7 +2601,7 @@ export class Agent {
           const run = () => this.processToolCalls(calls, signal, onEvent, turn);
           return turn.durable ? turn.durable.decided(messages[messages.length - 1].content, calls).then(run) : run();
         },
-        addResults: (results) => addToolResults(messages, results as ToolAnswer[], turn.transcript),
+        addResults: (results) => addToolResults(messages, results as ToolAnswer[]),
         afterRound: fitContext,
         rest: async (...cut) => (await import('./loop/continuation')).withRest(this, turn, ...cut),
       });
