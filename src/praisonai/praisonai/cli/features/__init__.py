@@ -5,13 +5,16 @@ The agentic feature modules were extracted to ``praisonai_code.cli.features``
 as part of the incremental C0–C6 migration (issue #2512). This package now acts
 as a **compatibility shim**:
 
-- Five bot-channel features remain here as real modules:
-  ``gateway``, ``bots_cli``, ``onboard``, ``approval``, ``serve``.
-- Every other feature submodule (``mcp``, ``workflow``, ``doctor``, ``tui`` …)
-  is resolved from ``praisonai_code.cli.features`` by extending ``__path__`` to
-  include that package's directory.
+- Modules present in this directory take precedence. ``workflow``, ``tools``,
+  ``recipe``, ``templates``, ``endpoints``, ``eval``, ``serve`` and others are
+  implemented here. ``gateway``, ``bots_cli``, ``onboard`` and ``approval`` are
+  shims for ``praisonai_bot.cli.features``.
+- Every other feature submodule (``mcp``, ``doctor`` …) is resolved from
+  ``praisonai_code.cli.features`` by extending ``__path__`` to include that
+  package's directory.
 - Attribute access (lazy handler loaders such as ``MCPHandler``) is delegated to
-  ``praisonai_code.cli.features``.
+  ``praisonai_code.cli.features``, except for the handlers listed in
+  ``_WRAPPER_LOCAL_HANDLERS``.
 
 This preserves every public import such as
 ``from praisonai.cli.features.mcp import MCPHandler`` and
@@ -23,7 +26,7 @@ import os as _os
 # Extend the package search path so that feature submodules living in
 # ``praisonai_code.cli.features`` are importable under the historical
 # ``praisonai.cli.features`` namespace. The local directory stays first, so the
-# five bot-channel modules that remain here take precedence.
+# modules present here take precedence.
 try:  # pragma: no cover - defensive
     import praisonai_code.cli.features as _code_features
 
