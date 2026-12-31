@@ -168,11 +168,17 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         self._completer = None
         self._count_usage = None  # the owning agent's, for the research agent's requests
         
+    def _llm_request_options(self) -> Dict[str, Any]:
+        """Display options for direct LLM calls; a silent planner stays silent."""
+        return {"verbose": bool(self.verbose), "stream": False}
+
     def _get_llm(self):
         """Lazy load LLM instance."""
         if self._llm is None:
             from ..llm import LLM
             self._llm = LLM(model=self.llm_model, **self._model_options)
+            if not self.verbose and hasattr(self._llm, "verbose") and "verbose" not in self._model_options:
+                self._llm.verbose = False
         return self._llm
     
     def _get_agent(self):
@@ -354,7 +360,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         prompt = self._format_planning_prompt(request, agents, tasks, context)
 
         # Get LLM response
-        response = await llm.get_response_async(prompt)
+        response = await llm.get_response_async(prompt, **self._llm_request_options())
         
         # Parse response into Plan
         plan = self._parse_plan_response(response)
@@ -399,7 +405,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         elif (agent := self._get_agent()) is not None:
             response = agent.chat(prompt)
         else:
-            response = self._get_llm().get_response(prompt)
+            response = self._get_llm().get_response(prompt, **self._llm_request_options())
         
         # Parse response into Plan
         plan = self._parse_plan_response(response)
@@ -436,7 +442,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             logger.info(f"Refining plan based on feedback: {feedback[:100]}...")
             
         # Get LLM response
-        response = await llm.get_response_async(prompt)
+        response = await llm.get_response_async(prompt, **self._llm_request_options())
         
         # Parse response into Plan
         refined = self._parse_plan_response(response)
@@ -476,7 +482,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
             logger.info(f"Refining plan based on feedback: {feedback[:100]}...")
             
         # Get LLM response
-        response = llm.get_response(prompt)
+        response = llm.get_response(prompt, **self._llm_request_options())
         
         # Parse response into Plan
         refined = self._parse_plan_response(response)
@@ -509,7 +515,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if self.verbose >= 2:
             logger.info("Analyzing context...")
             
-        response = await llm.get_response_async(prompt)
+        response = await llm.get_response_async(prompt, **self._llm_request_options())
         
         return response
     
@@ -533,7 +539,7 @@ Provide a concise analysis that will help in creating an implementation plan.'''
         if self.verbose >= 2:
             logger.info("Analyzing context...")
             
-        response = llm.get_response(prompt)
+        response = llm.get_response(prompt, **self._llm_request_options())
         
         return response
     

@@ -904,6 +904,8 @@ class ExecutionMixin:
         messages = self._custom_llm_hook_messages(request)
         agent = planner._get_agent()
         agent._charge_to(self)  # each time: the budget may have changed
+        prev_verbose = agent.verbose
+        agent.verbose = bool(request.get("verbose", self.verbose))
 
         def middleware(**options):
             """This agent's model hooks for a turn of the research agent, whose reply is a plan."""
@@ -911,7 +913,10 @@ class ExecutionMixin:
             return hooks and hooks.for_helper(options.get("model") or planner.llm_model)
 
         agent._model_middleware = middleware
-        reply = agent.chat("\n\n".join(str(message.get("content") or "") for message in messages))
+        try:
+            reply = agent.chat("\n\n".join(str(message.get("content") or "") for message in messages))
+        finally:
+            agent.verbose = prev_verbose
         if reply is None and agent._last_error is not None:
             raise agent._last_error  # a failed request or model hook, not a plan
         return reply
@@ -981,6 +986,8 @@ class ExecutionMixin:
                 ask = partial(self._ask_planner_model, planner)
             planner._completer = partial(self._request_plan, ask)
             self._planning_agent, self._planning_agent_model = planner, model
+        elif self._planning_agent is not None:
+            self._planning_agent.verbose = 1 if self.verbose else 0
         return self._planning_agent
 
     @serial_aturn
