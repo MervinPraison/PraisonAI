@@ -4675,7 +4675,6 @@ class AgentTeam(SpawnAnnounceProtocol):
             llm=agent_config.get('llm'),
             tools=agent_config.get('tools'),
             output='verbose' if self.verbose >= 1 else 'silent',
-            memory=self.memory
         )
     
     def _get_planning_agent(self):

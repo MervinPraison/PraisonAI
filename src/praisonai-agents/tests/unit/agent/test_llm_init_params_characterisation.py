@@ -78,3 +78,55 @@ def test_provider_model_keeps_the_tools(monkeypatch):
         return x
     agent = Agent(name="a", instructions="hi", llm="anthropic/claude-3-haiku", tools=[my_tool])
     assert my_tool in agent.tools
+
+
+    ("dict keeps own key", dict(llm={"model": "openai/m", "api_key": "own"}, api_key="k"),
+     ("openai/m", True, {"model": "openai/m", "api_key": "own", "metrics": False, "max_iter": 20})),
+    ("provider/model", dict(llm="anthropic/claude-3-haiku", api_key="k"),
+     ("anthropic/claude-3-haiku", True, {"model": "anthropic/claude-3-haiku", "api_key": "k", **OPTS})),
+
+
+    ("dict keeps own key", dict(llm={"model": "openai/m", "api_key": "own"}, api_key="k"),
+     ("openai/m", True, {"model": "openai/m", "api_key": "own", "metrics": False, "max_iter": 20})),
+    ("dict without model", dict(llm={"timeout": 5}),
+     ("gpt-6-luna", True, {"model": "gpt-6-luna", "timeout": 5, "metrics": False, "max_iter": 20})),
+    ("dict with an empty model", dict(model={"model": None, "timeout": 5}),
+     ("gpt-6-luna", True, {"model": "gpt-6-luna", "timeout": 5, "metrics": False, "max_iter": 20})),
+    ("base_url+dict without model", dict(llm={"timeout": 5}, base_url="http://x/v1", api_key="k"),
+     ("gpt-6-luna", True, {"model": "gpt-6-luna", "timeout": 5, "base_url": "http://x/v1", "api_key": "k",
+                           "metrics": False, "max_iter": 20})),
+    ("empty dict", dict(llm={}), ("gpt-6-luna", False, None)),
+    ("provider/model", dict(llm="anthropic/claude-3-haiku", api_key="k"),
+     ("anthropic/claude-3-haiku", True, {"model": "anthropic/claude-3-haiku", "api_key": "k", **OPTS})),
+
+
+def test_dict_without_model_is_not_changed_and_answers(monkeypatch):
+    import litellm
+
+    requests = []
+
+    def completion(**params):
+        requests.append(params)
+        return litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}])
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    monkeypatch.setattr("praisonaiagents.llm.llm.check_model_request", lambda *a: None)
+    monkeypatch.setattr(Agent, "_get_default_model", staticmethod(lambda: "openai/default-model"))
+    settings = {"timeout": 5, "base_url": "http://127.0.0.1:9/v1", "api_key": "k"}
+    given = dict(settings)
+    assert Agent(name="a", instructions="hi", model=given).chat("hi", stream=False) == "ok"
+    assert given == settings
+    assert [(r["model"], r["timeout"], r["base_url"]) for r in requests] == [
+        ("openai/default-model", 5, "http://127.0.0.1:9/v1")]
+
+
+@pytest.mark.parametrize("extra", [{}, {"base_url": "http://x/v1"}])
+def test_provider_without_model_is_refused(extra):
+    with pytest.raises(ValueError, match="names the provider 'anthropic' but no model"):
+        Agent(name="a", instructions="hi", model={"provider": "anthropic", "timeout": 5}, **extra)
+
+
+def test_panel_dict_needs_no_model():
+    agent = Agent(name="a", instructions="hi", model={"provider": "panel", "models": ["openai/m"]})
+    assert agent.llm == "panel"

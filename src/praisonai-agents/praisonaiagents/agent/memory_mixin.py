@@ -1402,6 +1402,10 @@ class MemoryMixin:
                 break
         return recent[::-1]
 
+    def _ask_learning_model(self, prompt: str) -> str:
+        """Ask what to learn: ``LearnConfig(llm=...)`` or this agent's model, at this agent's endpoint."""
+        return self._ask_helper_model(prompt, model=getattr(self._learn_config, 'llm', None) or self.llm)
+
     def _process_auto_learning(self):
         """Process auto-learning extraction after agent response.
         
@@ -1428,12 +1432,9 @@ class MemoryMixin:
                     recent_messages = self._recent_learning_messages()
                     if recent_messages:
                         # Use same extraction as AGENTIC, but don't auto-store
-                        with self._bind_model_middleware():
-                            result = learn_manager.process_conversation(
-                                messages=recent_messages,
-                                llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                                extract_only=True,
-                            )
+                        result = learn_manager.process_conversation(
+                            messages=recent_messages, llm=self._ask_learning_model, extract_only=True,
+                        )
                         # Move extracted items to pending queue
                         if result:
                             for p in result.get("persona", []):
@@ -1466,11 +1467,7 @@ class MemoryMixin:
             # Process recent conversation (last 2 messages: user + assistant)
             recent_messages = self._recent_learning_messages()
             if recent_messages:
-                with self._bind_model_middleware():
-                    learn_manager.process_conversation(
-                        messages=recent_messages,
-                        llm=getattr(self._learn_config, 'llm', None) or self.llm,
-                    )
+                learn_manager.process_conversation(messages=recent_messages, llm=self._ask_learning_model)
         except Exception as e:
             logger.warning("Auto-learning extraction failed for agent %s: %s", getattr(self, "name", None), e)
 

@@ -5,7 +5,7 @@ Coordinates all learning stores and provides a unified interface for
 capturing and retrieving learned information.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 from praisonaiagents._logging import get_logger
 
 from ...config.feature_configs import LearnConfig, LearnScope, LearnBackend
@@ -497,7 +497,7 @@ class LearnManager:
     def process_conversation(
         self,
         messages: List[Dict[str, Any]],
-        llm: Optional[str] = None,
+        llm: Union[str, Callable[[str], str], None] = None,
         extract_only: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -510,7 +510,8 @@ class LearnManager:
         
         Args:
             messages: Conversation messages (list of {"role": ..., "content": ...})
-            llm: Optional LLM model to use for extraction (defaults to gpt-6-luna)
+            llm: The model to use for extraction (defaults to gpt-6-luna), or a function
+                that takes the prompt and returns the model's text
             
         Returns:
             Dictionary with extracted learnings:
@@ -554,19 +555,23 @@ Only include items that are clearly evident from the conversation.
 Return empty arrays if nothing is found for a category."""
 
         try:
-            # Lazy import to avoid circular dependency
-            from ...llm import LLM
-            from ...llm._model_middleware import adopt
             import json
             
-            model = default_auxiliary_model(llm)
-            llm_instance = LLM(model=model)
-            with adopt(llm_instance):
-                response = llm_instance.get_response(
-                    prompt=extraction_prompt,
-                    output_json=True,
-                    verbose=False,
-                )
+            if callable(llm):  # an agent asks its own model, with its endpoint and key
+                from ...main import clean_triple_backticks
+                response = clean_triple_backticks(llm(extraction_prompt))
+            else:
+                # Lazy import to avoid circular dependency
+                from ...llm import LLM
+                from ...llm._model_middleware import adopt
+
+                llm_instance = LLM(model=default_auxiliary_model(llm))
+                with adopt(llm_instance):
+                    response = llm_instance.get_response(
+                        prompt=extraction_prompt,
+                        output_json=True,
+                        verbose=False,
+                    )
             
             # Parse response - handle both string and dict responses
             if isinstance(response, str):

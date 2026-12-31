@@ -210,7 +210,7 @@ def test_blocking_before_llm_skips_streamed_request(tmp_path, monkeypatch):
         HookEvent.BEFORE_LLM, lambda data: HookResult.deny("policy")
     )
     try:
-        assert list(agent.iter_stream("hi")) == []
+        assert list(agent.iter_stream("hi")) == ["[LLM request blocked by hook: policy]"]
     finally:
         registry.unregister(hook_id)
 
@@ -381,7 +381,7 @@ def test_denied_custom_stream_never_persists_a_user_turn(tmp_path, monkeypatch):
     registry = agent._hook_runner.registry
     hook_id = registry.register_function(HookEvent.BEFORE_LLM, lambda _: HookResult.deny("denied"))
     try:
-        assert list(agent.iter_stream("hello")) == []
+        assert list(agent.iter_stream("hello")) == ["[LLM request blocked by hook: denied]"]
     finally:
         registry.unregister(hook_id)
 

@@ -193,6 +193,8 @@ async def _achat_or_raise(agent, *args, _method="achat", **kwargs):
         return _raise_if_failed(turns, agent, await method(*args, **kwargs))
 
 
+# Agent whose streamed turn has already sent BEFORE_AGENT, set for the chat() fallback of that turn.
+_stream_sent_before_agent = contextvars.ContextVar("praisonai_stream_sent_before_agent", default=None)
 # Agent whose streamed turn already records agent_start/agent_end, set while its
 # non-streaming chat() fallback runs so that turn is not recorded twice.
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
@@ -727,6 +729,7 @@ class ChatMixin:
     # The exception behind the last turn that returned None (G-02); reset to
     # None at the start of every chat()/achat() turn.
     _last_error = None
+    _warned_no_stream_reflection = False
 
     @staticmethod
     def _reflection_parse_kwargs(model: Any, temperature: Optional[float]) -> Dict[str, Any]:
@@ -923,6 +926,19 @@ class ChatMixin:
             tokens_used=prompt_tokens + completion_tokens if tokens_used is None else tokens_used,
             latency_ms=latency_ms if latency_ms is not None else (time.time() - start_time) * 1000,
         )
+
+    def _refused_stream_text(self, prompt, text, start_time):
+        """Send AFTER_AGENT for a stream that a BEFORE_LLM hook refused and return the text to show.
+
+        Nothing is stored: a refused prompt stays out of the history and the memory.
+        """
+        from ..hooks import HookEvent
+        tools_used = self._drain_turn_tools()
+        if self._hook_runner.registry.has_hooks(HookEvent.AFTER_AGENT):
+            data = self._build_after_agent_input(prompt, text, start_time, tools_used)
+            results = self._hook_runner.execute_sync(HookEvent.AFTER_AGENT, data)
+            text = self._apply_after_agent_results(text, data, results)
+        return text
 
     def _finish_stream_turn(self, prompt, response_text, start_time):
         """Run the after-turn pipeline for a completed streamed turn.
@@ -6056,9 +6072,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         self._init_session_store()
 
         # Trigger BEFORE_AGENT hook (the helper only builds input if a hook is registered)
-        allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
-        if not allowed:
-            return None
+        if _stream_sent_before_agent.get() is self:  # sent by the stream that this turn replaces
+            _stream_sent_before_agent.set(None)  # a turn started inside this one sends its own
+        else:
+            allowed, prompt = self._prepare_before_agent_prompt(prompt, tools)
+            if not allowed:
+                return None
 
         if cli_backend is not None:
             from ..utils.async_bridge import run_coroutine_from_any_context
@@ -8096,6 +8115,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 "applied to streamed responses (iter_stream / stream=True). "
                 "Use chat() for guardrail-validated output."
             )
+        if self.self_reflect and not self._warned_no_stream_reflection:
+            # The text has reached the caller before a round could judge it.
+            self._warned_no_stream_reflection = True
+            logger.warning(
+                f"Agent {self.display_name}: reflection is not applied to streamed responses "
+                "(iter_stream / stream=True). Use chat() or achat() for a reflected answer."
+            )
         # Input-side guardrail validation is performed by _start_stream (before
         # begin_durable_run), so the prompt reaching this generator is already
         # validated/transformed. Kept out of this impl so a blocked prompt never
@@ -8277,6 +8303,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             stream_llm_kwargs, _before_llm_input, _before_llm_results
                         )
                         if _blocked:
+                            yield self._refused_stream_text(prompt, _blocked, _turn_started)
                             return "failed"
 
                     if self.context_manager:
@@ -8404,12 +8431,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # Trigger BEFORE_LLM before the first streamed request. The
                 # shared gate gives the stream the same payload, message
                 # rewrites and blocking semantics as chat(). A block ends the
-                # turn with no request, like a blocked BEFORE_AGENT.
+                # turn with no request; the refusal is its only text.
                 messages, _before_llm_block = self._before_llm_gate(
                     messages, kwargs.get('temperature', 1.0)
                 )
                 if _before_llm_block is not None:
                     self._record_steering(_steering_notes)  # taken from the queue: the next turn sends them
+                    yield self._refused_stream_text(
+                        prompt, f"[LLM request blocked by hook: {_before_llm_block}]", _turn_started)
                     return "failed"
 
                 # Normalize original_prompt for consistent chat history storage
@@ -8923,6 +8952,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 followup_args['messages'], followup_args.get('temperature')
                             )
                             if _followup_block is not None:
+                                refusal = self._refused_stream_text(
+                                    prompt, f"[LLM request blocked by hook: {_followup_block}]", _turn_started)
+                                yield "\n\n" + refusal if _yielded_text else refusal
                                 return "failed"
                             if _tool_call_count >= _max_tool_calls and 'tools' in followup_args:
                                 followup_args['tool_choice'] = "none"  # budget spent: answer now
@@ -9328,6 +9360,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         durable_context = self._get_durable_run_context()
         if durable_context is not None:
             durable_context.prepare_stream_fallback()
+        _sent = _stream_sent_before_agent.set(self)
         _traced = _stream_traced_agent.set(self)
         _stored = _stream_stored_prompt.set(self if prompt_stored else None)
         try:
@@ -9346,6 +9379,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         finally:
             _stream_traced_agent.reset(_traced)
             _stream_stored_prompt.reset(_stored)
+            _stream_sent_before_agent.reset(_sent)
 
     def _helper_model(self, model=None):
         """The model for a helper request: ``model``, the configured ``small_model`` or this agent's own."""

@@ -1106,7 +1106,7 @@ def resolve_agent_llm_init_params(
     *, has_failover: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """``(model_name, llm_init_params)`` for the routes that build an LLM from
-    settings: ``base_url=`` set, a dict with ``"model"``, or ``"provider/model"``.
+    settings: ``base_url=`` set, a dict of settings, or ``"provider/model"``.
     ``None`` for any other ``llm=`` (the caller's plain OpenAI default).
 
     The routes differ on purpose: a dict is forwarded with ``metrics`` and
@@ -1117,6 +1117,14 @@ def resolve_agent_llm_init_params(
     *has_failover* keeps profile rotation on the LLM route for explicit endpoints.
     """
     retry = {'max_retries': options['max_retries']} if 'max_retries' in options else {}
+
+    # {"provider": "panel"} describes a panel of models and names no model itself.
+    if isinstance(llm, dict) and llm and not llm.get('model') and llm.get('provider') != 'panel':
+        if llm.get('provider'):
+            raise ValueError(
+                f"llm={{...}} names the provider {llm['provider']!r} but no model. Add a 'model' key, "
+                f"for example {{'model': '{llm['provider']}/<model name>'}}.")
+        llm = {**llm, 'model': default_model()}
 
     def _from_dict(config: Dict[str, Any]) -> Dict[str, Any]:
         config['metrics'] = options['metrics']

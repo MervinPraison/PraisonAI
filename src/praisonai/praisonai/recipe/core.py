@@ -995,6 +995,11 @@ def _tool_list(tools: Any) -> list:
     return [tools] if tools else []
 
 
+def _is_single_agent(data: Dict[str, Any]) -> bool:
+    """Whether the config runs as one agent, described by its top-level keys."""
+    return not ("agents" in data and "tasks" in data) and "steps" not in data
+
+
 def _agent_tool_names(data: Dict[str, Any]) -> set:
     """Tool names listed by the agents and tasks of a workflow config.
 
@@ -1017,7 +1022,8 @@ def _agent_tool_names(data: Dict[str, Any]) -> set:
         if isinstance(node, dict):
             steps.append(node)
         pending += node.values() if isinstance(node, dict) else node if isinstance(node, list) else ()
-    return {str(tool) for cfg in (*agents, *tasks, *steps) for tool in _tool_list(cfg.get("tools"))}
+    single = [data] if _is_single_agent(data) else []  # the config is then the agent itself
+    return {str(tool) for cfg in (*single, *agents, *tasks, *steps) for tool in _tool_list(cfg.get("tools"))}
 
 
 def _tool_name_key(name: Any) -> str:
@@ -1356,11 +1362,20 @@ def _execute_simple_agent(
     if not output_mode and options.get("verbose"):
         output_mode = "verbose"
     
+    from praisonai.templates.tool_override import resolve_tools
+    tools = workflow_config.get("tools")
+    if isinstance(tools, str):
+        tools = [tools]
+    elif not isinstance(tools, list):  # a mapping holds the recipe's tool permissions
+        tools = []
     agent = Agent(
         name=workflow_config.get("name", "RecipeAgent"),
         role=workflow_config.get("role", "AI Assistant"),
         goal=workflow_config.get("goal", "Complete the task"),
         backstory=workflow_config.get("backstory", ""),
+        instructions=workflow_config.get("instructions"),
+        tools=resolve_tools(tools, registry=tool_registry) or None,
+        llm=workflow_config.get("llm"),
         output=output_mode,  # Use output= instead of deprecated verbose=
     )
     attach_file_permissions(agent, workflow_config, workflow_config)

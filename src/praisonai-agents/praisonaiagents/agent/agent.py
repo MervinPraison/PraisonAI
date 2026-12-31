@@ -2548,12 +2548,20 @@ Your Role: {self.role}
             elif k in ("_tool_executor", "_cli_backend_session_locks"):
                 # Thread pools and locks can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events"):
+            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events",
+                       "_skill_review_lock_obj"):
                 # Per-agent lazy locks and turn records. The clone builds its own if needed.
                 continue
-            elif k == "_Agent__hook_runner":
-                # Holds locks; rebuilt lazily on first use.
+            elif k in ("_active_turn_token", "_turns_in_flight"):
+                # A clone starts outside the source agent's running turn.
+                continue
+            elif k in ("_Agent__hook_runner", "_Agent__openai_client",
+                       "_unified_dispatcher", "_base_unified_dispatcher"):
+                # Hold locks and connections; rebuilt lazily on first use.
                 object.__setattr__(result, k, None)
+            elif k == "_last_error":
+                # Provider errors hold the HTTP response and can't be copied.
+                object.__setattr__(result, k, v)
             elif k in ("_Agent__cache_lock", "_knowledge_lock"):
                 object.__setattr__(result, k, threading.RLock())
             elif k in ("_cost_lock", "_auto_save_lock"):
