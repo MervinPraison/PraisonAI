@@ -5,8 +5,10 @@ from typing import Optional
 
 
 def get_praisonai_home() -> Path:
-    """Get PraisonAI home directory."""
-    return Path.home() / ".praisonai"
+    """Get PraisonAI home directory (honouring ``PRAISONAI_HOME``)."""
+    from .._paths import praisonai_home
+
+    return praisonai_home()
 
 
 def get_kanban_db_path(board: Optional[str] = None) -> Path:
@@ -27,7 +29,9 @@ def get_kanban_db_path(board: Optional[str] = None) -> Path:
             # Try to read from persisted config file
             try:
                 import json
-                config_file = home / "kanban_config.json"
+                from .._paths import resolve_home_path
+
+                config_file = resolve_home_path("kanban_config.json", migrate_legacy=True)
                 if config_file.exists():
                     with open(config_file) as f:
                         config = json.load(f)
@@ -43,7 +47,9 @@ def get_kanban_db_path(board: Optional[str] = None) -> Path:
     
     # Default board at root
     if board == 'default':
-        return home / "kanban.db"
+        from .._paths import resolve_home_path
+
+        return resolve_home_path("kanban.db", migrate_legacy=True)
     
     # Multi-board at boards/<slug>/
     boards_dir = home / "kanban" / "boards" / board

@@ -230,10 +230,9 @@ def build_diagnostics_bundle(
     )
     summary_text = _redact("\n".join(summary_lines))
 
-    out_dir = output_dir or os.path.join(
-        os.path.expanduser(os.environ.get("PRAISONAI_HOME", "~/.praisonai")),
-        "diagnostics",
-    )
+    from .._paths import resolve_home_path
+
+    out_dir = output_dir or str(resolve_home_path("diagnostics"))
     os.makedirs(out_dir, exist_ok=True)
     bundle_path = _unique_bundle_path(out_dir)
 

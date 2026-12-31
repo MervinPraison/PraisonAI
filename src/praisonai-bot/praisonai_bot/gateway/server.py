@@ -8944,13 +8944,15 @@ class WebSocketGateway:
             # default only if the SQLite store cannot be constructed.
             dead_store = None
             try:
-                from pathlib import Path
+                from praisonai_bot._paths import resolve_home_path
                 from praisonai_bot.bots._delivery_control_store import (
                     DeliveryControlStore,
                 )
 
                 dead_store = DeliveryControlStore(
-                    Path.home() / ".praisonai" / "state" / "delivery_control.sqlite"
+                    resolve_home_path(
+                        "state", "delivery_control.sqlite", migrate_legacy=True
+                    )
                 )
             except Exception as e:  # pragma: no cover - defensive
                 logger.debug(
@@ -16501,8 +16503,10 @@ class WebSocketGateway:
             )
         else:
             forensics_enabled = bool(forensics_enabled_raw)
-        diagnostic_dir = forensics_cfg.get("diagnostic_dir") or os.path.join(
-            os.path.expanduser("~"), ".praisonai", "gateway", "forensics"
+        from .._paths import resolve_home_path
+
+        diagnostic_dir = forensics_cfg.get("diagnostic_dir") or str(
+            resolve_home_path("gateway", "forensics")
         )
         forensics = None
         if forensics_enabled:

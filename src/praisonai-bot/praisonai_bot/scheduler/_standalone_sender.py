@@ -73,7 +73,9 @@ def _home_from_registry(platform: str) -> tuple:
     (missing file, bad JSON) simply yields no ids, never raising into delivery.
     """
     try:
-        path = Path.home() / ".praisonai" / "state" / "home_channels.json"
+        from .._paths import resolve_home_path
+
+        path = resolve_home_path("state", "home_channels.json", migrate_legacy=True)
         if not path.exists():
             return "", ""
         with open(path, "r", encoding="utf-8") as fh:

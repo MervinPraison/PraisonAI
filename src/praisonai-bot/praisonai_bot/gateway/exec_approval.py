@@ -66,9 +66,9 @@ def _default_store_path() -> Path:
     under ``state/gateway/approvals.sqlite`` per the SDK's SQLite-first
     runtime-state guidance.
     """
-    base = os.environ.get("PRAISONAI_HOME")
-    root = Path(base).expanduser() if base else Path.home() / ".praisonai"
-    return root / "state" / "gateway" / "approvals.sqlite"
+    from .._paths import praisonai_state_dir
+
+    return praisonai_state_dir() / "gateway" / "approvals.sqlite"
 
 
 def make_arg_signature(arguments: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -1235,11 +1235,9 @@ class ExecApprovalManager:
 
 def _gateway_state_dir() -> Path:
     """Return the gateway state directory (mirrors the secure CLI path)."""
-    import os
+    from .._paths import praisonai_state_dir
 
-    base = os.environ.get("PRAISONAI_HOME")
-    root = Path(base) if base else Path.home() / ".praisonai"
-    return root / "state"
+    return praisonai_state_dir()
 
 
 def _build_default_store() -> Optional["ApprovalStoreProtocol"]:

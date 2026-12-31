@@ -655,7 +655,9 @@ def _find_dlqs(path: Optional[str], platform: Optional[str]) -> tuple[list, str]
     if path:
         files, place = [Path(path).expanduser()], os.path.expanduser(path)
     else:
-        home = Path(os.environ.get("PRAISONAI_HOME") or "~/.praisonai").expanduser()
+        from praisonai_bot._paths import praisonai_home
+
+        home = praisonai_home()
         files = sorted(home.glob("state/*/inbound_dlq.sqlite"))
         if platform:
             files = [f for f in files if f.parent.name == platform]

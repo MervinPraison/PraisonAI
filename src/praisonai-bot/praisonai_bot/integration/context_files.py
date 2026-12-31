@@ -146,7 +146,9 @@ def load_context_files(
     # Lowest-precedence layer: user-global instructions
     # (skipped when walk_up is False to honour cwd-only semantics).
     if walk_up:
-        _add(Path.home() / ".praisonai" / "AGENTS.md")
+        from .._paths import resolve_home_path
+
+        _add(resolve_home_path("AGENTS.md"))
 
     # Walk-up layers: root -> cwd so nearer files take precedence (last).
     for search_dir in _discover_search_dirs(base, walk_up):

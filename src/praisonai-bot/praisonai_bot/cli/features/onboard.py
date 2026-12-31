@@ -231,8 +231,9 @@ def _available_platforms() -> Dict[str, Dict[str, Any]]:
 
 def _praison_home() -> Path:
     """Return ``$PRAISONAI_HOME`` or ``~/.praisonai``."""
-    override = os.environ.get("PRAISONAI_HOME")
-    return Path(override) if override else Path.home() / ".praisonai"
+    from praisonai_bot._paths import praisonai_home
+
+    return praisonai_home()
 
 
 def _save_env_vars(env_vars: Dict[str, Optional[str]]) -> Optional[Path]:

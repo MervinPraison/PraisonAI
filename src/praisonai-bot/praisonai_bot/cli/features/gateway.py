@@ -37,8 +37,11 @@ def _load_praisonai_env_file() -> Dict[str, str]:
     Existing ``os.environ`` values take precedence (so user-set shell
     vars always win). Returns the dict of keys we loaded (for logging).
     """
-    env_path = Path(os.environ.get("PRAISONAI_ENV_FILE")
-                    or (Path.home() / ".praisonai" / ".env"))
+    from praisonai_bot._paths import resolve_home_path
+
+    env_path = Path(
+        os.environ.get("PRAISONAI_ENV_FILE") or resolve_home_path(".env")
+    )
     loaded: Dict[str, str] = {}
     if not env_path.exists():
         return loaded
@@ -86,7 +89,9 @@ def _start_flags_path(host: str, port: int) -> Path:
     Keying by host:port lets multiple gateways on one machine each keep their
     own launch posture, matching how the PID lock is keyed (#3349).
     """
-    home = Path(os.environ.get("PRAISONAI_HOME") or (Path.home() / ".praisonai"))
+    from praisonai_bot._paths import praisonai_home
+
+    home = praisonai_home()
     safe_host = str(host).replace(":", "_")
     return home / f"gateway.start.{safe_host}.{port}.json"
 

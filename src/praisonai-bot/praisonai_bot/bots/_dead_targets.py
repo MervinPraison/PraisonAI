@@ -105,7 +105,6 @@ class DeadTargetRegistry:
         reprobe_seconds: int = _DEFAULT_REPROBE_SECONDS,
         store: Optional["DeliveryControlStore"] = None,
     ) -> None:
-        state_dir = Path.home() / ".praisonai" / "state"
         self.max_size = int(max_size)
         self.ttl_seconds = int(ttl_seconds)
         self.reprobe_seconds = int(reprobe_seconds)
@@ -127,9 +126,14 @@ class DeadTargetRegistry:
             store.register_dead_config(self.ttl_seconds, self.max_size)
             self._persist_path = None
             return
-        self._persist_path = Path(
-            persist_path or (state_dir / "dead_targets.json")
-        ).expanduser()
+        if persist_path is None:
+            from .._paths import resolve_home_path
+
+            self._persist_path = resolve_home_path(
+                "state", "dead_targets.json", migrate_legacy=True
+            )
+        else:
+            self._persist_path = Path(persist_path).expanduser()
         self._load()
 
     # ── Helpers ─────────────────────────────────────────────────────

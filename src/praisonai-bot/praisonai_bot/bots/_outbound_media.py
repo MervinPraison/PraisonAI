@@ -244,6 +244,15 @@ def validate_media_delivery_path(
             raise MediaDeliveryError(
                 f"Refusing to deliver from protected location: ~/{sub}"
             )
+    from .._paths import is_custom_praisonai_home, praisonai_home
+
+    if is_custom_praisonai_home():
+        custom_root = praisonai_home().resolve(strict=False)
+        for sub in ("state", "secrets", "pairing", "gateway"):
+            if _is_within(resolved, custom_root / sub):
+                raise MediaDeliveryError(
+                    f"Refusing to deliver from protected location: PRAISONAI_HOME/{sub}"
+                )
 
     # Deny well-known credential basenames regardless of directory (e.g. a
     # project-local ``.env`` or an SSH key sitting outside ``~/.ssh``).

@@ -4205,13 +4205,10 @@ def resolve_durable_store_dir(platform: str = ""):
     consuming another platform's failed inbound events and avoids dedup-tuple
     collisions across platforms.
     """
-    from pathlib import Path
-    import os as _os
     import re as _re
+    from .._paths import praisonai_home
 
-    base = _os.environ.get("PRAISONAI_HOME")
-    root = Path(base).expanduser() if base else Path.home() / ".praisonai"
-    store_dir = root / "state"
+    store_dir = praisonai_home() / "state"
     # Scope by platform so each adapter gets an isolated journal + DLQ.
     safe_platform = _re.sub(r"[^A-Za-z0-9_.-]", "_", platform).strip("_") if platform else ""
     if safe_platform:

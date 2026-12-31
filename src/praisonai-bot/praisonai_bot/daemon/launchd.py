@@ -26,7 +26,9 @@ def _plist_path() -> str:
 
 
 def _log_dir() -> str:
-    d = os.path.expanduser("~/.praisonai/logs")
+    from .._paths import resolve_home_path
+
+    d = str(resolve_home_path("logs"))
     os.makedirs(d, exist_ok=True)
     return d
 

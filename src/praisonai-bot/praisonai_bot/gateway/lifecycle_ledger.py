@@ -243,10 +243,10 @@ class SentinelRestartStore:
 
 
 def default_sentinel_path() -> str:
-    """Return the default lifecycle sentinel path under ``~/.praisonai``."""
-    return os.path.join(
-        os.path.expanduser("~"), ".praisonai", "gateway", "lifecycle.json"
-    )
+    """Return the default lifecycle sentinel path under ``PRAISONAI_HOME`` (or ``~/.praisonai``)."""
+    from .._paths import resolve_home_path
+
+    return str(resolve_home_path("gateway", "lifecycle.json"))
 
 
 def build_persistent_restart_guard(

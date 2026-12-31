@@ -41,8 +41,15 @@ class SqlitePushStore:
     retained until the existing TTL cleanup.
     """
 
-    def __init__(self, path: Union[str, Path] = _DEFAULT_SQLITE_PATH) -> None:
-        self.path = Path(path).expanduser()
+    def __init__(self, path: Optional[Union[str, Path]] = None) -> None:
+        if path is None:
+            from .._paths import resolve_home_path
+
+            self.path = resolve_home_path(
+                "state", "push_delivery.sqlite", migrate_legacy=True
+            )
+        else:
+            self.path = Path(path).expanduser()
         self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
@@ -218,9 +225,7 @@ class DeliveryGuaranteeManager:
         # to the redis adapter and "memory" is the ephemeral opt-out.
         self._sqlite_store: Optional[SqlitePushStore] = None
         if config.store_backend == "sqlite":
-            self._sqlite_store = SqlitePushStore(
-                sqlite_path or _DEFAULT_SQLITE_PATH
-            )
+            self._sqlite_store = SqlitePushStore(sqlite_path)
             self._replay_persisted()
 
     def _replay_persisted(self) -> None:

@@ -315,8 +315,10 @@ def kanban_boards_cmd(
             os.environ['PRAISONAI_KANBAN_BOARD'] = board
             
             # Persist to config file for future sessions
-            config_dir = Path.home() / ".praisonai"
-            config_dir.mkdir(exist_ok=True)
+            from praisonai_bot.kanban.paths import get_praisonai_home
+
+            config_dir = get_praisonai_home()
+            config_dir.mkdir(parents=True, exist_ok=True)
             config_file = config_dir / "kanban_config.json"
             
             try:

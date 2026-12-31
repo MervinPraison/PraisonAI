@@ -57,10 +57,10 @@ def resolve_channel_approval_backend(name: str) -> Any:
         return HTTPApproval()
 
     if name in ("secure", "presentation"):
+        from praisonai_bot._paths import praisonai_state_dir
         from praisonai_bot.bots import ApprovalStore, PresentationApprovalBackend
 
-        base = os.environ.get("PRAISONAI_HOME")
-        state_dir = (Path(base) if base else Path.home() / ".praisonai") / "state"
+        state_dir = praisonai_state_dir()
         store = ApprovalStore(path=state_dir / "approvals.sqlite")
 
         actors_env = os.environ.get("PRAISONAI_APPROVAL_ACTORS", "").strip()

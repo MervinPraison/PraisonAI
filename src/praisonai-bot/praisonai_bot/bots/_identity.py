@@ -82,6 +82,16 @@ class StoreBackedIdentityResolver(FileIdentityResolver):
         pairing_store: Optional[Any] = None,
         use_pairing_label: bool = True,
     ) -> None:
+        if path is None:
+            import os
+
+            env_path = os.environ.get("PRAISONAI_IDENTITY_PATH", "").strip()
+            if env_path:
+                path = Path(env_path).expanduser()
+            else:
+                from .._paths import resolve_home_path
+
+                path = resolve_home_path("identity.json", migrate_legacy=True)
         super().__init__(path=path)
         self._pairing_store = pairing_store
         self._use_pairing_label = use_pairing_label

@@ -64,12 +64,9 @@ def _resolve_gateway_config_path(explicit: Optional[str]) -> Optional[str]:
 
     home_cfg = os.environ.get("PRAISONAI_BOT_CONFIG")
     if not home_cfg:
-        home = os.environ.get("PRAISONAI_HOME")
-        home_dir = (
-            os.path.expanduser(home) if home
-            else os.path.join(os.path.expanduser("~"), ".praisonai")
-        )
-        home_cfg = os.path.join(home_dir, "bot.yaml")
+        from praisonai_bot._paths import praisonai_home
+
+        home_cfg = os.path.join(str(praisonai_home()), "bot.yaml")
     else:
         home_cfg = os.path.expanduser(home_cfg)
     if os.path.exists(home_cfg):
@@ -2615,12 +2612,12 @@ def _resolve_outbox_path(path: Optional[str]) -> str:
 
     if path:
         return os.path.expanduser(path)
-    return os.path.expanduser(
-        os.environ.get(
-            "PRAISONAI_OUTBOX_PATH",
-            "~/.praisonai/state/gateway_outbox.sqlite",
-        )
-    )
+    env_outbox = os.environ.get("PRAISONAI_OUTBOX_PATH", "").strip()
+    if env_outbox:
+        return os.path.expanduser(env_outbox)
+    from praisonai_bot._paths import resolve_home_path
+
+    return str(resolve_home_path("state", "gateway_outbox.sqlite", migrate_legacy=True))
 
 
 @outbox_app.command("list")
