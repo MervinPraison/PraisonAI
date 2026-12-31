@@ -139,6 +139,6 @@ def test_unknown_command_in_a_mention_goes_to_the_agent(monkeypatch):
 
 def test_reply_to_a_mention_fires_the_sent_hook(monkeypatch):
     bot, listeners = _start(monkeypatch)
-    bot.fire_message_sent = MagicMock()
+    bot.afire_message_sent = AsyncMock()
     _send(listeners, _event("<@UBOT> hello"), "app_mention")
-    bot.fire_message_sent.assert_called_once_with("C1", "answer")
+    bot.afire_message_sent.assert_awaited_once_with("C1", "answer")
