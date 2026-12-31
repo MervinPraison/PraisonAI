@@ -194,7 +194,7 @@ def test_a_redirect_keeps_credentials_only_on_the_same_server(monkeypatch, other
     seen = []
 
     def page(handler):
-        seen.append((handler.headers.get("Authorization"), handler.headers.get("Accept-Language")))
+        seen.append(tuple(handler.headers.get(h) for h in ("Authorization", "Cookie", "Accept-Language")))
         _canary(handler)
 
     def reply(handler):
@@ -209,11 +209,26 @@ def test_a_redirect_keeps_credentials_only_on_the_same_server(monkeypatch, other
     monkeypatch.setattr(socket, "getaddrinfo", lambda host, *a, **k: _answer("127.0.0.1", *a))
     try:
         url_safety.safe_fetch(f"http://localhost:{port}/start", allowlist=frozenset({"localhost"}),
-                              headers={"Authorization": "Bearer x", "Accept-Language": "de"})
+                              headers={"Authorization": "Bearer x", "Cookie": "a=b", "Accept-Language": "de"})
     finally:
         stop()
         stop_other()
-    assert seen == [(None if other_port else "Bearer x", "de")]
+    assert seen == [(None, None, "de") if other_port else ("Bearer x", "a=b", "de")]
+
+
+def test_a_redirect_to_an_impossible_port_is_refused_like_any_bad_url(monkeypatch):
+    def reply(handler):
+        handler.send_response(302)
+        handler.send_header("Location", "http://localhost:99999/")
+        handler.end_headers()
+
+    port, _, stop = _serve(reply)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *a, **k: _answer("127.0.0.1", *a))
+    try:
+        with pytest.raises(url_safety.UnsafeURLError):
+            url_safety.safe_fetch(f"http://localhost:{port}/start", allowlist=frozenset({"localhost"}))
+    finally:
+        stop()
 
 
 def test_allow_local_env_is_the_documented_escape_hatch(monkeypatch):
