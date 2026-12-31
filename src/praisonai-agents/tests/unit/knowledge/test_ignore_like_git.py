@@ -45,21 +45,83 @@ CASES = [
 ]
 
 
-# Several rules in one file; the same lists are in ignore-like-git.test.ts.
+# Several rules in one file; verified against git check-ignore below.
 LISTS = [
     ([".env", "!apps/web"], "apps/web/.env", True),
+    ([".env", "!apps/web/"], "apps/web/.env", True),
+    ([".env", "!web"], "apps/web/.env", True),
+    ([".env", "!web/"], "apps/web/.env", True),
+    (["*.log", "!apps/web/"], "apps/web/a.log", True),
+    (["*.log", "!web"], "apps/web/a.log", True),
     (["apps/web", "!apps/web"], "apps/web/a.txt", False),
+    (["apps/web/", "!apps/web"], "apps/web/a.txt", False),
+    (["apps/web", "!apps/web/"], "apps/web/a.txt", False),
+    (["apps/web/", "!apps/web/"], "apps/web/a.txt", False),
+    (["apps/web", "!web"], "apps/web/a.txt", False),
+    (["apps/web/", "!web/"], "apps/web/a.txt", False),
     (["!a.log", "*.log"], "a.log", True),
     (["*.log", "!a.log"], "a.log", False),
+    (["*.log", "!a.log", "*.log"], "a.log", True),
+    (["build/", "!build/", "build/"], "build/a.txt", True),
+    (["build/", "!build/", "build/", "!build/"], "build/a.txt", False),
+    # Parent directory excluded: files inside cannot be re-included.
+    (["src/build", "!src/build/keep.txt"], "src/build/keep.txt", True),
+    (["src/build/", "!src/build/keep.txt"], "src/build/keep.txt", True),
+    (["build", "!build/keep.txt"], "build/keep.txt", True),
+    (["src/build/*", "!src/build/keep.txt"], "src/build/keep.txt", False),
+    (["src/build/*", "!src/build/keep.txt"], "src/build/out.txt", True),
+    (["*", "!keep.txt"], "keep.txt", False),
+    (["*", "!keep.txt"], "sub/keep.txt", True),
+    (["*", "!a/b.txt"], "a/b.txt", True),
+    (["*", "!a/", "!a/b.txt"], "a/b.txt", False),
+    (["*", "!a/", "!a/b.txt"], "a/other.txt", True),
+    (["*", "!apps/", "!apps/web/"], "apps/web/a.txt", True),
+    (["/*", "!/a/"], "a/other.txt", False),
     (["*", "!*/", "!*.txt"], "src/secret.key", True),
     (["*", "!*/", "!*.txt"], "src/a.txt", False),
+    (["*", "!*/", "!keep.txt"], "sub/keep.txt", False),
+    (["*", "!*/", "!keep.txt"], "sub/other.txt", True),
     (["*", "!src/**/", "!*.txt"], "src/lib/secret.key", True),
+    (["*", "!src/**/", "!*.txt"], "src/lib/a.txt", True),
+    (["*", "!src/", "!src/**/", "!*.txt"], "src/lib/a.txt", False),
+    (["src/**", "!src/lib/keep.txt"], "src/lib/keep.txt", True),
+    (["src/**", "!src/lib/", "!src/lib/keep.txt"], "src/lib/keep.txt", False),
+    (["src/**", "!src/lib/", "!src/lib/keep.txt"], "src/lib/other.txt", True),
+    # Anchored vs unanchored negations and file-vs-folder rules.
+    (["*.txt", "!/keep.txt"], "keep.txt", False),
+    (["*.txt", "!/keep.txt"], "sub/keep.txt", True),
+    (["*", "!/a/", "!*.txt"], "x/a/b.txt", True),
+    (["build", "!build/"], "build", True),
+    (["build", "!build/"], "build/a.txt", False),
+    (["build/", "!build"], "build/a.txt", False),
+    # Escaped characters with negation.
+    (["*.txt", "!\\!keep.txt"], "!keep.txt", False),
+    (["*.txt", "!!keep.txt"], "!keep.txt", False),
+    (["*.txt", "!\\#keep.txt"], "#keep.txt", False),
+    (["*", "!a\\ "], "a ", False),
+]
+
+FOLDER_LISTS = [
+    (["*", "!*/"], "src", False),
+    (["*", "!apps/"], "apps", False),
+    (["*", "!apps/"], "apps/web", True),
+    (["*", "!apps/", "!apps/web/"], "apps/web", False),
+    (["src/build", "!src/build/keep.txt"], "src/build", True),
+    (["src/build/*", "!src/build/keep.txt"], "src/build", False),
+    (["build", "!build/"], "build", False),
 ]
 
 
 @pytest.mark.parametrize("rules, path, ignored", LISTS)
 def test_rules_in_order_match_what_git_matches(rules, path, ignored):
     assert IgnoreMatcher(rules).should_ignore(path) is ignored
+
+
+@pytest.mark.parametrize("rules, folder, ignored", FOLDER_LISTS)
+def test_folder_rules_in_order_match_what_git_matches(rules, folder, ignored):
+    matcher = IgnoreMatcher(rules)
+    assert matcher.should_ignore(folder, is_folder=True) is ignored
+    assert matcher.can_skip_folder(folder) is ignored
 
 
 @pytest.mark.parametrize("rule, path, ignored", CASES)
@@ -77,6 +139,11 @@ def test_the_table_agrees_with_git(tmp_path):
         (tmp_path / ".gitignore").write_text("".join(rule + "\n" for rule in rules), encoding="utf-8")
         found = subprocess.run(["git", "-C", str(tmp_path), "check-ignore", "-q", "--no-index", path], env=env)
         assert (found.returncode == 0) is ignored, (rules, path)
+    for rules, folder, ignored in FOLDER_LISTS:
+        (tmp_path / folder).mkdir(parents=True, exist_ok=True)
+        (tmp_path / ".gitignore").write_text("".join(rule + "\n" for rule in rules), encoding="utf-8")
+        found = subprocess.run(["git", "-C", str(tmp_path), "check-ignore", "-q", "--no-index", folder], env=env)
+        assert (found.returncode == 0) is ignored, (rules, folder)
 
 
 def test_only_a_folder_matches_a_rule_that_ends_with_a_slash():
@@ -93,7 +160,10 @@ def test_case_does_not_matter_where_file_names_ignore_it(monkeypatch):
 
 @pytest.mark.parametrize("rules, stored, read", [
     ("src/build\n", ["guide.txt", "main.txt"], False),
-    ("src/build\n!src/build/keep.txt\n", ["guide.txt", "keep.txt", "main.txt"], True),
+    ("src/build\n!src/build/keep.txt\n", ["guide.txt", "main.txt"], False),
+    ("src/build/\n!guide.txt\n", ["guide.txt", "main.txt"], False),
+    ("src/build/*\n!src/build/keep.txt\n", ["guide.txt", "keep.txt", "main.txt"], True),
+    ("*\n!*/\n!keep.txt\n", ["keep.txt"], True),
 ])
 def test_index_does_not_read_ignored_folders(tmp_path, monkeypatch, rules, stored, read):
     for name in ("guide.txt", "src/main.txt", "src/build/out.txt", "src/build/keep.txt"):
@@ -113,3 +183,31 @@ def test_index_does_not_read_ignored_folders(tmp_path, monkeypatch, rules, store
 
     assert sorted(added) == stored
     assert (str(tmp_path / "src" / "build") in listed) is read
+
+
+def test_from_directory_praisonignore_negation_follows_git(tmp_path):
+    (tmp_path / ".gitignore").write_text("src/build/\n", encoding="utf-8")
+    (tmp_path / ".praisonignore").write_text("!src/build/keep.txt\n", encoding="utf-8")
+    matcher = IgnoreMatcher.from_directory(str(tmp_path))
+    assert matcher.should_ignore("src/build/keep.txt") is True
+    assert matcher.can_skip_folder("src/build") is True
+
+    (tmp_path / ".praisonignore").write_text("!src/build/\nsrc/build/*\n!src/build/keep.txt\n", encoding="utf-8")
+    matcher = IgnoreMatcher.from_directory(str(tmp_path))
+    assert matcher.can_skip_folder("src/build") is False
+    assert matcher.should_ignore("src/build/keep.txt") is False
+    assert matcher.should_ignore("src/build/out.txt") is True
+
+
+def test_edge_paths_and_absolute_negations():
+    matcher = IgnoreMatcher(["build/*", "!build/keep.txt"])
+    assert matcher.should_ignore("") is False
+    assert matcher.should_ignore("/") is False
+    assert matcher.should_ignore("./") is False
+    assert matcher.should_ignore("build/") is False
+    assert matcher.should_ignore("/workspace/build/keep.txt") is False
+    assert matcher.should_ignore("/workspace/build/out.txt") is True
+
+    parent_excluded = IgnoreMatcher(["build", "!build/keep.txt"])
+    assert parent_excluded.should_ignore("build/") is True
+    assert parent_excluded.should_ignore("/workspace/build/keep.txt") is True
