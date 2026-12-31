@@ -19,7 +19,9 @@ import pytest
 
 from praisonai_code.cli.features import os_sandbox, shell_exec
 
-MXC_WORKS = os_sandbox.describe_backend() == "mxc" and os_sandbox.probe_enforcement()[0]
+# A broken MXC must fail the tests below, so only a missing one or an old Windows skips them.
+MXC_WORKS = (os_sandbox.describe_backend() == "mxc"
+             and "MXC needs Windows 11" not in os_sandbox.probe_enforcement()[2])
 os_sandbox.reset_probe_cache()
 
 
@@ -98,6 +100,16 @@ def test_windows_that_cannot_enforce_every_rule_refuses(windows, monkeypatch, ou
     result = shell_exec.execute_command("echo hi")
     assert result["exit_code"] == 126
     assert said in result["error"]
+
+
+def test_a_probe_that_fails_is_not_trusted(windows, monkeypatch):
+    def run(argv, check=False, **kw):
+        if check:
+            raise subprocess.CalledProcessError(1, argv)
+        return SimpleNamespace(stdout='{"tier": "base-container"}')
+
+    monkeypatch.setattr(os_sandbox.subprocess, "run", run)
+    assert "failed" in shell_exec.execute_command("echo hi")["error"]
 
 
 def test_the_launcher_comes_from_an_absolute_mxc_bin_dir_only(windows, box, monkeypatch):
@@ -318,7 +330,8 @@ def test_files_outside_the_workspace_stay_unchanged(box):
     kept = box / "outside/kept.txt"
     kept.write_text("before")
     for command in (f'echo x> "{kept}"', f'del "{kept}"', f'echo x> "{box / "outside/new.txt"}"'):
-        shell_exec.execute_command(command)
+        result = shell_exec.execute_command(f"echo started& {command}")
+        assert "started" in result["stdout"], result
     assert [p.name for p in (box / "outside").iterdir()] == ["kept.txt"]
     assert kept.read_text() == "before"
     assert "before" in shell_exec.execute_command(f'type "{kept}"')["stdout"]
@@ -350,7 +363,7 @@ def test_network_off_means_off(box, network):
         server.shutdown()
         server.server_close()
     assert result["sandbox"] == "mxc"
-    assert result["success"] is network
+    assert result["exit_code"] in ((0,) if network else (7, 28))  # curl ran but could not connect
 
 
 @real

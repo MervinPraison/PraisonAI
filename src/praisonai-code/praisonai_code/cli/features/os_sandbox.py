@@ -244,7 +244,7 @@ def _mxc_problem() -> Optional[str]:
         from praisonaiagents.tools.shell_tools import build_subprocess_env
 
         out = subprocess.run([exe, "--probe"], capture_output=True, timeout=20, text=True,
-                             env=build_subprocess_env()).stdout
+                             check=True, env=build_subprocess_env()).stdout
         tier = json.loads(out)["tier"]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         return f"wxc-exec --probe failed: {exc!r}"
