@@ -1395,6 +1395,25 @@ def vulnerabilities(t: PythonTarget, tools_py: Path) -> None:
 # ---------------------------------------------------------------- containers
 
 DOCKER_BASE = "python:3.12-slim"
+DOCKER_PROXY_VARS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy", "ftp_proxy",
+)
+
+
+def _docker_proxy_build_args(env: dict[str, str] | None = None) -> list[str]:
+    """Forward set host proxy variables to ``docker build`` by name only.
+
+    Docker/BuildKit resolves bare ``--build-arg NAME`` from the client environment
+    and treats these predefined proxy args specially (excluded from image history
+    and final container ENV), so credentials never enter argv or image layers.
+    """
+    src = os.environ if env is None else env
+    args: list[str] = []
+    for name in DOCKER_PROXY_VARS:
+        if (src.get(name) or "").strip():
+            args.extend(["--build-arg", name])
+    return args
 
 
 def _image_sizes(tag: str) -> tuple[int, int]:
@@ -1446,7 +1465,7 @@ def container_metrics(t: PythonTarget, work: Path, base: tuple[int, int]) -> Non
         f" && rm -rf /src\n")
     tag = f"praison-bench/{t.id.lower()}:latest"
     try:
-        run(["docker", "build", "-q", "-t", tag, ctx], timeout=3600)
+        run(["docker", "build", "-q", *_docker_proxy_build_args(), "-t", tag, ctx], timeout=3600)
         local, comp = _image_sizes(tag)
         t.m("m17_container_image_bytes", local - base[0], unit="bytes over base image",
             compressed_over_base=comp - base[1], image_local_bytes=local, image_compressed_bytes=comp,
