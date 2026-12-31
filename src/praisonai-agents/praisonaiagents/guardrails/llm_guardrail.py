@@ -8,7 +8,7 @@ using natural language descriptions, similar to CrewAI's implementation.
 import inspect
 
 from praisonaiagents._logging import get_logger
-from typing import Any, Tuple, Union, Optional, Dict
+from typing import Any, Callable, Tuple, Union, Optional, Dict
 from pydantic import BaseModel
 from ..output.models import TaskOutput
 from .protocols import GuardrailProtocol
@@ -80,6 +80,16 @@ class LLMGuardrail:
         with adopt(self.llm):
             return self.llm.get_response(*prompt, **options)
 
+    def _other_method(self) -> Optional[Callable[[str], Any]]:
+        """How to ask a model object that has no ``get_response``, else ``None``."""
+        for name in ('complete', 'invoke'):
+            if hasattr(self.llm, name):
+                return getattr(self.llm, name)
+        if callable(self.llm):
+            return self.llm
+        chat = getattr(self.llm, 'chat', None)  # Agent's LLM interface
+        return chat and (lambda prompt: chat(prompt, temperature=0.1))
+
     def _quiet_options(self) -> Dict[str, bool]:
         """Display options that turn off console output, limited to the ones
         ``self.llm.get_response`` accepts.
@@ -143,11 +153,8 @@ Please evaluate if this output meets the criteria. Respond with:
 
 Your response:"""
 
-            # Get LLM response
-            if hasattr(self.llm, 'chat'):
-                # For Agent's LLM interface
-                response = self.llm.chat(validation_prompt, temperature=0.1)
-            elif hasattr(self.llm, 'get_response'):
+            # Get LLM response, asking the same method as _llm_validate()
+            if hasattr(self.llm, 'get_response'):
                 # For custom LLM instances. The verdict is internal: keep it off
                 # the console, as _llm_validate does.
                 response = self._ask(
@@ -155,9 +162,8 @@ Your response:"""
                     temperature=0.1,
                     **self._quiet_options(),
                 )
-            elif callable(self.llm):
-                # For simple callable LLMs
-                response = self.llm(validation_prompt)
+            elif self._other_method():
+                response = self._other_method()(validation_prompt)
             else:
                 # Fail-closed: an unusable LLM cannot validate, so block.
                 self.logger.error(
@@ -291,14 +297,8 @@ Your response:"""
                     markdown=False,
                     stream=False,
                 )
-            elif hasattr(self.llm, 'complete'):
-                response = self.llm.complete(prompt)
-            elif hasattr(self.llm, 'invoke'):
-                response = self.llm.invoke(prompt)
-            elif hasattr(self.llm, '__call__'):
-                response = self.llm(prompt)
-            elif hasattr(self.llm, 'chat'):
-                response = self.llm.chat(prompt, temperature=0.1)
+            elif self._other_method():
+                response = self._other_method()(prompt)
             else:
                 return False, "Invalid LLM instance"
             

@@ -41,3 +41,36 @@ def test_reranking_drops_copies_before_the_cut():
 def test_an_option_the_model_function_does_not_take_is_left_out():
     rag = RAG(knowledge=_Copies(), llm=lambda prompt: "fine")
     assert rag.query("q", temperature=0.1).answer == "fine"
+
+
+def test_both_guardrail_checks_ask_the_same_method():
+    from praisonaiagents.guardrails.llm_guardrail import LLMGuardrail
+
+    class Model:
+        asked = []
+
+        def chat(self, prompt, **options):
+            self.asked.append("chat")
+            return "PASS"
+
+        def __call__(self, prompt):
+            self.asked.append("call")
+            return "FAIL: no"
+
+    guardrail = LLMGuardrail(description="d", llm=Model())
+    assert guardrail("text")[0] is False
+    assert guardrail.validate_output("text")[0] is False
+    assert Model.asked == ["call", "call"]
+
+
+def test_the_flow_display_marks_a_failed_tool():
+    from praisonaiagents.flow_display import FlowDisplay
+    from praisonaiagents.main import display_tool_call
+
+    display = FlowDisplay()
+    display.start()
+    try:
+        display_tool_call("called function 'ls'", tool_name="ls", success=False, agent_name="a")
+    finally:
+        display.tracking = False
+    assert display.agent_tools["a"] == ["ls (failed)"]
