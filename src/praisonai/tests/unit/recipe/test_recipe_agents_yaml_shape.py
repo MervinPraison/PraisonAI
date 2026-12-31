@@ -183,7 +183,7 @@ def test_the_tool_policy_reads_names_with_their_variables(folder, chats, agents,
 
 @pytest.mark.parametrize("agent, setting", [
     ("{cli_backend: claude-code}", "cli_backend"),
-    ("{tasks: {t: {description: d, output_file: out.md}}}", "output_file"),
+    ("{runtime: custom}", "runtime"),
 ])
 def test_a_setting_that_is_not_used_is_warned_about(caplog, agent, setting):
     _as_agents_and_tasks(yaml.safe_load("agents: {a: %s}" % agent), {})

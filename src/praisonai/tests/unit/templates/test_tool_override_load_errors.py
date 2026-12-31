@@ -80,7 +80,10 @@ def test_cli_warns_for_broken_overrides_and_runs_with_valid_tools(tmp_path, capl
         monkeypatch.setattr(AgentTeam, "start", lambda team: loaded_tools.extend(team.agents[0].tools))
     else:
         config = {"steps": [{"name": "brew", "agent": agent}]}
-        monkeypatch.setattr(AgentFlow, "run", lambda flow: loaded_tools.extend(flow.steps[0]["agent"]["tools"]))
+        monkeypatch.setattr(
+            AgentFlow, "start",
+            lambda flow, *a, **k: loaded_tools.extend(flow.steps[0].agent.tools),
+        )
     (template / "TEMPLATE.yaml").write_text(yaml.safe_dump({"name": "tea", "workflow": config}))
     monkeypatch.setattr(sys, "argv", [
         "praisonai", "templates", "run", str(template), "--offline",

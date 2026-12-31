@@ -321,13 +321,14 @@ class TemplateLoader:
             # Inline workflow definition
             config = template.workflow_file
         elif isinstance(template.workflow_file, str):
-            # File reference
-            workflow_file = template.path / template.workflow_file
+            from praisonaiagents.tools.path_safety import resolve_inside
+            # File reference (must stay inside the template directory)
+            workflow_file = Path(resolve_inside(str(template.path), template.workflow_file))
             # Without a workflow.yaml the agents file is run. A workflow file that
             # the template names itself has to be there.
             if (not workflow_file.exists() and "workflow" not in template.raw
                     and isinstance(template.agents_file, str)):
-                agents_file = template.path / template.agents_file
+                agents_file = Path(resolve_inside(str(template.path), template.agents_file))
                 if agents_file.is_file():
                     workflow_file = agents_file
             
@@ -362,8 +363,9 @@ class TemplateLoader:
             Agents configuration dict
         """
         import yaml
+        from praisonaiagents.tools.path_safety import resolve_inside
         
-        agents_file = template.path / template.agents_file
+        agents_file = Path(resolve_inside(str(template.path), template.agents_file))
         
         if not agents_file.exists():
             # Try workflow file for inline agents
@@ -568,8 +570,8 @@ def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
     for i, (key, details) in enumerate(entries):
         name = details.get("name") or key or f"agent_{i}"
         role = details.get("role") or str(name).replace("_", " ").title()
-        # A template run gives an agent no ``instructions``, so they go with
-        # the backstory.
+        # Keep backstory combined with instructions for callers that inspect
+        # backstory, while preserving ``instructions`` via ``**details``.
         story, text = details.get("backstory"), details.get("instructions")
         backstory = "\n\n".join(str(t) for t in (story, text) if t) or f"You are a {role}"
         agent = {
@@ -589,7 +591,6 @@ def _as_agents_and_tasks(config: Any, variables: Dict[str, Any]) -> Any:
             nested = [{"name": f"{name}_task", "description": topic or text or backstory,
                        "expected_output": "Complete the assigned task successfully."}]
         for task in nested:
-            _warn_unused("Task", task.get("name"), task, ("output_file",))
             tasks.append({**task, "agent": name})
     # As in ``praisonai run``, the tasks of the file's own list come after them.
     tasks = [
