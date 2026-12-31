@@ -5399,7 +5399,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                 raise
                             except Exception as error:
                                 logger.warning(f"Tool '{name}' failed: {error}")
-                                return {"error": str(error)}
+                                return {"error": str(error) or type(error).__name__}
 
                         if getattr(execute_tool_fn, "_accepts_durable_iteration", False):
                             dispatch_tool._accepts_durable_iteration = True
@@ -6891,7 +6891,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 raise  # ends the turn, as in the other tool loops
                             except Exception as tool_error:  # noqa: BLE001
                                 logger.warning(f"Tool '{function_name}' failed: {tool_error}")
-                                return {"error": str(tool_error)}
+                                return {"error": str(tool_error) or type(tool_error).__name__}
 
                         tool_timeout_ms = getattr(self, "tool_timeout_ms", None)
                         _fallback_deferred_media: List[Dict[str, Any]] = []
@@ -7062,7 +7062,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             except Exception as error:
                 # As in get_response(): the model hears of the failure, the turn goes on.
                 logger.warning(f"Tool '{fn}' failed: {error}")
-                return {"error": str(error)}
+                return {"error": str(error) or type(error).__name__}
             # Judged as each tool ends: a parallel sibling may outlast the turn.
             return self._unwrap_deferred_result(skipped_ids, result, fn, tc_id, args)
 

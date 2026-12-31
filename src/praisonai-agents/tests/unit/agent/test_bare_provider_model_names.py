@@ -135,3 +135,15 @@ def test_base_url_gets_the_environment_model_bare_without_litellm(monkeypatch):
     monkeypatch.setattr(Agent, "_get_default_model", classmethod(lambda cls: "claude-sonnet-4-5"))
     agent = Agent(instructions="x", base_url="http://127.0.0.1:9/v1", api_key="k")
     assert (agent.llm, agent._using_custom_llm) == ("claude-sonnet-4-5", False)
+
+
+@pytest.mark.parametrize("bare, full", BARE)
+def test_model_settings_without_an_endpoint_get_the_provider(bare, full):
+    agent = Agent(instructions="x", llm={"model": bare, "temperature": 0.2}, api_key="k")
+    assert agent.llm == full
+
+
+def test_model_settings_with_their_own_endpoint_keep_the_name():
+    agent = Agent(instructions="x", llm={"model": "claude-sonnet-4-5", "base_url": "http://127.0.0.1:9/v1"},
+                  api_key="k")
+    assert agent.llm == "claude-sonnet-4-5"

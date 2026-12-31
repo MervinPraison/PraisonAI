@@ -1155,6 +1155,10 @@ def resolve_agent_llm_init_params(
                             'auth': auth, **options}
     if isinstance(llm, dict) and "model" in llm:
         config = llm.copy()
+        # Settings that name no endpoint or sign-in of their own go to the model's provider.
+        if not (auth or any(config.get(key) for key in ('auth', 'base_url', 'api_base', 'provider'))):
+            from ..llm.model_providers import own_provider_model_name
+            config['model'] = own_provider_model_name(config['model'])
         if api_key and 'api_key' not in config:
             config['api_key'] = api_key
         if auth and 'auth' not in config:
