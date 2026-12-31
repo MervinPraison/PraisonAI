@@ -131,6 +131,9 @@ def is_gone():
             return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
         except ProcessLookupError:
             return True
+        except FileNotFoundError:
+            # Collected between the signal and the read. Without /proc, this says nothing.
+            return os.path.isdir("/proc/self")
         except OSError:
             return False
 
