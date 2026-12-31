@@ -12119,7 +12119,11 @@ class WebSocketGateway:
                 from praisonaiagents.tools.retry import retry_policy_from_yaml
 
                 try:
-                    tool_config = {"retry_policy": retry_policy_from_yaml(retry)}
+                    tool_config = {
+                        "retry_policy": retry_policy_from_yaml(
+                            retry, self._agent_max_retry_limit(agent_def)
+                        )
+                    }
                 except ValueError as exc:
                     raise ValueError(f"agents.{agent_id}: {exc}") from exc
 
@@ -15157,6 +15161,23 @@ class WebSocketGateway:
             error=error,
         )
 
+    @staticmethod
+    def _agent_max_retry_limit(agent_def: Mapping[str, Any]) -> Any:
+        """Extract ``max_retry_limit`` from an agent YAML block (flat or ``execution``)."""
+        limit = agent_def.get("max_retry_limit")
+        if limit is None:
+            execution = agent_def.get("execution")
+            if isinstance(execution, Mapping):
+                limit = execution.get("max_retry_limit")
+            elif execution is not None:
+                from praisonaiagents.config.feature_configs import ExecutionConfig
+                from praisonaiagents.config.param_resolver import resolve_execution
+
+                limit = getattr(resolve_execution(execution, ExecutionConfig), "max_retry_limit", None)
+        if isinstance(limit, bool):
+            raise ValueError(f"Invalid max_retry_limit {limit!r}: expected an integer")
+        return limit
+
     async def _reload_config_locked(self, config_path: str) -> None:
         """Perform the actual hot-reload. Callers must hold ``_reload_lock``."""
         logger.info(f"Hot-reloading gateway config from {config_path}...")
@@ -15181,7 +15202,9 @@ class WebSocketGateway:
                     from praisonaiagents.tools.retry import retry_policy_from_yaml
 
                     try:
-                        retry_policy_from_yaml(agent_def["tool_retry_policy"])
+                        retry_policy_from_yaml(
+                            agent_def["tool_retry_policy"], self._agent_max_retry_limit(agent_def)
+                        )
                     except ValueError as e:
                         raise ValueError(f"agents.{agent_id}: {e}") from e
         except (FileNotFoundError, ValueError) as e:

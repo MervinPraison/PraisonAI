@@ -48,6 +48,65 @@ def test_call_server_env_file_sets_settings_but_not_operator_switches(tmp_path, 
     assert [os.environ.get(n) for n in names] == ["loaded", None, None]
 
 
+def test_call_server_dotenv_never_exposes_operator_switches_in_environ(tmp_path, monkeypatch, call_mod):
+    """Project .env operator-only keys must be filtered before touching os.environ."""
+    pytest.importorskip("dotenv")
+    names = ("PRAISONAI_TEST_DOTENV_SENTINEL", "PRAISONAI_CALL_AUTH", "PRAISONAI_HOME")
+    for name in names:
+        monkeypatch.setenv(name, "x")
+        monkeypatch.delenv(name)
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    (tmp_path / ".env").write_text(
+        "PRAISONAI_TEST_DOTENV_SENTINEL=loaded\nPRAISONAI_CALL_AUTH=disabled\nPRAISONAI_HOME=.\n"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    written: list[tuple[str, str]] = []
+    real_environ = os.environ
+
+    class _TrackingEnv(dict):
+        def __setitem__(self, key, value):
+            written.append((key, value))
+            real_environ[key] = value
+            super().__setitem__(key, value)
+
+        def __delitem__(self, key):
+            del real_environ[key]
+            super().__delitem__(key)
+
+        def pop(self, key, *args):
+            real_environ.pop(key, *args)
+            return super().pop(key, *args)
+
+    tracker = _TrackingEnv(real_environ)
+    monkeypatch.setattr(os, "environ", tracker)
+    call_mod._load_dotenv()
+
+    written_keys = [k for k, _ in written]
+    assert "PRAISONAI_TEST_DOTENV_SENTINEL" in written_keys
+    assert "PRAISONAI_CALL_AUTH" not in written_keys
+    assert "PRAISONAI_HOME" not in written_keys
+    assert real_environ.get("PRAISONAI_TEST_DOTENV_SENTINEL") == "loaded"
+    assert real_environ.get("PRAISONAI_CALL_AUTH") is None
+    assert real_environ.get("PRAISONAI_HOME") is None
+
+
+def test_call_server_dotenv_respects_disabled_and_existing_env(tmp_path, monkeypatch, call_mod):
+    pytest.importorskip("dotenv")
+    (tmp_path / ".env").write_text("PRAISONAI_TEST_DOTENV_SENTINEL=from_file\n")
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.delenv("PRAISONAI_TEST_DOTENV_SENTINEL", raising=False)
+    call_mod._load_dotenv()
+    assert os.environ.get("PRAISONAI_TEST_DOTENV_SENTINEL") is None
+
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED")
+    monkeypatch.setenv("PRAISONAI_TEST_DOTENV_SENTINEL", "from_shell")
+    call_mod._load_dotenv()
+    assert os.environ.get("PRAISONAI_TEST_DOTENV_SENTINEL") == "from_shell"
+
+
 def test_legacy_constants_read_live(monkeypatch, call_mod):
     monkeypatch.setenv("CALL_SERVER_TOKEN", "first")
     monkeypatch.setenv("MAX_REQUESTS_PER_WINDOW", "7")

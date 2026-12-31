@@ -130,3 +130,21 @@ def test_a_policy_object_of_a_caller_still_replaces_the_yaml_policy():
     generator._merge_cli_config(config, {"tool_retry_policy": RetryPolicy(max_attempts=2)})
     policy = config["roles"]["r"]["tool_retry_policy"]
     assert (policy["max_attempts"], policy["delay"]) == (2, 1.0)
+
+
+@pytest.mark.parametrize("details,attempts", [
+    ({"max_retry_limit": 5}, 6),
+    ({"execution": {"max_retry_limit": 0}}, 1),
+    ({"execution": "fast"}, 2),
+    ({}, 3),
+])
+def test_recipe_agent_tool_retry_policy_honors_max_retry_limit(details, attempts):
+    from praisonai.recipe.core import _build_agent_from_config
+
+    agent, _ = _build_agent_from_config(
+        {"name": "r", "model": "gpt-4o-mini", "tool_retry_policy": {"delay": 0.5}, **details},
+        tool_registry=None,
+        output_mode="silent",
+        workflow_config={},
+    )
+    assert agent._tool_retry_policy.max_attempts == attempts

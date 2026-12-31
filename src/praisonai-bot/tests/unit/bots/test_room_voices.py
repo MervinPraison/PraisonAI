@@ -660,3 +660,44 @@ def test_a_bad_tool_retry_policy_rejects_the_reload_and_keeps_the_agents(tmp_pat
 
     assert gateway.get_agent("a") is not None
     assert "tool_retry_policy" in gateway._reload_status.error
+
+
+@pytest.mark.parametrize("extra,expected_attempts", [
+    ({"max_retry_limit": 5}, 6),
+    ({"execution": {"max_retry_limit": 0}}, 1),
+    ({"execution": "fast"}, 2),
+    ({}, 3),
+])
+def test_gateway_agent_tool_retry_policy_honors_max_retry_limit(extra, expected_attempts):
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._create_agents_from_config({
+        "a": {"model": "gpt-4o-mini", "tool_retry_policy": {"delay": 0.5}, **extra},
+    })
+    assert gateway.get_agent("a")._tool_retry_policy.max_attempts == expected_attempts
+
+
+def test_reload_validates_tool_retry_policy_with_max_retry_limit(tmp_path):
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    gateway = WebSocketGateway()
+    gateway._create_agents_from_config({"a": {"model": "gpt-4o-mini"}})
+    path = tmp_path / "gateway.yaml"
+    path.write_text(
+        "agents:\n"
+        "  a:\n"
+        "    model: gpt-4o-mini\n"
+        "    max_retry_limit: -1\n"
+        "    tool_retry_policy:\n"
+        "      delay: 0.5\n"
+        "channels:\n"
+        "  telegram:\n"
+        "    token: t\n"
+    )
+
+    asyncio.run(gateway._reload_config_locked(str(path)))
+
+    assert gateway.get_agent("a") is not None
+    assert "tool_retry_policy" in gateway._reload_status.error
+    assert "max_attempts" in gateway._reload_status.error

@@ -69,6 +69,36 @@ async def _model(self, **kwargs):
     })
 
 
+async def _responses_model(self, **kwargs):
+    """Responses API counterpart to ``_model``: asks for one tool call, then answers."""
+    from openai.types.responses import Response
+
+    has_tool_result = any(
+        isinstance(item, dict) and item.get("type") == "function_call_output"
+        for item in kwargs.get("input", ())
+    )
+    if has_tool_result:
+        output = [{
+            "type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+            "content": [{"type": "output_text", "text": "It is 4.", "annotations": []}],
+        }]
+    else:
+        output = [{
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "status": "completed", "name": "add", "arguments": '{"a": 2, "b": 2}',
+        }]
+    return Response.model_validate({
+        "id": "resp_1", "object": "response", "created_at": 1, "status": "completed",
+        "model": "gpt-4o-mini", "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+        "output": output,
+        "usage": {
+            "input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
+    })
+
+
 def _ask(query):
     def add(a: int, b: int) -> int:
         """Add two numbers."""
@@ -79,9 +109,15 @@ def _ask(query):
 
 @pytest.mark.parametrize("on_the_loop", [False, True])
 def test_a_run_is_reported_from_start_to_answer(bus, monkeypatch, on_the_loop):
-    openai = pytest.importorskip("openai")
+    pytest.importorskip("openai")
+    from openai.resources.chat import AsyncCompletions
+    from openai.resources.responses import AsyncResponses
+
     monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy")
-    monkeypatch.setattr(openai.resources.chat.AsyncCompletions, "create", _model)
+    for var in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_MODEL_NAME", "MODEL_NAME"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(AsyncCompletions, "create", _model)
+    monkeypatch.setattr(AsyncResponses, "create", _responses_model)
 
     async def work(query):
         # An agent that holds the loop of the client must not wait for that loop.

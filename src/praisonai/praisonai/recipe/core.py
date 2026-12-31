@@ -1585,11 +1585,18 @@ def _build_agent_from_config(
     tool_config = dict(agent_cfg["tool_config"]) if isinstance(agent_cfg.get("tool_config"), dict) else agent_cfg.get("tool_config")
     retry = agent_cfg.get("tool_retry_policy")
     if retry is not None:
+        from praisonaiagents.config.feature_configs import ExecutionConfig
+        from praisonaiagents.config.param_resolver import resolve_execution
         from praisonaiagents.tools.retry import retry_policy_from_yaml
+        execution = agent_kwargs.get("execution")
+        if execution is not None:
+            execution = resolve_execution(execution, ExecutionConfig)
         if tool_config is None:
             tool_config = {}
         if isinstance(tool_config, dict):
-            tool_config["retry_policy"] = retry_policy_from_yaml(retry)
+            tool_config["retry_policy"] = retry_policy_from_yaml(
+                retry, getattr(execution, "max_retry_limit", None)
+            )
     tool_timeout = agent_cfg.get("tool_timeout")
     if isinstance(tool_timeout, (int, float)) and not isinstance(tool_timeout, bool) and tool_timeout > 0:
         if tool_config is None:

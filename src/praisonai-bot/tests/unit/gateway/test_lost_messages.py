@@ -308,3 +308,69 @@ def test_a_parked_notice_to_an_unthreaded_chat_is_found(tmp_path):
         platform="telegram", channel_id="42", reply_text="n", thread_id=None, reply_to="17"))
 
     assert dlq._has_parked("telegram", "42", "n", "", "17")
+
+
+def test_tokenless_bots_on_same_platform_do_not_steal_lost_messages():
+    class TokenlessBot:
+        platform = "signal"
+
+        def __init__(self, channel_name, metadata=None):
+            self._session = build_session_manager(
+                BotConfig(token="", metadata=metadata or {}), "signal"
+            )
+            WebSocketGateway._stamp_channel_account(self, channel_name)
+            self.sent = []
+
+        async def send_message(self, channel_id, content, reply_to=None, thread_id=None):
+            self.sent.append((channel_id, content, reply_to, thread_id))
+
+    sales = TokenlessBot("signal/sales")
+    support = TokenlessBot("signal/support")
+    default_bot = TokenlessBot("signal")
+
+    # Lost entry recorded by the sales bot.
+    entry = sales._session._journal_entry("u1", "chat-sales", "default", "m-sales")
+    key = sales._session._ingress_journal.receive(**entry, payload={"user_id": "u1", "thread_id": ""})
+    sales._session._ingress_journal._claim_entry(key)
+    previous = f"{_ingress.socket.gethostname()}|{os.getpid()}|earlier"
+    with sqlite3.connect(sales._session._ingress_journal.path) as db:
+        db.execute("UPDATE ingress_journal SET owner = ? WHERE message_id = ?", (previous, "m-sales"))
+
+    # Sibling tokenless bot and default bot must NOT steal sales's lost entry.
+    assert start_gateway_with(support) == 0
+    assert start_gateway_with(default_bot) == 0
+
+    # A restarted sales bot (fresh instance, same channel name) recovers its own entry once.
+    sales_restarted = TokenlessBot("signal/sales")
+    assert start_gateway_with(sales_restarted) == 1
+    assert sales_restarted.sent[0][0] == "chat-sales"
+    assert start_gateway_with(TokenlessBot("signal/sales")) == 0
+
+    # Backward compatibility: a legacy unscoped single-bot entry ("default") is
+    # claimed only by the unscoped default bot, not by named sibling bots.
+    legacy_key = default_bot._session._ingress_journal.receive(
+        "signal", "default", "chat-default", "m-legacy", {"user_id": "u2", "thread_id": ""}
+    )
+    default_bot._session._ingress_journal._claim_entry(legacy_key)
+    with sqlite3.connect(default_bot._session._ingress_journal.path) as db:
+        db.execute("UPDATE ingress_journal SET owner = ? WHERE message_id = ?", (previous, "m-legacy"))
+
+    assert start_gateway_with(sales_restarted) == 0
+    assert start_gateway_with(support) == 0
+    assert start_gateway_with(default_bot) == 1
+    assert default_bot.sent[0][0] == "chat-default"
+
+
+def test_tokenless_bots_scoped_by_config_metadata_are_isolated():
+    a = build_session_manager(BotConfig(token="", metadata={"account": "alpha"}), "webhook")
+    b = build_session_manager(BotConfig(token="", metadata={"account": "beta"}), "webhook")
+
+    entry = a._journal_entry("u1", "c1", "default", "m-alpha")
+    key = a._ingress_journal.receive(**entry, payload={"user_id": "u1", "thread_id": ""})
+    a._ingress_journal._claim_entry(key)
+    previous = f"{_ingress.socket.gethostname()}|{os.getpid()}|earlier"
+    with sqlite3.connect(a._ingress_journal.path) as db:
+        db.execute("UPDATE ingress_journal SET owner = ? WHERE message_id = ?", (previous, "m-alpha"))
+
+    assert b.lost_messages() == {}
+    assert len(a.lost_messages()) == 1

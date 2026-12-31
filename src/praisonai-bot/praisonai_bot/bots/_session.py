@@ -3712,13 +3712,26 @@ class BotSessionManager:
             )
         return evicted
 
+    def _effective_bot_key(self) -> str:
+        """Return a stable per-bot key for isolating entries in a shared platform store."""
+        if self._bot_key:
+            return self._bot_key
+        account = str(self._account or "").strip()
+        if account and account.lower() not in ("default", (self._platform or "").strip().lower()):
+            return hashlib.sha256(f"account:{account}".encode()).hexdigest()[:12]
+        return ""
+
     def _journal_entry(
         self, user_id: str, chat_id: str, account: str, message_id: str
     ) -> Dict[str, str]:
         """What the ingress journal knows a message by."""
+        effective_account = (
+            account if account and account != "default" else (self._account or "default")
+        )
+        bot_key = self._effective_bot_key()
         return {
             "platform": self._platform or "unknown",
-            "account": ":".join(filter(None, (account or "default", self._bot_key))),
+            "account": ":".join(filter(None, (effective_account, bot_key))),
             "channel_id": chat_id or user_id,
             "message_id": message_id,
         }
@@ -3837,10 +3850,15 @@ class BotSessionManager:
         entries, oldest first.
         """
         found: Dict[Tuple[str, str, str], List[Any]] = {}
+        bot_key = self._effective_bot_key()
         for entry in self._ingress_journal.lost() if self._ingress_journal else []:
-            # "name:key" for a bot with a token; a bot without one takes no other bot's entries.
-            mine = (entry.account.endswith(f":{self._bot_key}") if self._bot_key
-                    else ":" not in entry.account)
+            # "name:key" for an identified bot (token or stable account/config scope);
+            # an unscoped single tokenless bot only claims legacy unscoped "default" entries.
+            mine = (
+                entry.account.endswith(f":{bot_key}")
+                if bot_key
+                else entry.account == "default"
+            )
             if entry.platform != self._platform or not mine:
                 continue
             data = json.loads(entry.payload)
@@ -4080,7 +4098,7 @@ class BotSessionManager:
 
     def _remote_stop_scope(self, user_id: str) -> str:
         # Not the session key: the replica that gets /stop does not know the run's route.
-        return f"{self._platform}:{self._bot_key}:{user_id}"
+        return f"{self._platform}:{self._effective_bot_key()}:{user_id}"
 
     def _start_remote_stop_task(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -4508,6 +4526,37 @@ def _build_durable_components(config, platform: str):
         return None, None
 
 
+def _derive_bot_key(config: Any, platform: str = "") -> str:
+    """Derive a stable per-bot key for isolating entries in a shared platform store.
+
+    Bots with a token hash the token (preserving existing journal/stop keys).
+    Tokenless bots fall back to any stable non-default identity on ``config``.
+    Returns ``""`` for an unscoped single tokenless bot so legacy single-bot stores
+    remain backward compatible.
+    """
+    if token := str(getattr(config, "token", "") or ""):
+        return hashlib.sha256(token.encode()).hexdigest()[:12]
+    metadata = getattr(config, "metadata", None)
+    meta = metadata if isinstance(metadata, dict) else {}
+    platform_l = (platform or "").strip().lower()
+    for field in ("account", "channel_name", "name", "bot_name"):
+        raw = getattr(config, field, None) or meta.get(field)
+        val = str(raw or "").strip()
+        if val and val.lower() not in ("default", platform_l):
+            tag = "account" if field in ("account", "channel_name") else field
+            return hashlib.sha256(f"{tag}:{val}".encode()).hexdigest()[:12]
+    for field in ("email_address", "phone_number", "creds_dir", "webhook_url"):
+        raw = getattr(config, field, None) or meta.get(field)
+        val = str(raw or "").strip()
+        if val:
+            return hashlib.sha256(f"{field}:{val}".encode()).hexdigest()[:12]
+    raw_path = getattr(config, "webhook_path", None) or meta.get("webhook_path")
+    path_val = str(raw_path or "").strip()
+    if path_val and path_val != "/webhook":
+        return hashlib.sha256(f"webhook_path:{path_val}".encode()).hexdigest()[:12]
+    return ""
+
+
 def build_session_manager(
     config, platform: str, *, run_control=None, relayed: bool = False, opened: bool = False,
     everyone: Optional[bool] = None,
@@ -4636,8 +4685,8 @@ def build_session_manager(
         timestamps=timestamps,
         timestamp_template=timestamp_template,
     )
-    if token := str(getattr(config, "token", "") or ""):
-        manager._bot_key = hashlib.sha256(token.encode()).hexdigest()[:12]
+    if bot_key := _derive_bot_key(config, platform):
+        manager._bot_key = bot_key
     busy_mode = getattr(config, "busy_mode", "queue")
     if busy_mode == "interrupt":
         manager._busy_mode = busy_mode
