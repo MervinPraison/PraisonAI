@@ -83,7 +83,7 @@ def test_wrapping_with_hostile_source_stays_idempotent():
     assert wrap_inter_agent(once, source="other") == once
 
 
-@pytest.mark.parametrize("max_chars", [0, -1, -100])
+@pytest.mark.parametrize("max_chars", [0, -1, -100, None])
 def test_nonpositive_max_chars_disables_the_cap(max_chars):
     # 0 is documented as disabling the cap; a negative value used to slice
     # from the end of the content instead of behaving the same way.

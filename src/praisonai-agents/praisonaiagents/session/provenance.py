@@ -94,7 +94,7 @@ def wrap_inter_agent(
     if content.startswith(INTER_AGENT_ENVELOPE_MARKER):
         return content
 
-    if max_chars > 0 and len(content) > max_chars:
+    if max_chars and max_chars > 0 and len(content) > max_chars:
         if max_chars <= 1:
             content = content[:max_chars]
         else:
