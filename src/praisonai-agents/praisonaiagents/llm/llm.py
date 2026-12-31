@@ -6789,6 +6789,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     fallback_iterations = 0
                     tool_call_count = 0
                     last_tool_call_fingerprint = None
+                    last_prose = None
                     stall_reason = None
                     tool_results = []
                     while fallback_iterations < max_iterations:
@@ -6797,7 +6798,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if _stream_is_cancelled():
                                 yield f"Task interrupted: {_stream_cancel_reason()}"
                                 return
-                            inject_steering(messages, steering_drain)
+                            if inject_steering(messages, steering_drain):
+                                last_tool_call_fingerprint = last_prose = None  # the user asked for more
                             self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
                             self._notify_llm_start(agent_name)
                         messages = self._manage_context_in_loop(messages)
@@ -6834,6 +6836,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 from .adapters import _text_without_tool_calls
                                 prose = _text_without_tool_calls(content)
 
+                        # An empty first reply is asked again, as get_response()
+                        # does.
+                        if execute_tool_fn and fallback_iterations == 1 and not (content or "").strip():
+                            _force = self._force_tool_usage_message(
+                                content, tool_calls, formatted_tools, 0)
+                            if _force is not None:
+                                messages.append({"role": "user", "content": _force})
+                                continue
+
                         if not tool_calls or not execute_tool_fn:
                             # Nothing to dispatch: emit whatever prose we have.
                             if content:
@@ -6848,11 +6859,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             break
 
                         # A provider that re-emits the identical tool call with
-                        # no prose is not making progress: those results are
-                        # already in `messages`, so running the tool again
-                        # cannot add information. Stop before dispatching.
+                        # no prose, or with the same words, is not making
+                        # progress: those results are already in `messages`, so
+                        # running the tool again cannot add information. Stop
+                        # before dispatching.
                         fingerprint = self._tool_call_fingerprint(tool_calls, is_ollama)
-                        if (not prose and tool_call_count
+                        if ((not prose or prose == last_prose) and tool_call_count
                                 and fingerprint == last_tool_call_fingerprint):
                             logger.warning(
                                 "Provider repeated the same tool call with no answer at "
@@ -6861,6 +6873,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             stall_reason = "repeated tool call"
                             break
                         last_tool_call_fingerprint = fingerprint
+                        last_prose = prose
                         self._release_tool_choice(kwargs)
 
                         # Any prose the model emitted alongside the calls is

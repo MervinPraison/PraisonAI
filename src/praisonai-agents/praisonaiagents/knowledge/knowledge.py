@@ -1099,9 +1099,8 @@ class Knowledge:
                 delete_first = bool(old_ids) and getattr(self.memory, "merges_entries", False)
                 if delete_first:
                     stale = self._unshared_chunks(tracker, filepath, old_ids)
-                    had = len(old_ids)
                     old_ids = self._delete_stale_chunks(stale, filepath)
-                    removed = len(old_ids) < had
+                    removed = len(old_ids) < len(stale)
                     tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=old_ids)
 
                 # Index the file

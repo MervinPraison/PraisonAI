@@ -36,7 +36,7 @@ def test_a_session_agent_keeps_every_item(monkeypatch, tmp_path, parallel):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     seen = []
-    agent = Session(session_id="s-loop").Agent(name="A", role="r", llm="gpt-4o-mini")
+    agent = Session(session_id="s-loop", memory_config={"provider": "sqlite"}).Agent(name="A", role="r", llm="gpt-4o-mini")
     monkeypatch.setattr(Agent, "chat", _scripted(agent, seen))
     flow = AgentFlow(steps=[loop(agent, over="items", parallel=parallel)], variables={"items": ["one", "two"]})
 
@@ -68,7 +68,7 @@ def test_a_loop_inside_a_parallel_loop_keeps_each_turn_once(monkeypatch, tmp_pat
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     seen = []
-    agent = Session(session_id="s-nested").Agent(name="A", role="r", llm="gpt-4o-mini")
+    agent = Session(session_id="s-nested", memory_config={"provider": "sqlite"}).Agent(name="A", role="r", llm="gpt-4o-mini")
     monkeypatch.setattr(Agent, "chat", _scripted(agent, seen))
     inner = loop(agent, over="parts", parallel=inner_parallel, var_name="part")
 
