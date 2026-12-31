@@ -14,6 +14,7 @@ What changed in each release of the `praisonai` npm package.
 - `FileMemory`: a write that fails changes nothing, and can be repeated. An entry that is being added
   while `clear()` runs no longer comes back after a restart, and a failed `fromJSON()` keeps the old
   entries. A `clear()` or `fromJSON()` asked for after an `add()` or `update()` wins over it.
+  If the disk reports a failure after a whole record reached the file, that record is there after a restart.
 
 ## 1.15.0 (December 2026)
 

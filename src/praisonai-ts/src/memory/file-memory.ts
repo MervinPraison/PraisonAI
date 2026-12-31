@@ -152,6 +152,7 @@ export class FileMemory {
       await this.appendEntries([entry, ...saved]);
 
       this.entries.set(id, entry);
+      this.index.clear(); // indexSearch() builds it again, with this entry
       for (const old of evicted) {
         if (this.saveEvictions) old.deleted = true;
         else this.entries.delete(old.id); // Only hidden: it stays in the file
@@ -305,6 +306,7 @@ export class FileMemory {
   /** After clear() or fromJSON(): no read waits for an update() asked for before. */
   private replacedAll(turn: number): void {
     this.replacedAt = turn;
+    this.index.clear(); // It lists the entries that were there before
     this.updating.forEach((pending, id) => {
       if (pending.turn < turn) this.updating.delete(id);
     });

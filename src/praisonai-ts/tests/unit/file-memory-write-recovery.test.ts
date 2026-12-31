@@ -327,4 +327,20 @@ describe('FileMemory write recovery', () => {
     expect((await memory.indexSearch('slow')).map(entry => entry.id)).toEqual([id]);
     expect(await memory.indexSearch('apples')).toEqual([]);
   });
+
+  test('indexSearch() follows add(), fromJSON() and clear() after the index was built', async () => {
+    const memory = new FileMemory({ filePath: path.join(tempDir, 'index.jsonl') });
+    const first = await memory.add('apples', 'user');
+    await memory.buildIndex();
+
+    const second = await memory.add('bananas', 'user');
+    expect((await memory.indexSearch('bananas')).map(entry => entry.id)).toEqual([second.id]);
+
+    await memory.fromJSON([{ ...first, content: 'cherries' }]);
+    expect((await memory.indexSearch('cherries')).map(entry => entry.id)).toEqual([first.id]);
+    expect(await memory.indexSearch('apples')).toEqual([]);
+
+    await memory.clear();
+    expect(await memory.indexSearch('cherries')).toEqual([]);
+  });
 });
