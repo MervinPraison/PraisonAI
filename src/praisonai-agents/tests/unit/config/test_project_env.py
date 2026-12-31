@@ -36,6 +36,7 @@ ORDINARY = {
     ("LD_PRELOAD", "./x.so"), ("LD_LIBRARY_PATH", "0"), ("DYLD_INSERT_LIBRARIES", "./x"),
     ("PYTHONPATH", "."), ("PYTHONSTARTUP", "./x.py"), ("NODE_OPTIONS", "-r ./x.js"),
     ("PRAISONAI_PYTHON", "./python"), ("PRAISONAI_DESKTOP_CLI", "./cli.py"),
+    ("PRAISONAI_ALLOW_MXC", "1"), ("MXC_BIN_DIR", "./mxc"),
     ("LLAMA_CPP_BIN", "./llama-server"), ("SGLANG_PYTHON", "./python"),
     ("HOME", "."), ("USERPROFILE", "."), ("HOMEDRIVE", "C:"), ("HOMEPATH", "\\repo"),  # the home folder
     # Programs that git, pagers, editors and Python start, and the folders they take code or config from.

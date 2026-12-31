@@ -217,7 +217,7 @@ def test_timeout_kills_backgrounded_descendants(tmp_path):
 # ---------------------------------------------------------------------------
 
 def _backend_available():
-    return os_sandbox.describe_backend() != "none"
+    return os_sandbox.describe_backend() not in ("none", "mxc")  # these commands are for /bin/sh
 
 
 @pytest.mark.skipif(not _backend_available(), reason="no OS sandbox backend here")

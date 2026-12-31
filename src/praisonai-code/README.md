@@ -130,7 +130,7 @@ report success.)
 | `PRAISON_SHELL` | Behaviour |
 |---|---|
 | unset / `off` (default) | Shell syntax is refused with an explanation. Plain commands run as before. |
-| `sandboxed` | A real `/bin/sh -c` runs inside OS-native containment — Seatbelt (`sandbox-exec`) on macOS, bubblewrap on Linux — restricted to the workspace plus the temp dir, network denied. |
+| `sandboxed` | A real `/bin/sh -c` runs inside OS-native containment — Seatbelt (`sandbox-exec`) on macOS, bubblewrap on Linux — restricted to the workspace plus the temp dir, network denied. On Windows: `cmd.exe` inside Microsoft MXC, see below. |
 | `unsafe` | A real `/bin/sh -c` with no containment. Opt-in only; never used as a fallback. |
 
 `sandboxed` mode **measures** enforcement before trusting it: it runs a probe
@@ -139,6 +139,34 @@ if that write succeeds. It never degrades quietly to an uncontained shell.
 Approval is unchanged — the real-shell path is gated by the same
 `require_approval(risk_level="critical")` guard, under the same
 `execute_command` tool identity.
+
+### Windows (MXC)
+
+On Windows, `sandboxed` refuses every command until you also turn on
+[Microsoft MXC](https://github.com/microsoft/mxc). Install it from its
+[releases](https://github.com/microsoft/mxc/releases) (`mxc-release-binaries.zip`)
+or the npm package `@microsoft/mxc-sdk`, then set:
+
+```powershell
+$env:PRAISON_SHELL = "sandboxed"
+$env:PRAISONAI_ALLOW_MXC = "1"
+$env:MXC_BIN_DIR = "C:\tools\mxc\bin"   # holds x64\wxc-exec.exe; PATH is not searched
+```
+
+- **Telemetry:** official MXC builds send
+  [required telemetry](https://github.com/microsoft/mxc/blob/main/docs/telemetry.md)
+  that cannot be turned off. That is why MXC is a separate choice, off by default:
+  `PRAISON_SHELL=sandboxed` alone never starts it, and a project `.env` cannot turn it on.
+- **Windows version:** Windows 11 build 26100.9278 (24H2), 26200.9278 (25H2),
+  26300.9550 (26H2), 28000.2804 (26H1) or later. On older versions, or when
+  `wxc-exec.exe` is missing, commands are refused. They never run unprotected.
+- Commands run in `cmd.exe`, so `;`, `` ` ``, `$(` and single quotes are refused: use `&&`
+  and double quotes.
+- With `PRAISONAI_ALLOW_MXC` set, PraisonAI does not start programs from the current folder
+  by name alone, because a command could have left them there: write `.\tool.exe`.
+- Keep MXC outside the workspace and the temp dir. A workspace is refused when its path
+  goes through a link in a writable folder, or when a hidden credential folder sits
+  deeper inside it: a home folder with `.config\gcloud`, for example.
 
 ## Session commands
 

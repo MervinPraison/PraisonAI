@@ -39,7 +39,8 @@ Three modes, selected by ``PRAISON_SHELL`` (or the ``mode=`` argument):
     refused.  Secret-looking environment variables (``*KEY*``, ``*TOKEN*``,
     ``*SECRET*``, ...) are not passed into the jail.  If containment cannot be
     proven, this mode refuses to run rather than quietly degrading to an
-    uncontained shell.
+    uncontained shell.  On Windows the shell is ``cmd.exe`` inside Microsoft
+    MXC, which also needs ``PRAISONAI_ALLOW_MXC=1``.
 
 ``unsafe``
     A real ``/bin/sh -c`` with no containment.  Opt-in only, never a fallback.
@@ -259,10 +260,11 @@ def _run_real_shell(
     network: bool = False,
 ) -> Dict[str, Union[str, int, bool]]:
     argv = ["/bin/sh", "-c", command]
+    caller_env = env or {}
     backend = "none"
     wrapper = None
     if contained:
-        from .os_sandbox import build_wrapper
+        from .os_sandbox import SandboxUnavailable, build_wrapper
 
         if env:
             # Apply the caller's env inside the jail only. Set on the launcher
@@ -278,8 +280,9 @@ def _run_real_shell(
         wrapper = build_wrapper(writable_paths=paths, network=network)
         if wrapper is None:  # pragma: no cover - guarded by caller
             return _refusal(command, "", "No OS sandbox backend available")
-        argv = wrapper.wrap(argv)
         backend = wrapper.backend
+        if backend != "mxc":
+            argv = wrapper.wrap(argv)
 
     # The model chose this command: it gets the allowlisted environment (plus
     # PRAISONAI_SHELL_ENV_ALLOWLIST names and the caller's env), never the
@@ -288,6 +291,22 @@ def _run_real_shell(
     from praisonaiagents.tools.shell_tools import build_subprocess_env
 
     proc_env = build_subprocess_env(env)
+    if backend == "mxc":
+        # cmd.exe would pass these on as text and report success.
+        dropped = (re.search(r"\$\(|`|[\r\n]", command)
+                   or re.search(r"[;']", re.sub(r'"[^"]*"', "", command)))
+        if dropped:
+            return _refusal(
+                command, dropped.group(),
+                f"Refused: the sandboxed shell on Windows is cmd.exe, which does not interpret "
+                f"{dropped.group()!r}. Join commands with && and quote with double quotes.")
+        try:
+            request = wrapper.request(command, cwd or paths[0], {**proc_env, **caller_env})
+        except SandboxUnavailable as exc:
+            return _refusal(command, "", f"Refused: {exc}")
+        # wxc-exec itself is outside the jail: do not start it in a writable folder.
+        argv, cwd = wrapper.argv_prefix, os.path.dirname(wrapper.argv_prefix[0])
+        proc_env.update(request)
 
     # Run the shell in its own process group so a timeout can kill the whole
     # tree, not just the immediate ``/bin/sh``. Without this a command like
@@ -452,9 +471,14 @@ def _run_sandboxed(
     ``runner`` defaults to the approval-gated real shell; the ACP executor,
     whose plan was already approved, passes :func:`_run_real_shell`.
     """
-    from .os_sandbox import probe_enforcement
+    from .os_sandbox import launcher_problem, probe_enforcement
 
-    enforcing, _backend, detail = probe_enforcement()
+    # The writable root is the configured workspace, not the model-chosen cwd:
+    # ``cwd="/"`` must not make ``/`` writable.
+    writable = list(writable_paths or [_workspace()])
+    enforcing, detail = False, launcher_problem(writable)
+    if detail is None:
+        enforcing, _backend, detail = probe_enforcement()
     if not enforcing:
         reason = (
             f"{MODE_ENV_VAR}=sandboxed was requested but containment could "
@@ -467,9 +491,6 @@ def _run_sandboxed(
             return _shell_syntax_refusal(command, operator, MODE_SANDBOXED, detail=reason)
         return _refusal(command, "", reason)
 
-    # The writable root is the configured workspace, not the model-chosen cwd:
-    # ``cwd="/"`` must not make ``/`` writable.
-    writable = list(writable_paths or [_workspace()])
     if cwd is None:
         cwd = writable[0]
     elif not _within(cwd, writable + [tempfile.gettempdir()]):
