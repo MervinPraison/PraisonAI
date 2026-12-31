@@ -40,7 +40,7 @@ from ..tools.call_executor import (
     ToolCall, ToolCapacityError, ToolResult, ToolTimeoutError,
     _durable_iteration_kwargs, _run_with_timeout, create_tool_call_executor, run_single_tool_call,
 )
-from ..tools.schema import _offered_name, build_tool_definition
+from ..tools.schema import _offered_name, _refused_by_openai, build_tool_definition
 from ._helpers import (
     _answer_open_calls, _capture_tool_turns, _captured_tool_turns, _tool_turns_for_response,
     chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
@@ -4079,6 +4079,33 @@ Respond with ONLY a valid JSON tool call in this format:
         from .schema_utils import fix_array_schemas
         return fix_array_schemas(schema)
 
+    def _normalize_tool_definition(
+        self, tool_def: Any, *, label: Optional[Any] = None, fix_arrays: bool = True
+    ) -> Optional[Dict]:
+        """Validate a function tool definition against ``_refused_by_openai``
+        and normalise array parameter schemas without mutating the input.
+        """
+        function = tool_def.get("function") if isinstance(tool_def, dict) else None
+        problem = _refused_by_openai(function)
+        if problem:
+            name = label if label is not None else (
+                function.get("name") if isinstance(function, dict) else None
+            )
+            logger.warning("Tool %r is not offered to the model: %s.", name, problem)
+            return None
+        if (
+            fix_arrays
+            and isinstance(tool_def, dict)
+            and isinstance(function, dict)
+            and isinstance(function.get("parameters"), dict)
+        ):
+            tool_def = tool_def.copy()
+            tool_def["function"] = function.copy()
+            tool_def["function"]["parameters"] = self._fix_array_schemas(
+                function["parameters"]
+            )
+        return tool_def
+
     def _get_tools_cache_key(self, tools):
         """Generate a content-based cache key for a tools list."""
         from ..tools.schema import tools_cache_key
@@ -4145,13 +4172,11 @@ Respond with ONLY a valid JSON tool call in this format:
                 # Validate nested dictionary structure before accessing
                 if 'function' in tool and isinstance(tool['function'], dict) and 'name' in tool['function']:
                     logger.debug(f"Using pre-formatted OpenAI tool: {tool['function']['name']}")
-                    # Fix array schemas in the tool parameters
-                    fixed_tool = tool.copy()
-                    if 'parameters' in fixed_tool['function']:
-                        fixed_tool['function']['parameters'] = self._fix_array_schemas(fixed_tool['function']['parameters'])
-                    formatted_tools.append(fixed_tool)
+                    fixed_tool = self._normalize_tool_definition(tool)
+                    if fixed_tool is not None:
+                        formatted_tools.append(fixed_tool)
                 else:
-                    logger.debug(f"Skipping malformed OpenAI tool: missing function or name")
+                    logger.debug("Skipping malformed OpenAI tool: missing function or name")
             # Handle lists of tools (e.g. from MCP.to_openai_tool())
             elif isinstance(tool, list):
                 for subtool in tool:
@@ -4162,13 +4187,11 @@ Respond with ONLY a valid JSON tool call in this format:
                         # Validate nested dictionary structure before accessing
                         if 'function' in subtool and isinstance(subtool['function'], dict) and 'name' in subtool['function']:
                             logger.debug(f"Using pre-formatted OpenAI tool from list: {subtool['function']['name']}")
-                            # Fix array schemas in the tool parameters
-                            fixed_tool = subtool.copy()
-                            if 'parameters' in fixed_tool['function']:
-                                fixed_tool['function']['parameters'] = self._fix_array_schemas(fixed_tool['function']['parameters'])
-                            formatted_tools.append(fixed_tool)
+                            fixed_tool = self._normalize_tool_definition(subtool)
+                            if fixed_tool is not None:
+                                formatted_tools.append(fixed_tool)
                         else:
-                            logger.debug(f"Skipping malformed OpenAI tool in list: missing function or name")
+                            logger.debug("Skipping malformed OpenAI tool in list: missing function or name")
             elif callable(tool):
                 tool_def = self._generate_tool_definition(tool)
                 if tool_def:
@@ -10297,18 +10320,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # If it's a BaseTool/FunctionTool instance, honour its declared schema
             # (respects @tool name= override and excludes Injected[T] params) instead
             # of re-deriving from the raw wrapped function's signature.
-            if hasattr(func, 'get_schema'):
-                tool_def = func.get_schema()
-                if (
-                    isinstance(tool_def, dict)
-                    and isinstance(tool_def.get("function"), dict)
-                    and isinstance(tool_def["function"].get("parameters"), dict)
-                ):
-                    tool_def = tool_def.copy()
-                    tool_def["function"] = tool_def["function"].copy()
-                    tool_def["function"]["parameters"] = self._fix_array_schemas(
-                        tool_def["function"]["parameters"]
-                    )
+            if not inspect.isclass(func) and hasattr(func, 'get_schema'):
+                tool_def = self._normalize_tool_definition(
+                    func.get_schema(), label=getattr(func, "name", None)
+                )
                 logger.debug(f"Generated tool definition from get_schema(): {tool_def}")
                 return tool_def
             function_name = func.__name__
@@ -10326,20 +10341,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if tool:
                     logger.debug(f"Found tool in registry: {function_name}")
                     # If it's a BaseTool, get its schema
-                    if hasattr(tool, 'get_schema'):
-                        tool_def = tool.get_schema()
-                        # Apply same normalization as the callable path
-                        if (
-                            isinstance(tool_def, dict)
-                            and isinstance(tool_def.get("function"), dict)
-                            and isinstance(tool_def["function"].get("parameters"), dict)
-                        ):
-                            tool_def = tool_def.copy()
-                            tool_def["function"] = tool_def["function"].copy()
-                            tool_def["function"]["parameters"] = self._fix_array_schemas(
-                                tool_def["function"]["parameters"]
-                            )
-                        return tool_def
+                    if not inspect.isclass(tool) and hasattr(tool, 'get_schema'):
+                        return self._normalize_tool_definition(
+                            tool.get_schema(), label=getattr(tool, "name", function_name)
+                        )
                     # If it's a callable, use it as func
                     if callable(tool):
                         func = tool
@@ -10358,7 +10363,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # Delegate signature introspection + schema generation to the shared
         # core helper so all layers produce identical, provider-safe schemas
         # (including array 'items' normalisation via fix_array_schemas).
-        from ..tools.schema import build_tool_definition
-        tool_def = build_tool_definition(func, function_name)
+        tool_def = self._normalize_tool_definition(
+            build_tool_definition(func, function_name),
+            label=function_name,
+            fix_arrays=False,
+        )
         logger.debug(f"Generated tool definition: {tool_def}")
         return tool_def
