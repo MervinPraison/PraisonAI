@@ -6150,15 +6150,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 output_pydantic=output_pydantic,
                                 **{k: v for k, v in kwargs.items() if k != 'reasoning_steps'},
                             )
+                            _part_shown = []
+
+                            def _on_text():
+                                _part_shown.append(True)
+                                _commit_stream()
+
                             try:
                                 _responses_text, _, _responses_final = yield from self._stream_responses_api_events(
-                                    responses_params, verbose=verbose, on_text_delta=_commit_stream)
+                                    responses_params, verbose=verbose, on_text_delta=_on_text)
                             except _ResponsesEndpointMissing:
                                 break  # no text was sent: use the Chat Completions stream below
                             except (BudgetExceededError, InterruptedError):
                                 raise
                             except Exception as e:
-                                if not _continuation.text:
+                                # A stream lost midway is not a cut answer, as on the other routes.
+                                if not _continuation.text or _part_shown:
                                     raise
                                 logger.warning("Could not continue the cut answer: %s", e)
                                 self._last_stop_reason = "length_truncated"

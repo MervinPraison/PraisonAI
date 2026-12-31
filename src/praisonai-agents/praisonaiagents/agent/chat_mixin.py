@@ -9123,12 +9123,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 provider_stream = _model_middleware.tee(provider_stream)
                             _finish = _last = _refusal = None
                             _followup_part_budget_error = None
+                            _followup_part_usage = [0, 0, 0.0]  # the parts before the last one
 
                             def _record_followup_part():
                                 nonlocal _followup_usage, _followup_part_budget_error
                                 if _followup_usage is None:
                                     return
                                 used, _followup_usage = self._extract_llm_usage(_followup_usage), None
+                                for position, amount in enumerate(used):
+                                    _followup_part_usage[position] += amount or 0
                                 try:
                                     self._record_model_llm_usage(*used, model=self.llm)
                                 except BudgetExceededError as exc:
@@ -9208,6 +9211,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     )
                                 except BudgetExceededError as exc:
                                     _followup_budget_error = exc
+                            _followup_prompt_tokens += _followup_part_usage[0]
+                            _followup_completion_tokens += _followup_part_usage[1]
+                            if _followup_part_usage[0] or _followup_part_usage[1]:
+                                _followup_cost = (_followup_cost or 0) + _followup_part_usage[2]
                             if followup_last_content_time:
                                 self.stream_emitter.emit(StreamEvent(
                                     type=StreamEventType.LAST_TOKEN,
