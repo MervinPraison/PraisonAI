@@ -426,3 +426,326 @@ async def test_reload_config_cutting_webhook_turn_restarts_channels_promptly(
         await old_bot.stop()
         for b in restarted_bots:
             await b.stop()
+
+
+def test_make_app_runner_aiohttp_38_fallback(monkeypatch):
+    """make_app_runner() must omit shutdown_timeout on aiohttp 3.8.x where
+    BaseRunner.__init__ forwards unknown kwargs to RequestHandler and crashes
+    every incoming connection, while passing it on aiohttp 3.9+."""
+    from aiohttp import web
+
+    from praisonai_bot.bots._webhook_lifecycle import (
+        WEBHOOK_SHUTDOWN_TIMEOUT,
+        make_app_runner,
+    )
+
+    app = web.Application()
+
+    # Installed aiohttp 3.9+ passes shutdown_timeout through BaseRunner.
+    real_runner = make_app_runner(app)
+    assert getattr(real_runner, "_shutdown_timeout", None) == WEBHOOK_SHUTDOWN_TIMEOUT
+
+    # Simulate aiohttp 3.8.x: neither BaseRunner nor AppRunner declares shutdown_timeout.
+    received_38: list[dict] = []
+
+    class _BaseRunner38:
+        def __init__(self, *, handle_signals: bool = False, **kwargs):
+            received_38.append(dict(kwargs))
+
+    class _AppRunner38(_BaseRunner38):
+        def __init__(self, _app, *, handle_signals: bool = False, **kwargs):
+            super().__init__(handle_signals=handle_signals, **kwargs)
+
+    monkeypatch.setattr(web, "AppRunner", _AppRunner38)
+    make_app_runner(app)
+    assert received_38 == [{}]
+
+    # Simulate aiohttp 3.9+: BaseRunner declares shutdown_timeout.
+    received_39: list[float] = []
+
+    class _BaseRunner39:
+        def __init__(
+            self,
+            *,
+            handle_signals: bool = False,
+            shutdown_timeout: float = 60.0,
+            **kwargs,
+        ):
+            received_39.append(shutdown_timeout)
+
+    class _AppRunner39(_BaseRunner39):
+        def __init__(self, _app, *, handle_signals: bool = False, **kwargs):
+            super().__init__(handle_signals=handle_signals, **kwargs)
+
+    monkeypatch.setattr(web, "AppRunner", _AppRunner39)
+    make_app_runner(app, shutdown_timeout=1.5)
+    assert received_39 == [1.5]
+
+
+@pytest.mark.asyncio
+async def test_agentmail_stop_bounds_cleanup_and_cancels_tasks(monkeypatch):
+    """AgentMailBot.stop() must bound slow runner.cleanup() and always cancel
+    in-flight _background_tasks even when cleanup times out or fails (and a
+    retry stop() must not be a no-op if cleanup was interrupted)."""
+    from praisonai_bot.bots import _webhook_lifecycle as wl
+    from praisonai_bot.bots.agentmail import AgentMailBot
+
+    monkeypatch.setattr(wl, "WEBHOOK_SHUTDOWN_TIMEOUT", 0.1)
+
+    never = asyncio.Event()
+    site_stopped = []
+
+    class _FakeSite:
+        async def stop(self) -> None:
+            site_stopped.append(True)
+
+    class _HangingRunner:
+        async def cleanup(self) -> None:
+            await never.wait()
+
+    bot = AgentMailBot(token="t", inbox_id="a@agentmail.to", mode="webhook")
+    bot._is_running = True
+    bot._webhook_site = _FakeSite()
+    bot._webhook_runner = _HangingRunner()
+
+    bg_cancelled = []
+
+    async def _stuck_bg() -> None:
+        try:
+            await never.wait()
+        except asyncio.CancelledError:
+            bg_cancelled.append(True)
+            raise
+
+    bg_task = asyncio.create_task(_stuck_bg())
+    bot._background_tasks.add(bg_task)
+    bg_task.add_done_callback(bot._background_tasks.discard)
+    await asyncio.sleep(0)
+
+    # Patch stop_aiohttp_server's default cleanup_timeout via wrapper so test is fast.
+    orig_stop = wl.stop_aiohttp_server
+
+    async def _fast_stop(site, runner, *, tasks=None):
+        return await orig_stop(site, runner, tasks=tasks, cleanup_timeout=0.15)
+
+    monkeypatch.setattr(
+        "praisonai_bot.bots.agentmail.stop_aiohttp_server", _fast_stop
+    )
+
+    try:
+        t0 = time.monotonic()
+        await asyncio.wait_for(bot.stop(), timeout=2.0)
+        assert time.monotonic() - t0 < 1.5
+        assert site_stopped == [True]
+        assert bg_cancelled == [True]
+        assert not bot._background_tasks
+        assert bot._is_running is False
+        assert bot._webhook_site is None
+        assert bot._webhook_runner is None
+    finally:
+        never.set()
+        if not bg_task.done():
+            bg_task.cancel()
+        await asyncio.gather(bg_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_agentmail_stop_finally_cancels_tasks_when_stop_is_cancelled(monkeypatch):
+    """If an outer timeout cancels AgentMailBot.stop() during site.stop(),
+    the finally block still cancels _background_tasks and a retry stop() cleans
+    up the remaining webhook site/runner instead of returning early."""
+    from praisonai_bot.bots.agentmail import AgentMailBot
+
+    never = asyncio.Event()
+    site_calls = 0
+    runner_cleaned = []
+
+    class _FlakySite:
+        async def stop(self) -> None:
+            nonlocal site_calls
+            site_calls += 1
+            if site_calls == 1:
+                await never.wait()
+
+    class _FakeRunner:
+        async def cleanup(self) -> None:
+            runner_cleaned.append(True)
+
+    bot = AgentMailBot(token="t", inbox_id="a@agentmail.to", mode="webhook")
+    bot._is_running = True
+    bot._webhook_site = _FlakySite()
+    bot._webhook_runner = _FakeRunner()
+
+    bg_task = asyncio.create_task(never.wait())
+    bot._background_tasks.add(bg_task)
+    bg_task.add_done_callback(bot._background_tasks.discard)
+    await asyncio.sleep(0)
+
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(bot.stop(), timeout=0.1)
+
+        # Even though stop() timed out, finally cancelled _background_tasks.
+        assert bg_task.cancelled()
+        assert bot._is_running is False
+        # Site/runner were not cleared prematurely, so retry stop() finishes cleanup.
+        await asyncio.wait_for(bot.stop(), timeout=2.0)
+        assert site_calls == 2
+        assert runner_cleaned == [True]
+        assert bot._webhook_site is None
+        assert bot._webhook_runner is None
+    finally:
+        never.set()
+        if not bg_task.done():
+            bg_task.cancel()
+        await asyncio.gather(bg_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_stop_marks_cleanup_only_after_completion_and_tracks_web_send():
+    """WhatsAppBot must only mark _stopped_site/_cleaned_runner after
+    stop_aiohttp_server finishes, and _web_send() must count in session.sending()
+    so drain() waits for in-flight Web-mode sends."""
+    never = asyncio.Event()
+    site_calls = 0
+    runner_cleaned = []
+
+    class _FlakySite:
+        async def stop(self) -> None:
+            nonlocal site_calls
+            site_calls += 1
+            if site_calls == 1:
+                await never.wait()
+
+    class _FakeRunner:
+        async def cleanup(self) -> None:
+            runner_cleaned.append(True)
+
+    bot = WhatsAppBot(token="wa_token", phone_number_id="12345", verify_token="vt")
+    bot._site = _FlakySite()
+    bot._runner = _FakeRunner()
+
+    # First stop() cancelled while site.stop() is blocked -> must not mark done.
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(bot.stop(), timeout=0.1)
+    assert getattr(bot, "_stopped_site", None) is None
+    assert getattr(bot, "_cleaned_runner", None) is None
+
+    # Retry stop() runs site.stop() and runner.cleanup() and marks them done.
+    await asyncio.wait_for(bot.stop(), timeout=2.0)
+    assert site_calls == 2
+    assert runner_cleaned == [True]
+    assert bot._stopped_site is bot._site
+    assert bot._cleaned_runner is bot._runner
+
+    # Web-mode _web_send() is counted by session.sending() so drain() waits for it.
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+
+    class _FakeWebAdapter:
+        is_connected = True
+
+        async def send_message(self, to, text):
+            send_started.set()
+            await release_send.wait()
+
+    bot._web_adapter = _FakeWebAdapter()
+    send_task = asyncio.create_task(bot._web_send("123@s.whatsapp.net", "hello"))
+    try:
+        await asyncio.wait_for(send_started.wait(), timeout=2.0)
+        assert bot._session_mgr.running_turns() >= 1
+        drain_task = asyncio.create_task(bot.drain(2.0))
+        await asyncio.sleep(0.15)
+        assert not drain_task.done()
+        release_send.set()
+        abandoned = await asyncio.wait_for(drain_task, timeout=2.0)
+        assert abandoned == 0
+        await asyncio.wait_for(send_task, timeout=2.0)
+    finally:
+        never.set()
+        release_send.set()
+        if not send_task.done():
+            send_task.cancel()
+        await asyncio.gather(send_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_webhook_cancelled_after_tool_started_completes_journal_and_returns_200(
+    monkeypatch, tmp_path
+):
+    """When a webhook turn is cancelled mid-flight AFTER a tool started,
+    _session.py must complete the ingress journal entry (instead of disown())
+    and WebhookBot must return 200 (not 503) so the sender does not retry and
+    duplicate side effects."""
+    import sqlite3
+
+    from praisonaiagents.agent.chat_mixin import _turn_counters
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_INSECURE_WEBHOOKS", "true")
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class _ToolStartingAgent:
+        name = "side_effect_agent"
+
+        def __init__(self) -> None:
+            self.chat_history: list = []
+
+        def chat(self, prompt: str, **kwargs) -> str:
+            for turns in _turn_counters.get():
+                turns.append(
+                    {
+                        "tools": 1,
+                        "given": (),
+                        "error": None,
+                        "timed_out": False,
+                        "emptied": False,
+                        "answered": False,
+                        "notice": None,
+                        "agent": self,
+                        "outer": None,
+                    }
+                )
+            started.set()
+            release.wait(30)
+            return "done"
+
+    agent = _ToolStartingAgent()
+    bot = WebhookBot(agent=agent, path="/hooks/side-effect")
+    bot.mark_shared_mounted()
+    await bot.start()
+
+    req_task = asyncio.create_task(
+        bot.handle_shared_request(
+            raw_body=b'{"action":"charge"}',
+            headers={"X-Delivery-Id": "delivery-tool-1"},
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5), "agent never started tool"
+        abandoned = await asyncio.wait_for(bot.drain(0.15), timeout=2.0)
+        assert abandoned >= 1
+        status, body = await asyncio.wait_for(req_task, timeout=2.0)
+        assert status == 200
+        assert "not repeated" in body.lower()
+
+        journal = bot._session_mgr._ingress_journal
+        assert journal is not None
+        with sqlite3.connect(journal.path) as db:
+            rows = db.execute(
+                "SELECT status FROM ingress_journal WHERE message_id = ?",
+                ("delivery-tool-1",),
+            ).fetchall()
+        assert rows == [("completed",)]
+        # A redelivery with the same delivery ID is now deduplicated.
+        assert journal.is_handled(
+            "webhook", "default", "webhook:/hooks/side-effect", "delivery-tool-1"
+        )
+    finally:
+        release.set()
+        if not req_task.done():
+            req_task.cancel()
+        await asyncio.gather(req_task, return_exceptions=True)
+        await bot.stop()

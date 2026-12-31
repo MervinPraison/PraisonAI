@@ -79,8 +79,8 @@ from praisonaiagents.bots import (
 
 from ._turn_outcome import may_repeat
 from ._webhook_lifecycle import (
-    WEBHOOK_SHUTDOWN_TIMEOUT,
     drain_tasks,
+    make_app_runner,
     stop_aiohttp_server,
 )
 
@@ -395,9 +395,7 @@ class WebhookBot:
         app.router.add_post(self._path, self._handle_webhook)
         app.router.add_get(self._path, self._handle_health)
 
-        self._runner = web.AppRunner(
-            app, shutdown_timeout=WEBHOOK_SHUTDOWN_TIMEOUT
-        )
+        self._runner = make_app_runner(app)
         await self._runner.setup()
         from praisonai_bot.bots.webhook_security import webhook_bind_host
 
@@ -503,15 +501,28 @@ class WebhookBot:
 
         if self._on_inbound is not None:
             self._on_inbound()
-        task = asyncio.create_task(self._dispatch(route, event, raw_body))
+        used_tools = False
+
+        async def _run_dispatch() -> None:
+            nonlocal used_tools
+            try:
+                await self._dispatch(route, event, raw_body)
+            except asyncio.CancelledError as exc:
+                if not may_repeat(exc):
+                    used_tools = True
+                raise
+
+        task = asyncio.create_task(_run_dispatch())
         self._active_tasks.add(task)
         task.add_done_callback(self._active_tasks.discard)
         try:
             await task
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             if not task.done():
                 task.cancel()
             if self._draining:
+                if used_tools or not may_repeat(exc):
+                    return 200, "Cancelled after a tool ran; not repeated"
                 return 503, "Channel is restarting"
             raise
         except Exception as exc:  # noqa: BLE001

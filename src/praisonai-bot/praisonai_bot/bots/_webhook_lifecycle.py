@@ -3,12 +3,54 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import time
 from typing import Any, Optional, Set
+
+logger = logging.getLogger(__name__)
 
 # Bound aiohttp's AppRunner.cleanup() instead of waiting 60s on stuck requests.
 WEBHOOK_SHUTDOWN_TIMEOUT: float = 2.0
 _TASK_CANCEL_WAIT: float = 2.0
+
+
+def _supports_shutdown_timeout(runner_cls: Any) -> bool:
+    """Return True iff ``runner_cls`` (or a base class) declares ``shutdown_timeout``."""
+    mro = getattr(runner_cls, "__mro__", None)
+    if mro:
+        for cls in mro:
+            if cls is object:
+                continue
+            init = cls.__dict__.get("__init__")
+            if init is None:
+                continue
+            try:
+                if "shutdown_timeout" in inspect.signature(init).parameters:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+    try:
+        return "shutdown_timeout" in inspect.signature(runner_cls).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def make_app_runner(
+    app: Any, *, shutdown_timeout: float = WEBHOOK_SHUTDOWN_TIMEOUT
+) -> Any:
+    """Construct ``aiohttp.web.AppRunner`` with ``shutdown_timeout`` when supported.
+
+    ``aiohttp`` 3.8.x forwards unknown runner kwargs to ``RequestHandler`` and
+    crashes on incoming connections; only pass ``shutdown_timeout`` on versions
+    whose runner explicitly accepts it.
+    """
+    from aiohttp import web
+
+    if _supports_shutdown_timeout(web.AppRunner):
+        return web.AppRunner(app, shutdown_timeout=shutdown_timeout)
+    return web.AppRunner(app)
 
 
 def _running_turns(session_mgr: Any) -> int:
@@ -70,13 +112,22 @@ async def stop_aiohttp_server(
     runner: Any,
     *,
     tasks: Optional[Set[asyncio.Task[Any]]] = None,
+    cleanup_timeout: float = WEBHOOK_SHUTDOWN_TIMEOUT + 1.0,
 ) -> None:
-    """Stop listening, cancel in-flight tasks, then clean up the aiohttp runner."""
-    if site is not None:
-        await site.stop()
-    if tasks:
-        await cancel_tasks(tasks)
-        # Let cancelled HTTP handlers flush their 503 responses before cleanup.
-        await asyncio.sleep(0)
+    """Stop listening, cancel in-flight tasks, then run bounded runner cleanup."""
+    try:
+        if site is not None:
+            await site.stop()
+    finally:
+        if tasks:
+            await cancel_tasks(tasks)
+            # Let cancelled HTTP handlers flush their 503 responses before cleanup.
+            await asyncio.sleep(0)
     if runner is not None:
-        await runner.cleanup()
+        try:
+            await asyncio.wait_for(runner.cleanup(), timeout=cleanup_timeout)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out after %.1fs cleaning up aiohttp webhook runner",
+                cleanup_timeout,
+            )

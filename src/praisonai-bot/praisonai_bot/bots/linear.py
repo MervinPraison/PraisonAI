@@ -37,8 +37,8 @@ from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
 from ._unknown_user import is_open_channel_sender_allowed
 from ._webhook_lifecycle import (
-    WEBHOOK_SHUTDOWN_TIMEOUT,
     drain_tasks,
+    make_app_runner,
     stop_aiohttp_server,
 )
 
@@ -178,9 +178,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         app.router.add_post(self._webhook_path, self._handle_webhook)
         app.router.add_get(self._webhook_path, self._handle_webhook_verify)
         
-        self._runner = web.AppRunner(
-            app, shutdown_timeout=WEBHOOK_SHUTDOWN_TIMEOUT
-        )
+        self._runner = make_app_runner(app)
         await self._runner.setup()
         
         from praisonai_bot.bots.webhook_security import webhook_bind_host
