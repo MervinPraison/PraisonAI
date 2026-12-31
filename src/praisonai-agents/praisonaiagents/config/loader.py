@@ -471,8 +471,13 @@ def _dict_to_defaults_config(data: Dict[str, Any]) -> DefaultsConfig:
 
 def _dict_to_praison_config(data: Dict[str, Any]) -> PraisonConfig:
     """Convert dict to PraisonConfig."""
-    plugins_data = data.get("plugins", {})
-    defaults_data = data.get("defaults", {})
+    # A YAML section whose keys are all commented out (``plugins:``) loads as None.
+    plugins_data = data.get("plugins")
+    defaults_data = data.get("defaults")
+    if not isinstance(plugins_data, dict):
+        plugins_data = {}
+    if not isinstance(defaults_data, dict):
+        defaults_data = {}
     
     return PraisonConfig(
         plugins=_dict_to_plugins_config(plugins_data),
