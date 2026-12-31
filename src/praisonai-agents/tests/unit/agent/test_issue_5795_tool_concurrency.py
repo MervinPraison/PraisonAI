@@ -19,16 +19,22 @@ def _allow_all_hooks():
     return registry
 
 
+# Two calls one after the other take longer than the limit, one takes much less:
+# a machine that stops for almost a second must not look like the fault.
+SLOW, TOOL_TIMEOUT = 1.2, 2.2
+
+
 def test_parallel_sync_tools_not_timed_out_by_queue_wait():
     def slow(n: int) -> str:
         """slow tool"""
-        time.sleep(0.5)
+        time.sleep(SLOW)
         return f"ok{n}"
 
     agent = Agent(name="t", instructions="x", tools=[slow], llm="gpt-4o-mini", hooks=_allow_all_hooks())
-    agent._tool_timeout = 0.8
-    with cf.ThreadPoolExecutor(5) as ex:
-        results = list(ex.map(lambda i: agent.execute_tool("slow", {"n": i}), range(5)))
+    agent._tool_timeout = TOOL_TIMEOUT
+    # Twice the pool size: the second half queues for a worker first.
+    with cf.ThreadPoolExecutor(10) as ex:
+        results = list(ex.map(lambda i: agent.execute_tool("slow", {"n": i}), range(10)))
     for i, result in enumerate(results):
         assert isinstance(result, str) and result.startswith(f"ok{i}"), result
 
@@ -36,11 +42,11 @@ def test_parallel_sync_tools_not_timed_out_by_queue_wait():
 def test_parallel_async_sync_tools_not_timed_out_by_queue_wait():
     def slow(n: int) -> str:
         """slow tool"""
-        time.sleep(0.5)
+        time.sleep(SLOW)
         return f"ok{n}"
 
     agent = Agent(name="a", instructions="x", tools=[slow], llm="gpt-4o-mini", hooks=_allow_all_hooks())
-    agent._tool_timeout = 0.8
+    agent._tool_timeout = TOOL_TIMEOUT
 
     async def main():
         # Twice the pool size: the second half queues for a worker first.

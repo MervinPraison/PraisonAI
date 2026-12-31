@@ -143,7 +143,7 @@ def list_models(
             output.print(json.dumps(models_list, indent=2))
         else:
             output.print_warning("Model catalogue not available. Install litellm for full model listing:")
-            output.print("  pip install 'praisonai[litellm]'")
+            output.print("  pip install 'praisonaiagents[llm]'")
             
             if provider:
                 fallback_models = [p for p in fallback_models if p["provider"].lower() == provider.lower()]
@@ -190,11 +190,11 @@ def refresh_models(
             output.print_warning(
                 f"litellm unavailable — showing {len(models)} built-in models; "
                 "cache not updated. Install litellm to refresh: "
-                "pip install 'praisonai[litellm]'"
+                "pip install 'praisonaiagents[llm]'"
             )
     except ImportError:
         output.print_warning("Model catalogue not available. Install litellm to refresh:")
-        output.print("  pip install 'praisonai[litellm]'")
+        output.print("  pip install 'praisonaiagents[llm]'")
     except Exception as e:
         output.print_error(f"Error refreshing models: {e}")
         raise typer.Exit(1) from e
@@ -270,7 +270,7 @@ def describe_model(
         
     except ImportError:
         output.print_warning("Model catalogue not available. Install litellm for detailed model info:")
-        output.print("  pip install 'praisonai[litellm]'")
+        output.print("  pip install 'praisonaiagents[llm]'")
     except typer.Exit:
         # Re-raise typer.Exit without catching it
         raise
@@ -326,7 +326,7 @@ def validate_model(
             
     except ImportError:
         output.print_warning("Model catalogue not available. Install litellm for model validation:")
-        output.print("  pip install 'praisonai[litellm]'")
+        output.print("  pip install 'praisonaiagents[llm]'")
     except typer.Exit:
         # Re-raise typer.Exit without catching it
         raise

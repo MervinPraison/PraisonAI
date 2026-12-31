@@ -8,6 +8,7 @@ Provides fixtures and markers for testing, including:
 """
 
 import asyncio
+import gc
 import inspect
 import os
 import socketserver
@@ -123,6 +124,17 @@ def pytest_collection_modifyitems(config, items):
         for item in items:
             if "network" in item.keywords:
                 item.add_marker(skip_net)
+
+
+def pytest_collection_finish(session):
+    """Keep the collected tests out of the garbage collector's full passes.
+
+    The whole suite has more than 24,000 tests. A full pass over them stops every
+    thread for one to three seconds, so a tool with 0.8 seconds could time out
+    although it did nothing wrong. Nothing here is garbage before the run ends.
+    """
+    gc.collect()
+    gc.freeze()
 
 
 _ALLOWED_HOST_PREFIXES = ("127.", "10.", "192.168.", "169.254.")

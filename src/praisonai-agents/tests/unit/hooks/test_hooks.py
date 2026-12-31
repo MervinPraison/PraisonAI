@@ -929,20 +929,26 @@ class TestCommandHooks:
             timeout=30
         )
         spawned = []
+        running = asyncio.Event()
         real_spawn = asyncio.create_subprocess_shell
 
         async def spy(*args, **kwargs):
             proc = await real_spawn(*args, **kwargs)
             spawned.append(proc)
+            running.set()
             return proc
 
         runner = HookRunner(registry, cwd="/tmp")
         with patch("asyncio.create_subprocess_shell", spy):
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    runner.execute(HookEvent.BEFORE_TOOL, self._create_sample_input()),
-                    timeout=0.3,
-                )
+            task = asyncio.create_task(
+                runner.execute(HookEvent.BEFORE_TOOL, self._create_sample_input())
+            )
+            # Cancel when the command runs, not after a time that a busy machine misses.
+            await asyncio.wait_for(running.wait(), timeout=10)
+            await asyncio.sleep(0.05)  # let the runner start to wait for the command
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
         assert len(spawned) == 1
         await asyncio.wait_for(spawned[0].wait(), timeout=2)
