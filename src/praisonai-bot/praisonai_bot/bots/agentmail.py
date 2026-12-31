@@ -33,6 +33,11 @@ from praisonaiagents.bots import (
 from ._email_utils import is_auto_reply, is_blocked_sender, extract_email_address
 from ._outbound_resilience import OutboundResilienceMixin
 from ._unknown_user import is_sender_allowed
+from ._webhook_lifecycle import (
+    cancel_tasks,
+    make_app_runner,
+    stop_aiohttp_server,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -249,44 +254,53 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
     
     async def stop(self) -> None:
         """Stop the AgentMail bot."""
-        if not self._is_running:
+        if (
+            not self._is_running
+            and self._poll_task is None
+            and self._ws_task is None
+            and self._webhook_site is None
+            and self._webhook_runner is None
+            and not self._background_tasks
+        ):
             return
-        
+
         self._is_running = False
         self._stop_event.set()
-        
-        # Cancel poll task
-        if self._poll_task:
-            self._poll_task.cancel()
-            try:
-                await self._poll_task
-            except asyncio.CancelledError:
-                pass
-            self._poll_task = None
-        
-        # Cancel WS task
-        if self._ws_task:
-            self._ws_task.cancel()
-            try:
-                await self._ws_task
-            except asyncio.CancelledError:
-                pass
-            self._ws_task = None
-        
-        # Stop webhook server
-        if self._webhook_site:
-            await self._webhook_site.stop()
-            self._webhook_site = None
-        if self._webhook_runner:
-            await self._webhook_runner.cleanup()
-            self._webhook_runner = None
-        
-        # Cancel messages the webhook accepted and is still processing
-        tasks = list(self._background_tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        
+
+        try:
+            # Cancel poll task
+            if self._poll_task:
+                task, self._poll_task = self._poll_task, None
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            # Cancel WS task
+            if self._ws_task:
+                task, self._ws_task = self._ws_task, None
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            # Stop webhook server, cancel in-flight webhook tasks, then run bounded cleanup
+            site = self._webhook_site
+            runner = self._webhook_runner
+            await stop_aiohttp_server(
+                site, runner, tasks=self._background_tasks
+            )
+            if self._webhook_site is site:
+                self._webhook_site = None
+            if self._webhook_runner is runner:
+                self._webhook_runner = None
+        finally:
+            # Always cancel accepted webhook tasks even if stop/cleanup fails or times out
+            if self._background_tasks:
+                await cancel_tasks(self._background_tasks)
+
         logger.info("AgentMailBot stopped")
     
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -460,7 +474,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
         app.router.add_post(webhook_path, self._handle_email_webhook)
         app.router.add_get("/health", self._handle_health_check)
         
-        self._webhook_runner = web.AppRunner(app)
+        self._webhook_runner = make_app_runner(app)
         await self._webhook_runner.setup()
         from praisonai_bot.bots.webhook_security import webhook_bind_host
 

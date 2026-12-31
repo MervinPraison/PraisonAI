@@ -2415,6 +2415,7 @@ class BotSessionManager:
         # Initialize result variable
         result: Optional[str] = None
         claim_ctx = None
+        _turn_record: list = []
         # Issue #2454: admission-gate context for this turn (released in the
         # finally below regardless of outcome). ``None`` when no gate is set.
         _admission_cm = None
@@ -2698,11 +2699,9 @@ class BotSessionManager:
 
                                 stream_token = _ACTIVE_STREAM_TURN.set(stream_turn)
 
-                                record: list = []
-
                                 async def stream_call():
                                     with recorded_turn() as turns:
-                                        record.append(turns)
+                                        _turn_record.append(turns)
                                         return answer_or_raise(
                                             turns, agent, await agent.astart(turn_prompt, **astart_kwargs)
                                         )
@@ -2720,7 +2719,7 @@ class BotSessionManager:
                                         raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise _run_timed_out(self._run_timeout, record)
+                                    raise _run_timed_out(self._run_timeout, _turn_record)
                                 finally:
                                     _ACTIVE_STREAM_TURN.reset(stream_token)
                                     if emitter is not None and bridged_stream_callback is not None:
@@ -2765,11 +2764,9 @@ class BotSessionManager:
                                 ):
                                     _chat_kwargs['attachments'] = attachments
 
-                                record: list = []
-
                                 def chat_call():
                                     with recorded_turn() as turns:
-                                        record.append(turns)
+                                        _turn_record.append(turns)
                                         return answer_or_raise(
                                             turns, agent, agent.chat(turn_prompt, **_chat_kwargs)
                                         )
@@ -2796,7 +2793,7 @@ class BotSessionManager:
                                         raise  # of the turn itself, not this limit
                                     if controller:
                                         controller.request("run timeout")
-                                    raise _run_timed_out(self._run_timeout, record)
+                                    raise _run_timed_out(self._run_timeout, _turn_record)
                                 except asyncio.CancelledError:
                                     if controller:
                                         controller.request("cancelled")
@@ -3062,13 +3059,28 @@ class BotSessionManager:
                     # Store response to return after cleanup
                     result = response
                     
-            except asyncio.CancelledError:
-                # Stopped on purpose, so the next start must not report it as lost.
-                if journal_key is not None:
+            except asyncio.CancelledError as exc:
+                used_tools = any(
+                    t["tools"] for turns in _turn_record for t in turns or ()
+                ) or not may_repeat(exc)
+                if used_tools:
                     try:
-                        self._ingress_journal.disown(journal_key)
-                    except Exception as e:  # must not replace the cancellation
-                        logger.warning("Could not release the claim of a cancelled turn: %s", e)
+                        exc._turn_used_tools = True
+                    except AttributeError:
+                        pass
+                if journal_key is not None:
+                    if used_tools:
+                        # Its tools may have run: a redelivery must not repeat them.
+                        try:
+                            self._complete_journal(journal_key)
+                        except Exception as e:  # must not replace the cancellation
+                            logger.warning("Failed to complete journal entry: %s", e)
+                    else:
+                        # Stopped on purpose, so the next start must not report it as lost.
+                        try:
+                            self._ingress_journal.disown(journal_key)
+                        except Exception as e:  # must not replace the cancellation
+                            logger.warning("Could not release the claim of a cancelled turn: %s", e)
                 raise
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
