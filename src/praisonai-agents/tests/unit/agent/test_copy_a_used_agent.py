@@ -114,3 +114,10 @@ def test_copy_of_a_used_router_agent(make_agent):
     router = RouterAgent(name="r", instructions="x", models=["gpt-4o-mini"], output="silent")
     assert router.chat("first") == "ok"
     assert copy.deepcopy(router).chat("again") == "ok"
+
+
+def test_copy_made_during_a_skill_review_can_review_later(make_agent):
+    agent = make_agent("openai")
+    agent._in_skill_review = True
+    assert copy.deepcopy(agent)._in_skill_review is False
+    assert agent._in_skill_review is True

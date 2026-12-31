@@ -88,8 +88,11 @@ def test_provider_model_keeps_the_tools(monkeypatch):
     assert my_tool in agent.tools
 
 
-def test_dict_without_model_is_not_changed_and_answers(monkeypatch):
+def test_dict_without_model_is_not_changed_and_answers(monkeypatch, tmp_path):
     import litellm
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
     requests = []
 

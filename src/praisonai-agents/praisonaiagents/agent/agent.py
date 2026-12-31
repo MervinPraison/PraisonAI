@@ -101,7 +101,11 @@ class _AgentAnswerModel:
     def __init__(self, agent: "Agent"):
         self._agent = agent
 
-    def chat(self, messages: List[Dict[str, Any]], temperature: Optional[float] = None) -> str:
+    def chat(self, messages: List[Dict[str, Any]], temperature: Optional[float] = None,
+             **unused: Any) -> str:
+        if unused:  # this route has the agent's own settings for these
+            logger.warning("An agent's own RAG ignores %s; set them on the agent's model.",
+                           ", ".join(sorted(unused)))
         response = self._agent._chat_completion(
             messages, temperature=temperature, tools=[], stream=False  # [] = no tools, None = the agent's
         )
@@ -2561,6 +2565,8 @@ Your Role: {self.role}
                        "_skill_review_lock_obj"):
                 # Per-agent lazy locks and turn records. The clone builds its own if needed.
                 continue
+            elif k == "_in_skill_review":
+                object.__setattr__(result, k, False)  # the copy runs no review yet
             elif k in ("_active_turn_token", "_turns_in_flight"):
                 # A clone starts outside the source agent's running turn.
                 continue

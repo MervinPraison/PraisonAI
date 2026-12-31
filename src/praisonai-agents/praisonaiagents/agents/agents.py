@@ -1339,6 +1339,7 @@ class AgentTeam(SpawnAnnounceProtocol):
             supports_run_on=False,
         )
         self.tools_run_on = tools_run_on
+        self._open_tools_sandbox = None  # the shared sandbox, while a run holds it
         # Kept readable rather than removed. `team.run_on` used to exist, and
         # code doing getattr(team, "run_on", None) for introspection or
         # serialisation would otherwise start raising AttributeError. None is
@@ -2684,9 +2685,13 @@ class AgentTeam(SpawnAnnounceProtocol):
         token = self._tools_scope_depths.set(tuple(sorted(depths.items())))
         try:
             with SharedCompute(self.tools_run_on) as shared:
-                shared.attach(list(self.agents or []))
+                made = [t.agent for t in self.tasks.values()
+                        if getattr(t.agent, "_made_from_task_config", False)]
+                shared.attach(list(self.agents or []) + made)
+                self._open_tools_sandbox = shared
                 yield shared
         finally:
+            self._open_tools_sandbox = None
             self._tools_scope_depths.reset(token)
 
     @property
@@ -4670,7 +4675,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """
         from ..agent.agent import Agent
         
-        return Agent(
+        agent = Agent(
             name=agent_config.get('name', 'TaskAgent'),
             role=agent_config.get('role'),
             goal=agent_config.get('goal'),
@@ -4679,6 +4684,14 @@ class AgentTeam(SpawnAnnounceProtocol):
             tools=agent_config.get('tools'),
             output='verbose' if self.verbose >= 1 else 'silent',
         )
+        if self.llm:
+            agent._apply_default_llm(self.llm)
+        if self.tools_run_on is not None:
+            # Its tools run where the team's run, not on the host.
+            agent._made_from_task_config = True
+            if self._open_tools_sandbox is not None:
+                self._open_tools_sandbox.attach([agent])
+        return agent
     
     def _get_planning_agent(self):
         """Lazy load PlanningAgent."""

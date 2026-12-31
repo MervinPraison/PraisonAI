@@ -86,3 +86,18 @@ def test_a_search_without_an_answer_drops_model_options(method):
 def test_a_saved_configuration_keeps_its_model():
     assert RAGConfig.from_dict(RAGConfig(model="gpt-5.5").to_dict()).model == "gpt-5.5"
     assert RAGConfig.from_dict({}).model is None
+
+
+@pytest.mark.parametrize("style", CALLS)
+def test_the_answer_model_of_an_agent_takes_every_model_option(monkeypatch, tmp_path, style):
+    from praisonaiagents import Agent
+    from praisonaiagents.agent.agent import _AgentAnswerModel
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(name="a", instructions="x", llm="gpt-4o-mini")
+    monkeypatch.setattr(agent, "_chat_completion", lambda messages, **kwargs: "14 days")
+    rag = RAG(knowledge=Store(), llm=_AgentAnswerModel(agent))
+
+    assert CALLS[style](rag, max_tokens=50, top_p=0.5) == "14 days"
