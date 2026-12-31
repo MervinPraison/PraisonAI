@@ -8,7 +8,7 @@ located in /docs/js/
 from pathlib import Path
 from typing import Optional, Set
 
-from .docs_extractor import BaseDocsExtractor, DocsFeatures
+from .docs_extractor import BaseDocsExtractor, DocsFeatures, validate_docs_dir
 
 
 class TypeScriptDocsExtractor(BaseDocsExtractor):
@@ -30,12 +30,12 @@ class TypeScriptDocsExtractor(BaseDocsExtractor):
         Returns:
             DocsFeatures with all TypeScript/JavaScript documentation topics
         """
+        validate_docs_dir(self.docs_root, "Documentation root")
+        validate_docs_dir(self.js_docs_path, "TypeScript documentation directory")
+
         features = DocsFeatures()
         categories = {}
-        
-        if not self.js_docs_path.exists():
-            return features
-        
+
         # Scan the entire js directory
         topics = self._scan_directory(self.js_docs_path, self.js_docs_path)
         features.topics = topics

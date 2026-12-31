@@ -8,7 +8,7 @@ located in /docs/rust/
 from pathlib import Path
 from typing import Optional, Set
 
-from .docs_extractor import BaseDocsExtractor, DocsFeatures
+from .docs_extractor import BaseDocsExtractor, DocsFeatures, validate_docs_dir
 
 
 class RustDocsExtractor(BaseDocsExtractor):
@@ -30,12 +30,12 @@ class RustDocsExtractor(BaseDocsExtractor):
         Returns:
             DocsFeatures with all Rust documentation topics
         """
+        validate_docs_dir(self.docs_root, "Documentation root")
+        validate_docs_dir(self.rust_docs_path, "Rust documentation directory")
+
         features = DocsFeatures()
         categories = {}
-        
-        if not self.rust_docs_path.exists():
-            return features
-        
+
         # Scan the entire rust directory
         topics = self._scan_directory(self.rust_docs_path, self.rust_docs_path)
         features.topics = topics

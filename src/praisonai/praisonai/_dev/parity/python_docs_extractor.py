@@ -16,7 +16,7 @@ Python docs are spread across multiple directories:
 from pathlib import Path
 from typing import List, Optional, Set
 
-from .docs_extractor import BaseDocsExtractor, DocsFeatures, DocsTopic
+from .docs_extractor import BaseDocsExtractor, DocsFeatures, DocsTopic, validate_docs_dir
 
 
 # Directories containing Python documentation (source of truth)
@@ -124,13 +124,15 @@ class PythonDocsExtractor(BaseDocsExtractor):
         Returns:
             DocsFeatures with all Python documentation topics
         """
+        validate_docs_dir(self.docs_root, "Python documentation root")
         features = DocsFeatures()
         categories = {}
         
         # Scan each Python doc directory
         for dir_name in PYTHON_DOC_DIRECTORIES:
             dir_path = self.docs_root / dir_name
-            if dir_path.exists() and dir_path.is_dir():
+            if dir_path.exists() or dir_path.is_symlink():
+                validate_docs_dir(dir_path, f"Python documentation directory '{dir_name}'")
                 topics = self._scan_directory(dir_path, self.docs_root)
                 # Filter out method-level docs
                 topics = [t for t in topics if not self._should_exclude_topic(t.name)]
@@ -139,6 +141,13 @@ class PythonDocsExtractor(BaseDocsExtractor):
                 # Group by category
                 if topics:
                     categories[dir_name] = [t.name for t in topics]
+
+        if not features.topics:
+            raise RuntimeError(
+                f"Python docs extractor found 0 documentation topics in content "
+                f"subdirectories under {self.docs_root}. "
+                "Ensure PraisonAIDocs is checked out and pass --docs-root <path>."
+            )
         
         # Also scan root-level MDX files
         root_topics = self._scan_root_files()

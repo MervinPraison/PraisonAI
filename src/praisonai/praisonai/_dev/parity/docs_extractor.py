@@ -4,11 +4,63 @@ Documentation Extractor Base Classes for PraisonAI SDK.
 Extracts documented topics from MDX files for parity tracking.
 """
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Protocol, Set
 import yaml
+
+from ._paths import find_repo_root
+
+
+def find_docs_root(repo_root: Optional[Path] = None) -> Path:
+    """
+    Locate the PraisonAIDocs ``docs/`` directory relative to the repo root.
+
+    Checks ``<repo>/PraisonAIDocs/docs`` (CI checkout layout) and
+    ``<repo>/../PraisonAIDocs/docs`` (sibling checkout layout). Raises
+    ``FileNotFoundError`` when neither exists so callers never silently
+    fall back to a machine-specific path or write zero-count trackers.
+    """
+    root = Path(repo_root).resolve() if repo_root is not None else find_repo_root()
+    candidates = (
+        root / "PraisonAIDocs" / "docs",
+        root.parent / "PraisonAIDocs" / "docs",
+    )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+
+    tried = ", ".join(str(c) for c in candidates)
+    raise FileNotFoundError(
+        f"Could not locate PraisonAIDocs/docs (checked: {tried}). "
+        "Clone PraisonAIDocs alongside the repository or pass --docs-root <path>."
+    )
+
+
+def validate_docs_dir(directory: Path, label: str = "Documentation directory") -> Path:
+    """
+    Verify that a documentation directory exists, is a directory, and is readable.
+
+    Raises:
+        FileNotFoundError: If ``directory`` does not exist.
+        NotADirectoryError: If ``directory`` is not a directory.
+        PermissionError: If ``directory`` cannot be read.
+    """
+    path = Path(directory)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{label} does not exist: {path}. "
+            "Pass --docs-root <path> pointing to a valid PraisonAIDocs/docs checkout."
+        )
+    if not path.is_dir():
+        raise NotADirectoryError(f"{label} is not a directory: {path}")
+    try:
+        next(path.iterdir(), None)
+    except PermissionError as exc:
+        raise PermissionError(f"{label} is not readable: {path}") from exc
+    return path
 
 
 @dataclass
@@ -74,7 +126,7 @@ class BaseDocsExtractor:
     def __init__(self, docs_root: Optional[Path] = None):
         """Initialize extractor with documentation root path."""
         if docs_root is None:
-            docs_root = Path("/Users/praison/PraisonAIDocs/docs")
+            docs_root = find_docs_root()
         self.docs_root = Path(docs_root).resolve()
     
     def _parse_frontmatter(self, file_path: Path) -> Dict[str, str]:
@@ -82,11 +134,14 @@ class BaseDocsExtractor:
         Parse YAML frontmatter from an MDX file.
         
         Returns dict with title, sidebarTitle, description, icon.
+
+        Raises:
+            OSError: If ``file_path`` cannot be read.
         """
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
                 content = f.read()
-        except (IOError, UnicodeDecodeError):
+        except UnicodeDecodeError:
             return {}
         
         # Match YAML frontmatter between --- markers
@@ -142,12 +197,12 @@ class BaseDocsExtractor:
         normalized_name = self._normalize_topic_name(raw_name)
         
         # Count lines in the file
-        line_count = 0
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
                 line_count = sum(1 for _ in f)
-        except (IOError, UnicodeDecodeError):
-            pass
+        except UnicodeDecodeError:
+            with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
+                line_count = sum(1 for _ in f)
         
         return DocsTopic(
             name=normalized_name,
@@ -169,15 +224,26 @@ class BaseDocsExtractor:
             
         Returns:
             List of DocsTopic objects
+
+        Raises:
+            OSError: If ``directory`` or any subdirectory/file cannot be read.
         """
         topics = []
         
         if not directory.exists():
             return topics
-        
-        for mdx_file in directory.rglob("*.mdx"):
-            topic = self._extract_topic_from_path(mdx_file, base_path)
-            if topic:
-                topics.append(topic)
+
+        def _raise_walk_error(error: OSError) -> None:
+            raise error
+
+        for root, dirnames, filenames in os.walk(directory, onerror=_raise_walk_error):
+            dirnames.sort()
+            root_path = Path(root)
+            for filename in sorted(filenames):
+                if not filename.endswith(".mdx"):
+                    continue
+                topic = self._extract_topic_from_path(root_path / filename, base_path)
+                if topic:
+                    topics.append(topic)
         
         return topics

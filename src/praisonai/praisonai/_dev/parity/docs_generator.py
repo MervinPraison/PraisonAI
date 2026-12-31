@@ -11,12 +11,19 @@ This is NOT a cross-SDK comparison. Each SDK is compared against its own docs.
 """
 
 import json
+import sys
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-from .docs_extractor import DocsFeatures, DocsTopic, BaseDocsExtractor
+from ._paths import find_repo_root
+from .docs_extractor import (
+    DocsFeatures,
+    DocsTopic,
+    BaseDocsExtractor,
+    find_docs_root,
+)
 from .ts_docs_extractor import TypeScriptDocsExtractor
 from .rust_docs_extractor import RustDocsExtractor
 from .python_docs_extractor import PythonDocsExtractor
@@ -258,13 +265,13 @@ class DocsParityGenerator:
         repo_root: Optional[Path] = None
     ):
         """Initialize generator with documentation and repository root paths."""
-        if docs_root is None:
-            docs_root = Path("/Users/praison/PraisonAIDocs/docs")
         if repo_root is None:
             repo_root = self._find_repo_root()
-        
-        self.docs_root = Path(docs_root).resolve()
         self.repo_root = Path(repo_root).resolve()
+
+        if docs_root is None:
+            docs_root = find_docs_root(self.repo_root)
+        self.docs_root = Path(docs_root).resolve()
         
         # Documentation extractors
         self.python_docs_extractor = PythonDocsExtractor(self.docs_root)
@@ -282,13 +289,22 @@ class DocsParityGenerator:
         self.rust_md_output = self.repo_root / "src" / "praisonai-rust" / "DOCS_PARITY.md"
     
     def _find_repo_root(self) -> Path:
-        """Find repository root by looking for .git directory."""
-        current = Path.cwd()
-        while current != current.parent:
-            if (current / ".git").exists():
-                return current
-            current = current.parent
-        return Path("/Users/praison/praisonai-package")
+        """Find the monorepo root (see ``_paths.find_repo_root``)."""
+        return find_repo_root()
+
+    def _refuse_empty_docs(self, docs: DocsFeatures, sdk: str, source: Path) -> None:
+        """Refuse to publish a tracker when no documentation topics were found.
+
+        An empty docs directory produces 0 documented categories and 0% parity
+        rather than an error, which would overwrite committed DOCS_PARITY files
+        with zeros.
+        """
+        if not docs.topics:
+            raise RuntimeError(
+                f"{sdk} docs extractor found 0 documentation topics in {source}. "
+                "Ensure PraisonAIDocs is checked out and pass --docs-root <path>; "
+                "refusing to write a parity tracker with zero counts."
+            )
     
     def _categorize_feature(self, feature_name: str, module_path: str = '') -> str:
         """Map a feature name (and optional module path) to its category."""
@@ -462,6 +478,7 @@ class DocsParityGenerator:
         # Get Python features and docs
         python_features = self.python_feature_extractor.extract()
         docs = self.python_docs_extractor.extract()
+        self._refuse_empty_docs(docs, "Python", self.docs_root)
         
         # Group by category
         feature_groups = self._group_features(python_features.exports)
@@ -500,6 +517,7 @@ class DocsParityGenerator:
         # Get TypeScript features and docs
         ts_features = self.ts_feature_extractor.extract()
         docs = self.ts_docs_extractor.extract()
+        self._refuse_empty_docs(docs, "TypeScript", self.ts_docs_extractor.js_docs_path)
         
         # Group by category
         feature_groups = self._group_features(ts_features.exports)
@@ -536,6 +554,7 @@ class DocsParityGenerator:
         # Get Rust features and docs
         rust_features = self.rust_feature_extractor.extract()
         docs = self.rust_docs_extractor.extract()
+        self._refuse_empty_docs(docs, "Rust", self.rust_docs_extractor.rust_docs_path)
         
         # Group by category
         feature_groups = self._group_features(rust_features.exports)
@@ -822,38 +841,35 @@ def generate_docs_parity(
 ) -> int:
     """Generate documentation parity tracker files."""
     generator = DocsParityGenerator(docs_root=docs_root, repo_root=repo_root)
+
+    target_specs = (
+        (('python', 'py', 'all'), generator.generate_python_parity, generator.python_md_output,
+         "Python", "docs/concepts, docs/features, etc.", None),
+        (('typescript', 'ts', 'all'), generator.generate_typescript_parity, generator.ts_md_output,
+         "TypeScript/JavaScript", "docs/js/", generator.scaffold_typescript_docs),
+        (('rust', 'rs', 'all'), generator.generate_rust_parity, generator.rust_md_output,
+         "Rust", "docs/rust/", generator.scaffold_rust_docs),
+    )
+    # Extract and validate all requested targets before writing any output so a
+    # missing, unreadable, or empty docs checkout never partially overwrites
+    # existing parity trackers.
+    prepared = [
+        (spec, spec[1]())
+        for spec in target_specs
+        if target in spec[0]
+    ]
+
     exit_code = 0
-    
-    if target in ('python', 'py', 'all'):
-        result = generator.write_python_markdown(check=check)
+    for (_, _, output_path, sdk_name, docs_label, scaffold_fn), data in prepared:
+        result = generator._write_markdown(data, output_path, sdk_name, docs_label, check)
         if result != 0:
             exit_code = result
         if include_json:
-            result = generator.write_python_json(check=check)
+            result = generator._write_json(data, output_path, check)
             if result != 0:
                 exit_code = result
-    
-    if target in ('typescript', 'ts', 'all'):
-        result = generator.write_typescript_markdown(check=check)
-        if result != 0:
-            exit_code = result
-        if include_json:
-            result = generator.write_typescript_json(check=check)
-            if result != 0:
-                exit_code = result
-        if scaffold:
-            generator.scaffold_typescript_docs()
-    
-    if target in ('rust', 'rs', 'all'):
-        result = generator.write_rust_markdown(check=check)
-        if result != 0:
-            exit_code = result
-        if include_json:
-            result = generator.write_rust_json(check=check)
-            if result != 0:
-                exit_code = result
-        if scaffold:
-            generator.scaffold_rust_docs()
+        if scaffold and scaffold_fn is not None:
+            scaffold_fn()
     
     # Copy parity files to docs folder
     if copy_docs and not check:
@@ -1011,17 +1027,21 @@ def main():
     
     args = parser.parse_args()
     
-    exit_code = generate_docs_parity(
-        docs_root=args.docs_root,
-        repo_root=args.repo_root,
-        target=args.target,
-        check=args.check,
-        include_json=args.json,
-        scaffold=args.scaffold,
-        copy_docs=args.copy_docs,
-        update_nav=args.update_nav,
-    )
-    
+    try:
+        exit_code = generate_docs_parity(
+            docs_root=args.docs_root,
+            repo_root=args.repo_root,
+            target=args.target,
+            check=args.check,
+            include_json=args.json,
+            scaffold=args.scaffold,
+            copy_docs=args.copy_docs,
+            update_nav=args.update_nav,
+        )
+    except (OSError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
     raise SystemExit(exit_code)
 
 
