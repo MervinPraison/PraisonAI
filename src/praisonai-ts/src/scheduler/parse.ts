@@ -66,17 +66,19 @@ function parseWords(text: string): { minute: number; hour: number; weekdays: str
  * clock in `timezone` (else PRAISONAI_SCHEDULE_TIMEZONE, else this computer's zone).
  */
 export function parseTime(text: string, timezone?: string): Date {
-  const [, date, hour = '00', minute = '00', second = '00', offset] =
-    /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(text.trim()) ?? [];
+  const [, date, hour = '00', minute = '00', second = '00', fraction, offset] =
+    /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/i.exec(text.trim()) ?? [];
+  // `.5` is 500 milliseconds; digits past the third are dropped, not rounded.
+  const milliseconds = fraction ? Number(fraction.slice(0, 3).padEnd(3, '0')) : 0;
   const utc = Date.parse(`${date}T${hour}:${minute}:${second}Z`);
   // 2026-02-30 is a date to `Date.parse`, in March.
   if (Number.isNaN(utc) || !new Date(utc).toISOString().startsWith(date)) throw new Error(`Not an ISO 8601 time: ${text}`);
-  if (offset) return new Date(`${date}T${hour}:${minute}:${second}${offset}`);
+  if (offset) return new Date(new Date(`${date}T${hour}:${minute}:${second}${offset}`).getTime() + milliseconds);
   // The cron engine knows the zones and their clock changes.
   const [, month, day] = date.split('-').map(Number);
   const from = new Date(utc - 26 * 3600_000);
   const at = nextCronTime(`${Number(minute)} ${Number(hour)} ${day} ${month} *`, from, timezone);
-  return new Date(at.getTime() + Number(second) * 1000);
+  return new Date(at.getTime() + Number(second) * 1000 + milliseconds);
 }
 
 /** Read a schedule expression. Throws an error that says what is accepted. */
