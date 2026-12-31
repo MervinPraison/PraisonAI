@@ -175,6 +175,12 @@ class RecipeConfig:
     # Raw config dict
     raw: Dict[str, Any] = field(default_factory=dict)
     
+    def __post_init__(self):
+        # In the one file of a single-agent recipe, a list of ``tools`` names the
+        # tools of its agent. Only a mapping holds permissions.
+        if not isinstance(self.tools, dict):
+            self.tools = {}
+    
     def get_allowed_tools(self) -> List[str]:
         """Get list of explicitly allowed tools."""
         return self._tool_names("allow")

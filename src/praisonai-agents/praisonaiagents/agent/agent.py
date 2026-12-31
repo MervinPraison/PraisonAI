@@ -101,7 +101,11 @@ class _AgentAnswerModel:
     def __init__(self, agent: "Agent"):
         self._agent = agent
 
-    def chat(self, messages: List[Dict[str, Any]], temperature: Optional[float] = None) -> str:
+    def chat(self, messages: List[Dict[str, Any]], temperature: Optional[float] = None,
+             **unused: Any) -> str:
+        if unused:  # this route has the agent's own settings for these
+            logger.warning("An agent's own RAG ignores %s; set them on the agent's model.",
+                           ", ".join(sorted(unused)))
         response = self._agent._chat_completion(
             messages, temperature=temperature, tools=[], stream=False  # [] = no tools, None = the agent's
         )
@@ -996,6 +1000,10 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
                 "max_retry_limit": "moved into execution=; use execution=ExecutionConfig(max_retry_limit=...).",
                 "max_execution_time": "moved into execution=; use execution=ExecutionConfig(max_execution_time=...).",
                 "user_id": "moved into memory=; use memory=MemoryConfig(user_id=...).",
+                "policy": (
+                    "is an attribute, not a parameter; set "
+                    "agent.policy = PolicyEngine(...) after creating the agent."
+                ),
                 "session_store": (
                     "it belongs to memory=; use "
                     "memory=MemoryConfig(session_store=..., session_id=...)."
@@ -2034,7 +2042,8 @@ Your Role: {self.role}
 
         # Store user_id
         self.user_id = user_id or _DEFAULT_USER_ID
-        self._user_named, self._team_named_user = bool(user_id), False
+        # The user this agent named itself, or None; a team can overwrite user_id.
+        self._own_user_id, self._team_named_user = user_id or None, False
         self.reasoning_steps = reasoning_steps
         self.plan_mode = plan_mode  # Read-only mode for planning
         self.planning = planning  # Enable planning mode
@@ -2059,6 +2068,10 @@ Your Role: {self.role}
         # Resolve auto-apply rules config: None/True -> auto-discover + apply,
         # False -> disabled, RulesConfig -> custom. Discovery-gated so zero-config
         # runs pay no cost when no instruction file is present.
+        # PRAISON_NO_RULES turns the default off for every construction path, e.g.
+        # for the agents of a YAML file; an explicit ``rules`` wins.
+        if rules is None and os.environ.get("PRAISON_NO_RULES", "").strip().lower() in ("1", "true", "yes"):
+            rules = False
         self._rules_config = None if isinstance(rules, bool) else rules
         self._rules_enabled = rules is not False
         
@@ -2548,12 +2561,22 @@ Your Role: {self.role}
             elif k in ("_tool_executor", "_cli_backend_session_locks"):
                 # Thread pools and locks can't be copied; the clone lazily builds its own.
                 continue
-            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events"):
+            elif k in ("_turn_lock", "_turn_loop_locks", "_skill_init_lock", "_external_events",
+                       "_skill_review_lock_obj"):
                 # Per-agent lazy locks and turn records. The clone builds its own if needed.
                 continue
-            elif k == "_Agent__hook_runner":
-                # Holds locks; rebuilt lazily on first use.
+            elif k == "_in_skill_review":
+                object.__setattr__(result, k, False)  # the copy runs no review yet
+            elif k in ("_active_turn_token", "_turns_in_flight"):
+                # A clone starts outside the source agent's running turn.
+                continue
+            elif k in ("_Agent__hook_runner", "_Agent__openai_client",
+                       "_unified_dispatcher", "_base_unified_dispatcher"):
+                # Hold locks and connections; rebuilt lazily on first use.
                 object.__setattr__(result, k, None)
+            elif k == "_last_error":
+                # Provider errors hold the HTTP response and can't be copied.
+                object.__setattr__(result, k, v)
             elif k in ("_Agent__cache_lock", "_knowledge_lock"):
                 object.__setattr__(result, k, threading.RLock())
             elif k in ("_cost_lock", "_auto_save_lock"):
@@ -2842,7 +2865,7 @@ Your Role: {self.role}
         clone._retrieval_config = copy.copy(self._retrieval_config)
         clone._knowledge_agent_id = self._knowledge_agent_id
         # Memory and knowledge are scoped to the user.
-        clone.user_id, clone._user_named = self.user_id, self._user_named
+        clone.user_id, clone._own_user_id = self.user_id, self._own_user_id
         clone._team_named_user = self._team_named_user
         # learn=False and tools=[] keep a bot's defaults off; unset and off look the same above.
         clone._learn_enabled = self._learn_enabled
@@ -5427,7 +5450,7 @@ Your Role: {self.role}
             logger.debug("RulesManager not available")
             self._rules_manager = None
         except Exception as e:
-            logger.debug(f"Could not initialize RulesManager: {e}")
+            logger.warning("The agent runs without its rules, they could not be loaded: %s", e)
             self._rules_manager = None
     
     def get_rules_context(self, file_path: Optional[str] = None, include_manual: Optional[List[str]] = None) -> str:
@@ -5920,7 +5943,7 @@ Your Role: {self.role}
                 unsupported = [k for k in scope if f"unexpected keyword argument '{k}'" in str(e)]
                 if not unsupported:
                     raise
-            named = self._user_named or self._team_named_user
+            named = self._own_user_id or self._team_named_user
             if unsupported == ["user_id"] and not named and self.user_id == _DEFAULT_USER_ID:
                 del scope["user_id"]  # nobody chose a user, so there is none to scope by
                 continue

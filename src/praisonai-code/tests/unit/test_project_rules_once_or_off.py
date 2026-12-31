@@ -79,3 +79,32 @@ def test_rules_can_be_turned_off(project, monkeypatch, how):
 
 def test_run_applies_the_rules_by_default(project):
     assert _run_agent()._build_system_prompt().count("ALPHA-RULE") == 1
+
+
+
+
+@pytest.mark.parametrize("how", [None, "flag", "config"])
+@pytest.mark.parametrize("profile", [False, True])
+def test_a_yaml_run_can_turn_them_off(project, monkeypatch, how, profile):
+    from praisonaiagents import Agent
+    from typer.testing import CliRunner
+
+    prompts = []
+
+    def runner(file_path, **options):
+        prompts.append(Agent(instructions="Help.")._build_system_prompt())
+
+    monkeypatch.setattr(run_cmd, "_run_from_file", runner)
+    monkeypatch.setattr(run_cmd, "_run_from_file_profiled", runner)
+    monkeypatch.setenv("PRAISON_NO_RULES", "")  # restored after the test
+    if how == "config":
+        (project / ".praisonai").mkdir()
+        (project / ".praisonai" / "config.toml").write_text("[rules]\nauto = false\n")
+    (project / "agents.yaml").write_text("framework: praisonai\nroles: {}\n")
+
+    options = (["--no-rules"] if how == "flag" else []) + (["--profile"] if profile else [])
+    result = CliRunner().invoke(run_cmd.app, [*options, "agents.yaml"])
+
+    assert result.exit_code == 0, result.output
+    assert len(prompts) == 1
+    assert ("ALPHA-RULE" in prompts[0]) is (how is None)

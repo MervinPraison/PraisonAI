@@ -12556,13 +12556,24 @@ class WebSocketGateway:
         """
 
         async def _run() -> None:
+            await asyncio.sleep(5)
             try:
-                await asyncio.sleep(5)
                 await self._replay_outbound_dlq(bot)
-            except asyncio.CancelledError:  # pragma: no cover — shutdown
-                raise
             except Exception as exc:  # pragma: no cover — recovery is best-effort
                 logger.debug("Outbound crash-recovery task failed: %s", exc)
+            # Once more after the claim timeout: only then is a claim from
+            # another host (an earlier container) known to be lost.
+            session = getattr(bot, "_session", None) or getattr(bot, "_session_mgr", None)
+            journal = getattr(session, "_ingress_journal", None)
+            for wait in (0, max(0, getattr(journal, "claim_timeout", 300)) + 5):
+                await asyncio.sleep(wait)
+                running = getattr(self, "_channel_bots", None)
+                if running is not None and bot not in running.values():
+                    return  # the channel was removed or replaced
+                try:
+                    await self._report_lost_messages(bot)
+                except Exception as exc:  # pragma: no cover — recovery is best-effort
+                    logger.warning("Could not report lost messages: %s", exc)
 
         try:
             asyncio.create_task(_run())
@@ -12720,7 +12731,10 @@ class WebSocketGateway:
         if journal is None:
             return
         try:
-            recovered = journal.replay()
+            # The lost ones are kept for ``_report_lost_messages``, if this bot can report.
+            can_report = (callable(getattr(sess, "lost_messages", None))
+                          and callable(getattr(bot, "send_message", None)))
+            recovered = journal.replay(keep_lost=can_report)
         except Exception as exc:  # pragma: no cover — defensive, recovery is best-effort
             logger.debug("Inbound crash-replay skipped: %s", exc)
             return
@@ -12730,6 +12744,51 @@ class WebSocketGateway:
                 "to pending on start (unblocked for redelivery/resume)",
                 recovered,
             )
+
+    @staticmethod
+    async def _report_lost_messages(bot: Any) -> int:
+        """Tell each chat whose message was lost when an earlier process ended.
+
+        One notice for each person and chat. An entry is settled only once its
+        notice was sent or parked for a later send, so a channel that is not
+        connected yet is tried again.
+        """
+        session = getattr(bot, "_session", None) or getattr(bot, "_session_mgr", None)
+        send_message = getattr(bot, "send_message", None)
+        if not callable(getattr(session, "lost_messages", None)) or not callable(send_message):
+            return 0
+        has_parked = getattr(getattr(bot, "_outbound_dlq", None), "_has_parked", None)
+        notice = "I was restarted before I could answer your message. Please send it again."
+        told = 0
+        for key, entries in session.lost_messages().items():
+            chat_id, thread_id, _user = key
+            # A redelivery may have taken one entry without clearing the group.
+            current = set(session.lost_messages().get(key, ()))
+            entries = [entry for entry in entries if entry in current]
+            if not entries:
+                continue
+            last = entries[-1]
+            try:
+                sent = await send_message(chat_id, notice, reply_to=last.message_id, thread_id=thread_id or None)
+                metadata = getattr(sent, "metadata", None)
+                if isinstance(metadata, dict) and "error" in metadata:
+                    raise RuntimeError(metadata["error"] or "the adapter could not send it")
+            except Exception as exc:  # noqa: BLE001 — one chat must not stop the others
+                logger.warning("Lost-message notice to %s failed: %s", chat_id, exc)
+                try:
+                    if not callable(has_parked) or not await asyncio.to_thread(
+                        has_parked, last.platform, chat_id, notice, thread_id, last.message_id,
+                    ):
+                        continue
+                except Exception as probe_error:  # noqa: BLE001 — retry when the queue is available
+                    logger.warning("Could not verify the parked notice to %s: %s", chat_id, probe_error)
+                    continue
+            settled = sum(session._ingress_journal.complete_lost(entry) for entry in entries)
+            if settled:
+                told += 1
+        if told:
+            logger.info("Told %d chat(s) that a message was lost in a restart", told)
+        return told
 
     @staticmethod
     async def _replay_outbound_dlq(bot: Any) -> None:

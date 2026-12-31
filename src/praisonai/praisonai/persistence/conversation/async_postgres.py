@@ -13,6 +13,7 @@ import time
 from typing import List, Optional
 
 from .base import AsyncConversationStore, ConversationSession, ConversationMessage, validate_identifier
+from ._ops import created_meanwhile
 from ._rows import message_from_row, session_from_row
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
         password: str = "",
         table_prefix: str = "praison_",
         pool_size: int = 10,
+        auto_create_tables: bool = True,
     ):
         """
         Initialize async PostgreSQL store.
@@ -54,6 +56,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
             password: Database password
             table_prefix: Prefix for table names
             pool_size: Connection pool size
+            auto_create_tables: Create tables if they don't exist
         """
         self.url = url
         self.host = host
@@ -64,6 +67,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
         validate_identifier(table_prefix, "table_prefix")
         self.table_prefix = table_prefix
         self.pool_size = pool_size
+        self.auto_create_tables = auto_create_tables
         self._pool = None
         self._initialized = False
         self._init_lock = None
@@ -101,8 +105,19 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                     max_size=self.pool_size
                 )
             
-            await self._create_tables()
+            if self.auto_create_tables:
+                await self._create_tables()
             self._initialized = True
+    
+    @staticmethod
+    async def _create(conn, statement: str) -> None:
+        """Run a ``CREATE ... IF NOT EXISTS``, also when another process does the same."""
+        try:
+            await conn.execute(statement)
+        except Exception as e:
+            if not created_meanwhile(e):
+                raise
+            await conn.execute(statement)
     
     async def _create_tables(self):
         """Create required tables if they don't exist."""
@@ -110,7 +125,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
         messages_table = f"{self.table_prefix}messages"
         
         async with self._pool.acquire() as conn:
-            await conn.execute(f"""
+            await self._create(conn, f"""
                 CREATE TABLE IF NOT EXISTS {sessions_table} (
                     session_id VARCHAR(255) PRIMARY KEY,
                     user_id VARCHAR(255),
@@ -123,7 +138,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 )
             """)
             
-            await conn.execute(f"""
+            await self._create(conn, f"""
                 CREATE TABLE IF NOT EXISTS {messages_table} (
                     id VARCHAR(255) PRIMARY KEY,
                     session_id VARCHAR(255) REFERENCES {sessions_table}(session_id) ON DELETE CASCADE,
@@ -136,7 +151,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 )
             """)
             
-            await conn.execute(f"""
+            await self._create(conn, f"""
                 CREATE INDEX IF NOT EXISTS idx_{messages_table}_session 
                 ON {messages_table}(session_id)
             """)
@@ -152,9 +167,7 @@ class AsyncPostgresConversationStore(AsyncConversationStore):
                 try:
                     await conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {target}")
                 except Exception as e:
-                    # Another process that starts at the same moment may win the
-                    # race for the name (unique_violation, duplicate_table).
-                    if getattr(e, "sqlstate", None) in ("23505", "42P07"):
+                    if created_meanwhile(e):
                         continue
                     # An index only adds speed, so the store works without it.
                     logger.warning("Index %s was not created: %s", index, e)

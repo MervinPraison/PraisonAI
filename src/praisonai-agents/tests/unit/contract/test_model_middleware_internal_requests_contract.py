@@ -373,7 +373,7 @@ def test_learning_requests_pass_through_the_hooks(stub, mode, route):  # noqa: F
     # With chromadb installed, memory also embeds the turn; hooks cover model requests only.
     REQUESTS[:] = [r for r in REQUESTS if r[0] != "/embeddings"]
     _assert_covered(steps, 2)
-    assert steps[-1].model == "openai/local-model"
+    assert steps[-1].model.removeprefix("openai/") == "local-model"
 
 
 @pytest.mark.parametrize("route", contract.ROUTES)

@@ -18,6 +18,8 @@ LAYOUTS = {
     "task of a role": "roles:\n  helper:\n    tasks: {t: {tools: [execute_command]}}\n",
     "top-level tasks": "agents:\n  - name: helper\ntasks: [{agent: helper, tools: [execute_command]}]\n",
     "top-level task mapping": "agents:\n  - name: helper\ntasks: {t: {tools: [execute_command]}}\n",
+    "single": "name: helper\ntools: [execute_command]\n",
+    "single text": "name: helper\ntools: execute_command\n",
 }
 
 

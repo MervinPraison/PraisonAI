@@ -2646,6 +2646,7 @@ def run_main(
     # Check if target is a file or prompt (case-insensitive extension, shared
     # with the stdin-ingestion gate above so both decisions stay consistent).
     is_file = is_yaml_target
+    rules_off = bool(is_file and (no_rules or _auto_rules_off_in_config()))
     # A session named by the file (not by --session/--continue) is reused by each
     # run, so the team restore must leave the tasks that are due again to run.
     reuse_declared = bool(declared_session) and not fork and not no_save
@@ -2680,7 +2681,8 @@ def run_main(
             # Profiling for YAML file execution
             def run_profiled_yaml(file_path, **kwargs):
                 _, _, file_permissions, _ = _apply_config_defaults(None, None, flag_rules)
-                return _run_from_file_profiled(file_path, permissions_config=file_permissions, **kwargs)
+                with _rules_off_for_the_run(rules_off):
+                    return _run_from_file_profiled(file_path, permissions_config=file_permissions, **kwargs)
 
             _run_yaml_with_output(
                 run_profiled_yaml,
@@ -2737,7 +2739,8 @@ def run_main(
                 if worktree:
                     workspace_prompt()
                 _, _, file_permissions, _ = _apply_config_defaults(None, None, flag_rules)
-                return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
+                with _rules_off_for_the_run(rules_off):
+                    return _run_from_file(file_path, permissions_config=file_permissions, **kwargs)
 
         _run_yaml_with_output(
             run_yaml,
@@ -4019,6 +4022,29 @@ def _rules_disabled(no_rules: bool) -> bool:
     return no_rules or os.environ.get("PRAISON_NO_RULES", "").strip().lower() in (
         "1", "true", "yes",
     )
+
+
+@contextmanager
+def _rules_off_for_the_run(off: bool):
+    """Set ``PRAISON_NO_RULES`` while a file runs.
+
+    Its agents are built from the file, so this is the way to reach all of them.
+    The variable is put back, for a caller that goes on in the same process.
+    """
+    if not off:
+        yield
+        return
+    import os
+
+    previous = os.environ.get("PRAISON_NO_RULES")
+    os.environ["PRAISON_NO_RULES"] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("PRAISON_NO_RULES", None)
+        else:
+            os.environ["PRAISON_NO_RULES"] = previous
 
 
 def _auto_rules_off_in_config() -> bool:

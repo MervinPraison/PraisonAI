@@ -20,10 +20,14 @@ logger = get_logger(__name__)
 # Named options of retrieve() and of a store's search(): never sent to the model
 _SEARCH_ONLY_OPTIONS = ("top_k", "limit", "hybrid", "rerank", "filters", "visible_to")
 
+# Options of one model call: never sent to the store
+_MODEL_OPTIONS = ("temperature", "max_tokens", "top_p", "stop", "seed", "presence_penalty",
+                  "frequency_penalty", "reasoning_effort")
+
 
 def _model_options(options: Dict[str, Any]) -> Dict[str, Any]:
-    """The options of one call that a non-streamed model request takes."""
-    return {k: options[k] for k in ("temperature",) if options.get(k) is not None}
+    """The options that belong to the model, without those that are None."""
+    return {k: options[k] for k in _MODEL_OPTIONS if options.get(k) is not None}
 
 
 class DefaultCitationFormatter:
@@ -210,6 +214,7 @@ class RAG:
         **kwargs,
     ) -> List[Any]:
         """Retrieve, then rerank; the options apply to this call only."""
+        kwargs = {k: v for k, v in kwargs.items() if k not in _MODEL_OPTIONS}
         if hybrid is None and self._strategy_name(None) == RetrievalStrategy.HYBRID.value:
             hybrid = True
         results = self._retrieve(query=query, top_k=top_k, rerank=rerank, hybrid=hybrid, **kwargs)

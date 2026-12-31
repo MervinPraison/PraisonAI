@@ -2905,16 +2905,18 @@ class ToolExecutionMixin:
             execution_time_ms=(time.time() - start_time) * 1000
         )
 
-    def _apply_after_agent_results(self, response, after_agent_input, results):
+    def _apply_after_agent_results(self, response, after_agent_input, results, *, update_history=True):
         """Honour AFTER_AGENT hook outcomes on the final response.
 
         A blocking hook/plugin (``GuardrailBlocked`` / ``PluginDecision.deny``)
         replaces the returned value with a visible refusal marker, mirroring
         the BEFORE_LLM block. Otherwise a string rewrite (e.g. PII redaction)
         is adopted so it actually reaches the caller. The matching in-memory
-        assistant turn is updated too, so later turns and auto-memory never
-        see the withheld or unredacted text. Interaction callbacks, verbose
-        display and session/DB persistence run earlier and are not gated here.
+        assistant turn is updated by default, so later turns and auto-memory
+        never see the withheld or unredacted text. Set update_history=False
+        for an outcome whose turn recorded no assistant message.
+        Interaction callbacks, verbose display and session/DB persistence run
+        earlier and are not gated here.
         """
         if self._hook_runner.is_blocked(results):
             reason = self._hook_runner.get_blocking_reason(results) or "Blocked by hook"
@@ -2924,7 +2926,7 @@ class ToolExecutionMixin:
             final = after_agent_input.response
         else:
             return response
-        if final != response and isinstance(response, str):
+        if update_history and final != response and isinstance(response, str):
             # Prefer this turn's own messages (by identity) so a concurrent
             # turn with identical text is never touched; fall back to a
             # content match over shared history for untracked callers.

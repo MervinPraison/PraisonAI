@@ -488,6 +488,18 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
     def _key(self, row_id: int) -> tuple[str, int]:
         return (str(self.path.resolve()), row_id)
 
+    def _has_parked(self, platform: str, channel_id: str, reply_text: str, thread_id: str, reply_to: str) -> bool:
+        """Check whether this account has a durable record for the exact reply."""
+        with self._lock, self._connect() as conn:
+            return conn.execute(
+                """SELECT 1 FROM outbound_entries
+                   WHERE account IN ('', ?) AND platform = ? AND channel_id = ?
+                     AND reply_text = ? AND thread_id = ? AND reply_to = ? AND ts > ?
+                   LIMIT 1""",
+                (self.account, platform, channel_id, reply_text, thread_id, reply_to,
+                 time.time() - self.ttl_seconds),
+            ).fetchone() is not None
+
     async def begin_outbound(
         self,
         *,

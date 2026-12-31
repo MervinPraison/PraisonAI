@@ -38,6 +38,7 @@ SWITCHES: Dict[str, Optional[FrozenSet[str]]] = {
     "PRAISON_SHELL": frozenset({"unsafe", "raw", "host"}),
     "PRAISONAI_*_AUTH": frozenset({"disabled"}),
     "PRAISONAI_*_SSL_VERIFY": frozenset({"0", "false", "no"}),
+    "PRAISON_NO_RULES": frozenset({"1", "true", "yes"}),  # rules can hold restrictions
     "SKILL_WRITE_APPROVAL": frozenset({"0", "false", "no", "off", "disabled"}),
     "SKILL_CAPABILITY_ENFORCEMENT": frozenset({"disabled", "off", "telemetry", "log"}),
 }

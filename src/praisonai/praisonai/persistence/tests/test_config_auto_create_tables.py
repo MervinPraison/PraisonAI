@@ -62,3 +62,24 @@ def test_mode_guard(monkeypatch, mode, expected):
         conversation_store="sqlite", auto_create_tables=False, conversation_options={"mode": mode},
     ))
     assert ("auto_create_tables" in calls[0]) is expected
+
+
+
+
+@pytest.mark.parametrize("backend,mode", [
+    ("postgres", "async"), ("async_postgres", "auto"), ("asyncpg", "auto"), ("Postgres_Async", "auto"),
+])
+def test_async_postgres_honors_the_opt_out(backend, mode):
+    store = create_stores_from_config(PersistenceConfig(
+        conversation_store=backend, conversation_url="postgresql://localhost/none",
+        auto_create_tables=False, conversation_options={"mode": mode},
+    ))["conversation"]
+    assert store.auto_create_tables is False
+
+
+@pytest.mark.parametrize("backend", ["mysql", "sqlite"])
+def test_async_stores_without_the_flag_still_open(backend):
+    store = create_stores_from_config(PersistenceConfig(
+        conversation_store=backend, auto_create_tables=False, conversation_options={"mode": "async"},
+    ))["conversation"]
+    assert store is not None

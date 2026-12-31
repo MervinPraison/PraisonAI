@@ -2096,6 +2096,8 @@ class AgentsGenerator:
 
         parser = YAMLWorkflowParser()
         workflow = parser.parse_string(yaml_content)
+        # Recipes that the workflow includes are parsed while it runs.
+        workflow._tool_timeout = cli_timeout
 
         for name in cli_backend_entities:
             cli_backend_config = workflow_entities[name]['cli_backend']

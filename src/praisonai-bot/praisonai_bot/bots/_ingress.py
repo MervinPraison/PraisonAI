@@ -27,6 +27,7 @@ Storage schema::
         claimed_at REAL,
         completed_at REAL,
         attempts INTEGER DEFAULT 0,
+        owner TEXT,  -- process that works on a claimed entry
         UNIQUE(platform, account, channel_id, message_id)
     )
 
@@ -45,15 +46,19 @@ Public API:
   - claim(key) -> ClaimContext  
   - complete(key)
   - replay() -> int
+  - lost() -> list of entries whose process ended during the turn
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
+import socket
 import sqlite3
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,6 +80,8 @@ _DEFAULT_MAX_ATTEMPTS = 5
 # quickly does not permanently drop a deliverable inbound message. 6h ≫ any
 # realistic channel incident yet well under the 30-day retention TTL.
 _DEFAULT_DEAD_LETTER_MIN_AGE_SECONDS = 6 * 3600
+# Tells this process from an earlier one that had the same process id.
+_PROCESS = uuid.uuid4().hex
 
 
 if TYPE_CHECKING:
@@ -145,6 +152,7 @@ class JournalEntry:
     claimed_at: Optional[float]
     completed_at: Optional[float]  
     attempts: int
+    owner: Optional[str] = None
 
 
 class ClaimContext:
@@ -260,6 +268,13 @@ class InboundJournal:
                     UNIQUE(platform, account, channel_id, message_id)
                 )
             """)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(ingress_journal)")}
+            if "owner" not in columns:
+                try:
+                    conn.execute("ALTER TABLE ingress_journal ADD COLUMN owner TEXT")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e):  # another process added it
+                        raise
             conn.execute("CREATE INDEX IF NOT EXISTS idx_status ON ingress_journal(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ts ON ingress_journal(ts)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_claimed_at ON ingress_journal(claimed_at)")
@@ -360,6 +375,40 @@ class InboundJournal:
                 WHERE id = ?
             """, (time.time(), entry_id))
     
+    def complete_lost(self, entry: JournalEntry) -> bool:
+        """Settle a lost claim only while its original owner and timestamp still match."""
+        with self._lock, self._connect() as conn:
+            updated = conn.execute(
+                """UPDATE ingress_journal SET status = 'completed', completed_at = ?
+                   WHERE id = ? AND status = 'claimed' AND owner = ? AND claimed_at IS ?""",
+                (time.time(), entry.id, entry.owner, entry.claimed_at),
+            )
+            return updated.rowcount == 1
+
+    def disown(self, key: str) -> None:
+        """Keep a claim whose turn was cancelled on purpose out of :meth:`lost`."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE ingress_journal SET owner = NULL WHERE id = ?",
+                (self._extract_id_from_key(key),),
+            )
+
+    def lost(self) -> List[JournalEntry]:
+        """Return the entries whose process ended during the turn, oldest first.
+
+        Entries from before the ``owner`` column are not returned; ``replay()``
+        handles them as before.
+        """
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("""
+                SELECT id, ts, platform, account, channel_id, message_id,
+                       payload, status, claimed_at, completed_at, attempts, owner
+                FROM ingress_journal
+                WHERE status = 'claimed' AND owner IS NOT NULL
+                ORDER BY id
+            """).fetchall()
+        return [e for e in (JournalEntry(*row) for row in rows) if self._owner_gone(e)]
+
     def get_authority(self, key: str) -> Optional[Dict[str, Any]]:
         """Return the authority frozen with this entry at admission, if any.
 
@@ -393,6 +442,21 @@ class InboundJournal:
         ) is None
 
     # ── Internal Implementation ────────────────────────────────────
+    def _owner_gone(self, entry: JournalEntry) -> bool:
+        """Whether the process that claimed *entry* has ended."""
+        if not entry.owner:
+            return False
+        host, pid, process = entry.owner.rsplit("|", 2)
+        if host != socket.gethostname():
+            # A new container has a new host name, and its processes cannot be
+            # looked up from here: rely on the age of the claim.
+            return time.time() - (entry.claimed_at or 0) > self.claim_timeout
+        if int(pid) == os.getpid():
+            return process != _PROCESS
+        from ..gateway.port_utils import is_process_running
+
+        return not is_process_running(int(pid))
+
     def _claim_entry(self, key: str) -> None:
         """Mark entry as claimed for processing."""
         entry_id = self._extract_id_from_key(key)
@@ -400,9 +464,9 @@ class InboundJournal:
         with self._lock, self._connect() as conn:
             conn.execute("""
                 UPDATE ingress_journal
-                SET status = 'claimed', claimed_at = ?, attempts = attempts + 1
+                SET status = 'claimed', claimed_at = ?, attempts = attempts + 1, owner = ?
                 WHERE id = ? AND status IN ('pending', 'claimed')
-            """, (time.time(), entry_id))
+            """, (time.time(), f"{socket.gethostname()}|{os.getpid()}|{_PROCESS}", entry_id))
     
     def _release_claim(self, key: str) -> None:
         """Release claim without completing (for crash recovery)."""
@@ -451,7 +515,7 @@ class InboundJournal:
         row = conn.execute(
             """
             SELECT id, ts, platform, account, channel_id, message_id,
-                   payload, status, claimed_at, completed_at, attempts
+                   payload, status, claimed_at, completed_at, attempts, owner
             FROM ingress_journal
             WHERE platform = ? AND account = ? AND channel_id = ? AND message_id = ?
             """,
@@ -476,7 +540,10 @@ class InboundJournal:
         stale_claim = (
             status == "claimed"
             and claimed_at is not None
-            and time.time() - claimed_at > self.claim_timeout
+            and (
+                time.time() - claimed_at > self.claim_timeout
+                or self._owner_gone(entry)
+            )
         )
         if status == "claimed" and not stale_claim:
             # Active claim still within timeout — do not disturb it.
@@ -598,8 +665,11 @@ class InboundJournal:
         )
         return bool(decision.dead_letter)
 
-    def replay(self) -> int:
+    def replay(self, *, keep_lost: bool = False) -> int:
         """Find and replay stale claimed entries. Returns count replayed.
+
+        ``keep_lost=True`` leaves the entries that :meth:`lost` returns as they
+        are, for a caller that tells their chats.
 
         Entries whose ``attempts`` have reached ``max_attempts`` are NOT
         reset to ``pending``. Instead they are routed to the optional
@@ -620,11 +690,14 @@ class InboundJournal:
             # Find stale claimed entries, capturing attempts to decide fate.
             cur = conn.execute("""
                 SELECT id, ts, platform, account, channel_id, message_id,
-                       payload, status, claimed_at, completed_at, attempts
+                       payload, status, claimed_at, completed_at, attempts, owner
                 FROM ingress_journal
                 WHERE status = 'claimed' AND claimed_at <= ?
             """, (stale_cutoff,))
             stale = [JournalEntry(*row) for row in cur.fetchall()]
+            if keep_lost:
+                # One that used up its attempts is still quarantined below.
+                stale = [e for e in stale if not self._owner_gone(e) or self._should_quarantine(e)]
 
             for entry in stale:
                 # Quarantine decision (Issue #3519): an exhausted entry is only

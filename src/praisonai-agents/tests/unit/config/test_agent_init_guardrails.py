@@ -84,3 +84,34 @@ def test_agent_stores_what_the_resolver_returns(monkeypatch, value):
     config, guardrail, retries = _r(value)
     assert agent._guardrails_config is config
     assert (agent.guardrail, agent.max_guardrail_retries) == (guardrail, retries)
+
+
+def test_the_advice_for_tool_policies_works():
+    """Every refusal names agent.policy, and an agent set up that way denies the tool."""
+    import pytest
+    from praisonaiagents import Agent, GuardrailConfig
+    from praisonaiagents.policy import PolicyConfig, PolicyEngine
+
+    calls = []
+
+    def fetch_price(item: str) -> str:
+        """Get a price."""
+        calls.append(item)
+        return "5"
+
+    engine = PolicyEngine(PolicyConfig(rules=[{"resource": "tool:fetch_*", "action": "deny"}]))
+    base = {"instructions": "x", "llm": "gpt-4o-mini", "api_key": "sk-test", "output": "silent"}
+    for error, refused in (
+        (ValueError, {"guardrails": ["policy:strict"]}),
+        (ValueError, {"guardrails": GuardrailConfig(policies=["policy:strict"])}),
+        (TypeError, {"policy": engine}),
+    ):
+        with pytest.raises(error) as caught:
+            Agent(**base, **refused)
+        assert "agent.policy = PolicyEngine(...)" in str(caught.value)
+        assert "Agent(policy=" not in str(caught.value)
+
+    agent = Agent(**base, tools=[fetch_price])
+    agent.policy = engine
+    assert agent.execute_tool("fetch_price", {"item": "tea"})["policy_denied"] is True
+    assert calls == []

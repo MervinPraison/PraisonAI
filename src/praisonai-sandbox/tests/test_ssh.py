@@ -369,3 +369,11 @@ async def test_lost_connection_without_a_limit_is_a_failure(local_ssh):
     local_ssh._connection.run.side_effect = asyncio.TimeoutError("connection timed out")
     result = await local_ssh.run_command("true")
     assert (result.status, result.error) == (SandboxStatus.FAILED, "connection timed out")
+
+
+@needs_shell
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limits", LIMITS)
+async def test_a_path_of_the_caller_does_not_hide_the_wrappers(local_ssh, limits):
+    result = await local_ssh.run_command(["/bin/echo", "ok"], limits=limits, env={"PATH": "/nonexistent"})
+    assert (result.status, result.stdout) == (SandboxStatus.COMPLETED, "ok\n")

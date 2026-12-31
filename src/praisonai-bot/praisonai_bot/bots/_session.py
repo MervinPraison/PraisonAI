@@ -3056,6 +3056,14 @@ class BotSessionManager:
                     # Store response to return after cleanup
                     result = response
                     
+            except asyncio.CancelledError:
+                # Stopped on purpose, so the next start must not report it as lost.
+                if journal_key is not None:
+                    try:
+                        self._ingress_journal.disown(journal_key)
+                    except Exception as e:  # must not replace the cancellation
+                        logger.warning("Could not release the claim of a cancelled turn: %s", e)
+                raise
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 
                 if journal_key is not None and not may_repeat(e):
@@ -3574,6 +3582,24 @@ class BotSessionManager:
         if self._last_journal_key == key:
             self._last_journal_key = None
         return True
+
+    def lost_messages(self) -> Dict[Tuple[str, str, str], List[Any]]:
+        """Messages of this bot whose turn ended with the process, by chat.
+
+        The key is ``(chat id, thread id, user id)``; the values are the journal
+        entries, oldest first.
+        """
+        found: Dict[Tuple[str, str, str], List[Any]] = {}
+        for entry in self._ingress_journal.lost() if self._ingress_journal else []:
+            # "name:key" for a bot with a token; a bot without one takes no other bot's entries.
+            mine = (entry.account.endswith(f":{self._bot_key}") if self._bot_key
+                    else ":" not in entry.account)
+            if entry.platform != self._platform or not mine:
+                continue
+            data = json.loads(entry.payload)
+            where = (entry.channel_id, data.get("thread_id") or "", data.get("user_id") or "")
+            found.setdefault(where, []).append(entry)
+        return found
 
     def _should_reset_session(self, storage_key: str) -> bool:
         """Check if a session should be reset based on the policy.

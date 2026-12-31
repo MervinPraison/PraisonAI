@@ -1261,11 +1261,15 @@ class AgentTeam(SpawnAnnounceProtocol):
         self.max_iter = _max_iter
 
         # Pass user_id and autonomy to each agent
+        self._user_named = _user_named
         for agent in agents:
-            agent.user_id = self.user_id
+            own_user_id = None
             # Once the agent or its team named a user, it never searches knowledge without one.
             if hasattr(agent, "_team_named_user"):  # a member of another class may not have it
                 agent._team_named_user = _user_named
+                own_user_id = agent._own_user_id
+            # A user named by the team wins; its default does not replace a user the agent named.
+            agent.user_id = self.user_id if _user_named else own_user_id or self.user_id
             # Propagate autonomy config to agents that don't already have it
             if self._autonomy is not None and self._autonomy is not False:
                 if not agent.autonomy_enabled:
@@ -2643,6 +2647,10 @@ class AgentTeam(SpawnAnnounceProtocol):
     _tools_scope_depths: "contextvars.ContextVar" = contextvars.ContextVar(
         "praisonai_tools_scope_depths", default=()
     )
+    # The open sandbox of each team, per run like the depths above.
+    _open_tools_sandboxes: "contextvars.ContextVar" = contextvars.ContextVar(
+        "praisonai_open_tools_sandboxes", default=()
+    )
 
     # ── re-entrancy ownership ────────────────────────────────────────────────
     # A ContextVar, not an instance attribute keyed by threading.get_ident():
@@ -2681,8 +2689,16 @@ class AgentTeam(SpawnAnnounceProtocol):
         token = self._tools_scope_depths.set(tuple(sorted(depths.items())))
         try:
             with SharedCompute(self.tools_run_on) as shared:
-                shared.attach(list(self.agents or []))
-                yield shared
+                made = [t.agent for t in self.tasks.values()
+                        if getattr(t.agent, "_made_from_task_config", False)]
+                shared.attach(list(self.agents or []) + made)
+                opened = dict(self._open_tools_sandboxes.get())
+                opened[key] = shared
+                held = self._open_tools_sandboxes.set(tuple(opened.items()))
+                try:
+                    yield shared
+                finally:
+                    self._open_tools_sandboxes.reset(held)
         finally:
             self._tools_scope_depths.reset(token)
 
@@ -4667,7 +4683,7 @@ class AgentTeam(SpawnAnnounceProtocol):
         """
         from ..agent.agent import Agent
         
-        return Agent(
+        agent = Agent(
             name=agent_config.get('name', 'TaskAgent'),
             role=agent_config.get('role'),
             goal=agent_config.get('goal'),
@@ -4675,8 +4691,22 @@ class AgentTeam(SpawnAnnounceProtocol):
             llm=agent_config.get('llm'),
             tools=agent_config.get('tools'),
             output='verbose' if self.verbose >= 1 else 'silent',
-            memory=self.memory
         )
+        if self.llm:
+            agent._apply_default_llm(self.llm)
+        # The user and the autonomy that the members of the team were given.
+        agent._team_named_user = self._user_named
+        agent.user_id = self.user_id
+        if self._autonomy is not None and self._autonomy is not False and not agent.autonomy_enabled:
+            agent._init_autonomy(self._autonomy)
+        if self.tools_run_on is not None:
+            # Its tools run where the team's run, not on the host.
+            agent._made_from_task_config = True
+            shared = dict(self._open_tools_sandboxes.get()).get(id(self))
+            if shared is None:
+                raise RuntimeError("The team's tools_run_on sandbox is not open; start the team to run this task.")
+            shared.attach([agent])
+        return agent
     
     def _get_planning_agent(self):
         """Lazy load PlanningAgent."""
