@@ -582,8 +582,14 @@ def cleanup_telemetry_resources():
     if _telemetry_executor:
         try:
             import os
+            import time
             shutdown_timeout = float(os.environ.get('PRAISONAI_TELEMETRY_SHUTDOWN_TIMEOUT', '5.0'))
-            _telemetry_executor.shutdown(wait=True, timeout=shutdown_timeout)
+            # ThreadPoolExecutor.shutdown() takes no timeout: stop it, then wait
+            # for its workers up to the configured limit.
+            _telemetry_executor.shutdown(wait=False)
+            deadline = time.monotonic() + shutdown_timeout
+            for worker in list(getattr(_telemetry_executor, "_threads", ())):
+                worker.join(max(0.0, deadline - time.monotonic()))
         except Exception as e:
             import logging
             logging.getLogger(__name__).debug(f"Telemetry executor shutdown error: {e}")
