@@ -33,6 +33,7 @@ def env_dirs(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("PRAISONAI_HOME", str(home / ".praisonai"))
+    monkeypatch.setattr("praisonaiagents.permissions.user_rules._policies", [])
     monkeypatch.setattr(
         "praisonaiagents.permissions.manager.DEFAULT_PERMISSIONS_DIR",
         str(home / ".praisonai" / "permissions"),
