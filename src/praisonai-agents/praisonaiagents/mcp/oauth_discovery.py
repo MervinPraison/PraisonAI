@@ -17,7 +17,7 @@ posture used elsewhere in the MCP transports. Requests go through
 """
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 from praisonaiagents._logging import get_logger
@@ -109,6 +109,62 @@ def _get_json(url: str, timeout: float = 10.0, max_redirects: int = 3) -> Dict[s
     return resp.json()
 
 
+def _normalize_http_url(url: Any) -> Optional[Tuple[str, str, int, str, str]]:
+    """Return ``(scheme, host, port, path, query)`` for an HTTP(S) URL, or None."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username or parsed.password or parsed.fragment:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    path = (parsed.path or "").rstrip("/")
+    return (scheme, host, port, path, parsed.query or "")
+
+
+def _same_origin(url_a: Any, url_b: Any) -> bool:
+    """Return True if two HTTP(S) URLs share scheme, host, and effective port."""
+    norm_a = _normalize_http_url(url_a)
+    norm_b = _normalize_http_url(url_b)
+    return norm_a is not None and norm_b is not None and norm_a[:3] == norm_b[:3]
+
+
+def validate_protected_resource(server_url: str, resource: Any) -> bool:
+    """Validate RFC 9728 section 3.3 ``resource`` against ``server_url``."""
+    res = _normalize_http_url(resource)
+    srv = _normalize_http_url(server_url)
+    if res is None or srv is None:
+        return False
+    r_scheme, r_host, r_port, r_path, r_query = res
+    s_scheme, s_host, s_port, s_path, s_query = srv
+    if (r_scheme, r_host, r_port) != (s_scheme, s_host, s_port):
+        return False
+    if r_path and s_path != r_path and not s_path.startswith(r_path + "/"):
+        return False
+    if r_query and r_query != s_query:
+        return False
+    return True
+
+
+def validate_issuer_match(expected_issuer: str, advertised_issuer: Any) -> bool:
+    """Validate RFC 8414 section 3.3 / RFC 9207 issuer equality."""
+    exp = _normalize_http_url(expected_issuer)
+    adv = _normalize_http_url(advertised_issuer)
+    if exp is None or adv is None:
+        return False
+    if exp[4] or adv[4]:
+        return False
+    return exp[:4] == adv[:4]
+
+
 def _wellknown_candidates(server_url: str) -> List[str]:
     """Build ``.well-known`` metadata URL candidates for a server URL."""
     parsed = urlparse(server_url)
@@ -139,10 +195,21 @@ def discover_protected_resource(
     """
     url = resource_metadata_url or _wellknown_candidates(server_url)[0]
     try:
-        return _get_json(url, timeout=timeout)
+        metadata = _get_json(url, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - discovery is best-effort
         logger.debug(f"Protected-resource metadata unavailable at {url}: {exc}")
         return None
+    if not isinstance(metadata, dict) or not validate_protected_resource(
+        server_url, metadata.get("resource")
+    ):
+        logger.warning(
+            "Ignoring protected-resource metadata from %s with mismatched resource %r for %r",
+            url,
+            metadata.get("resource") if isinstance(metadata, dict) else None,
+            server_url,
+        )
+        return None
+    return metadata
 
 
 def discover_authorization_server(
@@ -158,25 +225,46 @@ def discover_authorization_server(
     ``/.well-known/oauth-authorization-server`` and OpenID-configuration
     fallbacks.
 
-    Returns the first metadata document that exposes at least an
-    ``authorization_endpoint`` and ``token_endpoint``, or None.
+    Returns the first metadata document whose ``issuer`` matches the discovered
+    authorization server URL (RFC 8414 section 3.3) and that exposes at least
+    an ``authorization_endpoint`` and ``token_endpoint``, or None.
     """
-    candidates: List[str] = []
+    candidates: List[Tuple[str, str]] = []
 
     for issuer in authorization_servers or []:
-        issuer = issuer.rstrip("/")
-        candidates.append(issuer + "/.well-known/oauth-authorization-server")
-        candidates.append(issuer + "/.well-known/openid-configuration")
+        if not isinstance(issuer, str) or not issuer.strip():
+            continue
+        expected = issuer.rstrip("/")
+        parsed = urlparse(expected)
+        if parsed.path:
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            candidates.append(
+                (expected, f"{origin}/.well-known/oauth-authorization-server{parsed.path}")
+            )
+        candidates.append((expected, expected + "/.well-known/oauth-authorization-server"))
+        candidates.append((expected, expected + "/.well-known/openid-configuration"))
 
     # Fall back to the resource server's own origin.
+    parsed_srv = urlparse(server_url)
+    srv_origin = f"{parsed_srv.scheme}://{parsed_srv.netloc}"
     for candidate in _wellknown_candidates(server_url)[1:]:
-        candidates.append(candidate)
+        candidates.append((srv_origin, candidate))
 
-    for url in candidates:
+    for expected_issuer, url in candidates:
         try:
             metadata = _get_json(url, timeout=timeout)
         except Exception as exc:  # noqa: BLE001 - best-effort discovery
             logger.debug(f"Auth-server metadata unavailable at {url}: {exc}")
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        if not validate_issuer_match(expected_issuer, metadata.get("issuer")):
+            logger.warning(
+                "Ignoring auth-server metadata from %s with mismatched issuer %r (expected %r)",
+                url,
+                metadata.get("issuer"),
+                expected_issuer,
+            )
             continue
         if metadata.get("authorization_endpoint") and metadata.get("token_endpoint"):
             return metadata
@@ -216,8 +304,18 @@ def discover_oauth_metadata(
     authorization_servers = None
     resource_id = None
     if resource_meta:
-        authorization_servers = resource_meta.get("authorization_servers")
-        resource_id = resource_meta.get("resource")
+        if not isinstance(resource_meta, dict) or not validate_protected_resource(
+            server_url, resource_meta.get("resource")
+        ):
+            logger.warning(
+                "Ignoring protected-resource metadata with mismatched resource %r for %r",
+                resource_meta.get("resource") if isinstance(resource_meta, dict) else None,
+                server_url,
+            )
+            resource_meta = None
+        else:
+            authorization_servers = resource_meta.get("authorization_servers")
+            resource_id = resource_meta.get("resource")
 
     auth_meta = discover_authorization_server(
         server_url,
@@ -244,6 +342,10 @@ def discover_oauth_metadata(
         "authorization_endpoint": authorization_endpoint,
         "token_endpoint": token_endpoint,
         "registration_endpoint": registration_endpoint,
+        "issuer": auth_meta.get("issuer"),
+        "authorization_response_iss_parameter_supported": bool(
+            auth_meta.get("authorization_response_iss_parameter_supported")
+        ),
         "scopes_supported": (
             auth_meta.get("scopes_supported")
             or (resource_meta or {}).get("scopes_supported")

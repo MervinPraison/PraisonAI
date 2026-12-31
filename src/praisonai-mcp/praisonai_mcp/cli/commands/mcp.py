@@ -880,6 +880,7 @@ def mcp_auth(
             if access_token.startswith("oauth_") and access_token.endswith("..."):
                 storage.remove(name)
 
+        configured_issuer = getattr(server.oauth, "issuer", None) if server.oauth else None
         provider_kwargs: Dict[str, Any] = {
             "mcp_name": name,
             "server_url": server.url,
@@ -889,6 +890,8 @@ def mcp_auth(
             provider_kwargs["redirect_uri"] = resolved_redirect
         if resolved_cimd:
             provider_kwargs["client_metadata_url"] = resolved_cimd
+        if configured_issuer:
+            provider_kwargs["expected_issuer"] = configured_issuer
         provider = MCPOAuthProvider(**provider_kwargs)
 
         # Carry a pre-registered client from config into storage so servers
@@ -901,6 +904,8 @@ def mcp_auth(
                 client_info = {"client_id": server.oauth.client_id}
                 if server.oauth.client_secret:
                     client_info["client_secret"] = server.oauth.client_secret
+                if configured_issuer:
+                    client_info["issuer"] = configured_issuer
                 storage.set_client_info(
                     name, client_info, server_url=server.url
                 )
@@ -916,10 +921,33 @@ def mcp_auth(
                 )
                 output.print(f"\nOpen this URL to authorize {name}:\n  {pending.auth_url}\n")
                 raw = typer.prompt("Paste the authorization code or callback URL")
-                code = parse_manual_callback(raw, expected_state=pending.state)
-                token = provider.finish_auth(
-                    pending, code, state=pending.state, timeout=resolved_timeout,
+                expected_issuer = pending.metadata.get("issuer") or configured_issuer
+                require_issuer = bool(
+                    pending.metadata.get("authorization_response_iss_parameter_supported")
                 )
+                code = parse_manual_callback(
+                    raw,
+                    expected_state=pending.state,
+                    expected_issuer=expected_issuer,
+                    require_issuer=require_issuer,
+                )
+                finish_kwargs: Dict[str, Any] = {
+                    "state": pending.state,
+                    "timeout": resolved_timeout,
+                }
+                if require_issuer or "iss=" in raw:
+                    from urllib.parse import parse_qs, urlparse
+
+                    cleaned = raw.strip().strip("'\"")
+                    query = (
+                        urlparse(cleaned).query
+                        if "://" in cleaned
+                        else cleaned.split("?", 1)[-1]
+                    )
+                    iss_vals = parse_qs(query, keep_blank_values=True).get("iss")
+                    if iss_vals:
+                        finish_kwargs["iss"] = iss_vals[0].strip()
+                token = provider.finish_auth(pending, code, **finish_kwargs)
         else:
             token = provider.ensure_authenticated(
                 timeout=resolved_timeout, callback_timeout=resolved_timeout,

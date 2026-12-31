@@ -69,8 +69,10 @@ def _make_callback_server(handler: OAuthCallbackHandler, port: int) -> HTTPServe
                 self.end_headers()
                 return
             params = parse_qs(parsed.query)
+            raw_params = parse_qs(parsed.query, keep_blank_values=True)
             state = (params.get("state") or [""])[0]
             code = (params.get("code") or [""])[0]
+            iss_values = raw_params.get("iss")
             error = (params.get("error") or [""])[0]
             error_desc = (params.get("error_description") or [""])[0]
             if error:
@@ -78,8 +80,18 @@ def _make_callback_server(handler: OAuthCallbackHandler, port: int) -> HTTPServe
                     handler.receive_error(state, error, error_desc)
                 detail = f"{error}: {error_desc}" if error_desc else error
                 status, body = 400, render_callback_html(False, detail)
+            elif iss_values is not None and len(iss_values) > 1:
+                detail = "Duplicate OAuth callback 'iss' parameter."
+                if state:
+                    handler.receive_validation_error(state, detail)
+                status, body = 400, render_callback_html(False, detail)
             elif state and code:
-                if handler.receive_callback(state, code):
+                iss = iss_values[0] if iss_values is not None else None
+                iss_error = handler.check_issuer(state, iss)
+                if iss_error:
+                    handler.receive_validation_error(state, iss_error)
+                    status, body = 400, render_callback_html(False, iss_error)
+                elif handler.receive_callback(state, code, iss=iss):
                     status, body = 200, render_callback_html(True)
                 else:
                     # Nobody in this process is waiting for this state (flow
@@ -178,12 +190,14 @@ class MCPOAuthProvider:
         open_browser: bool = True,
         redirect_uri: Optional[str] = None,
         client_metadata_url: Optional[str] = None,
+        expected_issuer: Optional[str] = None,
     ):
         self.mcp_name = mcp_name
         self.server_url = server_url
         self.open_browser = open_browser
         self.redirect_uri = redirect_uri
         self.client_metadata_url = client_metadata_url
+        self.expected_issuer = expected_issuer
         if storage is None:
             from .mcp_auth_storage import MCPAuthStorage
             storage = MCPAuthStorage()
@@ -254,6 +268,7 @@ class MCPOAuthProvider:
         code: str,
         state: Optional[str] = None,
         *,
+        iss: Optional[str] = None,
         timeout: float = 10.0,
     ) -> str:
         """Complete an OAuth flow started by ``begin_auth`` and persist tokens."""
@@ -261,6 +276,7 @@ class MCPOAuthProvider:
             raise ValueError("OAuth state mismatch.")
         if not code:
             raise ValueError("Missing authorization code.")
+        self._validate_callback_issuer(pending.metadata, iss)
 
         if pending.redirect_uri == get_redirect_url():
             tokens = self._exchange_code(
@@ -347,13 +363,27 @@ class MCPOAuthProvider:
         entry = self.storage.get_for_url(self.mcp_name, self.server_url)
         stored_client = (entry or {}).get("client_info") or {}
         if stored_client.get("client_id"):
-            stored_redirects = stored_client.get("redirect_uris")
-            if (
-                not stored_redirects
-                or target_redirect in stored_redirects
-                or not metadata.get("registration_endpoint")
-            ):
-                return stored_client
+            stored_issuer = stored_client.get("issuer")
+            discovered_issuer = metadata.get("issuer")
+            issuer_matches = True
+            if stored_issuer and discovered_issuer:
+                from .oauth_discovery import validate_issuer_match
+
+                issuer_matches = validate_issuer_match(stored_issuer, discovered_issuer)
+            if not issuer_matches:
+                if stored_client.get("client_secret"):
+                    raise ValueError(
+                        f"Stored client credentials for {self.mcp_name!r} are bound to "
+                        f"issuer {stored_issuer!r}, not {discovered_issuer!r}."
+                    )
+            else:
+                stored_redirects = stored_client.get("redirect_uris")
+                if (
+                    not stored_redirects
+                    or target_redirect in stored_redirects
+                    or not metadata.get("registration_endpoint")
+                ):
+                    return stored_client
 
         registration_endpoint = metadata.get("registration_endpoint")
         if not registration_endpoint:
@@ -381,6 +411,8 @@ class MCPOAuthProvider:
             )
         )
         client_info.setdefault("redirect_uris", [target_redirect])
+        if metadata.get("issuer"):
+            client_info["issuer"] = metadata["issuer"]
         self.storage.set_client_info(
             self.mcp_name, client_info, server_url=self.server_url
         )
@@ -448,6 +480,14 @@ class MCPOAuthProvider:
             # Register before the browser opens so an early redirect is
             # recognised as expected (and gets the success page).
             callback._register_waiter(pending.state)
+            if hasattr(callback, "set_expected_issuer"):
+                callback.set_expected_issuer(
+                    pending.state,
+                    expected_issuer=metadata.get("issuer") or self.expected_issuer,
+                    require_issuer=bool(
+                        metadata.get("authorization_response_iss_parameter_supported")
+                    ),
+                )
             logger.debug(f"Opening browser for OAuth authorization: {pending.auth_url}")
             try:
                 opened = webbrowser.open(pending.auth_url)
@@ -467,13 +507,71 @@ class MCPOAuthProvider:
                     file=sys.stderr,
                 )
             code = callback.wait_for_callback(pending.state, timeout=wait_timeout)
+            callback_iss = (
+                callback.get_issuer(pending.state)
+                if hasattr(callback, "get_issuer")
+                else None
+            )
         finally:
             callback.clear_state(pending.state)
             _release_callback()
 
         return self.finish_auth(
-            pending, code, state=pending.state, timeout=timeout
+            pending, code, state=pending.state, iss=callback_iss, timeout=timeout
         )
+
+    def _validate_callback_issuer(
+        self, metadata: Dict[str, Any], callback_iss: Optional[str]
+    ) -> None:
+        """Verify RFC 9207 callback ``iss`` parameter against expected issuer."""
+        from .oauth_discovery import validate_issuer_match
+
+        expected_issuer = metadata.get("issuer") or self.expected_issuer
+        iss_supported = bool(
+            metadata.get("authorization_response_iss_parameter_supported")
+        )
+        if iss_supported and not callback_iss:
+            raise ValueError("Missing OAuth callback 'iss' parameter.")
+        if iss_supported or callback_iss is not None:
+            if not expected_issuer or not validate_issuer_match(
+                expected_issuer, callback_iss
+            ):
+                raise ValueError(
+                    f"OAuth callback issuer mismatch: got {callback_iss!r}, "
+                    f"expected {expected_issuer!r}."
+                )
+
+    def _validate_client_secret_binding(
+        self,
+        client_info: Dict[str, Any],
+        target_issuer: Optional[str],
+        token_endpoint: str,
+    ) -> None:
+        """Ensure a pre-registered ``client_secret`` is only sent to its bound issuer."""
+        if not client_info.get("client_secret"):
+            return
+        from .oauth_discovery import _same_origin, validate_issuer_match
+
+        bound_issuer = client_info.get("issuer") or self.expected_issuer
+        if bound_issuer:
+            if not target_issuer or not validate_issuer_match(
+                bound_issuer, target_issuer
+            ):
+                raise ValueError(
+                    f"Refusing to send client_secret to issuer {target_issuer!r}; "
+                    f"credentials are bound to issuer {bound_issuer!r}."
+                )
+            return
+
+        if (
+            not target_issuer
+            or not _same_origin(target_issuer, self.server_url)
+            or not _same_origin(token_endpoint, self.server_url)
+        ):
+            raise ValueError(
+                "Refusing to send client_secret without an explicit matching issuer "
+                "for a cross-origin or unverified authorization server."
+            )
 
     def _exchange_code(
         self,
@@ -495,6 +593,9 @@ class MCPOAuthProvider:
             "code_verifier": code_verifier,
         }
         if client_info.get("client_secret"):
+            self._validate_client_secret_binding(
+                client_info, metadata.get("issuer"), metadata["token_endpoint"]
+            )
             data["client_secret"] = client_info["client_secret"]
         if metadata.get("resource"):
             data["resource"] = metadata["resource"]
@@ -503,7 +604,9 @@ class MCPOAuthProvider:
                      headers={"Accept": "application/json"})
         _require_success(resp)
         return self._normalize_tokens(
-            resp.json(), token_endpoint=metadata["token_endpoint"]
+            resp.json(),
+            token_endpoint=metadata["token_endpoint"],
+            issuer=metadata.get("issuer"),
         )
 
     def _try_refresh(self, entry: Dict[str, Any]) -> bool:
@@ -511,6 +614,7 @@ class MCPOAuthProvider:
         tokens = entry.get("tokens") or {}
         refresh_token = tokens.get("refresh_token")
         token_endpoint = tokens.get("token_endpoint")
+        token_issuer = tokens.get("issuer")
         client_info = entry.get("client_info") or {}
         client_id = client_info.get("client_id")
         if not (refresh_token and token_endpoint and client_id):
@@ -527,13 +631,16 @@ class MCPOAuthProvider:
                 "client_id": client_id,
             }
             if client_info.get("client_secret"):
+                self._validate_client_secret_binding(
+                    client_info, token_issuer, token_endpoint
+                )
                 data["client_secret"] = client_info["client_secret"]
 
             resp = _send("POST", token_endpoint, 10.0, data=data,
                          headers={"Accept": "application/json"})
             _require_success(resp)
             new_tokens = self._normalize_tokens(
-                resp.json(), token_endpoint=token_endpoint
+                resp.json(), token_endpoint=token_endpoint, issuer=token_issuer
             )
             # Preserve refresh_token if the server didn't return a new one.
             if not new_tokens.get("refresh_token"):
@@ -550,6 +657,7 @@ class MCPOAuthProvider:
     def _normalize_tokens(
         raw: Dict[str, Any],
         token_endpoint: Optional[str] = None,
+        issuer: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Normalise a token response, computing an absolute ``expires_at``."""
         tokens = dict(raw)
@@ -561,4 +669,6 @@ class MCPOAuthProvider:
                 pass
         if token_endpoint:
             tokens["token_endpoint"] = token_endpoint
+        if issuer:
+            tokens["issuer"] = issuer
         return tokens
