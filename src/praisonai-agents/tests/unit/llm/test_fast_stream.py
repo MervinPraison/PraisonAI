@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -223,6 +224,22 @@ def test_a_blocked_read_can_be_woken_from_another_thread(serve):
     started = time.monotonic()
     with pytest.raises(Exception):  # noqa: B017 - which error is the SDK's choice of wrapping
         list(stream)
+    # Windows does not wake a read when its socket is shut down: it ends with the server's silence.
+    assert time.monotonic() - started < (10 if sys.platform == "win32" else 3)
+
+
+def test_a_stopped_turn_does_not_wait_for_the_read(serve):
+    """On every platform, whether or not the read itself can be woken."""
+    from praisonaiagents.utils import turn_limit
+    stream = OpenAIClient(base_url=serve(ANSWER[:2] + [5.0]).url).sync_client.chat.completions.create(**ARGS)
+    started = time.monotonic()
+
+    def check():
+        if time.monotonic() - started > 0.3:
+            raise TimeoutError("the turn is over")
+
+    with pytest.raises(TimeoutError, match="the turn is over"):
+        turn_limit.call(check, list, stream)
     assert time.monotonic() - started < 3
 
 
