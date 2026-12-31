@@ -1916,6 +1916,7 @@ class WebSocketGateway:
         # Issue #8279: client_id -> verified proxy operator identity (raw) for
         # hot-reload revocation when a trusted-proxy grant changes or is removed.
         self._client_proxy_identities: Dict[str, str] = {}
+        self._client_proxy_peers: Dict[str, str] = {}
         # Issue #3467: in-flight turn registry so a running turn can be aborted
         # (by a WS ``abort`` frame or a portable ``/stop`` chat command) and so
         # a per-turn timeout can cancel a runaway turn. Maps session_id ->
@@ -3059,6 +3060,7 @@ class WebSocketGateway:
                     f"operator:{ws_proxy_principal.identity}"
                 )
                 self._client_proxy_identities[client_id] = ws_proxy_principal.identity
+                self._client_proxy_peers[client_id] = ws_peer
             else:
                 self._client_scopes[client_id] = self.config.resolve_scopes(operator_token)
                 _resolve_agents = getattr(self.config, "resolve_agents", None)  # older core: unconfined
@@ -5323,6 +5325,9 @@ class WebSocketGateway:
         self._client_sessions.clear()
         self._client_scopes.clear()
         self._client_agents.clear()
+        self._client_principals.clear()
+        self._client_proxy_identities.clear()
+        self._client_proxy_peers.clear()
         self._client_auth_generation.clear()
         
         for session_id in list(self._sessions.keys()):
@@ -9488,6 +9493,7 @@ class WebSocketGateway:
         if client_id not in self._client_scopes:  # ``leave`` keeps the socket signed in
             self._client_principals.pop(client_id, None)
             self._client_proxy_identities.pop(client_id, None)
+            self._client_proxy_peers.pop(client_id, None)
         for sid in [s for s, r in self._session_observers.items() if client_id in r]:
             self.detach(sid, client_id)
         session_id = self._client_sessions.pop(client_id, None)
@@ -15527,38 +15533,86 @@ class WebSocketGateway:
                 )
         return tp_cfg
 
+    def _peer_still_trusted(self, peer_ip: str, trusted_proxies: List[str]) -> bool:
+        """Return whether ``peer_ip`` still matches ``trusted_proxies``."""
+        if not peer_ip or not trusted_proxies:
+            return False
+        if self._tunnel_provider:
+            from .auth import is_loopback
+
+            if is_loopback(peer_ip):
+                return False
+        try:
+            from praisonaiagents.gateway.protocols import is_trusted_hop
+        except ImportError:
+            try:
+                from praisonaiagents.gateway.protocols import (
+                    _is_trusted_hop as is_trusted_hop,
+                )
+            except ImportError:
+                return False
+        return is_trusted_hop(peer_ip, trusted_proxies)
+
     async def _apply_trusted_proxy_policy(
         self, policy: Any, new_gw_cfg: Any
     ) -> int:
         """Adopt a reloaded ``gateway.auth.trusted_proxy`` policy and close affected WS sessions."""
-        if policy is None and not self._yaml_declares_trusted_proxy():
+        keep_python_policy = policy is None and not self._yaml_declares_trusted_proxy()
+        old_policy = getattr(self.config, "trusted_proxy_auth", None)
+        old_proxies = [
+            str(p).strip()
+            for p in (getattr(self.config, "trusted_proxies", None) or [])
+            if str(p).strip()
+        ]
+        new_gw = new_gw_cfg if isinstance(new_gw_cfg, dict) else {}
+        old_gw = (self._loaded_config or {}).get("gateway")
+        if not getattr(self, "_trusted_proxies_override", None):
+            if "trusted_proxies" in new_gw:
+                raw_tp = new_gw.get("trusted_proxies")
+                self.config.trusted_proxies = (
+                    [str(p).strip() for p in raw_tp if str(p).strip()]
+                    if isinstance(raw_tp, (list, tuple))
+                    else []
+                )
+            elif isinstance(old_gw, dict) and "trusted_proxies" in old_gw:
+                self.config.trusted_proxies = []
+        new_proxies = [
+            str(p).strip()
+            for p in (getattr(self.config, "trusted_proxies", None) or [])
+            if str(p).strip()
+        ]
+        proxies_changed = set(old_proxies) != set(new_proxies)
+
+        if keep_python_policy and not proxies_changed:
             return 0  # YAML never declared one; keep any policy set in Python
 
-        old_policy = getattr(self.config, "trusted_proxy_auth", None)
-        old_proxies = list(getattr(self.config, "trusted_proxies", None) or [])
-        new_gw = new_gw_cfg if isinstance(new_gw_cfg, dict) else {}
-        if not getattr(self, "_trusted_proxies_override", None) and "trusted_proxies" in new_gw:
-            raw_tp = new_gw.get("trusted_proxies")
-            self.config.trusted_proxies = (
-                [str(p).strip() for p in raw_tp if str(p).strip()]
-                if isinstance(raw_tp, (list, tuple))
-                else []
-            )
-        self.config.trusted_proxy_auth = policy
-        proxies_changed = old_proxies != list(self.config.trusted_proxies or [])
+        if not keep_python_policy:
+            self.config.trusted_proxy_auth = policy
+        effective_policy = old_policy if keep_python_policy else policy
 
         stale = []
-        if policy is not None and self._drop_generated_auth_token():
+        if not keep_python_policy and policy is not None and self._drop_generated_auth_token():
             stale = [c for c in self._client_scopes if c not in self._client_proxy_identities]
         for client_id, identity in list(self._client_proxy_identities.items()):
-            if policy is None or proxies_changed:
+            if effective_policy is None:
                 stale.append(client_id)
                 continue
+            if proxies_changed:
+                peer_ip = self._client_proxy_peers.get(client_id)
+                if not peer_ip:
+                    ws = self._clients.get(client_id)
+                    ws_client = getattr(ws, "client", None) if ws is not None else None
+                    peer_ip = getattr(ws_client, "host", None) or ""
+                if not self._peer_still_trusted(peer_ip, new_proxies):
+                    stale.append(client_id)
+                    continue
+            if keep_python_policy:
+                continue
             old_principal = old_policy.authenticate(identity) if old_policy is not None else None
-            new_principal = policy.authenticate(identity)
+            new_principal = effective_policy.authenticate(identity)
             header_changed = (
                 old_policy is not None
-                and old_policy.identity_header != policy.identity_header
+                and old_policy.identity_header != effective_policy.identity_header
             )
             if new_principal is None or new_principal != old_principal or header_changed:
                 stale.append(client_id)
