@@ -314,6 +314,7 @@ def chat_main(
             # (#5140). Resolved through the same ToolResolver path as the TUI.
             tools=tools,
             toolset=toolset,
+            no_rules=no_rules,
         )
         return
     
@@ -442,9 +443,14 @@ def _run_profiled_chat(
     profile_deep: bool = False,
     tools: Optional[str] = None,
     toolset: Optional[str] = None,
+    no_rules: bool = False,
 ):
     """Run chat with profiling enabled."""
-    from praisonai_code.cli.commands.run import _start_agent
+    from praisonai_code.cli.commands.run import (
+        _auto_rules_off_in_config,
+        _rules_disabled,
+        _start_agent,
+    )
     from praisonai_code.cli.features.cli_profiler import (
         CLIProfileConfig,
         CLIProfiler,
@@ -476,6 +482,8 @@ def _run_profiled_chat(
     }
     if model:
         agent_config["llm"] = model
+    if _rules_disabled(no_rules) or _auto_rules_off_in_config():
+        agent_config["rules"] = False
 
     # Honour --tools/--toolset in profiled mode using the same resolver the TUI
     # uses, so a restriction supplied with --profile is not silently dropped
