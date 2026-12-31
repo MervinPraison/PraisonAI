@@ -174,7 +174,7 @@ def _build_knowledge_config(
 
     existing_vs = knowledge_config.get("vector_store")
     if collection_override:
-        if isinstance(existing_vs, dict) and existing_vs.get("provider") not in (None, "chroma"):
+        if isinstance(existing_vs, dict):
             vs_cfg = existing_vs.get("config")
             if not isinstance(vs_cfg, dict):
                 vs_cfg = {}
@@ -182,6 +182,10 @@ def _build_knowledge_config(
             vs_cfg["collection_name"] = collection
             if "collection" in vs_cfg:
                 vs_cfg["collection"] = collection
+            if existing_vs.get("provider") in (None, "chroma"):
+                existing_vs["provider"] = "chroma"
+                if not vs_cfg.get("path"):
+                    vs_cfg["path"] = _chroma_store_config(collection)["config"]["path"]
         else:
             knowledge_config["vector_store"] = _chroma_store_config(collection)
         if "collection" in knowledge_config:

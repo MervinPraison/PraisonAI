@@ -245,13 +245,13 @@ class TestRagQueryEnvVars:
         assert seen_yaml["knowledge_config"]["retrieval"]["strategy"] == "basic"
         assert seen_yaml["rag_config"].retrieval_strategy == RetrievalStrategy.BASIC
 
-        # PRAISONAI_COLLECTION and PRAISONAI_HYBRID override YAML knowledge.vector_store & knowledge.retrieval
+        # Override the collection name and retrieval strategy, retaining the store path.
         monkeypatch.setenv("PRAISONAI_COLLECTION", "env_coll")
         monkeypatch.setenv("PRAISONAI_HYBRID", "true")
         res_env, seen_env = _capture_query(["Q?", "-f", str(cfg_file)], monkeypatch=monkeypatch, tmp_path=tmp_path)
         assert res_env.exit_code == 0, res_env.output
         assert seen_env["knowledge_config"]["vector_store"]["config"]["collection_name"] == "env_coll"
-        assert seen_env["knowledge_config"]["vector_store"]["config"]["path"] == "./.praisonai/knowledge/env_coll"
+        assert seen_env["knowledge_config"]["vector_store"]["config"]["path"] == "/tmp/yaml_store"
         assert seen_env["knowledge_config"]["retrieval"]["strategy"] == "hybrid"
         assert seen_env["rag_config"].retrieval_strategy == RetrievalStrategy.HYBRID
 
@@ -263,7 +263,7 @@ class TestRagQueryEnvVars:
         )
         assert res_cli.exit_code == 0, res_cli.output
         assert seen_cli["knowledge_config"]["vector_store"]["config"]["collection_name"] == "cli_coll"
-        assert seen_cli["knowledge_config"]["vector_store"]["config"]["path"] == "./.praisonai/knowledge/cli_coll"
+        assert seen_cli["knowledge_config"]["vector_store"]["config"]["path"] == "/tmp/yaml_store"
         assert seen_cli["knowledge_config"]["retrieval"]["strategy"] == "basic"
         assert seen_cli["rag_config"].retrieval_strategy == RetrievalStrategy.BASIC
 
