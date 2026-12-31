@@ -19,11 +19,6 @@ from praisonai_mcp.cli._configuration import (
 
 app = typer.Typer(help="MCP server management")
 
-# These commands parse their own options, in ``mcp_server/cli.py``.
-_HOST_EXTRA = {"allow_extra_args": True, "ignore_unknown_options": True}
-_HOST_PASSTHROUGH_HELP = {**_HOST_EXTRA, "help_option_names": []}
-_HOST_TOOL_ACTIONS = ("list", "search", "info", "schema")
-
 # Config/management subcommands (list/add/remove/…) read and write the shared
 # PraisonAI configuration, which lives in ``praisonai-code``. When only the
 # standalone ``praisonai-mcp`` package is installed, surface a clear, actionable
@@ -494,31 +489,12 @@ def mcp_sync(
         raise typer.Exit(1)
 
 
-@app.command("tools", context_settings=_HOST_EXTRA)
+@app.command("tools")
 def mcp_tools(
-    ctx: typer.Context,
-    server: Optional[str] = typer.Argument(
-        None, help="Name of a synced server (default: all), or one of: search, info, schema, list"
-    ),
+    server: Optional[str] = typer.Argument(None, help="Server name (None for all)"),
     json_output: bool = typer.Option(False, "--json", help="Output JSON"),
 ):
-    """List the tools of the servers you added, or look into PraisonAI's own server.
-
-    Examples:
-        praisonai mcp tools
-        praisonai mcp tools my-server
-        praisonai mcp tools search "web" --read-only --limit 10
-        praisonai mcp tools info praisonai.memory.show
-        praisonai mcp tools schema praisonai.workflow.run
-        praisonai mcp tools list
-    """
-    if server in _HOST_TOOL_ACTIONS and (ctx.args or not _is_synced_server(server)):
-        ctx.args = [server, *ctx.args, *(["--json"] if json_output else [])]
-        _run_host_command("tools", ctx)
-    unknown = [server, *ctx.args] if (server or "").startswith("-") else ctx.args
-    if unknown:
-        ctx.fail(f"Got unexpected extra arguments: {' '.join(unknown)}")
-
+    """List indexed MCP tools."""
     _require_code()
     output = get_output_controller()
     
@@ -550,12 +526,6 @@ def mcp_tools(
     except ImportError as e:
         output.print_error(f"Error: {e}")
         raise typer.Exit(1)
-
-
-def _is_synced_server(name: str) -> bool:
-    from praisonai_mcp.mcp_server.tool_index import MCPToolIndex
-
-    return name in MCPToolIndex().list_servers()
 
 
 @app.command("describe")
@@ -989,6 +959,10 @@ def mcp_logout(
         raise typer.Exit(1)
 
 
+_HOST_EXTRA = {"allow_extra_args": True, "ignore_unknown_options": True}
+_HOST_PASSTHROUGH_HELP = {**_HOST_EXTRA, "help_option_names": []}
+
+
 def _run_host_command(command: str, ctx: typer.Context) -> None:
     from praisonai_mcp.mcp_server.cli import handle_mcp_command
 
@@ -1005,48 +979,6 @@ def mcp_serve_host(ctx: typer.Context) -> None:
 def mcp_list_tools_host(ctx: typer.Context) -> None:
     """List tools exposed by the MCP server host."""
     _run_host_command("list-tools", ctx)
-
-
-@app.command("list-resources", context_settings=_HOST_PASSTHROUGH_HELP)
-def mcp_list_resources_host(ctx: typer.Context) -> None:
-    """List resources exposed by the MCP server host."""
-    _run_host_command("list-resources", ctx)
-
-
-@app.command("list-prompts", context_settings=_HOST_PASSTHROUGH_HELP)
-def mcp_list_prompts_host(ctx: typer.Context) -> None:
-    """List prompts exposed by the MCP server host."""
-    _run_host_command("list-prompts", ctx)
-
-
-@app.command("list-recipes", context_settings=_HOST_PASSTHROUGH_HELP)
-def mcp_list_recipes_host(ctx: typer.Context) -> None:
-    """List recipes that can be served as an MCP server."""
-    _run_host_command("list-recipes", ctx)
-
-
-@app.command("validate-recipe", context_settings=_HOST_PASSTHROUGH_HELP)
-def mcp_validate_recipe_host(ctx: typer.Context) -> None:
-    """Check whether a recipe can be served as an MCP server."""
-    _run_host_command("validate-recipe", ctx)
-
-
-@app.command("inspect-recipe", context_settings=_HOST_PASSTHROUGH_HELP)
-def mcp_inspect_recipe_host(ctx: typer.Context) -> None:
-    """Show the MCP tools, resources and prompts of a recipe."""
-    _run_host_command("inspect-recipe", ctx)
-
-
-@app.command("config-generate", context_settings=_HOST_PASSTHROUGH_HELP)
-def mcp_config_generate_host(ctx: typer.Context) -> None:
-    """Print or write the settings an MCP client needs for this server."""
-    _run_host_command("config-generate", ctx)
-
-
-@app.command("config-generate-recipe", context_settings=_HOST_PASSTHROUGH_HELP)
-def mcp_config_generate_recipe_host(ctx: typer.Context) -> None:
-    """Print or write the settings an MCP client needs for a recipe server."""
-    _run_host_command("config-generate-recipe", ctx)
 
 
 @app.command("doctor", context_settings=_HOST_EXTRA)

@@ -139,7 +139,6 @@ def test_exact_config_of_every_client(monkeypatch, tmp_path, capsys, client, tra
     if transport == "http-stream":
         server = {**http, "transport": "http-stream"} if client == "claude-desktop" else http
     text = json.dumps({key: {"praisonai": server}}, indent=2)
-    target = tmp_path / "server.json"  # --output keeps what a file already holds
     assert MCPServerCLI().handle(["config-generate", *options]) == 0
     assert capsys.readouterr().out.endswith(f"\n{client} Configuration:\n\n{text}\n\n")
     assert MCPServerCLI().handle(["config-generate", *options, "--output", str(target)]) == 0

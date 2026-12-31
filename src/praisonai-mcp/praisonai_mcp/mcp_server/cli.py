@@ -655,7 +655,6 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
         """Get the JSON schema for a tool."""
         parser = argparse.ArgumentParser(prog="praisonai mcp tools schema")
         parser.add_argument("name", help="Tool name")
-        parser.add_argument("--json", action="store_true", help="Output in JSON format (default)")
         
         try:
             parsed = parser.parse_args(args)
@@ -682,35 +681,15 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             self._print_error(str(e))
             return self.EXIT_ERROR
     
-    def _listing_parser(self, command: str) -> argparse.ArgumentParser:
-        parser = argparse.ArgumentParser(prog=f"praisonai mcp {command}")
-        parser.add_argument("--json", action="store_true", help="Output in JSON format")
-        parser.add_argument("--cursor", default=None, help="Pagination cursor")
-        parser.add_argument("--limit", type=int, default=50, help="Max entries to show")
-        return parser
-
     def cmd_list_resources(self, args: List[str]) -> int:
         """List available MCP resources."""
-        parser = self._listing_parser("list-resources")
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
-        
         try:
             from .adapters import register_all
             from .registry import get_resource_registry
             
             register_all()
             registry = get_resource_registry()
-            resources, next_cursor = registry.list_paginated(cursor=parsed.cursor, page_size=parsed.limit)
-            
-            if parsed.json:
-                result = {"resources": resources}
-                if next_cursor:
-                    result["nextCursor"] = next_cursor
-                print(json.dumps(result, indent=2))
-                return self.EXIT_SUCCESS
+            resources = registry.list_schemas()
             
             if not resources:
                 print("No resources registered")
@@ -722,8 +701,6 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
                 desc = res.get("description", "No description")
                 print(f"  • {uri}")
                 print(f"    {desc}\n")
-            if next_cursor:
-                self._print_rich(f"[dim]More results available. Use --cursor {next_cursor}[/dim]\n")
             
             return self.EXIT_SUCCESS
             
@@ -733,26 +710,13 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
     
     def cmd_list_prompts(self, args: List[str]) -> int:
         """List available MCP prompts."""
-        parser = self._listing_parser("list-prompts")
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
-        
         try:
             from .adapters import register_all
             from .registry import get_prompt_registry
             
             register_all()
             registry = get_prompt_registry()
-            prompts, next_cursor = registry.list_paginated(cursor=parsed.cursor, page_size=parsed.limit)
-            
-            if parsed.json:
-                result = {"prompts": prompts}
-                if next_cursor:
-                    result["nextCursor"] = next_cursor
-                print(json.dumps(result, indent=2))
-                return self.EXIT_SUCCESS
+            prompts = registry.list_schemas()
             
             if not prompts:
                 print("No prompts registered")
@@ -764,8 +728,6 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
                 desc = prompt.get("description", "No description")
                 print(f"  • {name}")
                 print(f"    {desc}\n")
-            if next_cursor:
-                self._print_rich(f"[dim]More results available. Use --cursor {next_cursor}[/dim]\n")
             
             return self.EXIT_SUCCESS
             
@@ -789,7 +751,8 @@ Run PraisonAI as an MCP server for Claude Desktop, Cursor, Windsurf, and other M
             return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
         
         config = self._praisonai_config(parsed.client, parsed)
-        return self._output_config(config, parsed.output, f"{parsed.client} Configuration")
+        self._output_config(config, parsed.output, f"{parsed.client} Configuration")
+        return self.EXIT_SUCCESS
     
     def _stdio_command(self) -> tuple:
         """Resolve (command, args) for STDIO serve based on install type.
