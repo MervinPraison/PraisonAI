@@ -7378,6 +7378,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             logger.warning(f"The stream broke, asking again without streaming: {streaming_error}")
                             use_streaming = False
                             broken_stream = events
+                            # The broken reply's finish reason says nothing about its replacement.
+                            self._last_stop_reason = _stop_before
 
                     if use_streaming:
                         reasoning = _reasoning_key(self.model, None, tool_calls)

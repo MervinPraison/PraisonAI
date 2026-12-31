@@ -774,6 +774,8 @@ def dlq_replay(
             typer.echo(f"  {store.path}")
         raise typer.Exit(2)
     dlq = stores[0]
+    if not platform and not _dlq_file(path) and dlq.path.parent.name != "state" and dlq.path.name == "inbound_dlq.sqlite":
+        platform = dlq.path.parent.name  # the only file with entries names its bot
 
     mgr = BotSessionManager(platform=platform)
     removed = []

@@ -120,3 +120,18 @@ def test_replay_without_a_platform_asks_for_one(bots, tmp_path):
     out = run("replay", "--config", str(config), code=2)
     assert "--platform" in out and str(bots["discord"].path) in out
     assert (bots["telegram"].size(), bots["discord"].size()) == (1, 1)
+
+
+def test_replay_of_the_only_file_with_entries_takes_its_platform(bots, tmp_path, monkeypatch):
+    bots["discord"].purge()
+    config = tmp_path / "bot.yaml"
+    config.write_text("agent: {name: a, instructions: hi}\n")
+    seen = []
+
+    async def chat(self, agent, user_id, prompt, **kwargs):
+        seen.append(self._platform)
+        return "ok"
+
+    monkeypatch.setattr(BotSessionManager, "chat", chat)
+    run("replay", "--config", str(config))
+    assert seen == ["telegram"]

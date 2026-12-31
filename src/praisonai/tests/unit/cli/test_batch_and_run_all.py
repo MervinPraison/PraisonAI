@@ -56,6 +56,18 @@ def test_fail_fast(scripts, tmp_path):
     assert [entry["status"] for entry in report["results"]] == ["failed", "skipped", "skipped"]
 
 
+def test_sequential_fail_fast_stops_at_a_timeout(scripts, tmp_path):
+    write, run = scripts
+    write("a")
+    write("b")
+    (tmp_path / "scripts" / "a.py").write_text("import time\nfrom praisonaiagents import Agent\ntime.sleep(30)\n")
+    result, ran = run("--fail-fast", "--sequential", "--timeout", "1", "--no-stream")
+    assert result.exit_code == 1
+    assert ran == []
+    report = json.loads((tmp_path / "report" / "report.json").read_text())
+    assert [entry["status"] for entry in report["results"]] == ["timeout", "skipped"]
+
+
 def test_no_report(scripts, tmp_path):
     write, run = scripts
     write("a")

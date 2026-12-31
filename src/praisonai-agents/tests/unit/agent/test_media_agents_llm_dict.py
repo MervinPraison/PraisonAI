@@ -162,3 +162,24 @@ def test_a_setting_without_effect_is_named_but_its_value_is_not(caplog):
 def test_both_names_are_still_refused(cls):
     with pytest.raises(TypeError, match="both llm= and model="):
         cls(llm=dict(SETTINGS), model="openai/other")
+
+
+@pytest.mark.parametrize("how", ["edit", "variation"])
+def test_image_edits_send_the_api_version_of_the_dict(how, tmp_path, monkeypatch):
+    calls = []
+
+    def edit(**params):
+        calls.append(params)
+        return {"data": [{"url": "https://example.com/a.png"}]}
+
+    picture = tmp_path / "a.png"
+    picture.write_bytes(b"\x89PNG")
+    agent = ImageAgent(llm={**SETTINGS, "api_version": "2025-04-01"}, verbose=False)
+    litellm = pytest.importorskip("litellm")
+    monkeypatch.setattr(litellm, "image_edit", edit)
+    if how == "edit":
+        agent.edit(str(picture), "make it blue")
+    else:
+        agent.variation(str(picture))
+
+    assert calls[0]["api_version"] == "2025-04-01"

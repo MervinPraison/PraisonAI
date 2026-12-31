@@ -930,19 +930,23 @@ Output the complete, updated agents.yaml file now:
         Keep the ``process`` and ``manager_llm`` of the recipe.
 
         A recipe that has them keeps their values when the model drops or changes
-        them. A recipe without them does not get them added.
+        them. A recipe without them loses the ones the model adds.
         """
         import yaml
 
         try:
             original = yaml.safe_load(original_yaml) or {}
             data = yaml.safe_load(new_yaml)
-            lost = {key: original[key] for key in ("process", "manager_llm")
+            keys = ("process", "manager_llm")
+            lost = {key: original[key] for key in keys
                     if key in original and data.get(key) != original[key]}
-            if not lost:
+            added = [key for key in keys if key in data and key not in original]
+            if not lost and not added:
                 return new_yaml
+            for key in added:
+                del data[key]
             data.update(lost)
-            logger.info(f"Restored from the recipe: {', '.join(lost)}")
+            logger.info(f"Kept from the recipe: {', '.join([*lost, *added])}")
             # metadata, process and manager_llm stay at the top of the file
             first = [key for key in ("metadata", "process", "manager_llm") if key in data]
             data = {**{key: data[key] for key in first}, **data}

@@ -541,3 +541,10 @@ def test_an_edit_made_during_the_optimization_is_kept(tmp_path, monkeypatch, cap
     assert optimizer.apply_improvements(tmp_path, ["x"]) is False
     assert recipe.read_text() == "# edited by hand"
     assert "was not changed" in caplog.text
+
+
+def test_a_manager_that_the_model_adds_is_dropped(tmp_path, monkeypatch):
+    added = {**TWO, "process": "hierarchical", "manager_llm": "m"}
+    applied, written = _apply(tmp_path, monkeypatch, yaml.dump(TWO), yaml.dump(added))
+    data = yaml.safe_load(written)
+    assert "process" not in data and "manager_llm" not in data

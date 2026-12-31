@@ -364,6 +364,8 @@ class ImageAgent(Agent):
                 config["api_key"] = self.image_config.api_key
             if self.image_config.api_base:
                 config["api_base"] = self.image_config.api_base
+            if self.image_config.api_version:
+                config["api_version"] = self.image_config.api_version
             
             config.update(kwargs)
             
@@ -450,6 +452,8 @@ class ImageAgent(Agent):
                 config["api_key"] = self.image_config.api_key
             if self.image_config.api_base:
                 config["api_base"] = self.image_config.api_base
+            if self.image_config.api_version:
+                config["api_version"] = self.image_config.api_version
             
             config.update(kwargs)
             
