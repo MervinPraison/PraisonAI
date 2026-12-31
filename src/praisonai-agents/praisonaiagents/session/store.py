@@ -1339,7 +1339,7 @@ class DefaultSessionStore:
 
     def _report_unreadable_session(self, session_id: str, filepath: str, error: Exception) -> None:
         """Report decode failures during scans without modifying the source file."""
-        if isinstance(error, (UnicodeDecodeError, json.JSONDecodeError)):
+        if isinstance(error, ValueError):  # bad encoding, bad JSON or no object
             logger.warning("Skipping unreadable session file %s: %s", filepath, error)
             self._fire_corruption_hook(session_id, str(error), None)
 
@@ -1357,6 +1357,11 @@ class DefaultSessionStore:
                     data = json.load(f)
             except (UnicodeDecodeError, json.JSONDecodeError, IOError) as exc:
                 self._report_unreadable_session(filename[:-5], filepath, exc)
+                continue
+            if not isinstance(data, dict):
+                self._report_unreadable_session(
+                    filename[:-5], filepath, ValueError("not a JSON object")
+                )
                 continue
             yield filename[:-5], data
 

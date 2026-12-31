@@ -154,7 +154,7 @@ class LocalBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
         self._message_handlers: List[Callable] = []
 
         self._command_handlers: Dict[str, Callable] = {}
-        self._command_info: Dict[str, Dict[str, Any]] = {}
+        self._command_info = {}
         self._register_builtins("_session", user_id=_LOCAL_USER_ID)
 
     # ── Capabilities ────────────────────────────────────────────────

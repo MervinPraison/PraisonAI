@@ -163,7 +163,7 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
         )
 
         self._command_handlers: Dict[str, Callable] = {}
-        self._command_info: Dict[str, Dict[str, Any]] = {}
+        self._command_info = {}
         self._register_builtins("_session", with_route=True)
 
     # ── Capabilities ────────────────────────────────────────────────

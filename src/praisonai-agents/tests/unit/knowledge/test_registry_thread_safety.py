@@ -189,3 +189,45 @@ def test_an_index_registry_subclass_may_take_arguments():
     registry = Named("mine")
     registry.register("made", dict)
     assert (registry.name, registry.list_indices()) == ("mine", ["made"])
+
+
+def test_a_second_thread_never_sees_a_half_built_registry(monkeypatch):
+    """list_engines() right after the instance is published must work."""
+    paused, done = threading.Event(), threading.Event()
+
+    class PausingMeta(type(QueryEngineRegistry)):
+        def __setattr__(cls, name, value):
+            super().__setattr__(name, value)
+            if name == "_instance" and value is not None:
+                paused.set()
+                done.wait(5)
+
+    class Fresh(QueryEngineRegistry, metaclass=PausingMeta):
+        _instance = None
+
+    first = threading.Thread(target=Fresh)
+    first.start()
+    try:
+        assert paused.wait(5)
+        assert Fresh().list_engines() == []
+    finally:
+        done.set()
+        first.join(5)
+
+
+def test_dropping_a_factory_may_use_a_registry_again():
+    """A factory whose cleanup reads a registry must not deadlock clear()."""
+    registry = get_retriever_registry()
+
+    class Factory:
+        def __call__(self, **kwargs):
+            return None
+
+        def __del__(self):
+            get_reranker_registry().list_rerankers()
+
+    registry.register("reentrant", Factory())
+    clearing = threading.Thread(target=registry.clear, daemon=True)
+    clearing.start()
+    clearing.join(5)
+    assert not clearing.is_alive()
