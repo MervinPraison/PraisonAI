@@ -325,37 +325,29 @@ export class RepoMap {
     lines.push(`Repository: ${this.config.rootPath}`);
     lines.push(`Files: ${files}, Directories: ${directories}, Symbols: ${symbolCount}`);
     lines.push('');
-    lines.push(this.renderTree(tree, ''));
+    lines.push(this.renderTree(tree));
     return lines.join('\n');
   }
 
   /**
-   * Render tree as text
+   * Render tree as text: one line per file or directory, `indent` stands before the children
    */
-  private renderTree(node: FileInfo, prefix: string): string {
-    const lines: string[] = [];
-    const name = this.path.basename(node.path);
-    
-    if (node.isDirectory) {
-      lines.push(`${prefix}${name}/`);
-      const children = node.children || [];
-      for (let i = 0; i < children.length; i++) {
-        const isLast = i === children.length - 1;
-        const childPrefix = prefix + (isLast ? '└── ' : '├── ');
-        const nextPrefix = prefix + (isLast ? '    ' : '│   ');
-        lines.push(this.renderTree(children[i], childPrefix).replace(childPrefix, ''));
-        
-        // Add children lines with proper prefix
-        const childLines = this.renderTree(children[i], nextPrefix).split('\n').slice(1);
-        lines.push(...childLines);
-      }
-    } else {
-      const symbolCount = node.symbols?.length || 0;
-      const symbolSuffix = symbolCount > 0 ? ` (${symbolCount} symbols)` : '';
-      lines.push(`${prefix}${name}${symbolSuffix}`);
-    }
-
+  private renderTree(node: FileInfo, indent = ''): string {
+    const lines = [this.renderName(node)];
+    const children = node.children ?? [];
+    children.forEach((child, i) => {
+      const isLast = i === children.length - 1;
+      const childIndent = indent + (isLast ? '    ' : '│   ');
+      lines.push(`${indent}${isLast ? '└── ' : '├── '}${this.renderTree(child, childIndent)}`);
+    });
     return lines.join('\n');
+  }
+
+  private renderName(node: FileInfo): string {
+    const name = this.path.basename(node.path);
+    if (node.isDirectory) return `${name}/`;
+    const symbolCount = node.symbols?.length ?? 0;
+    return symbolCount > 0 ? `${name} (${symbolCount} symbols)` : name;
   }
 
   /**
