@@ -646,7 +646,12 @@ class CheckpointService:
             rejected = await uncaptured_conflict()
             if rejected is not None:
                 return rejected
-            undo_id = await self._pin_head(checkpoint_id)
+            try:
+                undo_id = await self._pin_head(checkpoint_id)
+            except (OSError, RuntimeError) as e:
+                error_msg = f"Could not keep pre-restore state: {e}"
+                self._emit(CheckpointEvent.ERROR, {"error": error_msg})
+                return CheckpointResult.fail(error_msg)
             result = await self._restore_unlocked(checkpoint_id)
             if result.success:
                 result.undo_id = undo_id
@@ -663,16 +668,13 @@ class CheckpointService:
         """Keep HEAD with a ref, so gc never prunes it once a reset moves off it.
 
         Returns the pinned id, or None when there is no state to come back to.
+        Raises on git failure so restore() stops instead of discarding HEAD.
         """
-        try:
-            head = await self._run_git("rev-parse", "HEAD")
-            if head == target_id or await self._is_initial(head):
-                return None
-            await self._run_git("update-ref", f"refs/pre-restore/{head}", head)
-            return head
-        except Exception as e:
-            logger.debug(f"Could not pin pre-restore checkpoint: {e}")
+        head = await self._run_git("rev-parse", "HEAD")
+        if head == target_id or await self._is_initial(head):
             return None
+        await self._run_git("update-ref", f"refs/pre-restore/{head}", head)
+        return head
 
     async def _uncaptured_restore_conflicts(self, checkpoint_id: str) -> List[str]:
         """Oversized or ignored live files `reset --hard checkpoint_id` would destroy.

@@ -1141,6 +1141,130 @@ class TestCheckpointService:
         assert file.read_text() == "two"
 
     @pytest.mark.asyncio
+    async def test_service_restore_aborts_when_pre_restore_pin_fails_saved_state(
+        self, temp_workspace, temp_storage
+    ):
+        """restore() stops without resetting if HEAD cannot be pinned for undo."""
+        service = CheckpointService(workspace_dir=temp_workspace, storage_dir=temp_storage)
+        await service.initialize()
+        file = Path(temp_workspace, "a.txt")
+        file.write_text("one")
+        one = await service.save("one")
+        file.write_text("two")
+        two = await service.save("two")
+
+        blocker = Path(service.git_dir, "refs", "pre-restore")
+        blocker.write_text("blocker")
+
+        result = await service.restore(one.checkpoint.id)
+        assert not result.success
+        assert result.undo_id is None
+        assert result.error
+        assert file.read_text() == "two"
+        assert await service._run_git("rev-parse", "HEAD") == two.checkpoint.id
+
+        blocker.unlink()
+        retried = await service.restore(one.checkpoint.id)
+        assert retried.success
+        assert retried.undo_id == two.checkpoint.id
+        assert file.read_text() == "one"
+
+    @pytest.mark.asyncio
+    async def test_service_restore_aborts_when_pre_restore_pin_fails_unsaved_work(
+        self, temp_workspace, temp_storage
+    ):
+        """restore() keeps unsaved edits intact if pinning the snapshot fails."""
+        service = CheckpointService(workspace_dir=temp_workspace, storage_dir=temp_storage)
+        await service.initialize()
+        file = Path(temp_workspace, "a.txt")
+        file.write_text("one")
+        one = await service.save("one")
+
+        file.write_text("unsaved")
+        extra = Path(temp_workspace, "extra.txt")
+        extra.write_text("new")
+
+        blocker = Path(service.git_dir, "refs", "pre-restore")
+        blocker.write_text("blocker")
+
+        result = await service.restore(one.checkpoint.id)
+        assert not result.success
+        assert result.undo_id is None
+        assert file.read_text() == "unsaved"
+        assert extra.read_text() == "new"
+        assert await service._run_git("rev-parse", "HEAD") != one.checkpoint.id
+
+        blocker.unlink()
+        retried = await service.restore(one.checkpoint.id)
+        assert retried.success
+        assert retried.undo_id is not None
+        assert file.read_text() == "one"
+        assert not extra.exists()
+
+        undone = await service.restore(retried.undo_id)
+        assert undone.success
+        assert file.read_text() == "unsaved"
+        assert extra.read_text() == "new"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failed_cmd", ["rev-parse", "log", "update-ref"])
+    async def test_service_restore_aborts_when_pin_head_git_command_fails(
+        self, temp_workspace, temp_storage, monkeypatch, failed_cmd
+    ):
+        """Any git error while keeping HEAD stops restore() before reset."""
+        service = CheckpointService(workspace_dir=temp_workspace, storage_dir=temp_storage)
+        await service.initialize()
+        file = Path(temp_workspace, "a.txt")
+        file.write_text("one")
+        one = await service.save("one")
+        file.write_text("two")
+        two = await service.save("two")
+
+        errors = []
+        service.on(CheckpointEvent.ERROR, errors.append)
+        original_run = service._run_git
+
+        async def flaky(*args):
+            if failed_cmd == "rev-parse" and args == ("rev-parse", "HEAD"):
+                raise RuntimeError("simulated pin failure")
+            if (
+                failed_cmd == "log"
+                and args == ("log", "-1", "--format=%P", two.checkpoint.id)
+            ):
+                raise RuntimeError("simulated pin failure")
+            if failed_cmd == "update-ref" and args and args[0] == "update-ref":
+                raise RuntimeError("simulated pin failure")
+            return await original_run(*args)
+
+        monkeypatch.setattr(service, "_run_git", flaky)
+
+        result = await service.restore(one.checkpoint.id)
+        assert not result.success
+        assert result.undo_id is None
+        assert "simulated pin failure" in result.error
+        assert file.read_text() == "two"
+        assert await original_run("rev-parse", "HEAD") == two.checkpoint.id
+        assert errors
+
+    @pytest.mark.asyncio
+    async def test_service_restore_to_same_head_succeeds_without_pin(
+        self, temp_workspace, temp_storage
+    ):
+        """Restoring to the current clean HEAD needs no pre-restore pin."""
+        service = CheckpointService(workspace_dir=temp_workspace, storage_dir=temp_storage)
+        await service.initialize()
+        file = Path(temp_workspace, "a.txt")
+        file.write_text("one")
+        one = await service.save("one")
+
+        Path(service.git_dir, "refs", "pre-restore").write_text("blocker")
+
+        result = await service.restore(one.checkpoint.id)
+        assert result.success
+        assert result.undo_id is None
+        assert file.read_text() == "one"
+
+    @pytest.mark.asyncio
     async def test_service_rewind_one_turn(self, temp_workspace, temp_storage):
         """Rewinding one turn restores the state before the last checkpoint."""
         service = CheckpointService(
