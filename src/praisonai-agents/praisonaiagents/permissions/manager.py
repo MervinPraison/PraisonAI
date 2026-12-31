@@ -456,6 +456,14 @@ def combine_file_permissions(*blocks: Any) -> Dict[str, Any]:
     return rules
 
 
+def _agent_workspace_root(agent: Any) -> "tuple[str, bool]":
+    """Return ``(workspace_root, is_defaulted)`` for an agent's permission manager."""
+    root = getattr(getattr(agent, "_workspace", None), "root", None)
+    if root:
+        return str(root), False
+    return working_folder(), True
+
+
 def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> None:
     """Apply the permission rules an agents or workflow YAML file declares to ``agent``.
 
@@ -478,9 +486,12 @@ def attach_file_permissions(agent: Any, agent_config: Any, file_config: Any) -> 
         return
     manager = getattr(agent, "_permission_manager", None)
     if manager is None:
+        ws_root, ws_defaulted = _agent_workspace_root(agent)
         manager = agent._permission_manager = PermissionManager(
-            agent_name=getattr(agent, "name", None), workspace_root=working_folder()
+            agent_name=getattr(agent, "name", None), workspace_root=ws_root
         )
+        if ws_defaulted:
+            manager._defaulted_workspace_root = manager.workspace_root
     # The user's valid rules for this agent; a rule that is not in force replaces nothing,
     # nor does an allow where others call the agent.
     all_theirs = [r for r in manager._user_rules if r.enabled and r.agent_name in (None, manager.agent_name)]
@@ -594,9 +605,10 @@ class PermissionManager:
         self.storage_dir = storage_dir or DEFAULT_PERMISSIONS_DIR
         self.agent_name = agent_name
         self.approval_callback = approval_callback
-        self.workspace_root = (
+        self._workspace_root = (
             os.path.realpath(workspace_root) if workspace_root else None
         )
+        self._defaulted_workspace_root: Optional[str] = None
         
         self._served_actions: Dict[str, PermissionAction] = {}  # see ``_rules``
         self._rules: List[PermissionRule] = []
@@ -627,10 +639,47 @@ class PermissionManager:
             os.makedirs(self.storage_dir, exist_ok=True)
         except OSError as e:
             _warn_once("Cannot create the permissions folder, approvals will not be saved: %s", e)
-        
+
         # Load persistent data
         self._load_rules()
         self._load_approvals()
+
+    @property
+    def workspace_root(self) -> Optional[str]:
+        if self._workspace_root is None:
+            return None
+        override = getattr(self._call, "workspace_root", None)
+        return override if override is not None else self._workspace_root
+
+    @workspace_root.setter
+    def workspace_root(self, value: Optional[str]) -> None:
+        self._workspace_root = value
+        self._defaulted_workspace_root = None
+
+    @contextmanager
+    def _effective_workspace(self, workspace: Optional[str]):
+        """Use *workspace* for this check when ``workspace_root`` was only defaulted.
+
+        An explicitly configured ``workspace_root`` is never widened by a tool's
+        workspace folder.
+        """
+        if (
+            not workspace
+            or self._workspace_root is None
+            or self._defaulted_workspace_root is None
+            or self._workspace_root != self._defaulted_workspace_root
+        ):
+            yield
+            return
+        before = getattr(self._call, "workspace_root", None)
+        self._call.workspace_root = os.path.realpath(workspace)
+        try:
+            yield
+        finally:
+            if before is None:
+                self._call.__dict__.pop("workspace_root", None)
+            else:
+                self._call.workspace_root = before
     
     @property
     def _rules(self) -> List[PermissionRule]:
@@ -1879,6 +1928,7 @@ class PermissionManager:
         env: Optional[Dict[str, str]] = None,
         consume: bool = True,
         root: Optional[str] = None,
+        workspace: Optional[str] = None,
     ) -> bool:
         """Return ``True`` if any target of one tool call is denied.
 
@@ -1889,7 +1939,9 @@ class PermissionManager:
         Without *consume* the grants of a call that is not denied are kept. The
         first target is the tool's name; the paths of a read are judged by
         :meth:`resolve_read_action`. *root* is where the tool's relative paths
-        start, when that is not the current directory.
+        start, when that is not the current directory. *workspace* is the
+        operator-configured folder a command tool runs in, used when
+        ``workspace_root`` was defaulted to the launch directory.
         """
         from ..approval.utils import read_tool_paths, target_prefixes
 
@@ -1898,44 +1950,46 @@ class PermissionManager:
         if self._user_rules or self._rules:
             kinds = (self._PATCH_KINDS if targets[0] == "apply_patch" else target_prefixes(targets[0])) or kinds
             by_args = read_tool_paths(targets[0]) is not None or any(t.startswith(kinds) for t in targets[1:])
-        if cwd:
-            # A name inside it, so the target is ``external_dir:<cwd>/*``.
-            ext = self._external_dir_target(os.path.join(cwd, "_"))
-            also = [*([ext] if ext else []), *also]
 
-        defaults: Dict[bool, set] = {}  # by_args: the rules to set aside
+        with self._effective_workspace(workspace or root):
+            if cwd:
+                # A name inside it, so the target is ``external_dir:<cwd>/*``.
+                ext = self._external_dir_target(os.path.join(cwd, "_"))
+                also = [*([ext] if ext else []), *also]
 
-        def denies(target: str) -> bool:
-            try:
-                name_only = by_args and not target.startswith(kinds)
-                if name_only not in defaults:
-                    defaults[name_only] = self._defaults(targets[0], agent, name_only)
-                with self._set_aside(() if target.startswith("external_dir:") else
-                                     {*defaults[name_only], *self._weighed_by_name(targets[0], target)}):
-                    return self.is_denied(target, agent_name)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("Permission check failed for '%s': %s", target, e)
-                return True  # no answer must not read as permission
+            defaults: Dict[bool, set] = {}  # by_args: the rules to set aside
 
-        with self._lock:
-            start = list(self._approvals)
-            used: List[PersistentApproval] = []
-            denied = False
-            self._call.run, self._call.root = (cwd, env or {}), root
-            try:
-                for target in dict.fromkeys(t for t in also if t not in targets):
-                    denied = denies(target)
-                    used += [a for a in start if not any(a is b for b in self._approvals)]
-                    self._approvals = list(start)
-                    if denied:
-                        break
-                denied = denied or any(denies(t) for t in targets)
-            finally:
-                del self._call.run, self._call.root
-            self._approvals = start if not (consume or denied) else [
-                a for a in self._approvals if not any(a is u for u in used)
-            ]
-            return denied
+            def denies(target: str) -> bool:
+                try:
+                    name_only = by_args and not target.startswith(kinds)
+                    if name_only not in defaults:
+                        defaults[name_only] = self._defaults(targets[0], agent, name_only)
+                    with self._set_aside(() if target.startswith("external_dir:") else
+                                         {*defaults[name_only], *self._weighed_by_name(targets[0], target)}):
+                        return self.is_denied(target, agent_name)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("Permission check failed for '%s': %s", target, e)
+                    return True  # no answer must not read as permission
+
+            with self._lock:
+                start = list(self._approvals)
+                used: List[PersistentApproval] = []
+                denied = False
+                self._call.run, self._call.root = (cwd, env or {}), root
+                try:
+                    for target in dict.fromkeys(t for t in also if t not in targets):
+                        denied = denies(target)
+                        used += [a for a in start if not any(a is b for b in self._approvals)]
+                        self._approvals = list(start)
+                        if denied:
+                            break
+                    denied = denied or any(denies(t) for t in targets)
+                finally:
+                    del self._call.run, self._call.root
+                self._approvals = start if not (consume or denied) else [
+                    a for a in self._approvals if not any(a is u for u in used)
+                ]
+                return denied
 
     def _preview(self, target: str, agent_name: Optional[str] = None, decide: Optional[Callable] = None) -> Any:
         """:meth:`check`, or *decide*, that keeps a one-time approval for the call itself."""
@@ -2009,6 +2063,8 @@ class PermissionManager:
     def resolve_tool_action(
         self, tool_name: str, agent_name: Optional[str] = None, *, consume: bool = True,
         call_target: str = "", also: Sequence[str] = (), root: Optional[str] = None,
+        cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None,
+        workspace: Optional[str] = None,
     ) -> Optional[PermissionAction]:
         """Return the effective action for *tool_name* from an explicit rule.
 
@@ -2027,7 +2083,10 @@ class PermissionManager:
         *call_target* (``bash:<command>``, ``read:``) lets a rule on the arguments
         come before a catch-all; the paths of a read are left to the caller. A rule
         that restricts a target in *also* counts as well (see ``patch_targets``),
-        with relative paths from *root*. A target that cannot be checked counts as ``ASK``.
+        with relative paths from *root*. *workspace* is the operator-configured
+        folder a command tool runs in, used when ``workspace_root`` was defaulted
+        to the launch directory; *cwd* is checked against the workspace boundary
+        as well. A target that cannot be checked counts as ``ASK``.
         """
         if not tool_name:
             return None
@@ -2040,23 +2099,41 @@ class PermissionManager:
         aside = self._defaults(tool_name, agent, by_args or tool_name == "apply_patch" and bool(also))
         best = self._name_action(tool_name, agent_name, aside, consume)
         judged = [*([call_target] if by_args and not call_target.startswith("read:") else []), *also]
-        if best in (None, PermissionAction.ALLOW) and judged and any(
-                r.action != PermissionAction.ALLOW for r in [*self._user_rules, *self._rules]):
-            # Approvals are left alone: ``is_call_denied`` uses them up.
-            self._call.root = root
-            try:
-                with self.preview():
-                    results = []
-                    for target in judged:
-                        with self._set_aside(self._defaults(tool_name, agent, False)
-                                             | self._weighed_by_name(tool_name, target)):
-                            results.append(self.check(target, agent_name))
-            finally:
-                del self._call.root
-            # A rule that matches the name too was weighed above, unless it was set aside there.
-            restricting = [r.action for r in results if r.rule and r.action != PermissionAction.ALLOW and (
-                r.rule.id in aside or not any(r.rule.matches(n) for n in (tool_name, f"tool:{tool_name}")))]
-            best = max(restricting, key=_strictness, default=best)
+        with self._effective_workspace(workspace or root):
+            if cwd:
+                ext = self._external_dir_target(os.path.join(cwd, "_"))
+                if ext and ext not in judged:
+                    judged.append(ext)
+            if best in (None, PermissionAction.ALLOW) and judged and any(
+                    r.action != PermissionAction.ALLOW for r in [*self._user_rules, *self._rules]):
+                # Approvals are left alone: ``is_call_denied`` uses them up.
+                _missing = object()
+                prev_root = getattr(self._call, "root", _missing)
+                prev_run = getattr(self._call, "run", _missing)
+                self._call.root = root
+                if cwd is not None or env:
+                    self._call.run = (cwd, env or {})
+                try:
+                    with self.preview():
+                        results = []
+                        for target in judged:
+                            with self._set_aside(() if target.startswith("external_dir:") else
+                                                 self._defaults(tool_name, agent, False)
+                                                 | self._weighed_by_name(tool_name, target)):
+                                results.append(self.check(target, agent_name))
+                finally:
+                    if prev_root is _missing:
+                        self._call.__dict__.pop("root", None)
+                    else:
+                        self._call.root = prev_root
+                    if prev_run is _missing:
+                        self._call.__dict__.pop("run", None)
+                    else:
+                        self._call.run = prev_run
+                # A rule that matches the name too was weighed above, unless it was set aside there.
+                restricting = [r.action for r in results if r.rule and r.action != PermissionAction.ALLOW and (
+                    r.rule.id in aside or not any(r.rule.matches(n) for n in (tool_name, f"tool:{tool_name}")))]
+                best = max(restricting, key=_strictness, default=best)
         # Only an approval backend reads rules on ``<tool>:<first argument>``. The catch-all
         # that brings it such calls was set aside, and there is no default approval either.
         if best == PermissionAction.ALLOW and call_target and aside and tool_name not in DEFAULT_DANGEROUS_TOOLS \
@@ -2380,7 +2457,7 @@ class PermissionManager:
 
         agent = agent_name or self.agent_name
         prefix, _, path = target.partition(":")
-        with self.preview():
+        with self._effective_workspace(root), self.preview():
             spelled = [f"{prefix}:{form}" for forms in path_spellings(path, root) for form in forms]
             for result in (self.check(t, agent) for t in spelled):
                 if result.action == PermissionAction.DENY and not (result.rule and result.rule.matches(target)):

@@ -2234,15 +2234,18 @@ Your Role: {self.role}
         _operator_rules = get_operator_rules()  # an unusable policy stops the build here
         if self._approval_permissions or _operator_rules or get_user_permissions():
             try:
-                from ..permissions.manager import PermissionManager, PermissionRule, working_folder
+                from ..permissions.manager import PermissionManager, PermissionRule, _agent_workspace_root
                 if isinstance(self._approval_permissions, PermissionManager):
                     # Reuse the caller's manager as-is (no disk I/O side-effect).
                     _mgr = self._approval_permissions
                 else:
+                    _ws_root, _ws_defaulted = _agent_workspace_root(self)
                     _mgr = PermissionManager(
                         agent_name=self.name,
-                        workspace_root=working_folder(),
+                        workspace_root=_ws_root,
                     )
+                    if _ws_defaulted:
+                        _mgr._defaulted_workspace_root = _mgr.workspace_root
                     if isinstance(self._approval_permissions, (list, tuple)):
                         for _rule in self._approval_permissions:
                             if not isinstance(_rule, PermissionRule):

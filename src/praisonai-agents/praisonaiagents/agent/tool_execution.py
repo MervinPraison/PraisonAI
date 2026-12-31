@@ -271,6 +271,47 @@ def _command_workspace(agent, function_name):
     return folder() if callable(folder) else None
 
 
+def _resolve_command_run(agent, function_name, arguments):
+    """Resolve effective ``env``, expanded ``also`` targets, and ``cwd`` for ``execute_command``."""
+    from ..approval.utils import fold_argument_names
+    from ..permissions.command_parser import expand_nested_home
+    from ..tools import shell_tools
+
+    run = {}
+    elsewhere = None
+    call = fold_argument_names(arguments)
+    env = _coerce_value(call.get("env"), typing.Dict[str, str])
+    env = run["env"] = {
+        k: v for k, v in (env.items() if isinstance(env, dict) else ())
+        if isinstance(k, str) and isinstance(v, str)
+    }
+    command, cwd = call.get("command"), call.get("cwd")
+    if isinstance(command, str):
+        command = shell_tools._strip_command_quotes(command)
+        # A list such as PATH must not read as one path here.
+        values = {
+            k: v.replace("/", "") if shell_tools._is_path_list(v) else v
+            for k, v in env.items()
+        }
+        command = shell_tools._expandvars(command, values).strip()
+        run["also"] = [f"bash:{command}"]
+        if "~" in command and env.get("HOME"):
+            run["also"].append(f"bash:{expand_nested_home(command, env['HOME'])}")
+    folder = _reported_by_tool(agent, function_name, "command_folder")
+    if callable(folder):  # it starts there, not in the current directory
+        cwd = folder(cwd, env)
+    if cwd and isinstance(cwd, str):
+        process_env = shell_tools._build_subprocess_env(env)
+        given = shell_tools._expandvars(os.path.expanduser(cwd), process_env)
+        if os.path.isabs(given) and not os.path.isdir(given):
+            # Not here, but the command may run where it is, such as in a compute.
+            elsewhere = os.path.normpath(given)
+        cwd = shell_tools._resolve_cwd(cwd, process_env)
+        # Follow symlinks before ``..``, as the OS does.
+        run["cwd"] = os.path.realpath(cwd)
+    return run, elsewhere
+
+
 # Exceptions a tool body raises about its *input* (bad value, missing key or
 # path). They are terminal for the same arguments and say nothing about the
 # tool's health, so they are never retried and never count toward the per-tool
@@ -4151,6 +4192,14 @@ class ToolExecutionMixin:
                     if also := patch_targets(function_name, arguments, _workspace_root(self)):
                         context["also"] = also
                     context.update(_file_root(self, function_name))
+                    if workspace := _command_workspace(self, function_name):
+                        context["workspace"] = workspace
+                    if function_name == "execute_command" and isinstance(arguments, dict):
+                        cmd_run, _ = _resolve_command_run(self, function_name, arguments)
+                        if "cwd" in cmd_run:
+                            context["cwd"] = cmd_run["cwd"]
+                        if "env" in cmd_run:
+                            context["env"] = cmd_run["env"]
                 action = self._permission_manager_tool_action(
                     function_name, consume=consume and not is_read, **context)
                 if is_read and action not in restricting:
@@ -4447,42 +4496,8 @@ class ToolExecutionMixin:
                     root = root() if callable(root) else root
                     files = [(t, str(root)) for t in named] if root else []
                 if function_name == "execute_command" and isinstance(arguments, dict):
-                    # Judge the call ``ShellTools.execute_command`` will run:
-                    # quotes, ``env`` and ``cwd`` resolve through the
-                    # executor's own helpers. ``acp_execute_command``
-                    # is not included: it resolves and contains cwd itself.
-                    from ..tools import shell_tools
-                    from ..permissions.command_parser import expand_nested_home
-                    call = fold_argument_names(arguments)
-                    env = _coerce_value(call.get("env"), typing.Dict[str, str])
-                    env = run["env"] = {
-                        k: v for k, v in (env.items() if isinstance(env, dict) else ())
-                        if isinstance(k, str) and isinstance(v, str)
-                    }
-                    command, cwd = call.get("command"), call.get("cwd")
-                    if isinstance(command, str):
-                        command = shell_tools._strip_command_quotes(command)
-                        # A list such as PATH must not read as one path here.
-                        values = {
-                            k: v.replace("/", "") if shell_tools._is_path_list(v) else v
-                            for k, v in env.items()
-                        }
-                        command = shell_tools._expandvars(command, values).strip()
-                        run["also"] = [f"bash:{command}"]
-                        if "~" in command and env.get("HOME"):
-                            run["also"].append(f"bash:{expand_nested_home(command, env['HOME'])}")
-                    folder = _reported_by_tool(self, function_name, "command_folder")
-                    if callable(folder):  # it starts there, not in the current directory
-                        cwd = folder(cwd, env)
-                    if cwd and isinstance(cwd, str):
-                        process_env = shell_tools._build_subprocess_env(env)
-                        given = shell_tools._expandvars(os.path.expanduser(cwd), process_env)
-                        if os.path.isabs(given) and not os.path.isdir(given):
-                            # Not here, but the command may run where it is, such as in a compute.
-                            elsewhere = os.path.normpath(given)
-                        cwd = shell_tools._resolve_cwd(cwd, process_env)
-                        # Follow symlinks before ``..``, as the OS does.
-                        run["cwd"] = os.path.realpath(cwd)
+                    cmd_run, elsewhere = _resolve_command_run(self, function_name, arguments)
+                    run.update(cmd_run)
             except Exception as e:  # noqa: BLE001
                 logger.debug(
                     "could not build argument-scoped permission target for %s: %s",
@@ -4495,6 +4510,8 @@ class ToolExecutionMixin:
         from ..approval.utils import patch_targets, read_tool_paths
         targets += [t for t in patch_targets(function_name, arguments, _workspace_root(self)) if t not in targets]
         run.update(_file_root(self, function_name))
+        if workspace := _command_workspace(self, function_name):
+            run["workspace"] = workspace
         is_read = read_tool_paths(function_name) is not None
         call = self._read_call("resolve_read_action", function_name, arguments) if is_read else None
         if call is not None:  # its one-time approvals are used up when its paths are resolved
@@ -4502,9 +4519,10 @@ class ToolExecutionMixin:
         try:
             # A manager of another type may only have ``is_denied``.
             judge = getattr(manager, "is_call_denied", None)
+            judge_run = _class_tool_arguments(judge, run) if judge else run
             refused = bool(judge and elsewhere) and judge(
-                targets, agent_name, **{**run, "cwd": elsewhere, "consume": False})
-            refused = refused or (judge(targets, agent_name, **run) if judge else any(
+                targets, agent_name, **{**judge_run, "cwd": elsewhere, "consume": False})
+            refused = refused or (judge(targets, agent_name, **judge_run) if judge else any(
                 manager.is_denied(t, agent_name) for t in targets
             ))
             judge = getattr(manager, "is_file_denied", None)
