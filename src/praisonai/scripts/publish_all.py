@@ -315,8 +315,11 @@ def main() -> None:
     except RuntimeError as error:
         print(f"\n❌ {error}")
         # Name the versions, or the next run would bump the finished packages again.
-        versions = [arg for k in lib.PACKAGE_KEYS if not skip[k] for arg in (f"--{k}-version", planned[k])]
-        print(f"When that is repaired, continue with:\n  {shlex.join(['python', *sys.argv, *versions])}")
+        # Name the skipped packages too: detection could pick more of them on the next run.
+        plan = [arg for k in lib.PACKAGE_KEYS
+                for arg in ([f"--skip-{k}"] if skip[k] else [f"--{k}-version", planned[k]])]
+        print("When that is repaired, commit or restore any release file that is left changed, "
+              f"and continue with:\n  {shlex.join(['python', *sys.argv, *plan])}")
         sys.exit(1)
 
     print("\n✅ Monorepo publish complete.")

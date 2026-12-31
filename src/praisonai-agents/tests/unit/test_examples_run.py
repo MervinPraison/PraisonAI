@@ -122,7 +122,7 @@ def test_example_runs(model, name, tmp_path):
         "OPENAI_BASE_URL": f"http://127.0.0.1:{model.server_port}/v1",
         "OPENAI_API_BASE": f"http://127.0.0.1:{model.server_port}/v1",
         "PYTHONPATH": os.pathsep.join([str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH", "")]),
-        "PRAISONAI_TELEMETRY_DISABLED": "true", "PYTHONIOENCODING": "utf-8", "COLUMNS": "200",
+        "PRAISONAI_TELEMETRY_DISABLED": "true", "LITELLM_LOCAL_MODEL_COST_MAP": "True", "PYTHONIOENCODING": "utf-8", "COLUMNS": "200",
     }
     done = subprocess.run([sys.executable, str(EXAMPLES / name)], cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, encoding="utf-8", timeout=100)

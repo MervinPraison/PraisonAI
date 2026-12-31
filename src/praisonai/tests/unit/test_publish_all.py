@@ -132,6 +132,26 @@ def test_a_push_that_fails_stops_the_release_and_the_named_command_finishes_it(r
     assert len(release.published) == 8
 
 
+def test_a_commit_that_is_not_of_this_release_is_not_pushed(release, scripts):
+    lib, _ = scripts
+    (release.root / "notes.txt").write_text("mine\n")
+    _git(release.root, "add", "notes.txt")
+    _git(release.root, "commit", "-q", "-m", "my own notes")
+    before = _git(release.origin, "rev-parse", "main")
+    assert lib.git_commit_files("Bump praisonaiagents to 1.9.9", [lib.CORE_PYPROJECT], release.root) is False
+    assert _git(release.origin, "rev-parse", "main") == before
+
+
+def test_the_continue_command_names_the_skipped_packages(release):
+    hook = release.origin / "hooks/pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    code, out = release("--all", "--skip-wrapper", "--skip-train")
+    assert code == 1
+    command = re.search(r"continue with:\n  python scripts/publish_all.py (.*)", out)[1].split()
+    assert "--skip-train" in command and "--train-version" not in command
+
+
 def test_a_wait_that_times_out_leaves_a_clean_tree_and_the_named_command_finishes(release, scripts, monkeypatch):
     _, publish_all = scripts
 
