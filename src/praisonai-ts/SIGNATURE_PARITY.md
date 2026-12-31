@@ -222,7 +222,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 ### `Agent.chat`
 
 - Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:5856`
-- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2846`
+- TypeScript: `src/praisonai-ts/src/agent/simple.ts:2847`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 22
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
@@ -337,7 +337,7 @@ TS-only members: `config`?, `id`?, `parent`?, `db`?, `ttl`?
 ### `tool()`
 
 - Python: `src/praisonai-agents/praisonaiagents/tools/decorator.py:274`
-- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:64` (ctor `src/praisonai-ts/src/tools/decorator.ts:277`)
+- TypeScript: `src/praisonai-ts/src/tools/decorator.ts:64` (ctor `src/praisonai-ts/src/tools/decorator.ts:290`)
 - Counts: 13 python params: 5 exact, 7 camelCase, 1 alias, 0 flattened, 0 missing; 3 mismatches; 3 waived; 4 TS-only of 17
 
 | Python param | Kind | Py default | Py type | Match | TS name | TS default | TS type | Status |
