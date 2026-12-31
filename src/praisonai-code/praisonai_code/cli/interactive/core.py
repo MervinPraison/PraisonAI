@@ -395,16 +395,11 @@ class InteractiveCore:
 
         context = ""
         try:
-            from praisonai_code._wrapper_bridge import import_wrapper_module
+            from praisonai_code.integration.context_files import load_context_files
 
-            load_context_files = import_wrapper_module(
-                "praisonai.integration.context_files"
-            ).load_context_files
             context = load_context_files(
                 cwd=Path(self.config.workspace), walk_up=True
             )
-        except ImportError:
-            context = ""  # Context files helper is an optional wrapper add-on
         except Exception as e:
             logger.warning(f"Could not load project context files: {e}")
             context = ""
@@ -426,19 +421,16 @@ class InteractiveCore:
         isolated and cannot leak into other agents/sessions.
 
         Returns the registry to pass as ``Agent(hooks=...)``, or ``None`` when
-        ``--no-context`` is set or the wrapper helper is unavailable (the caller
+        ``--no-context`` is set or the hooks substrate is unavailable (the caller
         then constructs the agent without a custom registry).
         """
         if getattr(self.config, "no_context", False):
             return None
         try:
-            from praisonai_code._wrapper_bridge import import_wrapper_module
-
-            _context_files = import_wrapper_module(
-                "praisonai.integration.context_files"
+            from praisonai_code.integration.context_files import (
+                build_subtree_context_hook,
+                file_tool_matcher,
             )
-            build_subtree_context_hook = _context_files.build_subtree_context_hook
-            file_tool_matcher = _context_files.file_tool_matcher
             from praisonaiagents.hooks import HookEvent, HookRegistry
         except ImportError:
             return None

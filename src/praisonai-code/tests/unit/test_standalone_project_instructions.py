@@ -43,6 +43,19 @@ def no_optional_packages(monkeypatch):
 
     real_import_module = importlib.import_module
 
+    class _BlockOptionalFinder:
+        def find_spec(self, fullname, path=None, target=None):
+            if (
+                fullname == "praisonai_bot"
+                or fullname.startswith("praisonai_bot.")
+                or fullname == "praisonai"
+                or fullname.startswith("praisonai.")
+            ):
+                raise ModuleNotFoundError(
+                    f"blocked in standalone test: {fullname}"
+                )
+            return None
+
     def _blocked_import_module(name, *args, **kwargs):
         if name == "praisonai_bot" or name.startswith("praisonai_bot."):
             raise ImportError(f"blocked in standalone test: {name}")
@@ -50,6 +63,7 @@ def no_optional_packages(monkeypatch):
             raise ImportError(f"blocked in standalone test: {name}")
         return real_import_module(name, *args, **kwargs)
 
+    monkeypatch.setattr(sys, "meta_path", [_BlockOptionalFinder(), *sys.meta_path])
     monkeypatch.setattr(importlib, "import_module", _blocked_import_module)
 
 
@@ -127,6 +141,66 @@ def test_resident_context_files_is_dependency_free(no_optional_packages):
     assert callable(context_files.resolve_instruction_sources)
     assert callable(context_files.build_subtree_context_hook)
     assert callable(context_files.file_tool_matcher)
+
+
+# --- InteractiveCore standalone context loading ----------------------------
+
+
+def test_interactive_core_loads_agents_md_without_optional_packages(
+    monorepo, monkeypatch, no_optional_packages
+):
+    """InteractiveCore discovers AGENTS.md up to git root with only praisonai-code."""
+    from praisonai_code.cli.interactive.config import InteractiveConfig
+    from praisonai_code.cli.interactive.core import InteractiveCore
+
+    root, foo = monorepo
+    monkeypatch.setenv("HOME", str(root.parent))
+    core = InteractiveCore(config=InteractiveConfig(workspace=str(foo)))
+
+    context = core._load_project_context()
+
+    assert "ROOT RULES" in context
+    assert "FOO RULES" in context
+    assert context.index("ROOT RULES") < context.index("FOO RULES")
+
+
+def test_interactive_core_subtree_hook_without_optional_packages(
+    monorepo, monkeypatch, no_optional_packages
+):
+    """InteractiveCore wires subtree AGENTS.md hook standalone without wrapper."""
+    from praisonai_code.cli.interactive.config import InteractiveConfig
+    from praisonai_code.cli.interactive.core import InteractiveCore
+
+    root, foo = monorepo
+    monkeypatch.setenv("HOME", str(root.parent))
+    core = InteractiveCore(config=InteractiveConfig(workspace=str(root)))
+
+    project_context = core._load_project_context()
+    assert "ROOT RULES" in project_context
+
+    registry = core._build_subtree_hook_registry(project_context)
+    assert registry is not None
+
+    attached = _fire_after_tool(registry, {"file_path": str(foo / "bar.py")})
+    assert "FOO RULES" in attached
+    assert "ROOT RULES" not in attached
+
+
+def test_interactive_core_no_context_flag_standalone(
+    monorepo, monkeypatch, no_optional_packages
+):
+    """InteractiveCore honors no_context=True without optional packages."""
+    from praisonai_code.cli.interactive.config import InteractiveConfig
+    from praisonai_code.cli.interactive.core import InteractiveCore
+
+    root, foo = monorepo
+    monkeypatch.setenv("HOME", str(root.parent))
+    core = InteractiveCore(
+        config=InteractiveConfig(workspace=str(foo), no_context=True)
+    )
+
+    assert core._load_project_context() == ""
+    assert core._build_subtree_hook_registry("") is None
 
 
 # --- Native rules command --------------------------------------------------
