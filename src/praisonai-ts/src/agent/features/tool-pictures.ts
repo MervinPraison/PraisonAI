@@ -42,8 +42,11 @@ function readPart(part: any): { text: string; picture?: PictureLink } | undefine
 }
 
 /** What stands for a part that cannot be read, beside parts that can. */
-const asNote = (part: any): string =>
-  (/^(image|file)$/.test(part?.type) && typeof (part.data ?? part.image) === 'string' ? '[image: not shown]' : JSON.stringify(part) ?? '');
+const asNote = (part: any): string => {
+  // A type of data says it is media, such as audio; a plain object with a `data` field says nothing of the kind.
+  const media = /^(image|file|audio|video)$/.test(part?.type) || typeof (part?.mimeType ?? part?.mediaType) === 'string';
+  return media && typeof (part.data ?? part.image) === 'string' ? '[image: not shown]' : JSON.stringify(part) ?? '';
+};
 
 /** The text and the pictures of a tool result made of content parts, or undefined when it is to stay as it is. */
 export function splitToolResult(result: unknown): { text: string; pictures: PictureLink[] } | undefined {

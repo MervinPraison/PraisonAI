@@ -27,9 +27,10 @@ const OPERATION: Partial<Record<SpanKind, string>> = {
 
 /** As JSON, or as text for what JSON cannot hold, such as a bigint or an object that contains itself. */
 function asText(value: unknown): string {
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string' || typeof value === 'bigint') return String(value);
   try {
-    return JSON.stringify(value) ?? String(value);
+    // A bigint inside a list of messages must not cost the whole list.
+    return JSON.stringify(value, (_, part) => (typeof part === 'bigint' ? String(part) : part)) ?? String(value);
   } catch {
     return String(value);
   }

@@ -8,7 +8,7 @@ What changed in each release of the `praisonai` npm package.
   and the model sees it; put words about the picture in a text part. A tool can also call
   `context.addPicture()`. `computer_screenshot` and the tools of MCP servers do, so their hooks get the
   same text as before; a hook that changes that text keeps the picture back. So does an output
-  guardrail of the tool that refuses or changes the result.
+  guardrail of the tool that refuses or changes the result, for the pictures given to `context.addPicture()`.
 - For a picture that a tool returns as a content part, events and run records name it, as
   `[image: image/png]`, and no longer carry its data; a `post_tool_call` hook still gets what the tool
   returned. A result that also holds other kinds of parts and no picture that can be shown stays as it is. A durable run that is resumed does not show

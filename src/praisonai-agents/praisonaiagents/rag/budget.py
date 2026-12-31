@@ -120,13 +120,9 @@ def get_model_context_window(model_name: Optional[str]) -> int:
     if model_lower in MODEL_CONTEXT_WINDOWS:
         return MODEL_CONTEXT_WINDOWS[model_lower]
     
-    # Prefix matching for versioned models
-    for prefix, tokens in MODEL_CONTEXT_WINDOWS.items():
-        if model_lower.startswith(prefix):
-            return tokens
-    
-    # Behind a provider prefix (e.g. "anthropic/claude-opus-5-6")
-    limit = _closest_entry(_CANONICAL_LIMITS, model_lower)
+    # The longest entry, for versioned names and behind a provider prefix
+    # (e.g. "anthropic/claude-opus-5-6", "claude-opus-4.6")
+    limit = _closest_entry(MODEL_CONTEXT_WINDOWS, model_lower)
     if limit:
         return limit
 

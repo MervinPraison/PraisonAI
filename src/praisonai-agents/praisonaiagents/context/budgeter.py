@@ -5,6 +5,7 @@ Allocates token budgets across context segments based on model limits.
 """
 
 import functools
+import re
 import logging
 import sys
 from typing import Dict, Any, Optional
@@ -155,13 +156,22 @@ def _litellm_model_info(model: str) -> Optional[Dict[str, Any]]:
 litellm_model_info = _litellm_model_info  # public name for other PraisonAI packages (G-22); the private name stays
 
 
+# Picture, speech and live models are far smaller than the family they are named after.
+_SMALL_KIND = re.compile(r"-(image|tts|live|transcribe)\b")
+
+
 def closest_entry(table: Dict[str, int], model: str) -> Optional[int]:
     """The value of the longest entry that ``model`` contains, or None."""
     name = model.lower()
     if "claude" in name:
         # OpenRouter writes claude-opus-4.6 for claude-opus-4-6.
         name = name.replace(".", "-")
-    keys = [key for key in table if key != "default" and key in name]
+    keys = [
+        key for key in table
+        # At the start of a part of the name only: "o3" is not in "solar-pro3".
+        if key != "default" and re.search(r"(?:^|[/:._-])" + re.escape(key), name)
+        and not (key in ("gemini-3", "gemini-4") and _SMALL_KIND.search(name))
+    ]
     return table[max(keys, key=len)] if keys else None
 
 

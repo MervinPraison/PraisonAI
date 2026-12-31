@@ -90,6 +90,15 @@ describe('a picture that a tool returns', () => {
     expect(shownIn(server.requests[1])).toEqual([png()]);
   });
 
+  it.each([
+    ['audio', { type: 'audio', data: 'AAAA', mimeType: 'audio/wav' }],
+    ['audio without a type of data', { type: 'audio', data: 'AAAA' }],
+    ['another kind with a type of data', { type: 'blob', data: 'AAAA', mediaType: 'application/pdf' }],
+  ])('does not put the data of %s beside it into the text', async (_, other) => {
+    await agentWith(() => [shot(), other], once()).chat('go');
+    expect(server.requests[1].toolMessages[0].content).toBe('[image: image/png]\n[image: not shown]');
+  });
+
   it('is only named when no model takes it', async () => {
     const big = 'iVBOR'.padEnd(5_000_000, 'A');
     await agentWith(() => [{ type: 'image', data: 'AAAA', mimeType: 'image/tiff' }, { type: 'image', data: big, mimeType: 'image/png' }], once()).chat('go');

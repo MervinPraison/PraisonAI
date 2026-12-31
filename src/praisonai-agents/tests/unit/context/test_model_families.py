@@ -21,6 +21,7 @@ def without_litellm_data(monkeypatch):
     ("claude-fable-5-2", 1000000, 32768),
     ("claude-sonnet-4-6", 1000000, 16384),
     ("openrouter/anthropic/claude-opus-4.6", 1000000, 16384),
+    ("claude-opus-4.6", 1000000, 16384),
     ("claude-opus-4-5-20251101", 200000, 16384),
     ("claude-sonnet-4-20250514", 200000, 16384),
     ("gemini-3.9-flash", 1048576, 8192),
@@ -43,6 +44,17 @@ def test_the_longest_entry_wins_wherever_it_stands():
     assert budgeter.closest_entry({"a-1": 1, "a-1-mini": 2, "default": 9}, "x/A-1-mini-2") == 2
     assert budgeter.closest_entry({"a-1-mini": 2, "a-1": 1}, "a-1.5") == 1
     assert budgeter.closest_entry({"a-1": 1, "default": 9}, "default") is None
+
+
+@pytest.mark.parametrize("model", [
+    "solar-pro3",  # contains "o3"
+    "gemini-3.1-flash-image",
+    "gemini/gemini-3.8-flash-tts",
+    "gemini-3.8-live",
+])
+def test_a_name_that_only_looks_like_a_family_does_not_get_its_size(model):
+    assert budgeter.resolved_model_limit(model) is None
+    assert rag_budget.get_model_context_window(model) < 100000
 
 
 def test_an_unknown_model_stays_unknown():
