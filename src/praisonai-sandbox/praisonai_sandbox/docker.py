@@ -7,6 +7,7 @@ Provides isolated code execution in Docker containers.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import logging
 import os
 import shlex
@@ -328,6 +329,13 @@ class DockerSandbox:
             self.config.security_policy,
             working_dir,
         )
+        if args and language != "bash" and not policy_error:
+            # A path in an argument counts like a path in a shell command.
+            policy_error = self._validate_command_against_policy(
+                ["python", *map(str, args)],
+                replace(self.config.security_policy, blocked_commands=[], allowed_commands=[]),
+                working_dir,
+            )
         if policy_error:
             return SandboxResult(
                 execution_id=execution_id,

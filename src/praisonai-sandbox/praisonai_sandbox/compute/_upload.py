@@ -27,11 +27,12 @@ def upload_commands(
     """Shell commands that write ``data`` to ``remote_path``, and one to clean up.
 
     Run the commands in order and stop at the first that fails, then run the
-    clean-up. Several pieces are collected in a file beside the target, so a
+    clean-up. Several pieces are collected in a file in ``/tmp`` first, so a
     transfer that breaks off leaves the target as it was.
     """
     target = shell_path(remote_path)
-    part = shell_path(f"{remote_path}.{uuid.uuid4().hex[:8]}.part")
+    # Not beside the target: its folder may be read only, and its name at the length limit.
+    part = f"/tmp/praisonai-upload-{uuid.uuid4().hex}.part"
 
     def commands() -> Iterator[str]:
         if len(data) <= piece:

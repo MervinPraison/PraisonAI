@@ -247,12 +247,13 @@ class TestExecuteAndNetworkPolicy:
 
 
 @pytest.mark.asyncio
-async def test_arguments_of_a_shell_file_are_screened(tmp_path):
+@pytest.mark.parametrize("name", ["show.sh", "show.py"])
+async def test_arguments_of_a_script_file_are_screened(tmp_path, name):
     from praisonai_sandbox.docker import DockerSandbox
     from praisonaiagents.sandbox import SandboxStatus
 
-    script = tmp_path / "show.sh"
-    script.write_text('cat "$1"\n')
+    script = tmp_path / name
+    script.write_text("")
     sandbox = DockerSandbox()
     sandbox._is_running = True
     sandbox._temp_dir = str(tmp_path)

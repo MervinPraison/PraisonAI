@@ -29,8 +29,8 @@ FLY_API_BASE = "https://api.machines.dev/v1"
 
 # The API runs a command for at most this many seconds, and for 10 when not told.
 _MAX_EXEC_S = 600
-# It takes about one request a second for a machine, so 20 MB need about 7 minutes.
-_MAX_UPLOAD = 20 * 1000 * 1000
+# It takes about one request a second for a machine, so 400 pieces need about 7 minutes.
+_MAX_UPLOAD = 400 * SMALL_PIECE
 
 
 class FlyioCompute(SyncComputeProvider):
