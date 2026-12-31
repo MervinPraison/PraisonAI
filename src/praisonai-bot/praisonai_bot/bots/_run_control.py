@@ -34,10 +34,12 @@ Key features:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
+import inspect
 import logging
 import time
 from enum import Enum
-from typing import Callable, Dict, Optional, Any, TYPE_CHECKING
+from typing import Callable, Dict, List, Optional, Tuple, Any, TYPE_CHECKING
 from .._lockmap import LockMap
 
 if TYPE_CHECKING:
@@ -101,6 +103,50 @@ class BusyMode(Enum):
     STEER = "steer"       # Inject message into current run via steering
 
 
+@dataclass
+class _PendingItem:
+    """Metadata for a single message parked in ``SessionRunState.pending_message``."""
+
+    text: str
+    message_id: Optional[str] = None
+    journal_key: Optional[str] = None
+    chat_id: str = ""
+    thread_id: str = ""
+    account: str = "default"
+    on_discard: Optional[Callable[[], None]] = None
+
+
+async def submit_with_metadata(
+    run_control: Any,
+    user_id: str,
+    text: str,
+    *,
+    message_id: Optional[str] = None,
+    journal_key: Optional[str] = None,
+    chat_id: str = "",
+    thread_id: str = "",
+    account: str = "default",
+    on_discard: Optional[Callable[[], None]] = None,
+) -> RunDecision:
+    """Call ``run_control.submit(...)``, forwarding metadata only when accepted."""
+    meta = {
+        "message_id": message_id,
+        "journal_key": journal_key,
+        "chat_id": chat_id,
+        "thread_id": thread_id,
+        "account": account,
+        "on_discard": on_discard,
+    }
+    kwargs: Dict[str, Any] = {}
+    if any(v for v in meta.values()):
+        params = inspect.signature(run_control.submit).parameters
+        has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        for key, value in meta.items():
+            if value and (has_varkw or key in params):
+                kwargs[key] = value
+    return await run_control.submit(user_id, text, **kwargs)
+
+
 class SessionRunState:
     """Per-user run state tracking."""
     
@@ -108,6 +154,7 @@ class SessionRunState:
         self.is_running = False
         self.run_generation = 0  # Incremented on each run start
         self.pending_message: Optional[str] = None
+        self.pending_items: List[_PendingItem] = []
         self.interrupt_controller: Optional["InterruptController"] = None
         self.start_time: Optional[float] = None
         self.last_activity: float = time.time()  # Always track activity for cleanup
@@ -190,19 +237,52 @@ class SessionRunControl:
             logger.warning("InterruptController not available")
             session.interrupt_controller = None
 
-    async def _resume_pending(self, user_id: str) -> Optional[str]:
-        """Claim an older follow-up only when no other handler owns the slot."""
+    @staticmethod
+    def _discard_pending(session: SessionRunState) -> None:
+        """Clear pending items and run any discard cleanup callbacks best-effort."""
+        items = list(session.pending_items)
+        session.pending_message = None
+        session.pending_items.clear()
+        for item in items:
+            if item.on_discard is not None:
+                try:
+                    item.on_discard()
+                except Exception:  # noqa: BLE001 - cleanup must not break stop/interrupt
+                    logger.debug("Pending item discard callback failed", exc_info=True)
+
+    async def _resume_pending_item(
+        self, user_id: str
+    ) -> Optional[Tuple[str, List[_PendingItem]]]:
+        """Atomically claim a pending follow-up together with its item metadata."""
         async with self._get_lock(user_id):
             session = self._get_session(user_id)
             if session.is_running or not session.pending_message:
                 return None
             pending = session.pending_message
+            items = list(session.pending_items)
             session.pending_message = None
+            session.pending_items.clear()
             session.last_activity = time.time()
             self._start_run(session)
-            return pending
+            return pending, items
 
-    async def submit(self, user_id: str, text: str) -> RunDecision:
+    async def _resume_pending(self, user_id: str) -> Optional[str]:
+        """Claim an older follow-up only when no other handler owns the slot."""
+        resumed = await self._resume_pending_item(user_id)
+        return resumed[0] if resumed is not None else None
+
+    async def submit(
+        self,
+        user_id: str,
+        text: str,
+        *,
+        message_id: Optional[str] = None,
+        journal_key: Optional[str] = None,
+        chat_id: str = "",
+        thread_id: str = "",
+        account: str = "default",
+        on_discard: Optional[Callable[[], None]] = None,
+    ) -> RunDecision:
         """Submit a message and get decision on how to handle it.
         
         Args:
@@ -241,7 +321,7 @@ class SessionRunControl:
                 # is dropped, before we advance the generation.
                 self._notify_supersede(user_id, session.run_generation)
 
-                session.pending_message = None  # Clear any pending
+                self._discard_pending(session)  # Clear any pending
                 session.run_generation += 1
                 session.start_time = time.time()
                 
@@ -276,12 +356,23 @@ class SessionRunControl:
                 # Safe fallback: queue the message below.
                 
             # Default to queue mode (or steer fallback)
+            item = _PendingItem(
+                text=text,
+                message_id=message_id,
+                journal_key=journal_key,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                account=account,
+                on_discard=on_discard,
+            )
             if session.pending_message is None:
                 session.pending_message = text
+                session.pending_items = [item]
                 return RunDecision.QUEUED
             else:
                 # Merge with existing pending message
                 session.pending_message = f"{session.pending_message}\n{text}"
+                session.pending_items.append(item)
                 return RunDecision.MERGED
 
     async def get_busy_ack_message(self, user_id: str, decision: RunDecision) -> str:
@@ -347,7 +438,7 @@ class SessionRunControl:
 
             # Clear state
             session.is_running = False
-            session.pending_message = None
+            self._discard_pending(session)
             session.interrupt_controller = None
             session.start_time = None
             session.agent = None
@@ -366,6 +457,7 @@ class SessionRunControl:
         session = self._get_session(user_id)
         pending = session.pending_message
         session.pending_message = None
+        session.pending_items.clear()
         return pending
 
     async def finish_run(self, user_id: str, run_generation: Optional[int] = None):

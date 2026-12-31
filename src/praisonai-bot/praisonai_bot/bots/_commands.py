@@ -1480,6 +1480,11 @@ def handle_queue_command(
     user_id: str,
     message_text: Optional[str] = None,
     run_control: Optional["SessionRunControl"] = None,
+    *,
+    chat_id: str = "",
+    thread_id: str = "",
+    account: str = "default",
+    message_id: Optional[str] = None,
 ) -> str:
     """Handle /queue command for message queuing.
 
@@ -1521,14 +1526,66 @@ def handle_queue_command(
             return f"📝 Pending follow-up: {preview}"
         return "No follow-up queued. Use /queue <message> to add one while a task is running."
 
+    if getattr(session_manager, "_draining", False):
+        from ._session import RESTART_NOTICE
+        return str(RESTART_NOTICE)
+
+    # Journal & claim before parking in RAM so a crash or restart before the
+    # queued follow-up runs still reports the lost message on recovery.
+    journal_key: Optional[str] = None
+    if getattr(session_manager, "_ingress_journal", None) is not None and message_id:
+        journal_fn = getattr(session_manager, "journal_queued_message", None)
+        if callable(journal_fn):
+            journal_key = journal_fn(
+                user_id,
+                message_text,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                account=account,
+                message_id=message_id,
+            )
+            if journal_key is None:
+                return "⏳ Follow-up already noted — it will run after the current task completes."
+
     # Submit through run control so the message is parked in the pending slot
     # that the run loop actually drains after the current turn completes.
     import asyncio
 
-    from ._run_control import RunDecision
+    from ._run_control import RunDecision, submit_with_metadata
+
+    settle_fn = getattr(session_manager, "settle_queued_journal", None)
+    on_discard = (
+        (lambda k=journal_key: settle_fn([k], cancelled=True, complete_cancelled=True))
+        if journal_key and callable(settle_fn)
+        else None
+    )
 
     async def _submit() -> "RunDecision":
-        return await run_control.submit(user_id, message_text)
+        try:
+            decision = await submit_with_metadata(
+                run_control,
+                user_id,
+                message_text,
+                message_id=message_id,
+                journal_key=journal_key,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                account=account,
+                on_discard=on_discard,
+            )
+        except Exception:
+            if journal_key and callable(settle_fn):
+                settle_fn([journal_key], cancelled=True, complete_cancelled=True)
+            raise
+        if journal_key and callable(settle_fn) and decision not in (
+            RunDecision.QUEUED, RunDecision.MERGED
+        ):
+            settle_fn(
+                [journal_key],
+                cancelled=(decision == RunDecision.RUN_NOW),
+                complete_cancelled=True,
+            )
+        return decision
 
     try:
         try:

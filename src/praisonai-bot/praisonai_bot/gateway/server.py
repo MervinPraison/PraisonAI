@@ -13837,13 +13837,16 @@ class WebSocketGateway:
         def in_turn_order(handler):
             @functools.wraps(handler)
             async def run(update: Update, context: Any):
-                with orders[getattr(update.message, "chat_id", None)].join() as place:
-                    await place.reached()
-                async with turn_lock:
-                    try:
+                track = getattr(bot, "_track_unanswered", None)
+                if callable(track):
+                    track(update)
+                try:
+                    with orders[getattr(update.message, "chat_id", None)].join() as place:
+                        await place.reached()
+                    async with turn_lock:
                         await handler(update, context)
-                    finally:
-                        unanswered.pop(id(update), None)
+                finally:
+                    unanswered.pop(id(update), None)
             return run
 
         async def _accept_inbound(update: Update, command: str = ""):
@@ -14220,16 +14223,20 @@ class WebSocketGateway:
             session_key = _session_key(message, chat_id, topic)
             generation = reset_generations.get(session_key, 0) + 1
             reset_generations[session_key] = generation
-            async with turn_lock:
-                # Same route chat() receives, so ``per_chat`` group sessions reset.
-                bot._session.reset(
-                    user_id,
-                    account=getattr(bot.config, "account", "default"),
-                    chat_id=chat_id,
-                    thread_id=topic,
-                )
-                resets_done[session_key] = generation
-            await update.message.reply_text("Session reset. Starting fresh conversation.")
+            unanswered[id(update)] = update.message
+            try:
+                async with turn_lock:
+                    # Same route chat() receives, so ``per_chat`` group sessions reset.
+                    bot._session.reset(
+                        user_id,
+                        account=getattr(bot.config, "account", "default"),
+                        chat_id=chat_id,
+                        thread_id=topic,
+                    )
+                    resets_done[session_key] = generation
+                await update.message.reply_text("Session reset. Starting fresh conversation.")
+            finally:
+                unanswered.pop(id(update), None)
 
         # The adapter registers its own handlers, so a channel has the same
         # commands, media and buttons here as in ``bot start``. Turns do not
