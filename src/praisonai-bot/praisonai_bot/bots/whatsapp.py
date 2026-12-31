@@ -687,9 +687,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
     async def drain(self, timeout: float) -> int:
         """Stop accepting new webhook deliveries and let in-flight turns finish."""
-        if self._site is not None:
-            site, self._site = self._site, None
-            await site.stop()
+        if self._site is not None and self._site is not getattr(self, "_stopped_site", None):
+            self._stopped_site = self._site
+            await self._site.stop()
         return await drain_tasks(
             self._background_tasks, session_mgr=self._session_mgr, timeout=timeout
         )
@@ -698,10 +698,16 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         """Stop the bot (both Cloud and Web modes)."""
         self._is_running = False
         self._debouncer.cancel_all()
-        # Cloud mode cleanup: stop listening and cancel in-flight tasks before
+        for task in list(self._background_tasks):
+            task.cancel()
+        # Cloud mode cleanup: stop listening and finish cancelled tasks before
         # runner.cleanup() so cleanup does not block on active requests.
-        site, self._site = self._site, None
-        runner, self._runner = self._runner, None
+        site = self._site if self._site is not getattr(self, "_stopped_site", None) else None
+        if site is not None:
+            self._stopped_site = site
+        runner = self._runner if self._runner is not getattr(self, "_cleaned_runner", None) else None
+        if runner is not None:
+            self._cleaned_runner = runner
         await stop_aiohttp_server(site, runner, tasks=self._background_tasks)
         self._background_tasks.clear()
         # Web mode cleanup
