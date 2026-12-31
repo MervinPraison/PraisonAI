@@ -63,7 +63,9 @@ def adopt(llm, owner=None):
             yield bound
             return
         from .llm import _usage_sink
-        token = _usage_sink.set((llm, lambda reply, model=None: counter(reply, getattr(llm, "model", None) or model)))
+        # ``asked``: a panel names the reference that wrote the reply, so it is priced as that model.
+        token = _usage_sink.set((llm, lambda reply, model=None, asked=llm: counter(
+            reply, getattr(asked, "model", None) or model)))
         try:
             yield bound
         finally:

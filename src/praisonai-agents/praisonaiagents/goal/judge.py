@@ -22,7 +22,7 @@ Reuses :class:`~praisonaiagents.eval.judge.Judge` for its lazy litellm loader
 
 import json
 import os
-from typing import Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Optional, Tuple, TYPE_CHECKING
 
 from praisonaiagents._logging import get_logger
 from ..llm.model_providers import DEFAULT_MODEL
@@ -195,6 +195,7 @@ def judge_goal(
     *,
     judge_model: Optional[str] = None,
     verification_block: Optional[str] = None,
+    on_reply: Optional[Callable[[Any, str], None]] = None,
 ) -> Tuple[str, str]:
     """Judge whether ``state.goal`` is met given the latest agent output.
 
@@ -203,6 +204,8 @@ def judge_goal(
         transcript_tail: The (already truncated) latest agent output.
         judge_model: Model to use for the independent judge. Defaults to
             ``OPENAI_MODEL_NAME`` or ``gpt-6-luna``.
+        on_reply: Called with each reply the provider sends and the judge's
+            model, so that the caller can count what it paid for.
 
     Returns:
         ``(verdict, reason)`` where verdict is ``"done"`` or ``"continue"``.
@@ -216,8 +219,14 @@ def judge_goal(
     try:
         judge = Judge(model=judge_model or _default_judge_model(), temperature=0.0)
         litellm = judge._get_litellm()
+
+        def request(**params):  # model hooks may skip or repeat it
+            reply = litellm.completion(**params)
+            if on_reply is not None:
+                on_reply(reply, judge.model)
+            return reply
         response = send(
-            litellm.completion,
+            request,
             **_normalize_litellm_params({
                 "model": judge.model,
                 "messages": [{"role": "user", "content": prompt}],

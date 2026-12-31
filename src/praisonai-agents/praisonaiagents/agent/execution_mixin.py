@@ -24,6 +24,7 @@ from .tool_execution import _answer_scope, approver_edits_scope
 from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn, serial_stream_turn
 from ..utils.turn_limit import acall as arun_limited, call as run_limited, tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
+from ..errors import BudgetExceededError
 
 logger = get_logger(__name__)
 _PLANNING_FAILED = "planning_failed"
@@ -899,12 +900,26 @@ class ExecutionMixin:
     def _ask_planner_agent(self, planner, request):
         """Plan with the planner's own agent, which has the planning tools."""
         messages = self._custom_llm_hook_messages(request)
-        return planner._get_agent().chat("\n\n".join(str(message.get("content") or "") for message in messages))
+        agent = planner._get_agent()
+        agent._charge_to(self)  # each time: the budget may have changed
+
+        def middleware(**options):
+            """This agent's model hooks for a turn of the research agent, whose reply is a plan."""
+            hooks = self._model_middleware(**options)
+            return hooks and hooks.for_helper(options.get("model") or planner.llm_model)
+
+        agent._model_middleware = middleware
+        reply = agent.chat("\n\n".join(str(message.get("content") or "") for message in messages))
+        if reply is None and agent._last_error is not None:
+            raise agent._last_error  # a failed request or model hook, not a plan
+        return reply
 
     def _planning_text(self, request):
         """Plan through the same native client as a normal turn."""
+        messages = self._custom_llm_hook_messages(request)
+        self._check_budget_before_request(messages)
         completion = self._chat_completion_with_retry(
-            messages=self._custom_llm_hook_messages(request),
+            messages=messages,
             tools=[],
             stream=False,
             emit_events=False,
@@ -918,7 +933,8 @@ class ExecutionMixin:
         """Plan with the planner's own LLM, through this agent's model hooks."""
         from ..llm._model_middleware import adopt
         llm = planner._get_llm()
-        with self._bind_model_middleware(), adopt(llm):
+        self._check_budget_before_request(self._custom_llm_hook_messages(request), model=planner.llm_model)
+        with self._llm_usage_sink(llm), self._bind_model_middleware(), adopt(llm):
             return llm.get_response(**request)
 
     def _planning_model_options(self, model):
@@ -990,6 +1006,9 @@ class ExecutionMixin:
         token = _planned_turn_block.set(state)
         try:
             yield state
+        except BudgetExceededError:
+            self._last_stop_reason = "error"  # the budget ended the planning or a step of the plan
+            raise
         finally:
             _planned_turn_block.reset(token)
 

@@ -566,6 +566,20 @@ _single_try = contextvars.ContextVar("praisonai_llm_single_try", default=None)
 
 
 @contextmanager
+def _share_usage_sink(llm, owner):
+    """Report the calls of ``llm``, a helper of ``owner``, to the Agent bound to ``owner``, if any."""
+    sink = _usage_sink.get()
+    if sink is None or sink[0] is not owner:
+        yield
+        return
+    token = _usage_sink.set((llm, partial(sink[1], asked=llm)))
+    try:
+        yield
+    finally:
+        _usage_sink.reset(token)
+
+
+@contextmanager
 def _bind_deferred_tool_history(llm, append):
     """Route this model attempt's deferred results through its transcript callback."""
     token = _deferred_history_sink.set((llm, append))
