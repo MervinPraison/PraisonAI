@@ -1006,8 +1006,100 @@ class Process:
             self._workflow_iter_limit(), len(pending), pending[:5],
         )
 
+    def _unconditional_routes(self) -> Dict[str, List[str]]:
+        """Unconditional transitions per task (excluding decision/when choices)."""
+        tasks_by_name: Dict[str, Task] = {}
+        for task in self.tasks.values():
+            if task.name and task.name not in tasks_by_name:
+                tasks_by_name[task.name] = task
+
+        routes_no_choices = self._routes(choices=False)
+        unconditional: Dict[str, List[str]] = {}
+        for name, task in tasks_by_name.items():
+            if self._chooses(task):
+                unconditional[name] = []
+                continue
+            targets: List[str] = []
+            if self._has_when_routing(task) and task.then_task in tasks_by_name:
+                targets.append(task.then_task)
+            elif task.task_type == "loop":
+                after = (task.condition or {}).get("done", task.next_tasks)
+                first = next(iter(after), None) if isinstance(after, (list, tuple)) else after
+                if first in tasks_by_name:
+                    targets.append(first)
+            elif task.next_tasks:
+                first, *siblings = task.next_tasks
+                if first in tasks_by_name:
+                    targets.append(first)
+                if siblings and not self._picks_one(task):
+                    targets.extend(
+                        s for s in siblings
+                        if s in tasks_by_name and s != name
+                        and not self._leads_to(routes_no_choices, s, name)
+                    )
+            unconditional[name] = list(dict.fromkeys(targets))
+        return unconditional
+
+    def _warn_unconditional_cycles(self) -> None:
+        """Warn if tasks form an unconditional cycle with no decision or ``when`` task."""
+        routes = self._unconditional_routes()
+        pos: Dict[str, int] = {}  # >= 0: stack index (visiting), -1: done
+        stack: List[str] = []
+        reported: set = set()
+
+        for start in routes:
+            if start in pos:
+                continue
+            pos[start] = len(stack)
+            stack.append(start)
+            frames = [(start, iter(routes[start]))]
+            while frames:
+                node, neighbors = frames[-1]
+                nxt = next(neighbors, None)
+                if nxt is None:
+                    frames.pop()
+                    stack.pop()
+                    pos[node] = -1
+                elif pos.get(nxt, -1) >= 0:
+                    cycle_nodes = stack[pos[nxt]:]
+                    key = frozenset(cycle_nodes)
+                    if key not in reported:
+                        reported.add(key)
+                        logger.warning(
+                            "Workflow cycle %s has no decision or when-condition to exit; "
+                            "it will run until the iteration limit (%d). "
+                            "Add a decision task with a condition (or a 'when' condition) to break the loop.",
+                            " -> ".join([*cycle_nodes, nxt]),
+                            self._workflow_iter_limit(),
+                        )
+                elif nxt not in pos:
+                    pos[nxt] = len(stack)
+                    stack.append(nxt)
+                    frames.append((nxt, iter(routes[nxt])))
+
+    @staticmethod
+    def _log_workflow_exit(decision_str: str, pending: List[str]) -> None:
+        """Log a decision exit (which stops the entire workflow, including pending branches)."""
+        if pending:
+            logger.info(
+                "Workflow exit condition met on decision: %s "
+                "(ending whole workflow; skipping pending branches: %s)",
+                decision_str, pending,
+            )
+        else:
+            logger.info(f"Workflow exit condition met on decision: {decision_str}")
+
     async def aworkflow(self) -> AsyncGenerator[str, None]:
-        """Async version of workflow method"""
+        """Async version of :meth:`workflow`.
+
+        Routing notes:
+        - A decision task whose matched ``condition`` resolves to ``"exit"``
+          (or an empty target such as ``[]`` / ``""``) ends the entire team
+          workflow immediately, including any other pending fan-out branches.
+        - An unconditional cycle (a cycle of tasks with no ``decision`` or
+          ``when`` task) logs a warning before running and will otherwise
+          execute until ``max_iter + len(tasks)`` is reached.
+        """
         logger.debug("=== Starting Async Workflow ===")
         current_iter = 0  # Track how many times we've looped
         workflow_start = time.monotonic()  # For timeout enforcement
@@ -1060,6 +1152,7 @@ class Process:
             except Exception as e:
                 logger.error(f"Failed to read file tasks: {e}")
 
+        self._warn_unconditional_cycles()
         current_task = start_task
         visited_tasks = set()
         pending = []  # branches of a fan-out that have not run yet
@@ -1296,9 +1389,12 @@ Subtask: {st.name}
                     if current_task.condition:
                         # Get target task based on decision
                         target_tasks = current_task.condition.get(decision_str, [])
-                        # Handle all forms of exit conditions
+                        # Handle all forms of exit conditions.
+                        # An exit condition terminates the entire team workflow
+                        # (including any remaining pending fan-out branches),
+                        # not only the branch containing this decision task.
                         if not target_tasks or target_tasks == "exit" or (isinstance(target_tasks, list) and (not target_tasks or target_tasks[0] == "exit")):
-                            logger.info(f"Workflow exit condition met on decision: {decision_str}")
+                            self._log_workflow_exit(decision_str, pending)
                             await self._set_workflow_finished(True)
                             current_task = None
                             break
@@ -1685,6 +1781,14 @@ Provide a JSON with the structure:
         - Callbacks (on_step_start, on_step_complete, etc.)
         - Guardrails with validation feedback
         - Status tracking
+
+        Routing notes:
+        - A decision task whose matched ``condition`` resolves to ``"exit"``
+          (or an empty target such as ``[]`` / ``""``) ends the entire team
+          workflow immediately, including any other pending fan-out branches.
+        - An unconditional cycle (a cycle of tasks with no ``decision`` or
+          ``when`` task) logs a warning before running and will otherwise
+          execute until ``max_iter + len(tasks)`` is reached.
         """
         from ..utils import warn_deprecated_param
         warn_deprecated_param(
@@ -1742,6 +1846,7 @@ Provide a JSON with the structure:
                 logger.error(f"Failed to read file tasks: {e}")
 
         # end of start task handling
+        self._warn_unconditional_cycles()
         current_task = start_task
         visited_tasks = set()
         pending = []  # branches of a fan-out that have not run yet
@@ -1978,9 +2083,12 @@ Subtask: {st.name}
                     if current_task.condition:
                         # Get target task based on decision
                         target_tasks = current_task.condition.get(decision_str, [])
-                        # Handle all forms of exit conditions
+                        # Handle all forms of exit conditions.
+                        # An exit condition terminates the entire team workflow
+                        # (including any remaining pending fan-out branches),
+                        # not only the branch containing this decision task.
                         if not target_tasks or target_tasks == "exit" or (isinstance(target_tasks, list) and (not target_tasks or target_tasks[0] == "exit")):
-                            logger.info(f"Workflow exit condition met on decision: {decision_str}")
+                            self._log_workflow_exit(decision_str, pending)
                             self._set_workflow_finished_sync(True)
                             current_task = None
                             break
