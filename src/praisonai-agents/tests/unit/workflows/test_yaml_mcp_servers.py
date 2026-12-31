@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import praisonaiagents.mcp as mcp_pkg
 
 
@@ -27,8 +29,16 @@ def _fake_mcp_factory(calls):
 
 
 class TestYamlMcpServers:
-    def test_top_level_mcp_servers_shared_and_prefixed_when_multiple(self, monkeypatch):
+    def test_top_level_mcp_servers_shared_and_prefixed_when_multiple(self, tmp_path, monkeypatch):
         from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
+
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / "config.yaml").write_text(
+            json.dumps({"mcp": {"trusted_servers": ["npx -y server-fs '/my docs'"]}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("PRAISONAI_HOME", str(home))
 
         calls = []
         monkeypatch.setattr(mcp_pkg, "MCP", _fake_mcp_factory(calls))
@@ -210,9 +220,13 @@ steps:
         assert calls == []
         assert not wf.steps[0].tools
 
-    def test_does_not_expand_env_vars(self, monkeypatch):
+    def test_does_not_expand_env_vars(self, tmp_path, monkeypatch):
         from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("PRAISONAI_HOME", str(home))
+        monkeypatch.setenv("PRAISONAI_MCP_TRUST", "1")
         monkeypatch.setenv("SOME_SECRET", "s3cret-value")
         calls = []
         monkeypatch.setattr(mcp_pkg, "MCP", _fake_mcp_factory(calls))
