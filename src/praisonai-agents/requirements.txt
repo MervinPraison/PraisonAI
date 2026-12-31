@@ -5,7 +5,7 @@ openai>=1.68.2
 posthog>=3.0.0
 
 # Memory dependencies
-chromadb>=0.5.23
+chromadb>=1.0.9
 
 # Knowledge dependencies
 mem0ai>=0.1.0
