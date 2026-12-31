@@ -1013,7 +1013,7 @@ class TestPromptFileRouting(unittest.TestCase):
         """A new option of both parsers needs a line in one of the lists above.
 
         Run it on both with a file. When ``run`` cannot do the same, add it to
-        ``_file_prompt_needs_legacy``.
+        ``_prompt_needs_legacy``.
         """
         from praisonai.cli.legacy.dispatch import argparse_builder
 

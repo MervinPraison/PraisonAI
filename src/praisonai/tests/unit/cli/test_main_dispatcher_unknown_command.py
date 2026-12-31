@@ -204,6 +204,33 @@ class TestDispatcherRouting(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(self.route(argv), ("legacy", argv))
 
+    def test_explicit_prompt_keeps_legacy_compatible_variants(self):
+        for args in (
+            ["--resume", "chat-session"],
+            ["--resume", "chat-session", "--output", "json"],
+            ["--image", "first.png,second.png"],
+            ["--framework", "crewai"],
+            ["-q"],
+            ["-v", "-v"],
+        ):
+            argv = ["-p", "hi", *args]
+            with self.subTest(argv=argv):
+                self.assertEqual(self.route(argv), ("legacy", argv))
+
+    def test_explicit_prompt_with_file_keeps_cli_compatibility(self):
+        argv = ["-p", "hi", "--file", "notes.yaml", "--resume", "chat-session"]
+        self.assertEqual(self.route(argv), ("legacy", argv))
+
+    def test_explicit_prompt_keeps_modern_only_options(self):
+        self.assertEqual(
+            self.route(["-p", "hi", "--durable", "--resume", "run-id"]),
+            ("typer", ["run", "hi", "--durable", "--resume", "run-id"]),
+        )
+        self.assertEqual(
+            self.route(["-p", "hi", "--image", "first.png", "--image", "second.png"]),
+            ("typer", ["run", "hi", "--image", "first.png", "--image", "second.png"]),
+        )
+
     def test_legacy_escape_hatch_survives(self):
         self.assertEqual(self.route(["agents.yaml", "--serve"]),
                          ("legacy", ["agents.yaml", "--serve"]))
