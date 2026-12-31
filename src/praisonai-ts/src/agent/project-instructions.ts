@@ -183,7 +183,7 @@ class Loader {
   private readonly rules = new Map<string, Rule>();
 
   constructor(private readonly config: ProjectInstructionsConfig) {
-    this.dataDir = findDataDir({ existsSync: (path) => this.has(dirname(String(path)), basename(String(path))) }, { homedir }, { join, resolve });
+    this.dataDir = findDataDir({ existsSync: (path) => this.has(dirname(String(path)), basename(String(path))) }, { homedir }, { isAbsolute, join, resolve });
     this.userRules = join(this.dataDir, 'rules');
     const folder = resolve(config.workspacePath ?? process.cwd());
     // Except on Windows the current directory has its real path already.

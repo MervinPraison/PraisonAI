@@ -10,6 +10,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { findSkillMd } from './parser';
 import { SkillLoader, type Skill, type SkillProperties } from './index';
+import { getDataDir } from '../utils/data-dir';
 
 /**
  * A declarative remote skill source. Mirrors the shapes accepted by Python's
@@ -30,27 +31,7 @@ function isDir(p: string): boolean {
   }
 }
 
-function expandUser(p: string): string {
-  if (p === '~') return os.homedir();
-  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
-  return p;
-}
-
-/**
- * PraisonAI data directory.
- * Python: praisonaiagents/paths.py:126 `get_data_dir()` — PRAISONAI_HOME,
- * then ~/.praisonai, then the legacy ~/.praison fallback.
- */
-function getDataDir(): string {
-  const envHome = process.env.PRAISONAI_HOME;
-  if (envHome) return expandUser(envHome);
-  const home = os.homedir();
-  const primary = path.join(home, '.praisonai');
-  if (isDir(primary)) return primary;
-  const legacy = path.join(home, '.praison');
-  if (isDir(legacy)) return legacy;
-  return primary;
-}
+const expandUser = (p: string) => (/^~(?:[\\/]|$)/.test(p) ? path.join(os.homedir(), p.slice(2)) : p);
 
 /**
  * Get default skill directory locations.

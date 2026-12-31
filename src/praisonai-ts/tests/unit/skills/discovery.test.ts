@@ -1,7 +1,15 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { discoverSkills, discoverSkill, loadSkill, getDefaultSkillDirs } from '../../../src/skills';
+
+let mockHome: string | undefined;
+jest.mock('os', () => ({
+  ...jest.requireActual<typeof import('os')>('os'),
+  homedir: () => mockHome ?? jest.requireActual<typeof import('os')>('os').homedir(),
+}));
+
+import { discoverSkills, discoverSkill, loadSkill, getDefaultSkillDirs, SkillManager } from '../../../src/skills';
+import { getDataDir } from '../../../src/utils/data-dir';
 
 describe('discoverSkills / loadSkill (discovery.py:77, __init__.py:166 parity)', () => {
   let tmp: string;
@@ -130,6 +138,108 @@ describe('discoverSkills / loadSkill (discovery.py:77, __init__.py:166 parity)',
     it('returns undefined for an unknown name (Python returns None)', async () => {
       writeSkill(tmp, 'other');
       expect(await loadSkill('unknown-skill', [tmp])).toBeUndefined();
+    });
+  });
+
+  describe('shared data directory resolution (DUP-JS-03)', () => {
+    const ENV_KEYS = ['PRAISONAI_HOME', 'XDG_DATA_HOME', 'HOME', 'USERPROFILE'] as const;
+    const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
+    let fakeHome: string;
+    let isolatedCwd: string;
+    let prevCwd: string;
+
+    beforeEach(() => {
+      prevCwd = process.cwd();
+      for (const key of ENV_KEYS) {
+        savedEnv[key] = process.env[key];
+        delete process.env[key];
+      }
+      const realTmp = fs.realpathSync(tmp);
+      fakeHome = path.join(realTmp, 'fake-home');
+      isolatedCwd = path.join(realTmp, 'work');
+      fs.mkdirSync(fakeHome, { recursive: true });
+      fs.mkdirSync(isolatedCwd, { recursive: true });
+      process.chdir(isolatedCwd);
+      mockHome = fakeHome;
+    });
+
+    afterEach(() => {
+      mockHome = undefined;
+      process.chdir(prevCwd);
+      for (const key of ENV_KEYS) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    });
+
+    it('honours absolute XDG_DATA_HOME when no ~/.praisonai or ~/.praison exists', async () => {
+      const xdg = path.join(tmp, 'xdg-data');
+      const xdgSkills = path.join(xdg, 'praisonai', 'skills');
+      const xdgRemoteCurrent = path.join(xdg, 'praisonai', 'cache', 'remote-skills', 'demo', 'current');
+      writeSkill(xdgSkills, 'xdg-skill');
+      writeSkill(xdgRemoteCurrent, 'xdg-remote-skill');
+      process.env.XDG_DATA_HOME = xdg;
+
+      expect(getDataDir()).toBe(path.join(xdg, 'praisonai'));
+      expect(getDefaultSkillDirs()).toContain(xdgSkills);
+      expect(getDefaultSkillDirs()).toContain(xdgRemoteCurrent);
+
+      const discovered = await discoverSkills(undefined, true);
+      expect(discovered.map((s) => s.name)).toContain('xdg-skill');
+      expect(discovered.map((s) => s.name)).toContain('xdg-remote-skill');
+
+      // SkillManager discovers from the same XDG data dir even without HOME/USERPROFILE.
+      const manager = new SkillManager({ includeProject: false });
+      const managed = await manager.discover();
+      expect(managed.map((s) => s.metadata.name)).toContain('xdg-skill');
+    });
+
+    it('ignores relative XDG_DATA_HOME and falls back to ~/.praisonai/skills', () => {
+      const relXdg = 'rel-xdg';
+      const relSkills = path.join(isolatedCwd, relXdg, 'praisonai', 'skills');
+      writeSkill(relSkills, 'rel-skill');
+      process.env.XDG_DATA_HOME = relXdg;
+
+      expect(getDataDir()).toBe(path.join(fakeHome, '.praisonai'));
+      expect(getDefaultSkillDirs()).not.toContain(relSkills);
+      expect(getDefaultSkillDirs()).not.toContain(path.join(relXdg, 'praisonai', 'skills'));
+    });
+
+    it('prefers existing ~/.praisonai or legacy ~/.praison over XDG_DATA_HOME', () => {
+      const xdg = path.join(tmp, 'xdg-data');
+      const xdgSkills = path.join(xdg, 'praisonai', 'skills');
+      writeSkill(xdgSkills, 'xdg-skill');
+      process.env.XDG_DATA_HOME = xdg;
+
+      const legacySkills = path.join(fakeHome, '.praison', 'skills');
+      writeSkill(legacySkills, 'legacy-skill');
+      expect(getDefaultSkillDirs()).toContain(legacySkills);
+      expect(getDefaultSkillDirs()).not.toContain(xdgSkills);
+
+      const modernSkills = path.join(fakeHome, '.praisonai', 'skills');
+      writeSkill(modernSkills, 'modern-skill');
+      expect(getDefaultSkillDirs()).toContain(modernSkills);
+      expect(getDefaultSkillDirs()).not.toContain(legacySkills);
+      expect(getDefaultSkillDirs()).not.toContain(xdgSkills);
+    });
+
+    it('expands leading ~ in PRAISONAI_HOME consistently across getDataDir, discovery, and SkillManager', async () => {
+      const customSkills = path.join(fakeHome, 'my-praison', 'skills');
+      writeSkill(customSkills, 'tilde-skill');
+      // Also create a legacy ~/.praison/skills to verify PRAISONAI_HOME isolation in SkillManager.
+      writeSkill(path.join(fakeHome, '.praison', 'skills'), 'leaked-legacy');
+      process.env.HOME = fakeHome;
+      process.env.PRAISONAI_HOME = '~/my-praison';
+
+      expect(getDataDir()).toBe(path.join(fakeHome, 'my-praison'));
+      expect(getDefaultSkillDirs()).toContain(customSkills);
+
+      const discovered = await discoverSkills(undefined, true);
+      expect(discovered.map((s) => s.name)).toContain('tilde-skill');
+
+      const manager = new SkillManager({ includeProject: false });
+      const managed = await manager.discover();
+      expect(managed.map((s) => s.metadata.name)).toEqual(['tilde-skill']);
     });
   });
 });

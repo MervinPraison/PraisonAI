@@ -99,10 +99,10 @@ export class SkillManager {
     }
 
     if (includeUser !== false) {
-      const home = process.env.HOME || process.env.USERPROFILE || '';
-      if (home) {
-        this.discoveryPaths.push(path.join(getDataDir(), 'skills'), path.join(home, '.praison/skills'));
-      }
+      const userSkills = path.join(getDataDir(), 'skills');
+      const home = process.env.PRAISONAI_HOME ? '' : (process.env.HOME || process.env.USERPROFILE || '');
+      const legacy = home && path.join(home, '.praison/skills');
+      this.discoveryPaths.push(userSkills, ...(legacy && legacy !== userSkills ? [legacy] : []));
     }
 
     if (options.includeSystem) {
