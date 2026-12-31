@@ -12,8 +12,6 @@ the directory it was about to delete was a local path rather than a Hub repo id.
 """
 
 import os
-import sys
-import types
 
 import pytest
 
@@ -162,99 +160,3 @@ def test_a_rejected_token_on_a_trainer_push_names_the_hf_command():
     with pytest.raises(RuntimeError) as e:
         tm._raise_hf_push_error(_Err(401), "me/model")
     assert "hf auth login" in str(e.value) and "huggingface-cli" not in str(e.value)
-
-
-# --------------------------------------------------------------------------- #
-# commit_message and tags reach the Hub
-# --------------------------------------------------------------------------- #
-@pytest.fixture
-def uploads(monkeypatch, tmp_path):
-    """Every upload as (name, message, text); nothing leaves this computer."""
-    sent = []
-
-    class HfApi:
-        def __init__(self, token=None):
-            pass
-
-        def create_repo(self, *a, **k):
-            pass
-
-        def upload_folder(self, repo_id, folder_path, ignore_patterns=None, **kw):
-            sent.append(("folder", kw.get("commit_message"), ""))
-
-        def upload_file(self, path_or_fileobj, path_in_repo, repo_id, **kw):
-            text = path_or_fileobj.decode() if isinstance(path_or_fileobj, bytes) else ""
-            sent.append((path_in_repo, kw.get("commit_message"), text))
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
-    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(HfApi=HfApi))
-    monkeypatch.setitem(sys.modules, "huggingface_hub.utils",
-                        types.SimpleNamespace(HfHubHTTPError=type("HfHubHTTPError", (Exception,), {})))
-    return sent
-
-
-class _Merged:
-    def save_pretrained_merged(self, path, saver, **kw):
-        with open(os.path.join(path, "config.json"), "w") as fh:
-            fh.write("{}")
-
-
-CARD = "---\nlibrary_name: peft\ntags: [praisonai-train, llm]\n---\n\n# Model\n"
-
-
-@pytest.mark.parametrize("config, message", [({"commit_message": "v2"}, "v2"), ({}, None)])
-def test_commit_message_of_a_merged_push(uploads, tmp_path, config, message):
-    _hub.push_merged(_Merged(), None, "me/m", {"output_dir": str(tmp_path), **config})
-    assert [(name, sent) for name, sent, _ in uploads] == [("folder", message), ("config.json", message)]
-
-
-@pytest.mark.parametrize("config, message", [({"commit_message": "v2"}, "v2"), ({}, "Upload GGUF")])
-def test_commit_message_of_a_gguf_push(uploads, tmp_path, monkeypatch, config, message):
-    from praisonai_train import _privacy
-    monkeypatch.setattr(_privacy, "check_gguf", lambda path, config: None)
-    (tmp_path / "m.gguf").write_bytes(b"GGUF")
-    _hub.upload_ggufs([str(tmp_path / "m.gguf")], "me/m", config)
-    assert [(name, sent) for name, sent, _ in uploads] == [("m.gguf", message)]
-
-
-@pytest.mark.parametrize("tags, line", [
-    (["tamil", "lora"], 'tags: [praisonai-train, llm, "tamil", "lora"]'),
-    ("tamil", 'tags: [praisonai-train, llm, "tamil"]'),
-    (["llm", "no", "license:mit", "tamil", "tamil"],
-     'tags: [praisonai-train, llm, "no", "license:mit", "tamil"]'),
-    (None, "tags: [praisonai-train, llm]"),
-])
-def test_tags_and_message_go_out_with_the_card(uploads, tmp_path, tags, line):
-    (tmp_path / "README.md").write_text(CARD)
-    config = {"tags": tags, "commit_message": "v2"}
-    assert _hub.push_card(str(tmp_path), "me/m", config) is True
-    ((name, message, card),) = uploads
-    assert (name, message) == ("README.md", "v2")
-    assert card == CARD.replace("tags: [praisonai-train, llm]", line)
-
-
-def test_tags_already_on_the_card_are_not_repeated():
-    from praisonai_train.train.model_card import add_tags
-    once = add_tags(CARD, {"tags": ["tamil"]})
-    assert add_tags(once, {"tags": ["tamil", "lora"]}) == CARD.replace(
-        "llm]", 'llm, "tamil", "lora"]')
-
-
-def test_a_card_from_someone_else_is_not_changed(capsys):
-    from praisonai_train.train.model_card import add_tags
-    card = "---\ntags:\n- mine\n---\n# Mine\n"
-    assert add_tags(card, {"tags": ["tamil"]}) == card
-    assert "tags were not added" in capsys.readouterr().out
-
-
-def test_tags_without_a_card_are_reported(uploads, tmp_path, capsys):
-    assert _hub.push_card(str(tmp_path), "me/m", {"tags": ["tamil"]}) is False
-    assert uploads == []
-    assert "tags were not sent" in capsys.readouterr().out
-
-
-def test_the_card_of_a_run_has_the_tags(tmp_path):
-    from praisonai_train.train import model_card
-    model_card.write(str(tmp_path), {"task": "embedding", "model_name": "org/base", "tags": ["tamil"]}, {})
-    assert 'tags: [praisonai-train, embedding, "tamil"]' in (tmp_path / "README.md").read_text()

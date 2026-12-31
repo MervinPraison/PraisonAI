@@ -13,8 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
-from dataclasses import replace
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Union
 
 from praisonaiagents.sandbox import (
     SandboxConfig,
@@ -313,18 +312,6 @@ class SubprocessSandbox:
         working_dir: Optional[str] = None,
     ) -> SandboxResult:
         """Execute code in the sandbox."""
-        return await self._run_script(code, language, (), limits, env, working_dir)
-    
-    async def _run_script(
-        self,
-        code: str,
-        language: str,
-        args: Sequence[str],
-        limits: Optional[ResourceLimits],
-        env: Optional[Dict[str, str]],
-        working_dir: Optional[str] = None,
-    ) -> SandboxResult:
-        """Write *code* to a script and run it with *args*."""
         if not self._is_running:
             await self.start()
         
@@ -338,16 +325,9 @@ class SubprocessSandbox:
         policy = self.config.security_policy
         if language == "bash":
             # A bash script is a command: same screen as run_command().
-            policy_error = self._validate_command_against_policy(
-                ["bash", "-c", code, *args], policy)
+            policy_error = self._validate_command_against_policy(["bash", "-c", code], policy)
         else:  # anything that is not bash runs under the Python interpreter
             policy_error = self._validate_code_against_policy(code, "python", policy)
-            if args and not policy_error:
-                # A path in an argument counts like a path in the code.
-                policy_error = self._validate_command_against_policy(
-                    ["python", *args],
-                    replace(policy, blocked_commands=[], allowed_commands=[],
-                            allow_subprocess=True))
         if policy_error:
             return SandboxResult(
                 execution_id=execution_id,
@@ -369,7 +349,6 @@ class SubprocessSandbox:
             cmd = ["bash", code_file]
         else:
             cmd = [python_exe, code_file]
-        cmd.extend(args)
         
         # Build environment based on security policy instead of copying host environment
         process_env = self._build_child_env(self.config.security_policy, env)
@@ -470,10 +449,7 @@ class SubprocessSandbox:
         with open(file_path, "r") as f:
             code = f.read()
         
-        language = "bash" if file_path.endswith((".sh", ".bash")) else "python"
-        return await self._run_script(
-            code, language, [str(arg) for arg in args or ()], limits, env
-        )
+        return await self.execute(code, limits=limits, env=env)
     
     async def run_command(
         self,

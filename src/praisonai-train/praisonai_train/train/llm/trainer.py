@@ -2919,8 +2919,7 @@ class TrainModel:
         if self.config.get("hf_model_name") and (self._flag(self.config.get("huggingface_save"))
                                                  or self._flag(self.config.get("huggingface_save_gguf"))):
             from praisonai_train import _hub
-            _hub.push_card(self.config.get("final_model_dir", "lora_model"), self.config["hf_model_name"],
-                           self.config)
+            _hub.push_card(self.config.get("final_model_dir", "lora_model"), self.config["hf_model_name"])
         if self._flag(self.config.get("ollama_save")) and self.config.get("ollama_model"):
             self.create_and_push_ollama_model()
 

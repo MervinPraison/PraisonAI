@@ -7,7 +7,6 @@ Provides serverless code execution on Modal's cloud platform.
 from __future__ import annotations
 
 import logging
-import shlex
 import sys
 import time
 import uuid
@@ -93,7 +92,7 @@ class ModalSandbox:
         """Initialize the Modal sandbox.
         
         Args:
-            gpu: GPU name as Modal spells it ("T4", "A10G", "A100:2", etc.)
+            gpu: GPU type ("T4", "A10G", "A100", etc.)
             image: Docker image to use as base
             timeout: Maximum execution time in seconds
             app_name: Optional Modal app name
@@ -148,16 +147,21 @@ class ModalSandbox:
             self._app = modal.App(self.app_name)
             
             # Configure image
-            image = _modal_base_image(self.image)
             if self.gpu:
-                image = image.pip_install("torch", "numpy")
+                gpu_config = modal.gpu.T4() if self.gpu.upper() == "T4" else \
+                           modal.gpu.A10G() if self.gpu.upper() == "A10G" else \
+                           modal.gpu.A100() if self.gpu.upper() == "A100" else \
+                           modal.gpu.T4()  # Default fallback
+                           
+                image = _modal_base_image(self.image).pip_install("torch", "numpy")
+            else:
+                image = _modal_base_image(self.image)
+                gpu_config = None
             
             # Create function for code execution
             @self._app.function(
                 image=image,
-                # The name goes to Modal as it is. Modal refuses a name that it
-                # does not know, so nobody pays for another card by mistake.
-                gpu=self.gpu or None,
+                gpu=gpu_config,
                 timeout=self.timeout,
                 # Modal renamed these on 2025-02-24 and the old spellings now
                 # raise rather than warn, so `run_in="modal"` failed before the
@@ -169,13 +173,7 @@ class ModalSandbox:
                 serialized=True,
                 **_modal_scaling_kwargs(),
             )
-            def execute_code(
-                code: str,
-                language: str = "python",
-                env_vars: Dict[str, str] = None,
-                timeout: Optional[int] = None,
-                cwd: Optional[str] = None,
-            ):
+            def execute_code(code: str, language: str = "python", env_vars: Dict[str, str] = None):
                 """Execute code in Modal environment."""
                 import logging
                 import subprocess
@@ -223,11 +221,8 @@ class ModalSandbox:
                         cmd,
                         capture_output=True,
                         text=True,
-                        # The function itself ends after execution_timeout, so a
-                        # longer limit for one run can't be kept.
-                        timeout=min(timeout or execution_timeout, execution_timeout),
+                        timeout=execution_timeout,
                         env=execution_env,
-                        cwd=cwd or None,
                     )
 
                     return {
@@ -235,18 +230,11 @@ class ModalSandbox:
                         "stdout": result.stdout,
                         "stderr": result.stderr,
                     }
-                except subprocess.TimeoutExpired as e:
-                    # What was printed so far is None or bytes, even with text=True
-                    def as_text(output):
-                        if isinstance(output, bytes):
-                            return output.decode("utf-8", "replace")
-                        return output or ""
-
+                except subprocess.TimeoutExpired:
                     return {
                         "exit_code": TIMEOUT_EXIT_CODE,
-                        "stdout": as_text(e.stdout),
-                        "stderr": as_text(e.stderr),
-                        "error": f"Execution timed out after {e.timeout}s",
+                        "stdout": "",
+                        "stderr": "Execution timed out",
                     }
                 except Exception as e:
                     return {
@@ -309,10 +297,9 @@ class ModalSandbox:
         Args:
             code: Code to execute
             language: Programming language (python, bash, etc.)
-            limits: Resource limits. Only timeout_seconds is used, up to the
-                timeout of the constructor
+            limits: Resource limits (timeout used from limits)
             env: Environment variables
-            working_dir: Working directory in the container
+            working_dir: Working directory (not used in serverless)
             
         Returns:
             Execution result
@@ -328,22 +315,13 @@ class ModalSandbox:
             result = await self._function.remote.aio(
                 code=code,
                 language=language,
-                env_vars=env or {},
-                timeout=limits.timeout_seconds if limits else None,
-                cwd=working_dir,
+                env_vars=env or {}
             )
             
             completed_at = time.time()
             duration = completed_at - started_at
             
-            # Only a time limit sets "error". A script may end with code 124 too.
-            error = result.get("error")
-            if error:
-                status = SandboxStatus.TIMEOUT
-            elif result["exit_code"] == 0:
-                status = SandboxStatus.COMPLETED
-            else:
-                status = SandboxStatus.FAILED
+            status = SandboxStatus.COMPLETED if result["exit_code"] == 0 else SandboxStatus.FAILED
             
             return SandboxResult(
                 execution_id=execution_id,
@@ -351,7 +329,6 @@ class ModalSandbox:
                 exit_code=result["exit_code"],
                 stdout=result["stdout"],
                 stderr=result["stderr"],
-                error=error,
                 duration_seconds=duration,
                 started_at=started_at,
                 completed_at=completed_at,
@@ -428,7 +405,7 @@ class ModalSandbox:
     ) -> SandboxResult:
         """Run a shell command on Modal platform."""
         if isinstance(command, list):
-            command = shlex.join(command)
+            command = " ".join(command)
         
         return await self.execute(command, "bash", limits, env, working_dir)
     

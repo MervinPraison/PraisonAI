@@ -3,9 +3,7 @@ Unit tests for Modal Sandbox implementation.
 """
 
 import pytest
-import subprocess
 import sys
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from praisonai_sandbox.modal import ModalSandbox
 from praisonaiagents.sandbox import SandboxStatus, ResourceLimits
@@ -64,6 +62,7 @@ class TestModalSandbox:
         mock_modal.App.return_value = mock_app
         mock_app.function.return_value = lambda *args, **kwargs: (lambda fn: fn)
         mock_modal.Image.from_registry.return_value.pip_install.return_value = MagicMock()
+        mock_modal.gpu.A100.return_value = MagicMock()
         
         with patch.dict(sys.modules, {"modal": mock_modal}):
             
@@ -297,163 +296,3 @@ class TestModalSandbox:
         sandbox = ModalSandbox(app_name=custom_name)
         
         assert sandbox.app_name == custom_name
-
-
-async def _started(**kwargs):
-    """A started sandbox whose remote function runs here. Returns it with the
-    arguments that the function was registered with."""
-    registered = {}
-
-    def function(**options):
-        registered.update(options)
-        return lambda fn: fn
-
-    app = MagicMock()
-    app.function = function
-    app.run.return_value.__aenter__ = AsyncMock()
-    # spec: the current package has no modal.gpu
-    modal = MagicMock(spec=["App", "Image"])
-    modal.App.return_value = app
-    with patch.dict(sys.modules, {"modal": modal}):
-        sandbox = ModalSandbox(**kwargs)
-        await sandbox.start()
-    execute_code = sandbox._function
-
-    async def aio(**arguments):
-        return execute_code(**arguments)
-
-    sandbox._function = SimpleNamespace(remote=SimpleNamespace(aio=aio))
-    return sandbox, registered
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("gpu", ["A100", "a10g", "H100:2", "no-such-card", None])
-async def test_the_gpu_name_goes_to_modal_as_it_is(gpu):
-    _, registered = await _started(gpu=gpu)
-    assert registered["gpu"] == gpu
-
-
-@pytest.mark.asyncio
-async def test_a_list_keeps_its_items_apart():
-    sandbox, _ = await _started()
-    code = "import sys; print(sys.argv[1:])"
-    result = await sandbox.run_command([sys.executable, "-c", code, "a b", "$HOME;id"])
-    assert result.stdout == "['a b', '$HOME;id']\n"
-
-
-@pytest.mark.asyncio
-async def test_working_dir_is_used(tmp_path):
-    sandbox, _ = await _started()
-    result = await sandbox.run_command("pwd -P", working_dir=str(tmp_path))
-    assert result.stdout.strip() == str(tmp_path.resolve())
-    result = await sandbox.run_command("true", working_dir=str(tmp_path / "missing"))
-    assert result.status == SandboxStatus.FAILED
-
-
-@pytest.mark.asyncio
-async def test_a_run_over_its_limit_is_a_timeout():
-    sandbox, _ = await _started()
-    result = await sandbox.run_command(
-        "echo started; exec sleep 20", limits=ResourceLimits(timeout_seconds=1))
-    assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
-    assert result.stdout == "started\n"
-    assert result.error == "Execution timed out after 1s"
-
-
-@pytest.mark.asyncio
-async def test_exit_code_124_of_a_script_is_not_a_timeout():
-    sandbox, _ = await _started()
-    result = await sandbox.run_command("exit 124")
-    assert (result.status, result.exit_code) == (SandboxStatus.FAILED, 124)
-    assert result.error is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limits, expected", [
-    (None, 100), (ResourceLimits(timeout_seconds=7), 7), (ResourceLimits(timeout_seconds=900), 100)])
-async def test_the_smaller_limit_counts(limits, expected):
-    sandbox, _ = await _started(timeout=100)
-    done = subprocess.CompletedProcess([], 0, "", "")
-    with patch("subprocess.run", return_value=done) as run:
-        await sandbox.execute("pass", limits=limits)
-    assert run.call_args.kwargs["timeout"] == expected
-
-
-async def _started(**kwargs):
-    """A started sandbox whose remote function runs here. Returns it with the
-    arguments that the function was registered with."""
-    registered = {}
-
-    def function(**options):
-        registered.update(options)
-        return lambda fn: fn
-
-    app = MagicMock()
-    app.function = function
-    app.run.return_value.__aenter__ = AsyncMock()
-    # spec: the current package has no modal.gpu
-    modal = MagicMock(spec=["App", "Image"])
-    modal.App.return_value = app
-    with patch.dict(sys.modules, {"modal": modal}):
-        sandbox = ModalSandbox(**kwargs)
-        await sandbox.start()
-    execute_code = sandbox._function
-
-    async def aio(**arguments):
-        return execute_code(**arguments)
-
-    sandbox._function = SimpleNamespace(remote=SimpleNamespace(aio=aio))
-    return sandbox, registered
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("gpu", ["A100", "a10g", "H100:2", "no-such-card", None])
-async def test_the_gpu_name_goes_to_modal_as_it_is(gpu):
-    _, registered = await _started(gpu=gpu)
-    assert registered["gpu"] == gpu
-
-
-@pytest.mark.asyncio
-async def test_a_list_keeps_its_items_apart():
-    sandbox, _ = await _started()
-    code = "import sys; print(sys.argv[1:])"
-    result = await sandbox.run_command([sys.executable, "-c", code, "a b", "$HOME;id"])
-    assert result.stdout == "['a b', '$HOME;id']\n"
-
-
-@pytest.mark.asyncio
-async def test_working_dir_is_used(tmp_path):
-    sandbox, _ = await _started()
-    result = await sandbox.run_command("pwd -P", working_dir=str(tmp_path))
-    assert result.stdout.strip() == str(tmp_path.resolve())
-    result = await sandbox.run_command("true", working_dir=str(tmp_path / "missing"))
-    assert result.status == SandboxStatus.FAILED
-
-
-@pytest.mark.asyncio
-async def test_a_run_over_its_limit_is_a_timeout():
-    sandbox, _ = await _started()
-    result = await sandbox.run_command(
-        "echo started; exec sleep 20", limits=ResourceLimits(timeout_seconds=1))
-    assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
-    assert result.stdout == "started\n"
-    assert result.error == "Execution timed out after 1s"
-
-
-@pytest.mark.asyncio
-async def test_exit_code_124_of_a_script_is_not_a_timeout():
-    sandbox, _ = await _started()
-    result = await sandbox.run_command("exit 124")
-    assert (result.status, result.exit_code) == (SandboxStatus.FAILED, 124)
-    assert result.error is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limits, expected", [
-    (None, 100), (ResourceLimits(timeout_seconds=7), 7), (ResourceLimits(timeout_seconds=900), 100)])
-async def test_the_smaller_limit_counts(limits, expected):
-    sandbox, _ = await _started(timeout=100)
-    done = subprocess.CompletedProcess([], 0, "", "")
-    with patch("subprocess.run", return_value=done) as run:
-        await sandbox.execute("pass", limits=limits)
-    assert run.call_args.kwargs["timeout"] == expected

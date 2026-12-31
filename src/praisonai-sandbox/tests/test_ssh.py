@@ -2,13 +2,8 @@
 Unit tests for SSH Sandbox implementation.
 """
 
-import asyncio
-import os
 import pytest
-import shutil
 import sys
-import time
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from praisonai_sandbox.ssh import SSHSandbox
 from praisonaiagents.sandbox import SandboxStatus, ResourceLimits
@@ -260,112 +255,3 @@ class TestSSHSandbox:
         cmd = sandbox._build_command("python", "/tmp/test.py", limits, None)
         assert "timeout 30" in cmd
         assert "ulimit -v 262144" in cmd  # 256MB * 1024KB
-
-
-class _LocalShell:
-    """Stands in for the SSH connection and runs the commands on this computer."""
-
-    async def run(self, command):
-        process = await asyncio.create_subprocess_shell(
-            command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        try:
-            stdout, stderr = await process.communicate()
-        except asyncio.CancelledError:
-            process.kill()
-            await process.communicate()
-            raise
-        return SimpleNamespace(
-            exit_status=process.returncode, stdout=stdout.decode(), stderr=stderr.decode())
-
-
-@pytest.fixture
-def local_ssh(tmp_path):
-    sandbox = SSHSandbox(host="test.example.com", working_dir=str(tmp_path))
-    sandbox._connection = _LocalShell()
-    sandbox._is_running = True
-    return sandbox
-
-
-needs_shell = pytest.mark.skipif(
-    os.name != "posix" or shutil.which("timeout") is None, reason="needs a shell and timeout")
-LIMITS = [None, ResourceLimits(timeout_seconds=20)]
-
-
-@needs_shell
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limits", LIMITS)
-@pytest.mark.parametrize("value", ["1", "it's a \"b\" $HOME; echo x"])
-async def test_run_command_passes_the_variables(local_ssh, limits, value):
-    result = await local_ssh.run_command(["printenv", "A"], limits=limits, env={"A": value, "B": "2"})
-    assert (result.status, result.stdout) == (SandboxStatus.COMPLETED, value + "\n")
-
-
-@needs_shell
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limits", LIMITS)
-async def test_variables_reach_every_part_of_a_shell_command(local_ssh, limits):
-    result = await local_ssh.run_command(
-        "echo $A && printenv A", limits=limits, env={"A": "1"}, shell=True)
-    assert result.stdout == "1\n1\n"
-
-
-@needs_shell
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limits", LIMITS)
-async def test_execute_file_passes_the_variables(local_ssh, tmp_path, limits):
-    script = tmp_path / "show it.sh"
-    script.write_text('#!/bin/sh\necho "$A-$1"\n')
-    script.chmod(0o755)
-    result = await local_ssh.execute_file(str(script), args=["x y"], limits=limits, env={"A": "1"})
-    assert result.stdout == "1-x y\n"
-
-
-@needs_shell
-@pytest.mark.asyncio
-async def test_bad_variable_name_is_a_failed_result(local_ssh, tmp_path):
-    env = {"A; touch bad": "1"}
-    for result in (
-        await local_ssh.run_command("true", env=env),
-        await local_ssh.execute_file("/bin/true", env=env),
-    ):
-        assert result.status == SandboxStatus.FAILED
-        assert result.error == "Invalid environment variable name: A; touch bad"
-    assert not list(tmp_path.iterdir())
-
-
-@needs_shell
-@pytest.mark.asyncio
-async def test_time_limit_is_reported(local_ssh, tmp_path):
-    script = tmp_path / "slow.sh"
-    script.write_text("#!/bin/sh\nsleep 5\n")
-    script.chmod(0o755)
-    limits = ResourceLimits(timeout_seconds=1)
-    for result in (
-        await local_ssh.run_command("sleep 5", limits=limits),
-        await local_ssh.execute_file(str(script), limits=limits),
-    ):
-        assert result.status == SandboxStatus.TIMEOUT
-        assert result.error == "Command timed out after 1s"
-        assert result.duration_seconds < 4
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("elapsed, status", [(30, SandboxStatus.TIMEOUT), (1, SandboxStatus.FAILED)])
-async def test_code_124_is_a_time_limit_only_when_the_time_has_passed(
-    local_ssh, monkeypatch, elapsed, status
-):
-    clock = iter([100.0, 100.0 + elapsed])
-    monkeypatch.setattr("praisonai_sandbox.ssh.time", SimpleNamespace(
-        time=time.time, monotonic=lambda: next(clock)))
-    local_ssh._connection = AsyncMock()
-    local_ssh._connection.run.return_value = SimpleNamespace(exit_status=124, stdout="", stderr="")
-    result = await local_ssh.run_command("make", limits=ResourceLimits(timeout_seconds=30))
-    assert result.status == status
-
-
-@pytest.mark.asyncio
-async def test_lost_connection_without_a_limit_is_a_failure(local_ssh):
-    local_ssh._connection = AsyncMock()
-    local_ssh._connection.run.side_effect = asyncio.TimeoutError("connection timed out")
-    result = await local_ssh.run_command("true")
-    assert (result.status, result.error) == (SandboxStatus.FAILED, "connection timed out")

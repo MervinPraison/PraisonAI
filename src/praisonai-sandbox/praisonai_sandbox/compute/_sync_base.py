@@ -25,11 +25,6 @@ import asyncio
 from typing import Any, Dict, List, Optional
 
 
-def timed_out(stdout: str = "", stderr: str = "") -> Dict[str, Any]:
-    """The answer every provider gives when a command reaches its time limit."""
-    return {"stdout": stdout, "stderr": f"{stderr.rstrip()}\nTimeout".lstrip(), "exit_code": -1}
-
-
 class SyncComputeProvider:
     """Bridges synchronous vendor SDKs to the async compute protocol.
 

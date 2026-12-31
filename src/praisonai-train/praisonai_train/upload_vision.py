@@ -116,7 +116,7 @@ class UploadVisionModel:
 
         if target in ["all", "huggingface", "huggingface_gguf"]:
             push_card(self.config.get("final_model_dir") or self.config.get("output_dir")
-                      or "lora_vision_model", self.config["hf_model_name"], self.config)
+                      or "lora_vision_model", self.config["hf_model_name"])
             
         if target in ["all", "ollama"]:
             self.create_and_push_ollama_model()

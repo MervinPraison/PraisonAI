@@ -7,14 +7,12 @@ sandbox execution. Supports auto-shutdown after idle timeout.
 Requires: ``pip install docker``
 """
 
-from ._sync_base import SyncComputeProvider, timed_out
+from ._sync_base import SyncComputeProvider
 import asyncio
 import contextlib
 import json
 import logging
-import math
 import os
-import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional
@@ -40,16 +38,6 @@ _REGISTRY_DIR = os.path.join(
     os.path.expanduser("~"), ".praisonai", "environments"
 )
 _REGISTRY_PATH = os.path.join(_REGISTRY_DIR, "registry.json")
-
-# Docker cannot limit or stop a command started with ``exec``, so the ``timeout``
-# program of the image does it. $1 is the limit in seconds, $2 the command. An
-# image without a usable ``timeout`` runs the command without it.
-_LIMIT_SCRIPT = (
-    'if timeout -k 1 1 true >/dev/null 2>&1; then exec timeout -k 5 "$1" sh -c "$2"; fi; '
-    'exec sh -c "$2"'
-)
-# How long to go on waiting after the limit, for ``timeout`` to end the command.
-_LIMIT_GRACE_S = 10
 
 # Age-based GC default: entries unused for this long are prunable.
 _DEFAULT_MAX_AGE_S = 14 * 24 * 3600
@@ -518,42 +506,18 @@ class DockerCompute(SyncComputeProvider):
         if not info:
             return {"stdout": "", "stderr": "Instance not found", "exit_code": -1}
 
-        argv = ["sh", "-c", command]
-        if timeout:
-            argv = ["sh", "-c", _LIMIT_SCRIPT, "sh", str(math.ceil(timeout)), command]
-        answer: Dict[str, Any] = {}
-
-        def _run() -> None:
-            try:
-                answer["value"] = info["container"].exec_run(
-                    argv, workdir=info["config"].working_dir, demux=True,
-                )
-            except Exception as e:
-                answer["error"] = e
-
-        started = time.monotonic()
-        # A daemon thread: a command that nothing in the image can stop must not
-        # keep the caller, or the end of this program, waiting for it.
-        worker = threading.Thread(target=_run, name="docker-exec", daemon=True)
-        worker.start()
-        worker.join(timeout + _LIMIT_GRACE_S if timeout else None)
-        if worker.is_alive():
-            logger.warning(
-                "[docker_compute] %s: a command passed its limit of %ss and may still run "
-                "in the container", instance_id, timeout,
+        container = info["container"]
+        try:
+            exit_code, output = container.exec_run(
+                ["sh", "-c", command],
+                workdir=info["config"].working_dir,
+                demux=True,
             )
-            return timed_out()
-        if "error" in answer:
-            return {"stdout": "", "stderr": str(answer["error"]), "exit_code": -1}
-
-        exit_code, output = answer["value"]
-        stdout = output[0].decode(errors="replace") if output and output[0] else ""
-        stderr = output[1].decode(errors="replace") if output and output[1] else ""
-        # 124 and 137 come from GNU timeout, 143 from the one in BusyBox. A command
-        # can end with these codes itself, so the time must have passed too.
-        if timeout and exit_code in (124, 137, 143) and time.monotonic() - started >= timeout:
-            return timed_out(stdout, stderr)
-        return {"stdout": stdout, "stderr": stderr, "exit_code": exit_code}
+            stdout = output[0].decode(errors="replace") if output and output[0] else ""
+            stderr = output[1].decode(errors="replace") if output and output[1] else ""
+            return {"stdout": stdout, "stderr": stderr, "exit_code": exit_code}
+        except Exception as e:
+            return {"stdout": "", "stderr": str(e), "exit_code": -1}
 
     async def upload_file(
         self, instance_id: str, local_path: str, remote_path: str,

@@ -8,9 +8,8 @@ Requires: ``pip install modal``
 Authentication: ``modal token set`` or ``MODAL_TOKEN_ID`` + ``MODAL_TOKEN_SECRET``
 """
 
-from ._sync_base import SyncComputeProvider, timed_out
+from ._sync_base import SyncComputeProvider
 import logging
-import math
 import os
 import time
 import uuid
@@ -111,16 +110,6 @@ class ModalCompute(SyncComputeProvider):
         if apt_pkgs:
             image = image.apt_install(*apt_pkgs)
 
-        # Modal bills what is reserved, so ask only for what differs from the
-        # provider-agnostic defaults, as for the image above.
-        resources: Dict[str, Any] = {}
-        if config.cpu != _CC.cpu:
-            resources["cpu"] = float(config.cpu)
-        if config.memory_mb != _CC.memory_mb:
-            resources["memory"] = int(config.memory_mb)
-        if config.gpu:
-            resources["gpu"] = config.gpu
-
         # Create sandbox with sleep infinity to keep it alive
         sandbox = modal.Sandbox.create(
             "sleep", "infinity",
@@ -128,7 +117,6 @@ class ModalCompute(SyncComputeProvider):
             image=image,
             timeout=config.idle_timeout_s,
             secrets=[modal.Secret.from_dict(config.env)] if config.env else [],
-            **resources,
         )
 
         sandbox_id = sandbox.object_id
@@ -199,18 +187,11 @@ class ModalCompute(SyncComputeProvider):
             return {"stdout": "", "stderr": "Instance not found", "exit_code": -1}
 
         sandbox = info["sandbox"]
-        limit = math.ceil(timeout) if timeout else None  # Modal takes whole seconds
-        started = time.monotonic()
         try:
-            proc = sandbox.exec("sh", "-c", command, timeout=limit)
+            proc = sandbox.exec("sh", "-c", command)
             stdout = proc.stdout.read()
             stderr = proc.stderr.read()
             proc.wait()
-            # At the limit Modal ends both streams and wait() gives -1, which no
-            # command can return. A kill on Modal's side can arrive first: 128 + signal.
-            code = proc.returncode
-            if limit and (code == -1 or (code in (137, 143) and time.monotonic() - started >= limit)):
-                return timed_out(stdout or "", stderr or "")
             return {
                 "stdout": stdout or "",
                 "stderr": stderr or "",
@@ -224,30 +205,17 @@ class ModalCompute(SyncComputeProvider):
         info = self._sandboxes.get(instance_id)
         if not info:
             return False
-        from ._upload import upload_commands
-
-        sandbox = info["sandbox"]
-
-        def run(command: str) -> bool:
-            proc = sandbox.exec("sh", "-c", command)
+        try:
+            import base64
+            with open(local_path, "rb") as f:
+                data = base64.b64encode(f.read()).decode()
+            proc = info["sandbox"].exec(
+                "sh", "-c", f"echo '{data}' | base64 -d > {remote_path}"
+            )
             proc.wait()
             return proc.returncode == 0
-
-        try:
-            # Modal's own file transfer needs modal 1.4 and an absolute path.
-            files = getattr(sandbox, "filesystem", None)
-            if files is not None and remote_path.startswith("/"):
-                files.copy_from_local(local_path, remote_path)
-                return True
-            with open(local_path, "rb") as f:
-                commands, cleanup = upload_commands(f.read(), remote_path)
-            if all(run(command) for command in commands):
-                return True
-            run(cleanup)
-            logger.error("[modal_compute] upload of %s to %s failed", local_path, remote_path)
-            return False
         except Exception as e:
-            logger.error("[modal_compute] upload of %s to %s failed: %s", local_path, remote_path, e)
+            logger.error("[modal_compute] upload failed: %s", e)
             return False
 
 
