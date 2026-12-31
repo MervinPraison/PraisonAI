@@ -200,6 +200,19 @@ _stream_sent_before_agent = contextvars.ContextVar("praisonai_stream_sent_before
 _stream_traced_agent = contextvars.ContextVar("praisonai_stream_traced_agent", default=None)
 # The same agent, if that stream has also stored the turn's prompt and steering notes.
 _stream_stored_prompt = contextvars.ContextVar("praisonai_stream_stored_prompt", default=None)
+# ``(agent, error)`` of a streamed request that failed for good. The chat() fallback takes the
+# error in place of its first request, so the turn sends that request once.
+_failed_stream_request = contextvars.ContextVar("praisonai_failed_stream_request", default=None)
+
+
+def _raise_failed_stream_request(agent):
+    """Raise, once, the error that the stream before this chat() fallback got for its request."""
+    failed = _failed_stream_request.get()
+    if failed is not None and failed[0] is agent:
+        _failed_stream_request.set(None)
+        raise failed[1]
+
+
 # ``(agent, sink)`` for the deferred tool results of a chat() turn on the OpenAI-native route.
 _turn_deferred = contextvars.ContextVar("praisonai_turn_deferred", default=None)
 # Per-call ``(agent, tool_choice, seed)`` for the OpenAI-native route, bound around its
@@ -3650,6 +3663,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         cancel_token = llm_kwargs.get("cancel_token")
         while True:
             try:
+                _raise_failed_stream_request(self)
                 request_limiter = (
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=False) else None
                 )
@@ -4688,6 +4702,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # UNIFIED: Single protocol-driven dispatch path (fixes DRY violation)
             # All LLM providers now go through unified dispatcher for consistency and maintainability
             stream_callback = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
+            _raise_failed_stream_request(self)
             if request_error is not None:
                 raise request_error
             if streaming_response is not None:
@@ -8676,8 +8691,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Local setup errors can still fall back before this first request.
                     _no_replay = self._native_endpoint_retries() == 0
                     _client = self._openai_client.sync_client
-                    provider_stream = _send_natively(
-                        _client, _client.chat.completions.create, _stream_cancel_token, request_args)
+                    try:
+                        provider_stream = _send_natively(
+                            _client, _client.chat.completions.create, _stream_cancel_token, request_args)
+                    except Exception as request_error:
+                        request_error._praisonai_request_failed = "stream"  # for stream_request_is_final()
+                        raise
                     if _model_middleware is not None:
                         provider_stream = _model_middleware.tee(provider_stream)
                     
@@ -9448,6 +9467,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if getattr(_stream_cancel_token, "_observed", False):
             return "cancelled"  # recorded as chat() records it, though a notice ended the stream
 
+    def _chat_uses_other_endpoint(self, has_tools: bool) -> bool:
+        """Whether chat() sends to the Responses API what the stream sent to Chat Completions."""
+        try:
+            if self._using_custom_llm:
+                return has_tools and self.llm_instance._should_use_responses_api({})
+            return self._openai_client._use_responses_api(self.llm)
+        except Exception:  # noqa: BLE001 - an own LLM or client object: assume that it differs
+            return True
+
     def _stream_fallback_chat(self, prompt: str, kwargs: Dict[str, Any], streaming_error: BaseException,
                               prompt_stored: bool = False) -> Optional[str]:
         """Run the non-streaming ``chat()`` after a streaming attempt failed.
@@ -9526,6 +9554,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         _sent = _stream_sent_before_agent.set(self)
         _traced = _stream_traced_agent.set(self)
         _stored = _stream_stored_prompt.set(self if prompt_stored else None)
+        from ..llm.error_classifier import stream_request_is_final
+        _failed = _failed_stream_request.set(
+            (self, streaming_error)
+            if stream_request_is_final(streaming_error, other_endpoint=self._chat_uses_other_endpoint(side_effecting))
+            else None)
         try:
             return self.chat(prompt, **fallback_kwargs)
         except Exception as fallback_error:
@@ -9538,8 +9571,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 fallback_error._praisonai_tools_ran = True  # chat() may have run some
             except Exception:
                 logger.debug("Could not mark the stream fallback error as exhausted", exc_info=True)
+            if fallback_error is streaming_error:
+                raise
             raise fallback_error from streaming_error
         finally:
+            _failed_stream_request.reset(_failed)
             _stream_traced_agent.reset(_traced)
             _stream_stored_prompt.reset(_stored)
             _stream_sent_before_agent.reset(_sent)

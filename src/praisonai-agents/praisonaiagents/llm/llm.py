@@ -2411,6 +2411,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 raise
             except Exception as e:
                 last_error = e
+                e._praisonai_request_failed = "stream" if kwargs.get("stream") else "plain"  # for stream_request_is_final()
 
                 # Never reached a server: own time budget, not max_retries (#6636).
                 network_delay = self._unreachable_retry_delay(e, network_state)
@@ -6732,6 +6733,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # The caller received text, a local tool may have run, a hook failed, or
                         # the turn was cancelled.
                         raise
+                    from .error_classifier import is_replay_unsafe_chain, stream_request_is_final
+                    if stream_request_is_final(
+                            e, other_endpoint=not formatted_tools and self._should_use_responses_api(kwargs)):
+                        raise
                     error_msg = str(e).lower()
                     
                     # Provide more specific error messages based on the error type
@@ -6752,7 +6757,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # cause (raise Exception(...) from read_timeout), so inspect
                     # the whole chain. Only block when the turn exposes tools; a
                     # pure text turn (or a pre-dispatch failure) stays falling back.
-                    from .error_classifier import is_replay_unsafe_chain
                     side_effecting = bool(formatted_tools) or execute_tool_fn is not None
                     if side_effecting and is_replay_unsafe_chain(e):
                         logger.warning(

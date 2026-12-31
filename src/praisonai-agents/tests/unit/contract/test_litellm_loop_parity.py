@@ -143,22 +143,20 @@ def test_stream_fallback_takes_steering_between_rounds(stub, route):
 
 @on_litellm
 def test_steering_reaches_the_request_made_after_a_failed_stream(stub, monkeypatch, route):
-    """The stream and its own plain request both fail, so the agent sends the turn again."""
-    post = server._Handler.do_POST
-
-    def fail_twice(handler):
-        STATE["fail"] = len(REQUESTS) < 2
-        post(handler)
-
-    monkeypatch.setattr(server, "_ERR", {"error": {"message": "Bad request"}})
+    """The stream and its own plain request both fail, so the agent sends the turn to the next model."""
     send = server._Handler._send
-    monkeypatch.setattr(server._Handler, "_send", lambda self, status, *args: send(
-        self, 400 if status == 401 else status, *args))
-    monkeypatch.setattr(server._Handler, "do_POST", fail_twice)
-    agent = _agent(route, stub, message_steering=True)
+
+    def only_the_next_model_works(handler, status, *args):
+        works = REQUESTS[-1][1]["model"].endswith("next-model")
+        send(handler, *((status, *args) if works else (503, json.dumps({"error": {"message": "overloaded"}}))))
+
+    monkeypatch.setattr(server._Handler, "_send", only_the_next_model_works)
+    monkeypatch.setattr("praisonaiagents.llm.llm.LLM._sleep_in_turn", lambda self, delay: None)
+    agent = _agent(route, stub, message_steering=True, fallback_models=["openai/next-model"])
     agent.steer("focus on cost")
     assert _turn(agent, "stream").strip() == "hello"
-    assert [str(request).count("focus on cost") for _, request in REQUESTS] == [1, 1, 1]
+    assert REQUESTS[-1][1]["model"].endswith("next-model")
+    assert {str(request).count("focus on cost") for _, request in REQUESTS} == {1}
     assert str(agent.chat_history).count("focus on cost") == 1
 
 
