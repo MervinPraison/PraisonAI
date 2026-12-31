@@ -125,7 +125,7 @@ def _natural_to_cron(expr: str):
     fall through to the one-shot / interval / cron paths).
     """
     lower = expr.lower().strip()
-    lower = re.sub(r"^every\s+", "", lower)
+    lower = re.sub(r"^(?:every|each)\s+", "", lower)
     lower = re.sub(r"(?:^|\s)(?:at|on)\s+", " ", lower)
     lower = re.sub(r"\s+", " ", lower).strip()
     if not lower:
