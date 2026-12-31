@@ -27,6 +27,7 @@ Sources:
 
 import logging
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from ._litellm_loader import get_litellm as _get_litellm
 
@@ -285,6 +286,13 @@ def supports_streaming_with_tools(model_name: str) -> bool:
 
 # Supported Gemini internal tools
 GEMINI_INTERNAL_TOOLS = {'googleSearch', 'urlContext', 'codeExecution'}
+
+
+def is_openai_hosted_url(url: str) -> bool:
+    """True for OpenAI's and Azure's own hosts, where hosted tools such as web search exist."""
+    host = urlsplit(str(url or "")).hostname
+    return bool(host) and f".{host}".endswith(
+        (".api.openai.com", ".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com"))
 
 
 @lru_cache(maxsize=256)

@@ -1072,6 +1072,35 @@ def _plain_endpoint_without_litellm(llm: Any, auth: Any, options: Dict[str, Any]
     return True
 
 
+def _env_names_another_server() -> bool:
+    """True when OPENAI_BASE_URL (or OPENAI_API_BASE) points away from OpenAI and Azure."""
+    from ..llm.model_capabilities import is_openai_hosted_url
+    url = os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+    return bool(url) and not is_openai_hosted_url(url)
+
+
+def native_web_search_needs_llm(model: str, web_search: Any) -> bool:
+    """True when only the LiteLLM client can ask *model* for its own web search.
+
+    The built-in OpenAI client has no way to send the request. It stays in use
+    without LiteLLM installed, and for a server named only by the environment,
+    which may refuse a hosted tool.
+    """
+    if not web_search:
+        return False
+    import importlib.util
+    if importlib.util.find_spec("litellm") is None:
+        return False
+    from ..llm.model_capabilities import supports_web_search
+    if not supports_web_search(model):
+        return False
+    if _env_names_another_server():
+        logger.warning("web search is not sent to the server in OPENAI_BASE_URL; "
+                       "use llm='openai/%s' to ask for it", model)
+        return False
+    return True
+
+
 def resolve_agent_llm_init_params(
     llm: Any, base_url: Any, api_key: Any, auth: Any, options: Dict[str, Any], default_model: Any,
     *, has_failover: bool = False,
@@ -1080,8 +1109,9 @@ def resolve_agent_llm_init_params(
     settings: ``base_url=`` set, a dict with ``"model"``, or ``"provider/model"``.
     ``None`` for any other ``llm=`` (the caller's plain OpenAI default).
 
-    The routes differ on purpose: a dict is forwarded with only ``metrics`` and
-    ``max_iter`` added; with ``base_url=`` an explicit ``api_key`` replaces the
+    The routes differ on purpose: a dict is forwarded with ``metrics`` and
+    ``max_iter`` added, plus the web, prompt caching and Claude memory options
+    it does not set itself; with ``base_url=`` an explicit ``api_key`` replaces the
     dict's own, without it the dict's own wins; ``retry=`` never overrides a
     dict's ``max_retries``. *default_model* is called only when no model is named.
     *has_failover* keeps profile rotation on the LLM route for explicit endpoints.
@@ -1093,6 +1123,10 @@ def resolve_agent_llm_init_params(
         config['max_iter'] = options['max_iter']
         if retry and 'max_retries' not in config:
             config.update(retry)
+        # Agent(web=, caching=, memory=); a value in the dict itself wins.
+        for key in ('web_search', 'web_fetch', 'prompt_caching', 'claude_memory'):
+            if options.get(key) and key not in config:
+                config[key] = options[key]
         return config
 
     if base_url:

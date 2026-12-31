@@ -195,7 +195,8 @@ from ..config.feature_configs import (
 # function-local relative import per construction (#5835).
 from ..config.parse_utils import canonical_preset_key, validate_preset_string
 from ..config.agent_init import (
-    _is_file_path, provider_llm_params, resolve_agent_approval, resolve_agent_caching,
+    _is_file_path, native_web_search_needs_llm, provider_llm_params,
+    resolve_agent_approval, resolve_agent_caching,
     resolve_agent_execution,
     resolve_agent_guardrails, resolve_agent_history, resolve_agent_hooks, resolve_agent_knowledge,
     resolve_agent_learn, resolve_agent_llm_init_params, resolve_agent_llm_options,
@@ -470,7 +471,8 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
             options, self._get_default_model, has_failover=has_failover,
         )
         model, params = resolved or (model, None)
-        if params is None and (self.auth or has_failover):
+        if params is None and (self.auth or has_failover or native_web_search_needs_llm(
+                model, options.get("web_search"))):
             params = provider_llm_params(model, self._openai_api_key, self.auth, options)
         self.llm = model
         self._llm_init_params = params
@@ -1854,7 +1856,10 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
             # the *resolved* name so `llm="ollama/x"` and OLLAMA_HOST agree.
             _has_provider_prefix = isinstance(model_name, str) and "/" in model_name
             # Auth profiles rotate inside LLM, so they force the custom-LLM path.
-            if auth or _has_provider_prefix or getattr(self, "_failover_manager", None) is not None:
+            # So does the model's own web search, which only LLM can request.
+            if (auth or _has_provider_prefix
+                    or getattr(self, "_failover_manager", None) is not None
+                    or native_web_search_needs_llm(model_name, web_search)):
                 # A subscription auth provider only takes effect inside LLM
                 # (which injects the resolved OAuth credentials), so a bare
                 # model name plus auth= must still build an LLM instance rather

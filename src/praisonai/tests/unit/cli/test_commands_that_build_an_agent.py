@@ -17,6 +17,9 @@ def model(monkeypatch, tmp_path):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if not self.path.endswith("/chat/completions"):
+                self.send_error(404)  # as a server without the Responses API answers
+                return
             server.asked.append([m["content"] for m in body["messages"] if m["role"] != "system"])
             key = "delta" if body.get("stream") else "message"
             data = json.dumps({

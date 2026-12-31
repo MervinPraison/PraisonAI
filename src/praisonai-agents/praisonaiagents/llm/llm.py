@@ -36,7 +36,8 @@ from ..tools.call_executor import (
 )
 from ..tools.schema import _offered_name, build_tool_definition
 from ._helpers import (
-    _answer_open_calls, _captured_tool_turns, chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
+    _answer_open_calls, _capture_tool_turns, _captured_tool_turns, _tool_turns_for_response,
+    chat_tool_choice, inject_steering, notify_tool_call, release_tool_choice,
     responses_tool_choice, split_at_tool_limit, tool_parse_error_message, usage_detail, usage_value,
 )
 from .error_classifier import is_hook_failure
@@ -5941,6 +5942,39 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         Raises:
             Exception: If streaming fails or LLM call encounters an error
         """
+        if (tools and getattr(self, "web_search", None) and self._should_use_responses_api(kwargs)
+                and self._supports_web_search()):
+            # With tools this stream uses Chat Completions, where these models have no
+            # web search. get_response() runs the tool loop over the Responses API.
+            stream_turns = kwargs.pop("_tool_turns", None)
+            kwargs.pop("emit_events", None)
+            caller_callback = kwargs.pop("stream_callback", None)
+            said = []  # also what the model writes before a tool call
+
+            def collect(event):
+                if caller_callback is not None:
+                    caller_callback(event)
+                if event.type.value == "delta_text" and event.content and not event.is_reasoning:
+                    said.append(event.content)
+
+            with _capture_tool_turns(enabled=stream_turns is not None) as captured:
+                answer = self.get_response(
+                    prompt, system_prompt=system_prompt, chat_history=chat_history, temperature=temperature,
+                    tools=tools, output_json=output_json, output_pydantic=output_pydantic, verbose=verbose,
+                    markdown=markdown, agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
+                    task_name=task_name, task_description=task_description, task_id=task_id,
+                    execute_tool_fn=execute_tool_fn, parallel_tool_calls=parallel_tool_calls,
+                    max_tool_calls_per_turn=max_tool_calls_per_turn, stream=False,
+                    stream_callback=collect, emit_events=True, **kwargs)
+            if stream_turns is not None:
+                stream_turns.extend(_tool_turns_for_response(captured, answer))
+            spoken = "".join(said)
+            if answer and answer.strip() not in spoken:
+                spoken += answer  # one that no event carried, e.g. at the step limit
+            if spoken:
+                yield spoken
+            return
+
         # Extract the optional cancel token before building completion params
         # so it is forwarded to the tool batch executor (not leaked to litellm).
         cancel_token = kwargs.pop("cancel_token", None)
@@ -8751,9 +8785,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if params.get("previous_response_id"):
             return False
         from .error_classifier import _extract_status_code
-        host = urlsplit(str(self._responses_target_url(params) or "")).hostname
-        if not host or f".{host}".endswith((
-                ".api.openai.com", ".openai.azure.com", ".services.ai.azure.com", ".cognitiveservices.azure.com")):
+        from .model_capabilities import is_openai_hosted_url
+        url = str(self._responses_target_url(params) or "")
+        if not urlsplit(url).hostname or is_openai_hosted_url(url):
             return False
         status, seen = None, []
         current: Optional[BaseException] = error
@@ -8807,6 +8841,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if self._is_gemini_model():
             return False
         if self._is_anthropic_model():
+            return False
+        # OpenAI's search models (gpt-5-search-api) answer only on Chat Completions.
+        if "-search-" in model_lower:
             return False
 
         # Explicit prefix check for OpenAI & Azure OpenAI
@@ -8930,6 +8967,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             params["store"] = extra_settings["store"]
 
         # ── Tools ───────────────────────────────────────────────────────
+        # Chat Completions asks for web search with web_search_options; here it
+        # is a hosted tool. A web search tool the caller passed stays the only one.
+        web_search = getattr(self, "web_search", None)
+        if web_search and self._supports_web_search() and not any(
+            isinstance(t, dict) and str(t.get("type", "")).startswith("web_search")
+            for t in tools or []
+        ):
+            search = {"type": "web_search"}
+            if isinstance(web_search, dict):
+                search.update(web_search)
+                location = search.get("user_location")
+                if isinstance(location, dict) and isinstance(location.get("approximate"), dict):
+                    search["user_location"] = {"type": "approximate", **location["approximate"]}
+            tools = [*(tools or []), search]
         if tools:
             # Responses API tool format differs from Chat Completions:
             #   Chat Completions: {"type": "function", "function": {"name": ..., "parameters": ...}}
