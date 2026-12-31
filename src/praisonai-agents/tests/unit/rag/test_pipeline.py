@@ -701,3 +701,29 @@ def test_retrieve_prefers_source_path_over_shared_basename():
     ]
     pack = RAG(knowledge=store).retrieve("payment terms", top_k=3)
     assert len(pack.citations) == 2
+
+
+def test_anonymous_labels_follow_retained_passages_in_context_and_answer():
+    from praisonaiagents.rag.pipeline import RAG
+
+    store = MagicMock()
+    store.search.return_value = [
+        {"text": "", "score": 1.0},
+        {"text": "Refund within 30 days", "score": 0.9},
+        {"text": "  \n", "score": 0.8},
+        {"text": "Keep the receipt", "score": 0.7},
+    ]
+    model = MagicMock()
+    model.get_response.return_value = "Keep the receipt [Source 2]"
+    rag = RAG(knowledge=store, llm=model)
+    pack = rag.retrieve("refund", top_k=4)
+    answer = rag.query("refund", top_k=4)
+
+    expected = "[Source 1]\nRefund within 30 days\n\n---\n\n[Source 2]\nKeep the receipt"
+    assert pack.context == answer.context_used == expected
+    assert expected in model.get_response.call_args.kwargs["prompt"]
+    for result in (pack, answer):
+        assert [(c.id, c.source) for c in result.citations] == [("1", "Source 1"), ("2", "Source 2")]
+    assert [pack.context[a:b] for a, b in pack.metadata["chunk_spans"]] == [
+        "Refund within 30 days", "Keep the receipt",
+    ]
