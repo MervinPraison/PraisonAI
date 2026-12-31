@@ -39,6 +39,15 @@ from praisonaiagents.context.artifacts import (
 logger = logging.getLogger(__name__)
 
 
+def _strip_line_ending(line: str) -> str:
+    """Remove a single trailing LF or CRLF line terminator."""
+    if line.endswith("\n"):
+        line = line[:-1]
+        if line.endswith("\r"):
+            line = line[:-1]
+    return line
+
+
 class TerminalLogger:
     """
     Filesystem-backed terminal session logging.
@@ -192,29 +201,49 @@ class TerminalLogger:
         if not log_path.exists():
             return "No terminal session found."
         
-        # Efficient tail
+        if lines <= 0:
+            return ""
+        
+        # Efficient tail reading raw bytes from EOF so UTF-8 sequences across
+        # chunk boundaries are not split before decoding.
         with open(log_path, "rb") as f:
             f.seek(0, 2)
             file_size = f.tell()
+            if file_size == 0:
+                return ""
+            
+            f.seek(file_size - 1)
+            ends_with_newline = f.read(1) == b"\n"
+            # A trailing newline terminates the last line rather than starting
+            # an extra empty line; require one more newline before stopping early
+            # so any leading partial line can be discarded safely.
+            target_newlines = lines + (1 if ends_with_newline else 0)
             
             chunk_size = 8192
-            found_lines = []
+            chunks: List[bytes] = []
+            newline_count = 0
             position = file_size
             
-            while position > 0 and len(found_lines) < lines + 1:
+            while position > 0 and newline_count < target_newlines:
                 read_size = min(chunk_size, position)
                 position -= read_size
                 f.seek(position)
-                chunk = f.read(read_size).decode("utf-8", errors="replace")
-                
-                chunk_lines = chunk.split("\n")
-                if found_lines:
-                    chunk_lines[-1] += found_lines[0]
-                    found_lines = chunk_lines + found_lines[1:]
-                else:
-                    found_lines = chunk_lines
-            
-            return "\n".join(found_lines[-lines:])
+                chunk = f.read(read_size)
+                chunks.append(chunk)
+                newline_count += chunk.count(b"\n")
+        
+        data = b"".join(reversed(chunks))
+        if ends_with_newline:
+            data = data[:-1]
+            if data.endswith(b"\r"):
+                data = data[:-1]
+        if position > 0:
+            first_nl = data.find(b"\n")
+            if first_nl != -1:
+                data = data[first_nl + 1:]
+        
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        return "\n".join(text.split("\n")[-lines:])
     
     def grep_session(
         self,
@@ -237,7 +266,7 @@ class TerminalLogger:
         """
         log_path = self._get_log_path(run_id, agent_id)
         
-        if not log_path.exists():
+        if not log_path.exists() or max_matches <= 0:
             return []
         
         try:
@@ -246,8 +275,8 @@ class TerminalLogger:
             regex = re.compile(re.escape(pattern), re.IGNORECASE)
         
         matches = []
-        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-            all_lines = f.readlines()
+        with open(log_path, "r", encoding="utf-8", errors="replace", newline="\n") as f:
+            all_lines = [_strip_line_ending(line) for line in f]
         
         for i, line in enumerate(all_lines):
             if regex.search(line):
@@ -256,9 +285,9 @@ class TerminalLogger:
                 
                 match = GrepMatch(
                     line_number=i + 1,
-                    line_content=line.rstrip("\n"),
-                    context_before=[ln.rstrip("\n") for ln in all_lines[start:i]],
-                    context_after=[ln.rstrip("\n") for ln in all_lines[i+1:end]],
+                    line_content=line,
+                    context_before=all_lines[start:i],
+                    context_after=all_lines[i + 1:end],
                 )
                 matches.append(match)
                 
@@ -319,7 +348,9 @@ class TerminalLogger:
                 elif in_output:
                     current_output_lines.append(line.rstrip("\n"))
         
-        if last_n:
+        if last_n is not None:
+            if last_n <= 0:
+                return []
             return commands[-last_n:]
         return commands
     
