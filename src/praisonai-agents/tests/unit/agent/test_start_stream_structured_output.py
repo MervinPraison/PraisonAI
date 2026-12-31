@@ -69,3 +69,23 @@ def test_plain_stream_does_not_warn(agent):
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         assert "".join(agent.start("Where?", stream=True))
+
+
+@pytest.mark.parametrize("schema", [
+    {"output_pydantic": Out},
+    {"output_json": {"type": "object", "properties": {"city": {"type": "string"}}}},
+])
+def test_iter_stream_sends_the_schema(agent, monkeypatch, schema):
+    requests = []
+    create = agent._openai_client.sync_client.chat.completions.create
+
+    def record(**params):
+        requests.append(params)
+        return create(**params)
+
+    monkeypatch.setattr(agent._openai_client.sync_client.chat.completions, "create", record)
+    assert "".join(agent.iter_stream("Where?", **schema)) == '{"city": "Paris"}'
+    assert [r["response_format"]["type"] for r in requests] == ["json_schema"]
+    requests.clear()
+    assert "".join(agent.iter_stream("Where?"))
+    assert all("response_format" not in r for r in requests)

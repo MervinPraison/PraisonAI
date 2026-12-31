@@ -8490,9 +8490,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # For OpenAI-style models, implement proper streaming without display
                 # Build messages using the helper method
                 model_prompt = self._apply_prompt_templates(actual_prompt)
+                schema_model = kwargs.get('output_pydantic') or kwargs.get('output_json')
+                response_format = None  # as in chat()
+                if schema_model and self._supports_native_structured_output():
+                    response_format = self._build_response_format(schema_model)
                 messages, original_prompt = self._build_messages(model_prompt, kwargs.get('temperature', 1.0),
                                                                kwargs.get('output_json'), kwargs.get('output_pydantic'),
                                                                tools=tool_param,
+                                                               use_native_format=bool(response_format),
                                                                restore_durable=False,
                                                                memory_prefetch_context=memory_prefetch_context)
                 messages = _restore_stream_history(messages)
@@ -8600,6 +8605,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         "extra_body", {})[_key] = _value
                         except ImportError:
                             pass
+                    if response_format:
+                        completion_args["response_format"] = response_format
                     if formatted_tools:
                         completion_args["tools"] = formatted_tools
                     if _tool_choice or getattr(self, 'tool_choice', None):

@@ -259,6 +259,19 @@ def _text_without_tool_calls(text: str) -> str:
     return "".join([*kept, text[position:]]).strip()
 
 
+def _possible_call_at(text: str) -> int:
+    """Where a tool call written as text may start in ``text``, also one cut off at its end; else its length."""
+    low, found = text.lower(), len(text)
+    for marker in ("<tool_call>", "<function=", "[tool_call]", "[tool_request]", "<|python_tag|>", "action:"):
+        at = low.find(marker)
+        if at < 0:
+            shortest = 3 if marker == "action:" else 1  # many words end in "a" or "ac"
+            at = next((len(low) - n for n in range(len(marker) - 1, shortest - 1, -1)
+                       if low.endswith(marker[:n])), len(low))
+        found = min(found, at)
+    return found
+
+
 def _recover_json_tool_calls(response_text: str, tools: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
     """Salvage a tool call a local model emitted as text instead of natively.
 

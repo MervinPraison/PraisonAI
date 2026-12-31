@@ -1,0 +1,108 @@
+"""The reply after a tool call is streamed, with the schema of the turn."""
+import json
+from types import SimpleNamespace
+
+import pytest
+from pydantic import BaseModel
+
+from praisonaiagents.llm.llm import LLM
+
+
+class Out(BaseModel):
+    answer: str
+
+
+def lookup(n: int = 0) -> str:
+    """Look something up."""
+    return f"fact {n}"
+
+
+def _chunk(content=None, call=None, finish=None):
+    calls = None
+    if call is not None:
+        function = SimpleNamespace(name="lookup", arguments=json.dumps({"n": call}))
+        calls = [SimpleNamespace(index=0, id=f"c{call}", type="function", function=function)]
+    delta = SimpleNamespace(content=content, tool_calls=calls)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish)], usage=None)
+
+
+def _run(monkeypatch, *replies, **kwargs):
+    """Answer each request with the next reply; return the pieces, the requests and the tool runs."""
+    replies, requests, ran = list(replies), [], []
+
+    def completion(**params):
+        requests.append(params)
+        reply = replies.pop(0)
+        return reply(params) if callable(reply) else iter(reply)
+
+    def execute(name, arguments, tool_call_id=None):
+        ran.append(arguments)
+        return lookup(**arguments)
+
+    monkeypatch.setattr("litellm.completion", completion)
+    monkeypatch.setattr("praisonaiagents.llm.llm.check_model_request", lambda *a: None)
+    llm = LLM(model="openai/gpt-4o-mini", api_key="test", max_retries=0)
+    pieces, error = [], None
+    try:
+        for piece in llm.get_response_stream("go", tools=[lookup], execute_tool_fn=execute, **kwargs):
+            pieces.append(piece)
+    except Exception as exc:  # noqa: BLE001 - returned to the test
+        error = exc
+    return pieces, requests, ran, error
+
+
+CALL_1, CALL_2 = [_chunk(call=1)], [_chunk("Let me check. "), _chunk(call=2)]
+ANSWER = [_chunk("It "), _chunk("is "), _chunk("done.", finish="stop")]
+
+
+def test_every_round_is_streamed_with_the_schema(monkeypatch):
+    pieces, requests, ran, error = _run(monkeypatch, CALL_1, CALL_2, ANSWER, output_pydantic=Out)
+    assert error is None
+    assert pieces == ["Let me check. ", "It ", "is ", "done."]
+    assert ran == [{"n": 1}, {"n": 2}]
+    assert [r["stream"] for r in requests] == [True, True, True]
+    assert all(r["response_format"]["json_schema"]["name"] == "Out" for r in requests)
+    assert [m["role"] for m in requests[2]["messages"][-4:]] == ["assistant", "tool", "assistant", "tool"]
+    assert requests[2]["messages"][-2]["content"] == "Let me check. "
+
+
+def _unreadable(*before):
+    def reply(params):
+        assert params["stream"]
+        yield from before
+        raise ValueError("Expecting property name enclosed in double quotes")
+    return reply
+
+
+def _whole(params):
+    assert not params["stream"]
+    message = SimpleNamespace(content="whole answer", tool_calls=None)
+    return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
+
+
+def test_an_unreadable_follow_up_is_asked_for_once_more(monkeypatch):
+    pieces, requests, ran, error = _run(monkeypatch, CALL_1, _unreadable(), _whole)
+    assert error is None
+    assert pieces == ["whole answer"]
+    assert ran == [{"n": 1}]
+
+
+@pytest.mark.parametrize("reply", [
+    _unreadable(_chunk("It ")),                                                  # text was already sent
+    lambda params: (_ for _ in ()).throw(ConnectionError("connection reset")),   # not a reading problem
+])
+def test_a_broken_follow_up_does_not_start_again(monkeypatch, reply):
+    pieces, requests, ran, error = _run(monkeypatch, CALL_1, reply)
+    assert error is not None
+    assert len(requests) == 2
+    assert ran == [{"n": 1}]
+
+
+def test_a_call_written_as_text_is_not_shown(monkeypatch):
+    """Text that may start a call waits; text that turns out to be none is sent."""
+    written = [_chunk("Next. <too"), _chunk('l_call>{"name": "lookup", "arguments": {"n": 2}}</tool'),
+               _chunk("_call> Wait."), _chunk(finish="stop")]
+    answer = [_chunk("a <b"), _chunk(">bold</b> word"), _chunk(finish="stop")]
+    pieces, requests, ran, error = _run(monkeypatch, CALL_1, written, answer)
+    assert error is None and ran == [{"n": 1}, {"n": 2}]
+    assert pieces == ["Next. ", " Wait.", "a <b", ">bold</b> word"]

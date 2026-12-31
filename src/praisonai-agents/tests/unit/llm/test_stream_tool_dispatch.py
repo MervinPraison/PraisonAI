@@ -14,9 +14,9 @@ def test_streaming_tool_call_is_executed_before_follow_up(monkeypatch):
     llm._format_tools_for_litellm = lambda tools: [{"type": "function"}]
     llm._supports_streaming_tools = lambda: True
     llm._build_completion_params = lambda **kwargs: kwargs
-    llm._process_stream_delta = lambda *args, **kwargs: (
-        "",
-        [{"id": "call-1", "function": {"name": "lookup", "arguments": "{}"}}],
+    llm._process_stream_delta = lambda delta, *args, **kwargs: (
+        delta.content or "",
+        [] if delta.content else [{"id": "call-1", "function": {"name": "lookup", "arguments": "{}"}}],
     )
     llm._is_ollama_provider = lambda: False
     llm._serialize_tool_calls = lambda calls: calls
@@ -32,11 +32,10 @@ def test_streaming_tool_call_is_executed_before_follow_up(monkeypatch):
 
     def completion(**kwargs):
         completion_calls.append(kwargs)
-        if kwargs["stream"]:
-            delta = SimpleNamespace(content=None, tool_calls=[object()])
-            return iter([SimpleNamespace(choices=[SimpleNamespace(delta=delta)])])
-        message = SimpleNamespace(content="final answer")
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+        delta = SimpleNamespace(content=None, tool_calls=[object()])
+        if len(completion_calls) == 2:
+            delta = SimpleNamespace(content="final answer", tool_calls=None)
+        return iter([SimpleNamespace(choices=[SimpleNamespace(delta=delta)])])
 
     llm._completion_with_retry = completion
 
@@ -72,7 +71,7 @@ def test_streaming_tool_call_is_executed_before_follow_up(monkeypatch):
     )
 
     assert chunks == ["final answer"]
-    assert [call["stream"] for call in completion_calls] == [True, False]
+    assert [call["stream"] for call in completion_calls] == [True, True]
     assert completion_calls[1]["messages"][-1] == {
         "role": "tool",
         "content": "ok",
@@ -90,9 +89,9 @@ def test_streaming_ollama_resolves_same_turn_tool_result_references(monkeypatch)
     llm._format_tools_for_litellm = lambda tools: [{"type": "function"}]
     llm._supports_streaming_tools = lambda: True
     llm._build_completion_params = lambda **kwargs: kwargs
-    llm._process_stream_delta = lambda *args, **kwargs: (
-        "",
-        [
+    llm._process_stream_delta = lambda delta, *args, **kwargs: (
+        delta.content or "",
+        [] if delta.content else [
             {"id": "call-1", "function": {"name": "first", "arguments": "{}"}},
             {
                 "id": "call-2",
@@ -115,12 +114,10 @@ def test_streaming_ollama_resolves_same_turn_tool_result_references(monkeypatch)
 
     def completion(**kwargs):
         completion_calls.append(kwargs)
-        if kwargs["stream"]:
-            delta = SimpleNamespace(content=None, tool_calls=[object(), object()])
-            return iter([SimpleNamespace(choices=[SimpleNamespace(delta=delta)])])
-        return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="final answer"))]
-        )
+        delta = SimpleNamespace(content=None, tool_calls=[object(), object()])
+        if len(completion_calls) == 2:
+            delta = SimpleNamespace(content="final answer", tool_calls=None)
+        return iter([SimpleNamespace(choices=[SimpleNamespace(delta=delta)])])
 
     llm._completion_with_retry = completion
     seen_batches = []

@@ -5999,6 +5999,66 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """The prompt a streamed turn sends; called once, when the stream is first read. A subclass may add to it."""
         return prompt
 
+    def _stream_reply(self, stream, formatted_tools, on_text, on_finish, verbose=False, hide_calls=None):
+        """Yield the text of one streamed reply as it arrives; return ``(text, tool_calls)``.
+
+        ``on_text()`` is called before each piece of text goes out: after it, a failure must not
+        lead to a second request. ``on_finish(chunk)`` gets each chunk that carries a finish reason.
+        ``hide_calls(text)`` tells where a tool call written as text may start: the rest waits for
+        the end, and the call itself is not yielded.
+        """
+        response_text, tool_calls, consecutive_errors, max_errors = "", [], 0, 3
+        waiting = ""
+        try:
+            for chunk in stream:
+                try:
+                    if chunk and chunk.choices and getattr(chunk.choices[0], "finish_reason", None):
+                        on_finish(chunk)
+                    if chunk and chunk.choices and chunk.choices[0].delta:
+                        delta = chunk.choices[0].delta
+                        response_text, tool_calls = self._process_stream_delta(
+                            delta, response_text, tool_calls, formatted_tools)
+                        if delta.content:
+                            waiting += delta.content
+                            ready = len(waiting) if hide_calls is None else hide_calls(waiting)
+                            if ready:
+                                on_text()
+                                text, waiting = waiting[:ready], waiting[ready:]
+                                yield text
+                    consecutive_errors = 0
+                except Exception as chunk_error:
+                    consecutive_errors += 1
+                    if verbose:
+                        logger.warning(f"Chunk processing error ({consecutive_errors}/{max_errors}): {chunk_error}")
+                    if not self._is_streaming_error_recoverable(chunk_error):
+                        logger.error(f"Non-recoverable streaming error: {chunk_error}")
+                        raise
+                    # Skip a malformed chunk, but not a whole stream of them.
+                    if consecutive_errors >= max_errors:
+                        logger.warning(f"Too many consecutive streaming errors ({consecutive_errors}), falling back to non-streaming mode")
+                        raise Exception(f"Streaming failed with {consecutive_errors} consecutive errors") from chunk_error
+        except _AgentRequestCancelled:
+            raise
+        except Exception as iterator_error:
+            # LiteLLM can fail to parse a chunk while the stream is being read.
+            if self._is_streaming_error_recoverable(iterator_error):
+                if verbose:
+                    logger.warning(f"Stream iterator error detected (recoverable): {iterator_error}")
+                raise Exception("Stream iteration failed with recoverable error, falling back to non-streaming") from iterator_error
+            logger.error(f"Non-recoverable stream iterator error: {iterator_error}")
+            raise
+        finally:
+            self._close_sync_stream(stream)
+        if waiting:
+            if not tool_calls and self._recover_text_tool_calls(response_text, formatted_tools):
+                from .adapters import _text_without_tool_calls
+                sent, kept = response_text[:-len(waiting)], _text_without_tool_calls(response_text)
+                waiting = kept[len(sent):] if kept.startswith(sent) else ""
+            if waiting:
+                on_text()
+                yield waiting
+        return response_text, tool_calls
+
     @_obey_passed_token
     def get_response_stream(
         self,
@@ -6097,6 +6157,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         output_continuation = kwargs.pop("output_continuation", True)
         self._last_stop_reason = "completed"  # not the previous turn's
         from ._continuation import OutputContinuation, continue_cut_stream, is_cut, is_structured
+        from .error_classifier import is_replay_unsafe_chain
         _continuation = OutputContinuation(
             False if output_json or output_pydantic or is_structured(getattr(self, "response_format", None))
             else output_continuation)
@@ -6154,11 +6215,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     stream_committed = True
 
                 try:
-                    tool_calls = []
-                    response_text = ""
                     ollama_tool_result_mapping: Dict[str, Any] = {}
-                    consecutive_errors = 0
-                    max_consecutive_errors = 3  # Fallback to non-streaming after 3 consecutive errors
 
                     # Responses API models stream over the Responses API, as
                     # get_response() does (F-05). Tool turns keep the Chat
@@ -6204,13 +6261,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     'llm_content', content=_responses_text.strip(), agent_name=agent_name)
                             return
                     
-                    def _open_stream(stream_messages):
+                    def _open_stream(stream_messages, stream=True):
                         return self._completion_with_retry(
                             **self._build_completion_params(
                                 messages=stream_messages,
                                 tools=formatted_tools,
                                 temperature=temperature,
-                                stream=True,
+                                stream=stream,
                                 output_json=output_json,
                                 output_pydantic=output_pydantic,
                                 **kwargs
@@ -6229,76 +6286,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _finish_chunk = None  # each part reports its own end
                         return next_part
 
+                    def _note_finish(chunk):
+                        nonlocal _finish_chunk
+                        _finish_chunk = chunk
+
                     _finish_chunk = None
                     stream_iterator = continue_cut_stream(
                         _open_stream(messages), messages, _continuation, _continue_stream, self._close_sync_stream)
 
-                    # Wrap the iteration with additional error handling for LiteLLM JSON parsing errors
-                    try:
-                        for chunk in stream_iterator:
-                            try:
-                                if chunk and chunk.choices and getattr(chunk.choices[0], "finish_reason", None):
-                                    _finish_chunk = chunk
-                                if chunk and chunk.choices and chunk.choices[0].delta:
-                                    delta = chunk.choices[0].delta
-                                    
-                                    # Process both content and tool calls using existing helper
-                                    response_text, tool_calls = self._process_stream_delta(
-                                        delta, response_text, tool_calls, formatted_tools
-                                    )
-                                    
-                                    # Yield content chunks in real-time as they arrive
-                                    if delta.content:
-                                        _commit_stream()
-                                        yield delta.content
-                                
-                                # Reset consecutive error counter only after successful chunk processing
-                                consecutive_errors = 0
-                                        
-                            except Exception as chunk_error:
-                                consecutive_errors += 1
-                                
-                                # Log the specific error for debugging
-                                if verbose:
-                                    logger.warning(f"Chunk processing error ({consecutive_errors}/{max_consecutive_errors}): {chunk_error}")
-                                
-                                # Check if this error is recoverable using our helper method
-                                if self._is_streaming_error_recoverable(chunk_error):
-                                    if verbose:
-                                        logger.warning("Recoverable streaming error detected, skipping malformed chunk and continuing")
-                                    
-                                    # Skip this malformed chunk and continue if we haven't hit the limit
-                                    if consecutive_errors < max_consecutive_errors:
-                                        continue
-                                    else:
-                                        # Too many recoverable errors, fallback to non-streaming
-                                        logger.warning(f"Too many consecutive streaming errors ({consecutive_errors}), falling back to non-streaming mode")
-                                        raise Exception(f"Streaming failed with {consecutive_errors} consecutive errors") from chunk_error
-                                else:
-                                    # For non-recoverable errors, re-raise immediately
-                                    logger.error(f"Non-recoverable streaming error: {chunk_error}")
-                                    raise chunk_error
-                    
-                    except _AgentRequestCancelled:
-                        raise
-                    except Exception as iterator_error:
-                        # Handle errors that occur during stream iteration itself (e.g., JSON parsing in LiteLLM)
-                        error_msg = str(iterator_error).lower()
-                        
-                        # Check if this is a recoverable streaming error (including JSON parsing errors)
-                        if self._is_streaming_error_recoverable(iterator_error):
-                            if verbose:
-                                logger.warning(f"Stream iterator error detected (recoverable): {iterator_error}")
-                                logger.warning("Falling back to non-streaming mode due to stream iteration failure")
-                            
-                            # Force fallback to non-streaming for iterator-level errors
-                            raise Exception("Stream iteration failed with recoverable error, falling back to non-streaming") from iterator_error
-                        else:
-                            # For non-recoverable errors, re-raise immediately
-                            logger.error(f"Non-recoverable stream iterator error: {iterator_error}")
-                            raise iterator_error
-                    finally:
-                        self._close_sync_stream(stream_iterator)
+                    response_text, tool_calls = yield from self._stream_reply(
+                        stream_iterator, formatted_tools, _commit_stream, _note_finish, verbose)
                     if not tool_calls:  # a tool round is not the end of the turn
                         self._record_stream_finish(_finish_chunk)
 
@@ -6506,9 +6503,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # dropped, nothing was executed, and nothing was yielded.
                         # Loop the follow-up, executing any further tool calls,
                         # until the model returns plain content -- matching the
-                        # sync/async non-streaming loops. The follow-up stays
-                        # non-streaming so the assembled tool_calls are read
-                        # directly off the completed message.
+                        # sync/async non-streaming loops. Each follow-up is
+                        # streamed like the first request, with the same schema.
+                        from .adapters import _possible_call_at, _text_without_tool_calls
+                        json_answer = output_json or output_pydantic
+
+                        def _hide_calls(text):
+                            # A reply that is JSON as a whole can be a call too, unless JSON was asked for.
+                            if not json_answer and not follow_sent and text.lstrip()[:1] in ("{", "["):
+                                return 0
+                            return _possible_call_at(text)
+
                         try:
                             follow_up_iterations = 0
                             # The guardrail must bound the *total* tools executed
@@ -6534,54 +6539,59 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
                                 self._notify_llm_start(agent_name)
 
-                                follow_up_response = self._completion_with_retry(
-                                    **self._build_completion_params(
-                                        messages=messages,
-                                        tools=formatted_tools,
-                                        temperature=temperature,
-                                        stream=False,
-                                        **kwargs
-                                    )
-                                )
-
-                                if not (follow_up_response and follow_up_response.choices):
-                                    raise LLMResponseError("The model server returned no choices.")
-                                follow_message = follow_up_response.choices[0].message
-                                follow_content = getattr(follow_message, "content", None)
-                                follow_tool_calls = getattr(follow_message, "tool_calls", None)
-                                follow_prose = follow_content
+                                _finish_chunk, follow_message, follow_sent = None, None, []
+                                try:
+                                    follow_content, follow_tool_calls = yield from self._stream_reply(
+                                        continue_cut_stream(
+                                            _open_stream(messages), messages, _continuation, _continue_stream,
+                                            self._close_sync_stream),
+                                        formatted_tools, lambda: follow_sent.append(True), _note_finish, verbose,
+                                        hide_calls=_hide_calls)
+                                except (BudgetExceededError, _AgentRequestCancelled):
+                                    raise
+                                except Exception as stream_error:
+                                    # A reply lost before any of its text went out is asked for once
+                                    # more, without streaming. A failed request has had its retries.
+                                    if (follow_sent or is_hook_failure(stream_error)
+                                            or getattr(stream_error, "_praisonai_request_failed", None)
+                                            or is_replay_unsafe_chain(stream_error)):
+                                        raise
+                                    logger.warning(
+                                        "Reading the streamed follow-up failed, asking again without streaming: %s",
+                                        stream_error)
+                                    follow_up_response = _open_stream(messages, stream=False)
+                                    if not (follow_up_response and follow_up_response.choices):
+                                        raise LLMResponseError("The model server returned no choices.") from stream_error
+                                    follow_message = follow_up_response.choices[0].message
+                                    follow_content = getattr(follow_message, "content", None)
+                                    follow_tool_calls = getattr(follow_message, "tool_calls", None)
+                                    _finish_chunk = follow_up_response
+                                    if follow_content:
+                                        prose = follow_content
+                                        if not follow_tool_calls and self._recover_text_tool_calls(
+                                                follow_content, formatted_tools):
+                                            prose = _text_without_tool_calls(follow_content)
+                                        if prose:
+                                            yield prose
                                 if execute_tool_fn and not follow_tool_calls:
                                     follow_tool_calls = self._recover_text_tool_calls(follow_content, formatted_tools)
-                                    if follow_tool_calls:
-                                        from .adapters import _text_without_tool_calls
-                                        follow_prose = _text_without_tool_calls(follow_content)
 
-                                # Terminal turn: no further tool calls. Yield the
-                                # final answer and stop.
+                                # Terminal turn: no further tool calls. Its text
+                                # went out while it arrived.
                                 if not (follow_tool_calls and execute_tool_fn):
-                                    if follow_content:
-                                        yield follow_content
-                                    if _continuation.take(messages, follow_content, is_cut(follow_up_response)):
-                                        continue
-                                    self._record_finish_reason(follow_up_response)
+                                    self._record_stream_finish(_finish_chunk)
                                     break
 
                                 if total_tool_calls_executed >= max_tool_calls_per_turn:
                                     logger.warning(
                                         f"Tool call limit reached ({max_tool_calls_per_turn}). "
                                         "Stopping to prevent infinite loop.")
-                                    if follow_prose:
-                                        yield follow_prose
                                     yield _answer_at_cap([result.result for result in tool_results])
                                     break
+                                reasoning = _reasoning_key(self.model, follow_message, follow_tool_calls)
                                 follow_tool_calls, _ = split_at_tool_limit(
                                     follow_tool_calls, max_tool_calls_per_turn, total_tool_calls_executed)
                                 total_tool_calls_executed += len(follow_tool_calls)
-
-                                # Any prose emitted alongside the calls is part
-                                # of the answer.
-                                if follow_prose:
-                                    yield follow_prose
 
                                 # Record the assistant turn, then execute the new
                                 # tool calls with the same executor path as the
@@ -6594,7 +6604,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         "role": "assistant",
                                         "content": follow_content or "",
                                         "tool_calls": self._serialize_tool_calls(follow_tool_calls),
-                                        **_reasoning_key(self.model, follow_message),
+                                        **reasoning,
                                     })
 
                                 follow_batch = []
@@ -6733,7 +6743,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # The caller received text, a local tool may have run, a hook failed, or
                         # the turn was cancelled.
                         raise
-                    from .error_classifier import is_replay_unsafe_chain, stream_request_is_final
+                    from .error_classifier import stream_request_is_final
                     if stream_request_is_final(
                             e, other_endpoint=not formatted_tools and self._should_use_responses_api(kwargs)):
                         raise

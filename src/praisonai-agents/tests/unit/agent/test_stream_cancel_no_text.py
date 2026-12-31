@@ -232,8 +232,7 @@ def test_stream_started_by_a_tool_on_the_agents_llm_obeys_both_tokens(
             return iter([chunk(tool_calls=[call])])
         if len(calls) == 2:
             return silent() if blocked_in == "read" else list(silent())
-        message = SimpleNamespace(content="answer", tool_calls=None)
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+        return iter([chunk(content="answer")])
 
     monkeypatch.setattr("litellm.completion", completion)
     monkeypatch.setattr(
