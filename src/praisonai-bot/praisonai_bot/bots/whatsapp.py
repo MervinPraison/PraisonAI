@@ -313,7 +313,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
         # ChatCommandMixin setup
         self._command_handlers: Dict[str, Callable] = {}
-        self._command_info = {}
+        self._command_info: Dict[str, Dict[str, Any]] = {}
 
         # Register built-in commands
         self._register_builtins("_session_mgr", with_route=True)
