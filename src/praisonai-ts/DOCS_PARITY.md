@@ -19,7 +19,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 |----------|----------|------|-------|
 | ✅ AGUI | 2 | 1 | 189 |
 | ✅ AI SDK | 39 | 8 | 1148 |
-| ✅ Agent | 132 | 7 | 3704 |
+| ✅ Agent | 132 | 7 | 3706 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
 | ✅ Approval | 20 | 1 | 617 |
@@ -68,7 +68,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Planning | 11 | 2 | 278 |
 | ✅ Plugins | 9 | 2 | 579 |
 | ✅ Prompts | 4 | 2 | 261 |
-| ✅ Providers | 26 | 116 | 9840 |
+| ✅ Providers | 26 | 116 | 9860 |
 | ✅ PubSub | 1 | 1 | 186 |
 | ✅ Query | 7 | 2 | 383 |
 | ✅ RAG | 19 | 2 | 364 |
@@ -82,7 +82,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Sessions | 22 | 2 | 334 |
 | ✅ Skills | 10 | 2 | 332 |
 | ✅ Streaming | 2 | 4 | 775 |
-| ✅ Tasks | 11 | 2 | 632 |
+| ✅ Tasks | 11 | 2 | 748 |
 | ✅ Teams | 11 | 1 | 205 |
 | ✅ Telemetry | 7 | 2 | 322 |
 | ✅ Templates | 1 | 2 | 279 |
