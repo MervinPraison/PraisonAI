@@ -6094,7 +6094,7 @@ Your Role: {self.role}
             sources = "\n\nSources:\n"
             for citation in context.citations:
                 sources += f"  [{citation.id}] {citation.source}\n"
-            response = response + sources
+            response = response.rstrip() + sources  # one blank line before "Sources:"
         
         return response
     

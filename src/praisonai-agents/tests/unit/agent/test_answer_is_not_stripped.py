@@ -13,7 +13,9 @@ ANSWER = "  - one\n  - two\n"
 
 
 @pytest.fixture(autouse=True)
-def local_server_only(monkeypatch):
+def local_server_only(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)  # no rules or memory of this machine
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
     monkeypatch.setenv("OPENAI_API_KEY", "test")
 

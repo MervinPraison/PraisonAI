@@ -202,6 +202,7 @@ def test_a_refused_answer_stops_with_an_error(server, route, run_async):
 @pytest.mark.parametrize("run_async", [False, True], ids=["chat", "achat"])
 def test_a_budget_that_is_used_up_stops_with_an_error(server, run_async):
     agent = make(server, "native")
+    agent._last_stop_reason = "timeout"  # that of an earlier turn
     agent._max_budget = 1e-05  # after the warm-up turn of make()
     server.mode = "ok"
     with pytest.raises(BudgetExceededError):

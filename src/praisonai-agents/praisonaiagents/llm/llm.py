@@ -3657,14 +3657,14 @@ Respond with ONLY a valid JSON tool call in this format:
             resp = self._completion_with_retry(**final_params)
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
-                return summary.strip()
+                return summary
         except (BudgetExceededError, _AgentRequestCancelled):
             raise
         except Exception as e:
             logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
 
         if response_text and response_text.strip():
-            return response_text.strip()
+            return response_text
         return self.STEP_LIMIT_FALLBACK_MESSAGE
 
     async def _finalise_on_limit_async(self, messages: List[Dict], response_text: str,
@@ -3694,14 +3694,14 @@ Respond with ONLY a valid JSON tool call in this format:
             resp = await self._acompletion_with_retry(**final_params)
             summary = resp["choices"][0]["message"].get("content")
             if summary and summary.strip():
-                return summary.strip()
+                return summary
         except (BudgetExceededError, _AgentRequestCancelled):
             raise
         except Exception as e:
             logger.warning(f"Step-limit finalisation call failed, using fallback: {e}")
 
         if response_text and response_text.strip():
-            return response_text.strip()
+            return response_text
         return self.STEP_LIMIT_FALLBACK_MESSAGE
 
     def _needs_system_message_skip(self) -> bool:
@@ -7637,7 +7637,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     break
 
             # Preserve tool-loop finalization for structured output and reflection.
-            response_text = final_response_text or (_unless_blank(response_text))
+            response_text = _unless_blank(final_response_text) or _unless_blank(response_text)
 
             # Handle output formatting
             if output_json or output_pydantic:
