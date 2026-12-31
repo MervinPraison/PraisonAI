@@ -4,7 +4,8 @@ Moderations Capabilities Module
 Provides content moderation functionality via LiteLLM.
 """
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Optional, Union, List, Any, Dict
 
 from ._request import call_kwargs
@@ -20,33 +21,55 @@ class ModerationResult:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+def _get(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _to_mapping(raw: Any) -> Dict[str, Any]:
+    """Convert a moderation categories or category_scores payload into a plain dict."""
+    if raw is None or isinstance(raw, (bool, int, float, str, bytes, list, tuple, set)):
+        return {}
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    for method_name in ("model_dump", "dict", "to_dict"):
+        dumper = getattr(raw, method_name, None)
+        if callable(dumper):
+            try:
+                dumped = dumper(by_alias=True)
+            except TypeError:
+                try:
+                    dumped = dumper()
+                except TypeError:
+                    continue
+            if isinstance(dumped, Mapping):
+                return dict(dumped)
+    if is_dataclass(raw) and not isinstance(raw, type):
+        return {f.name: getattr(raw, f.name) for f in fields(raw)}
+    return {
+        name: value
+        for name in dir(raw)
+        if not name.startswith("_")
+        and not callable(value := getattr(raw, name, None))
+    }
+
+
 def _to_results(
     response: Any, model: str, metadata: Optional[Dict[str, Any]]
 ) -> List[ModerationResult]:
     results = []
-    if hasattr(response, 'results'):
-        for item in response.results:
-            categories = {}
-            category_scores = {}
-            
-            if hasattr(item, 'categories'):
-                for cat_name in dir(item.categories):
-                    if not cat_name.startswith('_'):
-                        categories[cat_name] = getattr(item.categories, cat_name, False)
-            
-            if hasattr(item, 'category_scores'):
-                for cat_name in dir(item.category_scores):
-                    if not cat_name.startswith('_'):
-                        category_scores[cat_name] = getattr(item.category_scores, cat_name, 0.0)
-            
-            results.append(ModerationResult(
-                flagged=getattr(item, 'flagged', False),
-                categories=categories,
-                category_scores=category_scores,
-                model=model,
-                metadata=metadata or {},
-            ))
-    
+    raw_results = _get(response, 'results')
+    if not raw_results:
+        return results
+    for item in raw_results:
+        results.append(ModerationResult(
+            flagged=bool(_get(item, 'flagged', False)),
+            categories=_to_mapping(_get(item, 'categories')),
+            category_scores=_to_mapping(_get(item, 'category_scores')),
+            model=model,
+            metadata=metadata or {},
+        ))
     return results
 
 
