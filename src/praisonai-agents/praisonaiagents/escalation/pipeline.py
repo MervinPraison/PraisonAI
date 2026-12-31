@@ -402,7 +402,7 @@ class EscalationPipeline:
 
 Respond with numbered steps, then execute them."""
             
-            response = await self._run_chat(plan_prompt, tools=self.tools or None)
+            response = await self._run_chat(plan_prompt, tools=self.tools if self._tools_given else None)
             
             self._current_context.add_step(
                 action="planned_response",
@@ -450,7 +450,7 @@ Respond with numbered steps, then execute them."""
 
 Use all available tools as needed. Verify your work before completing."""
             
-            response = await self._run_chat(autonomous_prompt, tools=self.tools or None)
+            response = await self._run_chat(autonomous_prompt, tools=self.tools if self._tools_given else None)
             
             self._current_context.add_step(
                 action="autonomous_response",

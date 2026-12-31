@@ -66,9 +66,10 @@ def test_a_cut_turn_ends_the_run():
     assert (result.success, result.errors, len(agent.seen)) == (False, ["cancelled"], 1)
 
 
-def test_an_emptied_tool_list_does_not_offer_the_agents_tools():
+@pytest.mark.parametrize("stage", list(EscalationStage))
+def test_an_emptied_tool_list_does_not_offer_the_agents_tools(stage):
     agent = _Stub("done")
-    _run(agent, EscalationStage.HEURISTIC, tools=[])
+    _run(agent, stage, tools=[])
     assert agent.seen == [[]]
 
 
