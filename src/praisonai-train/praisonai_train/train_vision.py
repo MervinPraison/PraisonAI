@@ -728,16 +728,22 @@ class TrainVisionModel:
                     save_method=self.config.get("save_method", "merged_16bit"))
 
     def push_model_gguf(self):
+        from praisonai_train.train._export_preflight import normalize_quantization_method
+        quant = normalize_quantization_method(
+            self.config.get("quantization_method"), default="q4_k_m", resolve_alias=True)
         push_gguf(self.model, self.hf_tokenizer, self.config["hf_model_name"], self.config,
-                  quantization_method=self.config.get("quantization_method", "q4_k_m"))
+                  quantization_method=quant)
 
     def save_model_gguf(self):
         from praisonai_train._uv_env import gguf_export_environment
+        from praisonai_train.train._export_preflight import normalize_quantization_method
+        quant = normalize_quantization_method(
+            self.config.get("quantization_method"), default="q4_k_m", resolve_alias=True)
         with gguf_export_environment():
             self.model.save_pretrained_gguf(
                 self.config["hf_model_name"],
                 self.hf_tokenizer,
-                quantization_method="q4_k_m"
+                quantization_method=quant,
             )
 
     def prepare_modelfile_content(self):
@@ -747,12 +753,18 @@ class TrainVisionModel:
     def create_and_push_ollama_model(self):
         # Absolute import: launch.py runs this file as a script, where a
         # relative import has no parent package.
+        from praisonai_train.train._export_preflight import ollama_create_quantization
         from praisonai_train.train._ollama import create_and_push_ollama_model
         modelfile_content = self.prepare_modelfile_content()
+        quant = ollama_create_quantization(
+            self.config.get("quantization_method"),
+            modelfile_content=modelfile_content,
+        )
         create_and_push_ollama_model(
             self.config['ollama_model'],
-            self.config['model_parameters'],
+            self.config.get('model_parameters', 'latest'),
             modelfile_content,
+            quantization=quant,
             push=self._flag(self.config.get('ollama_push'), default=True),
         )
 

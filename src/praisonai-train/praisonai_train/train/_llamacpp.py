@@ -332,9 +332,45 @@ def build_convert_cmd(python: str, script: str, model_dir, outfile, outtype: str
             "--outtype", str(outtype)]
 
 
-def build_quantize_cmd(binary: str, src, dst, quant: str) -> List[str]:
+def normalize_direct_imatrix_file(imatrix_file) -> Optional[str]:
+    """Validate ``imatrix_file`` for direct llama.cpp quantization.
+
+    Unsloth accepts ``imatrix_file=True`` to auto-download an importance matrix
+    from the Hub, but ``llama-quantize --imatrix`` needs a real local file path.
+    Reject boolean ``True`` and other non-path values upfront before merging or
+    converting.
+    """
+    if imatrix_file is None or imatrix_file is False:
+        return None
+    if isinstance(imatrix_file, bool):
+        raise ValueError(
+            "imatrix_file=True is only supported by Unsloth's auto-download; "
+            "direct llama.cpp export requires a real imatrix file path, not boolean True. "
+            "Pass a local imatrix file path or use gguf_route: unsloth."
+        )
+    if not isinstance(imatrix_file, (str, os.PathLike)):
+        raise ValueError(
+            "Direct llama.cpp export requires imatrix_file to be a real file path "
+            f"(str or Path), not {type(imatrix_file).__name__} ({imatrix_file!r})."
+        )
+    path = os.fspath(imatrix_file).strip()
+    return path or None
+
+
+def build_quantize_cmd(
+    binary: str,
+    src,
+    dst,
+    quant: str,
+    imatrix_file: Optional[str] = None,
+) -> List[str]:
+    imatrix = normalize_direct_imatrix_file(imatrix_file)
+    cmd = [str(binary)]
+    if imatrix:
+        cmd += ["--imatrix", imatrix]
     # Requantizing a q8_0 file needs --allow-requantize; harmless from f16/bf16.
-    return [str(binary), "--allow-requantize", str(src), str(dst), str(quant).upper()]
+    cmd += ["--allow-requantize", str(src), str(dst), str(quant).upper()]
+    return cmd
 
 
 def _run_step(cmd: List[str], what: str, run) -> None:
@@ -353,6 +389,7 @@ def export_gguf_direct(
     python: Optional[str] = None,
     convert_script: Optional[str] = None,
     quantize_bin: Optional[str] = None,
+    imatrix_file: Optional[str] = None,
     run=subprocess.run,
 ) -> Path:
     """Convert a merged 16-bit HF folder to ``<out_dir>/<name>.<QUANT>.gguf``.
@@ -363,8 +400,10 @@ def export_gguf_direct(
     """
     import sys
 
-    quant = str(quant or "q8_0").lower()
-    from ._export_preflight import CONVERT_OUTTYPES
+    from ._export_preflight import CONVERT_OUTTYPES, normalize_quantization_method
+
+    quant = normalize_quantization_method(quant, default="q8_0", resolve_alias=True)
+    imatrix = normalize_direct_imatrix_file(imatrix_file)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     stem = name or Path(str(merged_dir)).name or "model"
@@ -378,7 +417,7 @@ def export_gguf_direct(
             _run_step(build_convert_cmd(py, script, merged_dir, staged_final, quant),
                       "convert_hf_to_gguf.py", run)
         else:
-            inter_type = str(intermediate or "q8_0").lower()
+            inter_type = str(intermediate or "q8_0").strip().lower()
             if inter_type not in CONVERT_OUTTYPES:
                 raise ValueError(f"gguf_intermediate '{intermediate}' must be one of "
                                  f"{', '.join(sorted(CONVERT_OUTTYPES))}.")
@@ -386,7 +425,8 @@ def export_gguf_direct(
             inter = staging / f"{stem}.{inter_type.upper()}.intermediate.gguf"
             _run_step(build_convert_cmd(py, script, merged_dir, inter, inter_type),
                       "convert_hf_to_gguf.py", run)
-            _run_step(build_quantize_cmd(quantizer, inter, staged_final, quant),
+            _run_step(build_quantize_cmd(quantizer, inter, staged_final, quant,
+                                         imatrix_file=imatrix),
                       "llama-quantize", run)
         staged_final.replace(final)
     return final

@@ -418,34 +418,16 @@ def resolve_response_markers(chat_template, model_name=""):
     return None
 
 
-# GGUF / Ollama quantization methods supported by Unsloth's exporter. Validated up
-# front so a typo (e.g. "q4km") fails fast with a clear message instead of after a
-# long training run when the export step finally rejects it.
-# Every quant unsloth's exporter accepts, not a hand-picked twelve.
-#
-# The old list rejected half of unsloth's own: q3_k_l, q4_k_s, q5_k_s,
-# f32 and the aliases were all legal upstream and refused here before
-# unsloth was ever asked. The IQ family was unreachable entirely, which
-# is how a 30B model fits on a laptop.
-#
-# A literal, not an import: this validates a config long before the ML
-# stack loads, and importing unsloth here would pull torch into
-# `praisonai-train llm --dry-run`. A test asserts the two agree.
-ALLOWED_QUANTS = frozenset({
-    "bf16", "f16", "f32", "fast_quantized", "not_quantized", "q2_k",
-    "q2_k_l", "q3_k_l", "q3_k_m", "q3_k_s", "q3_k_xs", "q4_0",
-    "q4_1", "q4_k", "q4_k_m", "q4_k_s", "q5_0", "q5_1",
-    "q5_k", "q5_k_m", "q5_k_s", "q6_k", "q8_0", "quantized",
-})
-
-# Importance-matrix quants. unsloth resolves the matrix itself,
-# downloading it from unsloth/<base>-GGUF when none is supplied.
-IMATRIX_QUANTS = frozenset({
-    "iq1_m", "iq1_s", "iq2_m", "iq2_s", "iq2_xs", "iq2_xxs",
-    "iq3_m", "iq3_s", "iq3_xxs", "iq4_nl", "iq4_xs",
-})
-
-VALID_QUANTIZATION_METHODS = ALLOWED_QUANTS | IMATRIX_QUANTS
+# Re-exported from _export_preflight so quantization validation, alias
+# resolution, and disk preflight share one source of truth.
+from .._export_preflight import (  # noqa: E402
+    ALLOWED_QUANTS,
+    IMATRIX_QUANTS,
+    OLLAMA_CREATE_QUANTS,
+    VALID_QUANTIZATION_METHODS,
+    normalize_quantization_method,
+    ollama_create_quantization,
+)
 
 
 def _lazy_import_training_deps():
@@ -854,19 +836,10 @@ class TrainModel:
         obj.config = dict(config or {})
         if "model" in obj.config and "model_name" not in obj.config:
             obj.config["model_name"] = obj.config["model"]
-        # Validate quantization up front here too — for_export skips the full
-        # training validate_config, so an invalid --quant would otherwise only
-        # fail deep inside Unsloth / `ollama create`.
-        q = obj.config.get("quantization_method")
-        # Configs written against older templates carry the single-element
-        # list form. Accepting it costs one line and avoids failing a run for a
-        # shape the project itself shipped. Normalize back into config so the
-        # GGUF exporter (which re-reads self.config) receives the method string,
-        # not the list.
-        if isinstance(q, (list, tuple)) and len(q) == 1:
-            q = q[0]
-            obj.config["quantization_method"] = q
-        obj._check_quantization(q)
+        # Validate and normalize quantization up front here too — for_export skips
+        # the full training validate_config, so an invalid --quant would otherwise
+        # only fail deep inside Unsloth / `ollama create`.
+        obj._check_quantization(obj.config.get("quantization_method"))
         obj.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         obj.model = None
         obj.hf_tokenizer = None
@@ -991,16 +964,26 @@ class TrainModel:
             raise ValueError(problem)
 
     def _check_quantization(self, q):
-        """quantization_method for this config: a LoRA GGUF type with
-        gguf_lora: true, else a merged-model GGUF type."""
+        """Normalize and validate quantization_method for this config: a LoRA
+        GGUF type with gguf_lora: true, else a merged-model GGUF type."""
         if self._flag(self.config.get("gguf_lora")):
             from .. import _export_preflight as pre
-            pre.lora_gguf_outtype(q, self.config.get("gguf_route"))
-        elif q is not None and str(q).lower() not in VALID_QUANTIZATION_METHODS:
-            raise ValueError(
-                f"quantization_method '{q}' is not valid. Choose one of: "
-                f"{', '.join(sorted(VALID_QUANTIZATION_METHODS))}."
-            )
+            norm = pre.lora_gguf_outtype(q, self.config.get("gguf_route"))
+            if q is not None:
+                self.config["quantization_method"] = norm
+            return norm
+        norm = normalize_quantization_method(q)
+        if norm is not None:
+            self.config["quantization_method"] = norm
+        return norm
+
+    def _resolved_quant(self, *, resolve_alias=True):
+        """Canonical merged-model GGUF quant from config (defaulting to q4_k_m)."""
+        return normalize_quantization_method(
+            self.config.get("quantization_method"),
+            default="q4_k_m",
+            resolve_alias=resolve_alias,
+        )
 
     def validate_config(self):
         self.resolve_method(self.config)
@@ -1125,16 +1108,7 @@ class TrainModel:
         if self._flag(self.config.get("huggingface_save_gguf")) or self._flag(
             self.config.get("ollama_save")
         ):
-            q = self.config.get("quantization_method")
-            # Configs written against older templates carry the single-element
-            # list form. Accepting it costs one line and avoids failing a run
-            # for a shape the project itself shipped. Normalize back into config
-            # so the GGUF exporter (which re-reads self.config) receives the
-            # method string, not the list.
-            if isinstance(q, (list, tuple)) and len(q) == 1:
-                q = q[0]
-                self.config["quantization_method"] = q
-            self._check_quantization(q)
+            self._check_quantization(self.config.get("quantization_method"))
 
         # --- Unknown keys: collect ALL, suggest the closest known key, print once. ---
         unknown = [k for k in self.config if k not in self.KNOWN_KEYS]
@@ -2420,7 +2394,7 @@ class TrainModel:
             pre.lora_gguf_outtype(self.config.get("quantization_method"),
                                   self.config.get("gguf_route"))
             return "lora"
-        quant = self.config.get("quantization_method", "q4_k_m")
+        quant = self._resolved_quant()
         model_bytes = pre.model_bytes_16bit(
             getattr(self, "model", None),
             [self.config.get("final_model_dir"), self.config.get("model_name")],
@@ -2432,6 +2406,9 @@ class TrainModel:
             direct_route_available(),
             intermediate=self.config.get("gguf_intermediate", "q8_0"),
         )
+        if route == "direct":
+            from .._llamacpp import normalize_direct_imatrix_file
+            normalize_direct_imatrix_file(self.config.get("imatrix_file"))
         if self._flag(self.config.get("export_check_memory"), default=True):
             for warning in pre.check_merge_memory(
                     model_bytes, pre.memory_info(), pre.gpu_processes()):
@@ -2443,7 +2420,7 @@ class TrainModel:
         return os.path.basename(os.path.normpath(str(base)).replace(":", "-")) or "model"
 
     def _existing_gguf(self, out_dir):
-        quant = str(self.config.get("quantization_method", "q4_k_m")).upper()
+        quant = self._resolved_quant().upper()
         if not os.path.isdir(out_dir):
             return None
         hits = sorted(
@@ -2471,9 +2448,10 @@ class TrainModel:
         Skips unsloth's full BF16 GGUF. The merged folder is removed afterwards
         unless keep_merged: true (or gguf_merged_dir names your own folder).
         """
-        from .._llamacpp import export_gguf_direct
+        from .._llamacpp import export_gguf_direct, normalize_direct_imatrix_file
 
-        quant = self.config.get("quantization_method", "q4_k_m")
+        quant = self._resolved_quant()
+        imatrix_file = normalize_direct_imatrix_file(self.config.get("imatrix_file"))
         merged_dir = self.config.get("gguf_merged_dir")
         keep_merged = self._flag(self.config.get("keep_merged"))
         if merged_dir:
@@ -2488,7 +2466,8 @@ class TrainModel:
             self.model.save_pretrained_merged(merged, self._saver(), save_method="merged_16bit")
             path = export_gguf_direct(
                 merged, out_dir, quant, name=self._gguf_name(out_dir),
-                intermediate=self.config.get("gguf_intermediate", "q8_0"))
+                intermediate=self.config.get("gguf_intermediate", "q8_0"),
+                **({"imatrix_file": imatrix_file} if imatrix_file else {}))
             if keep_merged and not merged_dir:
                 print(f"Merged model kept in {merged}")
         self._write_modelfile_beside(path)
@@ -2543,7 +2522,7 @@ class TrainModel:
             from .. import _export_preflight as pre
             return {"quantization_method": pre.lora_gguf_outtype(
                 self.config.get("quantization_method")), "save_method": "lora"}
-        return {"quantization_method": self.config.get("quantization_method", "q4_k_m"),
+        return {"quantization_method": self._resolved_quant(),
                 **({"imatrix_file": self.config["imatrix_file"]}
                    if self.config.get("imatrix_file") else {})}
 
@@ -2555,7 +2534,6 @@ class TrainModel:
         if route == "direct":
             return self._save_gguf_direct(target)
         kwargs = self._gguf_save_kwargs(route)
-        kwargs.pop("imatrix_file", None)  # save_model_gguf never passed it
         from praisonai_train._uv_env import gguf_export_environment
         with gguf_export_environment():
             out = self.model.save_pretrained_gguf(target, self._saver(), **kwargs)
@@ -2582,18 +2560,20 @@ class TrainModel:
             return None
         return str(content).rstrip() + "\n"
 
-    def _is_chatml(self):
+    def _is_chatml(self, *, allow_model_name=True):
         """True when the served format is ChatML (<|im_start|> / <|im_end|>):
-        the tokenizer's own template says so, or the configured chat_template /
-        model name maps to the ChatML markers (Qwen, Qwen3.5, Qwen4 ...)."""
+        the tokenizer's own template says so, or the configured chat_template
+        (and when ``allow_model_name`` is True, the model name) maps to the
+        ChatML markers (Qwen, Qwen3.5, Qwen4 ...)."""
         tok = getattr(self, "hf_tokenizer", None)
         template = getattr(tok, "chat_template", None) if tok is not None else None
         if isinstance(template, str) and "<|im_start|>" in template:
             return True
         tpl = self.config.get("chat_template")
         source = None if wants_own_template(tpl) else tpl
+        model_name = self.config.get("model_name", "") if allow_model_name else ""
         try:
-            markers = resolve_response_markers(source, self.config.get("model_name", ""))
+            markers = resolve_response_markers(source, model_name)
         except (ValueError, KeyError):
             markers = None
         return bool(markers) and markers[1] == RESPONSE_MARKERS["chatml"][1]
@@ -2666,18 +2646,12 @@ class TrainModel:
 
     def prepare_modelfile_content(self):
         content = self._prepare_modelfile_content()
-        if self._is_chatml():
+        if "<|im_start|>" in content and self._is_chatml():
             content = self._check_chatml_modelfile(content)
         return content
 
     def _prepare_modelfile_content(self):
         output_model = self.config["hf_model_name"]
-        from_unsloth = self._unsloth_modelfile(output_model)
-        if from_unsloth and (not self._is_chatml() or "<|im_start|>" in from_unsloth):
-            return from_unsloth
-        if from_unsloth:
-            print("WARNING: unsloth's Modelfile is not ChatML for a ChatML model; "
-                  "using the built-in ChatML template instead.")
         model_name = self.config["model_name"].lower()
         # Mapping from model name keywords to their default TEMPLATE and stop tokens (and optional SYSTEM/num_ctx)
         mapping = {
@@ -2759,7 +2733,24 @@ class TrainModel:
                 "stop_tokens": ["<｜end▁of▁sentence｜>"]
             },
             "llava": {
-                "template": _CHATML_OLLAMA_TEMPLATE,
+                # LLaVA (Vicuna-v1) prompt format matching its USER:/ASSISTANT:/</s>
+                # stop tokens; supports both multi-turn .Messages and single-turn .Prompt.
+                "template": """{{- if .Messages }}
+    {{- if .System }}{{ .System }}
+    {{ end }}
+    {{- range $i, $_ := .Messages }}
+    {{- $last := eq (len (slice $.Messages $i)) 1 -}}
+    {{- if eq .Role "user" }}USER: {{ .Content }}
+    {{ else if eq .Role "assistant" }}ASSISTANT: {{ .Content }}{{ if not $last }}</s>
+    {{ end }}
+    {{- end }}
+    {{- if and (ne .Role "assistant") $last }}ASSISTANT: {{ end }}
+    {{- end }}
+    {{- else }}
+    {{- if .System }}{{ .System }}
+    {{ end }}USER: {{ .Prompt }}
+    ASSISTANT: {{ .Response }}{{ if .Response }}</s>{{ end }}
+    {{- end }}""",
                 "stop_tokens": ["</s>", "USER:", "ASSISTANT:"]
             },
             "gemma-4": {
@@ -2794,9 +2785,22 @@ class TrainModel:
             if key in model_name or key.replace("-", "") in squashed:
                 chosen = mapping[key]
                 break
-        if chosen is None and self._is_chatml():
-            # A ChatML tokenizer under an unrecognised name: serve ChatML, not
-            # the generic Llama template (no Qwen-branded SYSTEM line).
+        # When a non-ChatML family already matched (e.g. DeepSeek-R1-Qwen3),
+        # only override with ChatML from the tokenizer's actual template or an
+        # explicit config["chat_template"], never from a model-name substring.
+        expects_chatml = self._is_chatml(
+            allow_model_name=(chosen is None or "<|im_start|>" in chosen["template"])
+        )
+        from_unsloth = self._unsloth_modelfile(output_model)
+        if from_unsloth and (not expects_chatml or "<|im_start|>" in from_unsloth):
+            return from_unsloth
+        if from_unsloth:
+            print("WARNING: unsloth's Modelfile is not ChatML for a ChatML model; "
+                  "using the built-in ChatML template instead.")
+        if (chosen is None or "<|im_start|>" not in chosen["template"]) and expects_chatml:
+            # A ChatML tokenizer (e.g. Qwen-backed LLaVA or an unrecognised name)
+            # or explicit ChatML config: serve ChatML, not a mismatched family
+            # template (no Qwen SYSTEM line).
             chosen = {k: v for k, v in mapping["qwen"].items() if k != "system"}
         if chosen is None:
             # No known family matched the model name — the generic Llama-style
@@ -2879,13 +2883,17 @@ class TrainModel:
         if not ollama_cli_available():
             return self._ollama_missing_export()
         modelfile_content = self.prepare_modelfile_content()
-        # Pass the configured quantization so `ollama create` quantizes on the way in
-        # (an unquantized f16 model can be many GB larger). None -> no --quantize.
+        # Pass the configured quantization when Ollama supports it and the
+        # Modelfile source is not already a quantized GGUF. None -> no --quantize.
+        quant = ollama_create_quantization(
+            self.config.get("quantization_method"),
+            modelfile_content=modelfile_content,
+        )
         create_and_push_ollama_model(
             self.config['ollama_model'],
             self.config.get('model_parameters', 'latest'),
             modelfile_content,
-            quantization=self.config.get('quantization_method'),
+            quantization=quant,
             push=self._flag(self.config.get('ollama_push'), default=True),
         )
 

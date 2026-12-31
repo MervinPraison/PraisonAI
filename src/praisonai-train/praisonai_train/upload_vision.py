@@ -71,9 +71,12 @@ class UploadVisionModel:
 
     def push_model_gguf(self):
         """Push model in GGUF format to Hugging Face Hub."""
+        from praisonai_train.train._export_preflight import normalize_quantization_method
+        quant = normalize_quantization_method(
+            self.config.get("quantization_method"), default="q4_k_m", resolve_alias=True)
         print(f"DEBUG: Pushing GGUF model to Hugging Face Hub: {self.config['hf_model_name']}")
         push_gguf(self.model, self.hf_tokenizer, self.config["hf_model_name"], self.config,
-                  quantization_method=self.config.get("quantization_method", "q4_k_m"))
+                  quantization_method=quant)
         print("DEBUG: GGUF model pushed to Hugging Face Hub successfully.")
 
     def prepare_modelfile_content(self):
@@ -89,14 +92,21 @@ class UploadVisionModel:
 
     def create_and_push_ollama_model(self):
         """Create and push model to Ollama."""
+        from praisonai_train.train._export_preflight import ollama_create_quantization
         from praisonai_train.train._ollama import create_and_push_ollama_model
-        print(f"DEBUG: Creating Ollama model: {self.config['ollama_model']}:{self.config['model_parameters']}")
+        tag = self.config.get('model_parameters', 'latest')
+        print(f"DEBUG: Creating Ollama model: {self.config['ollama_model']}:{tag}")
         modelfile_content = self.prepare_modelfile_content()
+        quant = ollama_create_quantization(
+            self.config.get("quantization_method"),
+            modelfile_content=modelfile_content,
+        )
         print("DEBUG: Starting Ollama server and creating model...")
         create_and_push_ollama_model(
-            self.config['ollama_model'], 
-            self.config['model_parameters'], 
-            modelfile_content
+            self.config['ollama_model'],
+            tag,
+            modelfile_content,
+            quantization=quant,
         )
         print("DEBUG: Model pushed to Ollama successfully.")
 

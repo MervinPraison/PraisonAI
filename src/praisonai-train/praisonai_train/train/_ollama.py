@@ -269,6 +269,12 @@ def create_and_push_ollama_model(
     Raises:
         RuntimeError: If ollama create/push operations fail (with actionable guidance)
     """
+    from ._export_preflight import ollama_create_quantization
+
+    quantization = ollama_create_quantization(
+        quantization, modelfile_content=modelfile_content
+    )
+
     # Write Modelfile
     with open(modelfile_path, "w") as f:
         f.write(modelfile_content)
