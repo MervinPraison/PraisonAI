@@ -1164,6 +1164,45 @@ class Memory(MemoryCoreMixin):
                                    result_count=len(results), top_score=top_score)
             return results
 
+    def delete_session_memories(self, session_id: str, tier: str) -> int:
+        """Delete only ``session_id``'s rows in one tier.
+
+        Shared stores must support per-session deletion; refuse to fall back to
+        a full reset on a store that cannot scope the delete. Per-session Chroma
+        folders keep their existing reset behavior.
+        """
+        if tier not in ("short", "long"):
+            raise ValueError(f"unknown memory tier: {tier}")
+        adapter = getattr(self, "memory_adapter", None)
+        if adapter is not None:
+            delete = getattr(adapter, "delete_session_memories", None)
+            if callable(delete):
+                deleted = delete(session_id, tier)
+                if getattr(self, "use_rag", False) and hasattr(adapter, "collection"):
+                    self.chroma_col = adapter.collection
+                return deleted
+            if (
+                getattr(self, "use_rag", False)
+                and getattr(self, "chroma_col", None) is not None
+            ):
+                (self.reset_short_term if tier == "short" else self.reset_long_term)()
+                return -1
+            raise RuntimeError(
+                f"{type(adapter).__name__} does not support per-session memory "
+                "deletion; refusing to clear the shared store"
+            )
+        conn, table = (
+            (self._get_stm_conn(), "short_mem")
+            if tier == "short"
+            else (self._get_ltm_conn(), "long_mem")
+        )
+        with self._write_lock, conn:
+            cur = conn.execute(
+                f"DELETE FROM {table} WHERE json_extract(meta, '$.session_id') = ?",
+                (session_id,),
+            )
+            return cur.rowcount
+
     def reset_short_term(self):
         """Completely clears short-term memory."""
         # Delegate to the active adapter whenever one is configured, mirroring

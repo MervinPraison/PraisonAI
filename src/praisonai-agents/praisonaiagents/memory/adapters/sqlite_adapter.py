@@ -371,6 +371,21 @@ class SqliteMemoryAdapter:
         with self._write_lock, conn:
             conn.execute("DELETE FROM long_term_memory")
 
+    def delete_session_memories(self, session_id: str, tier: str) -> int:
+        """Delete one session's rows in ``tier`` without touching other sessions."""
+        if tier == "short":
+            conn, table = self._get_stm_conn(), "short_term_memory"
+        elif tier == "long":
+            conn, table = self._get_ltm_conn(), "long_term_memory"
+        else:
+            raise ValueError(f"unknown memory tier: {tier}")
+        with self._write_lock, conn:
+            cur = conn.execute(
+                f"DELETE FROM {table} WHERE json_extract(metadata, '$.session_id') = ?",
+                (session_id,),
+            )
+            return cur.rowcount
+
     def get_all_memories(self, **kwargs) -> List[Dict[str, Any]]:
         """Get all memories from both short-term and long-term."""
         # SQLite's negative LIMIT means no upper bound. Enumeration must return

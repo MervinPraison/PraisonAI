@@ -738,10 +738,9 @@ class Session:
         Args:
             memory_type: "short", "long", or "all"
         """
-        if memory_type in ["short", "all"]:
-            self.memory.reset_short_term()
-        if memory_type in ["long", "all"]:
-            self.memory.reset_long_term()
+        for tier in ("short", "long"):
+            if memory_type in (tier, "all"):
+                self.memory.delete_session_memories(self.session_id, tier)
 
     def get_context(self, query: str, max_items: int = 3) -> str:
         """
