@@ -3059,7 +3059,10 @@ class BotSessionManager:
             except asyncio.CancelledError:
                 # Stopped on purpose, so the next start must not report it as lost.
                 if journal_key is not None:
-                    self._ingress_journal.disown(journal_key)
+                    try:
+                        self._ingress_journal.disown(journal_key)
+                    except Exception as e:  # must not replace the cancellation
+                        logger.warning("Could not release the claim of a cancelled turn: %s", e)
                 raise
             except Exception as e:
                 # Handle any remaining exceptions and ensure claim is released 

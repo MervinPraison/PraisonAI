@@ -97,7 +97,10 @@ def test_the_answer_model_of_an_agent_takes_every_model_option(monkeypatch, tmp_
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     agent = Agent(name="a", instructions="x", llm="gpt-4o-mini")
-    monkeypatch.setattr(agent, "_chat_completion", lambda messages, **kwargs: "14 days")
+    asked = []
+    monkeypatch.setattr(agent, "_chat_completion",
+                        lambda messages, **kwargs: asked.append(kwargs["temperature"]) or "14 days")
     rag = RAG(knowledge=Store(), llm=_AgentAnswerModel(agent))
 
-    assert CALLS[style](rag, max_tokens=50, top_p=0.5) == "14 days"
+    assert CALLS[style](rag, temperature=0.3, max_tokens=50, top_p=0.5) == "14 days"
+    assert asked == [0.3]

@@ -1339,7 +1339,6 @@ class AgentTeam(SpawnAnnounceProtocol):
             supports_run_on=False,
         )
         self.tools_run_on = tools_run_on
-        self._open_tools_sandbox = None  # the shared sandbox, while a run holds it
         # Kept readable rather than removed. `team.run_on` used to exist, and
         # code doing getattr(team, "run_on", None) for introspection or
         # serialisation would otherwise start raising AttributeError. None is
@@ -2647,6 +2646,10 @@ class AgentTeam(SpawnAnnounceProtocol):
     _tools_scope_depths: "contextvars.ContextVar" = contextvars.ContextVar(
         "praisonai_tools_scope_depths", default=()
     )
+    # The open sandbox of each team, per run like the depths above.
+    _open_tools_sandboxes: "contextvars.ContextVar" = contextvars.ContextVar(
+        "praisonai_open_tools_sandboxes", default=()
+    )
 
     # ── re-entrancy ownership ────────────────────────────────────────────────
     # A ContextVar, not an instance attribute keyed by threading.get_ident():
@@ -2688,10 +2691,14 @@ class AgentTeam(SpawnAnnounceProtocol):
                 made = [t.agent for t in self.tasks.values()
                         if getattr(t.agent, "_made_from_task_config", False)]
                 shared.attach(list(self.agents or []) + made)
-                self._open_tools_sandbox = shared
-                yield shared
+                opened = dict(self._open_tools_sandboxes.get())
+                opened[key] = shared
+                held = self._open_tools_sandboxes.set(tuple(opened.items()))
+                try:
+                    yield shared
+                finally:
+                    self._open_tools_sandboxes.reset(held)
         finally:
-            self._open_tools_sandbox = None
             self._tools_scope_depths.reset(token)
 
     @property
@@ -4689,8 +4696,10 @@ class AgentTeam(SpawnAnnounceProtocol):
         if self.tools_run_on is not None:
             # Its tools run where the team's run, not on the host.
             agent._made_from_task_config = True
-            if self._open_tools_sandbox is not None:
-                self._open_tools_sandbox.attach([agent])
+            shared = dict(self._open_tools_sandboxes.get()).get(id(self))
+            if shared is None:
+                raise RuntimeError("The team's tools_run_on sandbox is not open; start the team to run this task.")
+            shared.attach([agent])
         return agent
     
     def _get_planning_agent(self):

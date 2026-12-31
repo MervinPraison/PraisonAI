@@ -12726,8 +12726,10 @@ class WebSocketGateway:
         if journal is None:
             return
         try:
-            # The lost ones are kept for ``_report_lost_messages``.
-            recovered = journal.replay(keep_lost=True)
+            # The lost ones are kept for ``_report_lost_messages``, if this bot can report.
+            can_report = (callable(getattr(sess, "lost_messages", None))
+                          and callable(getattr(bot, "send_message", None)))
+            recovered = journal.replay(keep_lost=can_report)
         except Exception as exc:  # pragma: no cover — defensive, recovery is best-effort
             logger.debug("Inbound crash-replay skipped: %s", exc)
             return
@@ -12752,7 +12754,11 @@ class WebSocketGateway:
             return 0
         dlq = getattr(bot, "_outbound_dlq", None)
         told = 0
-        for (chat_id, thread_id, _user), entries in session.lost_messages().items():
+        for key, entries in session.lost_messages().items():
+            chat_id, thread_id, _user = key
+            # Sending takes time; a redelivery may have taken the message over meanwhile.
+            if key not in session.lost_messages():
+                continue
             parked = dlq.size() if dlq is not None else 0
             try:
                 await send_message(

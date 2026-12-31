@@ -9,6 +9,7 @@ from praisonaiagents.config.feature_configs import RulesConfig
 @pytest.fixture(autouse=True)
 def project(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("OPENAI_API_KEY", "not-needed")
     (tmp_path / "proj").mkdir()
     (tmp_path / "proj" / "AGENTS.md").write_text("ALPHA-RULE\n")

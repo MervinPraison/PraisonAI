@@ -560,6 +560,10 @@ Return empty arrays if nothing is found for a category."""
             if callable(llm):  # an agent asks its own model, with its endpoint and key
                 from ...main import clean_triple_backticks
                 response = clean_triple_backticks(llm(extraction_prompt))
+                # This route cannot ask for JSON, so a model may put words around it.
+                start, end = response.find("{"), response.rfind("}")
+                if 0 <= start < end:
+                    response = response[start:end + 1]
             else:
                 # Lazy import to avoid circular dependency
                 from ...llm import LLM
