@@ -61,6 +61,58 @@ def _keyword_like_patterns(query: str) -> list[str]:
     return [f"%{query}%"] + [f"%{term}%" for term in terms]
 
 
+def sqlite_path_from_url(url: Optional[str]) -> Optional[str]:
+    """Return the filesystem path (or ``":memory:"``) for a SQLite URL.
+
+    Non-SQLite strings and ``None`` pass through unchanged. Strips URL query
+    options (e.g. ``?timeout=30``, ``?mode=ro``, ``?cache=shared``) and
+    fragments (``#...``) so they are never treated as part of the filename on
+    disk, and percent-decodes the path component.
+
+    Follows the SQLAlchemy / RFC convention for ``sqlite://`` URLs:
+
+    - ``sqlite:///data.db`` -> ``"data.db"`` (relative)
+    - ``sqlite:///./data.db`` -> ``"./data.db"`` (relative)
+    - ``sqlite:////var/data.db`` -> ``"/var/data.db"`` (absolute POSIX)
+    - ``sqlite:///C:/foo/bar.db?timeout=30`` -> ``"C:/foo/bar.db"`` (Windows)
+    - ``sqlite://`` / ``sqlite:///`` / ``sqlite:///:memory:?cache=shared`` -> ``":memory:"``
+    - ``sqlite:./data.db?timeout=30`` -> ``"./data.db"``
+    """
+    if not url:
+        return url
+
+    lower = url.lower()
+    if lower.startswith("sqlite://"):
+        rest = url[len("sqlite://"):]
+        has_slashes = True
+    elif lower.startswith("sqlite+"):
+        sep = url.find("://")
+        if sep == -1:
+            return url
+        driver = url[len("sqlite+"):sep]
+        if not driver or not all(c.isalnum() or c in "_-." for c in driver):
+            return url
+        rest = url[sep + 3:]
+        has_slashes = True
+    elif lower.startswith("sqlite:"):
+        rest = url[len("sqlite:"):]
+        has_slashes = False
+    else:
+        return url
+
+    # Strip fragment (#...) before query (?...) per RFC 3986, then strip the
+    # structural leading '/' for sqlite:// URLs, then percent-decode so encoded
+    # '?' (%3F) and '#' (%23) in filenames are preserved.
+    raw_path = rest.partition("#")[0].partition("?")[0]
+    if has_slashes:
+        raw_path = raw_path.removeprefix("/")
+
+    from urllib.parse import unquote
+
+    path = unquote(raw_path)
+    return path or ":memory:"
+
+
 def _resolve_probe_path(path: str) -> Optional[str]:
     """Resolve a connection target to the on-disk file to probe, or None.
 

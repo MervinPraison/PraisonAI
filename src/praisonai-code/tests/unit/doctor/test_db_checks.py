@@ -149,3 +149,48 @@ def test_chromadb_protobuf_mismatch_names_the_dependency(monkeypatch):
     assert "gencode/runtime mismatch" in result.details
     assert "upgrade chromadb and protobuf together" in result.remediation
     assert db_checks.sys.executable in result.remediation
+
+
+def test_sqlite_connectivity_strips_url_query_options(tmp_path):
+    """Query options and fragments on a sqlite:// DSN are not part of the filename."""
+    import os
+    import sqlite3
+
+    db_file = tmp_path / "doctor.db"
+    sqlite3.connect(str(db_file)).close()
+
+    for dsn in (
+        f"sqlite:///{db_file}?timeout=30",
+        f"sqlite:///{db_file}?mode=ro&cache=shared#frag",
+        f"SQLite:///{db_file}?check_same_thread=false",
+    ):
+        result = db_checks.check_db_connectivity(DoctorConfig(dsn=dsn))
+        assert result.status == CheckStatus.PASS, f"failed for {dsn}: {result.message}"
+
+    assert not any("?" in name or "#" in name for name in os.listdir(tmp_path))
+
+
+def test_sqlite_connectivity_missing_file_reports_clean_path(tmp_path):
+    """Missing DB warning should report the clean path without ?query options."""
+    import os
+
+    missing = tmp_path / "missing.db"
+    result = db_checks.check_db_connectivity(
+        DoctorConfig(dsn=f"sqlite:///{missing}?timeout=30")
+    )
+
+    assert result.status == CheckStatus.WARN
+    assert str(missing) in result.message
+    assert "?timeout=30" not in result.message
+    assert os.listdir(tmp_path) == []
+
+
+def test_sqlite_connectivity_in_memory_url_with_options(tmp_path, monkeypatch):
+    """In-memory sqlite URLs with query options succeed without creating files."""
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for dsn in ("sqlite://", "sqlite://?mode=memory", "sqlite:///:memory:?cache=shared"):
+        result = db_checks.check_db_connectivity(DoctorConfig(dsn=dsn))
+        assert result.status == CheckStatus.PASS, f"failed for {dsn}: {result.message}"
+    assert os.listdir(tmp_path) == []

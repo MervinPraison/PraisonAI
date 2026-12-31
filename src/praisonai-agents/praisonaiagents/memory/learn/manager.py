@@ -188,10 +188,9 @@ class LearnManager:
         if backend_str == "sqlite":
             try:
                 from ...storage.backends import SQLiteBackend
-                db_path = self.config.db_url or f"{self.store_path or 'learn'}/learn.db"
-                # Strip sqlite:/// prefix if present
-                if db_path.startswith("sqlite:///"):
-                    db_path = db_path[len("sqlite:///"):]
+                from ...storage.sqlite import sqlite_path_from_url
+                raw_path = self.config.db_url or f"{self.store_path or 'learn'}/learn.db"
+                db_path = sqlite_path_from_url(raw_path)
                 return SQLiteBackend(db_path=db_path, table_name="learn_store")
             except Exception as e:
                 logger.warning(f"Failed to create SQLite backend: {e}. Falling back to FILE.")

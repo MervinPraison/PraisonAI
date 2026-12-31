@@ -41,16 +41,19 @@ def _driver_import_warning(
 def _parse_dsn(dsn: str) -> dict:
     """Parse a database DSN into components."""
     result = {"type": "unknown", "host": "", "port": "", "database": ""}
-    
-    if dsn.startswith("postgresql://") or dsn.startswith("postgres://"):
+    dsn_lower = dsn.lower()
+
+    if dsn_lower.startswith("postgresql://") or dsn_lower.startswith("postgres://"):
         result["type"] = "postgresql"
-    elif dsn.startswith("sqlite://"):
+    elif dsn_lower.startswith("sqlite:") or (
+        dsn_lower.startswith("sqlite+") and "://" in dsn_lower
+    ):
         result["type"] = "sqlite"
-    elif dsn.startswith("redis://"):
+    elif dsn_lower.startswith("redis://"):
         result["type"] = "redis"
-    elif dsn.startswith("mongodb://") or dsn.startswith("mongodb+srv://"):
+    elif dsn_lower.startswith("mongodb://") or dsn_lower.startswith("mongodb+srv://"):
         result["type"] = "mongodb"
-    
+
     return result
 
 
@@ -303,10 +306,12 @@ def check_db_connectivity(config: DoctorConfig) -> CheckResult:
         
         elif parsed["type"] == "sqlite":
             import sqlite3
-            # Extract path from DSN
-            db_path = dsn.replace("sqlite:///", "").replace("sqlite://", "")
-            if db_path == ":memory:" or os.path.exists(db_path) or db_path == "":
-                conn = sqlite3.connect(db_path if db_path else ":memory:")
+            from praisonaiagents.storage.sqlite import sqlite_path_from_url
+
+            # Extract path from DSN (stripping query options / fragments)
+            db_path = sqlite_path_from_url(dsn) or ":memory:"
+            if db_path == ":memory:" or os.path.exists(db_path):
+                conn = sqlite3.connect(db_path)
                 cursor = conn.cursor()
                 cursor.execute("SELECT 1")
                 cursor.close()
