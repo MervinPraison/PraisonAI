@@ -95,6 +95,17 @@ def test_grafted_empty_agent_gets_role_and_goal_defaults(bucket, body):
     assert writer["tasks"]["draft"]["description"] == "Write."
 
 
+def test_validate_accepts_a_task_targeted_empty_role():
+    # ``praisonai validate`` must accept the roles form the run accepts.
+    from praisonai.config.validator import ConfigValidator
+
+    result = ConfigValidator().validate_yaml_string(
+        "roles:\n  writer:\ntasks:\n  - name: draft\n    agent: writer\n"
+        "    description: Write.\n"
+    )
+    assert result.valid, result.errors
+
+
 @pytest.mark.parametrize("bucket", ["agents", "roles"])
 def test_top_level_task_reaches_an_agent_with_an_empty_tasks_section(bucket):
     # An empty ``tasks:`` section loads as None, which the schema accepts

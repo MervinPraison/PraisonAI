@@ -181,6 +181,21 @@ class ConfigValidator:
                 name: _agent_with_defaults(name, entry) if entry is None or isinstance(entry, dict) else entry
                 for name, entry in agents.items()
             }
+        # Normalization grafts top-level tasks onto roles and fills the
+        # shorthand defaults there, so a task-targeted empty role runs;
+        # mirror that here or validate refuses a file the run accepts.
+        roles = config.get("roles")
+        tasks = config.get("tasks")
+        if isinstance(roles, dict) and isinstance(tasks, list):
+            targeted = {
+                task.get("agent") for task in tasks if isinstance(task, dict)
+            }
+            config["roles"] = {
+                name: _agent_with_defaults(name, entry)
+                if name in targeted and (entry is None or isinstance(entry, dict))
+                else entry
+                for name, entry in roles.items()
+            }
         return config, duplicates
     
     def validate_config(self, config: Dict[str, Any], strict: bool = False, file_path: Optional[str] = None) -> ValidationResult:
