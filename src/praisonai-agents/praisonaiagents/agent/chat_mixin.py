@@ -9411,7 +9411,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     response = self._stream_fallback_chat(
                         self._prompt_with_steering(prompt, _steering_notes), kwargs, e, _prompt_stored)
                     if response:
-                        tokens = re.findall(r'\S+\s*|\s+', str(response))
+                        tokens = re.findall(r'\S+\s*|\s+', self._assistant_reply_text(response))
                         chunk_size = max(1, len(tokens) // 20)
                         for i in range(0, len(tokens), chunk_size):
                             yield "".join(tokens[i:i + chunk_size])
@@ -9468,7 +9468,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             response = self._stream_fallback_chat(
                 self._prompt_with_steering(prompt, _steering_notes), kwargs, e, _prompt_stored)
             if response:
-                yield response
+                yield self._assistant_reply_text(response)
         finally:
             self.verbose = original_verbose
             _note_stopped_turn(self, _stream_cancel_token)
