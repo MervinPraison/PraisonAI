@@ -289,7 +289,7 @@ def test_acp_unsafe_mode_keeps_operator_block(tmp_path, monkeypatch):
     assert not (tmp_path / "pwned").exists()
 
 
-@pytest.mark.skipif(os_sandbox.describe_backend() == "none", reason="no OS sandbox backend")
+@pytest.mark.skipif(os_sandbox.describe_backend() in ("none", "mxc"), reason="no POSIX sandbox backend")
 def test_plain_command_cannot_escape_to_home(tmp_path, monkeypatch):
     os_sandbox.reset_probe_cache()
     if not os_sandbox.probe_enforcement()[0]:

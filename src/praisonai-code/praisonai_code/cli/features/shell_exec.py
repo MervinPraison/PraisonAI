@@ -39,7 +39,8 @@ Three modes, selected by ``PRAISON_SHELL`` (or the ``mode=`` argument):
     refused.  Secret-looking environment variables (``*KEY*``, ``*TOKEN*``,
     ``*SECRET*``, ...) are not passed into the jail.  If containment cannot be
     proven, this mode refuses to run rather than quietly degrading to an
-    uncontained shell.
+    uncontained shell.  On Windows the shell is ``cmd.exe`` inside Microsoft
+    MXC, which also needs ``PRAISONAI_ALLOW_MXC=1``.
 
 ``unsafe``
     A real ``/bin/sh -c`` with no containment.  Opt-in only, never a fallback.
@@ -259,10 +260,11 @@ def _run_real_shell(
     network: bool = False,
 ) -> Dict[str, Union[str, int, bool]]:
     argv = ["/bin/sh", "-c", command]
+    caller_env = env or {}
     backend = "none"
     wrapper = None
     if contained:
-        from .os_sandbox import build_wrapper
+        from .os_sandbox import SandboxUnavailable, build_wrapper
 
         if env:
             # Apply the caller's env inside the jail only. Set on the launcher
@@ -288,6 +290,22 @@ def _run_real_shell(
     from praisonaiagents.tools.shell_tools import build_subprocess_env
 
     proc_env = build_subprocess_env(env)
+    if backend == "mxc":
+        # cmd.exe would pass these on as text and report success.
+        dropped = (re.search(r"\$\(|`|[\r\n]", command)
+                   or re.search(r"[;']", re.sub(r'"[^"]*"', "", command)))
+        if dropped:
+            return _refusal(
+                command, dropped.group(),
+                f"Refused: the sandboxed shell on Windows is cmd.exe, which does not interpret "
+                f"{dropped.group()!r}. Join commands with && and quote with double quotes.")
+        try:
+            request = wrapper.request(command, cwd or paths[0], {**proc_env, **caller_env})
+        except SandboxUnavailable as exc:
+            return _refusal(command, "", f"Refused: {exc}")
+        # wxc-exec itself is outside the jail: do not start it in a writable folder.
+        argv, cwd = wrapper.argv_prefix, os.path.dirname(wrapper.argv_prefix[0])
+        proc_env.update(request)
 
     # Run the shell in its own process group so a timeout can kill the whole
     # tree, not just the immediate ``/bin/sh``. Without this a command like
