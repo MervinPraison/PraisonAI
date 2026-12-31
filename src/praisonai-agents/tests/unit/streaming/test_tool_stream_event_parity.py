@@ -137,3 +137,19 @@ def test_the_stream_gets_the_result_after_the_hook(is_async, hook, shown, return
     assert run() == returned
     assert [e.type for e in events] == list(_TOOL_EVENTS)
     assert [e.tool_call["result"] for e in events[1:]] == [shown, shown]
+
+
+def test_both_events_show_a_dict_without_the_hooks_note():
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+
+    def lookup() -> dict:
+        """Look it up."""
+        return {"value": "ok"}
+
+    hooks, events = HookRegistry(), []
+    hooks.register_function(
+        HookEvent.AFTER_TOOL, lambda data: HookResult(decision="allow", additional_context="note"))
+    agent = Agent(name="a", instructions="x", tools=[lookup], output="silent", hooks=hooks)
+    agent.stream_emitter.add_callback(lambda ev: events.append(ev) if ev.type in _TOOL_EVENTS else None)
+    assert asyncio.run(agent.execute_tool_async("lookup", {}))["_additional_context"] == "note"
+    assert [e.tool_call["result"] for e in events[1:]] == [str({"value": "ok"})] * 2

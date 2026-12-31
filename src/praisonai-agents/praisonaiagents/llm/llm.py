@@ -6052,7 +6052,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         if waiting:
             if not tool_calls and self._recover_text_tool_calls(response_text, formatted_tools):
                 from .adapters import _text_without_tool_calls
-                sent, kept = response_text[:-len(waiting)], _text_without_tool_calls(response_text)
+                sent, kept = response_text[:-len(waiting)].lstrip(), _text_without_tool_calls(response_text)
                 waiting = kept[len(sent):] if kept.startswith(sent) else ""
             if waiting:
                 on_text()
@@ -6157,7 +6157,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         output_continuation = kwargs.pop("output_continuation", True)
         self._last_stop_reason = "completed"  # not the previous turn's
         from ._continuation import OutputContinuation, continue_cut_stream, is_cut, is_structured
-        from .error_classifier import is_replay_unsafe_chain
+        from .error_classifier import _extract_status_code, is_replay_unsafe_chain
         _continuation = OutputContinuation(
             False if output_json or output_pydantic or is_structured(getattr(self, "response_format", None))
             else output_continuation)
@@ -6551,9 +6551,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     raise
                                 except Exception as stream_error:
                                     # A reply lost before any of its text went out is asked for once
-                                    # more, without streaming. A failed request has had its retries.
+                                    # more, without streaming. A failed request has had its retries, but
+                                    # after a 400 or 422 the server may only refuse the stream.
                                     if (follow_sent or is_hook_failure(stream_error)
-                                            or getattr(stream_error, "_praisonai_request_failed", None)
+                                            or (getattr(stream_error, "_praisonai_request_failed", None)
+                                                and _extract_status_code(stream_error) not in (400, 422))
                                             or is_replay_unsafe_chain(stream_error)):
                                         raise
                                     logger.warning(

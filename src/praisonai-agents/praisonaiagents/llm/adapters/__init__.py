@@ -198,6 +198,20 @@ _PYTHON_TAG_RE = re.compile(r"<\|python_tag\|>", re.IGNORECASE)
 _EMBEDDED_MARKERS = (
     "<tool_call>", "<function=", "[tool_call]", "[tool_request]", "<|python_tag|>", "action",
 )
+
+
+def _cut_short(marker: str) -> str:
+    """A pattern for ``marker``, or for the beginning of it that ends the text."""
+    pattern = ""
+    for char in reversed(marker):
+        pattern = f"{re.escape(char)}(?:{pattern}|\\Z)" if pattern else re.escape(char)
+    return pattern
+
+
+# The start of any dialect above, also one that the end of the text cuts off.
+_CALL_START_RE = re.compile("|".join(
+    [_cut_short(marker) for marker in _EMBEDDED_MARKERS if marker != "action"]
+    + [r"\baction\s*(?::|\Z)", r"\b(?:a|ac|act|acti|actio)\Z"]), re.IGNORECASE)
 _JSON_DECODER = json.JSONDecoder()
 
 
@@ -261,15 +275,8 @@ def _text_without_tool_calls(text: str) -> str:
 
 def _possible_call_at(text: str) -> int:
     """Where a tool call written as text may start in ``text``, also one cut off at its end; else its length."""
-    low, found = text.lower(), len(text)
-    for marker in ("<tool_call>", "<function=", "[tool_call]", "[tool_request]", "<|python_tag|>", "action:"):
-        at = low.find(marker)
-        if at < 0:
-            shortest = 3 if marker == "action:" else 1  # many words end in "a" or "ac"
-            at = next((len(low) - n for n in range(len(marker) - 1, shortest - 1, -1)
-                       if low.endswith(marker[:n])), len(low))
-        found = min(found, at)
-    return found
+    found = _CALL_START_RE.search(text)
+    return found.start() if found else len(text)
 
 
 def _recover_json_tool_calls(response_text: str, tools: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:

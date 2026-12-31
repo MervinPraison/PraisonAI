@@ -2276,7 +2276,7 @@ Write the complete compiled report:"""
         _trace_open, _shown = True, []
 
         async def _show(shown):
-            _shown.append(shown)
+            _shown.append(dict(shown) if isinstance(shown, dict) else shown)  # the hook's note is added to it
             if _stream_active:
                 await _stream_emitter.emit_async(self._tool_stream_event(
                     StreamEventType.TOOL_CALL_RESULT, function_name, arguments, tool_call_id, shown, _duration_ms,

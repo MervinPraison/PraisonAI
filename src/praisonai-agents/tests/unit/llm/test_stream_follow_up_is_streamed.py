@@ -121,3 +121,39 @@ def test_a_call_written_as_text_is_not_shown(monkeypatch):
     pieces, requests, ran, error = _run(monkeypatch, CALL_1, written, answer)
     assert error is None and ran == [{"n": 1}, {"n": 2}]
     assert pieces == ["Next. ", " Wait.", "a <b", ">bold</b> word"]
+
+
+@pytest.mark.parametrize("status, plain", [(400, True), (422, True), (401, False)])
+def test_a_server_that_streams_the_call_but_not_the_answer(monkeypatch, status, plain):
+    """It is asked once without streaming, also when it does not say why it refused."""
+    def refused(params):
+        assert params["stream"]
+        error = RuntimeError("refused")
+        error.status_code = status
+        raise error
+
+    message = SimpleNamespace(content="the answer", tool_calls=None)
+    answer = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
+    pieces, requests, ran, error = _run(monkeypatch, CALL_1, refused, lambda params: answer)
+    assert ran == [{"n": 1}]
+    assert [r["stream"] for r in requests] == ([True, True, False] if plain else [True, True])
+    assert pieces == (["the answer"] if plain else [])
+    assert (error is None) is plain
+
+
+@pytest.mark.parametrize("before, after", [("İ ", " Wait."), (" Next. ", " Wait."), ("", "Wait.")])
+def test_the_text_around_a_written_call_is_kept(monkeypatch, before, after):
+    call = '<tool_call>{"name": "lookup", "arguments": {"n": 2}}</tool_call>'
+    written = [_chunk(before), _chunk(call + " Wait.", finish="stop")]
+    pieces, _, ran, error = _run(monkeypatch, CALL_1, written, ANSWER)
+    assert error is None and ran == [{"n": 1}, {"n": 2}]
+    assert pieces == [*filter(None, [before]), after, "It ", "is ", "done."]
+
+
+@pytest.mark.parametrize("text, at", [
+    ("Go. <tool_call>{", 4), ("İ <TOOL_", 2), ("Go. Action : lookup", 4), ("Go. A", 4), ("Go. action ", 4),
+    ("fraction: 3", 11), ("a < b", 5), ("take action now", 15),
+])
+def test_where_a_written_call_may_start(text, at):
+    from praisonaiagents.llm.adapters import _possible_call_at
+    assert _possible_call_at(text) == at

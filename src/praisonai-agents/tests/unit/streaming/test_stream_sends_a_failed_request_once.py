@@ -5,6 +5,7 @@ account or model is final. After any other refusal the turn is asked once withou
 """
 
 import json
+import logging
 
 import pytest
 
@@ -36,8 +37,8 @@ def _streamed(route, base, **kwargs):
     REQUESTS.clear()
     try:
         _turn(_agent(route, base, **kwargs), "stream")
-    except Exception:  # noqa: BLE001 - only the requests matter here
-        pass
+    except Exception as error:  # noqa: BLE001 - only the requests matter here
+        logging.getLogger(__name__).debug("The turn failed: %s", error)
     return [bool(request.get("stream")) for _path, request in REQUESTS]
 
 
