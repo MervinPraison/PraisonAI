@@ -7,6 +7,7 @@ system and follows Hermes patterns for worker management.
 """
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -50,6 +51,143 @@ def _git_timeout() -> float:
 # Global dispatcher state
 _dispatcher_running = False
 _dispatcher_task = None
+
+_MAX_SUMMARY_CHARS = 4000
+_ENVELOPE_KEYS = frozenset({"result", "status", "error", "message"})
+_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_UPDATE_NOTICE_RE = re.compile(r"^A newer PraisonAI is available:")
+_PY_WARNING_RE = re.compile(r"^.+?:\d+:\s+\w*Warning:")
+_LOG_LINE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s*-\s*"
+    r"(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)\s*-\s*"
+)
+_BOX_BORDER_RE = re.compile(r"^\s*[╭╰┌└├┬┴┼─━═╮╯┐┘┤│┃]+\s*$")
+_BOX_TITLE_BORDER_RE = re.compile(r"^\s*[╭╰┌└├][─━═]+.*[─━═]+[╮╯┐┘┤]\s*$")
+_BOX_SIDE_RE = re.compile(r"^\s*[│┃](.*?)[│┃]\s*$")
+_EXIT_CODE_PREFIX_RE = re.compile(r"^exit code (\d+):\s*(.*)$", re.DOTALL)
+
+
+def _unlink_quiet(path: Optional[str]) -> None:
+    """Remove a temporary log file, ignoring missing/OS cleanup errors."""
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError as exc:
+        logger.debug("Failed to remove temp log %s: %s", path, exc)
+
+
+def _strip_terminal_control(text: str) -> str:
+    """Strip ANSI escape sequences and collapse carriage-return overwrites."""
+    cleaned = _ANSI_RE.sub("", text.replace("\r\n", "\n"))
+    if "\r" in cleaned:
+        cleaned = "\n".join(line.rsplit("\r", 1)[-1] for line in cleaned.split("\n"))
+    return cleaned
+
+
+def _parse_json_envelope(text: str) -> Optional[Dict[str, Any]]:
+    """Parse the ``{result, status}`` envelope emitted by ``praisonai-code run --output json``."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    candidates: List[str] = []
+    if stripped.startswith("{") and stripped.endswith("}"):
+        candidates.append(stripped)
+    for line in reversed(stripped.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            candidates.append(line)
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
+        if (
+            isinstance(obj, dict)
+            and "result" in obj
+            and "status" in obj
+            and set(obj).issubset(_ENVELOPE_KEYS)
+        ):
+            return obj
+    return None
+
+
+def _strip_cli_chrome(text: str) -> str:
+    """Remove CLI banners, warnings, log lines, and Rich box borders."""
+    lines: List[str] = []
+    skip_warning_source = False
+    for raw_line in text.splitlines():
+        if skip_warning_source:
+            skip_warning_source = False
+            if raw_line.startswith("  ") and raw_line.strip():
+                continue
+        if _UPDATE_NOTICE_RE.match(raw_line):
+            continue
+        if _PY_WARNING_RE.match(raw_line):
+            skip_warning_source = True
+            continue
+        if _LOG_LINE_RE.match(raw_line):
+            continue
+        if _BOX_BORDER_RE.match(raw_line) or _BOX_TITLE_BORDER_RE.match(raw_line):
+            continue
+        side_match = _BOX_SIDE_RE.match(raw_line)
+        if side_match:
+            lines.append(side_match.group(1).strip())
+            continue
+        lines.append(raw_line)
+    return "\n".join(lines).strip()
+
+
+def _extract_worker_answer(raw: str) -> str:
+    """Extract only the clean answer from worker stdout."""
+    if not raw:
+        return ""
+    envelope = _parse_json_envelope(raw)
+    if envelope is not None:
+        result = envelope.get("result")
+        if isinstance(result, str):
+            return _strip_terminal_control(result).strip()
+        return ""
+    return _strip_cli_chrome(_strip_terminal_control(raw))
+
+
+def _extract_error_reason(raw: str) -> str:
+    """Extract a concise failure reason without tracebacks, banners, or raw JSON."""
+    if not raw:
+        return ""
+    cleaned = _strip_terminal_control(raw)
+    if "Traceback (most recent call last):" in cleaned:
+        tail = cleaned.rsplit("Traceback (most recent call last):", 1)[-1]
+        for line in reversed(tail.splitlines()):
+            stripped = line.strip()
+            if stripped and not line.startswith((" ", "\t")):
+                return stripped
+    envelope = _parse_json_envelope(cleaned)
+    if envelope is not None:
+        for field in ("result", "error", "message"):
+            val = envelope.get(field)
+            if isinstance(val, str) and val.strip():
+                return _strip_terminal_control(val).strip()
+        return ""
+    return _strip_cli_chrome(cleaned)
+
+
+def clean_outcome_detail(detail: str, status: str) -> str:
+    """Clean a stored kanban outcome detail before delivering it to a chat."""
+    if not detail:
+        return ""
+    if status == "done":
+        return _extract_worker_answer(detail)
+    match = _EXIT_CODE_PREFIX_RE.match(detail.strip())
+    if match:
+        code, payload = match.group(1), match.group(2)
+        reason = _extract_error_reason(payload)
+        return reason or f"Task failed (exit code {code})"
+    if "Traceback (most recent call last):" in detail or _parse_json_envelope(detail) is not None:
+        return _extract_error_reason(detail)
+    return _strip_cli_chrome(_strip_terminal_control(detail))
 
 
 class KanbanDispatcher:
@@ -485,12 +623,8 @@ class KanbanDispatcher:
                     )
                 except Exception:
                     pass
-        log_path = getattr(self, '_temp_logs', {}).pop(task_id, None)
-        if log_path:
-            try:
-                os.unlink(log_path)
-            except OSError:
-                pass
+        _unlink_quiet(getattr(self, '_temp_logs', {}).pop(task_id, None))
+        _unlink_quiet(getattr(self, '_temp_err_logs', {}).pop(task_id, None))
         run_id = self._task_runs.get(task_id)
         if run_id is None or self._close_run_safe(
             store, run_id, 'failed',
@@ -873,32 +1007,45 @@ class KanbanDispatcher:
             
             logger.info(f"Spawning worker for task {task.id}: {' '.join(cmd)}")
             
-            # Start process with output redirect to avoid deadlock
+            # Start process with separate stdout and stderr logs so warnings,
+            # upgrade banners, and runtime logs never pollute the card answer.
             import tempfile
-            with tempfile.NamedTemporaryFile(mode='w+', delete=False, suffix='.log') as temp_log:
-                temp_log_path = temp_log.name
-            
-            with open(temp_log_path, 'w') as log_handle:
-                process = subprocess.Popen(
-                    cmd,
-                    env=env,
-                    # `run` adds piped input to its prompt, and an approval
-                    # question would read it: not from the gateway's stdin.
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_handle,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    cwd=worktree_path,
-                    # Own process group so shutdown can stop the worker's
-                    # descendants too (POSIX; ignored on Windows).
-                    start_new_session=(os.name != 'nt'),
-                )
-            # parent FD closed here; child still has its duped copy
-            
-            # Store log path for later cleanup
+            temp_log_path = None
+            temp_err_path = None
+            try:
+                with tempfile.NamedTemporaryFile(mode='w+', delete=False, suffix='.log') as temp_log:
+                    temp_log_path = temp_log.name
+                with tempfile.NamedTemporaryFile(mode='w+', delete=False, suffix='.err') as temp_err:
+                    temp_err_path = temp_err.name
+
+                with open(temp_log_path, 'w') as log_handle, open(temp_err_path, 'w') as err_handle:
+                    process = subprocess.Popen(
+                        cmd,
+                        env=env,
+                        # `run` adds piped input to its prompt, and an approval
+                        # question would read it: not from the gateway's stdin.
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=err_handle,
+                        text=True,
+                        cwd=worktree_path,
+                        # Own process group so shutdown can stop the worker's
+                        # descendants too (POSIX; ignored on Windows).
+                        start_new_session=(os.name != 'nt'),
+                    )
+                # parent FDs closed here; child still has its duped copies
+            except Exception:
+                _unlink_quiet(temp_log_path)
+                _unlink_quiet(temp_err_path)
+                raise
+
+            # Store log paths for later cleanup
             if not hasattr(self, '_temp_logs'):
                 self._temp_logs = {}
+            if not hasattr(self, '_temp_err_logs'):
+                self._temp_err_logs = {}
             self._temp_logs[task.id] = temp_log_path
+            self._temp_err_logs[task.id] = temp_err_path
             
             # Track the running task
             self.running_tasks[task.id] = process
@@ -924,23 +1071,29 @@ class KanbanDispatcher:
         Returns:
             Command as list of strings
         """
-        # Default: use praisonai-code run with the task as a prompt
+        # Default: use praisonai-code run --output json so stdout carries only
+        # the structured answer envelope without banners or Rich chrome.
         import shutil
         import sys
 
         runner = shutil.which("praisonai-code") or sys.executable
+        prompt = f'Task: {task.title}\n\nDetails: {task.body}'
         if runner == sys.executable:
             return [
                 runner,
                 "-m",
                 "praisonai_code",
                 "run",
-                f'Task: {task.title}\n\nDetails: {task.body}',
+                "--output",
+                "json",
+                prompt,
             ]
         return [
             runner,
             "run",
-            f'Task: {task.title}\n\nDetails: {task.body}',
+            "--output",
+            "json",
+            prompt,
         ]
     
     def _cleanup_completed_tasks(self, store: Any):
@@ -970,7 +1123,7 @@ class KanbanDispatcher:
                     # Get return code
                     return_code = process.returncode
                     
-                    # Read output from temp log file
+                    # Read stdout and stderr from their separate temp log files
                     stdout_data = ""
                     if hasattr(self, '_temp_logs') and task_id in self._temp_logs:
                         try:
@@ -981,6 +1134,14 @@ class KanbanDispatcher:
                             stdout_data = f"<log read error: {e}>"
                     else:
                         stdout_data = "<no log available>"
+
+                    stderr_data = ""
+                    if hasattr(self, '_temp_err_logs') and task_id in self._temp_err_logs:
+                        try:
+                            with open(self._temp_err_logs[task_id], 'r') as f:
+                                stderr_data = f.read()
+                        except Exception as e:
+                            logger.debug(f"Failed to read stderr log for task {task_id}: {e}")
                     
                     # Update task based on exit code
                     if return_code == 0:
@@ -990,6 +1151,7 @@ class KanbanDispatcher:
                         if self._integrate_worktree(task_id, store, run_id):
                             self._task_runs.pop(task_id, None)
                             continue
+                        answer = _extract_worker_answer(stdout_data)
                         # Success - mark as done FIRST so the terminal transition
                         # is the durable commit. If move_task fails the task stays
                         # claimed (not released for retry), avoiding a duplicate
@@ -1002,17 +1164,18 @@ class KanbanDispatcher:
                         if run_id is not None:
                             if self._close_run_safe(
                                 store, run_id, 'completed',
-                                summary=stdout_data[:500].strip(),
+                                summary=answer[:_MAX_SUMMARY_CHARS],
                                 metadata={'return_code': return_code},
                             ):
                                 self._task_runs.pop(task_id, None)
                         else:
                             self._task_runs.pop(task_id, None)
-                        store.add_comment(
-                            task_id, 
-                            self.worker_id, 
-                            f"Task completed successfully\n\nOutput:\n{stdout_data[:500]}"
+                        comment_body = (
+                            f"Task completed successfully\n\nOutput:\n{answer[:500]}"
+                            if answer
+                            else "Task completed successfully"
                         )
+                        store.add_comment(task_id, self.worker_id, comment_body)
                         
                         # KANBAN_TASK_DONE is emitted by the move_task('done')
                         # above. ('KANBAN_TASK_COMPLETED' was never a HookEvent
@@ -1023,7 +1186,28 @@ class KanbanDispatcher:
                         # Failed - close run as failed, count it, circuit-break.
                         # Forget the run id only once the close persists so a
                         # transient store error is retried on a later cycle.
-                        error_text = f"exit code {return_code}: {stdout_data[:500]}"
+                        envelope = _parse_json_envelope(stdout_data)
+                        if envelope is not None:
+                            reason = (
+                                _extract_error_reason(stdout_data)
+                                or _extract_error_reason(stderr_data)
+                                or str(envelope.get('status') or 'failed')
+                            )
+                            failure_snippet = reason[:500]
+                        elif stdout_data.strip():
+                            failure_snippet = (
+                                _extract_error_reason(stdout_data)
+                                or _extract_error_reason(stderr_data)
+                            )[:500]
+                        elif stderr_data.strip():
+                            failure_snippet = _extract_error_reason(stderr_data)[:500]
+                        else:
+                            failure_snippet = ""
+                        error_text = (
+                            f"exit code {return_code}: {failure_snippet}"
+                            if failure_snippet
+                            else f"exit code {return_code}"
+                        )
                         if run_id is not None:
                             if self._close_run_safe(
                                 store, run_id, 'failed',
@@ -1042,7 +1226,7 @@ class KanbanDispatcher:
                                 task_id,
                                 self.worker_id,
                                 f"Auto-blocked after repeated failures (exit code "
-                                f"{return_code})\n\nLast output:\n{stdout_data[:500]}"
+                                f"{return_code})\n\nLast output:\n{failure_snippet}"
                             )
                         elif circuit_broken is False:
                             try:
@@ -1057,7 +1241,7 @@ class KanbanDispatcher:
                                         task_id,
                                         self.worker_id,
                                         f"Task attempt failed with exit code {return_code} "
-                                        f"(will retry)\n\nOutput:\n{stdout_data[:500]}"
+                                        f"(will retry)\n\nOutput:\n{failure_snippet}"
                                     )
                         else:
                             # Failure accounting did not persist: do NOT blindly
@@ -1068,7 +1252,7 @@ class KanbanDispatcher:
                                 self.worker_id,
                                 f"Task attempt failed with exit code {return_code}, "
                                 f"but failure accounting did not persist; not "
-                                f"auto-releasing for retry.\n\nOutput:\n{stdout_data[:500]}"
+                                f"auto-releasing for retry.\n\nOutput:\n{failure_snippet}"
                             )
                         
                         # KANBAN_TASK_FAILED is emitted by store.record_failure()
@@ -1105,16 +1289,12 @@ class KanbanDispatcher:
         # Remove completed tasks from tracking and clean up temp logs
         for task_id in completed:
             del self.running_tasks[task_id]
-            
-            # Clean up temporary log file
+
+            # Clean up temporary stdout and stderr log files
             if hasattr(self, '_temp_logs') and task_id in self._temp_logs:
-                try:
-                    import os
-                    os.unlink(self._temp_logs[task_id])
-                except Exception as e:
-                    logger.warning(f"Failed to cleanup temp log for task {task_id}: {e}")
-                finally:
-                    del self._temp_logs[task_id]
+                _unlink_quiet(self._temp_logs.pop(task_id, None))
+            if hasattr(self, '_temp_err_logs') and task_id in self._temp_err_logs:
+                _unlink_quiet(self._temp_err_logs.pop(task_id, None))
     
     async def run_forever(self):
         """
@@ -1137,50 +1317,69 @@ class KanbanDispatcher:
         # Cleanup on exit
         await self._shutdown()
     
-    async def _shutdown(self):
-        """Clean shutdown - wait for running tasks."""
+    async def _shutdown(self, timeout: float = 30.0):
+        """Clean shutdown - wait for running tasks, then terminate remaining workers."""
         if self.running_tasks:
             logger.info(f"Waiting for {len(self.running_tasks)} running tasks to complete...")
             
-            # Give tasks 30 seconds to complete gracefully
-            timeout = 30
+            # Give tasks up to ``timeout`` seconds to complete gracefully
+            grace = max(0.0, float(timeout))
             start_time = time.time()
             
-            while self.running_tasks and (time.time() - start_time) < timeout:
+            while self.running_tasks and (time.time() - start_time) < grace:
                 store = self._get_kanban_store()
                 if store:
                     await self._run_blocking(self._cleanup_completed_tasks, store)
-                await asyncio.sleep(1)
+                if not self.running_tasks:
+                    break
+                remaining = grace - (time.time() - start_time)
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(1.0, remaining))
             
-            # Force terminate remaining tasks: signal every worker group
-            # first, then wait for them together off the event loop.
-            store = self._get_kanban_store()
-            for task_id, process in self.running_tasks.items():
-                logger.warning(f"Force terminating task {task_id}")
-                _terminate_worker(process)
-            await asyncio.gather(*(
-                asyncio.to_thread(_wait_quiet, process, 5)
-                for process in self.running_tasks.values()
-            ))
-            for task_id, process in self.running_tasks.items():
-                if process.poll() is None:
-                    logger.warning(f"Task {task_id} did not terminate in 5s; sending SIGKILL")
-                # Even if the worker exited, a descendant may have ignored
-                # SIGTERM, so always finish off the whole group.
-                _kill_worker_group(process)
+            if self.running_tasks:
+                # Force terminate remaining tasks: signal every worker group
+                # first, then wait for them together off the event loop.
+                store = self._get_kanban_store()
+                for task_id, process in self.running_tasks.items():
+                    logger.warning(f"Force terminating task {task_id}")
+                    _terminate_worker(process)
+                await asyncio.gather(*(
+                    asyncio.to_thread(_wait_quiet, process, 5)
+                    for process in self.running_tasks.values()
+                ))
+                for task_id, process in self.running_tasks.items():
+                    if process.poll() is None:
+                        logger.warning(f"Task {task_id} did not terminate in 5s; sending SIGKILL")
+                    # Even if the worker exited, a descendant may have ignored
+                    # SIGTERM, so always finish off the whole group.
+                    _kill_worker_group(process)
 
-            for task_id in list(self.running_tasks):
-                # Close any open run for the interrupted attempt so we do not
-                # leave dangling task_runs rows / stale current_run_id pointers.
-                run_id = self._task_runs.pop(task_id, None)
-                if store is not None and run_id is not None:
-                    self._close_run_safe(
-                        store, run_id, 'failed',
-                        error='Dispatcher shutdown terminated worker before completion',
-                    )
+                for task_id in list(self.running_tasks):
+                    # Close any open run for the interrupted attempt so we do not
+                    # leave dangling task_runs rows / stale current_run_id pointers.
+                    run_id = self._task_runs.pop(task_id, None)
+                    if store is not None and run_id is not None:
+                        self._close_run_safe(
+                            store, run_id, 'failed',
+                            error='Dispatcher shutdown terminated worker before completion',
+                        )
+                    if hasattr(self, '_temp_logs'):
+                        _unlink_quiet(self._temp_logs.pop(task_id, None))
+                    if hasattr(self, '_temp_err_logs'):
+                        _unlink_quiet(self._temp_err_logs.pop(task_id, None))
 
-            self.running_tasks.clear()
-            self._task_runs.clear()
+                self.running_tasks.clear()
+                self._task_runs.clear()
+
+        if hasattr(self, '_temp_logs'):
+            for path in list(self._temp_logs.values()):
+                _unlink_quiet(path)
+            self._temp_logs.clear()
+        if hasattr(self, '_temp_err_logs'):
+            for path in list(self._temp_err_logs.values()):
+                _unlink_quiet(path)
+            self._temp_err_logs.clear()
         
         logger.info("Kanban dispatcher shutdown complete")
 
@@ -1273,9 +1472,10 @@ async def start_kanban_dispatcher(max_concurrent: int = 3, poll_interval: float 
         logger.warning("Kanban dispatcher already running")
         return
     
-    # Check if disabled by environment
+    # Opt-in: a card created by a chat runs a coding agent on the server, so
+    # dispatch only starts when the operator explicitly sets PRAISONAI_KANBAN_DISPATCH=1.
     if not _is_dispatcher_enabled():
-        logger.info("Kanban dispatcher disabled by PRAISONAI_KANBAN_DISPATCH=0")
+        logger.info("Kanban dispatcher disabled (set PRAISONAI_KANBAN_DISPATCH=1 to enable)")
         return
     
     dispatcher = KanbanDispatcher(max_concurrent, poll_interval)
@@ -1312,8 +1512,10 @@ def is_dispatcher_running() -> bool:
 
 
 def _is_dispatcher_enabled() -> bool:
-    """Check if kanban dispatcher is enabled via environment variable."""
-    return os.environ.get('PRAISONAI_KANBAN_DISPATCH', '1').strip().lower() not in ('0', 'false', 'no')
+    """Check if kanban dispatcher is explicitly enabled via PRAISONAI_KANBAN_DISPATCH."""
+    return os.environ.get('PRAISONAI_KANBAN_DISPATCH', '').strip().lower() in (
+        '1', 'true', 'yes', 'on'
+    )
 
 
 def _env_int(name: str, default: int) -> int:

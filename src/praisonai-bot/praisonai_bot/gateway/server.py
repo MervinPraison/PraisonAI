@@ -2012,6 +2012,8 @@ class WebSocketGateway:
         
         # Scheduler tick background task
         self._scheduler_task: Optional[asyncio.Task] = None
+        # Lazily created kanban task dispatcher (when opted in)
+        self._kanban_dispatcher: Optional[Any] = None
         
         # Store last loaded config for diff-driven reload
         self._loaded_config: Optional[Dict[str, Any]] = None
@@ -5260,6 +5262,27 @@ class WebSocketGateway:
         except Exception as e:
             logger.debug("Drain notice not delivered to every client: %s", e)
 
+    async def _shutdown_kanban_dispatcher(self, timeout: Optional[float] = None) -> None:
+        """Shut down the gateway's lazy kanban dispatcher and global dispatcher if running."""
+        dispatcher = getattr(self, "_kanban_dispatcher", None)
+        self._kanban_dispatcher = None
+        if dispatcher is not None:
+            try:
+                shutdown_fn = dispatcher._shutdown
+                if timeout is not None and "timeout" in inspect.signature(shutdown_fn).parameters:
+                    await shutdown_fn(timeout=max(0.0, float(timeout)))
+                else:
+                    await shutdown_fn()
+            except Exception as e:
+                logger.warning("Error shutting down kanban dispatcher: %s", e)
+        try:
+            from .kanban_dispatcher import is_dispatcher_running, stop_kanban_dispatcher
+
+            if is_dispatcher_running():
+                await stop_kanban_dispatcher()
+        except Exception as e:
+            logger.warning("Error stopping global kanban dispatcher: %s", e)
+
     async def stop(self, drain_timeout: float = 10.0, grace: Optional[float] = None) -> None:
         """Stop the gateway server with graceful drain.
         
@@ -5272,6 +5295,8 @@ class WebSocketGateway:
                 configured; otherwise this is a plain no-op.
         """
         if not self._is_running:
+            if getattr(self, "_kanban_dispatcher", None) is not None:
+                await self._shutdown_kanban_dispatcher(timeout=drain_timeout)
             return
 
         # Issue #5079: arm a wall-clock shutdown deadline so a teardown step
@@ -5288,6 +5313,7 @@ class WebSocketGateway:
 
     async def _stop_inner(self, drain_timeout: float) -> None:
         """The ordered teardown, bounded by the shutdown deadline (#5079)."""
+        stop_start = time.monotonic()
         # Flip readiness to draining BEFORE draining so load balancers stop
         # routing new traffic while in-flight sessions finish. Keep _is_running
         # True so liveness (/live) still reports the process as alive during drain.
@@ -5310,6 +5336,11 @@ class WebSocketGateway:
             await self._hook_coalescer.aclose()
 
         await self._stop_outbound_hooks()
+
+        if self._scheduler_task is not None and hasattr(self._scheduler_task, "cancel"):
+            self._scheduler_task.cancel()
+        remaining_kanban = max(0.0, float(drain_timeout) - (time.monotonic() - stop_start))
+        await self._shutdown_kanban_dispatcher(timeout=remaining_kanban)
         
         self._is_running = False
         
@@ -16637,6 +16668,7 @@ class WebSocketGateway:
             if drain_timeout_cfg and drain_timeout_cfg > 0:
                 drain_deadline += float(drain_timeout_cfg)
             self._arm_shutdown_deadline(drain_deadline)
+            drain_overall_start = time.monotonic()
             try:
                 if self._config_watch_task:
                     self._config_watch_task.cancel()
@@ -16658,7 +16690,6 @@ class WebSocketGateway:
                 # shutdown drain: track elapsed across both phases so channel
                 # bots + websocket sessions don't sum to 2 * drain_timeout.
                 # No-op when unset (today's behaviour).
-                drain_overall_start = time.monotonic()
                 await self.stop_channels(drain_timeout=drain_timeout_cfg)
                 if drain_timeout_cfg and drain_timeout_cfg > 0:
                     remaining = drain_timeout_cfg - (time.monotonic() - drain_overall_start)
@@ -16670,8 +16701,16 @@ class WebSocketGateway:
                         except Exception as e:
                             logger.warning("Error draining websocket sessions: %s", e)
             finally:
-                self._cancel_shutdown_deadline()
-                self._release_locks()
+                try:
+                    kanban_timeout = (
+                        max(0.0, float(drain_timeout_cfg) - (time.monotonic() - drain_overall_start))
+                        if drain_timeout_cfg and drain_timeout_cfg > 0
+                        else 0.0
+                    )
+                    await self._shutdown_kanban_dispatcher(timeout=kanban_timeout)
+                finally:
+                    self._cancel_shutdown_deadline()
+                    self._release_locks()
 
 
 class _OwnerAwareResolver:
