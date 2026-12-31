@@ -52,12 +52,91 @@ def _isolated_knowledge_store(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
 
+def _has_package(name: str) -> bool:
+    """Return True if *name* is importable, treating blocked/missing specs as absent."""
+    try:
+        return find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+class _WordWindowChunk:
+    """Minimal chunk object matching chonkie's ``.text`` attribute."""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def __str__(self) -> str:
+        return self.text
+
+
+class _WordWindowChunker:
+    """Deterministic offline chunker used only when optional ``chonkie`` is absent."""
+
+    def __init__(self, chunk_size: int = 512, chunk_overlap: int = 0, **kwargs):
+        self.chunk_size = max(1, int(chunk_size or 512))
+        self.chunk_overlap = max(0, int(chunk_overlap or 0))
+
+    def _chunk_one(self, text: str):
+        import re
+
+        tokens = list(re.finditer(r"\S+", text))
+        if not tokens:
+            return []
+        if len(tokens) <= self.chunk_size:
+            return [_WordWindowChunk(text)]
+        step = max(1, self.chunk_size - min(self.chunk_overlap, self.chunk_size - 1))
+        chunks = []
+        i = 0
+        while i < len(tokens):
+            end = min(i + self.chunk_size, len(tokens))
+            chunks.append(
+                _WordWindowChunk(text[tokens[i].start():tokens[end - 1].end()])
+            )
+            if end >= len(tokens):
+                break
+            i += step
+        return chunks
+
+    def __call__(self, text):
+        if isinstance(text, list):
+            return [self._chunk_one(item) for item in text]
+        return self._chunk_one(text)
+
+
 @pytest.fixture
 def knowledge_dependencies():
-    """Require the optional local chunker and vector store for ingestion."""
-    for package in ("chonkie", "chromadb"):
-        if find_spec(package) is None:
-            pytest.skip(f"Optional knowledge dependency {package} is not installed")
+    """Require the optional local vector store for default-backend ingestion.
+
+    ``chonkie`` is handled by ``_offline_chunker_when_chonkie_missing`` so
+    non-chonkie ingestion tests still run when only ``chonkie`` is absent.
+    """
+    if not _has_package("chromadb"):
+        pytest.skip("Optional knowledge dependency chromadb is not installed")
+
+
+@pytest.fixture(autouse=True)
+def _offline_chunker_when_chonkie_missing(monkeypatch, request):
+    """Provide a lightweight fallback chunker when optional ``chonkie`` is absent.
+
+    When ``chonkie`` is installed this fixture is a no-op so tests exercise the
+    real chunker. Suites that specifically verify the missing-chonkie
+    ``ImportError`` opt out.
+    """
+    if _has_package("chonkie"):
+        yield
+        return
+    if request.node.fspath.basename in {
+        "test_chunking_embeddings_import.py",
+        "test_knowledge_without_chonkie.py",
+    }:
+        yield
+        return
+    from praisonaiagents.knowledge.chunking import Chunking
+
+    fallback_map = {name: _WordWindowChunker for name in Chunking.CHUNKER_PARAMS}
+    monkeypatch.setattr(Chunking, "SUPPORTED_CHUNKERS", fallback_map)
+    yield
 
 
 @pytest.fixture(autouse=True)
