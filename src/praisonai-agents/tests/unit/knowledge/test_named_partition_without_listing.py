@@ -2,6 +2,7 @@
 
 import logging
 import sqlite3
+import threading
 
 import pytest
 
@@ -9,7 +10,13 @@ from praisonaiagents import Agent
 from praisonaiagents.config import KnowledgeConfig, MemoryConfig
 from praisonaiagents.knowledge import Knowledge
 from praisonaiagents.knowledge.adapters.factories import SQLiteKnowledgeAdapter
-from praisonaiagents.knowledge.indexing import index_source, partition_entries
+from praisonaiagents.knowledge.indexing import (
+    _PartitionState,
+    _delete_kept,
+    index_source,
+    partition_entries,
+)
+from praisonaiagents.knowledge.models import SearchResultItem
 
 
 @pytest.fixture(autouse=True)
@@ -412,3 +419,94 @@ def test_named_partition_outage_is_still_waited_out(tmp_path, monkeypatch, error
     agent._knowledge_retry_at = 0
     assert "30 days" in agent.retrieve("refund window").context
     assert _row_count(db) == 1
+
+
+def test_duck_typed_knowledge_without_memory_indexes_and_handles_delete(caplog):
+    class DuckKnowledge:
+        def __init__(self):
+            self.stored = []
+
+        def store(self, text, **kwargs):
+            self.stored.append((text, kwargs))
+            return {"ok": True}
+
+    duck = DuckKnowledge()
+    partition = {"user_id": "u1", "agent_id": "handbook"}
+    stored = partition_entries(duck, partition, "handbook")
+    assert stored == {}
+    index_source(duck, "The office opens at nine.", partition, stored)
+    assert [text for text, _ in duck.stored] == ["The office opens at nine."]
+
+    # _delete_kept must not require .memory on empty or non-empty lists.
+    assert _delete_kept(duck, []) == []
+    entry = SearchResultItem(id="e1", metadata={})
+    assert _delete_kept(duck, [entry]) == [entry]
+
+    # Duck-typed Knowledge with memory=None enters the unsupported-listing branch safely.
+    class NoneMemoryKnowledge(DuckKnowledge):
+        memory = None
+
+    with caplog.at_level(logging.WARNING):
+        state = partition_entries(NoneMemoryKnowledge(), dict(partition), "handbook")
+    assert isinstance(state, _PartitionState)
+    assert any("'handbook' keeps the copies" in r.getMessage() for r in caplog.records)
+
+
+def test_partition_state_sequential_writes_do_not_clobber_other_instance(tmp_path):
+    kb = Knowledge(config={"vector_store": {"provider": "custom", "config": {"path": str(tmp_path / "seq")}}})
+    partition = {"user_id": "u1", "agent_id": "shared"}
+
+    state_a = _PartitionState.load(kb, partition)
+    state_b = _PartitionState.load(kb, partition)
+
+    state_a.set_record("S1", entries=[SearchResultItem(id="a1", metadata={"source_hash": "h1", "chunks": 1})])
+    assert state_a._touched == set()
+
+    state_b.set_record("S1", entries=[SearchResultItem(id="b1", metadata={"source_hash": "h2", "chunks": 1})])
+    state_a.set_record("S2", entries=[SearchResultItem(id="a2", metadata={"source_hash": "h3", "chunks": 1})])
+
+    reloaded = _PartitionState.load(kb, partition)
+    assert [e.id for e in reloaded["S1"]] == ["b1"]
+    assert [e.id for e in reloaded["S2"]] == ["a2"]
+
+    # Clearing all sources removes the persisted state file under the lock.
+    reloaded.set_record("S1", entries=[], stale_ids=[])
+    reloaded.set_record("S2", entries=[], stale_ids=[])
+    assert not list((tmp_path / "home" / "knowledge").glob(".partition_state-*.json"))
+
+
+def test_partition_state_concurrent_saves_preserve_all_sources(tmp_path):
+    kb = Knowledge(config={"vector_store": {"provider": "custom", "config": {"path": str(tmp_path / "conc")}}})
+    partition = {"user_id": "u1", "agent_id": "shared"}
+    workers = 12
+    per_worker = 3
+    barrier = threading.Barrier(workers)
+    errors = []
+
+    def worker(idx: int) -> None:
+        try:
+            state = _PartitionState.load(kb, partition)
+            barrier.wait(timeout=10)
+            for j in range(per_worker):
+                src = f"source-{idx}-{j}"
+                state.set_record(
+                    src,
+                    entries=[SearchResultItem(id=f"id-{idx}-{j}", metadata={"source_hash": f"h-{idx}-{j}", "chunks": 1})],
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert not errors
+    reloaded = _PartitionState.load(kb, partition)
+    for i in range(workers):
+        for j in range(per_worker):
+            src = f"source-{i}-{j}"
+            assert src in reloaded, f"lost update for {src}"
+            assert [e.id for e in reloaded[src]] == [f"id-{i}-{j}"]
+

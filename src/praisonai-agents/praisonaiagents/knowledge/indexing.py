@@ -927,9 +927,16 @@ def _result_ids(result: Any) -> List[str]:
 
 def _delete_kept(knowledge: Any, entries: Optional[list]) -> list:
     """Delete ``entries`` and return those the store kept."""
-    store, kept = knowledge.memory, []
+    if not entries:
+        return []
+    store = getattr(knowledge, "memory", None)
+    if store is None or not callable(getattr(store, "delete", None)):
+        kept = list(entries)
+        logger.warning("Could not delete outdated knowledge entries %s", [e.id for e in kept])
+        return kept
+    kept = []
     exists = getattr(type(store), "exists", None)
-    for entry in entries or ():
+    for entry in entries:
         try:
             if store.delete(entry.id) is False:
                 still_there = exists(store, entry.id) if exists else (
@@ -995,6 +1002,10 @@ def clear_partition_state(knowledge: Any, scope: Optional[Dict[str, Any]] = None
             os.remove(state_file)
         except OSError as e:
             logger.debug("Could not remove partition state %s: %s", state_file, e)
+
+
+class _EmptyPartitionState(Exception):
+    """Internal control-flow signal: merged partition state is empty and was removed."""
 
 
 class _PartitionState(dict):
@@ -1084,28 +1095,49 @@ class _PartitionState(dict):
         self.set_record(source_id, entries=kept_later)
 
     def save(self) -> None:
-        try:
-            merged: Dict[str, Any] = {}
-            if os.path.exists(self._state_file):
-                try:
-                    with open(self._state_file, "r", encoding="utf-8") as f:
-                        existing = (json.load(f) or {}).get("sources")
-                    if isinstance(existing, dict):
-                        merged = dict(existing)
-                except (OSError, ValueError) as e:
-                    logger.debug("Could not merge existing partition state %s: %s", self._state_file, e)
-            for source_id in self._touched:
-                if source_id in self._records:
-                    merged[source_id] = self._records[source_id]
+        if not self._touched:
+            return
+        from ..utils.atomic_io import update_json
+
+        touched = set(self._touched)
+        snapshot = {s: self._records[s] for s in touched if s in self._records}
+
+        def _validate(data: Any) -> None:
+            if not isinstance(data, dict) or (
+                "sources" in data and not isinstance(data["sources"], dict)
+            ):
+                raise ValueError("not a partition state record")
+
+        def _mutate(data: Dict[str, Any]) -> None:
+            sources = data.get("sources")
+            merged = dict(sources) if isinstance(sources, dict) else {}
+            for source_id in touched:
+                if source_id in snapshot:
+                    merged[source_id] = snapshot[source_id]
                 else:
                     merged.pop(source_id, None)
             if not merged:
-                if os.path.exists(self._state_file):
+                try:
                     os.remove(self._state_file)
-                return
-            os.makedirs(os.path.dirname(self._state_file) or ".", exist_ok=True)
-            from ..utils.atomic_io import atomic_write_json
-            atomic_write_json(self._state_file, {"scope": self._scope, "sources": merged}, indent=2)
+                except FileNotFoundError:
+                    pass
+                raise _EmptyPartitionState
+            data.clear()
+            data["scope"] = self._scope
+            data["sources"] = merged
+
+        try:
+            try:
+                update_json(
+                    self._state_file,
+                    _mutate,
+                    default=lambda: {"scope": self._scope, "sources": {}},
+                    validate=_validate,
+                    indent=2,
+                )
+            except _EmptyPartitionState:
+                pass
+            self._touched.clear()
         except (OSError, IOError) as e:
             logger.warning("Failed to save partition state %s: %s", self._state_file, e)
 
@@ -1155,7 +1187,7 @@ def partition_entries(knowledge: Any, partition: Dict[str, Any], agent_id: str) 
             listing.error, (AttributeError, TypeError, NotImplementedError)
         )
         if partition["agent_id"] == agent_id:  # Named by the user, maybe shared: it cannot move
-            if not callable(getattr(knowledge.memory, "delete", None)):
+            if not callable(getattr(getattr(knowledge, "memory", None), "delete", None)):
                 logger.warning(
                     "Knowledge partition %r keeps the copies of earlier starts, also outdated ones, "
                     "because its store cannot list or delete them. Delete them there after a source changed.",
