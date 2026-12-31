@@ -534,16 +534,137 @@ async def test_linear_keeps_a_reply_that_linear_did_not_take(monkeypatch, tmp_pa
 
 def test_all_shipped_adapters_use_the_mixin():
     """Regression guard: every channel adapter mixes in durable delivery."""
+    from praisonai_bot.bots.telegram import TelegramBot
     from praisonai_bot.bots.slack import SlackBot
     from praisonai_bot.bots.discord import DiscordBot
     from praisonai_bot.bots.whatsapp import WhatsAppBot
+    from praisonai_bot.bots.signal import SignalBot
     from praisonai_bot.bots.email import EmailBot
     from praisonai_bot.bots.linear import LinearBot
     from praisonai_bot.bots.agentmail import AgentMailBot
 
-    for bot_cls in (SlackBot, DiscordBot, WhatsAppBot, EmailBot, LinearBot, AgentMailBot):
+    for bot_cls in (
+        TelegramBot,
+        SlackBot,
+        DiscordBot,
+        WhatsAppBot,
+        SignalBot,
+        EmailBot,
+        LinearBot,
+        AgentMailBot,
+    ):
         assert issubclass(bot_cls, OutboundResilienceMixin), bot_cls.__name__
         assert getattr(bot_cls, "_outbound_platform", "")
+
+
+@pytest.mark.asyncio
+async def test_telegram_sends_through_deliver_outbound_and_tracks_sending(monkeypatch, tmp_path):
+    """Telegram send_message and _send_long_message route through deliver_outbound.
+
+    Using the shared OutboundResilienceMixin.deliver_outbound helper ensures
+    in-flight sends (including retries) enter ``self._session.sending()`` so a
+    graceful drain waits for them, matching every other channel adapter.
+    """
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots.telegram import TelegramBot
+    from praisonai_bot.gateway import pairing
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
+
+    config = BotConfig(token="123:synthetic", max_message_length=16)
+    bot = TelegramBot(token="123:synthetic", config=config)
+
+    deliver_calls = []
+    orig_deliver_outbound = bot.deliver_outbound
+
+    async def spy_deliver_outbound(send_func, **kwargs):
+        deliver_calls.append(kwargs)
+        return await orig_deliver_outbound(send_func, **kwargs)
+
+    monkeypatch.setattr(bot, "deliver_outbound", spy_deliver_outbound)
+
+    observed_sends = []
+    observed_running = []
+    sent_kwargs = []
+
+    async def send_message(**kwargs):
+        observed_sends.append(bot._session._sends)
+        observed_running.append(bot._session.running_turns())
+        sent_kwargs.append(kwargs)
+        return SimpleNamespace(message_id=len(sent_kwargs))
+
+    bot._application = SimpleNamespace(bot=SimpleNamespace(send_message=send_message))
+
+    await bot.send_message("42", "hi", reply_to="7", thread_id="99")
+    await bot._send_long_message(42, "short", reply_to=7, message_thread_id=99)
+    await bot._send_long_message(42, "😀" * 12, reply_to=7, message_thread_id=99)
+
+    assert len(deliver_calls) == len(sent_kwargs) >= 4
+    assert all(s == 1 for s in observed_sends)
+    assert all(r >= 1 for r in observed_running)
+    assert bot._session._sends == 0
+    # Chunked path preserves thread_id on every chunk and reply_to only on first.
+    chunk_calls = sent_kwargs[2:]
+    assert len(chunk_calls) >= 2
+    assert chunk_calls[0].get("reply_to_message_id") == 7
+    assert all("reply_to_message_id" not in c for c in chunk_calls[1:])
+    assert all(c.get("message_thread_id") == 99 for c in chunk_calls)
+
+
+@pytest.mark.asyncio
+async def test_telegram_transient_failure_retries_via_deliver_outbound_and_replays_after_restart(
+    monkeypatch, tmp_path
+):
+    """Failed Telegram replies retry via deliver_outbound, persist on disk, and replay on restart."""
+    from praisonaiagents.bots import BotConfig
+    from praisonai_bot.bots.telegram import TelegramBot
+    from praisonai_bot.gateway import pairing
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
+
+    config = BotConfig(token="456:synthetic")
+    config.outbound_resilience = SimpleNamespace(
+        enabled=True, initial_ms=1, max_ms=2, factor=1.0, max_attempts=2, jitter=0.0,
+    )
+    bot = TelegramBot(token="456:synthetic", config=config)
+
+    attempts = []
+
+    async def always_transient(**kwargs):
+        attempts.append((bot._session._sends, kwargs))
+        raise ConnectionError("connection reset by peer")
+
+    bot._application = SimpleNamespace(bot=SimpleNamespace(send_message=always_transient))
+
+    with pytest.raises(ConnectionError):
+        await bot._send_long_message(42, "unsent reply", reply_to=7, message_thread_id=88)
+
+    assert len(attempts) == 2
+    assert [sends for sends, _ in attempts] == [1, 1]
+    assert bot._session._sends == 0
+    assert bot._outbound_dlq is not None
+    assert bot._outbound_dlq.size() == 1
+
+    # Simulate gateway restart with a fresh TelegramBot instance for the same account.
+    restarted = TelegramBot(token="456:synthetic", config=BotConfig(token="456:synthetic"))
+    replayed = []
+
+    async def replay_send(**kwargs):
+        replayed.append(kwargs)
+        return SimpleNamespace(message_id=99)
+
+    restarted._application = SimpleNamespace(bot=SimpleNamespace(send_message=replay_send))
+    await WebSocketGateway._replay_outbound_dlq(restarted)
+
+    assert len(replayed) == 1
+    assert replayed[0]["chat_id"] == 42
+    assert replayed[0]["reply_to_message_id"] == 7
+    assert replayed[0]["message_thread_id"] == 88
+    assert "unsent reply" in replayed[0]["text"]
+    assert restarted._outbound_dlq.size() == 0
 
 
 @pytest.mark.asyncio
