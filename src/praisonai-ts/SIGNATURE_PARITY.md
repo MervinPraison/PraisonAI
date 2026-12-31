@@ -209,7 +209,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1326`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1333`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:1850`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 23 TS-only of 24
 
@@ -249,7 +249,7 @@ TS-only members: `previousResult`?, `options`?, `output`?, `resumeRunId`?, `retu
 
 ### `AgentTeam.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3190`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3197`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:1660`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 8
 
@@ -438,7 +438,7 @@ TS-only members: `options`?
 
 ### `FileTracker.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:395`
+- Python: `src/praisonai-agents/praisonaiagents/knowledge/indexing.py:406`
 - TypeScript: `src/praisonai-ts/src/knowledge/indexing.ts:613`
 - Counts: 2 python params: 1 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 0 TS-only of 2
 
