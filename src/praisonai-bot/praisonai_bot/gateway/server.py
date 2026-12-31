@@ -10777,12 +10777,13 @@ class WebSocketGateway:
                 self._seed_from_row(payload)
             return delivered
 
-        from praisonai_bot.bots._delivery import _annotate_recovered_payload
+        from praisonai_bot.bots._delivery import _annotate_outbox_payload
         from praisonai_bot.scheduler._handoff import kept_origin
 
-        # A send that a crash cut off may have arrived, so its repeat says so.
+        # A send that a crash cut off or left uncertain may have arrived, so
+        # its repeat carries the appropriate possible-duplicate warning.
         await outbox.drain(
-            _send, recovery_annotator=_annotate_recovered_payload,
+            _send, recovery_annotator=_annotate_outbox_payload,
             _checkpoint=True, _accept=accept,
         )
 
@@ -12879,7 +12880,12 @@ class WebSocketGateway:
             return sent
 
         try:
-            redelivered = await dlq.redeliver(_send, prepare=_label)
+            redelivered = await dlq.redeliver(
+                _send,
+                prepare=_label,
+                max_length=limit if isinstance(limit, int) and limit > 0 else None,
+                length_unit=unit,
+            )
         except Exception as exc:  # pragma: no cover — recovery is best-effort
             logger.debug("Outbound crash-replay skipped: %s", exc)
             return

@@ -37,7 +37,8 @@ Storage schema::
         attempts INTEGER DEFAULT 0,
         last_attempt REAL,
         error TEXT,
-        sent_at REAL
+        sent_at REAL,
+        uncertain INTEGER NOT NULL DEFAULT 0
     )
 
 Public API:
@@ -105,6 +106,9 @@ class OutboundEntry:
     last_attempt: Optional[float]
     error: Optional[str]
     sent_at: Optional[float]
+    # Durable possible-duplicate marker: true once a send outcome is
+    # uncertain. Survives claims, failures, dead-lettering, and manual retry.
+    uncertain: bool = False
 
 
 class OutboundQueue:
@@ -232,7 +236,8 @@ class OutboundQueue:
                     last_attempt REAL,
                     error TEXT,
                     sent_at REAL,
-                    lane_key TEXT
+                    lane_key TEXT,
+                    uncertain INTEGER NOT NULL DEFAULT 0
                 )
             """)
             # Migrate pre-lane databases: add the per-conversation ordering
@@ -247,6 +252,16 @@ class OutboundQueue:
             conn.execute(
                 "UPDATE outbound_queue SET lane_key = target WHERE lane_key IS NULL"
             )
+            # Durable uncertainty marker, independent of status/error so later
+            # state transitions cannot drop the possible-duplicate warning.
+            if "uncertain" not in cols:
+                conn.execute(
+                    "ALTER TABLE outbound_queue ADD COLUMN uncertain INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    "UPDATE outbound_queue SET uncertain = 1 "
+                    "WHERE status = 'uncertain' OR error LIKE 'Delivery uncertain:%'"
+                )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_status ON outbound_queue(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ts ON outbound_queue(ts)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sent_at ON outbound_queue(sent_at)")
@@ -405,7 +420,7 @@ class OutboundQueue:
             cur = conn.execute("""
                 UPDATE outbound_queue
                 SET status = 'uncertain', error = ?, last_attempt = ?,
-                    attempts = attempts + 1
+                    attempts = attempts + 1, uncertain = 1
                 WHERE id = ? AND status IN ('pending', 'sending', 'recovered', 'uncertain', 'failed')
             """, (error, time.time(), entry_id))
             conn.commit()
@@ -470,7 +485,7 @@ class OutboundQueue:
                 cur = conn.execute("""
                     UPDATE outbound_queue
                     SET status = 'uncertain', error = ?, last_attempt = ?,
-                        attempts = attempts + 1
+                        attempts = attempts + 1, uncertain = 1
                     WHERE id = ? AND status IN ('sending', 'uncertain')
                 """, (error, time.time(), entry_id))
             elif keep_recovered and not permanent:
@@ -578,9 +593,12 @@ class OutboundQueue:
                 continue
             
             # Effectively-once: an entry recovered from a mid-send crash or
-            # left delivery-uncertain may have already been delivered. Reconcile
-            # before re-dispatch so the user does not receive a duplicate.
-            if entry.status in ("recovered", "uncertain") and reconciler is not None:
+            # marked delivery-uncertain (including across later status/error
+            # changes) may have already been delivered. Reconcile before
+            # re-dispatch so the user does not receive a duplicate.
+            if (
+                entry.status in ("recovered", "uncertain") or entry.uncertain
+            ) and reconciler is not None:
                 try:
                     if await reconciler(entry):
                         # Only treat as delivered if the terminal write actually
@@ -608,7 +626,7 @@ class OutboundQueue:
             # than demoting it to 'failed' and dropping the recovery label on the
             # next retry.
             was_recovered = entry.status == "recovered"
-            was_uncertain = entry.status == "uncertain"
+            was_uncertain = bool(entry.uncertain) or entry.status == "uncertain"
 
             try:
                 # Attempt delivery
@@ -810,7 +828,8 @@ class OutboundQueue:
             stale_claim_cutoff = time.time() - _SEND_CLAIM_SECONDS
             select_cols = """
                 SELECT id, ts, idempotency_key, target, payload, metadata,
-                       status, attempts, last_attempt, error, sent_at
+                       status, attempts, last_attempt, error, sent_at,
+                       COALESCE(uncertain, 0)
             """
             if self.ordering == "strict":
                 # Gate each lane to its head: join to the earliest non-terminal
@@ -844,7 +863,14 @@ class OutboundQueue:
             
             rows = conn.execute(query, params).fetchall()
             
-        return [OutboundEntry(*row) for row in rows]
+        return [self._entry_from_row(row) for row in rows]
+
+    @staticmethod
+    def _entry_from_row(row: Any) -> OutboundEntry:
+        values = list(row)
+        if len(values) > 11:
+            values[11] = bool(values[11])
+        return OutboundEntry(*values)
     
     def _extract_id_from_key(self, key: str) -> int:
         """Extract entry ID from tracking key."""
@@ -1046,14 +1072,15 @@ class OutboundQueue:
             rows = conn.execute(
                 """
                 SELECT id, ts, idempotency_key, target, payload, metadata,
-                       status, attempts, last_attempt, error, sent_at
+                       status, attempts, last_attempt, error, sent_at,
+                       COALESCE(uncertain, 0)
                 FROM outbound_queue
                 """
                 + where
                 + " ORDER BY ts DESC LIMIT ?",
                 params,
             ).fetchall()
-        return [OutboundEntry(*row) for row in rows]
+        return [self._entry_from_row(row) for row in rows]
 
     def stats(self) -> Dict[str, int]:
         """Return a per-status count map (e.g. ``{"pending": 3, "failed": 1}``).

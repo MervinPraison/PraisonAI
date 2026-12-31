@@ -384,6 +384,78 @@ def _label_uncertain_entry(entry: OutboundDLQEntry) -> OutboundDLQEntry:
     return replace(entry, reply_text=POSSIBLE_DUPLICATE_NOTE + text)
 
 
+# Platform message-size limits used when replaying a labelled uncertain reply.
+# Telegram measures text in UTF-16 code units; the others use code points.
+_REPLAY_LIMITS: dict[str, tuple[int, str]] = {
+    "telegram": (4096, "utf16"),
+    "discord": (2000, "codepoints"),
+    "whatsapp": (4096, "codepoints"),
+    "slack": (4000, "codepoints"),
+}
+
+
+def _replay_limit_for(
+    platform: str, max_length: Optional[int], length_unit: Optional[str],
+) -> Optional[tuple[int, str]]:
+    """Return the message limit for a replay, explicit override first."""
+    if isinstance(max_length, int) and max_length > 0:
+        return max_length, length_unit or "codepoints"
+    key = (platform or "").split("/", 1)[0].lower()
+    return _REPLAY_LIMITS.get(key)
+
+
+def _split_reply_text(
+    text: str, max_length: Optional[int], length_unit: Optional[str],
+) -> List[str]:
+    """Split ``text`` into chunks within ``max_length`` while preserving it exactly.
+
+    Unlike the markdown-aware reply chunker this does not trim boundaries:
+    concatenating the result reproduces the complete labelled reply (including
+    the duplicate warning), so a long reply is not silently mutated or lost.
+    """
+    if not isinstance(max_length, int) or max_length <= 0:
+        return [text]
+    unit = length_unit or "codepoints"
+    from ._chunk import _calculate_length
+
+    if _calculate_length(text, unit) <= max_length:
+        return [text]
+    chunks: List[str] = []
+    remaining = text
+    while remaining and _calculate_length(remaining, unit) > max_length:
+        lo, hi = 0, len(remaining)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _calculate_length(remaining[:mid], unit) <= max_length:
+                lo = mid
+            else:
+                hi = mid - 1
+        cut = max(1, lo)
+        window = remaining[:cut]
+        # Prefer a natural boundary in the second half, keeping the separator.
+        boundary = max(window.rfind("\n"), window.rfind(" "))
+        if boundary >= max(0, cut // 2):
+            cut = boundary + 1
+        chunks.append(remaining[:cut])
+        remaining = remaining[cut:]
+    if remaining:
+        chunks.append(remaining)
+    return chunks or [text]
+
+
+def _entry_chunks(
+    entry: OutboundDLQEntry,
+    max_length: Optional[int],
+    length_unit: Optional[str],
+) -> List[OutboundDLQEntry]:
+    if not isinstance(max_length, int) or max_length <= 0:
+        return [entry]
+    chunks = _split_reply_text(entry.reply_text, max_length, length_unit)
+    if len(chunks) <= 1:
+        return [entry]
+    return [replace(entry, reply_text=chunk) for chunk in chunks]
+
+
 class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
     """SQLite-backed store for outbound bot messages that are not delivered yet.
 
@@ -593,31 +665,40 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         finally:
             _sending.discard(self._key(row_id))
 
-    def _claim(self, row_id: int) -> bool:
-        """Reserve a row for a resend; ``False`` if it is being sent or gone."""
+    def _claim(self, row_id: int) -> Optional[str]:
+        """Reserve a row for a resend; return its fresh error, or None if unclaimable.
+
+        The current ``error`` value is read inside the claim transaction so a
+        replay uses the outcome recorded before the claim (for example an
+        uncertain result written by another replay after this one listed rows).
+        """
         key = self._key(row_id)
         with _sending_lock:
             if key in _sending:
-                return False
+                return None
             _sending.add(key)
         claimed = False
+        claimed_error: Optional[str] = None
         try:
             # Read again: the row may have been sent since it was listed.
             with self._lock, self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")  # one process at a time reads and takes the row
                 row = conn.execute(
-                    "SELECT owner_until, COALESCE(owner_pid, 0) FROM outbound_entries WHERE id = ?", (row_id,)
+                    "SELECT owner_until, COALESCE(owner_pid, 0), COALESCE(error, '') "
+                    "FROM outbound_entries WHERE id = ?",
+                    (row_id,),
                 ).fetchone()
-                if row is not None and not self._sent_by_another_process(*row):
+                if row is not None and not self._sent_by_another_process(row[0], row[1]):
                     conn.execute(
                         "UPDATE outbound_entries SET owner_pid = ?, owner_until = ? WHERE id = ?",
                         (os.getpid(), time.time() + _OWNER_TRUST_SECONDS, row_id),
                     )
                     claimed = True
+                    claimed_error = str(row[2])
         finally:
             if not claimed:
                 _sending.discard(key)
-        return claimed
+        return claimed_error
 
     def _increment_attempts(self, entry_id: int) -> None:
         """Count a failed resend and give the row up, so another process can take it."""
@@ -722,6 +803,8 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         handler: Callable[[OutboundDLQEntry], Awaitable[bool]],
         *,
         limit: int = 100,
+        max_length: Optional[int] = None,
+        length_unit: Optional[str] = None,
     ) -> int:
         """Replay up to ``limit`` entries through ``handler``.
 
@@ -729,36 +812,22 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         the entry is deleted. Otherwise increments ``attempts`` for retry.
         Entries that are being sent right now are skipped.
 
+        A reply parked after an uncertain send is labelled as a possible
+        duplicate and, when the labelled text exceeds the platform message
+        limit (e.g. Telegram's 4096 UTF-16 units), split into multiple
+        platform-sized entries sent in order through ``handler``. The full
+        original reply and the duplicate warning are preserved exactly.
+
         Returns the number of successfully replayed (deleted) entries.
         """
-        entries = self._list_oldest_first(limit)
-        success_count = 0
-
-        for entry in entries:
-            if not self._claim(entry.id):
-                continue
-            # A reply parked after an uncertain send may already have reached
-            # the user; label any later replay as a possible duplicate.
-            if entry.error.startswith(UNCERTAIN_ERROR_PREFIX):
-                entry = _label_uncertain_entry(entry)
-            try:
-                success = await handler(entry)
-                if success:
-                    self._delete_entry(entry.id)
-                    success_count += 1
-                else:
-                    self._increment_attempts(entry.id)
-            except Exception as e:
-                logger.warning(f"Replay handler error for entry {entry.id}: {e}")
-                if classify_send_outcome(e) is DeliveryOutcome.UNCERTAIN:
-                    self._set_error_sync(
-                        entry.id, f"{UNCERTAIN_ERROR_PREFIX} {type(e).__name__}: {e}"
-                    )
-                self._increment_attempts(entry.id)
-            finally:
-                _sending.discard(self._key(entry.id))
-
-        return success_count
+        return await self._replay_rows(
+            handler,
+            limit=limit,
+            prepare=None,
+            max_length=max_length,
+            length_unit=length_unit,
+            redelivery=False,
+        )
 
     async def redeliver(
         self,
@@ -766,6 +835,8 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         *,
         limit: int = 100,
         prepare: Optional[Callable[[str], str]] = None,
+        max_length: Optional[int] = None,
+        length_unit: Optional[str] = None,
     ) -> int:
         """Boot-time drain of parked replies through ``send`` (Issue #3862).
 
@@ -787,46 +858,98 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         ``prepare`` changes the text before it is sent, for example to add a
         note. Do it here and not in ``send``: a failed send parks the text that
         it tried, and only a text known here is recognised as the same reply.
+        Labelled replies that exceed the platform limit are split into multiple
+        ordered sends within that limit.
 
         Returns the number of successfully redelivered (deleted) entries.
         """
-        return await self.replay(
-            lambda entry: self._redeliver_one(send, entry, prepare),
+        async def deliver_one(entry: OutboundDLQEntry) -> bool:
+            # Scope the nested-park suppression to *this* send only, so a
+            # re-failed redelivery keeps its single row while unrelated
+            # concurrent failures are still persisted (Issue #3862).
+            self._redelivering = self._park_signature(
+                entry.platform, entry.channel_id, entry.reply_text,
+                entry.thread_id, entry.reply_to,
+            )
+            try:
+                await send(entry)
+                return True
+            finally:
+                self._redelivering = None
+
+        return await self._replay_rows(
+            deliver_one,
             limit=limit,
+            prepare=prepare,
+            max_length=max_length,
+            length_unit=length_unit,
+            redelivery=True,
         )
 
-    async def _redeliver_one(
+    async def _replay_rows(
         self,
-        send: Callable[[OutboundDLQEntry], Awaitable[Any]],
-        entry: OutboundDLQEntry,
-        prepare: Optional[Callable[[str], str]] = None,
-    ) -> bool:
-        if prepare is not None:
-            entry = replace(entry, reply_text=prepare(entry.reply_text))
-        # Scope the nested-park suppression to *this* entry only, so a re-failed
-        # redelivery keeps its single row while unrelated concurrent failures
-        # are still persisted (Issue #3862).
-        self._redelivering = self._park_signature(
-            entry.platform, entry.channel_id, entry.reply_text,
-            entry.thread_id, entry.reply_to,
-        )
-        try:
-            await send(entry)
-            return True
-        except Exception as e:  # noqa: BLE001 — keep the entry for a later boot
-            if classify_send_outcome(e) is DeliveryOutcome.UNCERTAIN:
-                self._set_error_sync(
-                    entry.id, f"{UNCERTAIN_ERROR_PREFIX} {type(e).__name__}: {e}"
-                )
-            logger.warning(
-                "Outbound crash-recovery: redelivery of parked %s reply failed "
-                "(kept for retry): %s",
-                entry.platform or "bot",
-                e,
+        handler: Callable[[OutboundDLQEntry], Awaitable[Any]],
+        *,
+        limit: int,
+        prepare: Optional[Callable[[str], str]],
+        max_length: Optional[int],
+        length_unit: Optional[str],
+        redelivery: bool,
+    ) -> int:
+        entries = self._list_oldest_first(limit)
+        success_count = 0
+
+        for entry in entries:
+            claimed_error = self._claim(entry.id)
+            if claimed_error is None:
+                continue
+            # Use the error read inside the claim transaction, not the stale
+            # list snapshot: another replay may have recorded uncertainty after
+            # the rows were listed.
+            entry = replace(entry, error=claimed_error)
+            if claimed_error.startswith(UNCERTAIN_ERROR_PREFIX):
+                entry = _label_uncertain_entry(entry)
+            if prepare is not None:
+                entry = replace(entry, reply_text=prepare(entry.reply_text))
+            limit_for_entry = _replay_limit_for(entry.platform, max_length, length_unit)
+            chunks = (
+                _entry_chunks(entry, *limit_for_entry)
+                if limit_for_entry is not None
+                else [entry]
             )
-            return False
-        finally:
-            self._redelivering = None
+            try:
+                success = True
+                for chunk in chunks:
+                    result = await handler(chunk)
+                    if redelivery and result is False:
+                        success = False
+                        break
+                    if not redelivery and not result:
+                        success = False
+                        break
+                if success:
+                    self._delete_entry(entry.id)
+                    success_count += 1
+                else:
+                    self._increment_attempts(entry.id)
+            except Exception as e:
+                logger.warning(f"Replay handler error for entry {entry.id}: {e}")
+                if classify_send_outcome(e, entry.platform) is DeliveryOutcome.UNCERTAIN:
+                    self._set_error_sync(
+                        entry.id, f"{UNCERTAIN_ERROR_PREFIX} {type(e).__name__}: {e}"
+                    )
+                self._increment_attempts(entry.id)
+                if redelivery:
+                    logger.warning(
+                        "Outbound crash-recovery: redelivery of parked %s reply failed "
+                        "(kept for retry): %s",
+                        entry.platform or "bot",
+                        e,
+                    )
+            finally:
+                _sending.discard(self._key(entry.id))
+
+        return success_count
 
     _delete_entry = _DeadLetterStore._delete
 

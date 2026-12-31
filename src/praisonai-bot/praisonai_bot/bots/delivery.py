@@ -948,6 +948,7 @@ class DeliveryRouter:
             True if delivered successfully (or intentionally suppressed by the
             recipient's notification policy), False otherwise
         """
+        platform = ""
         try:
             platform, account, channel_id, thread_id = self._resolve_target(target, origin)
             route_key = _format_route_key(platform, account)
@@ -1214,10 +1215,21 @@ class DeliveryRouter:
         except Exception as e:
             logger.error(f"DeliveryRouter: delivery failed for '{target}': {e}")
             if _outbox_progress is not None:
-                from ._resilience import server_retry_after
+                from ._resilience import (
+                    DeliveryOutcome,
+                    UncertainDeliveryError,
+                    classify_send_outcome,
+                    server_retry_after,
+                )
 
                 if server_retry_after(e) is not None:
                     raise  # the outbox waits as long as the platform asked
+                if isinstance(e, UncertainDeliveryError):
+                    raise
+                if classify_send_outcome(e, platform) is DeliveryOutcome.UNCERTAIN:
+                    # An outbox-owned send must keep the ambiguous outcome so
+                    # the outbox records uncertainty and labels a later resend.
+                    raise UncertainDeliveryError(e) from e
             return False
 
     async def _notify_undelivered(

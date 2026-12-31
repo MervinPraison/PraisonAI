@@ -77,6 +77,13 @@ def _annotate_uncertain_payload(entry: Any, payload: Dict[str, Any]) -> Dict[str
     return _annotate_payload(payload, POSSIBLE_DUPLICATE_PREFIX)
 
 
+def _annotate_outbox_payload(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Label a replayed outbox payload according to its durable outcome."""
+    if getattr(entry, "uncertain", False) or getattr(entry, "status", "") == "uncertain":
+        return _annotate_uncertain_payload(entry, payload)
+    return _annotate_recovered_payload(entry, payload)
+
+
 class _TransientDeliveryError(Exception):
     """Recoverable delivery failure carrying the underlying error text.
 
@@ -832,8 +839,9 @@ class DurableDelivery:
         def annotate(entry: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
             # An uncertain entry may already have been delivered by the
             # platform, so any later resend is always labelled as a possible
-            # duplicate. A crash-recovered entry keeps its historic opt-in.
-            if getattr(entry, "status", "") == "uncertain":
+            # duplicate, even after its status/error changed. A crash-recovered
+            # entry keeps its historic opt-in.
+            if getattr(entry, "uncertain", False) or getattr(entry, "status", "") == "uncertain":
                 return _annotate_uncertain_payload(entry, payload)
             if self.mark_recovered:
                 return _annotate_recovered_payload(entry, payload)

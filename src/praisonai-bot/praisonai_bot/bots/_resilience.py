@@ -256,6 +256,8 @@ def is_recoverable_error(err: BaseException, platform: str = "") -> bool:
     """
     if isinstance(err, UncertainDeliveryError):
         return True
+    if _classify_native_or_wrapped_transport(err) is not None:
+        return True
     msg = str(err).lower()
     err_type = type(err).__name__.lower()
     
@@ -506,6 +508,87 @@ _NEVER_SENT_PATTERNS: Set[str] = {
 }
 
 
+_CONNECT_FAILURE_NAMES: Set[str] = {
+    "ConnectError",
+    "ClientConnectorError",
+    "ClientConnectorDNSError",
+}
+
+_UNCERTAIN_TRANSPORT_NAMES: Set[str] = {
+    "ReadError",
+    "ReadTimeout",
+    "WriteError",
+    "WriteTimeout",
+    "RemoteProtocolError",
+    "TimedOut",
+}
+
+
+def _iter_exception_chain(err: BaseException) -> List[BaseException]:
+    """Return ``err`` and the exceptions it wraps (causes and SDK attributes)."""
+    seen: Set[int] = set()
+    stack: List[BaseException] = [err]
+    chain: List[BaseException] = []
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        chain.append(current)
+        for attr in (
+            "original_exception",
+            "original",
+            "os_error",
+            "_os_error",
+            "reason",
+            "__cause__",
+            "__context__",
+        ):
+            try:
+                nxt = getattr(current, attr, None)
+            except Exception:
+                nxt = None
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                stack.append(nxt)
+    return chain
+
+
+def _classify_native_or_wrapped_transport(err: BaseException) -> Optional[DeliveryOutcome]:
+    """Classify native and SDK-wrapped transport failures by type/cause.
+
+    Connection refusal and DNS failures prove the request never reached the
+    platform; connect wrappers such as aiohttp ``ClientConnectorError`` and
+    httpx/PTB ``ConnectError`` inherit that meaning through their cause chain.
+    Connection resets, read/write errors, and timeouts happened after hand-off
+    and remain UNCERTAIN.
+    """
+    never_sent = False
+    uncertain = False
+    for item in _iter_exception_chain(err):
+        name = type(item).__name__
+        try:
+            message = str(item).lower()
+        except Exception:
+            message = ""
+        if isinstance(
+            item,
+            (ConnectionResetError, ConnectionAbortedError, asyncio.TimeoutError, TimeoutError),
+        ) or name in _UNCERTAIN_TRANSPORT_NAMES or "readerror" in message:
+            uncertain = True
+        if (
+            isinstance(item, (ConnectionRefusedError, socket.gaierror))
+            or name in _CONNECT_FAILURE_NAMES
+            or "connecterror" in message
+            or "clientconnectorerror" in message
+        ):
+            never_sent = True
+    if uncertain:
+        return DeliveryOutcome.UNCERTAIN
+    if never_sent:
+        return DeliveryOutcome.NEVER_SENT
+    return None
+
+
 def classify_send_outcome(err: BaseException, platform: str = "") -> DeliveryOutcome:
     """Classify a send error as never-sent, failed, or delivery-uncertain.
 
@@ -516,15 +599,12 @@ def classify_send_outcome(err: BaseException, platform: str = "") -> DeliveryOut
     """
     if isinstance(err, UncertainDeliveryError):
         return DeliveryOutcome.UNCERTAIN
-    # Native pre-send failures are classified by type, independent of their
-    # message or class name: connection refusal and DNS failure prove the
-    # request never reached the platform's accept boundary.
-    if isinstance(err, (ConnectionRefusedError, socket.gaierror)):
-        return DeliveryOutcome.NEVER_SENT
-    # A reset/abort or timeout happens after hand-off: the platform may already
-    # have accepted the message, regardless of the error text.
-    if isinstance(err, (ConnectionResetError, ConnectionAbortedError, asyncio.TimeoutError, TimeoutError)):
-        return DeliveryOutcome.UNCERTAIN
+    # Native and SDK-wrapped transport failures are classified before the
+    # text/status fallbacks (connect errors prove nothing was sent; resets,
+    # read errors, and timeouts remain uncertain).
+    transport_outcome = _classify_native_or_wrapped_transport(err)
+    if transport_outcome is not None:
+        return transport_outcome
     status = getattr(err, "status", None)
     if status is None:
         status = getattr(err, "status_code", None)
