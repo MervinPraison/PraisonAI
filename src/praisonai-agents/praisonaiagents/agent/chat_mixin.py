@@ -4869,11 +4869,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         stream_callback=_sync_stream_callback,
                     )
 
-                    # A fallback to a different model can skip the rate-limit delay.
+                    # A fallback to a different model can skip rate-limit and overload delays.
                     if (
                         classification.backoff_seconds
                         and classification.backoff_seconds > 0
-                        and (classification.error_category != "rate_limit" or next_model == current_model)
+                        and (
+                            classification.error_category not in ("rate_limit", "overloaded")
+                            or next_model == current_model
+                        )
                     ):
                         _sleep_unless_cancelled(
                             classification.backoff_seconds,
@@ -5123,7 +5126,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     if (
                         classification.backoff_seconds
                         and classification.backoff_seconds > 0
-                        and (classification.error_category != "rate_limit" or fallback_model == failed_model)
+                        and (
+                            classification.error_category not in ("rate_limit", "overloaded")
+                            or fallback_model == failed_model
+                        )
                     ):
                         if not await _abackoff(self, classification.backoff_seconds, cancel_token):
                             _check_chat_cancelled(cancel_token)
