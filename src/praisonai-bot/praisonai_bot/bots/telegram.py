@@ -1892,11 +1892,17 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         chat_id = str(getattr(inbound, "chat_id", "") or (getattr(chat, "id", "") if chat is not None else ""))
         if not is_sender_allowed(self, user_id, chat_id, username):
             return False
+        text = getattr(inbound, "text", None) or getattr(inbound, "caption", None) or ""
+        stripped = text.strip()
+        if stripped.startswith("/"):
+            cmd = stripped.split(maxsplit=1)[0][1:].split("@", 1)[0].lower()
+            policy = getattr(self, "_command_policy", None)
+            if cmd and policy is not None and not policy.can_run(user_id, cmd):
+                return False
         chat_type = str(getattr(chat, "type", "") or "").lower()
         if chat_type not in ("", "private", "dm"):
             bot_username = self._bot_user.username.lower() if self._bot_user and self._bot_user.username else ""
             mention_handle = f"@{bot_username}" if bot_username else ""
-            text = getattr(inbound, "text", None) or getattr(inbound, "caption", None) or ""
             mention = MentionFacts(
                 explicit=bool(mention_handle and mention_handle in text.lower()),
                 reply_to_bot=_is_reply_to_bot(update, self),

@@ -17,10 +17,11 @@ import pytest
 from praisonaiagents.bots import BotConfig
 from praisonaiagents.hooks import HookEvent, HookRegistry, HookRunner
 from praisonai_bot.bots import _ingress
+from praisonai_bot.bots._admission import AdmissionRejected
 from praisonai_bot.bots._commands import handle_queue_command
 from praisonai_bot.bots._ingress import InboundJournal
 from praisonai_bot.bots._run_control import RunDecision, SessionRunControl
-from praisonai_bot.bots._session import RESTART_NOTICE, BotSessionManager, build_session_manager
+from praisonai_bot.bots._session import RESTART_NOTICE, BotSessionManager, _TurnNotice, build_session_manager
 from praisonai_bot.gateway.pairing import PairingStore
 from praisonai_bot.gateway.server import WebSocketGateway
 
@@ -676,5 +677,252 @@ async def test_telegram_queue_passes_message_id_and_journals_for_restart(tg_star
         WebSocketGateway._replay_inbound_journal(recovered)
         assert await WebSocketGateway._report_lost_messages(recovered) == 1
         assert recovered.sent[0][0] == "5"
+    finally:
+        await stop()
+
+
+# ---------------------------------------------------------------------------
+# Part 5: Adversarial review regressions (preclaim release, admission shed,
+# atomic route selection, denied command policy)
+# ---------------------------------------------------------------------------
+
+
+def test_shared_agent_lock_admission_rejection_releases_preclaimed_entry(tmp_path, monkeypatch):
+    """AdmissionRejected on shared agent_lock releases a preclaimed journal entry."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    session = build_session_manager(BotConfig(token="token-ver06-agentlock"), "telegram")
+
+    class _RejectingLock:
+        async def acquire(self):
+            raise AdmissionRejected("Server busy")
+
+        def release(self):
+            pass
+
+    class _Agent:
+        name = "shared"
+        chat_history: list = []
+
+        def chat(self, prompt, **kwargs):
+            raise AssertionError("agent.chat should not run when agent_lock rejects")
+
+    agent = _Agent()
+    monkeypatch.setattr(session, "_get_agent_lock", lambda _a: _RejectingLock())
+
+    key = session.journal_queued_message(
+        "7", "hello", chat_id="42", thread_id="3", message_id="401"
+    )
+    assert key is not None
+    entry_key = tuple(session._journal_entry("7", "42", "default", "401").values())
+    session._preclaimed_journal[entry_key] = key
+
+    result = asyncio.run(
+        session.chat(agent, "7", "hello", chat_id="42", thread_id="3", message_id="401")
+    )
+    assert isinstance(result, _TurnNotice)
+    assert result != RESTART_NOTICE
+
+    journal = session._ingress_journal
+    with sqlite3.connect(journal.path) as db:
+        rows = db.execute(
+            "SELECT message_id, status FROM ingress_journal ORDER BY message_id"
+        ).fetchall()
+    assert rows == [("401", "pending")]
+
+    # Released entry must not trigger a false restart notice after a crash.
+    _simulate_process_crash(journal)
+    bot = _RecoveryBot(build_session_manager(BotConfig(token="token-ver06-agentlock"), "telegram"))
+    assert _recover_after_restart(bot) == 0
+
+
+def test_merged_queued_messages_admission_rejection_releases_all_claims(tmp_path, monkeypatch):
+    """When merged queued messages hit AdmissionRejected, none are marked completed or left claimed."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    run_control = SessionRunControl(busy_mode="queue")
+    session = build_session_manager(
+        BotConfig(token="token-ver06-shed"), "telegram", run_control=run_control
+    )
+    reject_next = {"enabled": False}
+
+    class _ToggleLock:
+        async def acquire(self):
+            if reject_next["enabled"]:
+                raise AdmissionRejected("Too busy right now")
+
+        def release(self):
+            pass
+
+    class _Agent:
+        name = "test"
+        chat_history: list = []
+        interrupt_controller = None
+
+        def chat(self, prompt, **kwargs):
+            return f"done:{prompt}"
+
+    monkeypatch.setattr(session, "_get_agent_lock", lambda _a: _ToggleLock())
+
+    async def _run():
+        real_chat = session.chat
+
+        async def _chat_hook(agent, user_id, prompt, *args, **kwargs):
+            if prompt == "first":
+                handle_queue_command(
+                    session,
+                    user_id,
+                    "queued one",
+                    chat_id="42",
+                    thread_id="3",
+                    message_id="501",
+                )
+                handle_queue_command(
+                    session,
+                    user_id,
+                    "queued two",
+                    chat_id="42",
+                    thread_id="3",
+                    message_id="502",
+                )
+                await asyncio.sleep(0.05)
+                resp = await real_chat(agent, user_id, prompt, *args, **kwargs)
+                reject_next["enabled"] = True
+                return resp
+            return await real_chat(agent, user_id, prompt, *args, **kwargs)
+
+        monkeypatch.setattr(session, "chat", _chat_hook)
+        return await session.chat_with_run_control(
+            _Agent(),
+            "7",
+            "first",
+            chat_id="42",
+            thread_id="3",
+            message_id="500",
+        )
+
+    result = asyncio.run(_run())
+    assert isinstance(result["response"], _TurnNotice)
+    assert result["response"] != RESTART_NOTICE
+
+    journal = session._ingress_journal
+    with sqlite3.connect(journal.path) as db:
+        rows = db.execute(
+            "SELECT message_id, status FROM ingress_journal ORDER BY message_id"
+        ).fetchall()
+    # Initial turn completed; both merged queued turns released back to pending (not completed, not claimed).
+    assert rows == [("500", "completed"), ("501", "pending"), ("502", "pending")]
+
+    _simulate_process_crash(journal)
+    bot = _RecoveryBot(build_session_manager(BotConfig(token="token-ver06-shed"), "telegram"))
+    assert _recover_after_restart(bot) == 0
+
+
+def test_merged_pending_items_select_route_atomically(tmp_path, monkeypatch):
+    """Merged pending items select (message_id, chat_id, thread_id, account) from one item without hybrid routes."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    run_control = SessionRunControl(busy_mode="queue")
+    session = build_session_manager(
+        BotConfig(token="token-ver06-route"),
+        "telegram",
+        run_control=run_control,
+    )
+    session._session_scope = "per_chat"
+    recorded_calls: list[dict] = []
+
+    class _Agent:
+        name = "test"
+        chat_history: list = []
+        interrupt_controller = None
+
+        def chat(self, prompt, **kwargs):
+            return f"done:{prompt}"
+
+    async def _run():
+        real_chat = session.chat
+
+        async def _spy_chat(agent, user_id, prompt, chat_id="", thread_id="", user_name="", **kwargs):
+            recorded_calls.append(
+                {
+                    "prompt": prompt,
+                    "chat_id": chat_id,
+                    "thread_id": thread_id,
+                    "account": kwargs.get("account", "default"),
+                    "message_id": kwargs.get("message_id"),
+                }
+            )
+            if prompt == "initial":
+                # Item 1 has chat-A, thread-A, acct-A.
+                handle_queue_command(
+                    session,
+                    user_id,
+                    "from-chat-a",
+                    chat_id="chat-A",
+                    thread_id="thread-A",
+                    account="acct-A",
+                    message_id="601",
+                )
+                # Item 2 has chat-B, NO thread_id, default account.
+                handle_queue_command(
+                    session,
+                    user_id,
+                    "from-chat-b",
+                    chat_id="chat-B",
+                    thread_id="",
+                    account="default",
+                    message_id="602",
+                )
+                await asyncio.sleep(0.05)
+            return await real_chat(
+                agent, user_id, prompt, chat_id, thread_id, user_name, **kwargs
+            )
+
+        monkeypatch.setattr(session, "chat", _spy_chat)
+        return await session.chat_with_run_control(
+            _Agent(),
+            "7",
+            "initial",
+            chat_id="chat-0",
+            thread_id="thread-0",
+            account="acct-0",
+            message_id="600",
+        )
+
+    asyncio.run(_run())
+    assert len(recorded_calls) == 2
+    resumed = recorded_calls[1]
+    assert resumed == {
+        "prompt": "from-chat-a\nfrom-chat-b",
+        "chat_id": "chat-B",
+        "thread_id": "",
+        "account": "default",
+        "message_id": "602",
+    }
+
+    with sqlite3.connect(session._ingress_journal.path) as db:
+        rows = db.execute(
+            "SELECT message_id, status FROM ingress_journal ORDER BY message_id"
+        ).fetchall()
+    assert rows == [("600", "completed"), ("601", "completed"), ("602", "completed")]
+
+
+@pytest.mark.parametrize("denied_cmd", ["/learn", "/model", "/model@b_bot"])
+@pytest.mark.asyncio
+async def test_denied_queued_slash_command_gets_no_restart_notice(tg_start, denied_cmd):
+    """A command denied by _command_policy queued during a turn must NOT receive RESTART_NOTICE."""
+    api, agent, stop = await tg_start(
+        metadata={"admin_users": ["5"], "user_allowed_commands": ["status", "new"]}
+    )
+    try:
+        api.say("slow turn", user=5, chat=5)
+        await api.until(lambda: agent.calls == ["slow turn"])
+
+        # User 6 is an allowed user, but denied /learn and /model by command policy.
+        api.say(denied_cmd, user=6, chat=6)
+        await asyncio.sleep(0.15)
+        assert len(api.bot._unanswered) == 1
+
+        assert await api.bot.drain(0.2) >= 1
+        notices = [chat for chat, text in zip(api.chats, api.sent) if text == RESTART_NOTICE]
+        assert notices == [5]
+        assert api.bot._unanswered == {}
     finally:
         await stop()

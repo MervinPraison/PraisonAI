@@ -2533,6 +2533,11 @@ class BotSessionManager:
                                 )
                             except Exception as exc:  # pragma: no cover — defensive
                                 logger.debug("Failed to release claim on shed: %s", exc)
+                        elif preclaimed and journal_key is not None and self._ingress_journal is not None:
+                            try:
+                                self._ingress_journal._release_claim(journal_key)
+                            except Exception as exc:  # pragma: no cover — defensive
+                                logger.debug("Failed to release preclaimed entry on shed: %s", exc)
                         return _TurnNotice(rejection.message)
                     try:
                         if self._drop_turn and self._drop_turn(str(user_id), str(chat_id)):
@@ -3291,6 +3296,7 @@ class BotSessionManager:
         current_thread_id = thread_id
         current_account = account
         current_message_id = message_id
+        primary_journal_key: Optional[str] = initial_journal_key
         current_journal_keys: List[str] = [initial_journal_key] if initial_journal_key else []
         # Only the original turn carries the platform's true arrival time; pending
         # follow-ups picked up below are later messages, so they fall back to now().
@@ -3324,14 +3330,16 @@ class BotSessionManager:
 
             primary_entry_key: Optional[Tuple[str, str, str, str]] = None
             extra_journal_keys: List[str] = []
-            if current_journal_keys and current_message_id and self._ingress_journal is not None:
+            if primary_journal_key and current_message_id and self._ingress_journal is not None:
                 primary_entry_key = tuple(
                     self._journal_entry(
                         user_id, current_chat_id, current_account, current_message_id
                     ).values()
                 )
-                self._preclaimed_journal[primary_entry_key] = current_journal_keys[-1]
-                extra_journal_keys = current_journal_keys[:-1]
+                self._preclaimed_journal[primary_entry_key] = primary_journal_key
+                extra_journal_keys = [
+                    key for key in current_journal_keys if key != primary_journal_key
+                ]
             elif current_journal_keys:
                 extra_journal_keys = list(current_journal_keys)
 
@@ -3391,10 +3399,18 @@ class BotSessionManager:
             else:
                 leftover = _unconsumed_keys()
                 if leftover:
-                    self.settle_queued_journal(
-                        leftover,
-                        cancelled=(last_response == RESTART_NOTICE),
-                    )
+                    if isinstance(last_response, _TurnNotice) and last_response != RESTART_NOTICE:
+                        if self._ingress_journal is not None:
+                            for key in leftover:
+                                try:
+                                    self._ingress_journal._release_claim(key)
+                                except Exception:  # pragma: no cover — defensive
+                                    logger.debug("Failed to release queued journal claim", exc_info=True)
+                    else:
+                        self.settle_queued_journal(
+                            leftover,
+                            cancelled=(last_response == RESTART_NOTICE),
+                        )
 
             finally:
                 if interrupt_controller and hasattr(agent, 'interrupt_controller'):
@@ -3433,21 +3449,42 @@ class BotSessionManager:
             # arrival time so it is stamped with its own (now()) receive time.
             current_received_at = None
             current_message_id = None
-            current_journal_keys = []
+            primary_journal_key = None
+            current_journal_keys = [
+                item.journal_key for item in pending_items if item.journal_key
+            ]
             current_chat_id = chat_id
             current_thread_id = thread_id
             current_account = account
-            for item in pending_items:
-                if item.message_id:
-                    current_message_id = item.message_id
-                if item.journal_key:
-                    current_journal_keys.append(item.journal_key)
-                if item.chat_id:
-                    current_chat_id = item.chat_id
-                if item.thread_id:
-                    current_thread_id = item.thread_id
-                if item.account and item.account != "default":
-                    current_account = item.account
+            # Select message_id and route atomically from a single pending item
+            # so merged items never synthesize a hybrid (chat_id, thread_id, account)
+            # route under per_chat sessions.
+            selected_item = next(
+                (
+                    item
+                    for item in reversed(pending_items)
+                    if item.chat_id
+                    or item.thread_id
+                    or (item.account and item.account != "default")
+                ),
+                None,
+            )
+            if selected_item is None:
+                selected_item = next(
+                    (item for item in reversed(pending_items) if item.message_id),
+                    None,
+                )
+            if selected_item is not None:
+                current_message_id = selected_item.message_id
+                primary_journal_key = selected_item.journal_key
+                if (
+                    selected_item.chat_id
+                    or selected_item.thread_id
+                    or (selected_item.account and selected_item.account != "default")
+                ):
+                    current_chat_id = selected_item.chat_id
+                    current_thread_id = selected_item.thread_id
+                    current_account = selected_item.account or "default"
 
         metadata: Dict[str, Any] = {
             "run_control": True,
