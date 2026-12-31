@@ -371,8 +371,7 @@ export class IndexResult {
  * Port of `IgnoreMatcher` (indexing.py:179-323).
  */
 export class IgnoreMatcher {
-  private readonly includePatterns: string[] = [];
-  private readonly excludePatterns: string[] = [];
+  private readonly rules: string[] = [];
 
   /**
    * Initialize with patterns. indexing.py:190-208
@@ -390,11 +389,7 @@ export class IgnoreMatcher {
         if (pattern.startsWith('#') || ['', '!', '/', '!/'].includes(pattern)) {
           continue;
         }
-        if (pattern.startsWith('!')) {
-          this.includePatterns.push(pattern.slice(1));
-        } else {
-          this.excludePatterns.push(pattern);
-        }
+        this.rules.push(pattern);
       }
     }
   }
@@ -410,25 +405,25 @@ export class IgnoreMatcher {
     // Normalize path
     const normalized = filePath.replace(/\\/g, '/');
 
-    // Check exclude patterns
-    let ignored = false;
-    for (const pattern of this.excludePatterns) {
-      if (this.matches(normalized, pattern, isFolder)) {
-        ignored = true;
-        break;
-      }
-    }
+    const folder = normalized.slice(0, Math.max(normalized.lastIndexOf('/'), 0));
 
-    // Check include patterns (negation)
-    if (ignored) {
-      for (const pattern of this.includePatterns) {
-        if (this.matches(normalized, pattern, isFolder)) {
-          return false;
-        }
+    // The last rule that matches decides, as in gitignore.
+    // A rule that keeps a folder undoes the rules that ignore that folder, not
+    // those that ignore the file itself.
+    let folderKept = false;
+    for (let index = this.rules.length - 1; index >= 0; index--) {
+      const keeps = this.rules[index].startsWith('!');
+      const pattern = keeps ? this.rules[index].slice(1) : this.rules[index];
+      if (!this.matches(normalized, pattern, isFolder)) continue;
+      const throughFolder = pattern.includes('/') && !pattern.startsWith('/') && !pattern.endsWith('/')
+        && !pattern.includes('**') && folder !== '' && this.matches(folder, pattern, true);
+      if (throughFolder && (keeps || folderKept)) {
+        folderKept = true;
+        continue;
       }
+      return !keeps;
     }
-
-    return ignored;
+    return false;
   }
 
   /** Check if the pattern matches the path or one of its folders. */

@@ -45,6 +45,20 @@ CASES = [
 ]
 
 
+# Several rules in one file; the same lists are in ignore-like-git.test.ts.
+LISTS = [
+    ([".env", "!apps/web"], "apps/web/.env", True),
+    (["apps/web", "!apps/web"], "apps/web/a.txt", False),
+    (["!a.log", "*.log"], "a.log", True),
+    (["*.log", "!a.log"], "a.log", False),
+]
+
+
+@pytest.mark.parametrize("rules, path, ignored", LISTS)
+def test_rules_in_order_match_what_git_matches(rules, path, ignored):
+    assert IgnoreMatcher(rules).should_ignore(path) is ignored
+
+
 @pytest.mark.parametrize("rule, path, ignored", CASES)
 def test_a_rule_matches_what_git_matches(rule, path, ignored):
     assert IgnoreMatcher([rule]).should_ignore(path) is ignored
@@ -56,10 +70,10 @@ def test_a_rule_matches_what_git_matches(rule, path, ignored):
 def test_the_table_agrees_with_git(tmp_path):
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, env=env)
-    for rule, path, ignored in CASES:
-        (tmp_path / ".gitignore").write_text(rule + "\n", encoding="utf-8")
+    for rules, path, ignored in [([rule], path, ignored) for rule, path, ignored in CASES] + LISTS:
+        (tmp_path / ".gitignore").write_text("".join(rule + "\n" for rule in rules), encoding="utf-8")
         found = subprocess.run(["git", "-C", str(tmp_path), "check-ignore", "-q", "--no-index", path], env=env)
-        assert (found.returncode == 0) is ignored, (rule, path)
+        assert (found.returncode == 0) is ignored, (rules, path)
 
 
 def test_only_a_folder_matches_a_rule_that_ends_with_a_slash():

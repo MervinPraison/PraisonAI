@@ -44,6 +44,16 @@ describe('IgnoreMatcher matches what git matches', () => {
     expect(new IgnoreMatcher([rule]).shouldIgnore(file.replace(/\//g, '\\'))).toBe(ignored);
   });
 
+  // The same lists as in test_ignore_like_git.py of the Python package.
+  it.each([
+    [['.env', '!apps/web'], 'apps/web/.env', true],
+    [['apps/web', '!apps/web'], 'apps/web/a.txt', false],
+    [['!a.log', '*.log'], 'a.log', true],
+    [['*.log', '!a.log'], 'a.log', false],
+  ])('%j in that order and %s', (rules, file, ignored) => {
+    expect(new IgnoreMatcher(rules).shouldIgnore(file)).toBe(ignored);
+  });
+
   it('is used by the file tools, which do not enter an ignored folder', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ignore-'));
     try {

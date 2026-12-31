@@ -542,7 +542,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
                 return
             self._processed_ids.add(msg_id)
             
-            sender_raw = data.get("from", data.get("from_", ""))
+            sender_raw = data.get("from") or data.get("from_") or ""
             sender_email = extract_email_address(sender_raw)
             
             # A field that is present can still be null.

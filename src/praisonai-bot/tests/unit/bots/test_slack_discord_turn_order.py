@@ -135,3 +135,19 @@ def test_a_failed_turn_lets_the_next_one_run(chat):
         await asyncio.gather(chat.message(voice=True), chat.message("text"), return_exceptions=True)
     asyncio.run(main())
     assert chat.turns == ["text"]
+
+
+def test_a_conversation_with_nobody_waiting_is_forgotten():
+    from praisonai_bot.bots._debounce import ArrivalOrders
+
+    async def scenario():
+        orders = ArrivalOrders()
+        first, second = orders.join("a"), orders.join("a")
+        first.leave()
+        await asyncio.sleep(0)
+        assert "a" in orders._orders  # the second is still in
+        second.leave()
+        await asyncio.sleep(0.01)
+        assert orders._orders == {}
+
+    asyncio.run(scenario())

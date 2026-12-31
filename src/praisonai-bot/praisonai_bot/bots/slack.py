@@ -8,7 +8,6 @@ event handling, and agent integration.
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
 import logging
 import os
 import re
@@ -56,7 +55,7 @@ def _is_missing_metadata_scope(err: BaseException) -> bool:
 from .media import split_media_from_output, is_audio_file
 from ._failure import failure_reply_text
 from ._group_policy import decide_group_admission, record_passive_group_message
-from ._debounce import ArrivalOrder
+from ._debounce import ArrivalOrders
 from praisonaiagents.bots.admission import MentionFacts
 from ._commands import (
     format_status, 
@@ -591,10 +590,10 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         )
         
         # A text must not overtake the sender's voice note that is still being transcribed.
-        orders = defaultdict(ArrivalOrder)
+        orders = ArrivalOrders()
 
         def place_of(event):
-            return orders[(event.get("user"), event.get("channel"), event.get("thread_ts"))].join()
+            return orders.join((event.get("user"), event.get("channel"), event.get("thread_ts")))
 
         @self._app.event("message")
         async def handle_message(event, say):
