@@ -17,6 +17,13 @@ from praisonai.persistence.registry import _sqlite_path
     ("SQLite:///data.db", "data.db"),
     ("sqlite://", ":memory:"),
     ("sqlite:///:memory:", ":memory:"),
+    ("sqlite:///data.db?timeout=30", "data.db"),
+    ("sqlite:////var/data.db?mode=ro&cache=shared", "/var/data.db"),
+    ("sqlite:///rel/data.db?check_same_thread=false#frag", "rel/data.db"),
+    ("sqlite:///C:/foo/bar.db?timeout=30", "C:/foo/bar.db"),
+    ("sqlite:///:memory:?cache=shared", ":memory:"),
+    ("sqlite://?mode=memory", ":memory:"),
+    ("sqlite:///my%20dir/data.db?timeout=30", "my dir/data.db"),
     ("data.db", "data.db"),
     (None, None),
 ])
@@ -89,3 +96,50 @@ def test_failed_write_leaves_an_in_memory_store_usable(backend):
     store.create_session(ConversationSession(session_id="t"))
     assert {s.session_id for s in store.list_sessions()} == {"s", "t"}
     store.close()
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_sqlite_url_query_options_are_not_part_of_filename(absolute, tmp_path, monkeypatch):
+    from praisonai.db.adapter import PraisonAIDB
+
+    monkeypatch.chdir(tmp_path)
+    url = f"sqlite:///{tmp_path}/chat.db?timeout=30&cache=shared#frag" if absolute else "sqlite:///chat.db?timeout=30"
+    db = PraisonAIDB(database_url=url)
+    db.on_agent_start("agent", "s1")
+    db.on_user_message("s1", "hello")
+    db.close()
+
+    assert (tmp_path / "chat.db").exists()
+    assert not any("?" in name or "#" in name for name in os.listdir(tmp_path))
+
+    # Opening without query options reads the exact same database file.
+    plain_url = f"sqlite:///{tmp_path}/chat.db" if absolute else "sqlite:///chat.db"
+    reopened = PraisonAIDB(database_url=plain_url)
+    history = reopened.on_agent_start("agent", "s1")
+    reopened.close()
+    assert [m.content for m in history] == ["hello"]
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "sync_sqlite", "async_sqlite"])
+def test_every_sqlite_backend_strips_query_options(backend, tmp_path, monkeypatch):
+    from praisonai.persistence.factory import create_conversation_store
+
+    monkeypatch.chdir(tmp_path)
+    store = create_conversation_store(backend, url="sqlite:///chat.db?timeout=30&check_same_thread=false")
+    assert store.path == "chat.db"
+    assert not any("?" in name for name in os.listdir(tmp_path))
+    if hasattr(store, "close") and backend != "async_sqlite":
+        store.close()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "sync_sqlite", "async_sqlite"])
+@pytest.mark.parametrize("url", ["sqlite:///:memory:?cache=shared", "sqlite://?mode=memory"])
+def test_in_memory_sqlite_url_with_options_creates_no_file(backend, url, tmp_path, monkeypatch):
+    from praisonai.persistence.factory import create_conversation_store
+
+    monkeypatch.chdir(tmp_path)
+    store = create_conversation_store(backend, url=url)
+    assert store.path == ":memory:"
+    assert os.listdir(tmp_path) == []
+    if hasattr(store, "close") and backend != "async_sqlite":
+        store.close()
