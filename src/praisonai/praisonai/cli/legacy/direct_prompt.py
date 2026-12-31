@@ -718,12 +718,14 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
             if getattr(self.args, 'tools', None):
                 tools_list = self._load_tools(self.args.tools)
                 if tools_list:
+                    from praisonai_code.cli.commands.run import _merge_tools_by_name
                     existing_tools = agent_config.get('tools', [])
                     if isinstance(existing_tools, list):
-                        existing_tools.extend(tools_list)
-                        agent_config["tools"] = existing_tools
+                        agent_config["tools"] = _merge_tools_by_name(
+                            existing_tools, tools_list, prefer_incoming=True
+                        )
                     else:
-                        agent_config["tools"] = tools_list
+                        agent_config["tools"] = _merge_tools_by_name([], tools_list)
 
             # Auto-discover project-local .praisonai/tools/*.py (additive; mirrors
             # the agents/commands convention). Explicit --tools above take
@@ -738,26 +740,27 @@ def _handle_direct_prompt(self, prompt, *, vision_stdout=None):
                 except Exception:
                     project_tools = []
                 if project_tools:
+                    from praisonai_code.cli.commands.run import _merge_tools_by_name
                     existing_tools = agent_config.get('tools', [])
                     if not isinstance(existing_tools, list):
                         existing_tools = [existing_tools] if existing_tools else []
-                    seen = {id(t) for t in existing_tools}
-                    existing_tools.extend(
-                        t for t in project_tools if id(t) not in seen
+                    agent_config["tools"] = _merge_tools_by_name(
+                        existing_tools, project_tools, prefer_incoming=False
                     )
-                    agent_config["tools"] = existing_tools
 
             # Load toolsets if specified (--toolset flag)
             if getattr(self.args, 'toolset', None):
                 toolset_names = [name.strip() for name in self.args.toolset.split(',') if name.strip()]
                 toolset_tools = self._load_toolsets(toolset_names) if toolset_names else []
                 if toolset_tools:
+                    from praisonai_code.cli.commands.run import _merge_tools_by_name
                     existing_tools = agent_config.get('tools', [])
                     if isinstance(existing_tools, list):
-                        existing_tools.extend(toolset_tools)
-                        agent_config["tools"] = existing_tools
+                        agent_config["tools"] = _merge_tools_by_name(
+                            existing_tools, toolset_tools, prefer_incoming=False
+                        )
                     else:
-                        agent_config["tools"] = toolset_tools
+                        agent_config["tools"] = _merge_tools_by_name([], toolset_tools)
                     print(f"[bold cyan]Toolsets loaded: {len(toolset_tools)} tool(s) from {self.args.toolset}[/bold cyan]")
             
             # Planning Mode
