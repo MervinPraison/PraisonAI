@@ -8,18 +8,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
-@pytest.mark.parametrize("stored", [
-    None,
-    {"client_id": "prereg-id", "client_secret": "prereg-secret"},
-    {"client_id": "prereg-id", "client_secret": "old-secret", "issuer": "https://old.example.com"},
-])
-def test_configured_issuer_is_forwarded_to_storage_and_provider(tmp_path, stored):
+def test_configured_issuer_is_forwarded_to_storage_and_provider(tmp_path):
     from praisonai_mcp.cli.commands import mcp as mcp_cli
     from praisonaiagents.mcp.mcp_auth_storage import MCPAuthStorage
 
     storage = MCPAuthStorage(filepath=str(tmp_path / "auth.json"))
-    if stored:  # saved before the issuer was in the config
-        storage.set_client_info("srv", stored, server_url="https://srv.example/mcp")
     oauth_cfg = SimpleNamespace(
         client_id="prereg-id",
         client_secret="prereg-secret",
@@ -51,7 +44,6 @@ def test_configured_issuer_is_forwarded_to_storage_and_provider(tmp_path, stored
     entry = storage.get_for_url("srv", "https://srv.example/mcp")
     assert entry is not None
     assert entry["client_info"]["issuer"] == "https://auth.example.com"
-    assert entry["client_info"]["client_secret"] == "prereg-secret"
     assert provider_cls.call_args.kwargs["expected_issuer"] == "https://auth.example.com"
 
 

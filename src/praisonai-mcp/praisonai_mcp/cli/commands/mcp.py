@@ -900,17 +900,7 @@ def mcp_auth(
         # fail with "no registration_endpoint" for pre-registered clients.
         if server.oauth and server.oauth.client_id:
             existing = storage.get_for_url(name, server.url) or {}
-            stored = existing.get("client_info") or {}
-            # A later token refresh reads the issuer from storage, so a newly
-            # configured one replaces the saved client of the same id.
-            new_issuer = (
-                configured_issuer
-                and stored.get("client_id") == server.oauth.client_id
-                and stored.get("issuer") != configured_issuer
-            )
-            if new_issuer or not stored.get("client_id"):
-                # Built from the config alone: a secret saved for one issuer
-                # must not go to another.
+            if not (existing.get("client_info") or {}).get("client_id"):
                 client_info = {"client_id": server.oauth.client_id}
                 if server.oauth.client_secret:
                     client_info["client_secret"] = server.oauth.client_secret

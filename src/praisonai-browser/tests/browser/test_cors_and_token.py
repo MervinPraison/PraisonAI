@@ -180,3 +180,13 @@ def test_the_token_is_not_sent_unencrypted_to_another_machine(monkeypatch, url, 
     assert connect_to_bridge(url) is None
     monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "tok")
     assert connect_to_bridge(url) == ({"Authorization": "Bearer tok"} if sent else None)
+
+
+def test_a_token_that_fits_no_header_is_not_shown(monkeypatch):
+    pytest.importorskip("websockets")
+    from praisonai_browser._bridge_auth import connect_to_bridge
+
+    monkeypatch.setenv("PRAISONAI_BROWSER_TOKEN", "secret-tok\n")
+    with pytest.raises(ValueError, match="PRAISONAI_BROWSER_TOKEN") as error:
+        connect_to_bridge("ws://localhost:8765/ws")
+    assert "secret-tok" not in str(error.value)

@@ -23,6 +23,9 @@ def connect_to_bridge(ws_url: str, **options: Any) -> Any:
     token = os.environ.get("PRAISONAI_BROWSER_TOKEN")
     url = urlsplit(ws_url)
     if token and (url.scheme == "wss" or url.hostname in ("localhost", "127.0.0.1", "::1")):
+        if not (token.isascii() and token.isprintable() and token == token.strip()):
+            # The error of websockets would show the token.
+            raise ValueError("PRAISONAI_BROWSER_TOKEN must be printable ASCII without spaces around it")
         # Named ``extra_headers`` before websockets 14.
         new = "additional_headers" in inspect.signature(websockets.connect).parameters
         options["additional_headers" if new else "extra_headers"] = {"Authorization": f"Bearer {token}"}
