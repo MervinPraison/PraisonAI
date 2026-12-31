@@ -700,6 +700,27 @@ class RecipeHandler:
                 self._print_error("Invalid JSON config")
                 return self.EXIT_VALIDATION_ERROR
         
+        # Reject incompatible --background + --explain/--dry-run combination
+        if parsed["background"] and (parsed["dry_run"] or parsed["explain"]):
+            msg = "--background cannot be combined with --dry-run or --explain"
+            if parsed["json"]:
+                self._print_json({"ok": False, "error": msg})
+            else:
+                self._print_error(msg)
+            return self.EXIT_VALIDATION_ERROR
+
+        try:
+            timeout_sec = int(parsed["timeout"])
+            if timeout_sec < 1:
+                raise ValueError("timeout must be >= 1")
+        except ValueError:
+            msg = f"Invalid --timeout value: {parsed['timeout']!r} (must be a positive integer)"
+            if parsed["json"]:
+                self._print_json({"ok": False, "error": msg})
+            else:
+                self._print_error(msg)
+            return self.EXIT_VALIDATION_ERROR
+
         # Build options
         # Map --verbose to --output verbose for backward compatibility
         output_mode = parsed.get("output")
@@ -710,7 +731,7 @@ class RecipeHandler:
             "dry_run": parsed["dry_run"] or parsed["explain"],
             "verbose": parsed["verbose"],
             "output": output_mode,
-            "timeout_sec": int(parsed["timeout"]),
+            "timeout_sec": timeout_sec,
             "non_interactive": parsed["non_interactive"],
             "mode": parsed["mode"],
             "policy": parsed.get("policy"),
@@ -802,14 +823,20 @@ class RecipeHandler:
     ) -> int:
         """Run recipe as a background task."""
         try:
+            from praisonai.recipe.core import _load_runtime_policy
+            from praisonai.recipe.exceptions import RecipePolicyError
             from praisonai.recipe.operations import run_background
-            
+
+            # Fail closed on unreadable/invalid --policy or --mode before spawning background work.
+            _load_runtime_policy(options, name=recipe_name)
+
             task = run_background(
                 recipe_name,
                 input=input_data or None,
                 config=config or None,
                 session_id=session_id,
                 timeout_sec=options.get('timeout_sec', 300),
+                options=options,
             )
             
             if json_output:
@@ -827,7 +854,13 @@ class RecipeHandler:
                 print(f"\nCheck status with: praisonai background status {task.task_id}")
             
             return self.EXIT_SUCCESS
-            
+
+        except RecipePolicyError as e:
+            if json_output:
+                self._print_json({"ok": False, "error": str(e)})
+            else:
+                self._print_error(str(e))
+            return self.EXIT_POLICY_DENIED
         except Exception as e:
             if json_output:
                 self._print_json({"ok": False, "error": str(e)})
@@ -956,8 +989,11 @@ class RecipeHandler:
                 if template_dir is None:
                     self._print_error(f"Template not found: {parsed['template']}")
                     return self.EXIT_NOT_FOUND
-                output_dir.mkdir(parents=True, exist_ok=True)
-                self._copy_recipe_files(template_dir, output_dir)
+                try:
+                    self._copy_recipe_files(template_dir, output_dir)
+                except ValueError as e:
+                    self._print_error(str(e))
+                    return self.EXIT_VALIDATION_ERROR
                 agents_path = output_dir / "agents.yaml"
                 if agents_path.exists():
                     self._update_recipe_metadata_name(agents_path, parsed["name"])
@@ -1200,14 +1236,62 @@ OPENAI_API_KEY=your-api-key
         """Copy non-hidden, non-generated files from ``src_dir`` into ``dst_dir``."""
         import shutil
 
-        if src_dir.resolve() == dst_dir.resolve():
+        src_resolved = src_dir.resolve()
+        dst_resolved = dst_dir.resolve()
+        if src_resolved == dst_resolved:
             return
+        if dst_resolved.is_relative_to(src_resolved):
+            raise ValueError(
+                f"Destination directory '{dst_dir}' cannot be inside source directory '{src_dir}'"
+            )
+        files = list(_bundle_files(src_dir))
         dst_dir.mkdir(parents=True, exist_ok=True)
-        for file_path in _bundle_files(src_dir):
+        for file_path in files:
             rel = file_path.relative_to(src_dir)
             target = dst_dir / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(file_path, target)
+
+    def _resolve_template_name(self, recipe_dir: Path, source: str, cached: Any = None) -> str:
+        """Derive a recipe's logical name from its template metadata rather than cache ref dir."""
+        import yaml
+        from praisonaiagents.utils.text_file import open_text
+
+        for filename in ("TEMPLATE.yaml", "agents.yaml"):
+            meta_file = recipe_dir / filename
+            if meta_file.is_file():
+                try:
+                    with open_text(meta_file) as f:
+                        data = yaml.safe_load(f)
+                except (OSError, yaml.YAMLError):
+                    data = None
+                if isinstance(data, dict):
+                    meta = data.get("metadata")
+                    if isinstance(meta, dict) and isinstance(meta.get("name"), str) and meta["name"].strip():
+                        return meta["name"].strip()
+                    if isinstance(data.get("name"), str) and data["name"].strip():
+                        return data["name"].strip()
+
+        cached_cfg = getattr(cached, "config", None)
+        if isinstance(cached_cfg, dict):
+            cfg_name = cached_cfg.get("name")
+            if isinstance(cfg_name, str) and cfg_name.strip():
+                return cfg_name.strip()
+
+        try:
+            from praisonai.templates.resolver import TemplateResolver
+
+            resolved = TemplateResolver.resolve(source)
+            if resolved.path:
+                seg = Path(resolved.path.rstrip("/")).name
+                if seg.endswith((".yaml", ".yml")):
+                    seg = Path(seg).stem
+                if seg:
+                    return seg
+        except (ImportError, ValueError, TypeError, AttributeError):
+            return recipe_dir.name
+
+        return recipe_dir.name
 
     def _update_recipe_metadata_name(self, agents_path: Path, new_name: str) -> None:
         """Update ``metadata.name`` in an initialized ``agents.yaml`` when present."""
@@ -1308,7 +1392,7 @@ OPENAI_API_KEY=your-api-key
 
                 cached = install_template(source, offline=parsed["offline"])
                 recipe_dir = Path(cached.path)
-                recipe_name = recipe_dir.name
+                recipe_name = self._resolve_template_name(recipe_dir, source, cached=cached)
                 if parsed["output"]:
                     if not _is_folder_name(recipe_name):
                         self._print_error(
@@ -1333,7 +1417,7 @@ OPENAI_API_KEY=your-api-key
 
         except ValueError as e:
             self._print_error(str(e))
-            return self.EXIT_NOT_FOUND if "not found" in str(e).lower() else self.EXIT_GENERAL_ERROR
+            return self.EXIT_NOT_FOUND if "not found" in str(e).lower() else self.EXIT_VALIDATION_ERROR
         except Exception as e:
             self._print_error(str(e))
             return self.EXIT_GENERAL_ERROR
@@ -1529,8 +1613,14 @@ OPENAI_API_KEY=your-api-key
         if parsed["cors"] or "cors_origins" not in config:
             if parsed["cors"]:
                 config["cors_origins"] = parsed["cors"]
-        if parsed["recipes"]:
-            config["recipes"] = [r.strip() for r in parsed["recipes"].split(",") if r.strip()]
+        if parsed["recipes"] is not None:
+            recipe_list = [r.strip() for r in parsed["recipes"].split(",") if r.strip()]
+            if not recipe_list:
+                self._print_error("--recipes must specify at least one recipe name")
+                return self.EXIT_VALIDATION_ERROR
+            if parsed["recipe"] and parsed["recipe"] not in recipe_list:
+                recipe_list.insert(0, parsed["recipe"])
+            config["recipes"] = recipe_list
         elif parsed["recipe"]:
             config["recipes"] = [parsed["recipe"]]
         if parsed["rate_limit"] is not None:
@@ -1766,11 +1856,17 @@ OPENAI_API_KEY=your-api-key
                             print()
             
             elif action == "stats":
-                stats = history.get_stats()
+                stats = (
+                    history.get_stats(recipe=parsed["recipe"])
+                    if parsed["recipe"]
+                    else history.get_stats()
+                )
                 if parsed["json"]:
                     self._print_json(stats)
                 else:
                     print("Run History Stats:")
+                    if stats.get("recipe"):
+                        print(f"  Recipe: {stats['recipe']}")
                     print(f"  Total runs: {stats['total_runs']}")
                     print(f"  Storage size: {stats['total_size_bytes'] / 1024:.1f} KB")
                     print(f"  Path: {stats['storage_path']}")
@@ -2223,8 +2319,11 @@ OPENAI_API_KEY=your-api-key
         dry_run = parsed.get("dry_run", False)
         
         fix_ids = None
-        if fix_ids_str:
+        if fix_ids_str is not None:
             fix_ids = [f.strip() for f in fix_ids_str.split(",") if f.strip()]
+            if not fix_ids:
+                self._print_error("Invalid --fix-ids: must provide at least one non-empty fix ID")
+                return self.EXIT_VALIDATION_ERROR
         
         print(f"📋 Loading plan: {plan_file}")
         
@@ -2254,12 +2353,21 @@ OPENAI_API_KEY=your-api-key
                     return self.EXIT_SUCCESS
             
             result = applier.apply(backup=not no_backup, fix_ids=fix_ids)
-            if applier.validate():
+            failed_fixes = result.get("failed") if isinstance(result, dict) else None
+            valid = applier.validate()
+            if valid:
                 self._print_success("YAML validation passed")
             else:
                 print("⚠️  YAML validation failed - consider rolling back")
                 if isinstance(result, dict) and result.get("backup_path"):
                     print(f"   Backup available at: {result['backup_path']}")
+            
+            if failed_fixes or not valid:
+                if failed_fixes:
+                    self._print_error(
+                        f"Failed to apply fixes: {', '.join(str(f) for f in failed_fixes)}"
+                    )
+                return self.EXIT_RUNTIME_ERROR
             
             return self.EXIT_SUCCESS
             

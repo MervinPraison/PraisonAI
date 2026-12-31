@@ -45,6 +45,7 @@ import contextlib
 import hmac
 import json
 import os
+from pathlib import Path
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -495,6 +496,50 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
             f"Unsupported recipe server auth mode {auth_type!r}. "
             f"Expected one of: {supported}"
         )
+
+    raw_allowed_recipes = config.get("recipes")
+    allowed_recipes: Optional[set] = None
+    allowed_recipe_paths: set = set()
+    if raw_allowed_recipes is not None:
+        if isinstance(raw_allowed_recipes, str):
+            entries = [r.strip() for r in raw_allowed_recipes.split(",") if r.strip()]
+        elif isinstance(raw_allowed_recipes, (list, tuple, set)):
+            if not all(isinstance(r, str) for r in raw_allowed_recipes):
+                raise ValueError("Recipe server 'recipes' allowlist entries must be strings")
+            entries = [r.strip() for r in raw_allowed_recipes if r.strip()]
+        else:
+            raise ValueError(
+                "Invalid recipe server 'recipes' allowlist: expected list of strings, "
+                f"got {type(raw_allowed_recipes).__name__}"
+            )
+        allowed_recipes = set(entries)
+        for entry in entries:
+            try:
+                p = Path(entry).expanduser()
+                if p.exists():
+                    allowed_recipe_paths.add(str(p.resolve()))
+            except OSError:
+                pass
+
+    def _is_recipe_allowed(recipe_name: str) -> bool:
+        if allowed_recipes is None:
+            return True
+        if recipe_name in allowed_recipes:
+            return True
+        if allowed_recipe_paths:
+            try:
+                candidate = str(Path(recipe_name).expanduser().resolve())
+                if candidate in allowed_recipe_paths:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def _recipe_not_allowed_response(recipe_name: str) -> JSONResponse:
+        return JSONResponse(
+            {"error": {"code": "not_found", "message": f"Recipe not found: {recipe_name}"}},
+            status_code=404,
+        )
     
     async def health(request: Request) -> JSONResponse:
         """GET /health - Health check."""
@@ -517,6 +562,19 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
             source_filter=source_filter,
             tags=tags_list,
         )
+        if allowed_recipes is not None:
+            def _listed_allowed(r: Any) -> bool:
+                if getattr(r, "name", None) in allowed_recipes:
+                    return True
+                r_path = getattr(r, "path", None)
+                if allowed_recipe_paths and r_path:
+                    try:
+                        return str(Path(r_path).expanduser().resolve()) in allowed_recipe_paths
+                    except OSError:
+                        return False
+                return False
+
+            recipes = [r for r in recipes if _listed_allowed(r)]
         
         return JSONResponse({
             "recipes": [r.to_dict() for r in recipes]
@@ -525,6 +583,8 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
     async def describe_recipe(request: Request) -> JSONResponse:
         """GET /v1/recipes/{name} - Describe a recipe."""
         name = request.path_params["name"]
+        if not _is_recipe_allowed(name):
+            return _recipe_not_allowed_response(name)
         
         from praisonai import recipe
         info = await asyncio.to_thread(recipe.describe, name)
@@ -540,6 +600,8 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
     async def get_schema(request: Request) -> JSONResponse:
         """GET /v1/recipes/{name}/schema - Get recipe JSON schema."""
         name = request.path_params["name"]
+        if not _is_recipe_allowed(name):
+            return _recipe_not_allowed_response(name)
         
         from praisonai import recipe
         info = await asyncio.to_thread(recipe.describe, name)
@@ -568,11 +630,13 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
             )
         
         recipe_name = body.get("recipe")
-        if not recipe_name:
+        if not isinstance(recipe_name, str) or not recipe_name:
             return JSONResponse(
                 {"error": {"code": "missing_recipe", "message": "Recipe name required"}},
                 status_code=400
             )
+        if not _is_recipe_allowed(recipe_name):
+            return _recipe_not_allowed_response(recipe_name)
         
         input_data = body.get("input", {})
         config_data = body.get("config", {})
@@ -602,14 +666,6 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
     async def stream_recipe(request: Request) -> Response:
         """POST /v1/recipes/stream - Stream recipe execution."""
         try:
-            from sse_starlette.sse import EventSourceResponse
-        except ImportError:
-            return JSONResponse(
-                {"error": {"code": "sse_unavailable", "message": "SSE not available"}},
-                status_code=501
-            )
-        
-        try:
             body = await request.json()
         except json.JSONDecodeError:
             return JSONResponse(
@@ -618,10 +674,20 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
             )
         
         recipe_name = body.get("recipe")
-        if not recipe_name:
+        if not isinstance(recipe_name, str) or not recipe_name:
             return JSONResponse(
                 {"error": {"code": "missing_recipe", "message": "Recipe name required"}},
                 status_code=400
+            )
+        if not _is_recipe_allowed(recipe_name):
+            return _recipe_not_allowed_response(recipe_name)
+
+        try:
+            from sse_starlette.sse import EventSourceResponse
+        except ImportError:
+            return JSONResponse(
+                {"error": {"code": "sse_unavailable", "message": "SSE not available"}},
+                status_code=501
             )
         
         input_data = body.get("input", {})
@@ -699,11 +765,13 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
             )
         
         recipe_name = body.get("recipe")
-        if not recipe_name:
+        if not isinstance(recipe_name, str) or not recipe_name:
             return JSONResponse(
                 {"error": {"code": "missing_recipe", "message": "Recipe name required"}},
                 status_code=400
             )
+        if not _is_recipe_allowed(recipe_name):
+            return _recipe_not_allowed_response(recipe_name)
         
         from praisonai import recipe
         result = await asyncio.to_thread(recipe.validate, recipe_name)
@@ -915,11 +983,14 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
 
 
 def _request_options(body: Dict[str, Any], config: Dict[str, Any]) -> Dict[str, Any]:
-    """Run options from a request; only the server config may allow dangerous tools."""
+    """Run options from a request; only the server config may set dangerous tools or policy."""
     options = dict(body.get("options") or {})
     options.pop("allow_dangerous_tools", None)
+    options.pop("policy", None)
     if config.get("allow_dangerous_tools"):
         options["allow_dangerous_tools"] = True
+    if config.get("policy"):
+        options["policy"] = config["policy"]
     return options
 
 

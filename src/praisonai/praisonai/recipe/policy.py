@@ -118,33 +118,58 @@ class PolicyPack:
     ):
         """Initialize policy pack."""
         self.name = name
+        if config is not None and not isinstance(config, dict):
+            raise PolicyError(f"Policy config must be a mapping, got {type(config).__name__}")
         self.config = config or {}
-        
+
+        def _mapping(section: str) -> Dict[str, Any]:
+            value = self.config.get(section)
+            if value is None:
+                return {}
+            if not isinstance(value, dict):
+                raise PolicyError(f"Policy section '{section}' must be a mapping, got {type(value).__name__}")
+            return value
+
+        def _str_list(section: Dict[str, Any], key: str, label: str) -> List[str]:
+            value = section.get(key)
+            if value is None:
+                return []
+            if not isinstance(value, (list, tuple, set)) or not all(isinstance(v, str) for v in value):
+                raise PolicyError(f"Policy '{label}' must be a list of strings")
+            return list(value)
+
+        tools_cfg = _mapping("tools")
+        network_cfg = _mapping("network")
+        files_cfg = _mapping("files")
+        pii_cfg = _mapping("pii")
+        data_cfg = _mapping("data")
+        modes_cfg = _mapping("modes")
+
         # Tool policies
-        self.allowed_tools: Set[str] = set(self.config.get("tools", {}).get("allow", []))
-        self.denied_tools: Set[str] = set(self.config.get("tools", {}).get("deny", []))
+        self.allowed_tools: Set[str] = set(_str_list(tools_cfg, "allow", "tools.allow"))
+        self.denied_tools: Set[str] = set(_str_list(tools_cfg, "deny", "tools.deny"))
         
         # Add defaults
         self.denied_tools.update(DEFAULT_DENIED_TOOLS)
         
         # Network policies
-        self.allowed_domains: Set[str] = set(self.config.get("network", {}).get("allow_domains", []))
-        self.denied_domains: Set[str] = set(self.config.get("network", {}).get("deny_domains", []))
+        self.allowed_domains: Set[str] = set(_str_list(network_cfg, "allow_domains", "network.allow_domains"))
+        self.denied_domains: Set[str] = set(_str_list(network_cfg, "deny_domains", "network.deny_domains"))
         
         # File policies
-        self.allowed_paths: List[str] = self.config.get("files", {}).get("allow_paths", [])
-        self.denied_paths: List[str] = self.config.get("files", {}).get("deny_paths", [])
+        self.allowed_paths: List[str] = _str_list(files_cfg, "allow_paths", "files.allow_paths")
+        self.denied_paths: List[str] = _str_list(files_cfg, "deny_paths", "files.deny_paths")
         
         # PII policy
-        self.pii_mode: str = self.config.get("pii", {}).get("mode", "allow")
-        self.pii_fields: List[str] = self.config.get("pii", {}).get("fields", [])
+        self.pii_mode: str = pii_cfg.get("mode", "allow")
+        self.pii_fields: List[str] = _str_list(pii_cfg, "fields", "pii.fields")
         
         # Data policy
-        self.retention_days: Optional[int] = self.config.get("data", {}).get("retention_days")
-        self.export_allowed: bool = self.config.get("data", {}).get("export_allowed", True)
+        self.retention_days: Optional[int] = data_cfg.get("retention_days")
+        self.export_allowed: bool = data_cfg.get("export_allowed", True)
         
         # Mode-specific settings
-        self.modes: Dict[str, Dict[str, Any]] = self.config.get("modes", {})
+        self.modes: Dict[str, Dict[str, Any]] = modes_cfg
     
     @classmethod
     def load(cls, path: Union[str, Path]) -> "PolicyPack":
@@ -152,14 +177,27 @@ class PolicyPack:
         path = Path(path)
         if not path.exists():
             raise PolicyError(f"Policy file not found: {path}")
+        if not path.is_file():
+            raise PolicyError(f"Policy path is not a file: {path}")
         
-        with open(path) as f:
-            if path.suffix in (".yaml", ".yml"):
-                config = yaml.safe_load(f)
-            else:
-                config = json.load(f)
+        try:
+            with open(path, encoding="utf-8") as f:
+                if path.suffix.lower() in (".yaml", ".yml"):
+                    config = yaml.safe_load(f)
+                else:
+                    config = json.load(f)
+        except (OSError, yaml.YAMLError, json.JSONDecodeError) as e:
+            raise PolicyError(f"Failed to load policy file '{path}': {e}") from e
+
+        if not isinstance(config, dict):
+            raise PolicyError(
+                f"Invalid policy file '{path}': expected a YAML/JSON mapping, "
+                f"got {type(config).__name__}"
+            )
         
         name = config.get("name", path.stem)
+        if not isinstance(name, str) or not name.strip():
+            raise PolicyError(f"Invalid policy name in '{path}'")
         return cls(name=name, config=config)
     
     def save(self, path: Union[str, Path]):

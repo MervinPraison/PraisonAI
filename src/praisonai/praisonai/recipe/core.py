@@ -4,8 +4,10 @@ Recipe Core API
 Provides the main recipe execution functions.
 """
 
+import contextvars
 import logging
 import os
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -156,6 +158,139 @@ def _data_policy_of(recipe_config: RecipeConfig) -> Dict[str, Any]:
     return policy
 
 
+def _load_runtime_policy(options: Dict[str, Any], name: str = "") -> Optional[Any]:
+    """Load and validate runtime PolicyPack from ``options['policy']`` / ``options['mode']``.
+
+    Fails closed with :class:`RecipePolicyError` if ``mode`` is unsupported or
+    if a specified policy file is missing, unreadable, or malformed.
+    """
+    mode = options.get("mode")
+    if mode is None:
+        mode = "dev"
+    if not isinstance(mode, str) or mode not in ("dev", "prod"):
+        raise RecipePolicyError(
+            f"Unsupported execution mode {mode!r}. Expected 'dev' or 'prod'.",
+            recipe=name or None,
+        )
+
+    policy_opt = options.get("policy")
+    if policy_opt is not None:
+        from .policy import PolicyError, PolicyPack
+
+        if isinstance(policy_opt, PolicyPack):
+            return policy_opt
+        if not isinstance(policy_opt, (str, Path)) or not str(policy_opt).strip():
+            raise RecipePolicyError(
+                f"Invalid policy specification: {policy_opt!r}",
+                recipe=name or None,
+            )
+        try:
+            return PolicyPack.load(policy_opt)
+        except (PolicyError, OSError, ValueError, TypeError) as e:
+            raise RecipePolicyError(
+                f"Failed to load policy '{policy_opt}': {e}",
+                recipe=name or None,
+            ) from e
+
+    if mode == "prod":
+        from .policy import get_default_policy
+        return get_default_policy("prod")
+
+    return None
+
+
+def _merge_data_policy(recipe_policy: Dict[str, Any], policy_pack: Any) -> Dict[str, Any]:
+    """Merge recipe ``data_policy`` with a runtime :class:`PolicyPack` (strictest wins)."""
+    merged = dict(recipe_policy)
+    if policy_pack is None:
+        return merged
+
+    pack_data = policy_pack.get_data_policy()
+    pack_pii = pack_data.get("pii") or {}
+    if pack_pii.get("mode") and pack_pii.get("mode") != "allow":
+        merged["pii"] = pack_pii
+    elif "pii" not in merged and pack_pii:
+        merged["pii"] = pack_pii
+
+    if "export_allowed" in pack_data:
+        merged["export_allowed"] = bool(merged.get("export_allowed", True)) and bool(
+            pack_data["export_allowed"]
+        )
+
+    pack_retention = pack_data.get("retention_days")
+    recipe_retention = merged.get("retention_days")
+    if pack_retention is not None:
+        merged["retention_days"] = (
+            min(recipe_retention, pack_retention)
+            if recipe_retention is not None
+            else pack_retention
+        )
+    return merged
+
+
+def _is_non_interactive(options: Dict[str, Any], policy_pack: Any = None) -> bool:
+    """Whether interactive prompts must be disabled for this run."""
+    if options.get("non_interactive", False):
+        return True
+    if policy_pack is not None:
+        mode = options.get("mode") or "dev"
+        if policy_pack.get_mode_config(mode).get("allow_interactive_prompts") is False:
+            return True
+    return False
+
+
+def _apply_non_interactive(agent: Any) -> None:
+    """Set ``PermissionMode.DONT_ASK`` on an agent without loosening ``PLAN``."""
+    try:
+        from praisonaiagents.permissions import PermissionMode
+    except ImportError:
+        return
+    if getattr(agent, "_permission_mode", None) != PermissionMode.PLAN:
+        agent._permission_mode = PermissionMode.DONT_ASK
+
+
+def _validate_timeout_sec(timeout_sec: Any) -> Optional[float]:
+    """Validate optional ``timeout_sec`` option."""
+    if timeout_sec is None:
+        return None
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or timeout_sec <= 0:
+        raise ValueError(f"timeout_sec must be a positive number, got {timeout_sec!r}")
+    return float(timeout_sec)
+
+
+def _run_with_timeout(
+    fn: Callable[[], Any],
+    timeout_sec: Optional[float],
+    recipe_name: str,
+) -> Any:
+    """Run ``fn`` enforcing ``timeout_sec`` when set, raising ``RecipeTimeoutError``."""
+    timeout = _validate_timeout_sec(timeout_sec)
+    if timeout is None:
+        return fn()
+
+    result_box: List[Any] = []
+    error_box: List[BaseException] = []
+    ctx = contextvars.copy_context()
+
+    def _worker() -> None:
+        try:
+            result_box.append(ctx.run(fn))
+        except BaseException as exc:
+            error_box.append(exc)
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        raise RecipeTimeoutError(
+            f"Recipe '{recipe_name}' timed out after {timeout_sec}s",
+            recipe=recipe_name,
+        )
+    if error_box:
+        raise error_box[0]
+    return result_box[0] if result_box else None
+
+
 def _persist_history(result: RecipeResult, input_data: Any, data_policy: Optional[Dict[str, Any]] = None) -> None:
     """Persist a RecipeResult to run history, as the recipe's data policy says. Never raises."""
     if not _history_enabled():
@@ -265,6 +400,24 @@ def _run_impl(
             recording.status = "failed"
 
     try:
+        # Validate timeout and load runtime policy first so invalid/unreadable
+        # policy files fail closed before any execution or dry-run.
+        try:
+            timeout_sec = _validate_timeout_sec(options.get("timeout_sec"))
+        except ValueError as e:
+            _replay_failed()
+            return RecipeResult(
+                run_id=run_id,
+                recipe=name,
+                version="unknown",
+                status=RecipeStatus.VALIDATION_ERROR,
+                error=str(e),
+                metrics={"duration_sec": time.time() - start_time},
+                trace=trace,
+            )
+
+        policy_pack = _load_runtime_policy(options, name=name)
+
         # Load template
         recipe_config = _load_recipe(name, offline=options.get("offline", False))
         
@@ -281,7 +434,7 @@ def _run_impl(
             )
         if data_policy is not None:
             data_policy["pii"] = {"mode": "deny"}  # when it cannot be read, the input is not stored
-            policy = _data_policy_of(recipe_config)
+            policy = _merge_data_policy(_data_policy_of(recipe_config), policy_pack)
             data_policy.clear()
             data_policy.update(policy)
         
@@ -301,20 +454,19 @@ def _run_impl(
                     trace=trace,
                 )
         
-        # Check tool permissions
-        if not options.get("allow_dangerous_tools", False):
-            policy_error = _check_tool_policy(recipe_config, options)
-            if policy_error:
-                _replay_failed()
-                return RecipeResult(
-                    run_id=run_id,
-                    recipe=recipe_config.name,
-                    version=recipe_config.version,
-                    status=RecipeStatus.POLICY_DENIED,
-                    error=policy_error,
-                    metrics={"duration_sec": time.time() - start_time},
-                    trace=trace,
-                )
+        # Check tool permissions (always run so explicit --policy rules cannot be bypassed)
+        policy_error = _check_tool_policy(recipe_config, options, policy_pack=policy_pack)
+        if policy_error:
+            _replay_failed()
+            return RecipeResult(
+                run_id=run_id,
+                recipe=recipe_config.name,
+                version=recipe_config.version,
+                status=RecipeStatus.POLICY_DENIED,
+                error=policy_error,
+                metrics={"duration_sec": time.time() - start_time},
+                trace=trace,
+            )
         
         # Dry run mode
         if options.get("dry_run", False):
@@ -349,12 +501,17 @@ def _run_impl(
             merged_config = {**builtin_vars, **recipe_config.defaults, **input, **config}
         
         # Execute recipe (pass trace_emitter for event tracking)
-        output = _execute_recipe(
-            recipe_config,
-            merged_config,
-            session_id,
-            options,
-            trace_emitter=trace_emitter,
+        output = _run_with_timeout(
+            lambda: _execute_recipe(
+                recipe_config,
+                merged_config,
+                session_id,
+                options,
+                trace_emitter=trace_emitter,
+                policy_pack=policy_pack,
+            ),
+            timeout_sec,
+            recipe_config.name,
         )
         
         duration = time.time() - start_time
@@ -471,6 +628,7 @@ def run_stream(
     trace = {"run_id": run_id, "trace_id": trace_id, "session_id": session_id}
 
     recipe_config = None
+    stream_data_policy: Optional[Dict[str, Any]] = None
 
     def _record(recipe_name, version, status, error=None, output=None):
         _persist_history(
@@ -484,7 +642,7 @@ def run_stream(
                 trace=trace,
             ),
             input,
-            getattr(recipe_config, "data_policy", None),
+            stream_data_policy if stream_data_policy is not None else getattr(recipe_config, "data_policy", None),
         )
 
     # Started event
@@ -499,6 +657,9 @@ def run_stream(
     )
     
     try:
+        timeout_sec = _validate_timeout_sec(options.get("timeout_sec"))
+        policy_pack = _load_runtime_policy(options, name=name)
+
         # Load recipe
         yield RecipeEvent(
             event_type="progress",
@@ -514,7 +675,7 @@ def run_stream(
                 data={"code": "not_found", "message": f"Recipe not found: {name}"},
             )
             return
-        _data_policy_of(recipe_config)
+        stream_data_policy = _merge_data_policy(_data_policy_of(recipe_config), policy_pack)
         
         # Check dependencies
         yield RecipeEvent(
@@ -542,20 +703,19 @@ def run_stream(
                 )
                 return
 
-        if not options.get("allow_dangerous_tools", False):
-            policy_error = _check_tool_policy(recipe_config, options)
-            if policy_error:
-                _record(
-                    recipe_config.name,
-                    recipe_config.version,
-                    RecipeStatus.POLICY_DENIED,
-                    error=policy_error,
-                )
-                yield RecipeEvent(
-                    event_type="error",
-                    data={"code": "policy_denied", "message": policy_error},
-                )
-                return
+        policy_error = _check_tool_policy(recipe_config, options, policy_pack=policy_pack)
+        if policy_error:
+            _record(
+                recipe_config.name,
+                recipe_config.version,
+                RecipeStatus.POLICY_DENIED,
+                error=policy_error,
+            )
+            yield RecipeEvent(
+                event_type="error",
+                data={"code": "policy_denied", "message": policy_error},
+            )
+            return
         
         # Dry run
         if options.get("dry_run", False):
@@ -583,7 +743,17 @@ def run_stream(
             merged_config = {**recipe_config.defaults, **input, **config}
         
         start_time = time.time()
-        output = _execute_recipe(recipe_config, merged_config, session_id, options)
+        output = _run_with_timeout(
+            lambda: _execute_recipe(
+                recipe_config,
+                merged_config,
+                session_id,
+                options,
+                policy_pack=policy_pack,
+            ),
+            timeout_sec,
+            recipe_config.name,
+        )
         duration = time.time() - start_time
         
         _record(
@@ -615,6 +785,12 @@ def run_stream(
         yield RecipeEvent(
             event_type="error",
             data={"code": "policy_denied", "message": str(e)},
+        )
+    except RecipeTimeoutError as e:
+        _record(name, "unknown", RecipeStatus.TIMEOUT, error=str(e))
+        yield RecipeEvent(
+            event_type="error",
+            data={"code": "timeout", "message": str(e)},
         )
     except Exception as e:
         output = e.details.get("output") if isinstance(e, RecipeExecutionError) else None
@@ -1044,6 +1220,7 @@ def _check_tool_policy(
     options: Optional[Dict[str, Any]] = None,
     workflow_config: Optional[Dict[str, Any]] = None,
     default_denied: Any = tuple(DEFAULT_DENIED_TOOLS),
+    policy_pack: Optional[Any] = None,
 ) -> Optional[str]:
     """Check if recipe uses denied tools. Returns error message or None.
 
@@ -1052,25 +1229,51 @@ def _check_tool_policy(
     recipe's files.
     """
     options = options or {}
-    if options.get("allow_dangerous_tools", False):
+    allow_dangerous = bool(options.get("allow_dangerous_tools", False))
+    if policy_pack is None and allow_dangerous:
         return None
     allowed = {_tool_name_key(t) for t in recipe_config.get_allowed_tools()}
     denied = {_tool_name_key(t) for t in recipe_config.get_denied_tools()}
     denied_by_default = {_tool_name_key(t) for t in default_denied}
+
+    policy_explicit_denied: set = set()
+    policy_allowed: set = set()
+    strict_allowed: set = set()
+    strict_mode = False
+    if policy_pack is not None:
+        from .policy import DEFAULT_ALLOWED_TOOLS
+
+        pack_tools_cfg = policy_pack.config.get("tools") or {}
+        policy_explicit_denied = {
+            _tool_name_key(t) for t in (pack_tools_cfg.get("deny") or [])
+        }
+        policy_allowed = {_tool_name_key(t) for t in policy_pack.allowed_tools}
+        mode = options.get("mode") or "dev"
+        mode_cfg = policy_pack.get_mode_config(mode)
+        strict_mode = bool(mode_cfg.get("strict_tool_enforcement", mode == "prod"))
+        if strict_mode:
+            strict_allowed = policy_allowed | {_tool_name_key(t) for t in DEFAULT_ALLOWED_TOOLS}
+
     if workflow_config is None:
         declared = _collect_workflow_declared_tools(recipe_config)
     else:
         declared = _agent_tool_names(workflow_config)
     
+    effective_allowed = allowed | policy_allowed
     for tool in declared:
         # Every tool this name can resolve to, as in ToolResolver: also with
         # another case or dash, or as the short form of `name_tool` / `nameTool`.
         key = _tool_name_key(tool)
         names = {key, f"{key}_tool", f"{key}tool"}
-        if (refused := names & denied_by_default) and key not in allowed and not refused <= allowed:
-            return f"Tool '{tool}' is denied by default. Use allow_dangerous_tools=True to override."
-        if names & denied:
-            return f"Tool '{tool}' is explicitly denied by recipe policy."
+        if policy_pack is not None and (names & policy_explicit_denied):
+            return f"Tool '{tool}' is denied by policy '{policy_pack.name}'."
+        if not allow_dangerous:
+            if (refused := names & denied_by_default) and key not in effective_allowed and not refused <= effective_allowed:
+                return f"Tool '{tool}' is denied by default. Use allow_dangerous_tools=True to override."
+            if names & denied:
+                return f"Tool '{tool}' is explicitly denied by recipe policy."
+        if strict_mode and key not in strict_allowed and not (names & strict_allowed):
+            return f"Tool '{tool}' is not in allowlist for policy '{policy_pack.name}' (strict mode)."
     
     return None
 
@@ -1081,6 +1284,7 @@ def _execute_recipe(
     session_id: str,
     options: Dict[str, Any],
     trace_emitter: Any = None,
+    policy_pack: Any = None,
 ) -> Any:
     """Execute the recipe workflow."""
     try:
@@ -1131,9 +1335,16 @@ def _execute_recipe(
         )
         
         workflow_config = loader.load_workflow_config(loader_config)
-        policy_error = _check_tool_policy(recipe_config, options, workflow_config)
+        policy_error = _check_tool_policy(
+            recipe_config, options, workflow_config, policy_pack=policy_pack
+        )
         if policy_error:
             raise RecipePolicyError(policy_error, recipe=recipe_config.name)
+
+        effective_options = {
+            **options,
+            "non_interactive": _is_non_interactive(options, policy_pack),
+        }
         
         # Build tool registry
         tool_registry = create_tool_registry_with_overrides(
@@ -1144,7 +1355,7 @@ def _execute_recipe(
         # Execute based on workflow type
         if "agents" in workflow_config and "tasks" in workflow_config:
             return _execute_praisonai_workflow(
-                workflow_config, merged_config, tool_registry, options
+                workflow_config, merged_config, tool_registry, effective_options
             )
         elif "steps" in workflow_config:
             # Pass the workflow file path only when it is a real file on disk
@@ -1159,12 +1370,12 @@ def _execute_recipe(
                 else None
             )
             return _execute_steps_workflow(
-                workflow_config, merged_config, tool_registry, options
+                workflow_config, merged_config, tool_registry, effective_options
             )
         else:
             # Simple agent execution
             return _execute_simple_agent(
-                workflow_config, merged_config, tool_registry, options,
+                workflow_config, merged_config, tool_registry, effective_options,
                 template_dir=recipe_config.path,
             )
             
@@ -1538,6 +1749,9 @@ def _execute_praisonai_workflow(
         workflow_config, tool_registry,
         agent_output=lambda _: output_mode, variables=config,
     )
+    if options.get("non_interactive", False):
+        for agent in getattr(team, "agents", ()) or ():
+            _apply_non_interactive(agent)
     output = team.start()
     error = PraisonAIAdapter._run_failure(output, tasks, ())
     if error and isinstance(output, dict):
@@ -1582,12 +1796,28 @@ def _execute_steps_workflow(
     # Extract CLI variable overrides (everything except internal keys)
     extra_vars = {k: v for k, v in config.items() if not k.startswith("_")}
     
+    def _enforce_workflow_non_interactive(wf: Any) -> None:
+        if not options.get("non_interactive", False):
+            return
+        if hasattr(wf, "_collect_agents"):
+            for agent in wf._collect_agents():
+                _apply_non_interactive(agent)
+        prev_prepare = getattr(wf, "_prepare_step_agent", None)
+
+        def _prepare(agent: Any, *args: Any, **kwargs: Any) -> None:
+            if prev_prepare is not None:
+                prev_prepare(agent, *args, **kwargs)
+            _apply_non_interactive(agent)
+
+        wf._prepare_step_agent = _prepare
+
     parser = YAMLWorkflowParser(tool_registry=tool_registry)
     if workflow_file and Path(workflow_file).is_file():
         workflow = parser.parse_file(workflow_file, extra_vars=extra_vars)
     else:
         workflow = parser.parse_dict(workflow_config, extra_vars=extra_vars)
     apply_workflow_approvals(workflow)
+    _enforce_workflow_non_interactive(workflow)
     workflow.allow_dangerous_tools = options.get("allow_dangerous_tools", False)
     # The input goes in as the run's input: start() sets ``{{input}}`` from
     # its argument, over a variable of that name.
@@ -1627,6 +1857,8 @@ def _execute_simple_agent(
         default_goal="Complete the task",
         ignore_mapping_tools=True,
     )
+    if options.get("non_interactive", False):
+        _apply_non_interactive(agent)
     
     prompt = config.get("input", config.get("prompt", ""))
     if prompt:

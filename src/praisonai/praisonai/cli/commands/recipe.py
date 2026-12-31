@@ -750,8 +750,14 @@ def start_recipe_server(
             serve_config["enable_metrics"] = True
         if admin:
             serve_config["enable_admin"] = True
-        if recipes:
+        if recipes is not None:
             recipe_list = [r.strip() for r in recipes.split(",") if r.strip()]
+            if not recipe_list:
+                print(
+                    "\n\033[91mError:\033[0m --recipes must specify at least one recipe name.",
+                    file=sys.stderr,
+                )
+                raise typer.Exit(1)
             if recipe and recipe not in recipe_list:
                 recipe_list.insert(0, recipe)
             serve_config["recipes"] = recipe_list
@@ -820,7 +826,7 @@ def recipe_apply(
     args = ['apply', plan_file]
     if confirm:
         args.append('--confirm')
-    if fix_ids:
+    if fix_ids is not None:
         args.extend(['--fix-ids', fix_ids])
     if no_backup:
         args.append('--no-backup')

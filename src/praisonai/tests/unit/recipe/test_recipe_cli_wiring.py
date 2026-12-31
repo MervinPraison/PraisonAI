@@ -341,3 +341,384 @@ def test_apply_handler_matches_cli_flags(monkeypatch, tmp_path):
     rc_dry = RecipeHandler().cmd_apply([str(plan_file), "--dry-run"])
     assert rc_dry == 0
     fake_applier.apply.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 5. Fail-closed `--recipes` allowlist in `recipe/serve.py` & CLI
+# ---------------------------------------------------------------------------
+
+
+def test_serve_enforces_recipes_allowlist_fail_closed(monkeypatch):
+    pytest.importorskip("starlette")
+    from starlette.testclient import TestClient
+    import praisonai.recipe as recipe_pkg
+    from praisonai.recipe import serve as serve_mod
+    from praisonai.recipe.models import RecipeConfig, RecipeInfo, RecipeResult, RecipeStatus, ValidationResult
+
+    alpha_info = RecipeInfo(name="alpha", version="1.0.0", description="a", tags=[], path="/tmp/alpha", source="local")
+    beta_info = RecipeInfo(name="beta", version="1.0.0", description="b", tags=[], path="/tmp/beta", source="local")
+    alpha_cfg = RecipeConfig(name="alpha", version="1.0.0", description="a")
+
+    list_mock = Mock(return_value=[alpha_info, beta_info])
+    describe_mock = Mock(side_effect=lambda name: alpha_cfg if name == "alpha" else RecipeConfig(name=name))
+    validate_mock = Mock(side_effect=lambda name: ValidationResult(valid=True, recipe=name, version="1.0.0"))
+    run_calls = []
+
+    def _run(name, **kw):
+        run_calls.append((name, kw.get("options")))
+        return RecipeResult(run_id="r1", recipe=name, version="1.0.0", status=RecipeStatus.SUCCESS, output="ok")
+
+    stream_mock = Mock(return_value=iter([]))
+
+    monkeypatch.setattr(recipe_pkg, "list_recipes", list_mock)
+    monkeypatch.setattr(recipe_pkg, "describe", describe_mock)
+    monkeypatch.setattr(recipe_pkg, "validate", validate_mock)
+    monkeypatch.setattr(recipe_pkg, "run", _run)
+    monkeypatch.setattr(recipe_pkg, "run_stream", stream_mock)
+
+    client = TestClient(serve_mod.create_app({"recipes": ["alpha"]}))
+
+    # List is filtered to only allowed recipes
+    r_list = client.get("/v1/recipes")
+    assert r_list.status_code == 200
+    assert [r["name"] for r in r_list.json()["recipes"]] == ["alpha"]
+
+    # Disallowed recipe is rejected with 404 on every endpoint without invoking recipe module
+    assert client.get("/v1/recipes/beta").status_code == 404
+    assert client.get("/v1/recipes/beta/schema").status_code == 404
+    assert client.post("/v1/recipes/validate", json={"recipe": "beta"}).status_code == 404
+    assert client.post("/v1/recipes/run", json={"recipe": "beta"}).status_code == 404
+    assert client.post("/v1/recipes/stream", json={"recipe": "beta"}).status_code == 404
+    describe_mock.assert_not_called()
+    validate_mock.assert_not_called()
+    assert run_calls == []
+    stream_mock.assert_not_called()
+
+    # Allowed recipe works and request-supplied policy option is stripped
+    assert client.get("/v1/recipes/alpha").status_code == 200
+    assert client.get("/v1/recipes/alpha/schema").status_code == 200
+    assert client.post("/v1/recipes/validate", json={"recipe": "alpha"}).status_code == 200
+    r_run = client.post(
+        "/v1/recipes/run",
+        json={"recipe": "alpha", "options": {"policy": "/etc/passwd", "x": 1}},
+    )
+    assert r_run.status_code == 200
+    assert run_calls == [("alpha", {"x": 1})]
+
+    # Empty explicit allowlist denies all recipes (fail-closed)
+    empty_client = TestClient(serve_mod.create_app({"recipes": []}))
+    assert empty_client.get("/v1/recipes").json()["recipes"] == []
+    assert empty_client.get("/v1/recipes/alpha").status_code == 404
+
+    # Invalid allowlist config fails closed at app creation
+    with pytest.raises(ValueError, match="allowlist"):
+        serve_mod.create_app({"recipes": 123})
+
+
+def test_serve_cli_rejects_empty_recipes_flag(monkeypatch):
+    serve_mod = importlib.import_module("praisonai.recipe.serve")
+    serve_mock = Mock()
+    monkeypatch.setattr(serve_mod, "serve", serve_mock)
+
+    res = _invoke("serve", "--recipes", ",")
+    assert res.exit_code != 0
+    serve_mock.assert_not_called()
+
+    rc = RecipeHandler().cmd_serve(["--recipes", ","])
+    assert rc == RecipeHandler.EXIT_VALIDATION_ERROR
+    serve_mock.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 6. Fail-closed `--policy` and `--mode` in `recipe/core.py`
+# ---------------------------------------------------------------------------
+
+
+def test_policy_unreadable_and_invalid_fail_closed(_isolated_env, monkeypatch):
+    from praisonai import recipe as recipe_api
+    from praisonai.recipe import operations
+    from praisonai.recipe.models import RecipeStatus
+
+    assert _invoke("init", "demo").exit_code == 0
+
+    # Missing policy file fails closed on recipe.run (even with dry_run=True)
+    res = recipe_api.run("./demo", options={"policy": str(_isolated_env / "missing.yaml"), "dry_run": True})
+    assert res.status == RecipeStatus.POLICY_DENIED
+    assert res.to_exit_code() == RecipeHandler.EXIT_POLICY_DENIED
+
+    # Missing policy file fails closed on recipe.run_stream
+    events = list(recipe_api.run_stream("./demo", options={"policy": str(_isolated_env / "missing.yaml")}))
+    assert events[-1].event_type == "error"
+    assert events[-1].data["code"] == "policy_denied"
+
+    # Malformed / non-mapping YAML policy fails closed
+    bad_policy = _isolated_env / "bad_policy.yaml"
+    bad_policy.write_text("- not-a-mapping\n", encoding="utf-8")
+    res_bad = recipe_api.run("./demo", options={"policy": str(bad_policy), "dry_run": True})
+    assert res_bad.status == RecipeStatus.POLICY_DENIED
+
+    # Background CLI fails closed on missing policy without submitting task
+    bg_mock = Mock()
+    monkeypatch.setattr(operations, "run_background", bg_mock)
+    cli_bg = _invoke("run", "./demo", "--background", "--policy", str(_isolated_env / "missing.yaml"))
+    assert cli_bg.exit_code == RecipeHandler.EXIT_POLICY_DENIED
+    bg_mock.assert_not_called()
+
+    # Unsupported mode fails closed
+    res_mode = recipe_api.run("./demo", options={"mode": "bogus", "dry_run": True})
+    assert res_mode.status == RecipeStatus.POLICY_DENIED
+
+
+def test_policy_denies_tools_even_with_allow_dangerous_tools(_isolated_env):
+    from praisonai import recipe as recipe_api
+    from praisonai.recipe.models import RecipeStatus
+
+    assert _invoke("init", "demo").exit_code == 0
+    # init creates an agents.yaml that uses read_file and write_file
+    deny_policy = _isolated_env / "deny_read.yaml"
+    deny_policy.write_text(
+        "name: no-read\ntools:\n  deny:\n    - read_file\n",
+        encoding="utf-8",
+    )
+
+    res = recipe_api.run(
+        "./demo",
+        options={"policy": str(deny_policy), "allow_dangerous_tools": True, "dry_run": True},
+    )
+    assert res.status == RecipeStatus.POLICY_DENIED
+    assert "read_file" in (res.error or "")
+
+    # Strict mode policy blocks tools not in allowlist
+    strict_policy = _isolated_env / "strict.yaml"
+    strict_policy.write_text(
+        "name: strict-dev\ntools:\n  allow:\n    - web_search\nmodes:\n  dev:\n    strict_tool_enforcement: true\n",
+        encoding="utf-8",
+    )
+    res_strict = recipe_api.run(
+        "./demo",
+        options={"policy": str(strict_policy), "dry_run": True},
+    )
+    assert res_strict.status == RecipeStatus.POLICY_DENIED
+    assert "allowlist" in (res_strict.error or "")
+
+
+# ---------------------------------------------------------------------------
+# 7. Control flags: `--background --explain`, `--timeout`, `--non-interactive`
+# ---------------------------------------------------------------------------
+
+
+def test_background_with_explain_or_dry_run_rejected_without_execution(monkeypatch):
+    from praisonai import recipe as recipe_api
+    from praisonai.recipe import operations
+
+    bg_mock = Mock()
+    run_mock = Mock()
+    monkeypatch.setattr(operations, "run_background", bg_mock)
+    monkeypatch.setattr(recipe_api, "run", run_mock)
+
+    for flag in ("--explain", "--dry-run"):
+        res = _invoke("run", "demo", "--background", flag, "--json")
+        assert res.exit_code == RecipeHandler.EXIT_VALIDATION_ERROR
+        payload = json.loads(res.output)
+        assert payload["ok"] is False
+        assert "--background" in payload["error"]
+
+    bg_mock.assert_not_called()
+    run_mock.assert_not_called()
+
+
+def test_foreground_timeout_and_non_interactive_enforced(_isolated_env, monkeypatch):
+    import threading
+    from praisonai import recipe as recipe_api
+    from praisonai.recipe import core as recipe_core
+    from praisonai.recipe.models import RecipeStatus
+    from praisonaiagents.permissions import PermissionMode
+
+    recipe_dir = _isolated_env / "simple"
+    recipe_dir.mkdir()
+    (recipe_dir / "agents.yaml").write_text(
+        "name: simple\nrole: Helper\ngoal: Help\n",
+        encoding="utf-8",
+    )
+
+    # Foreground timeout triggers RecipeStatus.TIMEOUT (use Event.wait so conftest's time.sleep patch doesn't bypass it)
+    release = threading.Event()
+
+    def _slow_execute(*args, **kwargs):
+        release.wait(timeout=2.0)
+        return "too late"
+
+    monkeypatch.setattr(recipe_core, "_execute_recipe", _slow_execute)
+    try:
+        res_timeout = recipe_api.run(str(recipe_dir), input="hi", options={"timeout_sec": 0.05})
+        assert res_timeout.status == RecipeStatus.TIMEOUT
+        assert res_timeout.to_exit_code() == RecipeHandler.EXIT_TIMEOUT
+
+        stream_events = list(recipe_api.run_stream(str(recipe_dir), input="hi", options={"timeout_sec": 0.05}))
+        assert stream_events[-1].event_type == "error"
+        assert stream_events[-1].data["code"] == "timeout"
+    finally:
+        release.set()
+
+    # Invalid timeout rejected in CLI handler
+    assert RecipeHandler().cmd_run([str(recipe_dir), "--timeout", "0"]) == RecipeHandler.EXIT_VALIDATION_ERROR
+
+    # non_interactive sets PermissionMode.DONT_ASK on executed agent
+    captured_modes = []
+
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            self._permission_mode = None
+
+        def chat(self, prompt):
+            captured_modes.append(self._permission_mode)
+            return "done"
+
+    import praisonaiagents
+    monkeypatch.setattr(praisonaiagents, "Agent", _FakeAgent)
+    recipe_core._execute_simple_agent(
+        {"name": "simple", "role": "Helper", "goal": "Help"},
+        {"input": "hello"},
+        tool_registry=None,
+        options={"non_interactive": True},
+    )
+    assert captured_modes == [PermissionMode.DONT_ASK]
+
+
+# ---------------------------------------------------------------------------
+# 8. Self-copy guard & remote cache ref-name collision
+# ---------------------------------------------------------------------------
+
+
+def test_self_copy_into_source_subdirectory_rejected(_isolated_env):
+    assert _invoke("init", "base").exit_code == 0
+
+    # init --template ./base --output ./base would write into ./base/child
+    res_init = _invoke("init", "child", "--template", "./base", "--output", "./base")
+    assert res_init.exit_code == RecipeHandler.EXIT_VALIDATION_ERROR
+    assert not (_isolated_env / "base" / "child").exists()
+
+    # install ./base --output ./base would write into ./base/base
+    res_install = _invoke("install", "./base", "--output", "./base")
+    assert res_install.exit_code == RecipeHandler.EXIT_VALIDATION_ERROR
+    assert not (_isolated_env / "base" / "base").exists()
+
+
+def test_install_remote_uses_template_metadata_name_not_cache_ref(monkeypatch, _isolated_env):
+    templates_mod = importlib.import_module("praisonai.templates")
+
+    cache_a = _isolated_env / "cache" / "github" / "org" / "repo" / "alpha-recipe" / "main"
+    cache_a.mkdir(parents=True)
+    (cache_a / "TEMPLATE.yaml").write_text("name: alpha-recipe\nversion: '1.0.0'\n", encoding="utf-8")
+
+    cache_b = _isolated_env / "cache" / "github" / "org" / "repo" / "beta-recipe" / "main"
+    cache_b.mkdir(parents=True)
+    (cache_b / "agents.yaml").write_text("metadata:\n  name: beta-recipe\nframework: praisonai\n", encoding="utf-8")
+
+    mapping = {
+        "github:org/repo/alpha-recipe@main": MagicMock(path=cache_a, config={}),
+        "github:org/repo/beta-recipe@main": MagicMock(path=cache_b, config={}),
+    }
+    monkeypatch.setattr(templates_mod, "install_template", lambda src, offline=False: mapping[src])
+
+    out_dir = _isolated_env / "installed"
+    res_a = _invoke("install", "github:org/repo/alpha-recipe@main", "--output", str(out_dir), "--json")
+    res_b = _invoke("install", "github:org/repo/beta-recipe@main", "--output", str(out_dir), "--json")
+    assert res_a.exit_code == 0, res_a.output
+    assert res_b.exit_code == 0, res_b.output
+
+    payload_a = json.loads(res_a.output)
+    payload_b = json.loads(res_b.output)
+    assert payload_a["recipe"] == "alpha-recipe"
+    assert payload_b["recipe"] == "beta-recipe"
+    assert (out_dir / "alpha-recipe" / "TEMPLATE.yaml").is_file()
+    assert (out_dir / "beta-recipe" / "agents.yaml").is_file()
+    assert not (out_dir / "main").exists()
+
+
+# ---------------------------------------------------------------------------
+# 9. `--fix-ids ','`, `cmd_apply` failure exit code, and `runs stats --recipe`
+# ---------------------------------------------------------------------------
+
+
+def test_apply_rejects_empty_fix_ids_and_returns_nonzero_on_failure(monkeypatch, tmp_path):
+    plan_file = tmp_path / "judge_plan.yaml"
+    plan_file.write_text("trace_id: run-1\n", encoding="utf-8")
+
+    replay = importlib.import_module("praisonai.replay")
+    fake_plan = MagicMock()
+    fake_applier = MagicMock()
+    fake_applier.preview.return_value = "preview"
+    fake_applier.apply.return_value = {"applied": [], "failed": []}
+    fake_applier.validate.return_value = True
+
+    monkeypatch.setattr(replay.JudgePlan, "load", classmethod(lambda cls, p: fake_plan))
+    monkeypatch.setattr(replay, "PlanApplier", Mock(return_value=fake_applier))
+
+    # Empty parsed --fix-ids (',' or '') must fail validation and never call apply()
+    for bad in (",", " , ", ""):
+        rc = RecipeHandler().cmd_apply([str(plan_file), "--confirm", "--fix-ids", bad])
+        assert rc == RecipeHandler.EXIT_VALIDATION_ERROR
+        res_cli = _invoke("apply", str(plan_file), "--confirm", "--fix-ids", bad)
+        assert res_cli.exit_code == RecipeHandler.EXIT_VALIDATION_ERROR
+    fake_applier.apply.assert_not_called()
+
+    # Non-empty failed list returns non-zero
+    fake_applier.apply.return_value = {"applied": [], "failed": ["fix_001"]}
+    fake_applier.validate.return_value = True
+    assert RecipeHandler().cmd_apply([str(plan_file), "--confirm"]) == RecipeHandler.EXIT_RUNTIME_ERROR
+
+    # Failed YAML validation returns non-zero
+    fake_applier.apply.return_value = {"applied": ["fix_001"], "failed": []}
+    fake_applier.validate.return_value = False
+    assert RecipeHandler().cmd_apply([str(plan_file), "--confirm"]) == RecipeHandler.EXIT_RUNTIME_ERROR
+
+
+def test_plan_applier_empty_fix_ids_list_applies_zero_fixes(tmp_path):
+    from praisonai.replay.applier import PlanApplier
+    from praisonai.replay.plan import ActionableFix, JudgePlan
+
+    yaml_file = tmp_path / "agents.yaml"
+    yaml_file.write_text("goal: original\n", encoding="utf-8")
+    plan = JudgePlan(
+        trace_id="run-1",
+        yaml_file=str(yaml_file),
+        goal="test",
+        overall_score=5.0,
+        fixes=[
+            ActionableFix(
+                fix_id="fix_001",
+                agent_name="a",
+                fix_type="add_goal",
+                target_path="goal",
+                current_value="original",
+                suggested_value="mutated",
+                reasoning="test",
+                confidence=0.9,
+                priority="high",
+            )
+        ],
+    )
+    res = PlanApplier(plan).apply(backup=False, fix_ids=[])
+    assert res["applied"] == []
+    assert "original" in yaml_file.read_text(encoding="utf-8")
+
+
+def test_runs_stats_filters_by_recipe(_isolated_env):
+    from praisonai.recipe.models import RecipeResult, RecipeStatus
+
+    hist = history.get_history()
+    hist.store(RecipeResult(run_id="run-a1", recipe="alpha", version="1.0.0", status=RecipeStatus.SUCCESS))
+    hist.store(RecipeResult(run_id="run-a2", recipe="alpha", version="1.0.0", status=RecipeStatus.SUCCESS))
+    hist.store(RecipeResult(run_id="run-b1", recipe="beta", version="1.0.0", status=RecipeStatus.FAILED))
+
+    res_all = _invoke("runs", "stats", "--json")
+    assert res_all.exit_code == 0, res_all.output
+    assert json.loads(res_all.output)["total_runs"] == 3
+
+    res_alpha = _invoke("runs", "stats", "--recipe", "alpha", "--json")
+    assert res_alpha.exit_code == 0, res_alpha.output
+    data = json.loads(res_alpha.output)
+    assert data["total_runs"] == 2
+    assert data["recipe"] == "alpha"
+

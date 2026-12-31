@@ -220,7 +220,7 @@ class PlanApplier:
         
         # Filter fixes if specific IDs provided
         fixes_to_apply = self.plan.fixes
-        if fix_ids:
+        if fix_ids is not None:
             fixes_to_apply = [f for f in self.plan.fixes if f.fix_id in fix_ids]
         
         # Apply each fix
