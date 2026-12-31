@@ -547,4 +547,5 @@ def test_a_manager_that_the_model_adds_is_dropped(tmp_path, monkeypatch):
     added = {**TWO, "process": "hierarchical", "manager_llm": "m"}
     applied, written = _apply(tmp_path, monkeypatch, yaml.dump(TWO), yaml.dump(added))
     data = yaml.safe_load(written)
+    assert applied
     assert "process" not in data and "manager_llm" not in data

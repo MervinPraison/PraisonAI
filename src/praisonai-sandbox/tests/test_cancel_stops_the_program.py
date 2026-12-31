@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import signal
 import stat
 import sys
 import time
@@ -74,10 +75,35 @@ def test_cancelling_a_program_that_keeps_writing_returns(tmp_path, how):
         sandbox = SubprocessSandbox(SandboxConfig())
         await sandbox.start()
         call = sandbox.execute(code) if how == "execute" else sandbox.run_command([sys.executable, str(script)])
-        try:
-            await asyncio.wait_for(_cancel_when(started.exists, call), 20)
-        finally:
-            await sandbox.stop()
+        # Not wait_for: its own cancel would pass for the sandbox returning.
+        cancelling = asyncio.ensure_future(_cancel_when(started.exists, call))
+        done, _ = await asyncio.wait({cancelling}, timeout=20)
+        assert done, "the cancelled call did not return"
+        cancelling.result()
+        await sandbox.stop()
+
+    asyncio.run(go())
+
+
+def test_a_child_that_left_the_group_does_not_hold_the_timeout(tmp_path):
+    pid_file = tmp_path / "pid"
+    script = tmp_path / "detach.py"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(30)\n")
+
+    async def go():
+        sandbox = SubprocessSandbox(SandboxConfig())
+        await sandbox.start()
+        call = sandbox.run_command([sys.executable, str(script)])
+        cancelling = asyncio.ensure_future(_cancel_when(lambda: pid_file.exists() and pid_file.read_text(), call))
+        done, _ = await asyncio.wait({cancelling}, timeout=15)
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        assert done, "the cancelled call did not return"
+        cancelling.result()
+        await sandbox.stop()
 
     asyncio.run(go())
 

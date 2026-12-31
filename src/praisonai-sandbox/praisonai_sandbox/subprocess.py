@@ -42,7 +42,11 @@ async def _kill_group(proc) -> None:
     # Drain first: before Python 3.12 wait() also waits for the pipes to close,
     # which never happens while unread output has paused them.
     pipes = (getattr(proc, "stdout", None), getattr(proc, "stderr", None))
-    await asyncio.gather(*(pipe.read() for pipe in pipes if isinstance(pipe, asyncio.StreamReader)))
+    drain = asyncio.gather(*(pipe.read() for pipe in pipes if isinstance(pipe, asyncio.StreamReader)))
+    try:
+        await asyncio.wait_for(drain, 0.5)
+    except asyncio.TimeoutError:  # a child that left the group still holds them open
+        proc._transport.close()
     await proc.wait()
 
 
