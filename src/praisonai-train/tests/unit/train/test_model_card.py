@@ -134,3 +134,35 @@ def test_decision_card_loads_the_complete_checkpoint(tmp_path, adapter):
     assert 'model, tokenizer = FastDecisionModel.from_pretrained("org/decision")' in card
     assert "AutoModelForCausalLM" not in card
     assert "AutoPeftModel" not in card
+
+
+def test_add_tags_only_updates_yaml_frontmatter(capsys):
+    from praisonai_train.train.model_card import add_tags
+
+    body_only = "# Hand-written card\n\n```yaml\ntags: [praisonai-train, llm]\n```\n"
+    assert add_tags(body_only, {"tags": ["tamil"]}) == body_only
+    assert "tags were not added" in capsys.readouterr().out
+
+    other_front = "---\ntags: [mine]\n---\nExample:\ntags: [praisonai-train, llm]\n"
+    assert add_tags(other_front, {"tags": ["tamil"]}) == other_front
+    assert "tags were not added" in capsys.readouterr().out
+
+    both = "---\ntags: [praisonai-train, llm]\n---\nBody:\ntags: [praisonai-train, llm]\n"
+    updated = add_tags(both, {"tags": ["tamil"]})
+    assert updated == '---\ntags: [praisonai-train, llm, "tamil"]\n---\nBody:\ntags: [praisonai-train, llm]\n'
+
+
+def test_add_tags_preserves_quoting_on_existing_tags():
+    import yaml
+    from praisonai_train.train.model_card import add_tags
+
+    card = '---\ntags: ["praisonai-train", "foo: bar"]\n---\n# Model\n'
+    updated = add_tags(card, {"tags": ["tamil"]})
+    assert updated == '---\ntags: ["praisonai-train", "foo: bar", "tamil"]\n---\n# Model\n'
+    front = updated.split("---")[1]
+    assert yaml.safe_load(front)["tags"] == ["praisonai-train", "foo: bar", "tamil"]
+
+    card_no = '---\ntags: [praisonai-train, "no"]\n---\n# Model\n'
+    updated_no = add_tags(card_no, {"tags": ["no", "lora"]})
+    assert updated_no == '---\ntags: [praisonai-train, "no", "lora"]\n---\n# Model\n'
+    assert yaml.safe_load(updated_no.split("---")[1])["tags"] == ["praisonai-train", "no", "lora"]

@@ -5,8 +5,9 @@ A lone sync caller on the sync bridge (``agent.start()``) also uses
 ``http.client``, sharing the sync connection pool: its socket is connected on
 the event loop and shut down if the call is cancelled. Both follow redirects and keep idle connections the way the openai
 SDK's httpx client does, verify TLS against the same roots, and report
-failures as :class:`LLMTransportError` kinds. Imported only when the flag is
-set; ``http.client``, ``ssl`` and aiohttp load on first use.
+failures as :class:`LLMTransportError` kinds. Imported lazily when the fast
+path is active (the default unless ``PRAISONAI_NATIVE=0``); ``http.client``,
+``ssl`` and aiohttp load on first use.
 
 Proxies (``HTTP_PROXY``/``HTTPS_PROXY``/``ALL_PROXY``/``NO_PROXY``, upper or
 lower case) and CA overrides (``SSL_CERT_FILE``/``SSL_CERT_DIR``) are honoured

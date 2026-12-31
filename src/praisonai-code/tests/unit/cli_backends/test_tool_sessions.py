@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import sys
 
 import pytest
@@ -106,3 +107,29 @@ def test_an_error_that_is_written_as_json_reaches_the_user(tool, backend_of):
 def test_plain_text_is_still_an_answer(tool):
     for text in ("just text", json.dumps({"city": "Paris"}), json.dumps([1, 2])):
         assert TOOLS[tool]._read_reply(text) == (text, None)
+
+
+def test_to_resume_logs_warning_when_session_missing_from_memory(caplog):
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    sessions = ToolSessions()
+    with caplog.at_level(logging.WARNING, logger="praisonai_code.cli_backends._sessions"):
+        assert sessions.to_resume(CliSessionBinding("lost-session", is_resume=True)) is None
+
+    assert any(
+        "lost-session" in rec.message and "fresh" in rec.message.lower()
+        for rec in caplog.records
+    )
+
+
+def test_to_resume_does_not_warn_for_new_or_known_sessions(caplog):
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    sessions = ToolSessions()
+    sessions.remember(CliSessionBinding("known-session"), ("ok", "tool-123"))
+
+    with caplog.at_level(logging.WARNING, logger="praisonai_code.cli_backends._sessions"):
+        assert sessions.to_resume(CliSessionBinding("new-session", is_resume=False)) is None
+        assert sessions.to_resume(CliSessionBinding("known-session", is_resume=True)) == "tool-123"
+
+    assert caplog.records == []
