@@ -27,6 +27,8 @@ What changed in each release of the `praisonai` npm package.
   If the disk reports a failure after a whole record reached the file, that record is there after a restart.
   `get(id)` and `getVersions(id)` wait for an `update()` of that entry; `getAll()` and `search()` show the old
   text until it is saved.
+- `repo-map tree`, `getRepoTree()` and `/map` list each file once, below its directory. They listed the
+  contents of a directory again for each level above it, and left out the lines of the tree.
 - `gemini-2.5-flash-image` keeps its own window of 32,768 tokens with `context: true`.
 - Langfuse: a score keeps the tags it was recorded with, scores dropped at the limit of 1,000 are counted,
   and a `flush()` with nothing to send no longer makes `shutdown()` miss a later score. A blank `apiKey`
