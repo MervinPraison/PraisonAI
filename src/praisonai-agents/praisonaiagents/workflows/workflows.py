@@ -2971,14 +2971,23 @@ class AgentFlow:
         # Run the synchronous version in a thread pool
         # Use copy_context_to_callable to propagate contextvars (needed for trace emission)
         from ..agent.chat_mixin import _stop_scope
+        from ..agent.tool_execution import abandoned_stop
         from ..trace.context_events import copy_context_to_callable
         loop = asyncio.get_event_loop()
-        # The thread outlives a cancelled await; the stop scope tells it to end.
-        with _stop_scope():
-            return await loop.run_in_executor(
+        # The thread outlives a cancelled await; signal stop only when the await
+        # is abandoned so normal completion does not cancel detached background work.
+        abandoned = abandoned_stop()
+        with _stop_scope(abandoned):
+            fut = loop.run_in_executor(
                 None,
-                copy_context_to_callable(lambda: self.run(input, llm, verbose))
+                copy_context_to_callable(lambda: self.run(input, llm, verbose)),
             )
+            try:
+                return await fut
+            except BaseException:
+                if not fut.done() or fut.cancelled():
+                    abandoned.set()
+                raise
     
     async def arun(
         self,
@@ -4670,10 +4679,11 @@ CONCISE SUMMARY:"""
         parallel_failed = False
         contained_stop = False  # partial_ok kept a branch with no output from halting
 
-        # Branch threads cannot be killed: the stop scope (set on exit) makes any
-        # agent turn still running after timeout/fail_fast/caller exit stop at
-        # its next cancel check instead of running on unseen (Issue #6266).
+        # Branch threads cannot be killed: the stop scope makes any agent turn
+        # or step still running after timeout/fail_fast/caller abort stop at its
+        # next cancel check instead of running on unseen (Issue #6266).
         from ..agent.chat_mixin import _stop_scope
+        from ..agent.tool_execution import abandoned_stop
 
         # Agents used by more than one branch must not share chat_history.
         per_branch = [{id(a): a for a in _step_agents(s)} for s in parallel_step.steps]
@@ -4682,10 +4692,11 @@ CONCISE SUMMARY:"""
 
         failed_before = self._has_failed(all_variables)
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers)
-        abandon_scope = _stop_scope()
+        abandoned = abandoned_stop()
+        abandon_scope = _stop_scope(abandoned)
         abandon_scope.__enter__()
+        future_to_idx = {}
         try:
-            future_to_idx = {}
             for idx, step in enumerate(parallel_step.steps):
                 # Wrap execution to propagate context and set branch_id for parallel tracking
                 # Each branch writes into its OWN deep copy: concurrent writes to
@@ -4827,7 +4838,11 @@ CONCISE SUMMARY:"""
         finally:
             # Do not block the caller on branches that cannot be interrupted.
             # shutdown(wait=True) (the `with` default) is what held the fail_fast
-            # raise until the slowest sibling finished.
+            # raise until the slowest sibling finished. Only signal stop when
+            # branches are still running (timeout, fail_fast, or abort) so a
+            # normal completion does not cancel detached background work.
+            if any(not f.done() for f in future_to_idx):
+                abandoned.set()
             abandon_scope.__exit__(None, None, None)
             executor.shutdown(wait=False)
 

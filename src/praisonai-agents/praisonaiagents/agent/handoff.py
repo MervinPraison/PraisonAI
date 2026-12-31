@@ -1150,9 +1150,11 @@ class Handoff:
         seeded history and its lock, and gives them back when the target really ends.
         """
         from .chat_mixin import _chat_or_raise_if_cut, _stop_scope
+        from .tool_execution import abandoned_stop
 
         timeout = self.config.timeout_seconds
         deadline = time.monotonic() + min(timeout, threading.TIMEOUT_MAX) if timeout > 0 else None
+        stop = abandoned_stop()
 
         def _call():
             return self._raise_if_target_failed(
@@ -1169,9 +1171,15 @@ class Handoff:
 
         # Handoffs of this loop queue here first, so that they do not fill the thread pool.
         async with _get_handoff_seed_lock(self.agent)._get_async_lock():
-            with _stop_scope() as stop:  # set once nobody waits for the thread any more
-                return await asyncio.get_running_loop().run_in_executor(
+            with _stop_scope(stop):  # set only if nobody waits for the thread any more
+                fut = asyncio.get_running_loop().run_in_executor(
                     None, _context_until(deadline).run, _worker)
+                try:
+                    return await fut
+                except BaseException:
+                    if not fut.done() or fut.cancelled():
+                        stop.set()
+                    raise
 
     def _trace_handoff(self, source_agent: 'Agent', context: Optional[Dict[str, Any]], reason: Optional[str] = None) -> None:
         """Record the hand-off on the replay trace (no-op when tracing is off)."""

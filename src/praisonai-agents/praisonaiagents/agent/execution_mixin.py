@@ -1114,6 +1114,9 @@ class ExecutionMixin:
             response = self._extract_llm_response_content(completion)
         else:
             from .chat_mixin import _stop_scope
+            from .tool_execution import abandoned_stop
+
+            stop = abandoned_stop()
 
             def check_needed():
                 if stop.is_set():
@@ -1123,9 +1126,13 @@ class ExecutionMixin:
             try:
                 # The same request as in start(), off the event loop. Cancelling cannot stop a
                 # thread, so once nobody waits for the plan its worker leaves the request behind.
-                with self._track_planned_turn() as turn, _stop_scope() as stop:
-                    response = await arun_limited(check_cancelled, asyncio.to_thread(
-                        run_limited, check_needed, planner._completer, planner_prompt, verbose=False))
+                with self._track_planned_turn() as turn, _stop_scope(stop):
+                    try:
+                        response = await arun_limited(check_cancelled, asyncio.to_thread(
+                            run_limited, check_needed, planner._completer, planner_prompt, verbose=False))
+                    except BaseException:
+                        stop.set()
+                        raise
                 if response is None:  # chat() of the agent with the planning tools keeps its error
                     failure = getattr(planner._agent, "_last_error", None)
             except ImportError as error:

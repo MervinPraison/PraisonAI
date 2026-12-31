@@ -2480,15 +2480,22 @@ class AgentTeam(SpawnAnnounceProtocol):
         self._team_stopped = False
         self._graceful_after_stop = set()
         # Sync tasks run in executor threads that outlive a cancelled await;
-        # the stop scope tells their agent turns to exit (Issue #6266).
+        # signal stop only when the await is cancelled so normal completion
+        # does not cancel detached background work (Issue #6266).
         from ..agent.chat_mixin import _stop_scope
-        with _stop_scope():
+        from ..agent.tool_execution import abandoned_stop
+        abandoned = abandoned_stop()
+        with _stop_scope(abandoned):
             try:
                 return await self._arun_all_tasks()
             except _TaskStopped as stopped:
                 self._team_stopped = True
                 logger.info(f"Stopping team execution: {stopped}")
                 return None
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    abandoned.set()
+                raise
 
     async def _arun_all_tasks(self):
         process = Process(
