@@ -223,6 +223,7 @@ class FastTransport:
         self._ssl = {}  # (SSL_CERT_FILE, SSL_CERT_DIR) -> context
         self._ssl_lock = threading.Lock()
         self._proxy_cache = (None, None)
+        self._proxy_keys_cache = (None, ())
         self._sessions = {}  # event loop -> (aiohttp session, closing generator, thread, process)
 
     def __del__(self, _discard=_discard):  # module names may be gone when the interpreter exits
@@ -253,9 +254,19 @@ class FastTransport:
 
     def _proxies(self):
         """``(proxies by scheme, no-proxy rules, unsupported reason)`` from the environment, cached."""
-        # Runs on every request: read only the matching values, as os.environ decodes each one it returns.
-        key = tuple(sorted((k, os.environ.get(k)) for k in os.environ if k[-6:].lower() == "_proxy")) \
-            + ("REQUEST_METHOD" in os.environ,)
+        # Runs on every request: compare the backing key set in C so large environments are not
+        # decoded on every call, while still reading proxy values and detecting any added/removed key.
+        raw = getattr(os.environ, "_data", None) if isinstance(os.environ, os._Environ) else None
+        if raw is not None:
+            raw_keys, proxy_names = self._proxy_keys_cache
+            if raw_keys is None or raw.keys() != raw_keys:
+                raw_keys = frozenset(raw.keys())
+                proxy_names = tuple(sorted(k for k in os.environ if k[-6:].lower() == "_proxy"))
+                self._proxy_keys_cache = (raw_keys, proxy_names)
+            key = tuple((k, os.environ.get(k)) for k in proxy_names) + ("REQUEST_METHOD" in os.environ,)
+        else:
+            key = tuple(sorted((k, os.environ.get(k)) for k in os.environ if k[-6:].lower() == "_proxy")) \
+                + ("REQUEST_METHOD" in os.environ,)
         cached_key, value = self._proxy_cache
         if cached_key != key:
             value = _parse_proxy_env()

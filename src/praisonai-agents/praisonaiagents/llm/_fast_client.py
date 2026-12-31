@@ -305,12 +305,41 @@ def _foreign_function(layer, homes, functions):
     return True
 
 
-def _env_reason(transport):
-    honours_env = hasattr(transport, "env_reason")  # it reads proxy/CA variables itself
+_env_reason_cache = (None, None, None)  # (frozenset(os.environ._data.keys()), reason_honouring, reason_sdk_only)
+
+
+def _scan_env_reasons():
+    reason_honouring = None
+    reason_not_honouring = None
     for name in os.environ:
         upper = name.upper()
-        if (upper.startswith("OPENAI_") and upper not in _OPENAI_ENV) or (upper in _SDK_ONLY_ENV and not honours_env):
-            return name
+        if upper.startswith("OPENAI_") and upper not in _OPENAI_ENV:
+            if reason_honouring is None:
+                reason_honouring = name
+            if reason_not_honouring is None:
+                reason_not_honouring = name
+            break
+        if upper in _SDK_ONLY_ENV and reason_not_honouring is None:
+            reason_not_honouring = name
+    return reason_honouring, reason_not_honouring
+
+
+def _env_reason(transport):
+    global _env_reason_cache
+    honours_env = hasattr(transport, "env_reason")  # it reads proxy/CA variables itself
+    raw = getattr(os.environ, "_data", None) if isinstance(os.environ, os._Environ) else None
+    if raw is not None:
+        raw_keys, reason_honouring, reason_not_honouring = _env_reason_cache
+        if raw_keys is None or raw.keys() != raw_keys:
+            raw_keys = frozenset(raw.keys())
+            reason_honouring, reason_not_honouring = _scan_env_reasons()
+            _env_reason_cache = (raw_keys, reason_honouring, reason_not_honouring)
+        reason = reason_honouring if honours_env else reason_not_honouring
+    else:
+        reason_honouring, reason_not_honouring = _scan_env_reasons()
+        reason = reason_honouring if honours_env else reason_not_honouring
+    if reason is not None:
+        return reason
     for name in ("openai", "httpx", "httpx2"):
         if logging.getLogger(name).isEnabledFor(logging.INFO):  # the SDK logs each request there
             return f"{name} logging"
