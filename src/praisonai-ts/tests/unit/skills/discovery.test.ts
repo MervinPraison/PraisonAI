@@ -3,9 +3,13 @@ import * as os from 'os';
 import * as path from 'path';
 
 let mockHome: string | undefined;
+let mockHomeError: Error | undefined;
 jest.mock('os', () => ({
   ...jest.requireActual<typeof import('os')>('os'),
-  homedir: () => mockHome ?? jest.requireActual<typeof import('os')>('os').homedir(),
+  homedir: () => {
+    if (mockHomeError) throw mockHomeError;
+    return mockHome ?? jest.requireActual<typeof import('os')>('os').homedir();
+  },
 }));
 
 import { discoverSkills, discoverSkill, loadSkill, getDefaultSkillDirs, SkillManager } from '../../../src/skills';
@@ -165,6 +169,7 @@ describe('discoverSkills / loadSkill (discovery.py:77, __init__.py:166 parity)',
 
     afterEach(() => {
       mockHome = undefined;
+      mockHomeError = undefined;
       process.chdir(prevCwd);
       for (const key of ENV_KEYS) {
         if (savedEnv[key] === undefined) delete process.env[key];
@@ -240,6 +245,18 @@ describe('discoverSkills / loadSkill (discovery.py:77, __init__.py:166 parity)',
       const manager = new SkillManager({ includeProject: false });
       const managed = await manager.discover();
       expect(managed.map((s) => s.metadata.name)).toEqual(['tilde-skill']);
+    });
+
+    it('discovers project and explicit paths when os.homedir() throws and home env vars are unset', async () => {
+      mockHome = undefined;
+      mockHomeError = Object.assign(new Error('uv_os_homedir returned ENOENT'), { code: 'ERR_SYSTEM_ERROR' });
+      const explicitDir = path.join(tmp, 'explicit-skills');
+      writeSkill(explicitDir, 'explicit-skill');
+      writeSkill(path.join(isolatedCwd, '.praisonai', 'skills'), 'project-skill');
+
+      const manager = new SkillManager({ paths: [explicitDir] });
+      const managed = await manager.discover();
+      expect(managed.map((s) => s.metadata.name)).toEqual(['explicit-skill', 'project-skill']);
     });
   });
 });
