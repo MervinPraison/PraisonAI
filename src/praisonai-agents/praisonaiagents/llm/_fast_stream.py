@@ -18,16 +18,20 @@ class _Events:
     """Splits bytes into the data of each server-sent event."""
 
     def __init__(self):
-        self._tail, self._data = b"", []
+        self._tail, self._data = [], []  # the pieces of an unfinished line, the data of an unfinished event
 
     def feed(self, chunk):
-        """The data of the events that ``chunk`` completes; ``b""`` flushes what is left."""
-        lines = (self._tail + chunk).splitlines(keepends=True)
-        self._tail = b""
+        """The data of the events that ``chunk`` completes; ``b""`` is the end of the stream.
+
+        As in the SDK, an event whose blank line never arrived is dropped.
+        """
+        if chunk and b"\n" not in chunk and b"\r" not in chunk:
+            self._tail.append(chunk)  # joined once the line ends, so a long line is scanned once
+            return []
+        lines = (b"".join(self._tail) + chunk).splitlines(keepends=True)
+        self._tail = []
         if chunk and lines and not lines[-1].endswith(b"\n"):  # half a line, or half a CRLF
-            self._tail = lines.pop()
-        if not chunk:
-            lines.append(b"\n")  # the last event needs no blank line
+            self._tail = [lines.pop()]
         found = []
         for line in lines:
             line = line.rstrip(b"\r\n")
@@ -128,7 +132,8 @@ class FastStream:
         return next(self._iterator)
 
     def __iter__(self):
-        yield from self._iterator
+        for chunk in self._iterator:  # not ``yield from``: leaving this loop must not close the stream
+            yield chunk
 
     def __enter__(self):
         return self

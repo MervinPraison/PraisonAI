@@ -161,7 +161,8 @@ def _compare(monkeypatch, serve, run, fast_type, pieces, **extra):
     [b": keep-alive\r\n\r\n", b"".join(ANSWER).replace(b"\n", b"\r\n")],
     ANSWER[:-1],  # no end marker
     ANSWER + [_event({"content": "after the end"})],
-], ids=["answer", "tool", "one-read", "byte-by-byte", "crlf-and-comment", "no-done", "after-done"])
+    ANSWER[:2] + [_event({"content": "unfinished"})[:-1]],  # no blank line: not an event
+], ids=["answer", "tool", "one-read", "byte-by-byte", "crlf-and-comment", "no-done", "after-done", "unfinished"])
 def test_chunks_match_the_sdk(monkeypatch, serve, run, fast_type, pieces):
     chunks, error = _compare(monkeypatch, serve, run, fast_type, pieces)
     assert chunks and error is None
@@ -289,3 +290,18 @@ def test_a_transport_without_open_stream_leaves_streaming_to_the_sdk(monkeypatch
     monkeypatch.setattr(_fast_client, "_transport", transport)
     assert _text(OpenAIClient(base_url=serve(ANSWER).url).sync_client) == "Hello w\u00f6rld"
     assert transport.calls == []
+
+
+def test_leaving_a_loop_keeps_the_rest_of_the_stream(serve):
+    stream = OpenAIClient(base_url=serve(ANSWER).url).sync_client.chat.completions.create(**ARGS)
+    for _ in stream:
+        break
+    assert len(list(stream)) == 3
+
+
+def test_a_body_that_trickles_after_the_end_does_not_hold_the_stream(serve):
+    server = serve(ANSWER + [0.3, b": more\n\n"] * 20)
+    client = OpenAIClient(base_url=server.url).sync_client
+    started = time.monotonic()
+    assert len(list(client.chat.completions.create(**ARGS))) == 4
+    assert time.monotonic() - started < 3

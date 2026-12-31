@@ -388,7 +388,11 @@ class FastTransport:
         headers = {**headers, "Accept-Encoding": "identity"}  # a compressed stream arrives in bursts
         for _ in range(_MAX_REDIRECTS + 1):
             status, response_headers, stream = self._send_once(method, url, headers, body, timeout, stream=True)
-            nxt = _redirect(method, url, headers, body, status, response_headers)
+            try:
+                nxt = _redirect(method, url, headers, body, status, response_headers)
+            except BaseException:
+                stream.close()
+                raise
             if nxt is None:
                 return status, response_headers, stream
             stream.close()
@@ -649,7 +653,11 @@ class FastTransport:
             except Exception as e:  # noqa: BLE001 - mapped to a kind, or re-raised
                 raise _aiohttp_error(aiohttp, e) from e
             status, response_headers = response.status, list(response.headers.items())
-            nxt = _redirect(method, url, headers, body, status, response_headers)
+            try:
+                nxt = _redirect(method, url, headers, body, status, response_headers)
+            except BaseException:
+                response.close()
+                raise
             if nxt is None:
                 return status, response_headers, _AsyncBody(aiohttp, response, response_headers)
             response.close()
@@ -742,13 +750,19 @@ class _SyncBody:
 
     def drain(self):
         """Read what follows the last event, so that the connection can be used again."""
-        if self._done:
-            return
+        import http.client
+        deadline = time.monotonic() + _DRAIN_SECONDS  # for the whole rest, however it trickles in
         try:
-            self.sock.settimeout(_DRAIN_SECONDS)
-            while self.read_chunk():
-                pass
-        except (LLMTransportError, OSError):
+            while not self._done:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.sock.settimeout(left)
+                if not self._response.read1(65536):
+                    if not self._response.length:
+                        self._release()
+                    break
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):  # as in read_chunk
             logger.debug("A finished stream's connection is not reused", exc_info=True)
         self.close()
 
@@ -769,6 +783,8 @@ class _SyncBody:
         with suppress(OSError):
             self.sock.shutdown(socket.SHUT_RDWR)  # wakes a read in another thread
         self._conn.close()
+        with suppress(OSError):
+            self._response.close()  # after ``Connection: close`` it holds the socket, not the connection
         if self._key[0] == "https":
             _clear_tls_errors()
 
