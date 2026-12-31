@@ -18,20 +18,29 @@ class _Events:
     """Splits bytes into the data of each server-sent event."""
 
     def __init__(self):
-        self._tail, self._data = [], []  # the pieces of an unfinished line, the data of an unfinished event
+        self._tail, self._data, self._eat_lf = [], [], False  # unfinished line, unfinished event, pending CRLF
 
     def feed(self, chunk):
         """The data of the events that ``chunk`` completes; ``b""`` is the end of the stream.
 
         As in the SDK, an event whose blank line never arrived is dropped.
         """
+        if self._eat_lf and chunk:
+            self._eat_lf = False
+            if chunk[:1] == b"\n":
+                chunk = chunk[1:]
+                if not chunk:
+                    return []
         if chunk and b"\n" not in chunk and b"\r" not in chunk:
             self._tail.append(chunk)  # joined once the line ends, so a long line is scanned once
             return []
         lines = (b"".join(self._tail) + chunk).splitlines(keepends=True)
         self._tail = []
-        if chunk and lines and not lines[-1].endswith(b"\n"):  # half a line, or half a CRLF
-            self._tail = [lines.pop()]
+        if chunk and lines:
+            if not lines[-1].endswith((b"\n", b"\r")):  # half a line
+                self._tail = [lines.pop()]
+            elif lines[-1].endswith(b"\r"):  # standalone CR, or first half of a split CRLF
+                self._eat_lf = True
         found = []
         for line in lines:
             line = line.rstrip(b"\r\n")

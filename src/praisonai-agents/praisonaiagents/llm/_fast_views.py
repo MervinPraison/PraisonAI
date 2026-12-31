@@ -376,8 +376,9 @@ class ResponseView(FastView):
         if name in _RESPONSE_FIELDS[kind]:
             if name in raw:
                 if (name != "content" or raw.get("type") == "message") \
-                        and (kind != "ResponseStreamEvent" or name not in _EVENT_CHILD_TYPES
-                             or raw.get("type") in _EVENT_CHILD_TYPES[name]):
+                        and (kind != "ResponseStreamEvent"
+                             or (raw.get("type") in _EVENT_CHILD_TYPES[name] if name in _EVENT_CHILD_TYPES
+                                 else not isinstance(raw[name], (dict, list)))):
                     return super().__getattr__(name)
             elif kind not in _BY_TYPE:
                 return None

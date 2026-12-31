@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from praisonaiagents.llm import _fast_client, _fast_views, openai_client
-from praisonaiagents.llm._fast_stream import AsyncFastStream, FastStream
+from praisonaiagents.llm._fast_stream import AsyncFastStream, FastStream, _Events
 from praisonaiagents.llm._fast_transport import FastTransport
 from praisonaiagents.llm.openai_client import OpenAIClient
 
@@ -170,10 +170,11 @@ def _compare(monkeypatch, serve, run, fast_type, pieces, **extra):
 @pytest.mark.parametrize("pieces", [
     ANSWER, TOOL, [b"".join(ANSWER)], [bytes([byte]) for byte in b"".join(ANSWER)],
     [b": keep-alive\r\n\r\n", b"".join(ANSWER).replace(b"\n", b"\r\n")],
+    [b"".join(ANSWER).replace(b"\n", b"\r")],
     ANSWER[:-1],  # no end marker
     ANSWER + [_event({"content": "after the end"})],
     ANSWER[:2] + [_event({"content": "unfinished"})[:-1]],  # no blank line: not an event
-], ids=["answer", "tool", "one-read", "byte-by-byte", "crlf-and-comment", "no-done", "after-done", "unfinished"])
+], ids=["answer", "tool", "one-read", "byte-by-byte", "crlf-and-comment", "cr-only", "no-done", "after-done", "unfinished"])
 def test_chunks_match_the_sdk(monkeypatch, serve, run, fast_type, pieces):
     chunks, error = _compare(monkeypatch, serve, run, fast_type, pieces)
     assert chunks and error is None
@@ -570,6 +571,7 @@ def _compare_responses(monkeypatch, serve, run, fast_type, pieces, **extra):
     [b"".join(RESP_TEXT)],
     [bytes([byte]) for byte in b"".join(RESP_TEXT)],
     [b": keep-alive\r\n\r\n", b"".join(RESP_TEXT).replace(b"\n", b"\r\n")],
+    [b"".join(RESP_TEXT).replace(b"\n", b"\r")],
     RESP_TEXT[:3] + [RESP_TEXT[3][:-1]],  # unfinished trailing event dropped
     RESP_TEXT[:5] + [b"data: [DONE]\n\n", RESP_TEXT[5]],
     [_resp_sse("response.future_event", {"type": "response.future_event", "sequence_number": 0,
@@ -587,7 +589,7 @@ def _compare_responses(monkeypatch, serve, run, fast_type, pieces, **extra):
     [_resp_sse("response.odd", {"type": ["odd"], "response": {"a": 1}}),
      _resp_sse("response.completed", {"type": "response.completed", "sequence_number": 1, "response": "bad"})],
 ], ids=["text", "tool", "reasoning-and-refusal", "failed",
-        "one-read", "byte-by-byte", "crlf-and-comment", "unfinished", "done-marker", "future-event",
+        "one-read", "byte-by-byte", "crlf-and-comment", "cr-only", "unfinished", "done-marker", "future-event",
         "logprobs-and-annotation", "unusual-payloads"])
 def test_responses_stream_events_match_the_sdk(monkeypatch, serve, run, fast_type, pieces):
     sdk_events, fast_events, (dumped, error) = _compare_responses(monkeypatch, serve, run, fast_type, pieces)
@@ -659,6 +661,92 @@ def test_response_view_repr_never_raises_key_error_on_missing_or_partial_fields(
     )
     assert orphan._sdk_object() == {"type": "summary_text", "text": "hi"}
     assert repr(orphan) == "{'type': 'summary_text', 'text': 'hi'}"
+
+
+def test_response_stream_event_dict_and_list_fields_delegate_to_sdk_object(monkeypatch):
+    """Non-child dict/list fields like openai 3.x's dict-valued ``delta`` delegate to the SDK model."""
+    import pydantic
+
+    class _ShellDelta(pydantic.BaseModel):
+        stdout: str = ""
+        stderr: str = ""
+
+    class _ShellEvent(pydantic.BaseModel):
+        type: str
+        sequence_number: int
+        delta: _ShellDelta
+        input: list[_ShellDelta]
+
+    built = []
+
+    def _fake_build(data, cls=None):
+        built.append(cls)
+        return _ShellEvent.model_validate(data)
+
+    monkeypatch.setattr(_fast_views, "build_sdk_object", _fake_build)
+    view = _fast_views.ResponseView(
+        {
+            "type": "response.shell_call_output_content.delta",
+            "sequence_number": 4,
+            "delta": {"stdout": "ok\n", "stderr": ""},
+            "input": [{"stdout": "in", "stderr": ""}],
+        },
+        "ResponseStreamEvent",
+    )
+    # Scalar fields stay on the fast path without building the SDK object
+    assert view.type == "response.shell_call_output_content.delta"
+    assert view.sequence_number == 4
+    assert built == []
+
+    # Dict-valued delta and list-valued input delegate to the SDK object instead of returning raw dict/list
+    delta = view.delta
+    assert isinstance(delta, _ShellDelta)
+    assert delta.stdout == "ok\n" and delta.stderr == ""
+    assert view.delta is delta  # cached in _kids
+    assert len(built) == 1
+
+    items = view.input
+    assert isinstance(items, list) and len(items) == 1 and isinstance(items[0], _ShellDelta)
+    assert items[0].stdout == "in"
+    assert copy.copy(view).delta is delta
+
+
+def test_sse_events_handle_cr_only_without_stalling_and_preserve_split_crlf(serve):
+    """CR-only (\\r\\r) frames yield immediately without stalling, and split \\r\\n is one line ending."""
+    events = _Events()
+    assert events.feed(b"data: first\r\r") == ["first"]
+    assert events.feed(b"data: second\r\r") == ["second"]
+    assert events.feed(b"") == []
+
+    # Byte-by-byte CR-only yields as soon as the second CR arrives
+    byte_events = _Events()
+    emitted = []
+    for b in b"data: a\r\rdata: b\r\r":
+        emitted.extend(byte_events.feed(bytes([b])))
+    assert emitted == ["a", "b"]
+
+    # Split CRLF must never split into two lines (which would flush line1 prematurely)
+    raw = b"data: line1\r\ndata: line2\r\n\r\n"
+    for split in range(1, len(raw)):
+        ev = _Events()
+        got = ev.feed(raw[:split]) + ev.feed(raw[split:]) + ev.feed(b"")
+        assert got == ["line1\nline2"], f"split at {split}"
+    # Multi-chunk split directly across every CRLF boundary
+    ev = _Events()
+    assert ev.feed(b"data: line1\r") == []
+    assert ev.feed(b"\ndata: line2\r") == []
+    assert ev.feed(b"\n\r") == ["line1\nline2"]
+    assert ev.feed(b"\n") == []
+    assert ev.feed(b"") == []
+
+    # End-to-end: CR-only frame followed by a long server pause must yield immediately without stalling
+    cr_first = RESP_TEXT[0].replace(b"\n", b"\r")
+    server = serve([cr_first, 5.0])
+    started = time.monotonic()
+    with OpenAIClient(base_url=server.url).sync_client.responses.create(**RESP_ARGS) as stream:
+        first = next(stream)
+        assert first.type == "response.created"
+    assert time.monotonic() - started < 2.0
 
 
 @pytest.mark.parametrize("run,fast_type", RESP_RUNNERS)
