@@ -95,3 +95,45 @@ def test_cancelled_delivery_closes_tool_event(cancel_on):
     assert events[0].type is StreamEventType.TOOL_CALL_START
     assert events[-1].type is StreamEventType.TOOL_CALL_END
     assert events[-1].tool_call["id"] == "call_1"
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("hook,shown,returned", [
+    ("block", "not allowed", "not allowed"),
+    ("rewrite", "clean", "clean"),
+    ("context", "sunny in Paris", "sunny in Paris\n\nnote for the model"),
+    ("raise", None, None),
+])
+def test_the_stream_gets_the_result_after_the_hook(is_async, hook, shown, returned):
+    from praisonaiagents.hooks import HookEvent, HookRegistry, HookResult
+
+    hooks, events = HookRegistry(), []
+
+    def after_tool(data):
+        assert [e.type for e in events] == [StreamEventType.TOOL_CALL_START]
+        if hook == "block":
+            return HookResult.deny("not allowed")
+        if hook == "rewrite":
+            data.tool_output = "clean"
+        if hook == "raise":
+            raise KeyboardInterrupt
+        return HookResult(decision="allow", additional_context="note for the model" if hook == "context" else None)
+
+    hooks.register_function(HookEvent.AFTER_TOOL, after_tool)
+    agent = Agent(name="a", instructions="x", tools=[get_weather], output="silent", hooks=hooks)
+    agent.stream_emitter.add_callback(lambda ev: events.append(ev) if ev.type in _TOOL_EVENTS else None)
+
+    def run():
+        if is_async:
+            return asyncio.run(agent.execute_tool_async("get_weather", {"city": "Paris"}))
+        return agent.execute_tool("get_weather", {"city": "Paris"})
+
+    if hook == "raise":
+        with pytest.raises(BaseException):
+            run()
+        assert [e.type for e in events] == [StreamEventType.TOOL_CALL_START, StreamEventType.TOOL_CALL_END]
+        assert events[-1].error and events[-1].tool_call["result"] is None
+        return
+    assert run() == returned
+    assert [e.type for e in events] == list(_TOOL_EVENTS)
+    assert [e.tool_call["result"] for e in events[1:]] == [shown, shown]
