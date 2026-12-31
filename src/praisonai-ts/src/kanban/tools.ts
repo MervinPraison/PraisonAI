@@ -6,6 +6,7 @@
  */
 import { FunctionTool, type ToolConfig, type ToolContext } from '../tools/decorator';
 import type {
+  CreateKanbanTaskOptions,
   KanbanCommentingProtocol,
   KanbanLinkingProtocol,
   KanbanReclaimProtocol,
@@ -14,6 +15,7 @@ import type {
   KanbanStatus,
   KanbanStoreProtocol,
   KanbanTask,
+  KanbanTaskOrigin,
 } from './protocols';
 import { SQLiteKanbanStore } from './sqlite-store';
 
@@ -30,6 +32,10 @@ export interface KanbanToolsOptions {
    * `store: new SQLiteKanbanStore({ board })`.
    */
   board?: string;
+  /** Mark tasks created through these tools as served for remote callers. */
+  served?: boolean;
+  /** Chat origin metadata recorded in `task_origins` for tasks created through these tools. */
+  origin?: KanbanTaskOrigin;
 }
 
 type Args = Record<string, any>;
@@ -88,7 +94,9 @@ const whole = (description: string) => ({ type: 'integer', description });
  */
 export function getKanbanTools(options: KanbanToolsOptions = {}): FunctionTool[] {
   let opened: KanbanToolStore | undefined;
-  const store = () => (opened ??= options.store ?? new SQLiteKanbanStore());
+  const store = () => (opened ??= options.store ?? new SQLiteKanbanStore(
+    options.served === undefined ? {} : { served: options.served },
+  ));
   const boardOf = (named?: string) => named || options.board || store().board || 'default';
 
   const kanbanTool = (
@@ -129,7 +137,10 @@ export function getKanbanTools(options: KanbanToolsOptions = {}): FunctionTool[]
       const idempotencyKey = idempotency_key || (context as { idempotencyKey?: string } | undefined)?.idempotencyKey;
       if (context?.resumed && !idempotencyKey) throw new Error('This call was cut off, and the task may exist: look with kanban_list');
       const task = { title, body, assignee, status: status || undefined, priority, board: boardOf(board), max_retries };
-      return taskRecord(await store().createTask(task, { idempotencyKey }));
+      const createOptions: CreateKanbanTaskOptions = { idempotencyKey };
+      if (options.served !== undefined) createOptions.served = options.served;
+      if (options.origin !== undefined) createOptions.origin = options.origin;
+      return taskRecord(await store().createTask(task, createOptions));
     }, { approval: 'medium', restartSafe: true }),
 
     kanbanTool('kanban_list', 'List kanban tasks with optional filtering.', {

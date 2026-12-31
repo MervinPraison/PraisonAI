@@ -9,11 +9,13 @@
 import { mkdirSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
+import { turnApproval } from '../ai/tool-approval';
 import { openWithAnyDriver, type SqliteConnection, type SqliteParam } from '../db/sqlite-driver';
 import { randomUUID } from '../utils/uuid';
 import {
   KANBAN_RUN_OUTCOMES,
   VALID_KANBAN_STATUSES,
+  type CreateKanbanTaskOptions,
   type KanbanBoard,
   type KanbanComment,
   type KanbanCommentingProtocol,
@@ -31,6 +33,7 @@ import {
   type KanbanTask,
   type KanbanTaskChanges,
   type KanbanTaskFilter,
+  type KanbanTaskOrigin,
   type NewKanbanTask,
 } from './protocols';
 import { createTables } from './schema';
@@ -44,6 +47,11 @@ export interface SQLiteKanbanStoreOptions {
    * tasks made without a name of a board are on `default` there, whichever file it is.
    */
   board?: string;
+  /**
+   * Whether tasks created through this store are recorded in `task_served`.
+   * When omitted, detected from an active bot turn or `PRAISONAI_KANBAN_SERVED`.
+   */
+  served?: boolean;
 }
 
 /** Where a board is: the same file as in Python. */
@@ -69,6 +77,28 @@ function activeBoard(file: string): string | undefined {
 const DEFAULT_MAX_RETRIES = 3;
 /** How long to try while other processes write. */
 const PATIENCE_MS = 30_000;
+const TRUTHY_ENV = new Set(['1', 'true', 'yes', 'on']);
+
+function servesOthers(): boolean {
+  if (turnApproval() !== undefined) return true;
+  return TRUTHY_ENV.has((process.env.PRAISONAI_KANBAN_SERVED || '').trim().toLowerCase());
+}
+
+/** Format chat origin metadata matching Python's `_session_origin()` JSON shape. */
+function serializeOrigin(origin?: KanbanTaskOrigin): string | null {
+  if (!origin || typeof origin.channel !== 'string' || typeof origin.channel_id !== 'string') return null;
+  const channel = origin.channel.trim();
+  const channel_id = origin.channel_id.trim();
+  if (!channel || !channel_id) return null;
+  return JSON.stringify({
+    channel,
+    channel_id,
+    thread_id: origin.thread_id ? String(origin.thread_id) : null,
+    account: origin.account || null,
+    user_id: origin.user_id ? String(origin.user_id) : null,
+    user_name: origin.user_name || null,
+  });
+}
 
 const STATUSES: readonly string[] = [...VALID_KANBAN_STATUSES, 'scheduled'];
 const CHANGEABLE = ['title', 'body', 'assignee', 'priority', 'claim_lock', 'metadata', 'branch', 'worktree_path', 'workspace_kind'];
@@ -305,11 +335,13 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
   KanbanLinkingProtocol, KanbanPromotionProtocol, KanbanRunsProtocol {
   readonly path: string;
   readonly board: string;
+  readonly served?: boolean;
   private opened?: Promise<SqliteConnection>;
 
   constructor(options: SQLiteKanbanStoreOptions = {}) {
     this.path = options.path || getKanbanDbPath(options.board);
     this.board = options.board || 'default';
+    this.served = options.served;
   }
 
   // ----------------------------------------------------------------- the file
@@ -408,9 +440,11 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
       ORDER BY priority DESC, created_at, rowid`).all(...values).map(readTask));
   }
 
-  async createTask(task: NewKanbanTask, { idempotencyKey }: { idempotencyKey?: string } = {}): Promise<KanbanTask> {
+  async createTask(task: NewKanbanTask, { idempotencyKey, served, origin }: CreateKanbanTaskOptions = {}): Promise<KanbanTask> {
     const { status = 'todo', board = this.board, tenant = 'default', max_retries } = task;
     checkStatus(status);
+    const isServed = served ?? this.served ?? servesOthers();
+    const serializedOrigin = serializeOrigin(origin);
     const now = timeText();
     const row: Record<string, SqliteParam> = {
       id: newId('task'), status, board, tenant,
@@ -425,9 +459,48 @@ export class SQLiteKanbanStore implements KanbanStoreProtocol, KanbanReclaimProt
       if (known) return readTask(known);
       const names = Object.keys(row);
       change(db, `INSERT INTO tasks (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})`, ...Object.values(row));
+      if (serializedOrigin) {
+        change(db, 'INSERT OR REPLACE INTO task_origins (task_id, origin) VALUES (?, ?)', row.id as string, serializedOrigin);
+      }
+      if (isServed) {
+        change(db, 'INSERT OR IGNORE INTO task_served (task_id) VALUES (?)', row.id as string);
+      }
       const created = taskOf(db, row.id as string);
       log(db, created.id, 'created', created);
       return created;
+    });
+  }
+
+  /** Whether the task was created from a chat, or by a process that serves others. */
+  madeForOthers(id: string): Promise<boolean> {
+    return this.read((db) => db.prepare(
+      'SELECT 1 FROM task_served WHERE task_id = ? UNION SELECT 1 FROM task_origins WHERE task_id = ?',
+    ).get(id, id) !== undefined);
+  }
+
+  /** Record that the task was created for a remote caller (bot, gateway, or server). */
+  markServed(id: string): Promise<void> {
+    return this.write((db) => {
+      taskOf(db, id);
+      change(db, 'INSERT OR IGNORE INTO task_served (task_id) VALUES (?)', id);
+    });
+  }
+
+  /** Record the chat origin metadata for a task (kept out of `tasks`). */
+  async setOrigin(id: string, origin: KanbanTaskOrigin): Promise<void> {
+    const serialized = serializeOrigin(origin);
+    if (!serialized) throw new Error('Origin requires non-empty channel and channel_id');
+    return this.write((db) => {
+      taskOf(db, id);
+      change(db, 'INSERT OR REPLACE INTO task_origins (task_id, origin) VALUES (?, ?)', id, serialized);
+    });
+  }
+
+  /** Read the chat origin recorded for a task, if any. */
+  getOrigin(id: string): Promise<KanbanTaskOrigin | undefined> {
+    return this.read((db) => {
+      const row = db.prepare('SELECT origin FROM task_origins WHERE task_id = ?').get(id);
+      return row ? readObject(row.origin) as unknown as KanbanTaskOrigin : undefined;
     });
   }
 
