@@ -34,7 +34,7 @@ from praisonaiagents.llm.openai_client import check_stream_end
 from tests.unit.contract import test_chat_path_contract as base
 from tests.unit.contract.test_chat_path_contract import REQUESTS, _tool_outputs, stub  # noqa: F401  (fixture)
 
-MODES = ["chat", "achat", "stream"]
+MODES = ["chat", "achat", "achat_stream", "stream"]
 # native_responses is the default OpenAI setup: bare model name, no base URL.
 # Its chat()/achat() use /responses; iter_stream() starts on /chat/completions.
 ROUTES = ["native_chat", "litellm_chat", "native_responses"]
@@ -192,7 +192,8 @@ def _turn(agent, mode, fault, prompt):
             if mode == "stream":
                 out.text = "".join(str(chunk) for chunk in agent.iter_stream(prompt))
             else:
-                out.text = agent.chat(prompt) if mode == "chat" else asyncio.run(agent.achat(prompt))
+                kwargs = {"stream": True} if mode == "achat_stream" else {}
+                out.text = agent.chat(prompt) if mode == "chat" else asyncio.run(agent.achat(prompt, **kwargs))
             if not out.text:  # a failed call returns nothing and leaves the error on the agent
                 out.error = agent._last_error
         except Exception as exc:
@@ -409,3 +410,33 @@ def test_a_streamed_responses_request_on_litellm_is_repeated(server, monkeypatch
     assert (turn.text or None) == (None if retry else "hello")
     assert [(path, bool(req.get("stream"))) for path, req in REQUESTS] == [("/responses", True)] * (at + sent)
     assert len(ran) == at
+
+
+@pytest.mark.parametrize("listening", [False, True], ids=["nobody listens", "a listener"])
+def test_achat_restarts_a_broken_stream_only_if_nobody_heard_it(server, monkeypatch, listening):
+    """The first stream breaks after "hel". A listener that has it must not get the answer a second time."""
+    healthy = _FaultyHandler._send
+
+    def half_answer_first(self, status, body, ctype="application/json"):
+        if len(REQUESTS) > 1:
+            return healthy(self, status, body, ctype)
+        half = body[:body.index('"hello"')] + '"hel"}, "finish_reason": null}]}\n\n'
+        self.send_response(200)
+        self.send_header("content-type", ctype)
+        self.send_header("content-length", "100000")  # more than is sent: the client sees a broken stream
+        self.end_headers()
+        self.wfile.write(half.encode())
+        self.close_connection = True
+
+    monkeypatch.setattr(_FaultyHandler, "_send", half_answer_first)
+    heard, reported = [], []
+    agent = _agent("native_chat", server, monkeypatch, fallbacks=False)
+    agent.on_error = reported.append
+    if listening:
+        agent.stream_emitter.add_callback(lambda event: heard.append(event.content) if event.content else None)
+    turn = _turn(agent, "achat_stream", _always(None), "go")
+    if listening:
+        assert (turn.text, heard, len(REQUESTS), len(reported)) == (None, ["hel"], 1, 1)
+        assert turn.error is not None and agent.last_stop_reason == "error"
+    else:
+        assert (turn.text, turn.error, len(REQUESTS)) == ("hello", None, 2)

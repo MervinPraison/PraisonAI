@@ -138,9 +138,8 @@ def _ask(agent, mode):
     return asyncio.run(agent.achat("hi", stream=stream))
 
 
-# achat(stream=True) is left out where recovery needs the provider's error: the
-# streaming client logs that error and returns None, so nothing can act on it.
-MODES = pytest.mark.parametrize("mode", ["sync", "async"])
+MODES = pytest.mark.parametrize("mode", ["sync", "async", "async-stream"])
+UNSTREAMED_MODES = pytest.mark.parametrize("mode", ["sync", "async"])
 ALL_MODES = pytest.mark.parametrize("mode", ["sync", "sync-stream", "async", "async-stream"])
 
 
@@ -156,7 +155,7 @@ def test_persistent_failure_after_a_tool_does_not_repeat_it(llm, mode, output):
     assert _ask(agent, mode) is None
     assert paid == [1]
     assert isinstance(agent._last_error, LLMError)
-    if not mode.endswith("-stream"):
+    if mode != "sync-stream":
         assert [e.context["error_category"] for e in seen] == ["overloaded"]
         assert agent._last_error is seen[0] and not seen[0].is_retryable
     assert len(llm.bodies) == 5  # the tool round, then the next request 1 + 3 times
@@ -206,7 +205,7 @@ def test_verbose_keeps_its_live_display(llm, monkeypatch, mode):
     assert all(body["stream"] for body in llm.bodies)
 
 
-@MODES
+@UNSTREAMED_MODES
 @pytest.mark.parametrize("status", [400, 404, 405, 501])
 def test_verbose_still_works_when_the_server_rejects_streaming(llm, mode, status):
     llm.answer = lambda n, body: status if body.get("stream") else "done" if _after_tool(body) else CALL_PAY
@@ -249,7 +248,7 @@ def test_a_failure_longer_than_the_sdk_retries_recovers_after_a_tool(llm, defaul
     assert (paid, len(llm.bodies)) == ([1], 6)
 
 
-@MODES
+@UNSTREAMED_MODES
 def test_agent_backoff_follows_the_fast_path_too(llm, monkeypatch, mode):
     """PRAISONAI_NATIVE=1 keeps its own response views in the messages; the later tries use the same transport."""
     from praisonaiagents.llm._fast_client import AsyncFastOpenAIClient

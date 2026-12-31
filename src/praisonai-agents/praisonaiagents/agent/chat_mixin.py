@@ -3994,6 +3994,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         """After a tool runs, retry only the next request, never the whole turn."""
         if initial_count is None or self._turn_tool_count() == initial_count:
             return
+        self._fail_without_restart(error)
+
+    def _fail_without_restart(self, error):
+        """Report ``error`` as final: a restart would repeat a tool or text that a listener already has."""
         from ..errors import LLMError
         from ..llm.error_classifier import classify_llm_error
         classification = classify_llm_error(error, provider="openai", model=self.llm)
@@ -5473,9 +5477,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
         # Execute unified async dispatch with all necessary parameters
         # Includes all parameters from both legacy paths to ensure full compatibility
+        heard = {"answer_streamed": False}
         try:
             if stream_callback is None and hasattr(self, 'stream_emitter'):
                 stream_callback = getattr(self.stream_emitter, 'emit', None)
+            if stream and getattr(getattr(self, "stream_emitter", None), "has_callbacks", False):
+                stream_callback = self._track_recovery_stream(stream_callback, heard)
             adapter = getattr(dispatcher, "adapter", None)
             dispatched_llm = adapter.llm if isinstance(adapter, LiteLLMAdapter) else None
             usage_kwargs = {"_return_raw_answer": True} if dispatched_llm is not None else {
@@ -5567,7 +5574,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # it or re-drive the model without the tool result.
             raise
         except Exception as e:
-            from ..errors import LLMError
+            if heard["answer_streamed"]:
+                self._fail_without_restart(e)
             # Apply the same structured error classification for async path
             return await self._handle_async_llm_error(
                 e, messages, temperature, tools, stream, reasoning_steps,
