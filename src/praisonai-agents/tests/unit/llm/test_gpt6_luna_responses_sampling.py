@@ -37,7 +37,7 @@ def test_a_temperature_turns_reasoning_off_and_is_sent(model, build, temperature
     assert sent["temperature"] == temperature
 
 
-@pytest.mark.parametrize("build", BUILDERS[:2])
+@pytest.mark.parametrize("build", BUILDERS)
 def test_top_p_follows_the_same_rule(build):
     sent = build(LUNA[0], top_p=0.5)
     assert (sent["reasoning"], sent["top_p"]) == ({"effort": "none"}, 0.5)
@@ -77,3 +77,32 @@ def test_ordinary_models_keep_the_temperature(build):
     sent = build("openai/gpt-4o-mini", temperature=0.3)
     assert sent["temperature"] == 0.3
     assert "reasoning" not in sent
+
+
+def test_openai_client_responses_forwards_top_p_and_omits_unsupported_stop():
+    ordinary = _openai_client("openai/gpt-4o-mini", temperature=0.3, top_p=0.5, stop=["END"])
+    assert ordinary["temperature"] == 0.3
+    assert ordinary["top_p"] == 0.5
+    assert "stop" not in ordinary
+
+    reasoning = _openai_client("openai/o3", top_p=0.5)
+    assert "top_p" not in reasoning
+
+
+def test_reasoning_dict_without_effort_warns_accurately(caplog):
+    model_capabilities._warn_luna_sampling.cache_clear()
+    with caplog.at_level(logging.WARNING):
+        sent = _litellm_call(LUNA[0], temperature=0.3, reasoning={"summary": "auto"})
+    assert sent["reasoning"] == {"summary": "auto"}
+    assert "temperature" not in sent
+    assert "only with reasoning effort 'none'" in caplog.text
+    assert "another effort is set" not in caplog.text
+
+
+def test_turning_reasoning_off_emits_debug_log(caplog):
+    with caplog.at_level(logging.DEBUG, logger="praisonaiagents.llm.model_capabilities"):
+        sent = _litellm_call(LUNA[0], temperature=0.3)
+    assert sent["reasoning"] == {"effort": "none"}
+    assert "reasoning effort" in caplog.text.lower()
+    assert "none" in caplog.text.lower()
+

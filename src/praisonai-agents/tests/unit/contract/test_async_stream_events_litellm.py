@@ -114,3 +114,34 @@ def test_a_lost_connection_is_not_asked_again(stub, monkeypatch):
     _break_streams(monkeypatch, ConnectionError("connection reset"))
     asyncio.run(_agent("litellm_chat", stub).achat("go", stream=True))
     assert len(REQUESTS) == 1
+
+
+def test_metrics_only_does_not_block_unreadable_chunk_retry(stub, monkeypatch):
+    _break_streams(monkeypatch, json.JSONDecodeError("Expecting property name", "{", 1))
+    agent = _agent("litellm_chat", stub)
+    agent.stream_emitter.enable_metrics()
+    assert asyncio.run(agent.achat("go", stream=True)) == "hello"
+    assert [request.get("stream", False) for _, request in REQUESTS] == [True, False]
+    assert agent.stream_emitter.get_metrics().token_count >= 1
+
+
+def test_metrics_only_does_not_block_fallback_model(stub, monkeypatch):
+    original = LLM._acompletion_with_retry
+
+    async def break_primary_only(self, **params):
+        reply = await original(self, **params)
+        if params.get("model") != "openai/other-model" and params.get("stream"):
+            async def first_chunk_then_error():
+                async for chunk in reply:
+                    yield chunk
+                    raise ConnectionError("connection reset")
+            return first_chunk_then_error()
+        return reply
+
+    monkeypatch.setattr(LLM, "_acompletion_with_retry", break_primary_only)
+    agent = _agent("litellm_chat", stub, fallback_models=["openai/other-model"])
+    agent.stream_emitter.enable_metrics()
+    assert asyncio.run(agent.achat("go", stream=True)) == "hello"
+    assert len(REQUESTS) == 2
+    assert REQUESTS[-1][1]["model"] == "other-model"
+

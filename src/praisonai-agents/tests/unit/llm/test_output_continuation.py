@@ -155,6 +155,60 @@ def test_litellm_structured_output_is_not_continued():
     assert len(seen) == 1
 
 
+def test_litellm_kwargs_response_format_is_not_continued():
+    _, out, seen = _run_sync(
+        [_resp('{"a": ', "length")],
+        response_format={"type": "json_object"},
+    )
+    assert out == '{"a": '
+    assert len(seen) == 1
+
+
+def test_litellm_async_kwargs_response_format_is_not_continued():
+    llm = _llm()
+    responses = [_resp('{"a": ', "length"), _resp('1}', "stop")]
+    seen = []
+
+    async def fake(**params):
+        from litellm import ModelResponse
+        seen.append(list(params["messages"]))
+        return ModelResponse(**responses.pop(0))
+
+    with patch.object(type(llm), "_supports_responses_api", return_value=False), \
+            patch.object(llm, "_acompletion_with_retry", side_effect=fake):
+        out = asyncio.run(
+            llm.get_response_async(
+                "write", stream=False, verbose=False,
+                response_format={"type": "json_object"},
+            )
+        )
+    assert out == '{"a": '
+    assert len(seen) == 1
+
+
+def test_litellm_stream_kwargs_response_format_is_not_continued():
+    llm = _llm()
+    streams = [
+        [_chunk('{"a": '), _chunk(None, "length")],
+        [_chunk("1}"), _chunk(None, "stop")],
+    ]
+    seen = []
+
+    def fake(**params):
+        seen.append(list(params["messages"]))
+        return iter(streams.pop(0))
+
+    with patch.object(type(llm), "_supports_responses_api", return_value=False), \
+            patch.object(llm, "_completion_with_retry", side_effect=fake):
+        out = "".join(
+            llm.get_response_stream(
+                "write", response_format={"type": "json_object"},
+            )
+        )
+    assert out == '{"a": '
+    assert len(seen) == 1
+
+
 def _chunk(content, finish_reason=None):
     return SimpleNamespace(choices=[SimpleNamespace(
         delta=SimpleNamespace(content=content, tool_calls=None), finish_reason=finish_reason)])

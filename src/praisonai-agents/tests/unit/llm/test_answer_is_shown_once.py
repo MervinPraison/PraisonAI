@@ -25,15 +25,20 @@ def test_agent(way, capsys):
 
 
 @pytest.mark.parametrize("way", WAYS)
-def test_agent_with_a_tool(way, capsys):
+@pytest.mark.parametrize("reasoning_steps", [False, True])
+def test_agent_with_a_tool(way, reasoning_steps, capsys):
     def look():
         """Look."""
         return "found"
 
     first = ScriptedReply(text="I look first", tool_calls=(ScriptedToolCall("look"),))
-    WAYS[way](_agent(ScriptedModel([first, "the answer"]), tools=[look]), "the question")
+    agent = _agent(ScriptedModel([first, "the answer"]), tools=[look])
+    if way == "chat":
+        agent.chat("the question", reasoning_steps=reasoning_steps)
+    else:
+        asyncio.run(agent.achat("the question", reasoning_steps=reasoning_steps))
     out = capsys.readouterr().out
-    assert (out.count("the question"), out.count("the answer")) == (1, 1)
+    assert (out.count("the question"), out.count("I look first"), out.count("the answer")) == (1, 1, 1)
 
 
 def test_the_approved_answer_is_shown(capsys):

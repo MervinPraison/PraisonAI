@@ -540,11 +540,16 @@ def is_gpt6_luna_model(model_name: str) -> bool:
 
 
 @lru_cache(maxsize=None)
-def _warn_luna_sampling(model_name: str) -> None:
-    """Say once per model that a chosen reasoning effort leaves the sampling options out."""
+def _warn_luna_sampling(model_name: str, has_effort: bool = True) -> None:
+    """Say once per model that a reasoning setting leaves the sampling options out."""
+    reason = (
+        "another effort is set"
+        if has_effort
+        else "reasoning is set without effort 'none'"
+    )
     logger.warning(
         "%s takes temperature and top_p only with reasoning effort 'none'; "
-        "they are left out because another effort is set.", model_name
+        "they are left out because %s.", model_name, reason,
     )
 
 
@@ -552,16 +557,25 @@ def luna_responses_sampling(params: dict) -> tuple:
     """Sampling options that a Responses request for GPT-6 Luna keeps.
 
     Luna takes them only with its reasoning off. A chosen temperature or top_p
-    turns it off in ``params``, as on Chat Completions, unless an effort is set.
+    turns it off in ``params``, as on Chat Completions, unless reasoning is set.
     """
     names = ("temperature", "top_p")
     model = params.get("model") or ""
     if not is_gpt6_luna_model(model) or all(params.get(name) in (None, 1.0) for name in names):
         return ()
-    reasoning = params.setdefault("reasoning", {"effort": "none"})
+    reasoning = params.get("reasoning")
+    if reasoning is None:
+        params["reasoning"] = {"effort": "none"}
+        logger.debug(
+            "%s: setting reasoning effort to 'none' because %s is set.",
+            model,
+            ", ".join(name for name in names if params.get(name) not in (None, 1.0)),
+        )
+        return names
     if isinstance(reasoning, dict) and reasoning.get("effort") == "none":
         return names
-    _warn_luna_sampling(model)
+    has_effort = isinstance(reasoning, dict) and bool(reasoning.get("effort"))
+    _warn_luna_sampling(model, has_effort)
     return ()
 
 

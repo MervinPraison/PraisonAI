@@ -5061,9 +5061,14 @@ class ToolExecutionMixin:
 
         Only with ToolConfig(allow_global_tools=True): by default an agent is scoped
         strictly to its declared ``tools=[...]`` and cannot execute an @tool-decorated
-        callable it was never given. Shared by the sync and the async dispatch.
+        callable it was never given. Also respects a per-turn ``tools=`` allow-set so
+        explicit turn tools never silently dispatch an unlisted global tool. Shared by
+        the sync and the async dispatch.
         """
         if not getattr(self, "_allow_global_tools", False):
+            return None
+        scope = _turn_tool_scope.get()
+        if scope is not None and scope[0] is self and function_name not in scope[1]:
             return None
         from ..tools.registry import get_registry
         return get_registry().get(function_name)

@@ -3675,8 +3675,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         emitter = getattr(self, 'stream_emitter', None)
         if llm_kwargs.get("stream") and emitter is not None and (
                 emitter.has_callbacks or emitter.get_metrics() is not None):
-            llm_kwargs = {**llm_kwargs, "emit_events": True,
-                          "stream_callback": self._track_recovery_stream(llm_kwargs.get("stream_callback"), heard)}
+            cb = llm_kwargs.get("stream_callback")
+            if emitter.has_callbacks or cb is not None:
+                cb = self._track_recovery_stream(cb, heard)
+            else:
+                cb = emitter.emit
+            llm_kwargs = {**llm_kwargs, "emit_events": True, "stream_callback": cb}
         internal = llm_kwargs.pop("internal", False)
         if internal and self._reflection_config and self._reflection_config.llm:
             current = self._reflection_config.llm
