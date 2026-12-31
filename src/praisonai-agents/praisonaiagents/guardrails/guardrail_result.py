@@ -32,6 +32,10 @@ class GuardrailResult(BaseModel):
         """
         if isinstance(result, GuardrailRetry):
             result = (False, result.feedback)
+        if isinstance(result, (str, bytes, dict)):
+            # Unpacking these would read two characters/keys as a verdict:
+            # an unreadable verdict is an error, never an approval.
+            raise TypeError(f"guardrail returned {type(result).__name__}; expected a verdict")
         success, data = (result, None) if isinstance(result, bool) else result
         
         if success:

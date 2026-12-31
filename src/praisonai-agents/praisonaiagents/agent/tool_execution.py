@@ -5260,9 +5260,21 @@ class ToolExecutionMixin:
             validate = getattr(guardrail, "validate_tool_call", None)
             if validate is None:
                 continue
+            # A callable guardrail (or a GuardrailConfig validator) is
+            # registered here directly, not chain-wrapped, so read its
+            # verdict the way the chain reads a member's: an ``async def``
+            # method is awaited and every verdict form (bare bool,
+            # GuardrailResult, GuardrailRetry) counts, instead of unpacking
+            # a coroutine and denying every call.
+            from ..guardrails.chain import _read_tool_verdict
+            from ..guardrails.retry import GuardrailRetry
             try:
                 with self._bind_model_middleware():
-                    is_valid, processed = validate(function_name, arguments)
+                    is_valid, processed, reason = _read_tool_verdict(
+                        validate(function_name, arguments), arguments,
+                        keep_on_none=True)
+            except GuardrailRetry as e:
+                is_valid, processed, reason = False, arguments, e.feedback
             except Exception as e:  # noqa: BLE001
                 # Fail closed: mirror the guardrail-chain default. A guardrail
                 # dependency/implementation error must block, not permit, the
@@ -5279,7 +5291,8 @@ class ToolExecutionMixin:
                     f"Tool '{function_name}' rejected by tool-call guardrail"
                 )
                 return {
-                    "error": f"Tool '{function_name}' rejected by guardrail",
+                    "error": f"Tool '{function_name}' rejected by guardrail"
+                             + (f": {reason}" if reason else ""),
                     "guardrail_denied": True,
                 }
             if isinstance(processed, dict):
@@ -5372,9 +5385,17 @@ class ToolExecutionMixin:
             validate = getattr(guardrail, "validate_tool_result", None)
             if validate is None:
                 continue
+            # As on the call side: a directly registered callable guardrail's
+            # verdict is read whole (awaited when async, every form), and an
+            # explicit ``(True, None)`` stays a rewrite to None here.
+            from ..guardrails.chain import _read_tool_verdict
+            from ..guardrails.retry import GuardrailRetry
             try:
                 with self._bind_model_middleware():
-                    is_valid, processed = validate(function_name, result)
+                    is_valid, processed, reason = _read_tool_verdict(
+                        validate(function_name, result), result)
+            except GuardrailRetry as e:
+                is_valid, processed, reason = False, result, e.feedback
             except Exception as e:  # noqa: BLE001
                 # Fail closed: a guardrail dependency/implementation error must
                 # block, not deliver, the unchecked result.
@@ -5390,7 +5411,10 @@ class ToolExecutionMixin:
                     f"Tool '{function_name}' result rejected by tool-result guardrail"
                 )
                 return {
-                    "error": f"Tool '{function_name}' result rejected by guardrail",
+                    # A chain echoes the result itself on denial; that echo
+                    # is not a reason and must not leak into the error.
+                    "error": f"Tool '{function_name}' result rejected by guardrail"
+                             + (f": {reason}" if reason and reason != result else ""),
                     "guardrail_denied": True,
                 }
             result = processed  # Accept the (possibly redacted) result
