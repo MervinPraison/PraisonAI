@@ -42,6 +42,111 @@ def _query_from_body(body: Any) -> str:
     return query
 
 
+def _single_agent_yaml(yaml_path: str, agent_name: str) -> Optional[str]:
+    """Return a YAML string scoped to one matching agent/role, or ``None``.
+
+    When ``agent_name`` matches a defined agent/role in ``yaml_path`` (by exact
+    key or by the disambiguated sanitized URL ID used by n8n export), return a
+    filtered YAML document containing only that agent so
+    ``POST /agents/{agent_name}`` runs just the requested agent through the
+    standard ``AgentsGenerator`` pipeline (preserving tool_timeout, approval,
+    guardrails, retry, and tool resolution).
+
+    Returns ``None`` when ``agent_name`` does not match any defined agent (so
+    legacy compatibility aliases keep running the full workflow) or when the
+    YAML already defines at most one agent.
+    """
+    if not agent_name or not yaml_path:
+        return None
+    import copy
+    import yaml
+    from praisonaiagents.utils.text_file import open_text
+    from praisonai_code.cli.features.n8n import _allocate_agent_url_ids
+
+    with open_text(yaml_path) as f:
+        data = yaml.safe_load(f)
+    if not isinstance(data, dict):
+        return None
+
+    agents_section = data.get("agents") if isinstance(data.get("agents"), dict) else {}
+    roles_section = data.get("roles") if isinstance(data.get("roles"), dict) else {}
+
+    ordered_keys = list(dict.fromkeys([*agents_section.keys(), *roles_section.keys()]))
+    if len(ordered_keys) <= 1:
+        return None
+
+    matched_key: Optional[str] = None
+    if agent_name in agents_section or agent_name in roles_section:
+        matched_key = agent_name
+    else:
+        url_id_map = _allocate_agent_url_ids(ordered_keys)
+        reverse_map = {url_id: raw_key for raw_key, url_id in url_id_map.items()}
+        matched_key = reverse_map.get(agent_name.lower())
+
+    if matched_key is None:
+        return None
+
+    filtered = copy.deepcopy(data)
+    if isinstance(filtered.get("agents"), dict):
+        if matched_key in filtered["agents"]:
+            filtered["agents"] = {matched_key: filtered["agents"][matched_key]}
+        else:
+            filtered.pop("agents", None)
+    if isinstance(filtered.get("roles"), dict):
+        if matched_key in filtered["roles"]:
+            filtered["roles"] = {matched_key: filtered["roles"][matched_key]}
+        else:
+            filtered.pop("roles", None)
+
+    kept_task_ids: set[str] = set()
+    for section_key in ("agents", "roles"):
+        section = filtered.get(section_key)
+        if isinstance(section, dict):
+            entry = section.get(matched_key)
+            if isinstance(entry, dict) and isinstance(entry.get("tasks"), dict):
+                kept_task_ids.update(entry["tasks"].keys())
+    for section_key in ("agents", "roles"):
+        section = filtered.get(section_key)
+        if isinstance(section, dict):
+            entry = section.get(matched_key)
+            if isinstance(entry, dict) and isinstance(entry.get("tasks"), dict):
+                for task_cfg in entry["tasks"].values():
+                    if isinstance(task_cfg, dict) and isinstance(task_cfg.get("context"), list):
+                        task_cfg["context"] = [
+                            c for c in task_cfg["context"] if c in kept_task_ids
+                        ]
+
+    if isinstance(filtered.get("steps"), list):
+        kept_steps = [
+            step for step in filtered["steps"]
+            if step == matched_key
+            or (isinstance(step, dict) and step.get("agent") == matched_key)
+        ]
+        filtered["steps"] = kept_steps if kept_steps else [{"agent": matched_key}]
+
+    if isinstance(filtered.get("tasks"), dict):
+        kept_tasks = {
+            tid: tcfg for tid, tcfg in filtered["tasks"].items()
+            if not isinstance(tcfg, dict)
+            or tcfg.get("agent") in (None, matched_key)
+        }
+        if kept_tasks:
+            filtered["tasks"] = kept_tasks
+        else:
+            filtered.pop("tasks", None)
+    elif isinstance(filtered.get("tasks"), list):
+        kept_tasks_list = [
+            task for task in filtered["tasks"]
+            if not isinstance(task, dict) or task.get("agent") in (None, matched_key)
+        ]
+        if kept_tasks_list:
+            filtered["tasks"] = kept_tasks_list
+        else:
+            filtered.pop("tasks", None)
+
+    return yaml.safe_dump(filtered, sort_keys=False)
+
+
 def _log_error_id() -> str:
     """Log the active exception server-side and return its correlation id."""
     error_id = uuid.uuid4().hex
@@ -615,7 +720,11 @@ Launch PraisonAI servers with unified discovery support.
         # Create endpoint for agents
         path = config["path"]
         
-        async def _run_query(request: Request, query: str) -> str:
+        async def _run_query(
+            request: Request,
+            query: str,
+            agent_name: Optional[str] = None,
+        ) -> str:
             """Run a query on a per-request generator that borrows the cached
             generator's warm, immutable pieces (adapter, config_list, tool
             resolver, tool-timeout pool) while carrying its own cli_config. This
@@ -625,10 +734,16 @@ Launch PraisonAI servers with unified discovery support.
             if the cached prep is unavailable."""
             cached = getattr(request.app.state, "generator", None)
             cli_cfg = {"topic": query} if query else None
+            filtered_yaml = (
+                await asyncio.to_thread(_single_agent_yaml, config["file"], agent_name)
+                if agent_name
+                else None
+            )
             if cached is not None:
                 from praisonai.agents_generator import AgentsGenerator
                 gen = AgentsGenerator(
                     agent_file=cached.agent_file,
+                    agent_yaml=filtered_yaml,
                     framework=cached.framework,
                     config_list=cached.config_list,
                     adapter=cached._adapter,
@@ -651,11 +766,14 @@ Launch PraisonAI servers with unified discovery support.
             # framework=None lets arun honour the YAML-declared framework (or the
             # registry default), matching the cached generator above.
             import praisonai
-            return await praisonai.arun(
-                agent_file=config["file"],
-                framework=yaml_framework,
-                cli_config=cli_cfg,
-            )
+            arun_kwargs: Dict[str, Any] = {
+                "agent_file": config["file"],
+                "framework": yaml_framework,
+                "cli_config": cli_cfg,
+            }
+            if filtered_yaml is not None:
+                arun_kwargs["agent_yaml"] = filtered_yaml
+            return await praisonai.arun(**arun_kwargs)
 
         @app.post(path)
         async def invoke_agents(request: Request, query_data: AgentQuery = None):
@@ -675,19 +793,15 @@ Launch PraisonAI servers with unified discovery support.
             except Exception as exc:
                 return _agents_invoke_error(exc)
 
-        # Add simple /agents/{agent_name} endpoint for n8n compatibility. The
-        # path segment is accepted as a compatibility alias only: it runs the
-        # same cached generator (full YAML workflow) as POST /agents, so identical
-        # YAML produces identical behaviour instead of silently dropping
-        # tool_timeout/approval/guardrails via a hand-rolled per-agent path. It
-        # does NOT select a single role; use the workflow's own routing for that.
+        # Add /agents/{agent_name} endpoint for n8n and per-agent invocation.
+        # When ``agent_name`` matches a defined agent/role in the served YAML
+        # (exact key or disambiguated sanitized URL ID), only that agent runs
+        # through the same AgentsGenerator pipeline (preserving tool_timeout,
+        # approval, guardrails, retry, and tool resolution). Unknown names fall
+        # back to running the full workflow for backward compatibility.
         @app.post("/agents/{agent_name}")
         async def invoke_single_agent(agent_name: str, request: Request):
-            """Invoke the agents workflow (n8n compatibility alias).
-
-            ``agent_name`` is accepted for URL compatibility but the full YAML
-            workflow is executed; it does not select an individual role.
-            """
+            """Invoke a defined agent from the served YAML, or the full workflow fallback."""
             try:
                 body = await request.json()
             except Exception:
@@ -698,7 +812,7 @@ Launch PraisonAI servers with unified discovery support.
                 raise HTTPException(status_code=400, detail="No query or message provided")
 
             try:
-                result = await _run_query(request, query)
+                result = await _run_query(request, query, agent_name=agent_name)
                 return {"response": str(result)}
             except Exception as exc:
                 return _agents_invoke_error(exc)
@@ -722,8 +836,8 @@ Launch PraisonAI servers with unified discovery support.
         discovery.add_endpoint(EndpointInfo(
             name="agents/{agent_name}",
             description=(
-                "n8n compatibility alias — runs the full agents workflow; "
-                "agent_name does not select an individual role"
+                "Invoke a specific agent defined in the served YAML "
+                "(falls back to the full agents workflow for unmatched names)"
             ),
             provider_type="agents-api",
             input_schema={

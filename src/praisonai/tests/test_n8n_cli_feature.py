@@ -63,6 +63,38 @@ def test_http_request_node_targets_sanitized_serve_agent_endpoint():
     assert json.loads(node["parameters"]["jsonBody"]) == {"query": "Do work"}
 
 
+def test_n8n_handler_disambiguates_colliding_sanitized_ids(tmp_path):
+    yaml_file = tmp_path / "colliding.yaml"
+    yaml_file.write_text(
+        "name: Colliding Agents\n"
+        "agents:\n"
+        "  sales-agent:\n"
+        "    name: Sales Dash\n"
+        "    instructions: Dash agent\n"
+        "  sales_agent:\n"
+        "    name: Sales Underscore\n"
+        "    instructions: Underscore agent\n"
+        "steps:\n"
+        "  - agent: sales-agent\n"
+        "    action: First step\n"
+        "  - agent: sales_agent\n"
+        "    action: Second step\n"
+        "  - agent: sales-agent\n"
+        "    action: Repeat dash agent\n"
+    )
+
+    handler = N8nHandler(api_url="http://127.0.0.1:8000")
+    workflow = handler.convert_yaml_to_n8n(str(yaml_file))
+    http_nodes = [n for n in workflow["nodes"] if n["type"] == "n8n-nodes-base.httpRequest"]
+
+    urls = [n["parameters"]["url"] for n in http_nodes]
+    assert urls == [
+        "http://127.0.0.1:8000/agents/sales_agent_2",
+        "http://127.0.0.1:8000/agents/sales_agent",
+        "http://127.0.0.1:8000/agents/sales_agent_2",
+    ]
+
+
 class TestN8nExportMatchesServeRoutes:
     """Exported n8n HTTP Request nodes must hit real ``praisonai serve`` routes."""
 
@@ -167,3 +199,162 @@ class TestN8nExportMatchesServeRoutes:
             assert resp.json() == {"response": "served:hello from converter"}
         # Subsequent node must read the ``response`` field returned by serve.py.
         assert "$json.response" in http_nodes[1]["parameters"]["jsonBody"]
+
+    def test_serve_per_agent_route_runs_only_requested_agent_on_export_roundtrip(
+        self, tmp_path, monkeypatch
+    ):
+        """Calling exported /agents/{id} nodes runs only that single agent, not the full workflow."""
+        pytest.importorskip("fastapi")
+        import yaml
+        from fastapi.testclient import TestClient
+        import praisonai
+        from praisonai.cli.features.serve import ServeHandler
+        from praisonai.n8n import YAMLToN8nConverter
+
+        yaml_file = tmp_path / "team.yaml"
+        yaml_file.write_text(
+            "name: Colliding Team\n"
+            "framework: praisonai\n"
+            "agents:\n"
+            "  sales-agent:\n"
+            "    name: Sales Dash\n"
+            "    instructions: Handle dash\n"
+            "  sales_agent:\n"
+            "    name: Sales Underscore\n"
+            "    instructions: Handle underscore\n"
+            "steps:\n"
+            "  - agent: sales-agent\n"
+            "    action: Dash step\n"
+            "  - agent: sales_agent\n"
+            "    action: Underscore step\n"
+        )
+
+        invocations = []
+
+        async def _capture_arun(**kwargs):
+            invocations.append(kwargs)
+            return "ok"
+
+        monkeypatch.setattr(praisonai, "arun", _capture_arun, raising=False)
+        app = ServeHandler()._create_agents_app(
+            {"host": "127.0.0.1", "port": 8000, "file": str(yaml_file), "path": "/agents"}
+        )
+        client = TestClient(app)
+
+        exported = YAMLToN8nConverter().convert(yaml.safe_load(yaml_file.read_text()))
+        nodes_by_name = {
+            n["name"]: n
+            for n in exported["nodes"]
+            if n["type"] == "n8n-nodes-base.httpRequest"
+        }
+
+        # Each exported per-agent URL scopes execution to that exact agent only.
+        for node_name, expected_key in (
+            ("Sales Dash", "sales-agent"),
+            ("Sales Underscore", "sales_agent"),
+        ):
+            invocations.clear()
+            path = urlsplit(nodes_by_name[node_name]["parameters"]["url"]).path
+            resp = client.post(path, json={"query": f"hi {expected_key}"})
+            assert resp.status_code == 200, resp.text
+            assert len(invocations) == 1
+            scoped_yaml = invocations[0].get("agent_yaml")
+            assert scoped_yaml is not None
+            parsed = yaml.safe_load(scoped_yaml)
+            assert list(parsed["agents"].keys()) == [expected_key]
+            assert [s["agent"] for s in parsed["steps"]] == [expected_key]
+
+        # Full workflow endpoint and unmatched alias keep running the full YAML file.
+        for full_path in ("/agents", "/agents/nonexistent_alias"):
+            invocations.clear()
+            resp = client.post(full_path, json={"query": "run all"})
+            assert resp.status_code == 200, resp.text
+            assert len(invocations) == 1
+            assert invocations[0].get("agent_yaml") is None
+
+    def test_single_agent_yaml_prunes_cross_agent_task_context(self, tmp_path):
+        """Filtering a multi-role YAML drops dangling task context references from removed roles."""
+        import yaml
+        from praisonai.cli.features.serve import _single_agent_yaml
+
+        yaml_file = tmp_path / "roles.yaml"
+        yaml_file.write_text(
+            "framework: praisonai\n"
+            "roles:\n"
+            "  researcher:\n"
+            "    role: Researcher\n"
+            "    goal: Gather facts\n"
+            "    backstory: Analyst\n"
+            "    tasks:\n"
+            "      gather:\n"
+            "        description: Gather facts\n"
+            "        expected_output: Notes\n"
+            "  writer:\n"
+            "    role: Writer\n"
+            "    goal: Draft copy\n"
+            "    backstory: Author\n"
+            "    tasks:\n"
+            "      outline:\n"
+            "        description: Outline\n"
+            "        expected_output: Outline\n"
+            "      draft:\n"
+            "        description: Draft\n"
+            "        expected_output: Draft\n"
+            "        context:\n"
+            "          - gather\n"
+            "          - outline\n"
+        )
+
+        filtered = _single_agent_yaml(str(yaml_file), "writer")
+        assert filtered is not None
+        parsed = yaml.safe_load(filtered)
+        assert list(parsed["roles"].keys()) == ["writer"]
+        assert parsed["roles"]["writer"]["tasks"]["draft"]["context"] == ["outline"]
+
+    def test_serve_cached_generator_scopes_single_agent_request(self, tmp_path, monkeypatch):
+        """With lifespan active (cached AgentsGenerator), /agents/{id} passes scoped agent_yaml."""
+        pytest.importorskip("fastapi")
+        import yaml
+        from fastapi.testclient import TestClient
+        from praisonai.agents_generator import AgentsGenerator
+        from praisonai.cli.features.serve import ServeHandler
+
+        yaml_file = tmp_path / "team.yaml"
+        yaml_file.write_text(
+            "name: Cached Team\n"
+            "framework: praisonai\n"
+            "agents:\n"
+            "  researcher:\n"
+            "    name: Researcher\n"
+            "    instructions: Gather facts\n"
+            "  writer:\n"
+            "    name: Writer\n"
+            "    instructions: Write brief\n"
+            "steps:\n"
+            "  - agent: researcher\n"
+            "    action: Research\n"
+            "  - agent: writer\n"
+            "    action: Write\n"
+        )
+
+        seen_configs = []
+
+        async def _fake_kickoff(self):
+            seen_configs.append(self._load_config())
+            return "cached-ok"
+
+        monkeypatch.setattr(AgentsGenerator, "agenerate_crew_and_kickoff", _fake_kickoff)
+        app = ServeHandler()._create_agents_app(
+            {"host": "127.0.0.1", "port": 8000, "file": str(yaml_file), "path": "/agents"}
+        )
+
+        with TestClient(app) as client:
+            assert getattr(app.state, "generator", None) is not None
+            resp = client.post("/agents/writer", json={"query": "Draft summary"})
+            assert resp.status_code == 200, resp.text
+            assert resp.json() == {"response": "cached-ok"}
+
+        assert len(seen_configs) == 1
+        assert list(seen_configs[0]["agents"].keys()) == ["writer"]
+        assert [s["agent"] for s in seen_configs[0]["steps"]] == ["writer"]
+        assert seen_configs[0]["input"] == "Draft summary"

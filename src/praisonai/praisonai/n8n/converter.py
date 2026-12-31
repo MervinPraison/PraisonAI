@@ -4,10 +4,14 @@ YAML to n8n JSON Converter
 Converts PraisonAI YAML workflows to n8n JSON format for visual editing.
 """
 
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from dataclasses import dataclass
 import logging
-import re
+
+from praisonai_code.cli.features.n8n import (
+    _allocate_agent_url_ids,
+    _sanitize_agent_url_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +56,7 @@ class YAMLToN8nConverter:
         """
         logger.info(f"Converting workflow: {yaml_workflow.get('name', 'Untitled')}")
         
+        self.node_counter = 0
         nodes = []
         connections = {}
         
@@ -59,12 +64,17 @@ class YAMLToN8nConverter:
         trigger_node = self._create_trigger_node()
         nodes.append(trigger_node)
         
-        # Convert agents to nodes
+        # Convert agents to nodes with disambiguated sanitized URL IDs
         agents = yaml_workflow.get("agents", {})
+        agent_url_ids = _allocate_agent_url_ids(list(agents.keys()))
         agent_nodes = {}
         
         for agent_id, agent_config in agents.items():
-            node = self._agent_to_node(agent_id, agent_config)
+            node = self._agent_to_node(
+                agent_id,
+                agent_config,
+                agent_url_id=agent_url_ids.get(agent_id),
+            )
             nodes.append(node)
             agent_nodes[agent_id] = node.name
             
@@ -104,7 +114,12 @@ class YAMLToN8nConverter:
             parameters={}
         )
     
-    def _agent_to_node(self, agent_id: str, config: Dict[str, Any]) -> N8nNode:
+    def _agent_to_node(
+        self,
+        agent_id: str,
+        config: Dict[str, Any],
+        agent_url_id: Optional[str] = None,
+    ) -> N8nNode:
         """Convert PraisonAI agent to n8n node."""
         self.node_counter += 1
         
@@ -112,10 +127,9 @@ class YAMLToN8nConverter:
         node_type = "n8n-nodes-base.httpRequest"
         
         # Build HTTP request parameters for PraisonAI API
-        agent_url_id = re.sub(r"[^a-z0-9_]", "_", agent_id.lower().replace(" ", "_"))
-        agent_url_id = re.sub(r"_+", "_", agent_url_id).strip("_")
-        if not agent_url_id:
-            agent_url_id = f"agent_{self.node_counter}"
+        resolved_url_id = agent_url_id or _sanitize_agent_url_id(
+            agent_id, fallback=f"agent_{self.node_counter}"
+        )
         
         # Use query (or message) from trigger for first agent, response from previous for others
         query_expr = (
@@ -126,7 +140,7 @@ class YAMLToN8nConverter:
         
         parameters = {
             "method": "POST",
-            "url": f"{self.api_url}/agents/{agent_url_id}",
+            "url": f"{self.api_url}/agents/{resolved_url_id}",
             "sendBody": True,
             "specifyBody": "json",
             "jsonBody": f"={{{{ JSON.stringify({{ query: {query_expr} }}) }}}}",

@@ -11,8 +11,8 @@ import re
 
 logger = logging.getLogger(__name__)
 
-_SERVE_AGENT_URL_RE = re.compile(r"(?<!/api/v1)/agents/([a-zA-Z0-9_-]+)$")
-_LEGACY_INVOKE_URL_RE = re.compile(r"/api/v1/agents/([a-zA-Z0-9_-]+)/invoke$")
+_SERVE_AGENT_URL_RE = re.compile(r"(?<!/api/v1)/agents/([\w.-]+)$")
+_LEGACY_INVOKE_URL_RE = re.compile(r"/api/v1/agents/([\w.-]+)/invoke$")
 
 class N8nToYAMLConverter:
     """Convert n8n JSON workflows back to PraisonAI YAML format."""
@@ -37,14 +37,18 @@ class N8nToYAMLConverter:
         nodes = n8n_workflow.get("nodes", [])
         connections = n8n_workflow.get("connections", {})
         
-        # Extract agents from nodes
+        # Extract agents from nodes and record display name -> resolved agent ID
+        node_to_agent: Dict[str, str] = {}
         for node in nodes:
             if self._is_agent_node(node):
                 agent_id, agent_config = self._node_to_agent(node)
                 agents[agent_id] = agent_config
+                node_name = node.get("name")
+                if node_name:
+                    node_to_agent[node_name] = agent_id
         
         # Extract workflow steps from connections
-        steps = self._connections_to_steps(nodes, connections)
+        steps = self._connections_to_steps(nodes, connections, node_to_agent=node_to_agent)
         
         yaml_workflow = {
             "name": n8n_workflow.get("name", "Converted Workflow")
@@ -178,17 +182,23 @@ class N8nToYAMLConverter:
             
         return None
     
-    def _connections_to_steps(self, nodes: List[Dict[str, Any]], connections: Dict[str, Any]) -> List[Any]:
+    def _connections_to_steps(
+        self,
+        nodes: List[Dict[str, Any]],
+        connections: Dict[str, Any],
+        node_to_agent: Optional[Dict[str, str]] = None,
+    ) -> List[Any]:
         """Convert n8n connections to PraisonAI workflow steps."""
         steps = []
         
-        # Create node name to agent mapping
-        node_to_agent = {}
-        for node in nodes:
-            if self._is_agent_node(node):
-                node_name = node.get("name")
-                agent_id = self._node_to_agent_id(node)
-                node_to_agent[node_name] = agent_id
+        # Create node name to agent mapping when not supplied by convert()
+        if node_to_agent is None:
+            node_to_agent = {}
+            for node in nodes:
+                if self._is_agent_node(node):
+                    node_name = node.get("name")
+                    agent_id = self._node_to_agent_id(node)
+                    node_to_agent[node_name] = agent_id
         
         # Find trigger node and trace execution path
         trigger_nodes = [
@@ -235,7 +245,9 @@ class N8nToYAMLConverter:
             
             # Check if this is a control flow node and convert it
             if self._is_control_flow_node(current_node, nodes):
-                control_flow_step = self._convert_control_flow(current_node, nodes, connections)
+                control_flow_step = self._convert_control_flow(
+                    current_node, nodes, connections, node_to_agent
+                )
                 if control_flow_step and not self._has_step(steps, control_flow_step):
                     steps.append(control_flow_step)
                 # Skip adding child nodes to queue for control flow - they're handled in the route
@@ -281,7 +293,8 @@ class N8nToYAMLConverter:
         self, 
         node_name: str, 
         nodes: List[Dict[str, Any]], 
-        connections: Dict[str, Any]
+        connections: Dict[str, Any],
+        node_to_agent: Optional[Dict[str, str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Convert control flow node to PraisonAI step."""
         for node in nodes:
@@ -289,16 +302,17 @@ class N8nToYAMLConverter:
                 node_type = node.get("type", "")
                 
                 if "switch" in node_type:
-                    return self._convert_switch_to_route(node, connections)
+                    return self._convert_switch_to_route(node, connections, node_to_agent)
                 elif "if" in node_type:
-                    return self._convert_if_to_route(node, connections)
+                    return self._convert_if_to_route(node, connections, node_to_agent)
         
         return None
     
     def _convert_switch_to_route(
         self, 
         switch_node: Dict[str, Any], 
-        connections: Dict[str, Any]
+        connections: Dict[str, Any],
+        node_to_agent: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Convert switch node to route step."""
         route_config = {}
@@ -324,8 +338,11 @@ class N8nToYAMLConverter:
                 for conn in output_connections:
                     target_node = conn.get("node")
                     if target_node:
-                        # Convert node name to agent ID
-                        agent_id = target_node.lower().replace(" ", "_").replace("-", "_")
+                        # Prefer resolved URL-derived agent ID over display name
+                        if node_to_agent and target_node in node_to_agent:
+                            agent_id = node_to_agent[target_node]
+                        else:
+                            agent_id = target_node.lower().replace(" ", "_").replace("-", "_")
                         target_agents.append(agent_id)
                 
                 if target_agents:
@@ -336,7 +353,8 @@ class N8nToYAMLConverter:
     def _convert_if_to_route(
         self, 
         if_node: Dict[str, Any], 
-        connections: Dict[str, Any]
+        connections: Dict[str, Any],
+        node_to_agent: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Convert if node to simple route step."""
         route_config = {
@@ -356,7 +374,10 @@ class N8nToYAMLConverter:
                 for conn in output_connections:
                     target_node = conn.get("node")
                     if target_node:
-                        agent_id = target_node.lower().replace(" ", "_").replace("-", "_")
+                        if node_to_agent and target_node in node_to_agent:
+                            agent_id = node_to_agent[target_node]
+                        else:
+                            agent_id = target_node.lower().replace(" ", "_").replace("-", "_")
                         route_config[route_key].append(agent_id)
         
         return {"route": route_config}
