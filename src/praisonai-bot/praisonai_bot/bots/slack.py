@@ -55,6 +55,7 @@ def _is_missing_metadata_scope(err: BaseException) -> bool:
 from .media import split_media_from_output, is_audio_file
 from ._failure import failure_reply_text
 from ._group_policy import decide_group_admission, record_passive_group_message
+from ._debounce import ArrivalOrders
 from praisonaiagents.bots.admission import MentionFacts
 from ._commands import (
     format_status, 
@@ -588,8 +589,19 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             adapter=self
         )
         
+        # A text must not overtake the sender's voice note that is still being transcribed.
+        orders = ArrivalOrders()
+
+        def place_of(event):
+            sender = event.get("user") or event.get("bot_id")
+            return orders.join((sender, event.get("channel"), event.get("thread_ts")))
+
         @self._app.event("message")
         async def handle_message(event, say):
+            with place_of(event) as place:
+                await run_message(event, say, place)
+
+        async def run_message(event, say, place):
             _subtype = event.get("subtype")
             if _subtype == "message_deleted":
                 # A deletion is not a turn: it must neither count as a hop nor
@@ -781,16 +793,18 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                             return
                         text = batch.final
 
+                    await place.reached()
                     # Streaming path: progressively edit a placeholder in place
                     # using the shared DraftStreamer, mirroring Telegram/Discord
                     # (Issue #5415). Returns None when streaming is disabled.
-                    streamed = await self._maybe_stream_reply(
-                        str(channel_id) if channel_id else "",
-                        user_id, text,
-                        thread_id=event.get("thread_ts", "") or "",
-                        message_id=event.get("ts", ""),
-                        inbound_was_voice=inbound_was_voice,
-                    )
+                    with place.handoff():
+                        streamed = await self._maybe_stream_reply(
+                            str(channel_id) if channel_id else "",
+                            user_id, text,
+                            thread_id=event.get("thread_ts", "") or "",
+                            message_id=event.get("ts", ""),
+                            inbound_was_voice=inbound_was_voice,
+                        )
                     if streamed is not None:
                         if streamed:
                             await self.afire_message_sent(channel_id, streamed)
@@ -801,13 +815,14 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                                 )
                         return
 
-                    response = await self._session.chat(
-                        self._agent, user_id, text,
-                        chat_id=str(channel_id) if channel_id else "",
-                        thread_id=event.get("thread_ts", "") or "",
-                        message_id=event.get("ts", ""),
-                        account=getattr(self.config, "account", "default"),
-                    )
+                    with place.handoff():
+                        response = await self._session.chat(
+                            self._agent, user_id, text,
+                            chat_id=str(channel_id) if channel_id else "",
+                            thread_id=event.get("thread_ts", "") or "",
+                            message_id=event.get("ts", ""),
+                            account=getattr(self.config, "account", "default"),
+                        )
                     logger.info(f"Response sent: {response[:100]}...")
                     
                     send_result = await self.afire_message_sending(channel_id, str(response))
@@ -833,6 +848,10 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         
         @self._app.event("app_mention")
         async def handle_mention(event, say):
+            with place_of(event) as place:
+                await run_mention(event, say, place)
+
+        async def run_mention(event, say, place):
             bot_author = _slack_author_bot_id(event)
             if bot_author:
                 # Bot-authored @mention: drop unless the channel opts in (#5062).
@@ -906,28 +925,31 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 try:
                     user_id = event.get("user", "unknown")
                     logger.info(f"@mention received: {text[:100]}...")
+                    await place.reached()
 
                     # Streaming path: progressively edit a placeholder in place
                     # using the shared DraftStreamer (Issue #5415). Returns None
                     # when streaming is disabled so the plain path runs.
-                    streamed = await self._maybe_stream_reply(
-                        str(event.get("channel", "")),
-                        user_id, text,
-                        thread_id=event.get("thread_ts", "") or "",
-                        message_id=event.get("ts", ""),
-                    )
+                    with place.handoff():
+                        streamed = await self._maybe_stream_reply(
+                            str(event.get("channel", "")),
+                            user_id, text,
+                            thread_id=event.get("thread_ts", "") or "",
+                            message_id=event.get("ts", ""),
+                        )
                     if streamed is not None:
                         if streamed:
                             await self.afire_message_sent(event.get("channel", ""), streamed)
                         return
 
-                    response = await self._session.chat(
-                        self._agent, user_id, text,
-                        chat_id=str(event.get("channel", "")),
-                        thread_id=event.get("thread_ts", "") or "",
-                        message_id=event.get("ts", ""),
-                        account=getattr(self.config, "account", "default"),
-                    )
+                    with place.handoff():
+                        response = await self._session.chat(
+                            self._agent, user_id, text,
+                            chat_id=str(event.get("channel", "")),
+                            thread_id=event.get("thread_ts", "") or "",
+                            message_id=event.get("ts", ""),
+                            account=getattr(self.config, "account", "default"),
+                        )
                     logger.info(f"Response sent: {response[:100]}...")
                     
                     # Check for silence
