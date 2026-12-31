@@ -227,3 +227,70 @@ def test_a_copied_context_may_call_the_target_later(model_server):
     # A second try would only say that the turn's time limit is over; what counts is the refusal.
     handoff = Handoff(alpha, config=_config())
     assert contexts[0].run(handoff._refuse_waiting_target, front) is None
+
+
+def test_background_task_spawned_in_handoff_is_not_refused(model_server):
+    """A detached asyncio.create_task inherits contextvars but is not waited on by alpha."""
+    front, alpha = _agent("front"), _agent("alpha")
+    bg_tasks = []
+    bg_entered = asyncio.Event()
+    calls = []
+
+    async def alpha_turn(self, prompt, **kwargs):
+        calls.append(prompt)
+        if len(calls) == 1:
+            async def bg_handoff():
+                bg_entered.set()
+                return await front.handoff_to_async(alpha, "from-bg", config=_config())
+
+            bg_tasks.append(asyncio.create_task(bg_handoff()))
+            await bg_entered.wait()
+            # Give the detached task a turn on the event loop while alpha is still running.
+            await asyncio.sleep(0.05)
+        return f"answered:{prompt}"
+
+    alpha.achat = serial_aturn(alpha_turn).__get__(alpha)
+
+    async def run():
+        first = await front.handoff_to_async(alpha, "first", config=_config())
+        second = await bg_tasks[0]
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert first.success and "first" in first.response
+    assert second.success and "from-bg" in second.response
+    assert len(calls) == 2
+
+
+def test_awaited_parallel_handoff_back_to_waiting_agent_is_still_refused(model_server):
+    """Awaited parallel_handoffs child tasks still inherit waiting-target cycle protection."""
+    from praisonaiagents.agent.handoff import parallel_handoffs
+
+    front, alpha, beta = _agent("front"), _agent("alpha"), _agent("beta")
+
+    async def alpha_turn(self, prompt, **kwargs):
+        pconfig = HandoffConfig(
+            detect_cycles=False,
+            timeout_seconds=TIMEOUT,
+            allow_parallel=True,
+            tool_policy=HandoffToolPolicy(mode="passthrough"),
+        )
+        results = await parallel_handoffs(alpha, [(beta, "to-beta")], config=pconfig)
+        return f"alpha:{results[0].response}"
+
+    async def beta_turn(self, prompt, **kwargs):
+        try:
+            await beta.handoff_to_async(alpha, "back-to-alpha", config=_config())
+        except HandoffCycleError:
+            return "refused"
+        return "unexpected"
+
+    alpha.achat = serial_aturn(alpha_turn).__get__(alpha)
+    beta.achat = serial_aturn(beta_turn).__get__(beta)
+
+    began = time.monotonic()
+    result = asyncio.run(front.handoff_to_async(alpha, "go", config=_config()))
+    assert result.success
+    assert result.response == "alpha:refused"
+    assert time.monotonic() - began < TIMEOUT
+

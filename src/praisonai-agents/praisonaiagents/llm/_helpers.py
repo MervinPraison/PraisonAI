@@ -83,11 +83,19 @@ def _put_deferred_result(messages, message, note):
     place, so a turn that takes its messages back takes the result with it.
     """
     from ..tools.result_encoding import serialize_tool_result
-    known = [form for text in (note, message["content"]) for form in (text, serialize_tool_result(text))]
+    content = message["content"]
+    encoded_result = serialize_tool_result(content)
+    # Match unresolved placeholder notes (raw or JSON-encoded) and an at-once
+    # result's JSON-encoded form before normalization, but never an already-
+    # replaced raw result — otherwise a reused tool_call_id resolving to the
+    # same text re-matches the later call and leaves an earlier note unreplaced.
+    known = [note, serialize_tool_result(note)]
+    if encoded_result != content:
+        known.append(encoded_result)
     for reply in reversed(list(messages)):
         if reply.get("role") == "tool" and reply.get("tool_call_id") == message["tool_call_id"]:
             if reply.get("content") in known:
-                reply["content"] = message["content"]
+                reply["content"] = content
                 return True
     return False
 

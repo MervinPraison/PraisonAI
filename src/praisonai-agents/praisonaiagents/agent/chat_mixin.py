@@ -549,6 +549,16 @@ def _turn_results(agent):
 
 
 @contextlib.contextmanager
+def _bind_turn_loop_guard(slot):
+    """Bind ``slot`` to ``_turn_loop_guard`` for one step, restoring the prior slot on exit."""
+    token = _turn_loop_guard.set(slot)
+    try:
+        yield
+    finally:
+        _turn_loop_guard.reset(token)
+
+
+@contextlib.contextmanager
 def _loop_window_scope(agent, window):
     """Let every turn of ``agent`` started in this block share the loop detector ``window``."""
     token = _run_loop_window.set((agent, window))
@@ -5234,15 +5244,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
     def _store_deferred_result(self, message, note):
         """Give a saved session the result where it holds the note. A store without this keeps the note."""
-        replace = getattr(self._session_store, "_replace_deferred_result", None)
-        if replace is None or self._db is not None:
+        if self._session_store is None or self._db is not None:
             return
-        for session_id in {self._session_id, self.auto_save}:
-            if isinstance(session_id, str) and session_id:
-                try:
-                    replace(session_id, message, note)
-                except Exception as e:  # noqa: BLE001 — the history holds the result
-                    logger.warning("Failed to save a deferred tool result: %s", e)
+        session_ids = [sid for sid in {self._session_id, self.auto_save} if isinstance(sid, str) and sid]
+        if not session_ids:
+            return
+        replace = getattr(self._session_store, "_replace_deferred_result", None)
+        if replace is None:
+            logger.warning(
+                "Session store %s does not implement _replace_deferred_result; "
+                "deferred tool result for call %s kept only in chat history",
+                type(self._session_store).__name__,
+                message.get("tool_call_id"),
+            )
+            return
+        for session_id in session_ids:
+            try:
+                replace(session_id, message, note)
+            except Exception as e:  # noqa: BLE001 — the history holds the result
+                logger.warning("Failed to save a deferred tool result: %s", e)
 
     def _execute_unified_chat_completion(
         self, 
@@ -8023,8 +8043,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """Own the durable context for the complete streaming generator."""
         # A stream is a turn too: give it its own loop guard (as chat/achat get
         # via _enter_turn) so overlapping streams on a shared agent neither
-        # exhaust nor inherit each other's per-turn limits.
-        guard_token = _turn_loop_guard.set([self, None, _new_loop_window(self), []])
+        # exhaust nor inherit each other's per-turn limits. Bind it per step via
+        # _yield_bound rather than holding it across yield so paused/interleaved
+        # streams in the same context keep their own per-turn tool results.
+        guard_slot = [self, None, _new_loop_window(self), []]
         # Record the streamed turn like chat()/achat() do, so a live replay can
         # show the agent running while its words stream (no-op when tracing is off).
         from ..trace.context_events import get_context_emitter
@@ -8041,7 +8063,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         try:
             # _start_stream_turn returns "failed" when a guardrail or hook blocks the turn
             # and "cancelled" when a cancel or time limit cut it, matching chat().
-            status = (yield from self._start_stream_turn(prompt, **kwargs)) or status
+            status = (yield from _yield_bound(
+                partial(_bind_turn_loop_guard, guard_slot),
+                self._start_stream_turn(prompt, **kwargs),
+            )) or status
             if status == "failed" and self._last_stop_reason == "completed":
                 self._last_stop_reason = "error"
         except (GeneratorExit, InterruptedError):
@@ -8059,10 +8084,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if turn_token is not None:
                 _note_stopped_turn(self, turn_token)
                 turn_token.close()
-            try:
-                _turn_loop_guard.reset(guard_token)
-            except (ValueError, LookupError):
-                _turn_loop_guard.set(None)
 
     def _llm_takes_stream_slots(self):
         """Whether the LLM takes a rate-limit slot before each request of a stream, as it does in chat()."""
@@ -8899,8 +8920,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                             def _store_round(held):
                                 for _m, _note in held:
-                                    if _put_deferred_result(_round_messages, _m, _note) and not self._is_ephemeral():
-                                        self._store_deferred_result(_m, _note)  # the session has the note
+                                    if _put_deferred_result(_round_messages, _m, _note):
+                                        if not self._is_ephemeral():
+                                            self._store_deferred_result(_m, _note)  # the session has the note
+                                    else:
+                                        self._deferred_result_sink()(_m, _note)
                                 _own_messages.extend(_round_messages)
                                 _stream_tool_messages.extend(_round_wire_messages)
                                 self._append_to_chat_history(*_round_messages)
@@ -9024,10 +9048,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             raise
                                         # A deferred result is registered and the
                                         # model gets its note, as on the
-                                        # non-streaming path (F-13).
+                                        # non-streaming path (F-13). Route same-round
+                                        # updates through ``_deferred`` -> ``_store_round``
+                                        # so both ``_round_messages`` and the persisted
+                                        # session store replace the placeholder note.
                                         from ..llm.openai_client import _handle_native_deferred_result
                                         tool_result = _handle_native_deferred_result(
-                                            tool_result, _round_messages, tool_call.get('id'),
+                                            tool_result, (), tool_call.get('id'),
                                             tool_call['function']['name'],
                                             history_sink=_deferred,
                                         )

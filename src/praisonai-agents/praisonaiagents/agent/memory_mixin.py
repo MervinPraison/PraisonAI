@@ -1578,15 +1578,27 @@ class MemoryMixin:
                             written_late.add(id(msg))
                         if index >= cursor:
                             saved_tail[id(msg)] = msg
-                    # Rollback can shift indices. Retain references only for
-                    # archived messages beyond a still-unwritten gap.
-                    self._auto_save_tail = {
-                        id(msg): msg for msg in history[cursor:] if id(msg) in saved_tail
-                    }
-                    if not shared or cursor > last_saved:
-                        self._auto_save_last_index = cursor
-                    if written_late:
-                        with self._history_lock:
+                    with self._history_lock:
+                        present = {id(m) for m in self.chat_history}
+                        # Rollback can shift indices. Retain references only for
+                        # archived messages beyond a still-unwritten gap.
+                        self._auto_save_tail = {
+                            id(msg): msg for msg in history[cursor:]
+                            if id(msg) in saved_tail and id(msg) in present
+                        }
+                        if cursor > last_saved:
+                            advanced = sum(1 for m in history[last_saved:cursor] if id(m) in present)
+                            self._auto_save_last_index = min(
+                                getattr(self, "_auto_save_last_index", 0) + advanced,
+                                len(self.chat_history),
+                            )
+                        elif not shared:
+                            self._auto_save_last_index = min(
+                                getattr(self, "_auto_save_last_index", 0),
+                                cursor,
+                                len(self.chat_history),
+                            )
+                        if written_late:
                             self._late_results = [m for m in self._late_results if id(m) not in written_late]
                 elif self._memory_instance and hasattr(self._memory_instance, 'save_session'):
                     # Fallback to Memory.save_session() for backward compatibility
