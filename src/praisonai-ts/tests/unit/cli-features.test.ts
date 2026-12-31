@@ -491,6 +491,49 @@ describe('Fast Context', () => {
     expect(stats.size).toBe(0);
   });
 
+  // Room for one of the two texts, so the best match is the whole context
+  const refunds = 'Refunds are paid within ten days';
+  const parking = 'Parking is behind the main building';
+
+  test('each question gets the text that matches it', async () => {
+    const fc = createFastContext({ maxTokens: 10 });
+    fc.registerSource('faq', 'custom', [refunds, parking]);
+
+    expect((await fc.getContext('refunds')).context).toBe(refunds);
+    expect((await fc.getContext('parking')).context).toBe(parking);
+  });
+
+  test('embeddings score each question and embed each text once', async () => {
+    const embed = jest.fn(async (text: string) => (/refund/i.test(text) ? [1, 0] : [0, 1]));
+    const fc = createFastContext({ maxTokens: 10, embeddingProvider: { embed } });
+    fc.registerSource('faq', 'custom', [refunds, parking]);
+
+    expect((await fc.getContext('refunds')).context).toBe(refunds);
+    expect((await fc.getContext('parking')).context).toBe(parking);
+    expect(embed.mock.calls.map(([text]) => text)).toEqual(['refunds', refunds, parking, 'parking']);
+  });
+
+  test('two questions with the same hash do not share an answer', async () => {
+    // 'Aa' and 'BB' have the same 32-bit string hash
+    const fc = createFastContext({ maxTokens: 3 });
+    fc.registerSource('codes', 'custom', ['Aa is blue', 'BB is red']);
+
+    expect((await fc.getContext('Aa')).context).toBe('Aa is blue');
+    expect((await fc.getContext('BB')).context).toBe('BB is red');
+  });
+
+  test('a changed source replaces cached answers', async () => {
+    const fc = createFastContext();
+    fc.registerSource('faq', 'custom', [refunds]);
+    await fc.getContext('refunds');
+
+    fc.registerSource('faq', 'custom', ['Refunds are paid within two days']);
+    expect((await fc.getContext('refunds')).context).toBe('Refunds are paid within two days');
+
+    fc.clearSources();
+    expect((await fc.getContext('refunds')).context).toBe('');
+  });
+
   test('getQuickContext helper works', async () => {
     const context = await getQuickContext('test', ['Source 1', 'Source 2']);
     expect(context).toBeDefined();
