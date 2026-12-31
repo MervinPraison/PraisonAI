@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, jest } from '@jest/globals';
-import { accuracyEval, performanceEval, reliabilityEval, EvalSuite, EvalResults } from '../../../src/eval';
+import { accuracyEval, performanceEval, reliabilityEval, EvalSuite, EvalResults, relevanceCriterion, containsKeywordsCriterion } from '../../../src/eval';
 
 describe('Evaluation Framework', () => {
   describe('accuracyEval', () => {
@@ -159,6 +159,23 @@ describe('Evaluation Framework', () => {
 
       const summary = suite.getSummary();
       expect(summary.avgScore).toBe(1);
+    });
+  });
+
+  describe('coverage criteria', () => {
+    it('scores relevance by distinct input words covered, not repeats', async () => {
+      const relevance = relevanceCriterion();
+      expect(await relevance.evaluator('a b c d', 'a a a a')).toBe(0.25);
+      expect(await relevance.evaluator('a b c d', 'd c b a')).toBe(1);
+      expect(await relevance.evaluator(' a  b ', 'a b')).toBe(1);
+      expect(await relevance.evaluator('', 'anything')).toBe(1);
+    });
+
+    it('scores keywords by distinct keywords found, never NaN', async () => {
+      const keywords = containsKeywordsCriterion(['cat', 'Cat', 'dog']);
+      expect(await keywords.evaluator('', 'the cat sat')).toBe(0.5);
+      expect(await containsKeywordsCriterion([]).evaluator('', 'anything')).toBe(1);
+      expect(await containsKeywordsCriterion(['', 'dog']).evaluator('', 'cat')).toBe(0);
     });
   });
 
