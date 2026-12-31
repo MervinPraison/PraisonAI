@@ -41,6 +41,14 @@ What changed in each release of the `praisonai` npm package.
   Passwords and keys in the message of a failed tool are shown as `[REDACTED]`, to the model and in the log.
 - A failed request of the AI SDK is logged without the conversation: `requestBodyValues`, `responseBody` and
   `responseHeaders` of such an error can be read by name, and are not printed.
+- Knowledge folders: a file that is gone leaves the index, and a file that an ignore rule names stays out.
+- The model router no longer picks `gpt-4o` or `gpt-4o-mini` by itself (OpenAI switches them off on
+  14 January 2027); name them to keep using them. Amazon Bedrock counts as a vendor of its own.
+- Task board: the chat a task was made in can be stored (`origin`, `getOrigin()`), as in Python.
+- Perplexity search requests say that they come from PraisonAI (`X-Pplx-Integration`).
+- Evaluation: the relevance and keyword scores count each distinct word once, so scores can differ from before.
+- Small fixes: the repository map shows each file once, sentence chunks keep numbers such as `3.14` whole,
+  a schedule time keeps its fraction of a second, and `getTrend()` with a window of 0 returns nothing.
 
 ## 1.15.0 (December 2026)
 
