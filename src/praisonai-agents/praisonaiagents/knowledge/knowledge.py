@@ -528,6 +528,8 @@ class Knowledge:
         user_id, agent_id = self._stored_ids(user_id, agent_id)
         if hasattr(self.memory, "delete_all"):
             self.memory.delete_all(user_id=user_id, agent_id=agent_id, run_id=run_id)
+            from .indexing import clear_partition_state
+            clear_partition_state(self, {"user_id": user_id, "agent_id": agent_id, "run_id": run_id})
         else:
             raise NotImplementedError(
                 f"{type(self.memory).__name__} does not support delete_all()"
@@ -543,6 +545,8 @@ class Knowledge:
         """
         if hasattr(self.memory, "reset"):
             self.memory.reset()
+            from .indexing import clear_partition_state
+            clear_partition_state(self)
             return True
         logger.warning(
             f"{type(self.memory).__name__} does not support reset(); no-op"

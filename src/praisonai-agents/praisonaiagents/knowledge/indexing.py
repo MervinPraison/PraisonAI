@@ -789,8 +789,15 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
         return _index_one(knowledge, source, scope, stored)
     from .knowledge import SUPPORTED_EXTENSIONS
     root = os.path.abspath(source)
+    state = stored if isinstance(stored, _PartitionState) else None
     for source_id in [s for s in stored if s.startswith(os.path.join(root, "")) and not os.path.exists(s)]:
-        _delete_entries(knowledge, stored.pop(source_id))
+        to_delete = list(stored.pop(source_id) or [])
+        if state is not None:
+            seen = {e.id for e in to_delete}
+            to_delete.extend(e for e in state.stale_entries(source_id) if e.id not in seen)
+        kept = _delete_kept(knowledge, to_delete)
+        if state is not None:
+            state.set_record(source_id, entries=kept, stale_ids=[])
     ignored = IgnoreMatcher.from_directory(root).should_ignore
     paths, left_out = [], []
     for folder, _, names in os.walk(root):
@@ -814,11 +821,17 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
 def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> None:
     from .cloud import is_cloud_source
     from .knowledge import EmptySourceError
+    from .models import SearchResultItem
     is_file, is_cloud = os.path.exists(source), is_cloud_source(source)
     source_id = _source_id(source)
     entries = stored.get(source_id, [])
     if entries is None:
         return
+    state = stored if isinstance(stored, _PartitionState) else None
+    if state is not None:
+        pending_stale = state.stale_entries(source_id)
+        if pending_stale:
+            state.set_record(source_id, stale_ids=[e.id for e in _delete_kept(knowledge, pending_stale)])
     # Settings that shape the stored chunks count too, so changing one indexes again.
     config = getattr(knowledge, "config", None) or {}
     embedder = config.get("embedder") or {}
@@ -846,14 +859,19 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
         entry_hash = e.metadata.get("source_hash")
         incomplete = entry_hash is None or (not is_cloud and entry_hash == source_hash)
         (first if merges or incomplete else later).append(e)
-    if not _delete_entries(knowledge, first):
+    kept_first = _delete_kept(knowledge, first)
+    if state is not None and first:
+        state.set_record(source_id, entries=kept_first + later)
+    if kept_first:
         raise RuntimeError(f"Could not remove outdated entries of {source_id}; trying again on the next start")
     entries = later
     metadata = {"knowledge_source": source_id, "source_hash": source_hash}
     try:
         result = (knowledge.add if is_file or is_cloud else knowledge.store)(source, metadata=metadata, **scope)
     except EmptySourceError:
-        _delete_entries(knowledge, entries)  # the file no longer has any text to read
+        kept = _delete_kept(knowledge, entries)  # the file no longer has any text to read
+        if state is not None:
+            state.set_record(source_id, entries=kept)
         raise
     except (Exception, KeyboardInterrupt, SystemExit, GeneratorExit):
         raise
@@ -862,18 +880,277 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
         raise RuntimeError(f"Knowledge indexing backend crashed on {source}") from e
     failed = result.get("failed_chunks") if isinstance(result, dict) else not getattr(result, "success", True)
     failed = failed or getattr(store, "unembedded", 0) != unembedded
+    new_ids = _result_ids(result) if state is not None else []
     if result and not failed:
-        _delete_entries(knowledge, entries)
-    elif entries:
-        logger.warning("Could not update %s in the knowledge store; keeping its old entries", source_id)
+        to_delete = [e for e in entries if e.id not in set(new_ids)] if new_ids else entries
+        kept_later = _delete_kept(knowledge, to_delete)
+        if state is not None:
+            if new_ids:
+                meta = {"knowledge_source": source_id, "source_hash": source_hash, "chunks": len(new_ids)}
+                new_entries = [SearchResultItem(id=i, metadata=dict(meta)) for i in new_ids]
+                stale = [i for i in state.stale_ids(source_id) + [e.id for e in kept_later] if i not in set(new_ids)]
+                state.set_record(source_id, entries=new_entries, stale_ids=stale)
+            else:
+                state.warn_untracked(source_id, kept_later)
+    else:
+        if state is not None and new_ids:
+            existing = {e.id for e in entries}
+            meta = {"knowledge_source": source_id, "source_hash": None, "chunks": metadata.get("chunks", 1)}
+            partial = [SearchResultItem(id=i, metadata=dict(meta)) for i in new_ids if i not in existing]
+            if partial:
+                state.set_record(source_id, entries=list(entries) + partial)
+        if entries:
+            logger.warning("Could not update %s in the knowledge store; keeping its old entries", source_id)
+
+
+def _result_ids(result: Any) -> List[str]:
+    """Extract newly added entry IDs from a ``Knowledge.add`` or ``Knowledge.store`` result."""
+    from .models import AddResult
+    ids: List[str] = []
+
+    def collect(item: Any) -> None:
+        if isinstance(item, str) and item:
+            ids.append(item)
+        elif isinstance(item, AddResult) and item.success:
+            raw = (item.metadata or {}).get("raw_result")
+            raw = raw.get("results") if isinstance(raw, dict) else raw
+            if isinstance(raw, list) and raw:
+                collect(raw)
+            elif item.id:
+                ids.append(str(item.id))
+        elif isinstance(item, dict):
+            if isinstance(item.get("results"), list):
+                collect(item["results"])
+            elif item.get("id") is not None and item.get("event", "ADD") == "ADD":
+                ids.append(str(item["id"]))
+        elif isinstance(item, (list, tuple)):
+            for entry in item:
+                collect(entry)
+        elif isinstance(getattr(item, "results", None), (list, tuple)):
+            collect(item.results)
+        elif getattr(item, "id", None) is not None:
+            ids.append(str(item.id))
+
+    if result:
+        collect(result)
+    return list(dict.fromkeys(ids))
+
+
+def _delete_kept(knowledge: Any, entries: Optional[list]) -> list:
+    """Delete ``entries`` and return those the store kept."""
+    if not entries:
+        return []
+    store = getattr(knowledge, "memory", None)
+    if store is None or not callable(getattr(store, "delete", None)):
+        kept = list(entries)
+        logger.warning("Could not delete outdated knowledge entries %s", [e.id for e in kept])
+        return kept
+    kept = []
+    exists = getattr(type(store), "exists", None)
+    for entry in entries:
+        try:
+            if store.delete(entry.id) is False:
+                still_there = exists(store, entry.id) if exists else (
+                    store.get(entry.id) is not None if hasattr(store, "get") else True
+                )
+                if still_there:
+                    kept.append(entry)
+        except Exception as e:
+            try:
+                if exists and not exists(store, entry.id):
+                    continue
+            except Exception as check_err:
+                logger.debug("Could not verify deletion of %s: %s", entry.id, check_err)
+            kept.append(entry)
+            logger.debug("Failed to delete knowledge entry %s: %s", entry.id, e)
+    if kept:
+        logger.warning("Could not delete outdated knowledge entries %s", [e.id for e in kept])
+    return kept
 
 
 def _delete_entries(knowledge: Any, entries: Optional[list]) -> bool:
     """Delete ``entries``; False when the store kept any of them."""
-    failed = [entry.id for entry in entries or [] if knowledge.memory.delete(entry.id) is False]
-    if failed:
-        logger.warning("Could not delete outdated knowledge entries %s", failed)
-    return not failed
+    return not _delete_kept(knowledge, entries)
+
+
+def _partition_state_dir() -> str:
+    from ..paths import get_state_dir
+    return os.path.join(str(get_state_dir()), "knowledge")
+
+
+def _partition_store_identity(knowledge: Any) -> Any:
+    """Store identity with relative local paths resolved so cwd changes cannot collide."""
+    identity = _store_identity(knowledge)
+    if isinstance(identity, dict) and isinstance(identity.get("config"), dict):
+        cfg = dict(identity["config"])
+        for key in ("path", "db_path"):
+            val = cfg.get(key)
+            if isinstance(val, str) and val and "://" not in val and not os.path.isabs(val):
+                cfg[key] = os.path.abspath(val)
+        identity = {**identity, "config": cfg}
+    return identity
+
+
+def clear_partition_state(knowledge: Any, scope: Optional[Dict[str, Any]] = None) -> None:
+    """Drop persisted local partition state for ``knowledge`` (optionally filtered by ``scope``)."""
+    state_dir = _partition_state_dir()
+    if not os.path.isdir(state_dir):
+        return
+    store_digest = _digest(_partition_store_identity(knowledge))
+    for state_file in glob(os.path.join(state_dir, f".partition_state-{escape(store_digest)}-*.json")):
+        if scope is not None:
+            try:
+                with open(state_file, "r", encoding="utf-8") as f:
+                    file_scope = (json.load(f) or {}).get("scope")
+                if not isinstance(file_scope, dict) or any(
+                    v is not None and file_scope.get(k) != v for k, v in scope.items()
+                ):
+                    continue
+            except (OSError, ValueError) as e:
+                logger.debug("Could not inspect partition state %s: %s", state_file, e)
+                continue
+        try:
+            os.remove(state_file)
+        except OSError as e:
+            logger.debug("Could not remove partition state %s: %s", state_file, e)
+
+
+class _EmptyPartitionState(Exception):
+    """Internal control-flow signal: merged partition state is empty and was removed."""
+
+
+class _PartitionState(dict):
+    """Local record of entries in a named partition whose store cannot list."""
+
+    def __init__(self, state_file: str, scope: Dict[str, Any], partition_name: str):
+        super().__init__()
+        self._state_file, self._scope, self._partition_name = state_file, scope, partition_name
+        self._records: Dict[str, Dict[str, Any]] = {}
+        self._touched: Set[str] = set()
+        self._warned_untracked = False
+
+    @classmethod
+    def load(cls, knowledge: Any, partition: Dict[str, Any]) -> "_PartitionState":
+        from .models import SearchResultItem
+        scope = {key: value or None for key, value in partition.items()}
+        state_file = os.path.join(
+            _partition_state_dir(),
+            f".partition_state-{_digest(_partition_store_identity(knowledge))}-{_digest(scope)}.json",
+        )
+        state = cls(state_file, scope, str(partition.get("agent_id", "")))
+        if not os.path.exists(state_file):
+            return state
+        try:
+            with open(state_file, "r", encoding="utf-8") as f:
+                sources = (json.load(f) or {}).get("sources")
+            if not isinstance(sources, dict):
+                raise ValueError("not a partition state record")
+            for source_id, record in sources.items():
+                if not isinstance(record, dict):
+                    continue
+                valid = [
+                    {"id": str(e["id"]), "source_hash": e.get("source_hash"), "chunks": e.get("chunks", 1)}
+                    for e in (record.get("entries") or ())
+                    if isinstance(e, dict) and e.get("id")
+                ]
+                stale = [str(i) for i in (record.get("stale_ids") or ()) if i]
+                if valid or stale:
+                    state._records[source_id] = {"entries": valid, "stale_ids": stale}
+                    state[source_id] = [
+                        SearchResultItem(
+                            id=e["id"],
+                            metadata={"knowledge_source": source_id, "source_hash": e["source_hash"], "chunks": e["chunks"]},
+                        )
+                        for e in valid
+                    ]
+        except (OSError, ValueError) as e:
+            logger.warning("Partition state %s unreadable (%s); starting fresh", state_file, e)
+            state._records.clear()
+            state.clear()
+        return state
+
+    def stale_ids(self, source_id: str) -> List[str]:
+        return list((self._records.get(source_id) or {}).get("stale_ids") or ())
+
+    def stale_entries(self, source_id: str) -> list:
+        from .models import SearchResultItem
+        return [SearchResultItem(id=i, metadata={}) for i in self.stale_ids(source_id)]
+
+    def set_record(self, source_id: str, *, entries: Optional[list] = None, stale_ids: Optional[List[str]] = None) -> None:
+        current = self._records.get(source_id) or {"entries": [], "stale_ids": []}
+        new_entries = current["entries"] if entries is None else [
+            {
+                "id": str(e.id),
+                "source_hash": (getattr(e, "metadata", None) or {}).get("source_hash"),
+                "chunks": (getattr(e, "metadata", None) or {}).get("chunks", 1),
+            }
+            for e in entries if getattr(e, "id", None)
+        ]
+        new_stale = current["stale_ids"] if stale_ids is None else list(dict.fromkeys(i for i in stale_ids if i))
+        if new_entries or new_stale:
+            self._records[source_id] = {"entries": new_entries, "stale_ids": new_stale}
+        else:
+            self._records.pop(source_id, None)
+        self._touched.add(source_id)
+        self.save()
+
+    def warn_untracked(self, source_id: str, kept_later: list) -> None:
+        if not self._warned_untracked:
+            self._warned_untracked = True
+            logger.warning(
+                "Knowledge partition %r keeps the copies of earlier starts, also outdated ones, "
+                "because its store cannot list them and returned no entry ids. "
+                "Delete them there after a source changed.",
+                self._partition_name,
+            )
+        self.set_record(source_id, entries=kept_later)
+
+    def save(self) -> None:
+        if not self._touched:
+            return
+        from ..utils.atomic_io import update_json
+
+        touched = set(self._touched)
+        snapshot = {s: self._records[s] for s in touched if s in self._records}
+
+        def _validate(data: Any) -> None:
+            if not isinstance(data, dict) or (
+                "sources" in data and not isinstance(data["sources"], dict)
+            ):
+                raise ValueError("not a partition state record")
+
+        def _mutate(data: Dict[str, Any]) -> None:
+            sources = data.get("sources")
+            merged = dict(sources) if isinstance(sources, dict) else {}
+            for source_id in touched:
+                if source_id in snapshot:
+                    merged[source_id] = snapshot[source_id]
+                else:
+                    merged.pop(source_id, None)
+            if not merged:
+                try:
+                    os.remove(self._state_file)
+                except FileNotFoundError:
+                    pass
+                raise _EmptyPartitionState
+            data.clear()
+            data["scope"] = self._scope
+            data["sources"] = merged
+
+        try:
+            try:
+                update_json(
+                    self._state_file,
+                    _mutate,
+                    default=lambda: {"scope": self._scope, "sources": {}},
+                    validate=_validate,
+                    indent=2,
+                )
+            except _EmptyPartitionState:
+                pass
+            self._touched.clear()
+        except (OSError, IOError) as e:
+            logger.warning("Failed to save partition state %s: %s", self._state_file, e)
 
 
 class _Listing:
@@ -884,6 +1161,7 @@ class _Listing:
     """
 
     supported = True
+    error: Optional[Exception] = None
 
     def __init__(self, knowledge: Any):
         self._knowledge, self.memory = knowledge, self
@@ -892,29 +1170,50 @@ class _Listing:
         import sqlite3
         store = self._knowledge.memory  # An error on opening the store says nothing about its listing
         try:
-            return store.get_all(**kwargs)
+            result = store.get_all(**kwargs)
         except (OSError, sqlite3.OperationalError):
             raise
         except Exception as e:
             self.supported = False
-            if not isinstance(e, (AttributeError, TypeError, NotImplementedError)):
-                logger.warning("The knowledge store cannot list its entries, so each start indexes again: %s", e)
+            self.error = e
             raise NotImplementedError(str(e)) from e
+        if result is None:
+            self.supported = False
+            raise NotImplementedError("get_all() returned None")
+        return result
 
 
 def partition_entries(knowledge: Any, partition: Dict[str, Any], agent_id: str) -> Optional[Dict[str, Optional[list]]]:
     """``stored_entries`` of an agent's own ``partition``.
 
-    In a store that cannot list, the copies of earlier starts are neither skipped
-    nor replaced. ``partition`` then moves to ``agent_id``, which is new for every
-    ``Agent``, so that a search does not return them all. A partition that the user
-    named is ``agent_id`` already and keeps them, which the log says.
+    In a store that cannot list, an unnamed partition moves to ``agent_id`` (new
+    for every ``Agent``), while a named partition tracks its stored entry IDs
+    locally in ``_PartitionState`` so unchanged sources are skipped and outdated
+    copies are deleted.
     """
     listing = _Listing(knowledge)
     stored = stored_entries(listing, partition)
     if not listing.supported:
+        unexpected = listing.error is not None and not isinstance(
+            listing.error, (AttributeError, TypeError, NotImplementedError)
+        )
         if partition["agent_id"] == agent_id:  # Named by the user, maybe shared: it cannot move
-            logger.warning("Knowledge partition %r keeps the copies of earlier starts, also outdated ones, "
-                           "because its store cannot list them. Delete them there after a source changed.", agent_id)
+            if not callable(getattr(getattr(knowledge, "memory", None), "delete", None)):
+                logger.warning(
+                    "Knowledge partition %r keeps the copies of earlier starts, also outdated ones, "
+                    "because its store cannot list or delete them. Delete them there after a source changed.",
+                    agent_id,
+                )
+            elif unexpected:
+                logger.warning(
+                    "The knowledge store cannot list its entries; tracking partition %r locally: %s",
+                    agent_id, listing.error,
+                )
+            return _PartitionState.load(knowledge, partition)
+        if unexpected:
+            logger.warning(
+                "The knowledge store cannot list its entries, so each start indexes again: %s",
+                listing.error,
+            )
         partition["agent_id"] = agent_id
     return stored
