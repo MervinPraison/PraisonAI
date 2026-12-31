@@ -74,7 +74,7 @@ class TestReasoningEffortReachesTheProvider:
         assert "reasoning_effort" not in req
         assert "thinking" not in req
 
-    def test_extended_thinking_budget_goes_through_extra_body(self):
+    def test_extended_thinking_budget_goes_through_extra_body(self, monkeypatch):
         """A ``thinking`` budget is not a native OpenAI SDK keyword.
 
         resolve_reasoning_params emits ``{"thinking": ...}`` for an
@@ -83,6 +83,8 @@ class TestReasoningEffortReachesTheProvider:
         with TypeError, so the budget must ride inside ``extra_body`` while
         ``reasoning_effort`` stays top-level.
         """
+        # A bare Claude name takes this path only on an OpenAI-compatible gateway.
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
         req = _request_for("claude-3-7-sonnet", reasoning_effort="high")
         assert "thinking" not in req, (
             "thinking must not be a top-level kwarg; the OpenAI SDK rejects it"

@@ -3279,6 +3279,13 @@ class ChatMixin:
 
     def _classify_custom_llm_fallback(self, error, failed_model, fallback_index):
         """Return ``(next_model, category)`` if ``error`` warrants a model fallback."""
+        next_model, category = self._next_model_for(error, failed_model, fallback_index)
+        if next_model is not None:
+            logger.info(f"[{self.name}] {failed_model} unavailable — falling back to {next_model}")
+        return next_model, category
+
+    def _next_model_for(self, error, failed_model, fallback_index):
+        """``(next_model, category)`` for ``error``, or ``(None, None)``. Asks only, switches nothing."""
         next_model = self._get_next_fallback_model(fallback_index)
         if next_model is None:
             return None, None
@@ -3288,8 +3295,17 @@ class ChatMixin:
         classification = classify_llm_error(error, provider=provider, model=model_name)
         if not classification.should_fallback_model:
             return None, None
-        logger.info(f"[{self.name}] {model_name} unavailable — falling back to {next_model}")
         return next_model, classification.error_category
+
+    def _next_model_binding(self, llm, model, fallback_index, can_restart):
+        """Let ``llm`` skip its long retry waits while another model can take the request over.
+
+        ``can_restart()`` is false once a tool has run or text was shown. From then on
+        the Agent does not switch models, and the ordinary retries are all there is.
+        """
+        from ..llm.llm import _bind_next_model
+        return _bind_next_model(
+            llm, lambda error: can_restart() and self._next_model_for(error, model, fallback_index)[0] is not None)
 
     @staticmethod
     def _track_tool_runs(llm_kwargs):
@@ -3627,7 +3643,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 request_limiter = (
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=False) else None
                 )
-                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token), \
+                with self._next_model_binding(llm, current, index, lambda: not tools_ran), \
+                        self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token), \
                         adopt(llm, llm) if internal else contextlib.nullcontext():
                     if request_limiter is None:
                         _acquire_slot(limiter, cancel_token)
@@ -3668,7 +3685,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 request_limiter = (
                     limiter if limiter is not None and _uses_builtin_llm_request_limits(llm, asynchronous=True) else None
                 )
-                with self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token), \
+                with self._next_model_binding(llm, current, index, lambda: not tools_ran), \
+                        self._llm_usage_sink(llm, tally), _bind_agent_request_limiter(llm, request_limiter, cancel_token), \
                         adopt(llm, llm) if internal else contextlib.nullcontext():
                     if request_limiter is None:
                         await _aacquire_slot(limiter, cancel_token)
@@ -8333,6 +8351,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     tool_turns = []
                     if durable_context is None and isinstance(self.llm_instance, LLM):
                         stream_llm_kwargs["_tool_turns"] = tool_turns
+                    if isinstance(self.llm_instance, LLM):
+                        stream_llm_kwargs["output_continuation"] = getattr(
+                            getattr(self, "execution", None), "output_continuation", True)
 
                     # Every model call this stream makes (the streamed one and
                     # any tool follow-ups) is recorded on the agent (F-08).
@@ -8342,7 +8363,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     @contextlib.contextmanager
                     def _bind_step():
-                        with _bind_turn(), _bind_agent_request_limiter(self.llm_instance, _limiter, _stream_cancel_token):
+                        with _bind_turn(), _bind_agent_request_limiter(
+                                self.llm_instance, _limiter, _stream_cancel_token), self._next_model_binding(
+                                self.llm_instance, self.llm, 0, lambda: not (_tools_ran or _yielded_text)):
                             yield
 
                     _start_custom = partial(self.llm_instance.get_response_stream, **stream_llm_kwargs)
@@ -8536,6 +8559,58 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _model_middleware is not None:
                         request_args = _normalize_chat_params(_model_middleware.prepare(completion_args))
                         _check_chat_cancelled(_stream_cancel_token)  # a hook may cancel the turn
+
+                    from .run_outcome import classify_finish_reason
+                    from ..llm._continuation import OutputContinuation, continue_cut_stream, is_structured
+                    _continuation = OutputContinuation(
+                        False if kwargs.get('output_json') or kwargs.get('output_pydantic')
+                        or is_structured(completion_args.get('response_format'))
+                        else getattr(getattr(self, "execution", None), "output_continuation", True))
+
+                    def _close_quietly(stream):
+                        try:
+                            getattr(stream, "close", lambda: None)()
+                        except Exception:
+                            logger.debug("Failed to close native provider stream", exc_info=True)
+
+                    def _new_part():
+                        nonlocal _finish, _last
+                        _finish = _last = None  # each part reports its own end
+
+                    def _continue_with(sent_args, record_usage):
+                        """Return the function that asks for the rest of a cut answer."""
+                        def send(stream_messages):
+                            if record_usage() is False:  # billed on its own; False: over budget
+                                return None
+                            _check_chat_cancelled(_stream_cancel_token)
+                            more_messages, blocked = self._before_llm_gate(
+                                stream_messages, sent_args.get('temperature'))
+                            if blocked is not None:
+                                return None
+                            more_args = dict(sent_args, messages=more_messages)
+                            if _model_middleware is not None:
+                                more_args = _model_middleware.prepare(more_args)
+                            _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
+                            client = self._openai_client.sync_client
+                            try:
+                                more = _send_natively(
+                                    client, client.chat.completions.create, _stream_cancel_token,
+                                    _normalize_chat_params(more_args))
+                            except Exception as error:  # noqa: BLE001
+                                _check_chat_cancelled(_stream_cancel_token)
+                                # What was shown stays, reported as cut at the length limit.
+                                logger.warning("Could not continue the cut answer: %s", error)
+                                return None
+                            _new_part()
+                            return more if _model_middleware is None else _model_middleware.tee(more)
+                        return send
+
+                    def _record_stop(finish_chunk):
+                        """Keep why a final answer ended, as chat() does."""
+                        reason = finish_chunk is not None and classify_finish_reason(
+                            finish_chunk.choices[0].finish_reason)
+                        if reason and getattr(self, "_last_stop_reason", "completed") == "completed":
+                            self._last_stop_reason = reason
                     
                     # Import StreamEvent types for event emission
                     from ..streaming.events import StreamEvent, StreamEventType
@@ -8591,6 +8666,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Only what check_stream_end needs: keeping every chunk of a long
                     # answer costs memory and garbage collections.
                     _finish = _last = None
+                    _part_usage = [0, 0, 0.0]  # tokens and cost of the parts before the last one
+                    _part_budget_error = None
+
+                    def _record_part():
+                        nonlocal _stream_usage, _part_budget_error
+                        if _stream_usage is None:
+                            return
+                        used, _stream_usage = self._extract_llm_usage(_stream_usage), None
+                        for position, amount in enumerate(used):
+                            _part_usage[position] += amount or 0
+                        try:
+                            self._record_model_llm_usage(*used, model=self.llm)
+                        except BudgetExceededError as exc:
+                            _part_budget_error = exc  # raised after the end events
+                            return False
+
+                    provider_stream = continue_cut_stream(
+                        provider_stream, completion_args["messages"], _continuation,
+                        _continue_with(completion_args, _record_part), _close_quietly)
                     for chunk in provider_stream:
                         _last = chunk
                         if getattr(chunk, "usage", None):
@@ -8652,7 +8746,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                     _stream_prompt_tokens = _stream_completion_tokens = 0
                     _stream_cost = None
-                    _stream_budget_error = None
+                    _stream_budget_error = _part_budget_error
                     if _stream_usage is not None:  # one billed call (F-08)
                         _stream_prompt_tokens, _stream_completion_tokens, _stream_cost = (
                             self._extract_llm_usage(_stream_usage)
@@ -8663,6 +8757,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             )
                         except BudgetExceededError as exc:
                             _stream_budget_error = exc
+                    _stream_prompt_tokens += _part_usage[0]
+                    _stream_completion_tokens += _part_usage[1]
+                    if _part_usage[0] or _part_usage[1]:
+                        _stream_cost = (_stream_cost or 0) + _part_usage[2]
                     # Emit LAST_TOKEN and STREAM_END events after streaming loop
                     if last_content_time:
                         self.stream_emitter.emit(StreamEvent(
@@ -8965,6 +9063,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 followup_args.pop('tools', None)
                                 followup_args.pop('tool_choice', None)
                                 followup_args.pop('parallel_tool_calls', None)
+                            _unprepared = followup_args  # a continuation passes the middleware itself
                             if _model_middleware is not None:
                                 followup_args = _model_middleware.prepare(followup_args)
                             followup_args = _normalize_chat_params(followup_args)
@@ -9023,6 +9122,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if _model_middleware is not None:
                                 provider_stream = _model_middleware.tee(provider_stream)
                             _finish = _last = _refusal = None
+                            _followup_part_budget_error = None
+
+                            def _record_followup_part():
+                                nonlocal _followup_usage, _followup_part_budget_error
+                                if _followup_usage is None:
+                                    return
+                                used, _followup_usage = self._extract_llm_usage(_followup_usage), None
+                                try:
+                                    self._record_model_llm_usage(*used, model=self.llm)
+                                except BudgetExceededError as exc:
+                                    _followup_part_budget_error = exc  # raised after the end events
+                                    return False
+
+                            provider_stream = continue_cut_stream(
+                                provider_stream, _unprepared["messages"], _continuation,
+                                _continue_with(_unprepared, _record_followup_part), _close_quietly)
                             for followup_chunk in provider_stream:
                                 _last = followup_chunk
                                 if getattr(followup_chunk, "usage", None):
@@ -9082,7 +9197,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 ))
                             _followup_prompt_tokens = _followup_completion_tokens = 0
                             _followup_cost = None
-                            _followup_budget_error = None
+                            _followup_budget_error = _followup_part_budget_error
                             if _followup_usage is not None:  # the follow-up is billed too (F-08)
                                 _followup_prompt_tokens, _followup_completion_tokens, _followup_cost = (
                                     self._extract_llm_usage(_followup_usage)
@@ -9140,6 +9255,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if followup_text:
                                 if _calls_skipped or _tool_round >= _max_tool_rounds:
                                     self._last_stop_reason = "max_steps"
+                                _record_stop(_finish)
                                 _record_own(
                                     {"role": "assistant", "content": followup_text}
                                 )
@@ -9161,6 +9277,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     "no answer".format(len(tool_calls_data)))
                             break
                     else:
+                        _record_stop(_finish)
                         # Add complete response to chat history (text-only response)
                         if response_text:
                             _record_own({"role": "assistant", "content": response_text})

@@ -269,6 +269,33 @@ def resolve_provider(model_name: str) -> Optional[str]:
     return None
 
 
+# Bare names that OpenAI never serves -> the prefix that selects their own provider.
+_OWN_PROVIDER_PREFIXES = (("claude-", "anthropic/"), ("gemini-", "gemini/"))
+
+
+def own_provider_model_name(model):
+    """``claude-...`` -> ``anthropic/claude-...``, ``gemini-...`` -> ``gemini/gemini-...``.
+
+    For an agent without ``base_url=``: such a bare name would otherwise be sent
+    to OpenAI. Everything else is returned unchanged, also when
+    ``OPENAI_BASE_URL`` (or ``OPENAI_API_BASE``) names another server, because
+    OpenAI-compatible gateways take bare Claude and Gemini names.
+    """
+    if not isinstance(model, str) or "/" in model or "@" in model:
+        return model
+    lower = model.lower()
+    for start, prefix in _OWN_PROVIDER_PREFIXES:
+        if lower.startswith(start):
+            from .openai_client import _env_base_url, _is_openai_url
+            return prefix + model if _is_openai_url(_env_base_url()) else model
+    return model
+
+
+def names_own_route(settings) -> bool:
+    """True when LLM settings name an endpoint, sign-in or provider of their own."""
+    return any(settings.get(key) for key in ('auth', 'base_url', 'api_base', 'provider', 'custom_llm_provider'))
+
+
 def _resolve_agent_provider(model_name: str) -> Optional[str]:
     """Resolve Agent runtime keys, preserving its explicit prefixes and aliases."""
     if "/" in model_name:

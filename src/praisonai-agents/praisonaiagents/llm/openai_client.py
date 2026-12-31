@@ -1635,10 +1635,7 @@ class OpenAIClient:
             params["store"] = store
 
         if temperature is not None:
-            from .model_capabilities import is_reasoning_model
-            # Reasoning models reject sampling params (#6128).
-            if not is_reasoning_model(model):
-                params["temperature"] = temperature
+            params["temperature"] = temperature
 
         max_output_tokens = kwargs.get("max_output_tokens")
         if max_output_tokens is None:
@@ -1657,6 +1654,11 @@ class OpenAIClient:
             reasoning_effort = _normalize_gpt6_reasoning_effort(reasoning_effort, model)
         if reasoning_effort:
             params["reasoning"] = {"effort": reasoning_effort}
+
+        # Reasoning models reject sampling params (#6128), but for Luna with its reasoning off.
+        from .model_capabilities import is_reasoning_model, luna_responses_sampling
+        if is_reasoning_model(model) and "temperature" not in luna_responses_sampling(params):
+            params.pop("temperature", None)
 
         # Chat Completions takes ``response_format``; the Responses API takes it
         # as ``text: {"format": ...}`` with the json_schema fields one level up.

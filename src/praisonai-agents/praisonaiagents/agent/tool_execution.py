@@ -348,7 +348,12 @@ class _FinalToolError(dict):
 
 def _raised_error(exc):
     """The error dict for a tool body that raised ``exc``, named by its type if it has no message."""
-    error = {"error": str(exc) or type(exc).__name__, "_praison_retryable": _raised_retry_verdict(exc)}
+    message = str(exc)
+    if not message.strip():
+        message = type(exc).__name__
+    elif isinstance(exc, KeyError):  # str() is only the quoted key
+        message = f"KeyError: {message}"
+    error = {"error": message, "_praison_retryable": _raised_retry_verdict(exc)}
     if _stopped_inside(exc):
         error["interrupted"] = True
     if getattr(exc, "policy_denied", False) is True:  # final, although its text says "network"
@@ -1692,9 +1697,8 @@ class ToolExecutionMixin:
             return arguments
         from ..tools.base import BaseTool
         func = self._find_declared_tool(function_name, tools)
-        if func is None and tools is None and getattr(self, "_allow_global_tools", False):
-            from ..tools.registry import get_registry
-            func = get_registry().get(function_name)
+        if func is None and tools is None:
+            func = self._find_global_tool(function_name)
         if func is None and tools is None:  # dispatch finds it by a similar name, or in a named MCP server
             name, func = self._self_repair_tool_match(function_name) or (function_name, None)
             if name != function_name and self._find_mcp_tool(name) is not None:
@@ -2101,9 +2105,14 @@ class ToolExecutionMixin:
             return result if note == result.note else dataclasses.replace(result, note=note)
         try:
             result_str = str(result)
-            
+            error = result.get("error") if isinstance(result, dict) else None
+
             # Get configured limit
             limit = getattr(self, 'tool_output_limit', DEFAULT_TOOL_OUTPUT_LIMIT)
+            # A long error with only a few flags beside it: cut the text of the
+            # error, not the printed dict around it. Other fields keep their own limits.
+            if isinstance(error, str) and len(error) > limit and len(result_str) - len(error) < 500:
+                result_str = error
             
             # Initialize artifact reference before limit check so downstream
             # `if artifact_ref:` guards remain valid on short-result paths.
@@ -2299,15 +2308,7 @@ class ToolExecutionMixin:
         blocked_result = None
         try:
             # A high-priority steering note stops the call and is answered as its result
-            _refusal = None
-            if hasattr(self, '_take_interrupting_note'):
-                try:
-                    steering_msg = self._take_interrupting_note()
-                    if steering_msg:
-                        logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
-                        _refusal = f"Tool execution interrupted by user guidance: {steering_msg}"
-                except Exception as e:
-                    logger.warning(f"Steering check failed, continuing with tool execution: {e}")
+            _refusal = self._steering_refusal(function_name) if hasattr(self, '_steering_refusal') else None
             if _refusal is not None:
                 _emit_end(_refusal)
                 return _refusal
@@ -2862,15 +2863,17 @@ class ToolExecutionMixin:
                         result = {"value": result, "_additional_context": _annotation}
 
             return result
-        except Exception as e:
+        except BaseException as e:
             # Emit tool call end with error for exceptions that escape the retry loop
             _duration_ms = (_time.time() - _tool_start_time) * 1000
-            _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e))
+            _trace_emitter.tool_call_end(self.name, function_name, None, _duration_ms, str(e) or type(e).__name__)
             if not _stream_closed and _stream_emitter is not None and _stream_emitter.has_callbacks:
                 _stream_emitter.emit(self._tool_stream_event(
                     StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id,
                     duration_ms=_duration_ms, error="Tool execution failed",
                 ))
+            if not isinstance(e, Exception):  # an interrupt, not a failed tool
+                raise
             
             # Wrap the exception if it's not already a ToolExecutionError
             if not isinstance(e, ToolExecutionError):
@@ -4937,6 +4940,18 @@ class ToolExecutionMixin:
             logger.warning(f"Tool '{function_name}' circuit breaker open: {e}")
             return self._circuit_breaker_open_result(function_name)
 
+    def _find_global_tool(self, function_name):
+        """The tool of this name in the process-global registry, or ``None``.
+
+        Only with ToolConfig(allow_global_tools=True): by default an agent is scoped
+        strictly to its declared ``tools=[...]`` and cannot execute an @tool-decorated
+        callable it was never given. Shared by the sync and the async dispatch.
+        """
+        if not getattr(self, "_allow_global_tools", False):
+            return None
+        from ..tools.registry import get_registry
+        return get_registry().get(function_name)
+
     def _find_declared_tool(self, function_name, tools=None):
         """Return the tool OBJECT named ``function_name``, or ``None``.
 
@@ -4960,6 +4975,17 @@ class ToolExecutionMixin:
             if getattr(tool_obj, "__name__", None) == function_name:
                 return tool_obj
         return None
+
+    def _find_run_tool(self, function_name, tools=None):
+        """The tool object whose own checks apply to a call of this name.
+
+        The declared tool; without one, the global tool that dispatch would run
+        instead (never with the caller's own tool list, nor before an MCP tool).
+        """
+        tool = self._find_declared_tool(function_name, tools)
+        if tool is None and tools is None and self._find_mcp_tool(function_name) is None:
+            tool = self._find_global_tool(function_name)
+        return tool
 
     def _check_per_tool_input_guardrails(self, function_name, arguments, tools=None):
         """Run the guardrails declared on THIS tool against its arguments.
@@ -4987,7 +5013,7 @@ class ToolExecutionMixin:
         with the possibly-rewritten arguments when allowed. Zero overhead for
         tools that declared no guardrail: one attribute read, then out.
         """
-        tool_obj = self._find_declared_tool(function_name, tools)
+        tool_obj = self._find_run_tool(function_name, tools)
         if tool_obj is None:
             return None, arguments
         from ..guardrails.tool_guardrails import get_tool_guardrail_chain, INPUT
@@ -5036,7 +5062,7 @@ class ToolExecutionMixin:
         Returns the (possibly substituted) result, or an error dict tagged
         ``guardrail_denied`` when blocked. Never raises.
         """
-        tool_obj = self._find_declared_tool(function_name, tools)
+        tool_obj = self._find_run_tool(function_name, tools)
         if tool_obj is None:
             return result
         from ..guardrails.tool_guardrails import get_tool_guardrail_chain, OUTPUT
@@ -5074,7 +5100,7 @@ class ToolExecutionMixin:
         """
         from ..tools.schema import _tool_availability
         asked = _named_actions(arguments)
-        available, reason = _tool_availability(self._find_declared_tool(function_name, tools))
+        available, reason = _tool_availability(self._find_run_tool(function_name, tools))
         # Without a list of its own a call goes to an MCP tool of that name first.
         if not available and (tools is not None or self._find_mcp_tool(function_name) is None):
             error = f"Tool '{function_name}' is not available" + (f": {reason}" if reason else "")
@@ -5202,7 +5228,7 @@ class ToolExecutionMixin:
         # so an agent with no agent-wide result guardrail must still run them -
         # bailing out on the agent-wide list alone would make
         # ``@tool(output_guardrails=...)`` silently dead for the common case.
-        if not guardrails and self._find_declared_tool(function_name, tools) is None:
+        if not guardrails and self._find_run_tool(function_name, tools) is None:
             return result
         # Only skip results the framework itself already gated/denied — those
         # carry an explicit control marker and were never real tool output. An
@@ -5341,17 +5367,8 @@ class ToolExecutionMixin:
                 func = tool
                 break
         
-        if func is None and getattr(self, '_allow_global_tools', False):
-            # Check the process-global tool registry for plugins. Gated behind
-            # ToolConfig(allow_global_tools=True) so an agent is scoped strictly
-            # to its declared tools=[...] by default (safe by default) and cannot
-            # execute an @tool-decorated callable it was never given.
-            try:
-                from ..tools.registry import get_registry
-                registry = get_registry()
-                func = registry.get(function_name)
-            except ImportError:
-                pass
+        if func is None:
+            func = self._find_global_tool(function_name)
         
         if func is None:
             # Tool not found in declared tools or registry — do not fall back to

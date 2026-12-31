@@ -539,6 +539,32 @@ def is_gpt6_luna_model(model_name: str) -> bool:
     return model == "gpt-6-luna" or model.startswith("gpt-6-luna-")
 
 
+@lru_cache(maxsize=None)
+def _warn_luna_sampling(model_name: str) -> None:
+    """Say once per model that a chosen reasoning effort leaves the sampling options out."""
+    logger.warning(
+        "%s takes temperature and top_p only with reasoning effort 'none'; "
+        "they are left out because another effort is set.", model_name
+    )
+
+
+def luna_responses_sampling(params: dict) -> tuple:
+    """Sampling options that a Responses request for GPT-6 Luna keeps.
+
+    Luna takes them only with its reasoning off. A chosen temperature or top_p
+    turns it off in ``params``, as on Chat Completions, unless an effort is set.
+    """
+    names = ("temperature", "top_p")
+    model = params.get("model") or ""
+    if not is_gpt6_luna_model(model) or all(params.get(name) in (None, 1.0) for name in names):
+        return ()
+    reasoning = params.setdefault("reasoning", {"effort": "none"})
+    if isinstance(reasoning, dict) and reasoning.get("effort") == "none":
+        return names
+    _warn_luna_sampling(model)
+    return ()
+
+
 def is_gpt6_model(model_name: str) -> bool:
     """Check if a model belongs to the GPT-6 family (with or without provider prefix).
 

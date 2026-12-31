@@ -1280,6 +1280,10 @@ Write the complete compiled report:"""
         Args:
             new_model: The new model name to switch to (e.g., "gpt-4o", "claude-3-sonnet")
         """
+        own_route = getattr(self, "_llm_init_params", None) or {}
+        from ..llm.model_providers import names_own_route, own_provider_model_name
+        if not (self._openai_base_url or names_own_route(own_route)):
+            new_model = own_provider_model_name(new_model)
         # Serialise against an in-flight sync model fallback (which also swaps
         # self.llm / self._unified_dispatcher) so the two can't interleave.
         # A turn with a model of its own keeps it; the switch is for the later ones.
@@ -1949,6 +1953,12 @@ Write the complete compiled report:"""
         # concurrent turns on the same Agent don't corrupt the buffer (#3307).
         self._record_turn_tool(function_name)
 
+        # A high-priority steering note stops the call and is answered as its result (as on the sync path).
+        if hasattr(self, '_steering_refusal'):
+            refusal = self._steering_refusal(function_name)
+            if refusal is not None:
+                return refusal, None
+
         # Enforce BEFORE_TOOL security hooks for every async caller,
         # mirroring the sync execute_tool path in tool_execution.py. Without
         # this the primary async path (_execute_unified_achat_completion) would
@@ -2550,6 +2560,9 @@ Write the complete compiled report:"""
                    (inspect.isclass(tool) and tool.__name__ == function_name):
                     func = tool
                     break
+
+            if func is None and tools_override is None:
+                func = self._find_global_tool(function_name)
 
             # Name self-repair — parity with the sync path. A slightly hallucinated
             # tool name (e.g. 'WebSearch' for 'web_search') is re-matched instead of

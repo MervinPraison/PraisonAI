@@ -204,7 +204,7 @@ class TestConnectorsCli:
 
         with (
             patch.object(mod, "mcp_sync") as p_sync,
-            patch.object(mod, "mcp_tools") as p_tools,
+            patch.object(mod, "_list_indexed_tools") as p_tools,
             patch.object(mod, "mcp_status") as p_status,
         ):
             r1 = runner.invoke(mod.app, ["sync", "linear", "--timeout", "15"])
@@ -213,7 +213,7 @@ class TestConnectorsCli:
 
             r2 = runner.invoke(mod.app, ["tools", "linear", "--json"])
             assert r2.exit_code == 0, r2.output
-            p_tools.assert_called_once_with(server="linear", json_output=True)
+            p_tools.assert_called_once_with("linear", True)
 
             r3 = runner.invoke(mod.app, ["status", "--json"])
             assert r3.exit_code == 0, r3.output
@@ -262,3 +262,17 @@ class TestConnectorsCli:
             out = proc.stdout.lower()
             assert "catalog" in out
             assert "connect" in out  # distinguishes from `praisonai connect`
+
+
+def test_connectors_tools_runs_the_listing(monkeypatch, tmp_path):
+    from praisonai_mcp.cli.commands import connectors, mcp
+    from praisonai_mcp.mcp_server.tool_index import MCPToolIndex
+
+    asked = []
+    monkeypatch.setenv("HOME", str(tmp_path))  # the tool index makes its folder there
+    monkeypatch.setattr(mcp, "_require_code", lambda: None)
+    monkeypatch.setattr(MCPToolIndex, "list_tools", lambda self, name: asked.append(name) or [])
+    result = CliRunner().invoke(connectors.app, ["tools", "example"])
+
+    assert result.exit_code == 0, result.output
+    assert asked == ["example"]

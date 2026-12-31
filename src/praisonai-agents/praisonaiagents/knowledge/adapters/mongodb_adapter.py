@@ -40,6 +40,8 @@ class MongoDBKnowledgeAdapter:
         })
     """
     
+    reranks = False  # search() ignores a configured reranker
+
     # Rows that vector search cannot find because their embedding failed
     unembedded = 0
 

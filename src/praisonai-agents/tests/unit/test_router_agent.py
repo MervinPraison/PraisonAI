@@ -1013,3 +1013,19 @@ def test_custom_usage_uses_known_prices_or_the_configured_model(routed, reported
         assert agent.get_usage_report()["model_usage"][configured] == {
             "calls": 1, "tokens": 1200, "cost": pytest.approx(expected_cost),
         }
+
+
+def test_manual_routing_keeps_the_configured_name_of_a_bare_model(monkeypatch):
+    for variable in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(variable, raising=False)
+    name = "claude-sonnet-4-5"
+    agent = RouterAgent(
+        instructions="Help", rules=False, output="silent",
+        primary_model=name, models=[name], routing_strategy="manual",
+    )
+    agent._llm_instances[name] = SimpleNamespace(
+        model=name, get_response=lambda **kwargs: "answered"
+    )
+
+    assert agent.start("Read the fixture") == "answered"
+    assert list(agent._llm_instances) == [name]

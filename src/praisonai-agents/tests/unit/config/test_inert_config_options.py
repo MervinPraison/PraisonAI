@@ -144,9 +144,9 @@ def test_rerank_override_without_reranker_reports_false():
     assert _rag().retrieve("q", rerank=True).metadata["reranked"] is False
 
 
-def test_rerank_model_leaves_reranking_to_backend():
+def test_rerank_model_without_a_backend_reranks_by_keywords():
     rag = _rag({"rerank": True, "rerank_model": "cohere/rerank-v3"})
-    assert rag.reranker is None
+    assert rag.retrieve("capital of france").metadata["reranked"] is True
 
 
 def test_rerank_model_backend_reranking_reported():

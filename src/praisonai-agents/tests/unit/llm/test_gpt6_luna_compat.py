@@ -139,19 +139,20 @@ class TestResponsesApiSupport:
         llm = LLM(model=model)
         assert llm._supports_responses_api() is True
 
-    def test_build_responses_input_maps_token_limits_and_omits_temperature(self):
+    def test_build_responses_input_maps_token_limits(self):
         client = OpenAIClient.__new__(OpenAIClient)
         msgs = [{"role": "user", "content": "hello"}]
 
         p1 = client._build_responses_input(msgs, "gpt-6-luna", temperature=0.3, max_tokens=256)
         assert p1["max_output_tokens"] == 256
         assert "max_tokens" not in p1
-        assert "temperature" not in p1
+        assert (p1["temperature"], p1["reasoning"]) == (0.3, {"effort": "none"})
 
         p2 = client._build_responses_input(
             msgs, "gpt-6-luna", temperature=1.0, max_completion_tokens=512, max_tokens=256
         )
         assert p2["max_output_tokens"] == 512
+        assert not {"temperature", "reasoning"} & set(p2)
 
         p3 = client._build_responses_input(
             msgs, "gpt-6-luna", temperature=1.0, max_output_tokens=1024, max_completion_tokens=512

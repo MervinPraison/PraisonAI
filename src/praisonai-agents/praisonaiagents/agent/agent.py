@@ -34,7 +34,7 @@ from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from .turn_model import TurnModelMixin
 from ..goal.loop import GoalLoopMixin
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, names_own_route, own_provider_model_name
 
 # Module-level logger for thread safety errors and debugging
 logger = get_logger(__name__)
@@ -1819,7 +1819,10 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
                 self.tools = tools
         # Otherwise, fall back to OpenAI environment/name (cached for performance)
         else:
-            model_name = llm or Agent._get_default_model()
+            # OPENAI_MODEL_NAME and PRAISONAI_MODEL may hold a bare Claude or Gemini name.
+            # With an endpoint given here, the name goes to that server as it is.
+            model_name = llm or (Agent._get_default_model() if base_url or auth
+                                 else own_provider_model_name(Agent._get_default_model()))
             # Pointing at a non-OpenAI endpoint without naming a model leaves the
             # OpenAI default in place, so the endpoint is asked for a model it
             # has never heard of -- Ollama answers 404 "model 'gpt-4o-mini' not
@@ -1886,6 +1889,10 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
 
         # Store fallback models for resilience (defensive copy to avoid external mutations)
         self.fallback_models = list(fallback_models) if fallback_models else []
+        # An endpoint or sign-in of the agent's own serves bare names as they are.
+        own_route = getattr(self, "_llm_init_params", None) or {}
+        if not (base_url or auth or names_own_route(own_route)):
+            self.fallback_models = [own_provider_model_name(m) for m in self.fallback_models]
         
         # tools= / toolsets= -> the tool list (names resolved, toolsets merged).
         self.tools = resolve_agent_tools(
@@ -5876,13 +5883,21 @@ Your Role: {self.role}
                             if hasattr(rag_config_obj, key):
                                 setattr(rag_config_obj, key, value)
                     
-                    # rerank=True without rerank_model has no backend reranker,
-                    # so use the zero-dependency keyword reranker; with
-                    # rerank_model the vector store already reranks.
+                    # A store that runs rerank_model itself (mem0) needs no second
+                    # reranker. Everywhere else use the zero-dependency keyword one.
                     reranker = None
-                    if rag_config_obj.rerank and not getattr(self._retrieval_config, "rerank_model", None):
+                    if rag_config_obj.rerank:
+                        from praisonaiagents.rag.pipeline import store_reranks
                         from praisonaiagents.rag.retriever import SimpleReranker
-                        reranker = SimpleReranker()
+                        rerank_model = getattr(self._retrieval_config, "rerank_model", None)
+                        if not rerank_model or not store_reranks(self.knowledge):
+                            reranker = SimpleReranker()
+                            if rerank_model:
+                                logger.warning(
+                                    "rerank_model=%r is not used: the knowledge store does not run it. "
+                                    "Results are reranked by keywords instead.",
+                                    rerank_model,
+                                )
 
                     self._rag_instance = RAG(
                         knowledge=self.knowledge,

@@ -30,6 +30,19 @@ def _model_options(options: Dict[str, Any]) -> Dict[str, Any]:
     return {k: options[k] for k in _MODEL_OPTIONS if options.get(k) is not None}
 
 
+def store_reranks(knowledge: Any) -> bool:
+    """Whether the knowledge store uses the reranker model in its configuration.
+
+    mem0 does. The built-in Chroma, SQLite and MongoDB adapters ignore it and say
+    so with ``reranks = False``; a store without that attribute is trusted.
+    """
+    config = getattr(knowledge, "config", None)
+    backend = config.get("reranker") if isinstance(config, dict) else None
+    if not isinstance(backend, dict) or not backend.get("provider"):
+        return False
+    return getattr(getattr(knowledge, "memory", None), "reranks", True) is not False
+
+
 class DefaultCitationFormatter:
     """
     Default implementation of CitationFormatterProtocol.
@@ -255,10 +268,9 @@ class RAG:
         knowledge (e.g. mem0 with rerank_model), which has its own default."""
         if self.reranker and (self.config.rerank if rerank is None else rerank):
             return True
-        cfg = getattr(self.knowledge, "config", None)
-        backend = cfg.get("reranker") if isinstance(cfg, dict) else None
-        if not isinstance(backend, dict) or not backend.get("provider"):
+        if not store_reranks(self.knowledge):
             return False
+        backend = self.knowledge.config["reranker"]
         return bool(backend.get("default_rerank") if rerank is None else rerank)
 
     def _rerank(

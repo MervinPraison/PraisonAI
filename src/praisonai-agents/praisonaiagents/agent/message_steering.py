@@ -346,21 +346,41 @@ class SteeringMixin:
         context: Dict[str, Any] = {}
         steering.process_steering(context)
         notes = context.get("steering_messages") or []
-        if not notes or self._interrupts(notes[-1]):
-            return self._format_steering_note(notes[-1]["content"], notes[-1]["priority"]) if notes else None
+        if not notes:
+            return None
+        if self._interrupts(notes[-1]):
+            interrupt = self._priority_value(notes[-1]) >= SteeringPriority.INTERRUPT.value
+            return self._format_steering_note(notes[-1]["content"], "INTERRUPT" if interrupt else "URGENT")
         # A parallel call took the interrupt first: this is the note behind it.
         for note in notes:
-            steering.queue_message(note["content"], SteeringPriority[note["priority"]].value)
+            steering.queue_message(note["content"], self._priority_value(note))
         return None
 
+    def _steering_refusal(self, function_name: str) -> Optional[str]:
+        """The answer to a tool call that an urgent note holds back, or None to run the tool."""
+        try:
+            note = self._take_interrupting_note()
+        except Exception as e:  # noqa: BLE001 - a broken steering object never stops a tool
+            logger.warning(f"Steering check failed, continuing with tool execution: {e}")
+            return None
+        if not note:
+            return None
+        logger.info(f"Tool {function_name} execution interrupted by high-priority steering")
+        return f"Tool execution interrupted by user guidance: {note}"
+
     @staticmethod
-    def _interrupts(note: Any) -> bool:
-        """Whether a note has high priority or above; a custom steering object may hold dicts."""
+    def _priority_value(note: Any) -> int:
+        """The priority of a note as a number; a custom steering object may hold dicts, names or numbers."""
         priority = note.get("priority") if isinstance(note, dict) else getattr(note, "priority", None)
         if isinstance(priority, str):
             priority = getattr(SteeringPriority, priority.upper(), None)
         priority = getattr(priority, "value", priority)
-        return isinstance(priority, int) and priority >= SteeringPriority.HIGH.value
+        return priority if isinstance(priority, int) else SteeringPriority.NORMAL.value
+
+    @classmethod
+    def _interrupts(cls, note: Any) -> bool:
+        """Whether a note has high priority or above."""
+        return cls._priority_value(note) >= SteeringPriority.HIGH.value
 
     def _drain_steering_messages(self) -> List[str]:
         """

@@ -103,6 +103,9 @@ class TestGuardrailRouting:
     def test_small_model_goes_to_its_provider(self, monkeypatch, llm_class, agent_model, small, settings):
         pytest.importorskip("litellm")
         _patch_small_model(monkeypatch, small)
+        if agent_model == "claude-compatible":
+            # A bare claude name stays bare only when another server is configured.
+            monkeypatch.setenv("OPENAI_BASE_URL", "http://compatible.example/v1")
         agent = Agent(instructions="test", llm=agent_model, guardrails="be nice")
         assert _models_judging(agent, agent._guardrail_fn) == []
         llm_class.assert_called_once_with(model=small, **settings)

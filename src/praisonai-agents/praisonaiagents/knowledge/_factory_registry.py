@@ -11,7 +11,9 @@ class FactoryRegistry(Generic[T]):
 
     _kind: str
     _logger: Any
-    _lock = threading.Lock()
+    # Reentrant: the registries share it, and dropping a factory may run a __del__
+    # that uses a registry again.
+    _lock = threading.RLock()
 
     def __init__(self):
         self._factories: Dict[str, Callable[..., T]] = {}
@@ -44,7 +46,10 @@ class FactoryRegistry(Generic[T]):
 
 
 class SingletonFactoryRegistry(FactoryRegistry[T]):
-    """A FactoryRegistry of which each subclass has one instance."""
+    """A FactoryRegistry with one instance per class.
+
+    A subclass of a registry whose instance already exists shares that instance.
+    """
 
     _instance = None
 
