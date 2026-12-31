@@ -25,6 +25,30 @@ def test_tui_command_starts_the_app(monkeypatch):
     assert started == [("s1", "m1")]
 
 
+def test_tui_command_forwards_agent_and_tool_flags(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        tui_app, "get_session_store", lambda: UnifiedSessionStore(tmp_path / "sessions")
+    )
+    started = []
+    monkeypatch.setattr(
+        tui_app.TUIApp,
+        "run",
+        lambda self: started.append(
+            (self.agent_config.get("name"), self.enable_acp, self.enable_lsp)
+        ),
+    )
+    agent_file = tmp_path / "agent.yaml"
+    agent_file.write_text("name: Reviewer\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        ["tui", "--agent", str(agent_file), "--no-acp", "--no-lsp"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert started == [("Reviewer", False, False)]
+
+
 def test_tui_command_names_what_is_missing(monkeypatch):
     monkeypatch.setattr(tui_app, "TEXTUAL_AVAILABLE", False)
     result = CliRunner().invoke(app, ["tui"])

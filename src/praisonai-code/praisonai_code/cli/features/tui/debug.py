@@ -30,51 +30,13 @@ def create_debug_app():
     """Create the debug CLI app with simulation commands."""
     if not TYPER_AVAILABLE:
         return None
-    
-    app = typer.Typer(
-        name="tui",
-        help="Terminal UI (Textual-based full TUI)",
-        no_args_is_help=False,  # Allow running without subcommand
-    )
-    
-    @app.callback(invoke_without_command=True)
-    def tui_main(
-        ctx: typer.Context,
-        workspace: Optional[str] = typer.Option(None, "--workspace", "-w", help="Workspace directory"),
-        session: Optional[str] = typer.Option(None, "--session", "-s", help="Session ID to resume"),
-        model: Optional[str] = typer.Option(None, "--model", "-m", help="Default model"),
-        debug: bool = typer.Option(False, "--debug", "-d", help="Enable debug overlays"),
-        log_jsonl: Optional[str] = typer.Option(None, "--log-jsonl", help="Write events to JSONL file"),
-        profile: bool = typer.Option(False, "--profile", help="Enable performance profiling"),
-    ):
-        """
-        Launch the interactive TUI (Textual-based).
-        
-        This is a full terminal UI with rich widgets. For simpler terminal
-        chat, use: praisonai chat
-        
-        Examples:
-            praisonai tui
-            praisonai tui --workspace ./project
-            praisonai tui --session abc123
-        """
-        # If a subcommand was invoked, don't run the default
-        if ctx.invoked_subcommand is not None:
-            return
-            
-        from .cli import launch_tui
-        
-        # Set debug environment
-        if debug:
-            import os
-            os.environ["PRAISONAI_TUI_DEBUG"] = "1"
-        
-        if log_jsonl:
-            import os
-            os.environ["PRAISONAI_TUI_JSONL"] = log_jsonl
-        
-        launch_tui(workspace=workspace, session_id=session, model=model)
-    
+
+    from .cli import create_tui_app
+
+    app = create_tui_app()
+    if app is None:
+        return None
+
     @app.command("simulate")
     def tui_simulate(
         script: str = typer.Argument(..., help="Path to simulation script (YAML/JSON)"),
