@@ -156,9 +156,6 @@ class StoreBackedIdentityResolver(FileIdentityResolver):
             channel_type = getattr(ch, "channel_type", "")
             channel_id = getattr(ch, "channel_id", "")
             if label and channel_type and channel_id:
-                # Reject an unsupported identity file before the first
-                # in-memory update, not after links become active.
-                self._raise_if_unsupported()
                 # Write in-memory only; flush once after the loop to avoid
                 # N atomic disk writes when materialising many pairings.
                 with self._lock:

@@ -168,6 +168,9 @@ class FileIdentityResolver(InMemoryIdentityResolver):
         self._path: Path = Path(path) if path else _DEFAULT_IDENTITY_PATH
         self._unsupported_version = False
         self._unsupported_version_value: object = None
+        # Last state known to be on disk, restored if a mutation is
+        # rejected so in-memory links never diverge from the file.
+        self._persisted_links: dict[tuple[str, str], str] = {}
         # Serialises concurrent disk writes so that two simultaneous
         # link()/unlink() calls cannot interleave their os.replace() and
         # lose the second writer's data.
@@ -240,11 +243,17 @@ class FileIdentityResolver(InMemoryIdentityResolver):
                     decoded[pair] = value
             with self._lock:
                 self._links = decoded
+                self._persisted_links = dict(decoded)
         except (OSError, json.JSONDecodeError) as e:
             logger.warning("FileIdentityResolver: failed to load %s: %s", self._path, e)
 
     def _raise_if_unsupported(self) -> None:
         if self._unsupported_version:
+            # Roll back any in-memory change made before this guard ran
+            # (e.g. a subclass materialising links then flushing) so a
+            # rejected mutation leaves no active-but-unpersisted link.
+            with self._lock:
+                self._links = dict(self._persisted_links)
             raise UnsupportedIdentityFormatError(
                 f"unsupported identity file format version "
                 f"{self._unsupported_version_value!r} in {self._path}; "
@@ -279,6 +288,7 @@ class FileIdentityResolver(InMemoryIdentityResolver):
                             f.flush()
                             os.fsync(f.fileno())
                         os.replace(tmp, self._path)
+                        self._persisted_links = dict(self._links)
                         try:
                             os.chmod(self._path, 0o600)
                         except OSError:

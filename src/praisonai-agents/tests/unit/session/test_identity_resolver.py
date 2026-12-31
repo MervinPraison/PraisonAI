@@ -346,6 +346,32 @@ class TestFileIdentityResolver:
         assert r.resolve("discord", "snowflake-1") == "discord:snowflake-1"
         assert path.read_text(encoding="utf-8") == original
 
+    def test_unsupported_version_direct_mutation_rolled_back(self, tmp_path):
+        """Subclasses that write _links then flush must not keep the change.
+
+        StoreBackedIdentityResolver.link_paired() materialises links
+        directly in memory before flushing; on an unsupported file the
+        flush must reject and restore the loaded state.
+        """
+        import json
+
+        from praisonaiagents.session.identity import (
+            FileIdentityResolver,
+            UnsupportedIdentityFormatError,
+        )
+
+        path = tmp_path / "identity.json"
+        original = json.dumps({"version": 3, "links": {}})
+        path.write_text(original, encoding="utf-8")
+        r = FileIdentityResolver(path=path)
+        with r._lock:
+            r._links[("telegram", "u1")] = "alice"
+        with pytest.raises(UnsupportedIdentityFormatError):
+            r._flush()
+        assert r.resolve("telegram", "u1") == "telegram:u1"
+        assert r.links_for("alice") == []
+        assert path.read_text(encoding="utf-8") == original
+
     def test_file_permissions_restricted(self, tmp_path):
         import sys
         if sys.platform.startswith("win"):
