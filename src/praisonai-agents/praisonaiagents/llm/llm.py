@@ -4749,7 +4749,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                     # aborting the whole run (safe-by-default, matching
                                     # the async path in execution_mixin.py).
                                     logger.warning(f"Tool '{tool_result_obj.function_name}' failed: {tool_result_obj.error}")
-                                    tool_result = {"error": str(tool_result_obj.error)}
+                                    tool_result = {"error": str(tool_result_obj.error) or type(tool_result_obj.error).__name__}
                                 else:
                                     tool_result = tool_result_obj.result
                                 tool_results.append(tool_result)
@@ -5492,7 +5492,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             except Exception as tool_error:
                                 logger.warning(f"Tool '{function_name}' failed: {tool_error}")
                                 tool_result = self._unwrap_deferred_result(
-                                    skipped_ids, {"error": str(tool_error)}, function_name, tool_call_id, arguments)
+                                    skipped_ids, {"error": str(tool_error) or type(tool_error).__name__}, function_name, tool_call_id, arguments)
                             tool_call_count += 1  # Increment tool call counter for guardrails
                             logger.debug("[TOOL_EXEC_DEBUG] Tool execution result: %s (call #%s)", tool_result, tool_call_count)
                             tool_results.append(tool_result)  # Store the result

@@ -3320,7 +3320,7 @@ class OpenAIClient:
                         raise
                     except Exception as tool_error:
                         logger.warning(f"Tool '{name}' failed: {tool_error}")
-                        return {"error": str(tool_error)}, time.perf_counter() - _t0, False
+                        return {"error": str(tool_error) or type(tool_error).__name__}, time.perf_counter() - _t0, False
 
                 if _native_batch_parallel_ok(parallel_tool_calls, _specs):
                     _sem = asyncio.Semaphore(_NATIVE_PARALLEL_TOOL_WORKERS)
@@ -3671,7 +3671,7 @@ class OpenAIClient:
                             raise
                         except Exception as e:
                             _tool_success = False
-                            tool_result = {"error": str(e)}
+                            tool_result = {"error": str(e) or type(e).__name__}
                             if verbose:
                                 yield f"\n[Function error: {str(e)}]"
                         _tool_elapsed = time.perf_counter() - _tool_t0

@@ -250,8 +250,8 @@ class RAG:
         if hybrid:
             # Copies would take the places of other passages in the cut below.
             results = self._fuse_keyword_ranks(query, deduplicate_chunks(results))
-        elif self._reranked(rerank):
-            results = deduplicate_chunks(results)  # the wider pool was fetched for these
+        elif len(results) > (self.config.top_k if top_k is None else top_k):
+            results = deduplicate_chunks(results)  # a wider pool: copies must not use up top_k
         results = self._rerank(query, results, rerank=rerank)
         return results[:self.config.top_k if top_k is None else top_k]
     

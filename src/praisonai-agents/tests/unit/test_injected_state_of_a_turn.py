@@ -145,7 +145,8 @@ def test_an_agent_used_by_a_tool_has_results_of_its_own(look, seen):
 def test_nothing_is_kept_after_the_turn_or_outside_one(look, seen):
     agent = Agent(instructions="x", tools=[look], output="silent",
                   llm=ScriptedModel([call("look", {"place": "kitchen"}), "done"]))
+    before = chat_mixin._turn_loop_guard.get()  # an earlier test may have left one
     agent.chat("go")
-    assert chat_mixin._turn_loop_guard.get() is None
+    assert chat_mixin._turn_loop_guard.get() is before
     agent.execute_tool("look", {"place": "hall"})
     assert seen[-1][3] == []

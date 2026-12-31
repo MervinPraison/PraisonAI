@@ -8940,7 +8940,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             self._notify_tool_call(
                                                 tool_call['function']['name'],
                                                 parsed_args,
-                                                {"error": str(_exec_error)},
+                                                {"error": str(_exec_error) or type(_exec_error).__name__},
                                                 elapsed_time=time_module.perf_counter() - _tool_started,
                                                 success=False,
                                                 agent_name=self.name,

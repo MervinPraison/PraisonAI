@@ -342,6 +342,10 @@ def _raised_retry_verdict(exc):
     return False if isinstance(exc, _CALLER_ERROR_TYPES) else None
 
 
+# The kinds of failure that a RetryPolicy names in ``retry_on``: only it decides on them.
+_RETRY_ON_KINDS = frozenset({"timeout", "rate_limit", "connection_error"})
+
+
 class _FinalToolError(dict):
     """An error that is never retried, whatever its text says: the tool is unavailable, or its author said so."""
 
@@ -2607,7 +2611,7 @@ class ToolExecutionMixin:
                                 (result.get("_outer_timeout")
                                     and self._is_tool_idempotent(function_name))
                                 or (result.get("_praison_retryable") is True
-                                    and error_type not in inner_policy.retry_on
+                                    and error_type not in inner_policy.retry_on | _RETRY_ON_KINDS
                                     # The body already ran and may have completed
                                     # its side effect before raising. Honour an
                                     # explicit non-idempotent declaration here, as
