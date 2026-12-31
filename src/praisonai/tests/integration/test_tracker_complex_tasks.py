@@ -152,6 +152,10 @@ class TestTrackerComplexTasks:
         os.chdir(tmp_path)
         yield
         os.chdir(self.original_cwd)
+        # A tracked run leaves status output on for the whole process, so later
+        # agents would print their answers into the stdout other tests read.
+        from praisonaiagents.output.status import disable_status_output
+        disable_status_output()
 
     @pytest.mark.timeout(120)
     def test_task_1_web_framework_research(self):
