@@ -2294,7 +2294,12 @@ class ToolExecutionMixin:
             # Stringify only when tracing is on: the default emitter is a NoOp.
             _duration_ms = (_time.time() - _tool_start_time) * 1000
             if _trace_emitter.enabled:
-                _trace_emitter.tool_call_end(self.name, function_name, str(_result) if _result is not None else None, _duration_ms)
+                # A tool that failed gives an error dict, not an exception.
+                _failure = _result.get("error") if isinstance(_result, dict) else None
+                _trace_emitter.tool_call_end(
+                    self.name, function_name, str(_result) if _result is not None else None, _duration_ms,
+                    str(_failure) if _failure else None,
+                )
             # A time limit or an open breaker ends the call as an error, for progress consumers too.
             _error = (_result.get("error") if isinstance(_result, dict)
                       and (_result.get("timeout") or _result.get("circuit_open")) else None)

@@ -46,6 +46,8 @@ class _ContextToActionBridge:
     _CTX_TOOL_START = "tool_call_start"
     _CTX_TOOL_END = "tool_call_end"
     _CTX_LLM_RESPONSE = "llm_response"
+    # Status words of agents that do not mean "ok"
+    _STATUS = {"failed": "error", "cancelled": "cancelled"}
 
     def __init__(self, sink: "LangextractSink") -> None:
         self._sink = sink
@@ -69,7 +71,7 @@ class _ContextToActionBridge:
                 event_type=ActionEventType.AGENT_END.value,
                 timestamp=ts,
                 agent_name=agent,
-                status="ok",
+                status=self._STATUS.get(data.get("status"), "ok"),
             ))
         elif et_value == self._CTX_TOOL_START:
             self._sink.emit(ActionEvent(
@@ -77,7 +79,7 @@ class _ContextToActionBridge:
                 timestamp=ts,
                 agent_name=agent,
                 tool_name=data.get("tool_name"),
-                tool_args=data.get("arguments"),
+                tool_args=data.get("tool_args"),
             ))
         elif et_value == self._CTX_TOOL_END:
             self._sink.emit(ActionEvent(
@@ -86,13 +88,23 @@ class _ContextToActionBridge:
                 agent_name=agent,
                 tool_name=data.get("tool_name"),
                 duration_ms=(data.get("duration_ms") or 0.0),
-                status=data.get("status") or "ok",
+                status="error" if data.get("error") else "ok",
+                error_message=data.get("error"),
                 tool_result_summary=str(data.get("result"))[:500] if data.get("result") is not None else None,
             ))
         elif et_value == self._CTX_LLM_RESPONSE:
             # Treat LLM response as an OUTPUT event so the final text shows
             # up in the rendered HTML.
             content = data.get("response_content") or data.get("content") or ""
+            if data.get("finish_reason") == "error":
+                self._sink.emit(ActionEvent(
+                    event_type=ActionEventType.ERROR.value,
+                    timestamp=ts,
+                    agent_name=agent,
+                    status="error",
+                    error_message=content,
+                ))
+                return
             self._sink.emit(ActionEvent(
                 event_type=ActionEventType.OUTPUT.value,
                 timestamp=ts,
@@ -283,7 +295,7 @@ class LangextractSink:
             elif et == ActionEventType.TOOL_END.value:
                 yield lx.data.Extraction(
                     extraction_class="tool_result",
-                    extraction_text=ev.tool_result_summary or "(empty)",
+                    extraction_text=ev.tool_result_summary or ev.error_message or "(empty)",
                     attributes={**attrs, "tool_name": ev.tool_name},
                 )
             elif et == ActionEventType.OUTPUT.value:

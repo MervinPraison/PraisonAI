@@ -2293,7 +2293,12 @@ Write the complete compiled report:"""
                     logger.debug("Tool stream end delivery was cancelled")
             raise
         if _trace_emitter.enabled:
-            _trace_emitter.tool_call_end(self.name, function_name, str(result) if result is not None else None, _duration_ms)
+            # A tool that failed gives an error dict, not an exception.
+            _failure = result.get("error") if isinstance(result, dict) else None
+            _trace_emitter.tool_call_end(
+                self.name, function_name, str(result) if result is not None else None, _duration_ms,
+                str(_failure) if _failure else None,
+            )
         if _stream_active:
             await _stream_emitter.emit_async(self._tool_stream_event(
                 StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, result, _duration_ms,
