@@ -13,62 +13,84 @@ import { googleKeyForAISDK, loadGoogleProvider, loadOpenAIProvider } from './loa
  * Model aliases for common models across providers.
  * Maps friendly names to provider/model format.
  */
+const SOL = 'openai/gpt-6.2-sol';
+const LUNA = 'openai/gpt-6-luna';
+const SONNET = 'anthropic/claude-sonnet-5-5';
+const OPUS = 'anthropic/claude-opus-5-5';
+const FLASH = 'google/gemini-3.8-flash';
+const DEEPSEEK = 'deepseek/deepseek-flash';
+const GROQ_BIG = 'groq/openai/gpt-oss-120b';
+const GPT_IMG = 'openai/gpt-image-2.5-flare';
+
 export const MODEL_ALIASES: Record<string, string> = {
   // OpenAI
-  'gpt-4o': 'openai/gpt-4o',
-  'gpt-4o-mini': 'openai/gpt-4o-mini',
-  'gpt-4-turbo': 'openai/gpt-4-turbo',
-  'gpt-4': 'openai/gpt-4',
-  'gpt-3.5-turbo': 'openai/gpt-3.5-turbo',
-  'gpt-5': 'openai/gpt-5',
-  'gpt-6-luna': 'openai/gpt-6-luna',
-  'o1': 'openai/o1',
-  'o1-mini': 'openai/o1-mini',
-  'o1-preview': 'openai/o1-preview',
-  'o3': 'openai/o3',
-  'o3-mini': 'openai/o3-mini',
+  'gpt-4o': SOL,
+  'gpt-4o-mini': LUNA,
+  'gpt-4-turbo': SOL,
+  'gpt-4': SOL,
+  'gpt-3.5-turbo': LUNA,
+  'gpt-5': SOL,
+  'gpt-6-luna': LUNA,
+  'o1': SOL,
+  'o1-mini': LUNA,
+  'o1-preview': SOL,
+  'o3': SOL,
+  'o3-mini': LUNA,
   
   // Anthropic
-  'claude-4': 'anthropic/claude-4-sonnet-20250514',
-  'claude-4-opus': 'anthropic/claude-4-opus-20250514',
-  'claude-4-sonnet': 'anthropic/claude-4-sonnet-20250514',
-  'claude-3.7-sonnet': 'anthropic/claude-3-7-sonnet-20250219',
-  'claude-3.5-sonnet': 'anthropic/claude-3-5-sonnet-20241022',
-  'claude-3-sonnet': 'anthropic/claude-3-sonnet-20240229',
-  'claude-3-opus': 'anthropic/claude-3-opus-20240229',
-  'claude-3-haiku': 'anthropic/claude-3-haiku-20240307',
+  'claude-4': SONNET,
+  'claude-4-opus': OPUS,
+  'claude-4-sonnet': SONNET,
+  'claude-3.7-sonnet': SONNET,
+  'claude-3.5-sonnet': SONNET,
+  'claude-3-sonnet': SONNET,
+  'claude-3-opus': OPUS,
+  'claude-3-haiku': 'anthropic/claude-haiku-5-5',
   
   // Google
-  'gemini-3': 'google/gemini-3.0-pro',
-  'gemini-2.5-pro': 'google/gemini-2.5-pro-preview-06-05',
-  'gemini-2.5-flash': 'google/gemini-2.5-flash-preview-05-20',
-  'gemini-2.0-flash': 'google/gemini-2.0-flash',
-  'gemini-1.5-pro': 'google/gemini-1.5-pro',
-  'gemini-1.5-flash': 'google/gemini-1.5-flash',
+  'gemini-3': FLASH,
+  'gemini-2.5-pro': 'google/gemini-2.5-pro',
+  'gemini-2.5-flash': 'google/gemini-2.5-flash',
+  'gemini-2.0-flash': FLASH,
+  'gemini-1.5-pro': FLASH,
+  'gemini-1.5-flash': FLASH,
   
   // DeepSeek
-  'deepseek-r1': 'deepseek/deepseek-flash',
-  'deepseek-v3': 'deepseek/deepseek-flash',
-  'deepseek-v3.2': 'deepseek/deepseek-chat-v3.2',
+  'deepseek-r1': DEEPSEEK,
+  'deepseek-v3': DEEPSEEK,
+  'deepseek-v3.2': DEEPSEEK,
   
   // Meta Llama
-  'llama-3.1': 'groq/llama-3.1-70b-versatile',
-  'llama-3.1-8b': 'groq/llama-3.1-8b-instant',
-  'llama-3.1-70b': 'groq/llama-3.1-70b-versatile',
-  'llama-3.1-405b': 'together/meta-llama/Meta-Llama-3.1-405B-Instruct-Turbo',
+  'llama-3.1': GROQ_BIG,
+  'llama-3.1-8b': 'groq/openai/gpt-oss-20b',
+  'llama-3.1-70b': GROQ_BIG,
+  'llama-3.1-405b': 'together/deepseek-ai/DeepSeek-V4.1-Flash',
   
   // Embedding models
   'text-embedding-3-small': 'openai/text-embedding-3-small',
   'text-embedding-3-large': 'openai/text-embedding-3-large',
-  'text-embedding-004': 'google/text-embedding-004',
+  'text-embedding-004': 'google/gemini-embedding-2',
   'gemini-embedding-001': 'google/gemini-embedding-001',
   'gemini-embedding-2': 'google/gemini-embedding-2',
   
   // Image models
-  'dall-e-3': 'openai/dall-e-3',
-  'dall-e-2': 'openai/dall-e-2',
-  'imagen-3': 'google/imagen-3.0-generate-002',
+  'dall-e-3': GPT_IMG,
+  'dall-e-2': GPT_IMG,
+  'imagen-3': 'google/gemini-nano-banana-3',
 };
+
+const warned = new Set<string>();
+const hasOwn = (k: string) => Object.prototype.hasOwnProperty.call(MODEL_ALIASES, k);
+
+function lookupAlias(alias: string): string | undefined {
+  if (!hasOwn(alias)) return undefined;
+  const target = MODEL_ALIASES[alias];
+  if (target.slice(target.indexOf('/') + 1) !== alias && !warned.has(alias)) {
+    warned.add(alias);
+    console.warn(`Model alias '${alias}' is retired; using '${target}'.`);
+  }
+  return target;
+}
 
 export type ModelId = keyof typeof MODEL_ALIASES | string;
 
@@ -92,7 +114,7 @@ export interface ModelConfig {
  */
 export function parseModel(model: ModelId): ModelConfig {
   // Check aliases first
-  const aliased = MODEL_ALIASES[model];
+  const aliased = lookupAlias(model);
   const modelString = aliased || model;
   
   if (modelString.includes('/')) {
@@ -207,42 +229,32 @@ export async function createModel(
   
   let providerModule: any;
   try {
-    switch (config.provider) {
-      case 'openai':
-        providerModule = await import('@ai-sdk/openai');
-        const openaiProvider = providerModule.createOpenAI({
-          baseURL: options?.baseURL || getEnv('OPENAI_BASE_URL'),
-          apiKey: resolveOpenAIApiKey(options?.apiKey, options?.baseURL),
-          headers: options?.headers,
-        });
-        return openaiProvider(config.modelId);
-      case 'anthropic':
-        providerModule = await import('@ai-sdk/anthropic');
-        const anthropicProvider = providerModule.createAnthropic({
-          baseURL: options?.baseURL,
-          apiKey: options?.apiKey,
-          headers: options?.headers,
-        });
-        return anthropicProvider(config.modelId);
-      case 'google':
-        providerModule = await import('@ai-sdk/google');
-        const googleProvider = providerModule.createGoogleGenerativeAI({
-          baseURL: options?.baseURL,
-          apiKey: options?.apiKey ?? googleKeyForAISDK(),
-          headers: options?.headers,
-        });
-        return googleProvider(config.modelId);
-      default:
-        const other = await otherModel(config, options);
-        if (other) return other;
-        providerModule = await import('@ai-sdk/openai');
-        const defaultProvider = providerModule.createOpenAI({
-          baseURL: options?.baseURL || getEnv('OPENAI_BASE_URL'),
-          apiKey: resolveOpenAIApiKey(options?.apiKey, options?.baseURL),
-          headers: options?.headers,
-        });
-        return defaultProvider(config.modelId);
+    if (config.provider === 'anthropic') {
+      providerModule = await import('@ai-sdk/anthropic');
+      return providerModule.createAnthropic({
+        baseURL: options?.baseURL,
+        apiKey: options?.apiKey,
+        headers: options?.headers,
+      })(config.modelId);
     }
+    if (config.provider === 'google') {
+      providerModule = await import('@ai-sdk/google');
+      return providerModule.createGoogleGenerativeAI({
+        baseURL: options?.baseURL,
+        apiKey: options?.apiKey ?? googleKeyForAISDK(),
+        headers: options?.headers,
+      })(config.modelId);
+    }
+    if (config.provider !== 'openai') {
+      const other = await otherModel(config, options);
+      if (other) return other;
+    }
+    providerModule = await import('@ai-sdk/openai');
+    return providerModule.createOpenAI({
+      baseURL: options?.baseURL || getEnv('OPENAI_BASE_URL'),
+      apiKey: resolveOpenAIApiKey(options?.apiKey, options?.baseURL),
+      headers: options?.headers,
+    })(config.modelId);
   } catch (error: any) {
     throw new Error(
       `Failed to create model '${model}': ${error.message}`
@@ -261,12 +273,12 @@ export function listModelAliases(): string[] {
  * Check if a model alias exists.
  */
 export function hasModelAlias(alias: string): boolean {
-  return alias in MODEL_ALIASES;
+  return hasOwn(alias);
 }
 
 /**
  * Resolve a model alias to its full provider/model format.
  */
 export function resolveModelAlias(alias: string): string {
-  return MODEL_ALIASES[alias] || alias;
+  return lookupAlias(alias) || alias;
 }
