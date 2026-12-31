@@ -128,9 +128,15 @@ describe('switchModel', () => {
     }
   });
 
-  it.each(['anthropic/claude-sonnet-5', 'claude/claude-sonnet-5'])('leaves the server of another vendor, %s', async llm => {
+  it.each([
+    'anthropic/claude-sonnet-5',
+    'claude/claude-sonnet-5',
+    'amazon-bedrock/anthropic.claude-sonnet-4-5-v1:0',
+    'bedrock/anthropic.claude-sonnet-4-5-v1:0',
+    'aws/anthropic.claude-sonnet-4-5-v1:0',
+  ])('leaves the server of another vendor, %s', async llm => {
     const agent = make({ instructions: 'x', llm });
-    for (const model of ['gpt-4o-mini', 'meta-llama/B']) {
+    for (const model of ['gpt-4o-mini', 'gpt-6-luna', 'meta-llama/B']) {
       agent.switchModel(model);
       await agent.getBackend();
       expect([(agent as any)._apiKey, (agent as any)._baseURL]).toEqual([undefined, undefined]);
