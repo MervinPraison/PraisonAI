@@ -2,7 +2,7 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## Unreleased
+## 1.16.0 (December 2026)
 
 - Task board: a task that an agent creates while a server runs it (AgentOS, the gateway, a bot, A2A, AG-UI,
   the MCP server, `createRouteHandler()`) is recorded as made for others, as in Python. `madeForOthers()`
