@@ -11,10 +11,12 @@ import asyncio
 import logging
 import random
 import re
+import socket
 import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, AsyncIterator, Awaitable, Callable, List, Optional, Sequence, Set
 
 logger = logging.getLogger(__name__)
@@ -167,7 +169,7 @@ def server_retry_after(err: BaseException) -> Optional[float]:
     Returns:
         The mandated wait in seconds, or None when no hint is present.
     """
-    if err is None:
+    if err is None or getattr(err, "_no_retry", False):
         return None
 
     # 1) Telegram-style: parameters.retry_after (python-telegram-bot exposes
@@ -234,6 +236,9 @@ def is_recoverable_error(err: BaseException, platform: str = "") -> bool:
     Returns:
         True if the error is likely transient
     """
+    if getattr(err, "_no_retry", False):
+        return False
+
     msg = str(err).lower()
     err_type = type(err).__name__.lower()
     
@@ -457,6 +462,93 @@ def is_conflict_error(err: BaseException) -> bool:
         return True
     
     return False
+
+
+class DeliveryOutcome(Enum):
+    """Three-way classification of an outbound send failure."""
+
+    NEVER_SENT = "never_sent"  # Safe to retry without duplicating the message.
+    FAILED = "failed"          # Confirmed permanent failure; give up.
+    UNCERTAIN = "uncertain"    # Platform may already have accepted the message.
+
+
+# Errors that establish the request never reached the platform's accept
+# boundary, so retrying cannot produce a duplicate delivered message.
+_NEVER_SENT_PATTERNS: Set[str] = {
+    "too many requests",
+    "rate limit",
+    "rate_limited",
+    "flood",
+    "retry after",
+    "retry_after",
+    "connection refused",
+    "temporarily unavailable",
+    "network unreachable",
+    "network is unreachable",
+    "name resolution",
+    "dns resolution",
+}
+
+# Post-handoff failure phrases that indicate the platform may already have
+# accepted the request even if the message also contains e.g. "temporarily
+# unavailable" (such as HTTP 503 "Service temporarily unavailable").
+_UNCERTAIN_PATTERNS: Set[str] = {
+    "timeout",
+    "timed out",
+    "timedout",
+    "gateway timeout",
+    "bad gateway",
+    "service unavailable",
+    "service temporarily unavailable",
+    "internal server error",
+    "connection reset",
+    "reset by peer",
+    "broken pipe",
+    "eof occurred",
+}
+
+
+def classify_send_outcome(err: BaseException, platform: str = "") -> DeliveryOutcome:
+    """Classify a send error as never-sent, failed, or delivery-uncertain.
+
+    A timeout or 5xx raised after hand-off means the platform may already have
+    accepted the message; re-sending blindly can duplicate it. Errors that prove
+    the request never left the client (DNS, connection refused, 429 throttling)
+    remain safe to retry, and confirmed permanent errors fail immediately.
+    """
+    if is_credential_error(err, platform) or is_permanent_target_failure(err, platform):
+        return DeliveryOutcome.FAILED
+
+    status = getattr(err, "status", None)
+    if status is None:
+        status = getattr(err, "status_code", None)
+    if status is None:
+        status = getattr(err, "error_code", None)
+
+    if status == 429:
+        return DeliveryOutcome.NEVER_SENT
+    if isinstance(status, int) and (status == 408 or 500 <= status < 600):
+        return DeliveryOutcome.UNCERTAIN
+
+    # Native pre-send errors prove the request never reached the remote
+    # accept boundary even when the exception message is empty or localized.
+    if isinstance(err, (ConnectionRefusedError, socket.gaierror)):
+        return DeliveryOutcome.NEVER_SENT
+    if isinstance(err, (asyncio.TimeoutError, TimeoutError, ConnectionResetError, BrokenPipeError)):
+        return DeliveryOutcome.UNCERTAIN
+
+    msg = str(err).lower()
+    err_type = type(err).__name__.lower()
+    if any(pattern in msg or pattern in err_type for pattern in _UNCERTAIN_PATTERNS):
+        return DeliveryOutcome.UNCERTAIN
+    if (
+        server_retry_after(err) is not None
+        or any(pattern in msg or pattern in err_type for pattern in _NEVER_SENT_PATTERNS)
+    ):
+        return DeliveryOutcome.NEVER_SENT
+    if not is_recoverable_error(err, platform):
+        return DeliveryOutcome.FAILED
+    return DeliveryOutcome.UNCERTAIN
 
 
 async def sleep_with_abort(seconds: float, abort_signal: Optional[asyncio.Event] = None) -> bool:
