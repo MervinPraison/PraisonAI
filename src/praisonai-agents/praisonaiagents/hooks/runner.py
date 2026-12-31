@@ -41,6 +41,36 @@ _TEXT_REWRITE_EVENTS = {
     HookEvent.MESSAGE_SENDING: "content",
 }
 
+class _TurnStopped(Exception):
+    """The turn that waits for a hook was stopped."""
+
+
+async def _until_turn_stops(work, event):
+    """Await ``work``, the run of a hook that gates an action (``before_*``), but give it
+    up if the turn is stopped meanwhile. Other hooks, and hooks that start after the
+    stop (clean-up, audit), run to their end."""
+    token = None
+    if event.value.startswith("before_"):
+        from ..agent.tool_execution import _active_turn_cancel
+        from ..utils.turn_limit import left_behind
+
+        current = _active_turn_cancel.get()
+        token = current[1] if current else None
+    if token is None or token.is_set():
+        return await work
+    task = asyncio.ensure_future(work)
+    try:
+        while not task.done():
+            # A synchronous turn that was stopped goes on without this thread.
+            if token.is_set() or left_behind():
+                raise _TurnStopped
+            await asyncio.wait({task}, timeout=0.1)
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+
+
 class HookRunner:
     """
     Executes hooks from a registry.
@@ -402,9 +432,22 @@ class HookRunner:
             try:
                 with ends_with_program(process):
                     stdout, stderr = await asyncio.wait_for(
-                        process.communicate(input=input_json),
+                        _until_turn_stops(process.communicate(input=input_json), event),
                         timeout=timeout
                     )
+            except _TurnStopped:
+                await end_async_process(process)
+                # Fail closed: what the hook did not allow is not done.
+                reason = f"Hook '{hook.name}' was cancelled: the turn was stopped"
+                return HookExecutionResult(
+                    hook_id=hook.id,
+                    hook_name=hook.name or "unknown",
+                    event=event,
+                    success=False,
+                    error=reason,
+                    duration_ms=(time.time() - start_time) * 1000,
+                    output=HookResult(decision="deny", reason=reason)
+                )
             except asyncio.CancelledError:
                 # Caller cancelled (e.g. a shutdown deadline): don't orphan the child.
                 await end_async_process(process)
