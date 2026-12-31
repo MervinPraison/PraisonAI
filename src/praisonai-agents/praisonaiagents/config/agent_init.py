@@ -1107,6 +1107,7 @@ def resolve_agent_llm_init_params(
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """``(model_name, llm_init_params)`` for the routes that build an LLM from
     settings: ``base_url=`` set, a dict of settings, or ``"provider/model"``.
+    A bare Claude or Gemini name counts as ``"provider/model"`` of its own provider.
     ``None`` for any other ``llm=`` (the caller's plain OpenAI default).
 
     The routes differ on purpose: a dict is forwarded with ``metrics`` and
@@ -1160,6 +1161,10 @@ def resolve_agent_llm_init_params(
             config['auth'] = auth
         config = _from_dict(config)
         return config.get('model', default_model()), config
+    from ..llm.model_providers import own_provider_model_name
+    llm = own_provider_model_name(llm)
+    from ..llm.model_providers import own_provider_model_name
+    llm = own_provider_model_name(llm)
     if isinstance(llm, str) and "/" in llm:
         return llm, provider_llm_params(llm, api_key, auth, options)
     return None

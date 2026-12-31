@@ -1280,6 +1280,9 @@ Write the complete compiled report:"""
         Args:
             new_model: The new model name to switch to (e.g., "gpt-4o", "claude-3-sonnet")
         """
+        if not self._openai_base_url:
+            from ..llm.model_providers import own_provider_model_name
+            new_model = own_provider_model_name(new_model)
         # Serialise against an in-flight sync model fallback (which also swaps
         # self.llm / self._unified_dispatcher) so the two can't interleave.
         # A turn with a model of its own keeps it; the switch is for the later ones.

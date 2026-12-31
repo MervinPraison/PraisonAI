@@ -34,7 +34,7 @@ from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from .turn_model import TurnModelMixin
 from ..goal.loop import GoalLoopMixin
-from ..llm.model_providers import DEFAULT_MODEL
+from ..llm.model_providers import DEFAULT_MODEL, own_provider_model_name
 
 # Module-level logger for thread safety errors and debugging
 logger = get_logger(__name__)
@@ -1819,7 +1819,8 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
                 self.tools = tools
         # Otherwise, fall back to OpenAI environment/name (cached for performance)
         else:
-            model_name = llm or Agent._get_default_model()
+            # OPENAI_MODEL_NAME and PRAISONAI_MODEL may hold a bare Claude or Gemini name.
+            model_name = llm or own_provider_model_name(Agent._get_default_model())
             # Pointing at a non-OpenAI endpoint without naming a model leaves the
             # OpenAI default in place, so the endpoint is asked for a model it
             # has never heard of -- Ollama answers 404 "model 'gpt-4o-mini' not
@@ -1886,6 +1887,8 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
 
         # Store fallback models for resilience (defensive copy to avoid external mutations)
         self.fallback_models = list(fallback_models) if fallback_models else []
+        if not base_url:
+            self.fallback_models = [own_provider_model_name(m) for m in self.fallback_models]
         
         # tools= / toolsets= -> the tool list (names resolved, toolsets merged).
         self.tools = resolve_agent_tools(
