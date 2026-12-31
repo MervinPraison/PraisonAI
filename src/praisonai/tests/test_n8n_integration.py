@@ -184,7 +184,7 @@ class TestN8nConverter:
         assert tool_agent is not None
         assert tool_agent["type"] == "n8n-nodes-base.httpRequest"
         assert tool_agent["parameters"]["method"] == "POST"
-        assert "/api/v1/agents/tool_agent/invoke" in tool_agent["parameters"]["url"]
+        assert tool_agent["parameters"]["url"] == "http://127.0.0.1:8000/agents/tool_agent"
         
         # Check simple agent is also converted to HTTP request node
         simple_agent = next((n for n in agent_nodes if "Simple Agent" in n["name"]), None)
@@ -226,7 +226,7 @@ class TestN8nConverter:
         converter = YAMLToN8nConverter()
         result = converter.convert(yaml_workflow)
         agent_node = next(n for n in result["nodes"] if n["type"] == "n8n-nodes-base.httpRequest")
-        assert agent_node["parameters"]["url"].endswith("/api/v1/agents/Agent/One?/invoke")
+        assert agent_node["parameters"]["url"] == "http://127.0.0.1:8000/agents/agent_one"
 
     def test_node_positions_are_sequential(self, sample_agents_yaml_dict):
         """Test that node positions are laid out sequentially."""
@@ -321,6 +321,49 @@ class TestN8nReverseConverter:
         # Check agents converted
         assert len(result["agents"]) == 2
 
+    def test_n8n_to_yaml_recognizes_serve_agent_urls(self):
+        """Reverse converter accepts current /agents/{id} URLs alongside legacy /api/v1/.../invoke."""
+        from praisonai.n8n import N8nToYAMLConverter
+
+        workflow = {
+            "name": "Serve URL Workflow",
+            "nodes": [
+                {
+                    "name": "Manual Trigger",
+                    "type": "n8n-nodes-base.manualTrigger",
+                    "position": [250, 300],
+                    "parameters": {},
+                },
+                {
+                    "name": "Research Agent",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [450, 300],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "http://127.0.0.1:8000/agents/researcher",
+                    },
+                },
+                {
+                    "name": "External Call",
+                    "type": "n8n-nodes-base.httpRequest",
+                    "position": [650, 300],
+                    "parameters": {
+                        "method": "POST",
+                        "url": "https://example.com/webhook",
+                    },
+                },
+            ],
+            "connections": {
+                "Manual Trigger": {
+                    "main": [[{"node": "Research Agent", "type": "main", "index": 0}]]
+                }
+            },
+        }
+
+        result = N8nToYAMLConverter().convert(workflow)
+        assert list(result["agents"].keys()) == ["researcher"]
+        assert result["steps"] == [{"agent": "researcher"}]
+
 
 class TestN8nClient:
     """Tests for N8nClient API integration."""
@@ -387,6 +430,30 @@ class TestN8nCLIIntegration:
         # Commands should be callable functions
         assert callable(export)
         assert callable(preview)
+
+    def test_export_cli_supports_api_url_option(self, tmp_path):
+        """``praisonai n8n export --api-url`` writes serve-compatible node URLs."""
+        from typer.testing import CliRunner
+        from praisonai.cli.commands.n8n import app
+
+        yaml_file = tmp_path / "team.yaml"
+        yaml_file.write_text(
+            "name: Team\n"
+            "agents:\n"
+            "  researcher:\n"
+            "    name: Researcher\n"
+            "    instructions: Research\n"
+        )
+        out_file = tmp_path / "out.json"
+        result = CliRunner().invoke(
+            app,
+            ["export", str(yaml_file), "--output", str(out_file), "--api-url", "http://127.0.0.1:9000/"],
+        )
+        assert result.exit_code == 0, result.output
+        exported = json.loads(out_file.read_text())
+        http_nodes = [n for n in exported["nodes"] if n["type"] == "n8n-nodes-base.httpRequest"]
+        assert len(http_nodes) == 1
+        assert http_nodes[0]["parameters"]["url"] == "http://127.0.0.1:9000/agents/researcher"
 
 
 class TestN8nCommandErrors:

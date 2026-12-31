@@ -28,6 +28,12 @@ except ImportError:
 from .base import FlagHandler
 
 
+def _sanitize_agent_url_id(agent_id: str) -> str:
+    """Convert an agent identifier into a single safe URL path segment."""
+    agent_url_id = re.sub(r"[^a-z0-9_]", "_", agent_id.lower())
+    return re.sub(r"_+", "_", agent_url_id).strip("_") or "agent"
+
+
 def _default_api_url(n8n_url: str, port: int = 8005) -> str:
     """Return a host-reachable URL for PraisonAI API based on where n8n runs."""
     # If n8n is local Docker and explicit Docker env flag is set, use host.docker.internal on mac/windows
@@ -436,9 +442,7 @@ class N8nHandler(FlagHandler):
             n8n HTTP Request node configuration
         """
         agent_name = agent_config.get('name', agent_id.title())
-        # Convert agent_id to a safe identifier (lowercase, underscores)
-        agent_url_id = re.sub(r"[^a-z0-9_]", "_", agent_id.lower())
-        agent_url_id = re.sub(r"_+", "_", agent_url_id).strip("_") or "agent"
+        agent_url_id = _sanitize_agent_url_id(agent_id)
         
         # Build the query - first agent uses webhook input, others use previous response
         # Use JSON.dumps to properly escape action for JavaScript
@@ -458,7 +462,7 @@ class N8nHandler(FlagHandler):
             "position": position,
             "parameters": {
                 "method": "POST",
-                "url": f"{self.praisonai_api_url}/agents/{agent_url_id}/invoke",
+                "url": f"{self.praisonai_api_url.rstrip('/')}/agents/{agent_url_id}",
                 "sendBody": True,
                 "specifyBody": "json",
                 "jsonBody": f"={{{{ JSON.stringify({{ query: {query_expr} }}) }}}}",
@@ -495,7 +499,7 @@ class N8nHandler(FlagHandler):
             "position": position,
             "parameters": {
                 "method": "POST",
-                "url": f"{self.praisonai_api_url.rstrip('/')}/workflow/execute",
+                "url": f"{self.praisonai_api_url.rstrip('/')}/agents",
                 "sendBody": True,
                 "specifyBody": "json",
                 # Pass the query from webhook body, or use a default
@@ -550,15 +554,7 @@ class N8nHandler(FlagHandler):
                                    index: int) -> Dict[str, Any]:
         """Create an HTTP Request node for an agent."""
         agent_name = agent_config.get('name', agent_id.title())
-        
-        # Build the request body
-        request_body = {
-            "query": action,
-            "agent": agent_id
-        }
-        
-        # Convert agent_id to a safe identifier for URL path
-        agent_url_id = re.sub(r"[^a-z0-9_]", "_", agent_id.lower().replace(" ", "_"))
+        agent_url_id = _sanitize_agent_url_id(agent_id)
         
         return {
             "id": f"agent_{index}",
@@ -568,7 +564,7 @@ class N8nHandler(FlagHandler):
             "position": position,
             "parameters": {
                 "method": "POST",
-                "url": f"{self.praisonai_api_url.rstrip('/')}/agents/{agent_url_id}/invoke",
+                "url": f"{self.praisonai_api_url.rstrip('/')}/agents/{agent_url_id}",
                 "sendBody": True,
                 "specifyBody": "json",
                 "jsonBody": json.dumps({"query": action}),

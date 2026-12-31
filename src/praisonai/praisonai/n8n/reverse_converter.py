@@ -11,6 +11,9 @@ import re
 
 logger = logging.getLogger(__name__)
 
+_SERVE_AGENT_URL_RE = re.compile(r"(?<!/api/v1)/agents/([a-zA-Z0-9_-]+)$")
+_LEGACY_INVOKE_URL_RE = re.compile(r"/api/v1/agents/([a-zA-Z0-9_-]+)/invoke$")
+
 class N8nToYAMLConverter:
     """Convert n8n JSON workflows back to PraisonAI YAML format."""
     
@@ -73,7 +76,11 @@ class N8nToYAMLConverter:
         # Check for httpRequest nodes that point to PraisonAI API
         if node_type == "n8n-nodes-base.httpRequest":
             url = str(node.get("parameters", {}).get("url", ""))
-            return "/api/v1/agents/" in url and url.endswith("/invoke")
+            path = url.split("?", 1)[0].rstrip("/")
+            return bool(
+                _SERVE_AGENT_URL_RE.search(path)
+                or _LEGACY_INVOKE_URL_RE.search(path)
+            )
             
         return False
 
@@ -83,8 +90,11 @@ class N8nToYAMLConverter:
         node_type = node.get("type", "")
         if node_type == "n8n-nodes-base.httpRequest":
             url = str(node.get("parameters", {}).get("url", ""))
-            # Match new API pattern: /api/v1/agents/{agent_id}/invoke
-            match = re.search(r"/api/v1/agents/([a-z0-9_]+)/invoke$", url)
+            path = url.split("?", 1)[0].rstrip("/")
+            match = (
+                _SERVE_AGENT_URL_RE.search(path)
+                or _LEGACY_INVOKE_URL_RE.search(path)
+            )
             if match:
                 return match.group(1).lower()
         return node_name.lower().replace(" ", "_").replace("-", "_")
