@@ -55,6 +55,9 @@ def test_filter_runs_before_dispatch_in_the_stream_path():
     first_filter = src.index("_validate_and_filter_ollama_arguments")
     first_exec = src.index("executor.execute_batch(")
     assert first_filter < first_exec
+    single = src.index("run_single_tool_call(")
+    assert (src.rfind("_extract_tool_call_info(", 0, single)
+            < src.rfind("_validate_and_filter_ollama_arguments", 0, single))
 
 
 # --- the filter's own behaviour ------------------------------------------------

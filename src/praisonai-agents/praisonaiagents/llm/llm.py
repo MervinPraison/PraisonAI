@@ -6155,6 +6155,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     responses_params, verbose=verbose, on_text_delta=_commit_stream)
                             except _ResponsesEndpointMissing:
                                 break  # no text was sent: use the Chat Completions stream below
+                            except (BudgetExceededError, InterruptedError):
+                                raise
+                            except Exception as e:
+                                if not _continuation.text:
+                                    raise
+                                logger.warning("Could not continue the cut answer: %s", e)
+                                self._last_stop_reason = "length_truncated"
+                                _responses_text, _responses_final = "", None
                             if _responses_final is not None:
                                 self._track_token_usage(_responses_final, self.model)
                             if _continuation.take(
@@ -6180,9 +6188,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             )
                         )
 
-                    stream_iterator = continue_cut_stream(
-                        _open_stream(messages), messages, _continuation, _open_stream, self._close_sync_stream)
+                    def _continue_stream(stream_messages):
+                        nonlocal _finish_chunk
+                        try:
+                            next_part = _open_stream(stream_messages)
+                        except (BudgetExceededError, InterruptedError):
+                            raise
+                        except Exception as e:  # the first part has been shown: keep it
+                            logger.warning("Could not continue the cut answer: %s", e)
+                            return None
+                        _finish_chunk = None  # each part reports its own end
+                        return next_part
+
                     _finish_chunk = None
+                    stream_iterator = continue_cut_stream(
+                        _open_stream(messages), messages, _continuation, _continue_stream, self._close_sync_stream)
 
                     # Wrap the iteration with additional error handling for LiteLLM JSON parsing errors
                     try:

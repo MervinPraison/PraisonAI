@@ -4,6 +4,7 @@ Same routes and stub server as tests/unit/contract/test_chat_path_contract.py.
 """
 
 import warnings
+from types import SimpleNamespace
 
 import pytest
 from pydantic import BaseModel
@@ -162,17 +163,39 @@ def test_a_cut_tool_call_is_not_continued_and_streams_are_closed():
     assert closed[1:] == [first, second]
 
 
-def test_a_continuation_that_fails_keeps_what_was_shown(stub, parts, monkeypatch):
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_continuation_that_fails_keeps_what_was_shown(stub, parts, monkeypatch, route):
     parts[:] = ["one, ", "two."]
-    agent = _agent("openai_client", stub)
-    completions = agent._openai_client.sync_client.chat.completions
-    create = completions.create
+    send = server._Handler._send
 
-    def down_after_the_first(*args, **kwargs):
-        if REQUESTS:
-            raise RuntimeError("server down")
-        return create(*args, **kwargs)
+    def down_after_the_first(handler, status, body, *args):
+        if len(REQUESTS) > 1:
+            status, body = 400, '{"error": {"message": "server down", "type": "invalid_request_error"}}'
+        return send(handler, status, body, *args)
 
-    monkeypatch.setattr(completions, "create", down_after_the_first)
+    monkeypatch.setattr(server._Handler, "_send", down_after_the_first)
+    agent = _agent(route, stub)
     assert _turn(agent, "stream") == "one, "
     assert agent.last_stop_reason == "length_truncated"
+    assert len(REQUESTS) == 2
+
+
+def test_a_continuation_without_an_end_is_not_reported_as_cut(stub, parts, monkeypatch):
+    from praisonaiagents.llm.llm import LLM
+
+    parts[:] = ["one, ", "two."]
+    complete = LLM._completion_with_retry
+
+    def no_end_after_the_first(llm, **params):
+        if not REQUESTS:
+            return complete(llm, **params)
+        delta = SimpleNamespace(content="two", tool_calls=None)
+        return iter([SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=None)], usage=None)])
+
+    monkeypatch.setattr(LLM, "_completion_with_retry", no_end_after_the_first)
+    agent = _agent("litellm_chat", stub)
+    try:
+        _turn(agent, "stream")
+    except Exception:  # an incomplete stream may be raised
+        pass
+    assert agent.last_stop_reason != "length_truncated"

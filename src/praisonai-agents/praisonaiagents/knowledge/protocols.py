@@ -26,6 +26,8 @@ class KnowledgeStoreProtocol(Protocol):
     1. Return SearchResult/SearchResultItem with metadata as dict (never None)
     2. Handle identifier scoping (user_id/agent_id/run_id) appropriately
     3. Provide clear error messages for missing required parameters
+    4. Set ``reranks = False`` when ``search()`` ignores a configured reranker;
+       a store without that attribute is taken to rerank
     """
     
     def search(
