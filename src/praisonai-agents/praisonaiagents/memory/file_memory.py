@@ -305,8 +305,8 @@ class FileMemory:
         self._log(f"FileMemory initialized for user '{user_id}' at {self.user_path}")
     
     def _log(self, msg: str, level: int = logging.INFO):
-        """Log message if verbose."""
-        if self.verbose >= 1:
+        """Log message; warnings and errors are always logged regardless of verbose."""
+        if level >= logging.WARNING or self.verbose >= 1:
             logger.log(level, msg)
     
     def _emit_memory_event(self, event_type: str, memory_type: str, 
@@ -353,8 +353,8 @@ class FileMemory:
                     if _HAS_FCNTL:
                         fcntl.flock(f.fileno(), fcntl.LOCK_UN)
                 return data
-        except (json.JSONDecodeError, IOError) as e:
-            self._log(f"Error reading {filepath}: {e}", logging.WARNING)
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+            logger.warning("Error reading %s: %s", filepath, e)
             if isinstance(e, OSError):
                 self._loaded_files.pop(filepath, None)  # not read: try again at the next access
             return default if default is not None else []
@@ -372,11 +372,12 @@ class FileMemory:
         pattern used across the SDK, e.g. storage/base.py and session/store.py).
         """
         import tempfile
-        tmp_fd, tmp_name = tempfile.mkstemp(
-            dir=str(filepath.parent), prefix=f".{filepath.name}.", suffix=".tmp"
-        )
-        tmp_path = Path(tmp_name)
+        tmp_path: Optional[Path] = None
         try:
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                dir=str(filepath.parent), prefix=f".{filepath.name}.", suffix=".tmp"
+            )
+            tmp_path = Path(tmp_name)
             with os.fdopen(tmp_fd, 'w', encoding='utf-8') as f:
                 if _HAS_FCNTL:
                     fcntl.flock(f.fileno(), fcntl.LOCK_EX)
@@ -389,14 +390,15 @@ class FileMemory:
                         fcntl.flock(f.fileno(), fcntl.LOCK_UN)
             os.replace(tmp_path, filepath)
             return True
-        except (IOError, OSError) as e:
-            self._log(f"Error writing {filepath}: {e}", logging.ERROR)
+        except OSError as e:
+            logger.warning("Error writing %s: %s", filepath, e)
             return False
         finally:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     def commit_memory_batch(
         self,
@@ -535,19 +537,37 @@ class FileMemory:
     def _load_config(self, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Load or create configuration."""
         config = self.DEFAULT_CONFIG.copy()
-        
+        config_exists = self.config_file.exists()
+        config_unreadable = False
+
         # Load existing config
-        if self.config_file.exists():
-            saved_config = self._read_json(self.config_file, {})
-            config.update(saved_config)
-        
+        if config_exists:
+            read_failed = object()
+            saved_config = self._read_json(self.config_file, read_failed)
+            if saved_config is read_failed:
+                config_unreadable = True
+                logger.warning(
+                    "Preserving unreadable or corrupt config file %s and using defaults in memory",
+                    self.config_file,
+                )
+            elif not isinstance(saved_config, dict):
+                config_unreadable = True
+                logger.warning(
+                    "Preserving invalid config file %s (expected JSON object, got %s) and using defaults in memory",
+                    self.config_file,
+                    type(saved_config).__name__,
+                )
+            else:
+                config.update(saved_config)
+
         # Apply overrides
         if overrides:
             config.update(overrides)
-        
-        # Save config
-        self._write_json(self.config_file, config)
-        
+
+        # Never overwrite an existing unreadable/corrupt config file on disk.
+        if not config_unreadable and (not config_exists or overrides):
+            self._write_json(self.config_file, config)
+
         return config
     
     def _load_all(self):
@@ -1728,7 +1748,8 @@ class FileMemory:
                     "has_conversation": len(data.get("conversation_history", [])) > 0,
                     "file_path": str(session_file)
                 })
-            except Exception:
+            except Exception as e:
+                logger.warning("Skipping unreadable session file %s: %s", session_file, e)
                 continue
         
         # Sort by saved_at descending
@@ -1983,7 +2004,8 @@ Summary:"""
                     "has_file_snapshots": len(data.get("file_snapshots", {})) > 0,
                     "file_path": str(checkpoint_file)
                 })
-            except Exception:
+            except Exception as e:
+                logger.warning("Skipping unreadable checkpoint file %s: %s", checkpoint_file, e)
                 continue
         
         # Sort by created_at descending
