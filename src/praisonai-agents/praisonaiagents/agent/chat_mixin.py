@@ -4870,12 +4870,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     )
 
                     # A fallback to a different model can skip rate-limit and overload delays.
+                    # Custom-LLM retries still reuse cached llm_instance, so treat them as same-model.
+                    _reuses_custom_llm = bool(
+                        getattr(self, "_using_custom_llm", False) and hasattr(self, "llm_instance")
+                    )
                     if (
                         classification.backoff_seconds
                         and classification.backoff_seconds > 0
                         and (
                             classification.error_category not in ("rate_limit", "overloaded")
                             or next_model == current_model
+                            or _reuses_custom_llm
                         )
                     ):
                         _sleep_unless_cancelled(
