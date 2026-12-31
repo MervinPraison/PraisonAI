@@ -16,6 +16,8 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+import contextvars
 import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Hashable, List, Optional, Tuple
@@ -277,6 +279,42 @@ class ArrivalOrder:
         return place
 
 
+_TURN_HANDOFF: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "_praisonai_turn_handoff", default=None
+)
+
+
+def release_turn_handoff() -> None:
+    """Release the active :class:`_Place` once a turn holds its session lock.
+
+    Called by :meth:`BotSessionManager.chat` after durable ingress, lock
+    acquisition, and active-run registration, so later messages do not wait
+    for the whole LLM call: they enter ``chat()`` immediately to journal
+    themselves and trigger ``busy_mode`` handling (interrupt, steer, queue).
+    """
+    handoff = _TURN_HANDOFF.get()
+    if handoff is not None:
+        handoff()
+
+
+class ArrivalOrders:
+    """One :class:`ArrivalOrder` per key, forgotten once nobody waits in it."""
+
+    def __init__(self) -> None:
+        self._orders: dict = {}
+
+    def join(self, key: object) -> "_Place":
+        order = self._orders.get(key) or self._orders.setdefault(key, ArrivalOrder())
+        place = order.join()
+
+        def forget(_: object) -> None:
+            if order._last is place.left and self._orders.get(key) is order:
+                del self._orders[key]
+
+        place.left.add_done_callback(forget)
+        return place
+
+
 class _Place:
     def __init__(self, before: Optional[asyncio.Future]) -> None:
         self._before = before
@@ -286,6 +324,15 @@ class _Place:
         """Wait until every handler that joined earlier has left."""
         if self._before is not None:
             await asyncio.shield(self._before)
+
+    @contextmanager
+    def handoff(self):
+        """Allow :func:`release_turn_handoff` to release this place mid-turn."""
+        token = _TURN_HANDOFF.set(self.leave)
+        try:
+            yield
+        finally:
+            _TURN_HANDOFF.reset(token)
 
     def __enter__(self) -> "_Place":
         return self

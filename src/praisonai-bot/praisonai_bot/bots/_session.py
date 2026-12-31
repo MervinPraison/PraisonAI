@@ -2628,6 +2628,12 @@ class BotSessionManager:
                                         own = _lent = agent.interrupt_controller = InterruptController()
                                     if hasattr(own, "is_protected"):
                                         controller.is_protected = own.is_protected
+                            # The turn now owns its durable claim, session lock,
+                            # and active-run registration: let any queued handler
+                            # waiting on ArrivalOrders enter chat() immediately so
+                            # durable ingress and busy_mode see it mid-turn.
+                            from ._debounce import release_turn_handoff
+                            release_turn_handoff()
                             # Prompt-cache-stability contract (Issue #3352): now
                             # that the per-turn tool/model swaps are applied, meter
                             # whether this turn's cached prompt prefix drifted from
