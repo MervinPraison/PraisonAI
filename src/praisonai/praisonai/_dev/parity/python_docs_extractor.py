@@ -16,7 +16,7 @@ Python docs are spread across multiple directories:
 from pathlib import Path
 from typing import List, Optional, Set
 
-from .docs_extractor import BaseDocsExtractor, DocsFeatures, DocsTopic
+from .docs_extractor import BaseDocsExtractor, DocsFeatures, DocsTopic, validate_docs_dir
 
 
 # Directories containing Python documentation (source of truth)
@@ -124,6 +124,7 @@ class PythonDocsExtractor(BaseDocsExtractor):
         Returns:
             DocsFeatures with all Python documentation topics
         """
+        validate_docs_dir(self.docs_root, "Python documentation root")
         features = DocsFeatures()
         categories = {}
         

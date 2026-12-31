@@ -10,6 +10,57 @@ from pathlib import Path
 from typing import Dict, List, Optional, Protocol, Set
 import yaml
 
+from ._paths import find_repo_root
+
+
+def find_docs_root(repo_root: Optional[Path] = None) -> Path:
+    """
+    Locate the PraisonAIDocs ``docs/`` directory relative to the repo root.
+
+    Checks ``<repo>/PraisonAIDocs/docs`` (CI checkout layout) and
+    ``<repo>/../PraisonAIDocs/docs`` (sibling checkout layout). Raises
+    ``FileNotFoundError`` when neither exists so callers never silently
+    fall back to a machine-specific path or write zero-count trackers.
+    """
+    root = Path(repo_root).resolve() if repo_root is not None else find_repo_root()
+    candidates = (
+        root / "PraisonAIDocs" / "docs",
+        root.parent / "PraisonAIDocs" / "docs",
+    )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+
+    tried = ", ".join(str(c) for c in candidates)
+    raise FileNotFoundError(
+        f"Could not locate PraisonAIDocs/docs (checked: {tried}). "
+        "Clone PraisonAIDocs alongside the repository or pass --docs-root <path>."
+    )
+
+
+def validate_docs_dir(directory: Path, label: str = "Documentation directory") -> Path:
+    """
+    Verify that a documentation directory exists, is a directory, and is readable.
+
+    Raises:
+        FileNotFoundError: If ``directory`` does not exist.
+        NotADirectoryError: If ``directory`` is not a directory.
+        PermissionError: If ``directory`` cannot be read.
+    """
+    path = Path(directory)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{label} does not exist: {path}. "
+            "Pass --docs-root <path> pointing to a valid PraisonAIDocs/docs checkout."
+        )
+    if not path.is_dir():
+        raise NotADirectoryError(f"{label} is not a directory: {path}")
+    try:
+        next(path.iterdir(), None)
+    except PermissionError as exc:
+        raise PermissionError(f"{label} is not readable: {path}") from exc
+    return path
+
 
 @dataclass
 class DocsTopic:
@@ -74,7 +125,7 @@ class BaseDocsExtractor:
     def __init__(self, docs_root: Optional[Path] = None):
         """Initialize extractor with documentation root path."""
         if docs_root is None:
-            docs_root = Path("/Users/praison/PraisonAIDocs/docs")
+            docs_root = find_docs_root()
         self.docs_root = Path(docs_root).resolve()
     
     def _parse_frontmatter(self, file_path: Path) -> Dict[str, str]:
