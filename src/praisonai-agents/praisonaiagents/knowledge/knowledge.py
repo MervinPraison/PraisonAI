@@ -1081,7 +1081,7 @@ class Knowledge:
                 if pending:
                     kept = self._delete_stale_chunks(
                         self._unshared_chunks(tracker, filepath, pending), filepath)
-                    tracker.drop_memory_ids(filepath, [i for i in pending if i not in kept], kept)
+                    tracker._drop_memory_ids(filepath, [i for i in pending if i not in kept], kept)
 
                 # Check if file has changed (for incremental indexing)
                 if incremental and not force and not tracker.has_changed(filepath):

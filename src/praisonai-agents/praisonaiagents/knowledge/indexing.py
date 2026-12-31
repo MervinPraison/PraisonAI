@@ -451,7 +451,7 @@ class FileTracker:
             record["memory_ids"] = list(memory_ids)
         self._tracked[self._key(filepath)] = record
 
-    def drop_memory_ids(self, filepath: str, deleted: List[str], still_stale: List[str]) -> None:
+    def _drop_memory_ids(self, filepath: str, deleted: List[str], still_stale: List[str]) -> None:
         """Take ``deleted`` out of the file's record; ``still_stale`` are to be tried again."""
         record = self._tracked.get(self._key(filepath))
         if record is not None:
