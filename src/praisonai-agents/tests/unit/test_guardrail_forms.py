@@ -263,11 +263,16 @@ def test_tool_verdict_forms(case, asynchronous, fail_open, direction):
     method = "validate_tool_call" if direction == "input" else "validate_tool_result"
 
     # An explicit denial blocks whatever fail_open says; only an error or an
-    # unreadable verdict follows it. A success without a value keeps it.
+    # unreadable verdict follows it. A success without a value keeps it,
+    # except a tuple (True, None) in the base chain's result direction:
+    # that is an explicit rewrite to None. The per-tool convention reads
+    # (True, None) as unchanged, as does the arguments direction, where
+    # None is not a dict of arguments.
     ok = kind != "deny" and (kind != "error" or fail_open)
     threaded = rewrite if kind == "allow-rewrite" else value
+    base_threaded = None if TOOL_VERDICT_IDS[case] == "tuple-allow-none" and direction == "output" else threaded
     chain = GuardrailChain([member], fail_open=fail_open)
-    assert getattr(chain, method)("lookup", value) == (ok, threaded if ok else value)
+    assert getattr(chain, method)("lookup", value) == (ok, base_threaded if ok else value)
 
     per_tool = build_tool_guardrails(
         GuardrailChain([member], fail_open=fail_open), direction)
@@ -282,6 +287,52 @@ def test_tool_verdict_forms(case, asynchronous, fail_open, direction):
         assert got == (reason or echoed or f"rejected by an {direction} guardrail")
     else:
         assert "failed" in got
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("rewrite", [None, "", {}], ids=["none", "empty-text", "empty-dict"])
+def test_explicit_falsy_tool_result_rewrite_is_preserved(rewrite, asynchronous):
+    seen = []
+
+    class Observe:
+        def validate_tool_result(self, tool_name, result, **kwargs):
+            seen.append(result)
+            return True, result
+
+    chain = GuardrailChain([ToolVerdict((True, rewrite), asynchronous), Observe()])
+    ok, got = chain.validate_tool_result("lookup", "secret")
+    assert ok and got == rewrite and type(got) is type(rewrite)
+    assert seen == [rewrite]  # the next member threads the rewrite, not the original
+
+
+@pytest.mark.parametrize("rewrite, expected", [(None, {"q": "x"}), ({}, {})],
+                         ids=["none-keeps-arguments", "empty-dict-clears-arguments"])
+def test_tool_call_none_and_empty_dict(rewrite, expected):
+    chain = GuardrailChain([ToolVerdict((True, rewrite))])
+    assert chain.validate_tool_call("lookup", {"q": "x"}) == (True, expected)
+
+
+@pytest.mark.parametrize("direction, method, value", [
+    ("input", "validate_tool_call", {"q": "x"}),
+    ("output", "validate_tool_result", "secret"),
+])
+def test_per_tool_function_none_means_unchanged(direction, method, value):
+    chain = build_tool_guardrails(lambda v: (True, None), direction)
+    assert getattr(chain, method)("lookup", value) == (True, value)
+
+
+@pytest.mark.parametrize("method", ["validate_input", "validate_output"])
+@pytest.mark.parametrize("rewrite, expected", [("", ""), (None, "x"), ({}, "x")],
+                         ids=["empty-text", "none-keeps-text", "dict-keeps-text"])
+def test_text_rewrite_forms(method, rewrite, expected):
+    class Text:
+        def validate_input(self, content, **kwargs):
+            return True, rewrite
+
+        def validate_output(self, content, **kwargs):
+            return True, rewrite
+
+    assert getattr(GuardrailChain([Text()]), method)("x") == (True, expected)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])

@@ -238,8 +238,11 @@ class ToolGuardrailChain(GuardrailChain):
                 # returned GuardrailRetry, async) before unpacking, as the
                 # agent-wide chain does: an explicit denial must not become
                 # an unpacking error that fail_open then allows through.
+                # Per-tool convention (module docstring): (True, None)
+                # allows the original through unchanged, unlike the base
+                # chain's tool-result direction, where it is a rewrite.
                 ok, processed, reason = _read_tool_verdict(
-                    method(tool_name, value, **kwargs), value)
+                    method(tool_name, value, **kwargs), value, keep_on_none=True)
             except GuardrailRetry as e:
                 return False, e.feedback  # the author's message to the model, as it is
             except Exception as e:  # noqa: BLE001

@@ -35,14 +35,19 @@ def _read_verdict(outcome: Any, content: Any) -> Tuple[bool, Any]:
     return True, content if value is None or isinstance(content, str) else value
 
 
-def _read_tool_verdict(outcome: Any, value: Any) -> Tuple[bool, Any, str]:
+def _read_tool_verdict(outcome: Any, value: Any, keep_on_none: bool = False) -> Tuple[bool, Any, str]:
     """``(ok, value to thread on, denial reason)`` from any form a tool guardrail may return.
 
     The tool directions read a verdict exactly as ``_read_verdict`` reads one
     for input/output -- a ``(ok, value)`` tuple, a bare bool, a
     ``GuardrailResult``, a returned ``GuardrailRetry``, any of them awaited --
     so an explicit denial is a denial, never an unpacking error for
-    ``fail_open`` to wave through. A success carrying no value keeps
+    ``fail_open`` to wave through. A tuple success is an explicit rewrite and
+    threads verbatim, ``None``/``""``/``{}`` included, unless ``keep_on_none``
+    applies that scope's ``(True, None)``-means-unchanged convention (the
+    per-tool chain, and the arguments direction, where ``None`` is not a
+    dict of arguments). A success carrying no value at all -- a bare
+    ``True``, a ``GuardrailResult`` whose ``result`` is ``None`` -- keeps
     ``value``. The reason is only the text the author gave; a denial echoing
     the arguments back has none. Anything unreadable raises, for the caller
     to settle by ``fail_open`` like any other guardrail error.
@@ -62,7 +67,7 @@ def _read_tool_verdict(outcome: Any, value: Any) -> Tuple[bool, Any, str]:
         raise TypeError(f"guardrail returned {type(outcome).__name__}; expected a verdict")
     ok, data = outcome
     if ok:
-        return True, value if data is None else data, ""
+        return True, value if data is None and keep_on_none else data, ""
     return False, value, data if isinstance(data, str) else ""
 
 
@@ -163,7 +168,8 @@ class GuardrailChain:
                 continue
             try:
                 is_valid, processed, _reason = _read_tool_verdict(
-                    method(tool_name, value, **kwargs), value)
+                    method(tool_name, value, **kwargs), value,
+                    keep_on_none=method_name == "validate_tool_call")
             except GuardrailRetry:
                 return False, value
             except Exception:
