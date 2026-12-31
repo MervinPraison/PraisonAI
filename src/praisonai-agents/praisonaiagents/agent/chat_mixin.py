@@ -937,7 +937,7 @@ class ChatMixin:
         if self._hook_runner.registry.has_hooks(HookEvent.AFTER_AGENT):
             data = self._build_after_agent_input(prompt, text, start_time, tools_used)
             results = self._hook_runner.execute_sync(HookEvent.AFTER_AGENT, data)
-            text = self._apply_after_agent_results(text, data, results)
+            text = self._apply_after_agent_results(text, data, results, update_history=False)
         return text
 
     def _finish_stream_turn(self, prompt, response_text, start_time):

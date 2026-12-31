@@ -58,7 +58,12 @@ def test_after_agent_can_change_the_refusal(stub, route):  # noqa: F811
         return HookResult.allow()
 
     registry.register_function(HookEvent.AFTER_AGENT, reword)
-    assert list(_agent(route, stub, hooks=registry).iter_stream("go")) == ["Not allowed."]
+    agent = _agent(route, stub, hooks=registry)
+    earlier = {"role": "assistant", "content": REFUSAL}
+    agent.chat_history.append(earlier.copy())
+
+    assert list(agent.iter_stream("go")) == ["Not allowed."]
+    assert agent.chat_history == [earlier]
 
 
 def test_a_refusal_after_a_tool_is_shown(stub):  # noqa: F811
