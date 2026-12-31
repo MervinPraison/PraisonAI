@@ -606,6 +606,15 @@ _EXCEPTION_NAME_CATEGORIES: Dict[str, ErrorCategory] = {
 }
 
 
+# An error that arrives inside a stream has no HTTP status, only the provider's own code.
+_PROVIDER_CODE_CATEGORIES: Dict[str, ErrorCategory] = {
+    "server_error": ErrorCategory.TRANSIENT,
+    "overloaded_error": ErrorCategory.TRANSIENT,
+    "rate_limit_exceeded": ErrorCategory.RATE_LIMIT,
+    "rate_limit_error": ErrorCategory.RATE_LIMIT,
+}
+
+
 def _extract_status_code(error: Exception) -> Optional[int]:
     """Extract an HTTP status code from a provider exception, if present.
 
@@ -734,6 +743,11 @@ def _classify_by_type_and_code(error: Exception) -> Optional[ErrorCategory]:
         name = cls.__name__.lower()
         if name in _EXCEPTION_NAME_CATEGORIES:
             return _EXCEPTION_NAME_CATEGORIES[name]
+
+    # 3. The provider's code of an error without a status.
+    for value in (getattr(error, "code", None), getattr(error, "type", None)):
+        if isinstance(value, str) and value.lower() in _PROVIDER_CODE_CATEGORIES:
+            return _PROVIDER_CODE_CATEGORIES[value.lower()]
 
     return None
 

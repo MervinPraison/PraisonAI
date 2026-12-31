@@ -68,7 +68,7 @@ jobs:
           set -euo pipefail
           python -c 'from praisonaiagents.llm._fast_client import _env_reason; from praisonaiagents.llm._fast_transport import FastTransport; why = _env_reason(FastTransport()); assert why is None, f"fast path off: {why}"'
           python -m pytest tests/unit/llm/test_fast_llm_path.py tests/unit/llm/test_fast_responses_path.py \
-            tests/unit/llm/test_fast_transport.py tests/unit/llm/test_openai_client_lifecycle.py \
+            tests/unit/llm/test_fast_transport.py tests/unit/llm/test_fast_stream.py tests/unit/llm/test_openai_client_lifecycle.py \
             -q --timeout=60 -rfEs | tee "$RUNNER_TEMP/tests.txt"
       - name: Write down what failed
         if: failure() && github.event_name == 'schedule' && matrix.openai != 'pre-release'
