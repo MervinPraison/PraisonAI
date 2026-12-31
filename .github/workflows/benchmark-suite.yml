@@ -1,17 +1,17 @@
 name: Benchmark Suite (21 metrics)
 
 # Manual only: run it from the Actions tab when you want numbers. It never runs
-# on pull requests or on a schedule. Results (results.json, REPORT.md and, when
-# both A and B are measured, COMPARE.md) are uploaded as an artifact and shown
-# in the job summary.
+# on pull requests or on a schedule. Results (results.json, REPORT.md and one
+# COMPARE file for each pair that was measured) are uploaded as an artifact and
+# shown in the job summary.
 
 on:
   workflow_dispatch:
     inputs:
       profile:
-        description: 'quick (A vs B with A/A noise check, ~15 min) | standard (all PraisonAI targets) | full'
+        description: 'quick (A vs B with A/A noise check, ~15 min) | native (PRAISONAI_NATIVE off vs on) | scenarios (native, many agents, command line) | standard (all PraisonAI targets) | full'
         type: choice
-        options: [quick, standard, full]
+        options: [quick, native, scenarios, standard, full]
         default: quick
       frameworks:
         description: "Comma-separated ids from frameworks.json, or 'all' (empty = the profile's default)"
@@ -34,6 +34,8 @@ jobs:
   benchmark:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 240
+    env:
+      PYTHONUTF8: '1'  # Windows writes cp1252 by default, which has no arrow for the reports
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,14 +64,19 @@ jobs:
           if [ "$RUNNER_OS" != "Linux" ]; then args+=(--no-rust); fi
           python src/praisonai/benchmarks/suite/bench.py "${args[@]}"
           cat bench-results/REPORT.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Compare A vs B
+      - name: Compare the pairs that were measured
         shell: bash
         run: |
-          if python -c "import json,sys; f=json.load(open('bench-results/results.json'))['frameworks']; sys.exit(0 if {'praisonaiagents-A','praisonaiagents-B'} <= set(f) else 1)"; then
-            python src/praisonai/benchmarks/suite/bench.py compare bench-results/results.json bench-results/results.json \
-              --baseline-id praisonaiagents-A --candidate-id praisonaiagents-B --out bench-results/COMPARE.md
-            cat bench-results/COMPARE.md >> "$GITHUB_STEP_SUMMARY"
-          fi
+          # A: last release, B: this checkout, C: this checkout with PRAISONAI_NATIVE=1.
+          for pair in "praisonaiagents-A praisonaiagents-B" "praisonaiagents-B praisonaiagents-C" "praisonai-B praisonai-C"; do
+            read -r before after <<< "$pair"
+            if python -c "import json,sys; f=json.load(open('bench-results/results.json'))['frameworks']; sys.exit(0 if set(sys.argv[1:]) <= set(f) else 1)" "$before" "$after"; then
+              out="bench-results/COMPARE-$after.md"
+              python src/praisonai/benchmarks/suite/bench.py compare bench-results/results.json bench-results/results.json \
+                --baseline-id "$before" --candidate-id "$after" --out "$out"
+              { echo "## $before to $after"; cat "$out"; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

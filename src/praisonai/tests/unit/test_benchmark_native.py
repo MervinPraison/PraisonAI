@@ -2,9 +2,13 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
+import yaml
 
 SUITE = Path(__file__).resolve().parents[2] / "benchmarks" / "suite"
 
@@ -130,3 +134,45 @@ def test_a_target_with_the_flag_off_is_not_asked_to_confirm():
     b = {"metrics": {}, "workloads": {"single": [ok]}}
     c = {"metrics": {}, "target_env": {"PRAISONAI_NATIVE": "0"}, "workloads": {"single": [dict(ok)]}}
     assert not any("Native fast path" in r[1] for r in report.health(b, c))
+
+
+def _workflow():
+    text = (SUITE.parents[3] / ".github/workflows/benchmark-suite.yml").read_text(encoding="utf-8")
+    return yaml.load(text, yaml.BaseLoader)  # BaseLoader: the key ``on`` stays a text
+
+
+def test_the_workflow_offers_every_profile():
+    options = _workflow()["on"]["workflow_dispatch"]["inputs"]["profile"]["options"]
+    assert sorted(options) == sorted(_load("bench").PROFILES)
+
+
+def test_the_workflow_writes_reports_as_utf_8():
+    assert _workflow()["jobs"]["benchmark"]["env"]["PYTHONUTF8"] == "1"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs bash")
+@pytest.mark.parametrize("measured, pairs", [
+    (["praisonaiagents-A", "praisonaiagents-B"], [("praisonaiagents-A", "praisonaiagents-B")]),
+    (["praisonaiagents-B", "praisonaiagents-C", "openai-direct"], [("praisonaiagents-B", "praisonaiagents-C")]),
+    (["praisonaiagents-B", "praisonaiagents-C", "praisonai-B", "praisonai-C"],
+     [("praisonaiagents-B", "praisonaiagents-C"), ("praisonai-B", "praisonai-C")]),
+    (["openai-direct"], []),
+])
+def test_the_workflow_compares_each_measured_pair(tmp_path, measured, pairs):
+    step = next(step for step in _workflow()["jobs"]["benchmark"]["steps"]
+                if step.get("name") == "Compare the pairs that were measured")
+    (tmp_path / "bench-results").mkdir()
+    (tmp_path / "bench-results/results.json").write_text(json.dumps({"frameworks": dict.fromkeys(measured, {})}))
+    fake = tmp_path / "src/praisonai/benchmarks/suite/bench.py"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("import sys\na = sys.argv\nopen(a[a.index('--out') + 1], 'w').write(' '.join(a[1:]) + '\\n')\n")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/python").symlink_to(sys.executable)
+    env = {**os.environ, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+           "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+    subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=tmp_path, env=env, check=True)
+    summary = tmp_path / "summary.md"
+    text = summary.read_text() if summary.exists() else ""
+    assert [line for line in text.splitlines() if line.startswith("## ")] == [f"## {a} to {b}" for a, b in pairs]
+    for before, after in pairs:
+        assert f"--baseline-id {before} --candidate-id {after}" in text

@@ -137,6 +137,11 @@ def pytest_collection_finish(session):
     gc.freeze()
 
 
+def pytest_sessionfinish(session):
+    """Undo the freeze of the run, for a process that goes on after it."""
+    gc.unfreeze()
+
+
 _ALLOWED_HOST_PREFIXES = ("127.", "10.", "192.168.", "169.254.")
 _ALLOWED_HOSTS = {"::1", "localhost", "0.0.0.0", ""}
 

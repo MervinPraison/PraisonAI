@@ -1398,7 +1398,14 @@ def test_sync_bridge_cancellation_disconnects_in_progress_request(monkeypatch, t
                 model="gpt-4o-mini", messages=[{"role": "user", "content": "hi"}]))
             received = bytearray()
             while b'"content":"hi"' not in received:
-                chunk = await asyncio.wait_for(loop.sock_recv(peer, 4096), timeout=2)
+                read = asyncio.ensure_future(loop.sock_recv(peer, 4096))
+                done, _ = await asyncio.wait({read, task}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+                if read not in done:  # show why no request came, not only that none did
+                    read.cancel()
+                    assert task in done, f"no request within 10 s, got {bytes(received)!r}"
+                    task.result()
+                    pytest.fail(f"the call returned before writing the request, got {bytes(received)!r}")
+                chunk = read.result()
                 assert chunk, "connection closed before writing the request"
                 received.extend(chunk)
             task.cancel()

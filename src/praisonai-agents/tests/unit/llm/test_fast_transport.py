@@ -4,6 +4,7 @@ import asyncio
 import gc
 import gzip
 import logging
+import select
 import socket
 import sys
 import threading
@@ -30,7 +31,7 @@ class RawServer:
     """A loopback HTTP/1.1 server; ``reply(request)`` returns raw response bytes or None (hang)."""
 
     def __init__(self, reply):
-        self.reply, self.requests, self.peers = reply, [], []
+        self.reply, self.requests, self.peers, self.conns = reply, [], [], []
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(64)
@@ -45,6 +46,7 @@ class RawServer:
                 conn, peer = self.sock.accept()
             except OSError:
                 return
+            self.conns.append(conn)
             self.peers.append(peer)
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
@@ -178,8 +180,10 @@ def test_idle_connection_closed_by_the_server_is_dropped(server):
     t = FastTransport()
     t.send("POST", srv.url, H, b"{}", (5, 5))
     (conn, _), = t._idle[("http", "127.0.0.1", srv.port, None, None)]
-    conn.sock.shutdown(socket.SHUT_RD)  # looks like a server FIN: readable at EOF
+    srv.conns[0].shutdown(socket.SHUT_RDWR)  # the server closes it, without having said so
+    assert select.select([conn.sock], [], [], 5)[0]  # its FIN has arrived
     assert t.send("POST", srv.url, H, b"{}", (5, 5))[0] == 200
+    assert len(srv.peers) == 2
 
 
 def test_pool_is_thread_safe(server):

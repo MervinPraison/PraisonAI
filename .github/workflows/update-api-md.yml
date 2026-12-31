@@ -12,6 +12,12 @@ on:
 permissions:
   contents: write
 
+# Overlapping runs regenerate the same file, so the later one could not be rebased.
+# Queue them; each run checks out main when it starts.
+concurrency:
+  group: update-api-md
+  cancel-in-progress: false
+
 jobs:
   update-api-md:
     runs-on: ubuntu-latest
@@ -37,24 +43,6 @@ jobs:
         cd $GITHUB_WORKSPACE
         python3 src/praisonai/scripts/generate_api_md.py
         
-    - name: Check for changes
-      id: check_changes
-      run: |
-        if git diff --quiet api.md; then
-          echo "changes=false" >> $GITHUB_OUTPUT
-          echo "No changes to api.md"
-        else
-          echo "changes=true" >> $GITHUB_OUTPUT
-          echo "api.md has been updated"
-          git diff api.md | head -50
-        fi
-
     - name: Commit and push changes
-      if: steps.check_changes.outputs.changes == 'true'
-      uses: stefanzweifel/git-auto-commit-action@v5
-      with:
-        commit_message: "docs: auto-update api.md [skip ci]"
-        file_pattern: 'api.md'
-        commit_user_name: "MervinPraison"
-        commit_user_email: "454862+MervinPraison@users.noreply.github.com"
-        commit_author: "MervinPraison <454862+MervinPraison@users.noreply.github.com>"
+      run: |
+        bash .github/scripts/push_generated.sh "docs: auto-update api.md [skip ci]" api.md

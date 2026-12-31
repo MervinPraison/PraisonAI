@@ -344,14 +344,14 @@ def git_commit_files(message: str, rel_paths: list[str], root: Optional[Path] = 
         capture_output=True,
     )
     if result.returncode == 0:
-        # An earlier run can have committed and then failed to push.
-        ahead = subprocess.run(
-            ["git", "rev-list", "--count", "origin/main..HEAD"],
+        # An earlier run can have made this commit and then failed to push it.
+        unpushed = subprocess.run(
+            ["git", "log", "--format=%s", "origin/main..HEAD"],
             cwd=root,
             capture_output=True,
             text=True,
-        ).stdout.strip()
-        if ahead in ("", "0"):
+        ).stdout.splitlines()
+        if message not in unpushed:
             print(f"  ⏭️  Nothing to commit for: {message}")
             return False
     else:
