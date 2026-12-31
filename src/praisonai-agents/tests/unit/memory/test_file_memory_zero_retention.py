@@ -224,3 +224,39 @@ def test_duplicate_import_ids_preserve_each_compression_record(tmp_path, content
     assert summary == "Compressed context: " + " | ".join(selected) + "..."
     assert [item["content"] for item in reopened.export()["short_term"]] == (contents[-keep:] if keep else [])
     assert reopened.export()["long_term"][0]["metadata"]["items_compressed"] == len(selected)
+
+
+@pytest.mark.parametrize("reply", ["", "  \n", None])
+def test_empty_model_summary_preserves_persisted_memories(tmp_path, reply):
+    memory = FileMemory(user_id="blank", base_path=tmp_path, config={"auto_promote": False})
+    memory.add_short_term("Ship to Leeds")
+    memory.add_short_term("Use express delivery")
+    before = memory.export()
+
+    result = memory.compress(llm_func=lambda prompt: reply, max_items=0)
+    reopened = FileMemory(user_id="blank", base_path=tmp_path)
+    assert reopened.export()["short_term"] == before["short_term"]
+    assert reopened.export()["long_term"] == []
+    assert result == ""
+
+    assert reopened.compress(llm_func=lambda prompt: "Express to Leeds", max_items=0) == "Express to Leeds"
+    assert reopened.export()["short_term"] == []
+
+
+def test_blank_retry_summary_keeps_surviving_records(tmp_path):
+    memory = FileMemory(user_id="retry", base_path=tmp_path,
+                        config={"short_term_limit": 2, "auto_promote": False})
+    memory.add_short_term("old")
+    memory.add_short_term("survivor")
+
+    def summarize(prompt):
+        if "- old" in prompt:
+            memory.add_short_term("new")
+            return "stale summary"
+        return "  "
+
+    result = memory.compress(llm_func=summarize, max_items=0)
+    data = FileMemory(user_id="retry", base_path=tmp_path).export()
+    assert [item["content"] for item in data["short_term"]] == ["survivor", "new"]
+    assert data["long_term"] == []
+    assert result == ""
