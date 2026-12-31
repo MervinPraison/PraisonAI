@@ -223,8 +223,214 @@ class TestRagQueryEnvVars:
         assert seen_cli["rag_config"].rerank is True
         assert seen_cli["rag_config"].model == "env-model"
 
+    def test_env_and_cli_override_yaml_knowledge_vector_store_and_retrieval(self, monkeypatch, tmp_path):
+        cfg_file = tmp_path / "rag_knowledge.yaml"
+        cfg_file.write_text(
+            "knowledge:\n"
+            "  vector_store:\n"
+            "    provider: chroma\n"
+            "    config:\n"
+            "      collection_name: yaml_coll\n"
+            "      path: /tmp/yaml_store\n"
+            "  retrieval:\n"
+            "    strategy: basic\n",
+            encoding="utf-8",
+        )
+
+        # Without env or CLI, YAML knowledge.vector_store & retrieval are preserved
+        res_yaml, seen_yaml = _capture_query(["Q?", "-f", str(cfg_file)], monkeypatch=monkeypatch, tmp_path=tmp_path)
+        assert res_yaml.exit_code == 0, res_yaml.output
+        assert seen_yaml["knowledge_config"]["vector_store"]["config"]["collection_name"] == "yaml_coll"
+        assert seen_yaml["knowledge_config"]["vector_store"]["config"]["path"] == "/tmp/yaml_store"
+        assert seen_yaml["knowledge_config"]["retrieval"]["strategy"] == "basic"
+        assert seen_yaml["rag_config"].retrieval_strategy == RetrievalStrategy.BASIC
+
+        # PRAISONAI_COLLECTION and PRAISONAI_HYBRID override YAML knowledge.vector_store & knowledge.retrieval
+        monkeypatch.setenv("PRAISONAI_COLLECTION", "env_coll")
+        monkeypatch.setenv("PRAISONAI_HYBRID", "true")
+        res_env, seen_env = _capture_query(["Q?", "-f", str(cfg_file)], monkeypatch=monkeypatch, tmp_path=tmp_path)
+        assert res_env.exit_code == 0, res_env.output
+        assert seen_env["knowledge_config"]["vector_store"]["config"]["collection_name"] == "env_coll"
+        assert seen_env["knowledge_config"]["vector_store"]["config"]["path"] == "./.praisonai/knowledge/env_coll"
+        assert seen_env["knowledge_config"]["retrieval"]["strategy"] == "hybrid"
+        assert seen_env["rag_config"].retrieval_strategy == RetrievalStrategy.HYBRID
+
+        # Explicit CLI --collection and --no-hybrid override both env vars and YAML
+        res_cli, seen_cli = _capture_query(
+            ["Q?", "-f", str(cfg_file), "--collection", "cli_coll", "--no-hybrid"],
+            monkeypatch=monkeypatch,
+            tmp_path=tmp_path,
+        )
+        assert res_cli.exit_code == 0, res_cli.output
+        assert seen_cli["knowledge_config"]["vector_store"]["config"]["collection_name"] == "cli_coll"
+        assert seen_cli["knowledge_config"]["vector_store"]["config"]["path"] == "./.praisonai/knowledge/cli_coll"
+        assert seen_cli["knowledge_config"]["retrieval"]["strategy"] == "basic"
+        assert seen_cli["rag_config"].retrieval_strategy == RetrievalStrategy.BASIC
+
+    def test_env_false_and_cli_hybrid_override_yaml_knowledge_retrieval_hybrid(self, monkeypatch, tmp_path):
+        cfg_file = tmp_path / "rag_hybrid.yaml"
+        cfg_file.write_text(
+            "knowledge:\n"
+            "  retrieval:\n"
+            "    strategy: hybrid\n",
+            encoding="utf-8",
+        )
+
+        # YAML knowledge.retrieval.strategy=hybrid applies when env and CLI are unset
+        res_yaml, seen_yaml = _capture_query(["Q?", "-f", str(cfg_file)], monkeypatch=monkeypatch, tmp_path=tmp_path)
+        assert res_yaml.exit_code == 0, res_yaml.output
+        assert seen_yaml["knowledge_config"]["retrieval"]["strategy"] == "hybrid"
+        assert seen_yaml["rag_config"].retrieval_strategy == RetrievalStrategy.HYBRID
+
+        # PRAISONAI_HYBRID=false overrides YAML knowledge.retrieval.strategy=hybrid
+        monkeypatch.setenv("PRAISONAI_HYBRID", "false")
+        res_env, seen_env = _capture_query(["Q?", "-f", str(cfg_file)], monkeypatch=monkeypatch, tmp_path=tmp_path)
+        assert res_env.exit_code == 0, res_env.output
+        assert seen_env["knowledge_config"]["retrieval"]["strategy"] == "basic"
+        assert seen_env["rag_config"].retrieval_strategy == RetrievalStrategy.BASIC
+
+        # Explicit CLI --hybrid overrides PRAISONAI_HYBRID=false and YAML
+        res_cli, seen_cli = _capture_query(
+            ["Q?", "-f", str(cfg_file), "--hybrid"],
+            monkeypatch=monkeypatch,
+            tmp_path=tmp_path,
+        )
+        assert res_cli.exit_code == 0, res_cli.output
+        assert seen_cli["knowledge_config"]["retrieval"]["strategy"] == "hybrid"
+        assert seen_cli["rag_config"].retrieval_strategy == RetrievalStrategy.HYBRID
+
+    def test_build_knowledge_config_does_not_mutate_file_config(self):
+        original = {
+            "knowledge": {
+                "vector_store": {
+                    "provider": "qdrant",
+                    "config": {"collection_name": "yaml_qdrant", "url": "http://localhost:6333"},
+                },
+                "retrieval": {"strategy": "basic", "alpha": 0.5},
+            }
+        }
+        built = rag._build_knowledge_config(
+            original,
+            collection="override_coll",
+            collection_override=True,
+            hybrid=True,
+            hybrid_override=True,
+        )
+        assert built["vector_store"]["provider"] == "qdrant"
+        assert built["vector_store"]["config"]["collection_name"] == "override_coll"
+        assert built["vector_store"]["config"]["url"] == "http://localhost:6333"
+        assert built["retrieval"] == {"strategy": "hybrid", "alpha": 0.5}
+        # Input dict must remain unmutated
+        assert original["knowledge"]["vector_store"]["config"]["collection_name"] == "yaml_qdrant"
+        assert original["knowledge"]["retrieval"]["strategy"] == "basic"
+
+    @pytest.mark.parametrize("yaml_top_k", ["true", "false", "0", "-3", "1.5", '"not-an-int"'])
+    def test_invalid_yaml_top_k_rejected_cleanly(self, yaml_top_k, monkeypatch, tmp_path):
+        cfg_file = tmp_path / "bad_top_k.yaml"
+        cfg_file.write_text(f"retrieval:\n  top_k: {yaml_top_k}\n", encoding="utf-8")
+
+        result, _ = _capture_query(["Question?", "-f", str(cfg_file)], monkeypatch=monkeypatch, tmp_path=tmp_path)
+
+        assert result.exit_code == 1
+        assert "top_k" in result.output
+
 
 class TestOtherRagCommandsEnvVars:
+    def test_rag_index_env_and_cli_override_yaml_vector_store(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        doc = tmp_path / "doc.md"
+        doc.write_text("hello\n", encoding="utf-8")
+        cfg_file = tmp_path / "index.yaml"
+        cfg_file.write_text(
+            "knowledge:\n"
+            "  vector_store:\n"
+            "    provider: chroma\n"
+            "    config:\n"
+            "      collection_name: yaml_idx\n"
+            "      path: /tmp/yaml_idx\n",
+            encoding="utf-8",
+        )
+        seen = []
+
+        class FakeKnowledge:
+            def __init__(self, config=None, verbose=False):
+                seen.append(config["vector_store"]["config"]["collection_name"])
+
+            def add(self, source, **scope):
+                return {"results": ["c1"]}
+
+        with patch("praisonaiagents.knowledge.Knowledge", FakeKnowledge):
+            res_yaml = runner.invoke(rag.app, ["index", str(doc), "-f", str(cfg_file)])
+            monkeypatch.setenv("PRAISONAI_COLLECTION", "env_idx")
+            res_env = runner.invoke(rag.app, ["index", str(doc), "-f", str(cfg_file)])
+            res_cli = runner.invoke(rag.app, ["index", str(doc), "-f", str(cfg_file), "-c", "cli_idx"])
+
+        assert res_yaml.exit_code == 0, res_yaml.output
+        assert res_env.exit_code == 0, res_env.output
+        assert res_cli.exit_code == 0, res_cli.output
+        assert seen == ["yaml_idx", "env_idx", "cli_idx"]
+
+    def test_rag_chat_and_serve_env_and_cli_override_yaml_knowledge(self, monkeypatch, tmp_path):
+        pytest.importorskip("fastapi")
+        monkeypatch.chdir(tmp_path)
+        cfg_file = tmp_path / "chat_serve.yaml"
+        cfg_file.write_text(
+            "knowledge:\n"
+            "  vector_store:\n"
+            "    provider: chroma\n"
+            "    config:\n"
+            "      collection_name: yaml_cs\n"
+            "      path: /tmp/yaml_cs\n"
+            "  retrieval:\n"
+            "    strategy: basic\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("PRAISONAI_COLLECTION", "env_cs")
+        monkeypatch.setenv("PRAISONAI_HYBRID", "true")
+
+        seen_chat = []
+
+        class FakeKnowledge:
+            def __init__(self, config=None, verbose=False):
+                seen_chat.append(config)
+
+        class FakeRAG:
+            def __init__(self, knowledge=None, config=None, **kwargs):
+                pass
+
+        with patch("praisonaiagents.knowledge.Knowledge", FakeKnowledge), \
+                patch("praisonaiagents.rag.RAG", FakeRAG):
+            res_chat_env = runner.invoke(rag.app, ["chat", "-f", str(cfg_file)], input="exit\n")
+            res_chat_cli = runner.invoke(
+                rag.app,
+                ["chat", "-f", str(cfg_file), "-c", "cli_cs", "--no-hybrid"],
+                input="exit\n",
+            )
+
+        assert res_chat_env.exit_code == 0, res_chat_env.output
+        assert res_chat_cli.exit_code == 0, res_chat_cli.output
+        assert seen_chat[0]["vector_store"]["config"]["collection_name"] == "env_cs"
+        assert seen_chat[0]["retrieval"]["strategy"] == "hybrid"
+        assert seen_chat[1]["vector_store"]["config"]["collection_name"] == "cli_cs"
+        assert seen_chat[1]["retrieval"]["strategy"] == "basic"
+
+        with patch("uvicorn.run"), \
+                patch("praisonaiagents.rag.RAG"), \
+                patch("praisonaiagents.knowledge.Knowledge") as mock_knowledge:
+            res_srv_env = runner.invoke(rag.app, ["serve", "-f", str(cfg_file)])
+            assert res_srv_env.exit_code == 0, res_srv_env.output
+            env_cfg = mock_knowledge.call_args.kwargs["config"]
+            assert env_cfg["vector_store"]["config"]["collection_name"] == "env_cs"
+            assert env_cfg["retrieval"]["strategy"] == "hybrid"
+
+            res_srv_cli = runner.invoke(
+                rag.app,
+                ["serve", "-f", str(cfg_file), "-c", "cli_cs", "--no-hybrid"],
+            )
+            assert res_srv_cli.exit_code == 0, res_srv_cli.output
+            cli_cfg = mock_knowledge.call_args.kwargs["config"]
+            assert cli_cfg["vector_store"]["config"]["collection_name"] == "cli_cs"
+            assert cli_cfg["retrieval"]["strategy"] == "basic"
     def test_rag_index_honors_collection_env_and_cli_override(self, monkeypatch, tmp_path):
         monkeypatch.chdir(tmp_path)
         doc = tmp_path / "doc.md"
