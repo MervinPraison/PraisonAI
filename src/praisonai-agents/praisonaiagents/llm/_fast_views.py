@@ -232,7 +232,7 @@ class FastView:
         raise AttributeError(f"{type(self).__name__!s} object has no attribute {name!r}")
 
     def __setattr__(self, name, value):
-        if name == "_request_id":
+        if name in ("_request_id", "_kids", "_lists"):  # the last two: restored by copy and pickle
             return object.__setattr__(self, name, value)
         if name.startswith("_"):
             raise AttributeError(name)
@@ -243,8 +243,11 @@ class FastView:
 
     def __reduce__(self):
         self._flush()
-        state = (None, {"_request_id": self._request_id}) if hasattr(self, "_request_id") else None
-        return type(self), (self._raw, self._kind, self._origin), state
+        # the child views go along, so that views copied or pickled together still share them
+        state = {"_kids": self._kids, "_lists": self._lists}
+        if hasattr(self, "_request_id"):
+            state["_request_id"] = self._request_id
+        return type(self), (self._raw, self._kind, self._origin), (None, state)
 
     def __copy__(self):
         """Shallow, like the SDK model's: own top-level fields, nested objects shared."""
