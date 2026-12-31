@@ -247,3 +247,72 @@ def test_mcp_import_errors_cleanly_on_unknown_editor_or_missing_file(tmp_path, m
     res_none, loader_none, _ = _invoke_cli(["import"])
     assert res_none.exit_code == 1
     loader_none.set.assert_not_called()
+
+
+def test_mcp_import_codex_tool_timeout_sec_converts_to_milliseconds(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex_cfg = tmp_path / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True)
+    codex_cfg.write_text(
+        '[mcp_servers.sentry]\n'
+        'url = "https://mcp.sentry.dev/mcp"\n'
+        'tool_timeout_sec = 30\n'
+        '\n'
+        '[mcp_servers.slow]\n'
+        'command = "npx"\n'
+        'args = ["-y", "slow-server"]\n'
+        'tool_timeout_sec = 45.5\n',
+        encoding="utf-8",
+    )
+
+    res, loader, _ = _invoke_cli(["import", "codex"])
+    assert res.exit_code == 0, res.output
+    saved = {call.args[0]: call.args[1] for call in loader.set.call_args_list}
+    assert saved["mcp.servers.sentry"]["timeout"] == 30000
+    assert saved["mcp.servers.slow"]["timeout"] == 45500
+
+    # End-to-end: MCPHandler reads stored ms timeout and passes 30s (not 1s) to MCP
+    from praisonai_code.cli.features.mcp import MCPHandler
+    from praisonaiagents.mcp.mcp import MCP
+
+    recorded = {}
+
+    def fake_init(self, target=None, args=None, **kw):
+        recorded["timeout"] = kw.get("timeout")
+
+    handler = MCPHandler(verbose=False)
+    handler.check_dependencies = lambda: (True, "")
+    with patch.object(MCP, "__init__", fake_init):
+        handler.create_mcp_from_server(saved["mcp.servers.sentry"])
+    assert recorded["timeout"] == 30
+
+
+def test_mcp_import_file_tool_timeout_sec_and_preserves_existing_ms_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex_file = tmp_path / "external-codex.toml"
+    codex_file.write_text(
+        '[mcp_servers.long_job]\n'
+        'url = "https://jobs.example.com/mcp"\n'
+        'tool_timeout_sec = 1200\n',
+        encoding="utf-8",
+    )
+    res, loader, _ = _invoke_cli(["import", "--file", str(codex_file)])
+    assert res.exit_code == 0, res.output
+    saved = {call.args[0]: call.args[1] for call in loader.set.call_args_list}
+    assert saved["mcp.servers.long_job"]["timeout"] == 1200000
+
+    # Existing millisecond timeouts in editor JSON configs must NOT be double-multiplied
+    cursor_cfg = tmp_path / ".cursor" / "mcp.json"
+    cursor_cfg.parent.mkdir(parents=True)
+    cursor_cfg.write_text(
+        '{"mcpServers": {'
+        '"standard_ms": {"url": "https://a.example.com/mcp", "timeout": 30000},'
+        '"small_ms": {"url": "https://b.example.com/mcp", "timeout": 500}'
+        '}}',
+        encoding="utf-8",
+    )
+    res2, loader2, _ = _invoke_cli(["import", "cursor"])
+    assert res2.exit_code == 0, res2.output
+    saved2 = {call.args[0]: call.args[1] for call in loader2.set.call_args_list}
+    assert saved2["mcp.servers.standard_ms"]["timeout"] == 30000
+    assert saved2["mcp.servers.small_ms"]["timeout"] == 500

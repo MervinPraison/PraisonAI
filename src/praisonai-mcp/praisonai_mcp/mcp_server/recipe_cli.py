@@ -19,9 +19,24 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import List
+from typing import Any, List
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_server_entry(existing: Any, incoming: Any) -> Any:
+    """Return ``incoming`` with any existing user ``env`` keys preserved underneath."""
+    if not (isinstance(existing, dict) and isinstance(incoming, dict)):
+        return incoming
+    merged = dict(incoming)
+    existing_env = existing.get("env")
+    if isinstance(existing_env, dict):
+        incoming_env = merged.get("env")
+        if isinstance(incoming_env, dict):
+            merged["env"] = {**existing_env, **incoming_env}
+        elif "env" not in merged:
+            merged["env"] = dict(existing_env)
+    return merged
 
 
 def write_client_config(path: str, config: dict) -> None:
@@ -39,8 +54,20 @@ def write_client_config(path: str, config: dict) -> None:
     for section, servers in config.items():
         if not isinstance(settings, dict) or not isinstance(settings.get(section, {}), dict):
             raise ValueError(f"{path} has an unexpected structure, so it was not changed")
+        existing_section = settings.get(section, {})
         # "server" describes one server, the other sections hold one entry per server.
-        settings[section] = servers if section == "server" else {**settings.get(section, {}), **servers}
+        if section == "server":
+            if isinstance(servers, dict) and existing_section.get("name") == servers.get("name"):
+                settings[section] = _merge_server_entry(existing_section, servers)
+            else:
+                settings[section] = servers
+        else:
+            merged_section = dict(existing_section)
+            for server_name, server_cfg in servers.items():
+                merged_section[server_name] = _merge_server_entry(
+                    existing_section.get(server_name), server_cfg
+                )
+            settings[section] = merged_section
     target.parent.mkdir(parents=True, exist_ok=True)
     # Written beside the file and moved over it, so a failed write keeps the old settings.
     target = Path(os.path.realpath(target))  # a linked settings file stays a link
