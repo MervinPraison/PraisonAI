@@ -9105,7 +9105,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     content = msg.get("content")
                     if isinstance(content, list):
                         from .openai_client import OpenAIClient
-                        converted = OpenAIClient._build_responses_content(content)
+                        converted = OpenAIClient._build_responses_content(content, role="assistant")
                         if converted:
                             input_items.append({"role": "assistant", "content": converted})
                     elif content and content.strip():
@@ -9141,7 +9141,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Responses message properties.
                     item = {"role": role}
                     item["content"] = OpenAIClient._build_responses_content(
-                        msg.get("content", "")
+                        msg.get("content", ""), role=role
                     )
                     input_items.append(item)
 

@@ -1558,7 +1558,7 @@ class OpenAIClient:
                 if role == "assistant" and msg.get("tool_calls"):
                     content = msg.get("content")
                     if isinstance(content, list):
-                        converted = self._build_responses_content(content)
+                        converted = self._build_responses_content(content, role="assistant")
                         if converted:
                             input_items.append({"role": "assistant", "content": converted})
                     elif content and content.strip():
@@ -1596,7 +1596,7 @@ class OpenAIClient:
                     # Responses message items accept role/content, not that record.
                     item = {"role": role}
                     item["content"] = self._build_responses_content(
-                        msg.get("content", "")
+                        msg.get("content", ""), role=role
                     )
                     input_items.append(item)
 
@@ -1749,10 +1749,16 @@ class OpenAIClient:
         )
 
     @classmethod
-    def _build_responses_content(cls, content: Any) -> Any:
-        """Translate Chat Completions content parts to Responses API parts."""
+    def _build_responses_content(cls, content: Any, role: str = "user") -> Any:
+        """Translate Chat Completions content parts to Responses API parts.
+
+        Text in an assistant message is ``output_text``; the Responses API
+        rejects ``input_text`` there.
+        """
         if not isinstance(content, list):
             return content
+
+        text_type = "output_text" if role == "assistant" else "input_text"
 
         responses_content: List[Any] = []
         for part in content:
@@ -1762,7 +1768,7 @@ class OpenAIClient:
             part_type = part.get("type")
             if part_type == "text":
                 responses_content.append({
-                    "type": "input_text",
+                    "type": text_type,
                     "text": part.get("text", ""),
                 })
             elif part_type == "image_url":
