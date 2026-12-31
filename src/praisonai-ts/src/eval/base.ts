@@ -197,10 +197,13 @@ export function relevanceCriterion(weight: number = 1.0): EvalCriteria {
         description: 'Output is relevant to input',
         weight,
         evaluator: (input, output) => {
-            const inputWords = new Set(input.toLowerCase().split(/\s+/));
-            const outputWords = output.toLowerCase().split(/\s+/);
-            const matches = outputWords.filter(w => inputWords.has(w)).length;
-            return Math.min(1, matches / Math.max(1, inputWords.size));
+            // Coverage of distinct input words: repeating one word must not
+            // stand in for the rest, and padding adds no empty "word".
+            const inputWords = new Set(input.toLowerCase().split(/\s+/).filter(Boolean));
+            if (inputWords.size === 0) return 1;
+            const outputWords = new Set(output.toLowerCase().split(/\s+/).filter(Boolean));
+            const matches = [...inputWords].filter(w => outputWords.has(w)).length;
+            return matches / inputWords.size;
         },
     };
 }
@@ -232,8 +235,14 @@ export function containsKeywordsCriterion(keywords: string[], weight: number = 1
         weight,
         evaluator: (_, output) => {
             const lower = output.toLowerCase();
-            const found = keywords.filter(k => lower.includes(k.toLowerCase())).length;
-            return found / keywords.length;
+            // Distinct keywords only, as in reliabilityEval: a repeated (or
+            // empty/whitespace-only, always "found") keyword must not inflate
+            // the score, padding around a keyword must not make it miss, and
+            // no keywords is vacuously covered rather than 0 / 0 = NaN.
+            const distinct = new Set(keywords.map(k => k.trim().toLowerCase()).filter(Boolean));
+            if (distinct.size === 0) return 1;
+            const found = [...distinct].filter(k => lower.includes(k)).length;
+            return found / distinct.size;
         },
     };
 }
