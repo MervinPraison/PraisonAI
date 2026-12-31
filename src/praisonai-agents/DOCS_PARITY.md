@@ -49,9 +49,9 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Hooks | 2 | 9 | 5588 |
 | ✅ Image | 1 | 12 | 1955 |
 | ✅ Knowledge | 4 | 18 | 5864 |
-| ✅ LLM | 3 | 19 | 7974 |
+| ✅ LLM | 3 | 19 | 7989 |
 | ✅ Loops | 4 | 5 | 1705 |
-| ✅ MCP | 1 | 72 | 20090 |
+| ✅ MCP | 1 | 72 | 19839 |
 | ✅ Memory | 6 | 18 | 7039 |
 | ✅ OCR | 2 | 1 | 291 |
 | ✅ Observability | 2 | 24 | 3085 |
@@ -69,7 +69,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Retrieval | 2 | 4 | 1084 |
 | ✅ Routing | 1 | 2 | 434 |
 | ✅ Sandbox | 5 | 7 | 4147 |
-| ✅ Security | 1 | 3 | 3606 |
+| ✅ Security | 1 | 3 | 3474 |
 | ✅ Sessions | 4 | 20 | 8991 |
 | ✅ Skills | 6 | 15 | 5979 |
 | ✅ Tasks | 2 | 10 | 3421 |

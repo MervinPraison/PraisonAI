@@ -37,7 +37,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Code Execution | 11 | 4 | 704 |
 | ✅ Conditions | 1 | 1 | 244 |
 | ✅ Configuration | 5 | 1 | 281 |
-| ✅ Context Management | 36 | 2 | 311 |
+| ✅ Context Management | 36 | 2 | 325 |
 | ✅ Criteria | 1 | 1 | 191 |
 | ✅ Database | 18 | 2 | 343 |
 | ✅ Display | 22 | 1 | 243 |
@@ -61,7 +61,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Memory | 24 | 4 | 890 |
 | ✅ Middleware | 2 | 1 | 254 |
 | ✅ OCR | 7 | 1 | 199 |
-| ✅ Observability | 12 | 28 | 3528 |
+| ✅ Observability | 12 | 28 | 3529 |
 | ✅ Optimizer | 2 | 1 | 146 |
 | ✅ Output | 4 | 1 | 243 |
 | ✅ Parallel Execution | 12 | 2 | 223 |
@@ -82,7 +82,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Sessions | 22 | 2 | 334 |
 | ✅ Skills | 10 | 2 | 332 |
 | ✅ Streaming | 2 | 4 | 775 |
-| ✅ Tasks | 11 | 2 | 748 |
+| ✅ Tasks | 11 | 2 | 764 |
 | ✅ Teams | 11 | 1 | 205 |
 | ✅ Telemetry | 7 | 2 | 322 |
 | ✅ Templates | 1 | 2 | 279 |
