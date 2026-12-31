@@ -260,8 +260,11 @@ class FastTransport:
         if raw is not None:
             raw_keys, proxy_names = self._proxy_keys_cache
             if raw_keys is None or raw.keys() != raw_keys:
-                raw_keys = frozenset(raw.keys())
-                proxy_names = tuple(sorted(k for k in os.environ if k[-6:].lower() == "_proxy"))
+                snapshot = tuple(raw)
+                raw_keys = frozenset(snapshot)
+                proxy_names = tuple(sorted(
+                    k for k in map(os.environ.decodekey, snapshot) if k[-6:].lower() == "_proxy"
+                ))
                 self._proxy_keys_cache = (raw_keys, proxy_names)
             key = tuple((k, os.environ.get(k)) for k in proxy_names) + ("REQUEST_METHOD" in os.environ,)
         else:

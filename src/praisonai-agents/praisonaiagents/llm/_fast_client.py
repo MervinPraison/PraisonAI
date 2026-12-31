@@ -308,10 +308,10 @@ def _foreign_function(layer, homes, functions):
 _env_reason_cache = (None, None, None)  # (frozenset(os.environ._data.keys()), reason_honouring, reason_sdk_only)
 
 
-def _scan_env_reasons():
+def _scan_env_reasons(names):
     reason_honouring = None
     reason_not_honouring = None
-    for name in os.environ:
+    for name in names:
         upper = name.upper()
         if upper.startswith("OPENAI_") and upper not in _OPENAI_ENV:
             if reason_honouring is None:
@@ -331,12 +331,15 @@ def _env_reason(transport):
     if raw is not None:
         raw_keys, reason_honouring, reason_not_honouring = _env_reason_cache
         if raw_keys is None or raw.keys() != raw_keys:
-            raw_keys = frozenset(raw.keys())
-            reason_honouring, reason_not_honouring = _scan_env_reasons()
+            snapshot = tuple(raw)
+            raw_keys = frozenset(snapshot)
+            reason_honouring, reason_not_honouring = _scan_env_reasons(
+                map(os.environ.decodekey, snapshot)
+            )
             _env_reason_cache = (raw_keys, reason_honouring, reason_not_honouring)
         reason = reason_honouring if honours_env else reason_not_honouring
     else:
-        reason_honouring, reason_not_honouring = _scan_env_reasons()
+        reason_honouring, reason_not_honouring = _scan_env_reasons(os.environ)
         reason = reason_honouring if honours_env else reason_not_honouring
     if reason is not None:
         return reason
