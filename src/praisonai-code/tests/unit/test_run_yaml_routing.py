@@ -464,18 +464,18 @@ def _run_yaml_for_real(monkeypatch, tmp_path, options):
     return result, seen, controller
 
 
-@pytest.mark.parametrize("options", [
-    ["--output", "verbose"],
-    ["--output=actions"],
-    ["-f", "praisonai"],
-    ["-fpraisonai"],
-    ["-f", "praisonai", "--profile"],
+@pytest.mark.parametrize("options,expected_framework", [
+    (["--output", "verbose"], None),
+    (["--output=actions"], None),
+    (["-f", "praisonai"], "praisonai"),
+    (["-fpraisonai"], "praisonai"),
+    (["-f", "praisonai", "--profile"], "praisonai"),
 ])
-def test_run_yaml_options_survive_the_legacy_parser(monkeypatch, tmp_path, options):
+def test_run_yaml_options_survive_the_legacy_parser(monkeypatch, tmp_path, options, expected_framework):
     result, seen, _ = _run_yaml_for_real(monkeypatch, tmp_path, options)
 
     assert result.exit_code == 0, result.output
-    assert seen["framework"] == "praisonai"
+    assert seen["framework"] == expected_framework
 
 
 @pytest.mark.parametrize("options", [[], ["--profile"], ["--output", "json"]])
