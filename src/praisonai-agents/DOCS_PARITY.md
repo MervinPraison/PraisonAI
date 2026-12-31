@@ -18,78 +18,78 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 2 | 719 |
-| ✅ Agent | 22 | 67 | 21199 |
+| ✅ Agent | 22 | 67 | 21481 |
 | ✅ Agent-to-Agent (A2A) | 1 | 7 | 3571 |
-| ✅ Agent-to-User (A2U) | 1 | 3 | 714 |
-| ✅ Approval | 1 | 10 | 5468 |
+| ✅ Agent-to-User (A2U) | 1 | 3 | 793 |
+| ✅ Approval | 1 | 10 | 5526 |
 | ✅ Audio | 2 | 12 | 1076 |
-| ✅ Auto Generation | 5 | 12 | 4148 |
-| ✅ Autonomy | 3 | 7 | 3176 |
-| ✅ Bots | 7 | 42 | 17968 |
+| ✅ Auto Generation | 5 | 12 | 4152 |
+| ✅ Autonomy | 3 | 7 | 3178 |
+| ✅ Bots | 7 | 44 | 18522 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 128 | 39917 |
+| ✅ CLI | 5 | 128 | 40156 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
-| ✅ Code Execution | 2 | 14 | 4752 |
+| ✅ Code Execution | 2 | 14 | 4787 |
 | ✅ Conditions | 1 | 3 | 1651 |
-| ✅ Configuration | 3 | 8 | 3461 |
-| ✅ Context Management | 16 | 37 | 13206 |
+| ✅ Configuration | 3 | 8 | 3509 |
+| ✅ Context Management | 16 | 37 | 13263 |
 | ✅ Deep Research | 8 | 2 | 614 |
 | ✅ Display | 6 | 3 | 631 |
 | ✅ Embeddings | 6 | 23 | 2103 |
-| ✅ Evaluation | 1 | 9 | 3757 |
+| ✅ Evaluation | 1 | 9 | 3766 |
 | ✅ Events | 1 | 2 | 795 |
-| ✅ Execution | 3 | 5 | 1904 |
-| ✅ Failover | 2 | 1 | 618 |
-| ✅ Files | 2 | 7 | 2936 |
+| ✅ Execution | 3 | 5 | 1910 |
+| ✅ Failover | 2 | 1 | 622 |
+| ✅ Files | 2 | 7 | 2970 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 118 | 45562 |
-| ✅ Guardrails | 5 | 5 | 2807 |
+| ✅ Gateway | 7 | 119 | 46497 |
+| ✅ Guardrails | 5 | 5 | 2892 |
 | ✅ Handoffs | 11 | 6 | 2724 |
-| ✅ Hooks | 2 | 9 | 5557 |
-| ✅ Image | 1 | 12 | 1934 |
-| ✅ Knowledge | 4 | 17 | 5388 |
-| ✅ LLM | 3 | 19 | 7459 |
-| ✅ Loops | 4 | 5 | 1703 |
-| ✅ MCP | 1 | 72 | 19550 |
-| ✅ Memory | 6 | 18 | 6828 |
-| ✅ OCR | 2 | 1 | 255 |
-| ✅ Observability | 2 | 24 | 2980 |
+| ✅ Hooks | 2 | 9 | 5563 |
+| ✅ Image | 1 | 12 | 1955 |
+| ✅ Knowledge | 4 | 18 | 5830 |
+| ✅ LLM | 3 | 19 | 7685 |
+| ✅ Loops | 4 | 5 | 1705 |
+| ✅ MCP | 1 | 72 | 19643 |
+| ✅ Memory | 6 | 18 | 7029 |
+| ✅ OCR | 2 | 1 | 291 |
+| ✅ Observability | 2 | 24 | 3081 |
 | ✅ Optimizer | 1 | 2 | 821 |
-| ✅ Output | 3 | 6 | 1706 |
+| ✅ Output | 3 | 6 | 1731 |
 | ✅ Parallel Execution | 3 | 2 | 547 |
-| ✅ Planning | 6 | 7 | 2079 |
+| ✅ Planning | 6 | 7 | 2148 |
 | ✅ Plugins | 8 | 10 | 5759 |
 | ✅ Prompts | 2 | 9 | 2166 |
-| ✅ Providers | 1 | 52 | 9072 |
+| ✅ Providers | 1 | 52 | 9097 |
 | ✅ Query | 1 | 2 | 736 |
-| ✅ RAG | 5 | 14 | 2938 |
+| ✅ RAG | 5 | 14 | 2970 |
 | ✅ Realtime | 2 | 5 | 696 |
 | ✅ Reflection | 3 | 3 | 753 |
-| ✅ Retrieval | 2 | 4 | 1054 |
+| ✅ Retrieval | 2 | 4 | 1084 |
 | ✅ Routing | 1 | 2 | 434 |
-| ✅ Sandbox | 5 | 7 | 4001 |
-| ✅ Security | 1 | 3 | 3434 |
-| ✅ Sessions | 4 | 20 | 8889 |
-| ✅ Skills | 6 | 15 | 5977 |
-| ✅ Tasks | 2 | 10 | 3360 |
+| ✅ Sandbox | 5 | 7 | 4147 |
+| ✅ Security | 1 | 3 | 3474 |
+| ✅ Sessions | 4 | 20 | 8949 |
+| ✅ Skills | 6 | 15 | 5979 |
+| ✅ Tasks | 2 | 10 | 3421 |
 | ✅ Telemetry | 1 | 2 | 644 |
-| ✅ Templates | 1 | 8 | 1811 |
-| ✅ Tools | 13 | 138 | 45421 |
+| ✅ Templates | 1 | 8 | 1806 |
+| ✅ Tools | 13 | 138 | 45884 |
 | ✅ Tracing | 3 | 2 | 139 |
-| ✅ Vector Store | 1 | 12 | 1243 |
-| ✅ Video | 2 | 13 | 2054 |
+| ✅ Vector Store | 1 | 12 | 1259 |
+| ✅ Video | 2 | 13 | 2125 |
 | ✅ Vision | 2 | 1 | 354 |
-| ✅ Web | 3 | 10 | 2968 |
-| ✅ Workflows | 5 | 22 | 10530 |
+| ✅ Web | 3 | 10 | 3144 |
+| ✅ Workflows | 5 | 23 | 11067 |
 
 ## Documentation Without Features
 
 These docs exist but don't match any implemented feature category:
 
-- ℹ️ Database (35 docs, 7384 lines)
+- ℹ️ Database (35 docs, 7586 lines)
 - ℹ️ Documents (1 docs, 807 lines)
-- ℹ️ Teams (2 docs, 439 lines)
+- ℹ️ Teams (3 docs, 563 lines)
 
 ---
 

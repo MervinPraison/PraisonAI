@@ -47,13 +47,13 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Gateway | 8 | 1 | 128 |
 | ✅ Guardrails | 11 | 1 | 327 |
 | ✅ Handoffs | 14 | 1 | 376 |
-| ✅ Hooks | 14 | 1 | 388 |
+| ✅ Hooks | 14 | 1 | 389 |
 | ✅ Image | 5 | 1 | 108 |
 | ✅ Jobs | 11 | 1 | 235 |
 | ✅ Knowledge | 12 | 1 | 175 |
 | ✅ LLM | 16 | 1 | 461 |
 | ✅ Loops | 7 | 1 | 134 |
-| ✅ MCP | 12 | 1 | 289 |
+| ✅ MCP | 12 | 1 | 293 |
 | ✅ Memory | 11 | 1 | 273 |
 | ✅ OCR | 5 | 1 | 96 |
 | ✅ Optimizer | 1 | 1 | 317 |
@@ -83,7 +83,7 @@ This report compares **Rust SDK feature categories** against **Rust documentatio
 | ✅ Tracing | 8 | 1 | 310 |
 | ✅ Vector Store | 2 | 1 | 222 |
 | ✅ Video | 5 | 1 | 64 |
-| ✅ Vision | 3 | 1 | 178 |
+| ✅ Vision | 3 | 1 | 180 |
 | ✅ Web | 5 | 2 | 182 |
 | ✅ Workflows | 6 | 1 | 105 |
 
