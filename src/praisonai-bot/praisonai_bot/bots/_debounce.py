@@ -277,24 +277,6 @@ class ArrivalOrder:
         return place
 
 
-class ArrivalOrders:
-    """One :class:`ArrivalOrder` per key, forgotten once nobody waits in it."""
-
-    def __init__(self) -> None:
-        self._orders: dict = {}
-
-    def join(self, key: object) -> "_Place":
-        order = self._orders.get(key) or self._orders.setdefault(key, ArrivalOrder())
-        place = order.join()
-
-        def forget(_: object) -> None:
-            if order._last is place.left and self._orders.get(key) is order:
-                del self._orders[key]
-
-        place.left.add_done_callback(forget)
-        return place
-
-
 class _Place:
     def __init__(self, before: Optional[asyncio.Future]) -> None:
         self._before = before
