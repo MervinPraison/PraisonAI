@@ -1195,7 +1195,10 @@ class KanbanDispatcher:
                             )
                             failure_snippet = reason[:500]
                         elif stdout_data.strip():
-                            failure_snippet = stdout_data[:500]
+                            failure_snippet = (
+                                _extract_error_reason(stdout_data)
+                                or _extract_error_reason(stderr_data)
+                            )[:500]
                         elif stderr_data.strip():
                             failure_snippet = _extract_error_reason(stderr_data)[:500]
                         else:
@@ -1314,50 +1317,69 @@ class KanbanDispatcher:
         # Cleanup on exit
         await self._shutdown()
     
-    async def _shutdown(self):
-        """Clean shutdown - wait for running tasks."""
+    async def _shutdown(self, timeout: float = 30.0):
+        """Clean shutdown - wait for running tasks, then terminate remaining workers."""
         if self.running_tasks:
             logger.info(f"Waiting for {len(self.running_tasks)} running tasks to complete...")
             
-            # Give tasks 30 seconds to complete gracefully
-            timeout = 30
+            # Give tasks up to ``timeout`` seconds to complete gracefully
+            grace = max(0.0, float(timeout))
             start_time = time.time()
             
-            while self.running_tasks and (time.time() - start_time) < timeout:
+            while self.running_tasks and (time.time() - start_time) < grace:
                 store = self._get_kanban_store()
                 if store:
                     await self._run_blocking(self._cleanup_completed_tasks, store)
-                await asyncio.sleep(1)
+                if not self.running_tasks:
+                    break
+                remaining = grace - (time.time() - start_time)
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(1.0, remaining))
             
-            # Force terminate remaining tasks: signal every worker group
-            # first, then wait for them together off the event loop.
-            store = self._get_kanban_store()
-            for task_id, process in self.running_tasks.items():
-                logger.warning(f"Force terminating task {task_id}")
-                _terminate_worker(process)
-            await asyncio.gather(*(
-                asyncio.to_thread(_wait_quiet, process, 5)
-                for process in self.running_tasks.values()
-            ))
-            for task_id, process in self.running_tasks.items():
-                if process.poll() is None:
-                    logger.warning(f"Task {task_id} did not terminate in 5s; sending SIGKILL")
-                # Even if the worker exited, a descendant may have ignored
-                # SIGTERM, so always finish off the whole group.
-                _kill_worker_group(process)
+            if self.running_tasks:
+                # Force terminate remaining tasks: signal every worker group
+                # first, then wait for them together off the event loop.
+                store = self._get_kanban_store()
+                for task_id, process in self.running_tasks.items():
+                    logger.warning(f"Force terminating task {task_id}")
+                    _terminate_worker(process)
+                await asyncio.gather(*(
+                    asyncio.to_thread(_wait_quiet, process, 5)
+                    for process in self.running_tasks.values()
+                ))
+                for task_id, process in self.running_tasks.items():
+                    if process.poll() is None:
+                        logger.warning(f"Task {task_id} did not terminate in 5s; sending SIGKILL")
+                    # Even if the worker exited, a descendant may have ignored
+                    # SIGTERM, so always finish off the whole group.
+                    _kill_worker_group(process)
 
-            for task_id in list(self.running_tasks):
-                # Close any open run for the interrupted attempt so we do not
-                # leave dangling task_runs rows / stale current_run_id pointers.
-                run_id = self._task_runs.pop(task_id, None)
-                if store is not None and run_id is not None:
-                    self._close_run_safe(
-                        store, run_id, 'failed',
-                        error='Dispatcher shutdown terminated worker before completion',
-                    )
+                for task_id in list(self.running_tasks):
+                    # Close any open run for the interrupted attempt so we do not
+                    # leave dangling task_runs rows / stale current_run_id pointers.
+                    run_id = self._task_runs.pop(task_id, None)
+                    if store is not None and run_id is not None:
+                        self._close_run_safe(
+                            store, run_id, 'failed',
+                            error='Dispatcher shutdown terminated worker before completion',
+                        )
+                    if hasattr(self, '_temp_logs'):
+                        _unlink_quiet(self._temp_logs.pop(task_id, None))
+                    if hasattr(self, '_temp_err_logs'):
+                        _unlink_quiet(self._temp_err_logs.pop(task_id, None))
 
-            self.running_tasks.clear()
-            self._task_runs.clear()
+                self.running_tasks.clear()
+                self._task_runs.clear()
+
+        if hasattr(self, '_temp_logs'):
+            for path in list(self._temp_logs.values()):
+                _unlink_quiet(path)
+            self._temp_logs.clear()
+        if hasattr(self, '_temp_err_logs'):
+            for path in list(self._temp_err_logs.values()):
+                _unlink_quiet(path)
+            self._temp_err_logs.clear()
         
         logger.info("Kanban dispatcher shutdown complete")
 

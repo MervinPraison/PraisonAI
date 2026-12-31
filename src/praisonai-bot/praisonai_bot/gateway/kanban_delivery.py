@@ -59,6 +59,8 @@ async def deliver_outcomes(gateway: Any) -> None:
 
 async def _dispatch_for_gateway(gateway: Any) -> None:
     """Run one kanban dispatch tick for ``gateway`` when explicitly opted in."""
+    if getattr(gateway, "_draining", False):
+        return
     from .kanban_dispatcher import KanbanDispatcher, _is_dispatcher_enabled
 
     dispatcher = getattr(gateway, "_kanban_dispatcher", None)

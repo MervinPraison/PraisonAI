@@ -377,3 +377,165 @@ def test_delivery_redacts_secret_inside_json_envelope_before_cut():
     assert len(text) <= 500
     assert secret[:8] not in text
     assert '{"result"' not in text
+
+
+def test_gateway_stop_shuts_down_kanban_dispatcher_workers_runs_and_temp_files(monkeypatch):
+    """WebSocketGateway.stop() shuts down _kanban_dispatcher, terminates workers, closes runs, and removes temp logs."""
+    monkeypatch.setenv("PRAISONAI_KANBAN_DISPATCH", "1")
+    store = SQLiteKanbanStore()
+    with _chat(chat_id="777"):
+        task = store.create_task({
+            "id": "stop1",
+            "title": "Long running job",
+            "status": "ready",
+            "workspace_kind": "default",
+        })
+
+    monkeypatch.setattr(
+        KanbanDispatcher,
+        "_build_execution_command",
+        lambda self, t: [sys.executable, "-c", "import time; time.sleep(60)"],
+    )
+
+    gw = _gateway(telegram=_Bot("telegram"))
+    gw._is_running = True
+
+    shutdown_called = []
+    orig_shutdown = KanbanDispatcher._shutdown
+
+    async def spy_shutdown(self, timeout=30.0):
+        shutdown_called.append(timeout)
+        return await orig_shutdown(self, timeout=timeout)
+
+    monkeypatch.setattr(KanbanDispatcher, "_shutdown", spy_shutdown)
+
+    async def main():
+        await deliver_outcomes(gw)
+        dispatcher = gw._kanban_dispatcher
+        assert dispatcher is not None
+        assert task.id in dispatcher.running_tasks
+        proc = dispatcher.running_tasks[task.id]
+        out_path = dispatcher._temp_logs[task.id]
+        err_path = dispatcher._temp_err_logs[task.id]
+        assert proc.poll() is None
+        assert os.path.exists(out_path) and os.path.exists(err_path)
+
+        await gw.stop(drain_timeout=0.0)
+
+        assert gw._kanban_dispatcher is None
+        assert len(shutdown_called) == 1
+        assert proc.poll() is not None
+        assert not dispatcher.running_tasks
+        assert not os.path.exists(out_path)
+        assert not os.path.exists(err_path)
+
+    asyncio.run(main())
+
+    runs = store.get_runs(task.id)
+    assert len(runs) == 1
+    assert runs[0].ended_at is not None
+    assert runs[0].outcome == "failed"
+    assert "shutdown" in (runs[0].error or "").lower()
+
+
+def test_gateway_stop_also_stops_global_kanban_dispatcher(monkeypatch):
+    """WebSocketGateway.stop() stops the global kanban dispatcher if it was started."""
+    monkeypatch.setenv("PRAISONAI_KANBAN_DISPATCH", "1")
+    monkeypatch.setattr(KanbanDispatcher, "dispatch_once", lambda self: asyncio.sleep(0, result=0))
+
+    gw = _gateway(telegram=_Bot("telegram"))
+    gw._is_running = True
+
+    async def main():
+        await stop_kanban_dispatcher()
+        await start_kanban_dispatcher(poll_interval=60.0)
+        assert is_dispatcher_running() is True
+        await gw.stop(drain_timeout=0.0)
+        assert is_dispatcher_running() is False
+
+    asyncio.run(main())
+
+
+def test_dispatcher_failed_non_json_stdout_stores_cleaned_error_reason():
+    """Non-JSON failure stdout with banner and long traceback stores concise cleaned error reason."""
+    store = SQLiteKanbanStore()
+    store.create_task({
+        "id": "nonjson1",
+        "title": "Crash on stdout",
+        "status": "ready",
+        "max_retries": 1,
+        "workspace_kind": "default",
+    })
+    # >500 chars of banner/warning/stack frames before the actual exception line on stdout.
+    frames = "".join(
+        f'  File "/internal/secret/module_{i}.py", line {10 + i}, in step_{i}\n'
+        f'    call_next_layer_with_long_name_{i}()\n'
+        for i in range(10)
+    )
+    script = (
+        "import sys\n"
+        "sys.stdout.write('A newer PraisonAI is available: 0.3.17 -> 4.14.0. Run: praisonai upgrade\\n')\n"
+        "sys.stdout.write('/app/resolver.py:719: UserWarning: Unknown config key\\n  self._validate(data)\\n')\n"
+        "sys.stdout.write('Traceback (most recent call last):\\n')\n"
+        f"sys.stdout.write({frames!r})\n"
+        "sys.stdout.write('ValueError: invalid provider credentials\\n')\n"
+        "sys.exit(1)\n"
+    )
+    dispatcher = KanbanDispatcher()
+    dispatcher._get_kanban_store = lambda: store
+    dispatcher._build_execution_command = lambda t: [sys.executable, "-c", script]
+
+    async def main():
+        assert await dispatcher.dispatch_once() == 1
+        await asyncio.to_thread(dispatcher.running_tasks["nonjson1"].wait, 30)
+        await dispatcher.dispatch_once()
+
+    asyncio.run(main())
+
+    assert store.get_task("nonjson1").status.value == "blocked"
+    run = store.get_runs("nonjson1")[0]
+    assert run.error == "exit code 1: ValueError: invalid provider credentials"
+    assert "Traceback" not in run.error
+    assert "/internal/secret/" not in run.error
+    assert "A newer PraisonAI" not in run.error
+    assert "UserWarning" not in run.error
+    for comment in store.get_comments("nonjson1"):
+        assert "Traceback" not in comment.text
+        assert "/internal/secret/" not in comment.text
+        assert "ValueError: invalid provider credentials" in comment.text
+
+
+def test_dispatcher_failed_chrome_only_stdout_falls_back_to_stderr_reason():
+    """When non-JSON failure stdout only contains CLI banners, fall back to cleaned stderr reason."""
+    store = SQLiteKanbanStore()
+    store.create_task({
+        "id": "chrome1",
+        "title": "Banner stdout stderr boom",
+        "status": "ready",
+        "max_retries": 1,
+        "workspace_kind": "default",
+    })
+    script = (
+        "import sys\n"
+        "sys.stdout.write('A newer PraisonAI is available: 0.3.17 -> 4.14.0\\n')\n"
+        "sys.stderr.write('Traceback (most recent call last):\\n')\n"
+        "sys.stderr.write('  File \"/secret/runner.py\", line 8, in main\\n')\n"
+        "sys.stderr.write('RuntimeError: upstream 503\\n')\n"
+        "sys.exit(2)\n"
+    )
+    dispatcher = KanbanDispatcher()
+    dispatcher._get_kanban_store = lambda: store
+    dispatcher._build_execution_command = lambda t: [sys.executable, "-c", script]
+
+    async def main():
+        assert await dispatcher.dispatch_once() == 1
+        await asyncio.to_thread(dispatcher.running_tasks["chrome1"].wait, 30)
+        await dispatcher.dispatch_once()
+
+    asyncio.run(main())
+
+    assert store.get_task("chrome1").status.value == "blocked"
+    run = store.get_runs("chrome1")[0]
+    assert run.error == "exit code 2: RuntimeError: upstream 503"
+    assert "A newer PraisonAI" not in run.error
+    assert "/secret/runner.py" not in run.error
