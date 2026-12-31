@@ -63,11 +63,13 @@ jobs:
             newest) pip install --upgrade openai ;;
             pre-release) pip install --upgrade --pre openai ;;
           esac
-          echo "OPENAI_VERSION=$(python -c 'import openai; print(openai.__version__)')" | tee -a "$GITHUB_ENV"
+          # Not OPENAI_*: an unknown one sends every call to the openai package, and nothing is tested.
+          echo "TESTED_OPENAI=$(python -c 'import openai; print(openai.__version__)')" | tee -a "$GITHUB_ENV"
       - name: Run the tests of the OpenAI clients
         working-directory: src/praisonai-agents
         run: |
           set -euo pipefail
+          python -c 'from praisonaiagents.llm._fast_client import _env_reason; from praisonaiagents.llm._fast_transport import FastTransport; why = _env_reason(FastTransport()); assert why is None, f"fast path off: {why}"'
           python -m pytest tests/unit/llm/test_fast_llm_path.py tests/unit/llm/test_fast_responses_path.py \
             tests/unit/llm/test_fast_transport.py tests/unit/llm/test_openai_client_lifecycle.py \
             -q --timeout=60 -rfEs | tee "$RUNNER_TEMP/tests.txt"
@@ -81,7 +83,7 @@ jobs:
           set -euo pipefail
           title="praisonaiagents fails with the newest openai package"
           {
-            echo "The weekly check failed with \`openai==${OPENAI_VERSION:-unknown}\`: $RUN"
+            echo "The weekly check failed with \`openai==${TESTED_OPENAI:-unknown}\`: $RUN"
             echo
             echo '```'
             grep -E '^(FAILED|ERROR)' "$RUNNER_TEMP/tests.txt" | cut -c1-300 | head -50 || echo "No test ran. See the log."

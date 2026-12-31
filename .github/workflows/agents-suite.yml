@@ -70,6 +70,8 @@ jobs:
         working-directory: src/praisonai-agents
         run: |
           set -euo pipefail
+          # Fail if a variable of this job would quietly send every call to the openai package.
+          python -c 'from praisonaiagents.llm._fast_client import _env_reason; from praisonaiagents.llm._fast_transport import FastTransport; why = _env_reason(FastTransport()); assert why is None, f"fast path off: {why}"'
           tests=(tests/unit/)
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then  # the parts that send requests; all on main
             tests=(tests/unit/llm/ tests/unit/agent/ tests/unit/contract/)
