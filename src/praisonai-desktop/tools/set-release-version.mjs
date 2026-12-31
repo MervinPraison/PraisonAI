@@ -27,10 +27,19 @@ export function setReleaseVersion(
   const version = releaseVersion(tag);
   const config = JSON.parse(readFileSync(configPath, 'utf8'));
   config.version = version;
-  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
   if (versionFilePath) {
     writeFileSync(versionFilePath, `${version}\n`);
+    const resources = config.bundle?.resources;
+    if (
+      resources &&
+      typeof resources === 'object' &&
+      !Array.isArray(resources) &&
+      !Object.prototype.hasOwnProperty.call(resources, '../engine')
+    ) {
+      resources['../engine/desktop_version.txt'] = 'engine/desktop_version.txt';
+    }
   }
+  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
   return version;
 }
 

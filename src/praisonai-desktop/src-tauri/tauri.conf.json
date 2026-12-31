@@ -89,7 +89,16 @@
       }
     },
     "resources": {
-      "../engine": "engine"
+      "../engine/bots.py": "engine/bots.py",
+      "../engine/cli.py": "engine/cli.py",
+      "../engine/client.py": "engine/client.py",
+      "../engine/computer.py": "engine/computer.py",
+      "../engine/floors.json": "engine/floors.json",
+      "../engine/knowledge.py": "engine/knowledge.py",
+      "../engine/media.py": "engine/media.py",
+      "../engine/server.py": "engine/server.py",
+      "../engine/studio.py": "engine/studio.py",
+      "../engine/training.py": "engine/training.py"
     }
   }
 }
