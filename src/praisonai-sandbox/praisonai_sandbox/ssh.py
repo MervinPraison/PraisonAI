@@ -555,13 +555,15 @@ class SSHSandbox:
         # Build command with remote-side timeout if needed
         if timeout:
             # Use timeout command to ensure remote process terminates
-            timeout_cmd = f"timeout {int(timeout)} sh -c {shlex.quote(command)}"
-            full_command = f"cd {shlex.quote(working_dir)} && {self._env_prefix(env)}{timeout_cmd}"
+            # The variables come after ``timeout``, so a PATH among them does not hide it.
+            shell = f"{self._env_prefix(env)}/bin/sh" if env else "sh"
+            timeout_cmd = f"timeout {int(timeout)} {shell} -c {shlex.quote(command)}"
+            full_command = f"cd {shlex.quote(working_dir)} && {timeout_cmd}"
         elif env:
             # The command can be several, as in "a && b", so a shell of its own gets
             # the variables.
             full_command = (
-                f"cd {shlex.quote(working_dir)} && {self._env_prefix(env)}sh -c {shlex.quote(command)}"
+                f"cd {shlex.quote(working_dir)} && {self._env_prefix(env)}/bin/sh -c {shlex.quote(command)}"
             )
         else:
             full_command = f"cd {shlex.quote(working_dir)} && {command}"
