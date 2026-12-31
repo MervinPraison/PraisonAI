@@ -162,6 +162,48 @@ class TestDispatcherRouting(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(self.route(argv), ("legacy", argv))
 
+    def test_prompt_flag_preserves_legacy_errors_for_missing_separated_values(self):
+        for argv in (
+            ["-p", "hi", "-p", "--json"],
+            ["-p", "--json"],
+            ["-p", "chat", "--prompt", "--json"],
+            ["-p", "--json", "chat"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.route(argv), ("legacy", argv))
+
+    def test_prompt_flag_routes_valid_dash_leading_values_as_text(self):
+        for args, prompt in (
+            (["-p", "-1.5"], "-1.5"),
+            (["-p", "- words with a dash"], "- words with a dash"),
+            (["--prompt=--json"], "--json"),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(self.route(args), ("typer", ["run", "--", prompt]))
+
+    def test_prompt_flag_splits_short_options_with_inline_values(self):
+        self.assertEqual(
+            self.route(["-p", "hi", "-t=tools.py", "-o=json"]),
+            ("typer", ["run", "hi", "-t", "tools.py", "-o", "json"]),
+        )
+        # Current root options are long-only or also belong to run. Normalize
+        # a short value-taking global before hoisting it as well.
+        with mock.patch.object(dispatcher, "_global_only_option_names", return_value={"-m"}):
+            self.assertEqual(
+                dispatcher._build_explicit_prompt_run_argv(
+                    "hi", ["-m=gpt-4o", "-o=json"], {"-m", "-o"}
+                ),
+                ["-m", "gpt-4o", "run", "hi", "-o", "json"],
+            )
+
+    def test_prompt_flag_keeps_the_legacy_editor_output(self):
+        for argv in (
+            ["-p", "hi", "--output", "editor"],
+            ["-p", "hi", "--output=editor"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.route(argv), ("legacy", argv))
+
     def test_legacy_escape_hatch_survives(self):
         self.assertEqual(self.route(["agents.yaml", "--serve"]),
                          ("legacy", ["agents.yaml", "--serve"]))

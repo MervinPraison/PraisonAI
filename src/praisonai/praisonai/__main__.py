@@ -519,11 +519,19 @@ def _extract_legacy_prompt_option(argv, value_opts=None):
     pending_prompt_value = False
     for arg, name, kind in _iter_argv_tokens(argv, scan_opts):
         if pending_prompt_value:
-            if kind == "value":
-                prompt_value = arg
-                pending_prompt_value = False
-                continue
-            return None
+            if kind != "value":
+                return None
+            # Argparse allows a lone dash, negative numbers and quoted text
+            # containing spaces here. An option-looking token is a missing
+            # prompt value. Inline --prompt=TEXT handles other dash prefixes.
+            if arg.startswith("-") and arg != "-" and " " not in arg:
+                import re
+
+                if not re.fullmatch(r"-(?:\d+|\d*\.\d+)", arg):
+                    return None
+            prompt_value = arg
+            pending_prompt_value = False
+            continue
         if kind == "flag" and name in _LEGACY_PROMPT_OPTS:
             if "=" in arg:
                 prompt_value = arg.split("=", 1)[1]
@@ -552,23 +560,36 @@ def _explicit_prompt_supports_run(rest_argv):
         colliding = colliding - {"-f"}
         if _has_prompt_file(rest_argv) and _file_prompt_needs_legacy(rest_argv, value_opts):
             return False
-    if any(flag in colliding for flag in flags):
+    if any(flag in colliding or flag not in supported for flag in flags):
         return False
-    return all(flag in supported for flag in flags)
+
+    # The legacy parser supports --output editor. Modern run does not.
+    output_mode = None
+    for arg, name, kind in _iter_argv_tokens(rest_argv, value_opts):
+        if kind == "flag":
+            output_option = name in {"--output", "-o"}
+            if output_option:
+                output_mode = arg.partition("=")[2]
+        elif kind == "value" and output_option:
+            output_mode = arg
+    return output_mode != "editor"
 
 
 def _build_explicit_prompt_run_argv(prompt_text, rest_argv, value_opts):
     """Build ``run`` argv for an explicit ``-p``/``--prompt`` invocation."""
-    global_flags, run_rest = _split_global_flags(rest_argv, value_opts)
-    flags = []
-    for arg, name, kind in _iter_argv_tokens(run_rest, value_opts):
+    normalized = []
+    for arg, name, kind in _iter_argv_tokens(rest_argv, value_opts):
         if kind == "flag" and name == "-f" and "--file" in value_opts:
-            flags.append("--file" + arg[len("-f"):])
+            normalized.append("--file" + arg[len("-f"):])
+        elif kind == "flag" and name in value_opts and len(name) == 2 and "=" in arg:
+            # Click treats the equals sign as part of a short option's value.
+            normalized.extend(arg.split("=", 1))
         else:
-            flags.append(arg)
+            normalized.append(arg)
+    global_flags, run_flags = _split_global_flags(normalized, value_opts)
     if prompt_text.startswith("-"):
-        return [*global_flags, "run", *flags, "--", prompt_text]
-    return [*global_flags, "run", prompt_text, *flags]
+        return [*global_flags, "run", *run_flags, "--", prompt_text]
+    return [*global_flags, "run", prompt_text, *run_flags]
 
 
 def _run_typer_direct_prompt(run_argv):
@@ -936,6 +957,16 @@ def main():
             )
         _run_legacy(argv)
         return
+
+    # If a prompt flag came before any command but couldn't be extracted,
+    # let argparse diagnose the original invocation. A positional command
+    # that owns its own -p option still follows ordinary command routing.
+    for _, name, kind in _iter_argv_tokens(argv, value_opts):
+        if kind == "pos":
+            break
+        if name in _LEGACY_PROMPT_OPTS:
+            _run_legacy(argv)
+            return
 
     first_cmd = _find_first_command(argv, value_opts)
 
