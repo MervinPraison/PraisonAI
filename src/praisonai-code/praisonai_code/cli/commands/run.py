@@ -850,6 +850,15 @@ def _merge_tools_by_name(
     seen_ids: set = set()
 
     for tool in existing:
+        if getattr(tool, "_offered_by_server", None):
+            # Preserve saved MCP server tools so _rename_clashing_mcp_tools can
+            # offer them under their server-prefixed name if a user tool shares
+            # the bare name.
+            if id(tool) in seen_ids:
+                continue
+            seen_ids.add(id(tool))
+            merged.append(tool)
+            continue
         name = _tool_name(tool)
         if name:
             if name in name_to_idx:
