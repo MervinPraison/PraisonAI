@@ -260,7 +260,7 @@ class TestMemoryQualityHonoursConfiguredEndpoint:
         captured = self._capture_litellm(monkeypatch)
         mem = self._memory({"base_url": "http://127.0.0.1:11434",
                             "config": {"api_key": "secret-key"}})
-        mem.calculate_quality_metrics("out", "expected")
+        mem.calculate_quality_metrics("out", "expected", llm="ollama/llama3.2")
         assert captured.get("api_base") == "http://127.0.0.1:11434"
         assert captured.get("api_key") == "secret-key", (
             "a config-supplied credential was dropped; the endpoint would 401")
@@ -270,7 +270,7 @@ class TestMemoryQualityHonoursConfiguredEndpoint:
         captured = self._capture_litellm(monkeypatch)
         mem = self._memory({"base_url": "http://127.0.0.1:11434",
                             "api_key": "top-key"})
-        mem.calculate_quality_metrics("out", "expected")
+        mem.calculate_quality_metrics("out", "expected", llm="ollama/llama3.2")
         assert captured.get("api_key") == "top-key"
 
     def test_no_endpoint_configured_is_unchanged(self, monkeypatch):
@@ -278,7 +278,7 @@ class TestMemoryQualityHonoursConfiguredEndpoint:
         monkeypatch.delenv("OPENAI_API_BASE", raising=False)
         captured = self._capture_litellm(monkeypatch)
         mem = self._memory({})
-        mem.calculate_quality_metrics("out", "expected")
+        mem.calculate_quality_metrics("out", "expected", llm="ollama/llama3.2")
         assert "api_base" not in captured, (
             "an unconfigured call must not pin an endpoint")
         assert "api_key" not in captured

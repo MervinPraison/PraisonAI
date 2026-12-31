@@ -141,8 +141,8 @@ class TestDynamicJudge:
         """A template that names no reply format still yields a parsed verdict (#7949)."""
         import asyncio
         from types import SimpleNamespace
-        import litellm
         from praisonaiagents.eval import Judge, JudgeCriteriaConfig
+        from praisonaiagents.llm import openai_client
 
         prompts = []
 
@@ -155,8 +155,8 @@ class TestDynamicJudge:
         async def areply(**kwargs):
             return reply(**kwargs)
 
-        monkeypatch.setattr(litellm, "completion", reply)
-        monkeypatch.setattr(litellm, "acompletion", areply)
+        client = SimpleNamespace(create_completion=reply, acreate_completion=areply)
+        monkeypatch.setattr(openai_client, "get_openai_client", lambda **kw: client)
         judge = Judge(criteria_config=JudgeCriteriaConfig(
             name="water",
             description="Water flow evaluation",

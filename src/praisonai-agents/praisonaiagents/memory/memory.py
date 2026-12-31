@@ -2573,50 +2573,50 @@ class Memory(MemoryCoreMixin):
 
         try:
             import importlib.util
-            litellm_available = importlib.util.find_spec("litellm") is not None
-            openai_available = importlib.util.find_spec("openai") is not None
+            from ..llm.model_providers import is_direct_openai_model
 
-            # Resolve the endpoint ABOVE the branch. It used to be read only
-            # inside `elif openai_available:`, which never runs: litellm ships in
-            # both the `llm` and `memory` extras, so `litellm_available` is
-            # always true and a base_url supplied through config was silently
-            # discarded -- the request went to OpenAI regardless.
+            model_name = default_auxiliary_model(llm)
+            messages = [{
+                "role": "user",
+                "content": custom_prompt or default_prompt,
+            }]
+
+            # Resolve endpoint and credentials from config first so custom
+            # endpoints and keys reach whichever client sends the request.
             _cfg = getattr(self, "cfg", None) or {}
             _cfg_inner = _cfg.get("config") if isinstance(_cfg.get("config"), dict) else {}
-            _configured_base_url = _cfg.get("base_url") or _cfg_inner.get("base_url")
-            _configured_base_url = (_configured_base_url
-                                    or os.getenv("OPENAI_BASE_URL")
-                                    or os.getenv("OPENAI_API_BASE"))
+            _explicit_base_url = _cfg.get("base_url") or _cfg_inner.get("base_url")
+            _configured_base_url = (
+                _explicit_base_url
+                or os.getenv("OPENAI_BASE_URL")
+                or os.getenv("OPENAI_API_BASE")
+            )
+            _explicit_api_key = _cfg.get("api_key") or _cfg_inner.get("api_key")
+            _configured_api_key = (
+                _explicit_api_key
+                or os.getenv("OPENAI_API_KEY")
+                or ("local" if _configured_base_url else None)
+            )
 
-            # Resolve the credential from config first. A custom endpoint that
-            # requires a key was previously sent only OPENAI_API_KEY or the
-            # literal "local", so an api_key supplied through config was dropped
-            # and the endpoint rejected the request.
-            _configured_api_key = (_cfg.get("api_key")
-                                   or _cfg_inner.get("api_key")
-                                   or os.getenv("OPENAI_API_KEY")
-                                   or "local")
+            use_direct_openai = is_direct_openai_model(model_name)
+            litellm_available = (
+                not use_direct_openai
+                and importlib.util.find_spec("litellm") is not None
+            )
 
             if litellm_available:
-                # Use LiteLLM for consistency with the rest of the codebase
                 import litellm
-                
-                # Convert model name if it's in litellm format
-                model_name = default_auxiliary_model(llm)
 
                 _endpoint_kwargs = {}
                 if _configured_base_url:
                     # litellm spells the endpoint `api_base`, not `base_url`.
                     _endpoint_kwargs["api_base"] = _configured_base_url
-                    _endpoint_kwargs["api_key"] = _configured_api_key
+                    _endpoint_kwargs["api_key"] = _configured_api_key or "local"
 
                 from ..llm.model_capabilities import is_gpt6_luna_model, is_reasoning_model
                 _call_kwargs = {
                     "model": model_name,
-                    "messages": [{
-                        "role": "user", 
-                        "content": custom_prompt or default_prompt
-                    }],
+                    "messages": messages,
                     "response_format": {"type": "json_object"},
                     **_endpoint_kwargs,
                 }
@@ -2629,36 +2629,26 @@ class Memory(MemoryCoreMixin):
                 elif not is_reasoning_model(model_name):
                     _call_kwargs["temperature"] = 0.3
                 response = litellm.completion(**_call_kwargs)
-            elif openai_available:
-                # Fallback to OpenAI client
-                from openai import OpenAI
-                # Pass the endpoint explicitly. A bare OpenAI() happens to work
-                # when OPENAI_BASE_URL is exported, but silently ignores a
-                # base_url supplied through config -- which is the shape the rest
-                # of the memory layer uses.
-                _client_kwargs = {}
-                _base_url = _configured_base_url
-                if _base_url:
-                    _client_kwargs["base_url"] = _base_url
-                    # Local servers reject an empty key; any non-empty value works.
-                    # Prefer a config-supplied key so a secured endpoint is reached.
-                    _client_kwargs["api_key"] = _configured_api_key
-                client = OpenAI(**_client_kwargs)
-                
-                from ..llm.openai_client import _normalize_chat_params
-                _aux_model = default_auxiliary_model(llm)
-                _req_kwargs = _normalize_chat_params(
-                    {
-                        "model": _aux_model,
-                        "messages": [{
-                            "role": "user", 
-                            "content": custom_prompt or default_prompt
-                        }],
-                        "response_format": {"type": "json_object"},
-                        "temperature": 0.3,
-                    }
+            elif use_direct_openai or importlib.util.find_spec("openai") is not None:
+                from ..llm.openai_client import OpenAIClient, get_openai_client
+
+                _private_client = bool(_explicit_base_url or _explicit_api_key)
+                client = (
+                    OpenAIClient(api_key=_configured_api_key, base_url=_configured_base_url)
+                    if _private_client
+                    else get_openai_client()
                 )
-                response = client.chat.completions.create(**_req_kwargs)
+                try:
+                    response = client.create_completion(
+                        messages=messages,
+                        model=model_name,
+                        temperature=0.3,
+                        stream=False,
+                        response_format={"type": "json_object"},
+                    )
+                finally:
+                    if _private_client:
+                        client.close()
             else:
                 logger.error("Neither litellm nor openai available for quality calculation")
                 return {

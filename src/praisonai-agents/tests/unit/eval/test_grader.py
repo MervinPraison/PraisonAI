@@ -221,16 +221,16 @@ REASONING: Invalid"""
         import praisonaiagents.eval.grader as grader_module
         importlib.reload(grader_module)
         
-        # Mock litellm
-        mock_litellm = MagicMock()
+        # Mock OpenAIClient
+        mock_client = MagicMock()
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = """SCORE: 8
 REASONING: Good response
 SUGGESTIONS: None"""
-        mock_litellm.completion.return_value = mock_response
+        mock_client.create_completion.return_value = mock_response
         
-        with patch.object(grader_module.BaseLLMGrader, '_get_litellm', return_value=mock_litellm):
+        with patch('praisonaiagents.llm.openai_client.get_openai_client', return_value=mock_client):
             grader = grader_module.BaseLLMGrader()
             result = grader.grade(
                 input_text="What is Python?",
@@ -239,7 +239,7 @@ SUGGESTIONS: None"""
         
             assert result.score == 8.0
             assert "Good response" in result.reasoning
-            mock_litellm.completion.assert_called_once()
+            mock_client.create_completion.assert_called_once()
     
     def test_grade_error_handling(self):
         """Test grading error handling."""
@@ -247,10 +247,10 @@ SUGGESTIONS: None"""
         import praisonaiagents.eval.grader as grader_module
         importlib.reload(grader_module)
         
-        mock_litellm = MagicMock()
-        mock_litellm.completion.side_effect = Exception("API Error")
+        mock_client = MagicMock()
+        mock_client.create_completion.side_effect = Exception("API Error")
         
-        with patch.object(grader_module.BaseLLMGrader, '_get_litellm', return_value=mock_litellm):
+        with patch('praisonaiagents.llm.openai_client.get_openai_client', return_value=mock_client):
             grader = grader_module.BaseLLMGrader()
             result = grader.grade(
                 input_text="test",
@@ -268,7 +268,7 @@ SUGGESTIONS: None"""
         import praisonaiagents.eval.grader as grader_module
         importlib.reload(grader_module)
         
-        mock_litellm = MagicMock()
+        mock_client = MagicMock()
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = """SCORE: 9
@@ -276,12 +276,12 @@ REASONING: Excellent
 SUGGESTIONS: None"""
         
         # Mock async completion
-        async def mock_acompletion(*args, **kwargs):
+        async def mock_acreate_completion(*args, **kwargs):
             return mock_response
         
-        mock_litellm.acompletion = mock_acompletion
+        mock_client.acreate_completion = mock_acreate_completion
         
-        with patch.object(grader_module.BaseLLMGrader, '_get_litellm', return_value=mock_litellm):
+        with patch('praisonaiagents.llm.openai_client.get_openai_client', return_value=mock_client):
             grader = grader_module.BaseLLMGrader()
             result = await grader.grade_async(
                 input_text="test",
@@ -332,12 +332,14 @@ class TestFailedCallIsNotAScore:
         raise ConnectionError("no route to host")
 
     def _grader(self, monkeypatch):
+        from praisonaiagents.llm import openai_client
+
         async def down_async(**kwargs):
             self._down()
 
         grader = BaseLLMGrader()
-        client = MagicMock(completion=self._down, acompletion=down_async)
-        monkeypatch.setattr(grader, "_get_litellm", lambda: client)
+        client = MagicMock(create_completion=self._down, acreate_completion=down_async)
+        monkeypatch.setattr(openai_client, "get_openai_client", lambda **kw: client)
         return grader
 
     def _check(self, result):
@@ -354,10 +356,12 @@ class TestFailedCallIsNotAScore:
         self._check(asyncio.run(self._grader(monkeypatch).grade_async("q", "a", "e")))
 
     def test_error_without_text_is_named(self, monkeypatch):
+        from praisonaiagents.llm import openai_client
+
         grader = BaseLLMGrader()
         client = MagicMock()
-        client.completion.side_effect = TimeoutError()
-        monkeypatch.setattr(grader, "_get_litellm", lambda: client)
+        client.create_completion.side_effect = TimeoutError()
+        monkeypatch.setattr(openai_client, "get_openai_client", lambda **kw: client)
         assert grader.grade("q", "a").error == "TimeoutError"
 
     def test_error_is_saved_and_read_back(self):
@@ -376,9 +380,15 @@ class TestMediaFailedCall:
     def _evaluate(monkeypatch, tmp_path, kind, completion):
         import sys
         from praisonaiagents.eval.media import MediaEvaluator
+        from praisonaiagents.llm import openai_client
 
-        client = MagicMock(completion=completion, transcription=completion)
+        client = MagicMock(
+            completion=completion,
+            transcription=completion,
+            create_completion=completion,
+        )
         monkeypatch.setitem(sys.modules, "litellm", client)
+        monkeypatch.setattr(openai_client, "get_openai_client", lambda **kw: client)
         if kind == "text":
             return MediaEvaluator(media_type="text", criteria="c").evaluate("answer")
         name = "a.png" if kind == "image" else "a.mp3"

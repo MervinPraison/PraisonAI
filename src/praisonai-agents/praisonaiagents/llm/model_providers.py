@@ -291,6 +291,16 @@ def own_provider_model_name(model):
     return model
 
 
+def is_direct_openai_model(model: Optional[str]) -> bool:
+    """True for a bare OpenAI model name served directly by ``OpenAIClient``."""
+    return (
+        isinstance(model, str)
+        and bool(model)
+        and "/" not in model
+        and resolve_provider(model) == "openai"
+    )
+
+
 def names_own_route(settings) -> bool:
     """True when LLM settings name an endpoint, sign-in or provider of their own."""
     return any(settings.get(key) for key in ('auth', 'base_url', 'api_base', 'provider', 'custom_llm_provider'))
