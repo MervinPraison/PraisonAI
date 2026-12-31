@@ -5,6 +5,7 @@ fix only the sync path emitted TOOL_CALL_START/RESULT/END, so AG-UI and other
 ``stream_emitter`` consumers never saw async tool calls complete.
 """
 import asyncio
+from collections import Counter
 
 import pytest
 
@@ -129,7 +130,7 @@ def test_the_stream_gets_the_result_after_the_hook(is_async, hook, shown, return
         return agent.execute_tool("get_weather", {"city": "Paris"})
 
     if hook == "raise":
-        with pytest.raises(BaseException):
+        with pytest.raises(KeyboardInterrupt):
             run()
         assert [e.type for e in events] == [StreamEventType.TOOL_CALL_START, StreamEventType.TOOL_CALL_END]
         assert events[-1].error and events[-1].tool_call["result"] is None
@@ -144,7 +145,7 @@ def test_both_events_show_a_dict_without_the_hooks_note():
 
     def lookup() -> dict:
         """Look it up."""
-        return {"value": "ok"}
+        return Counter(ok=1)
 
     hooks, events = HookRegistry(), []
     hooks.register_function(
@@ -152,4 +153,4 @@ def test_both_events_show_a_dict_without_the_hooks_note():
     agent = Agent(name="a", instructions="x", tools=[lookup], output="silent", hooks=hooks)
     agent.stream_emitter.add_callback(lambda ev: events.append(ev) if ev.type in _TOOL_EVENTS else None)
     assert asyncio.run(agent.execute_tool_async("lookup", {}))["_additional_context"] == "note"
-    assert [e.tool_call["result"] for e in events[1:]] == [str({"value": "ok"})] * 2
+    assert [e.tool_call["result"] for e in events[1:]] == ["Counter({'ok': 1})"] * 2

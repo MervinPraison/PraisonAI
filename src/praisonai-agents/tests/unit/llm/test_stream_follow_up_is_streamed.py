@@ -157,3 +157,15 @@ def test_the_text_around_a_written_call_is_kept(monkeypatch, before, after):
 def test_where_a_written_call_may_start(text, at):
     from praisonaiagents.llm.adapters import _possible_call_at
     assert _possible_call_at(text) == at
+
+
+def test_a_refused_request_without_streaming_is_final(monkeypatch):
+    """A server that names the stream is asked without it at once; that answer is not asked for again."""
+    def refused(params):
+        error = RuntimeError("streaming is not supported" if params["stream"] else "refused")
+        error.status_code = 400
+        raise error
+
+    _, requests, ran, error = _run(monkeypatch, CALL_1, refused, refused, refused)
+    assert error is not None and ran == [{"n": 1}]
+    assert [r["stream"] for r in requests] == [True, True, False]

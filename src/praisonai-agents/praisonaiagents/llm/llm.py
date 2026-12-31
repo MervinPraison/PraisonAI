@@ -6555,7 +6555,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     # after a 400 or 422 the server may only refuse the stream.
                                     if (follow_sent or is_hook_failure(stream_error)
                                             or (getattr(stream_error, "_praisonai_request_failed", None)
-                                                and _extract_status_code(stream_error) not in (400, 422))
+                                                and not (stream_error._praisonai_request_failed == "stream"
+                                                         and _extract_status_code(stream_error) in (400, 422)))
                                             or is_replay_unsafe_chain(stream_error)):
                                         raise
                                     logger.warning(
