@@ -16,13 +16,14 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import stat
 import tempfile
 import threading
-from pathlib import Path
-from typing import List, Set
+from pathlib import Path, PureWindowsPath
+from typing import Iterator, List, Set
 
 from praisonaiagents.paths import DEFAULT_DIR_NAME, ENV_VAR
 from praisonaiagents.tools.path_safety import resolve_inside
@@ -32,6 +33,12 @@ logger = logging.getLogger(__name__)
 _MIGRATION_LOCK = threading.Lock()
 _MARKER_REL = ("state", ".legacy_migrated.json")
 _SQLITE_SUFFIXES = frozenset({".sqlite", ".db"})
+_LIVE_LOCK_GUARDED_FILES = frozenset({"state/gateway_outbox.sqlite"})
+
+
+class LegacyMigrationError(RuntimeError):
+    """Raised when one-time migration of a legacy state file fails."""
+
 
 # Canonical gateway/bot user-data files eligible for one-time legacy copy.
 # Ephemeral runtime artefacts (PID locks, logs, forensics, lifecycle sentinels)
@@ -50,6 +57,8 @@ LEGACY_USER_DATA_FILES = (
     ("identity.json",),
     ("kanban.db",),
     ("kanban_config.json",),
+    (".env",),
+    ("whatsapp", "praisonai_whatsapp.db"),
 )
 
 
@@ -91,15 +100,55 @@ def praisonai_gateway_dir() -> Path:
 
 
 def _validate_relative_parts(parts: tuple[str, ...]) -> str:
-    """Validate relative path segments and return their joined relative path."""
+    """Lexically validate relative path segments without dereferencing symlinks.
+
+    Rejects empty segments, NUL bytes, absolute/home-anchored paths, Windows
+    drive prefixes, and ``..`` traversal components while allowing legitimate
+    user-created symlinks under ``~/.praisonai`` or ``PRAISONAI_HOME``.
+    """
     for part in parts:
-        if not part or os.path.isabs(part):
+        if not part or "\x00" in part:
+            raise ValueError(f"Expected non-empty relative path segment, got {part!r}")
+        if (
+            os.path.isabs(part)
+            or Path(part).is_absolute()
+            or part.startswith(("/", "\\", "~"))
+            or PureWindowsPath(part).drive
+        ):
             raise ValueError(f"Expected relative path segment, got {part!r}")
-    return os.path.join(*parts)
+        if any(segment == ".." for segment in re.split(r"[/\\]", part)):
+            raise ValueError(f"Path traversal component '..' is not allowed: {part!r}")
+    rel = os.path.join(*parts)
+    norm = os.path.normpath(rel)
+    if os.path.isabs(norm) or norm == ".." or norm.startswith(f"..{os.sep}"):
+        raise ValueError(f"Path traversal is not allowed: {rel!r}")
+    return rel
 
 
 def _marker_path(target_root: Path) -> Path:
     return target_root.joinpath(*_MARKER_REL)
+
+
+@contextlib.contextmanager
+def _migration_file_lock(target_root: Path) -> Iterator[None]:
+    """Serialize legacy migration across both threads and processes."""
+    from praisonaiagents.session.store import FileLock
+
+    marker = _marker_path(target_root)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    with _MIGRATION_LOCK:
+        try:
+            with FileLock(str(marker), timeout=10):
+                yield
+        except OSError as exc:
+            logger.error(
+                "Failed to acquire cross-process migration lock for %s: %s",
+                marker,
+                exc,
+            )
+            raise LegacyMigrationError(
+                f"Could not acquire migration lock for {marker}: {exc}"
+            ) from exc
 
 
 def _load_migrated_set(target_root: Path) -> Set[str]:
@@ -111,48 +160,42 @@ def _load_migrated_set(target_root: Path) -> Set[str]:
         if isinstance(data, dict) and isinstance(data.get("migrated"), list):
             return {str(item) for item in data["migrated"]}
     except (OSError, ValueError) as exc:
-        logger.debug("Ignoring unreadable legacy migration marker %s: %s", marker, exc)
+        logger.warning("Ignoring unreadable legacy migration marker %s: %s", marker, exc)
     return set()
 
 
 def _save_migrated_set(target_root: Path, migrated: Set[str]) -> None:
+    from praisonaiagents.utils.atomic_io import atomic_write_json
+
     marker = _marker_path(target_root)
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"migrated": sorted(migrated)}, indent=2) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(marker.parent), prefix=".legacy_migrated.", suffix=".tmp"
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-            os.replace(tmp_name, marker)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name)
-            raise
+        atomic_write_json(str(marker), {"migrated": sorted(migrated)}, indent=2)
     except OSError as exc:
-        logger.debug("Could not persist legacy migration marker %s: %s", marker, exc)
+        logger.error("Could not persist legacy migration marker %s: %s", marker, exc)
+        raise LegacyMigrationError(
+            f"Could not persist legacy migration marker {marker}: {exc}"
+        ) from exc
 
 
 def _copy_sqlite_consistent(src: Path, dst_tmp: Path) -> bool:
     """Copy a SQLite database via ``backup()`` so WAL frames are preserved.
 
-    Returns ``True`` when the SQLite backup succeeded, ``False`` if the source
-    is not a readable SQLite database (caller falls back to raw file copy).
+    Raises :class:`LegacyMigrationError` if the SQLite backup fails; callers
+    must never fall back to raw file copying (which drops uncommitted WAL rows).
     """
     src_conn = None
     dst_conn = None
     try:
-        if src.stat().st_size == 0:
-            return False
         src_conn = sqlite3.connect(f"{src.as_uri()}?mode=ro", uri=True)
         dst_conn = sqlite3.connect(str(dst_tmp))
         src_conn.backup(dst_conn)
         return True
     except (sqlite3.Error, OSError, ValueError) as exc:
-        logger.debug("SQLite backup fallback to raw copy for %s: %s", src, exc)
-        return False
+        logger.error("Consistent SQLite backup failed for %s: %s", src, exc)
+        raise LegacyMigrationError(
+            f"Consistent SQLite backup failed for {src}: {exc}"
+        ) from exc
     finally:
         if dst_conn is not None:
             with contextlib.suppress(sqlite3.Error):
@@ -174,11 +217,12 @@ def _copy_file_no_clobber(src: Path, dst: Path) -> bool:
     try:
         if os.name == "posix":
             os.chmod(tmp_path, src_mode & 0o600 if (src_mode & 0o077) == 0 else src_mode)
-        copied_sqlite = (
-            dst.suffix.lower() in _SQLITE_SUFFIXES
-            and _copy_sqlite_consistent(src, tmp_path)
-        )
-        if not copied_sqlite:
+        if dst.suffix.lower() in _SQLITE_SUFFIXES:
+            if not _copy_sqlite_consistent(src, tmp_path):
+                raise LegacyMigrationError(
+                    f"Consistent SQLite backup returned False for {src}"
+                )
+        else:
             shutil.copyfile(src, tmp_path)
         if os.name == "posix":
             os.chmod(tmp_path, src_mode)
@@ -195,10 +239,22 @@ def _copy_file_no_clobber(src: Path, dst: Path) -> bool:
                 )
             except FileExistsError:
                 return False
-            with os.fdopen(out_fd, "wb") as out_fh, open(tmp_path, "rb") as in_fh:
-                shutil.copyfileobj(in_fh, out_fh)
-            if os.name == "posix":
-                os.chmod(dst, src_mode)
+            try:
+                with os.fdopen(out_fd, "wb") as out_fh:
+                    out_fd = -1
+                    with open(tmp_path, "rb") as in_fh:
+                        shutil.copyfileobj(in_fh, out_fh)
+                    out_fh.flush()
+                    os.fsync(out_fh.fileno())
+                if os.name == "posix":
+                    os.chmod(dst, src_mode)
+            except BaseException:
+                if out_fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(out_fd)
+                with contextlib.suppress(OSError):
+                    dst.unlink()
+                raise
             return True
     finally:
         with contextlib.suppress(OSError):
@@ -216,23 +272,28 @@ def migrate_legacy_file(*parts: str) -> bool:
     - The destination file does not already exist (never overwrites)
     - The legacy source file exists and is a regular file
     - This relative path has not already been migrated for this ``PRAISONAI_HOME``
+    - For ``state/gateway_outbox.sqlite``, no live gateway holds the state lock
+      in ``~/.praisonai`` (preventing double-delivery of pending rows)
 
     The original file under ``~/.praisonai`` is never modified or deleted.
-    Returns ``True`` if a file was copied, ``False`` otherwise.
+    Returns ``True`` if a file was copied, ``False`` if skipped. Raises
+    :class:`LegacyMigrationError` if copying an eligible legacy file or
+    persisting the migration marker fails, so callers do not silently create an
+    empty store at ``dst`` that permanently blocks future migration.
     """
     if not parts or not is_custom_praisonai_home():
         return False
 
-    rel = _validate_relative_parts(parts)
     legacy_root = legacy_praisonai_home()
     target_root = praisonai_home()
-    legacy_candidate = legacy_root.joinpath(*parts)
-    target_candidate = target_root.joinpath(*parts)
 
-    # Reject leaf symlinks before resolving, and enforce root containment on
-    # both sides via resolve_inside. Treat transient filesystem errors as
-    # non-fatal so callers can still resolve paths and apply their own recovery.
+    # Reject lexical traversal, leaf symlinks, and root escape on both sides via
+    # resolve_inside. Treat transient pre-check stat errors as non-fatal so
+    # callers can still resolve paths when target storage is briefly unavailable.
     try:
+        rel = _validate_relative_parts(parts)
+        legacy_candidate = legacy_root.joinpath(*parts)
+        target_candidate = target_root.joinpath(*parts)
         if legacy_candidate.is_symlink() or target_candidate.is_symlink():
             return False
         src_resolved = Path(resolve_inside(str(legacy_root), rel))
@@ -243,30 +304,46 @@ def migrate_legacy_file(*parts: str) -> bool:
         if target_candidate.exists() or not src_resolved.is_file():
             return False
     except (ValueError, OSError) as exc:
-        logger.debug("Skipping legacy state migration for %s: %s", rel, exc)
+        logger.warning("Skipping legacy state migration for %s: %s", "/".join(parts), exc)
         return False
 
     rel_key = "/".join(parts)
-    with _MIGRATION_LOCK:
+    with _migration_file_lock(target_root):
         try:
             if target_candidate.exists() or not src_resolved.is_file():
                 return False
         except OSError as exc:
-            logger.debug("Skipping legacy state migration for %s: %s", rel, exc)
+            logger.warning("Skipping legacy state migration for %s: %s", rel_key, exc)
             return False
         migrated = _load_migrated_set(target_root)
         if rel_key in migrated:
             return False
+        if rel_key in _LIVE_LOCK_GUARDED_FILES:
+            from .gateway.port_utils import has_live_state_lock
+
+            if has_live_state_lock(legacy_root):
+                logger.warning(
+                    "Skipping legacy migration of %s because a live gateway "
+                    "still holds the state lock at %s (stop the legacy gateway "
+                    "first to avoid double-delivering pending outbox rows)",
+                    rel_key,
+                    legacy_root,
+                )
+                return False
         try:
             copied = _copy_file_no_clobber(src_resolved, target_candidate)
-        except OSError as exc:
-            logger.warning(
-                "Could not copy legacy gateway state %s -> %s: %s",
+        except LegacyMigrationError:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            logger.error(
+                "Failed to copy legacy gateway state %s -> %s: %s",
                 src_resolved,
                 target_candidate,
                 exc,
             )
-            return False
+            raise LegacyMigrationError(
+                f"Failed to copy legacy gateway state {src_resolved} -> {target_candidate}: {exc}"
+            ) from exc
         if not copied:
             return False
         migrated.add(rel_key)
@@ -282,16 +359,16 @@ def migrate_legacy_file(*parts: str) -> bool:
 def resolve_home_path(*parts: str, migrate_legacy: bool = False) -> Path:
     """Resolve a path inside ``praisonai_home()``, optionally migrating legacy data.
 
-    Validates that ``parts`` stays within ``praisonai_home()`` via
-    :func:`praisonaiagents.tools.path_safety.resolve_inside`.
+    Validates ``parts`` lexically against absolute paths and ``..`` traversal
+    without rejecting legitimate user symlinks inside ``~/.praisonai`` or
+    ``PRAISONAI_HOME``. When ``migrate_legacy=True``, legacy copy enforces full
+    :func:`praisonaiagents.tools.path_safety.resolve_inside` containment and
+    refuses leaf symlinks.
     """
     root = praisonai_home()
     if not parts:
         return root
-    rel = _validate_relative_parts(parts)
-    # Enforce containment while preserving the caller's non-canonicalized root
-    # spelling (e.g. /var vs /private/var on macOS).
-    resolve_inside(str(root), rel)
+    _validate_relative_parts(parts)
     if migrate_legacy:
         migrate_legacy_file(*parts)
     return root.joinpath(*parts)
@@ -313,6 +390,7 @@ def migrate_legacy_gateway_state() -> List[str]:
 
 __all__ = [
     "LEGACY_USER_DATA_FILES",
+    "LegacyMigrationError",
     "is_custom_praisonai_home",
     "legacy_praisonai_home",
     "migrate_legacy_file",

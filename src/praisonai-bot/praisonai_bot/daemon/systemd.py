@@ -33,12 +33,17 @@ def _unit_path() -> str:
 
 def _generate_unit(config_path: str) -> str:
     """Generate a systemd unit file for the bot."""
-    from . import service_config_path, service_python
+    from . import service_config_path, service_praisonai_home, service_python
     python = service_python().replace("\\", "\\\\")
     abs_config = service_config_path(config_path)
+    praisonai_home_env = service_praisonai_home()
     working_dir = os.path.dirname(abs_config) or os.getcwd()
     from . import stop_timeout_seconds
     stop_timeout = stop_timeout_seconds(abs_config)
+    praisonai_home_line = ""
+    if praisonai_home_env:
+        escaped_home = praisonai_home_env.replace("\\", "\\\\")
+        praisonai_home_line = f'\nEnvironment="PRAISONAI_HOME={escaped_home}"'
 
     return f"""[Unit]
 Description=PraisonAI Bot Service
@@ -62,7 +67,7 @@ RestartPreventExitStatus={GATEWAY_FATAL_CONFIG_EXIT_CODE}
 # the gateway first so it can drain its own children in order (#5815).
 TimeoutStopSec={stop_timeout}
 KillMode=mixed
-Environment=PATH={os.environ.get('PATH', '/usr/bin')}
+Environment=PATH={os.environ.get('PATH', '/usr/bin')}{praisonai_home_line}
 
 [Install]
 WantedBy=default.target

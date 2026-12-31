@@ -68,6 +68,7 @@ class WhatsAppWebAdapter:
         on_connected: Optional[Callable] = None,
         on_disconnected: Optional[Callable] = None,
     ):
+        self._bot_name = bot_name
         if creds_dir:
             self._creds_dir = creds_dir
         elif os.environ.get("WHATSAPP_CREDS_DIR"):
@@ -77,8 +78,10 @@ class WhatsAppWebAdapter:
         else:
             from .._paths import resolve_home_path
 
-            self._creds_dir = str(resolve_home_path("whatsapp"))
-        self._bot_name = bot_name
+            db_path = resolve_home_path(
+                "whatsapp", f"{self._bot_name}.db", migrate_legacy=True
+            )
+            self._creds_dir = str(db_path.parent)
         self._on_message = on_message
         self._on_qr = on_qr
         self._on_connected = on_connected

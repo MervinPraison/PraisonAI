@@ -170,11 +170,10 @@ def save_auth_token_to_env(token: str, env_file: Optional[str] = None) -> None:
     from pathlib import Path
     
     if env_file is None:
-        from .._paths import praisonai_home
+        from .._paths import resolve_home_path
 
-        praisonai_dir = praisonai_home()
-        praisonai_dir.mkdir(parents=True, exist_ok=True)
-        env_file = praisonai_dir / ".env"
+        env_file = resolve_home_path(".env", migrate_legacy=True)
+        env_file.parent.mkdir(parents=True, exist_ok=True)
     
     env_path = Path(env_file)
     

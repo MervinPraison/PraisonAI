@@ -647,7 +647,9 @@ def gateway_token_from_env() -> str:
         return token
     from .._paths import resolve_home_path
 
-    env_path = os.environ.get("PRAISONAI_ENV_FILE") or str(resolve_home_path(".env"))
+    env_path = os.environ.get("PRAISONAI_ENV_FILE") or str(
+        resolve_home_path(".env", migrate_legacy=True)
+    )
     try:
         with open(env_path, encoding="utf-8", errors="replace") as handle:
             for raw in handle:
@@ -1090,7 +1092,9 @@ def check_duplicates(
 
     from .._paths import resolve_home_path
 
-    praison_env = _read_env_file_tokens(str(resolve_home_path(".env")))
+    praison_env = _read_env_file_tokens(
+        str(resolve_home_path(".env", migrate_legacy=True))
+    )
     hermes_env = _read_env_file_tokens(os.path.expanduser("~/.hermes/.env"))
 
     fingerprint_map: Dict[str, List[str]] = {}

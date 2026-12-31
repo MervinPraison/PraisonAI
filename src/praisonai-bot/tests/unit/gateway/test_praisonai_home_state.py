@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from praisonai_bot._paths import (
+    LegacyMigrationError,
     is_custom_praisonai_home,
     legacy_praisonai_home,
     migrate_legacy_file,
@@ -388,3 +389,307 @@ def test_migrate_legacy_tolerates_transient_stat_oserror(isolated_homes, monkeyp
     monkeypatch.setattr(Path, "stat", flaky_stat)
     # Must degrade cleanly instead of crashing path resolution
     assert resolve_home_path("state", "hook_idempotency.sqlite", migrate_legacy=True) == target
+
+
+# ── Adversarial review regression tests ──────────────────────────────
+
+
+def test_resolve_home_path_allows_symlinked_legacy_subdirs(isolated_homes, tmp_path):
+    """Symlinked ~/.praisonai/{state,.env,AGENTS.md,gateway/forensics} must not break startup."""
+    _fake_home, legacy_dir, _custom_home = isolated_homes
+    external = tmp_path / "external_vol"
+    (external / "state").mkdir(parents=True)
+    (external / "forensics").mkdir(parents=True)
+    (external / "dot_env").write_text("GATEWAY_AUTH_TOKEN=tok\n", encoding="utf-8")
+    (external / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+
+    (legacy_dir / "gateway").mkdir(parents=True)
+    (legacy_dir / "state").symlink_to(external / "state")
+    (legacy_dir / ".env").symlink_to(external / "dot_env")
+    (legacy_dir / "AGENTS.md").symlink_to(external / "AGENTS.md")
+    (legacy_dir / "gateway" / "forensics").symlink_to(external / "forensics")
+
+    # PRAISONAI_HOME is unset: default resolution must succeed for all symlinked targets
+    assert resolve_home_path("state", "home_channels.json") == legacy_dir / "state" / "home_channels.json"
+    assert resolve_home_path(".env") == legacy_dir / ".env"
+    assert resolve_home_path("AGENTS.md") == legacy_dir / "AGENTS.md"
+    assert resolve_home_path("gateway", "forensics") == legacy_dir / "gateway" / "forensics"
+
+    # Traversal / absolute inputs are still rejected lexically
+    for bad in (("..", "escape"), ("state", "..", "..", "escape"), ("a/../../b",), ("~/x",), ("/abs",)):
+        with pytest.raises(ValueError):
+            resolve_home_path(*bad)
+
+
+def test_failed_sqlite_backup_does_not_fallback_or_latch_marker(
+    isolated_homes, monkeypatch
+):
+    """A failed SQLite backup must raise, never fall back to shutil.copyfile, and never latch the marker."""
+    import shutil
+    from praisonai_bot import _paths
+
+    _fake_home, legacy_dir, custom_home = isolated_homes
+    legacy_db = legacy_dir / "state" / "gateway_outbox.sqlite"
+    legacy_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(custom_home))
+
+    copyfile_called = False
+    real_copyfile = shutil.copyfile
+
+    def spy_copyfile(*args, **kwargs):
+        nonlocal copyfile_called
+        copyfile_called = True
+        return real_copyfile(*args, **kwargs)
+
+    def broken_backup(_src, _dst_tmp):
+        raise LegacyMigrationError("simulated sqlite backup failure")
+
+    monkeypatch.setattr(shutil, "copyfile", spy_copyfile)
+    monkeypatch.setattr(_paths, "_copy_sqlite_consistent", broken_backup)
+
+    with pytest.raises(LegacyMigrationError, match="simulated sqlite backup failure"):
+        resolve_home_path("state", "gateway_outbox.sqlite", migrate_legacy=True)
+
+    assert copyfile_called is False
+    target_db = custom_home / "state" / "gateway_outbox.sqlite"
+    assert not target_db.exists()
+    marker = custom_home / "state" / ".legacy_migrated.json"
+    assert not marker.exists()
+
+
+def test_o_excl_fallback_unlinks_partial_dst_on_write_failure(
+    isolated_homes, monkeypatch
+):
+    """When os.link fails and O_EXCL fallback write fails mid-stream, partial dst is unlinked so retry works."""
+    import shutil
+
+    _fake_home, legacy_dir, custom_home = isolated_homes
+    legacy_file = legacy_dir / "state" / "home_channels.json"
+    legacy_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"telegram": {"chat_id": "99", "thread_id": None}})
+    legacy_file.write_text(payload, encoding="utf-8")
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(custom_home))
+
+    def fail_link(_src, _dst):
+        raise OSError("hard links unsupported")
+
+    real_copyfileobj = shutil.copyfileobj
+
+    def fail_copyfileobj(src_fh, dst_fh, *args, **kwargs):
+        dst_fh.write(b"partial-bytes")
+        dst_fh.flush()
+        raise OSError("simulated ENOSPC")
+
+    monkeypatch.setattr(os, "link", fail_link)
+    monkeypatch.setattr(shutil, "copyfileobj", fail_copyfileobj)
+
+    target_file = custom_home / "state" / "home_channels.json"
+    with pytest.raises(LegacyMigrationError, match="simulated ENOSPC"):
+        migrate_legacy_file("state", "home_channels.json")
+
+    # Partial dst must be unlinked and marker not latched
+    assert not target_file.exists()
+    marker = custom_home / "state" / ".legacy_migrated.json"
+    assert not marker.exists()
+
+    # Subsequent retry succeeds once write path is healthy
+    monkeypatch.setattr(shutil, "copyfileobj", real_copyfileobj)
+    assert migrate_legacy_file("state", "home_channels.json") is True
+    assert target_file.read_text(encoding="utf-8") == payload
+
+
+def test_marker_write_failure_is_not_silently_swallowed(isolated_homes, monkeypatch):
+    """Marker persistence failures must surface as LegacyMigrationError."""
+    from praisonaiagents.utils import atomic_io
+
+    _fake_home, legacy_dir, custom_home = isolated_homes
+    legacy_file = legacy_dir / "state" / "dead_targets.json"
+    legacy_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("PRAISONAI_HOME", str(custom_home))
+
+    def fail_atomic_write(*args, **kwargs):
+        raise OSError("read-only marker filesystem")
+
+    monkeypatch.setattr(atomic_io, "atomic_write_json", fail_atomic_write)
+
+    with pytest.raises(LegacyMigrationError, match="read-only marker filesystem"):
+        migrate_legacy_file("state", "dead_targets.json")
+
+
+def test_live_legacy_lock_skips_outbox_copy_without_latching_marker(
+    isolated_homes, monkeypatch
+):
+    """If ~/.praisonai holds a live gateway state lock, outbox copy is skipped (no double-delivery)."""
+    _fake_home, legacy_dir, custom_home = isolated_homes
+    legacy_db = legacy_dir / "state" / "gateway_outbox.sqlite"
+    legacy_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+    conn.execute("INSERT INTO items (body) VALUES ('pending-msg')")
+    conn.commit()
+    conn.close()
+
+    # Write a live state lock under ~/.praisonai (parent PID is guaranteed live)
+    (legacy_dir / "gateway.state.pid").write_text(
+        f"{os.getppid()}\n127.0.0.1\n8765\n0\n\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("PRAISONAI_HOME", str(custom_home))
+
+    from praisonai_bot.gateway.port_utils import has_live_state_lock
+
+    assert has_live_state_lock(legacy_dir) is True
+    assert migrate_legacy_file("state", "gateway_outbox.sqlite") is False
+    target_db = custom_home / "state" / "gateway_outbox.sqlite"
+    assert not target_db.exists()
+    marker = custom_home / "state" / ".legacy_migrated.json"
+    assert not marker.exists()
+
+    # Once the legacy gateway stops (lock removed), outbox migrates cleanly
+    (legacy_dir / "gateway.state.pid").unlink()
+    assert has_live_state_lock(legacy_dir) is False
+    assert migrate_legacy_file("state", "gateway_outbox.sqlite") is True
+    assert target_db.is_file()
+
+
+@pytest.mark.parametrize(
+    "rel_parts,expected_match",
+    [
+        (("whatsapp", "praisonai_whatsapp.db"), "PRAISONAI_HOME/whatsapp"),
+        ((".magic-secret",), "PRAISONAI_HOME/.magic-secret"),
+        (("magic-links.json",), "PRAISONAI_HOME/magic-links.json"),
+        (("last-link.txt",), "PRAISONAI_HOME/last-link.txt"),
+    ],
+)
+def test_outbound_media_denies_whatsapp_and_root_secrets_under_custom_home(
+    isolated_homes, monkeypatch, rel_parts, expected_match
+):
+    _fake_home, _legacy_dir, custom_home = isolated_homes
+    monkeypatch.setenv("PRAISONAI_HOME", str(custom_home))
+
+    secret_file = custom_home.joinpath(*rel_parts)
+    secret_file.parent.mkdir(parents=True, exist_ok=True)
+    secret_file.write_text("sensitive-data", encoding="utf-8")
+
+    from praisonai_bot.bots._outbound_media import (
+        MediaDeliveryError,
+        OutboundMediaPolicy,
+        validate_media_delivery_path,
+    )
+
+    policy = OutboundMediaPolicy(allow_roots=[str(custom_home)])
+    with pytest.raises(MediaDeliveryError, match=expected_match):
+        validate_media_delivery_path(str(secret_file), policy=policy)
+
+
+def test_migrate_named_kanban_board_env_and_whatsapp_db(isolated_homes, monkeypatch):
+    """Named kanban boards, .env, and WhatsApp session DB migrate cleanly into PRAISONAI_HOME."""
+    _fake_home, legacy_dir, custom_home = isolated_homes
+
+    # 1. Named kanban board
+    legacy_board_db = legacy_dir / "kanban" / "boards" / "eng" / "kanban.db"
+    legacy_board_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(legacy_board_db))
+    conn.execute("CREATE TABLE tasks (title TEXT)")
+    conn.execute("INSERT INTO tasks (title) VALUES ('ship-bot20')")
+    conn.commit()
+    conn.close()
+
+    # 2. Legacy .env
+    legacy_env = legacy_dir / ".env"
+    legacy_env.write_text("BOT20_MIGRATED_TOKEN=from_legacy_env\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(legacy_env, 0o600)
+
+    # 3. Legacy WhatsApp session DB
+    legacy_wa_db = legacy_dir / "whatsapp" / "praisonai_whatsapp.db"
+    legacy_wa_db.parent.mkdir(parents=True, exist_ok=True)
+    wconn = sqlite3.connect(str(legacy_wa_db))
+    wconn.execute("CREATE TABLE sessions (jid TEXT)")
+    wconn.execute("INSERT INTO sessions (jid) VALUES ('15551234@s.whatsapp.net')")
+    wconn.commit()
+    wconn.close()
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(custom_home))
+    monkeypatch.delenv("BOT20_MIGRATED_TOKEN", raising=False)
+
+    # Named kanban board migrates on access
+    from praisonai_bot.kanban.paths import get_kanban_db_path, list_available_boards
+
+    migrated_board = get_kanban_db_path(board="eng")
+    assert migrated_board == custom_home / "kanban" / "boards" / "eng" / "kanban.db"
+    assert migrated_board.is_file()
+    bconn = sqlite3.connect(str(migrated_board))
+    try:
+        assert bconn.execute("SELECT title FROM tasks").fetchall() == [("ship-bot20",)]
+    finally:
+        bconn.close()
+    assert "eng" in list_available_boards()
+
+    # .env migrates on gateway env load
+    from praisonai_bot.cli.features.gateway import _load_praisonai_env_file
+
+    loaded = _load_praisonai_env_file()
+    assert loaded.get("BOT20_MIGRATED_TOKEN") == "from_legacy_env"
+    assert (custom_home / ".env").is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE((custom_home / ".env").stat().st_mode) == 0o600
+
+    # WhatsApp session DB migrates on adapter init
+    from praisonai_bot.bots._whatsapp_web_adapter import WhatsAppWebAdapter
+
+    adapter = WhatsAppWebAdapter()
+    migrated_wa = Path(adapter._get_db_path())
+    assert migrated_wa == custom_home / "whatsapp" / "praisonai_whatsapp.db"
+    assert migrated_wa.is_file()
+    w2 = sqlite3.connect(str(migrated_wa))
+    try:
+        assert w2.execute("SELECT jid FROM sessions").fetchall() == [
+            ("15551234@s.whatsapp.net",)
+        ]
+    finally:
+        w2.close()
+
+
+def test_daemon_service_configs_export_praisonai_home_when_set(
+    isolated_homes, monkeypatch, tmp_path
+):
+    """launchd, systemd, and Windows daemon configs propagate PRAISONAI_HOME when set."""
+    import plistlib
+    from praisonai_bot import daemon
+    from praisonai_bot.daemon import launchd, systemd, windows
+
+    monkeypatch.setattr(daemon, "stop_timeout_seconds", lambda _path: 60)
+    cfg = str(tmp_path / "bot.yaml")
+
+    # Unset: PRAISONAI_HOME should not be written into service configs
+    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
+    plist_unset = plistlib.loads(launchd._generate_plist(cfg).encode("utf-8"))
+    assert "PRAISONAI_HOME" not in plist_unset["EnvironmentVariables"]
+    assert "PRAISONAI_HOME=" not in systemd._generate_unit(cfg)
+    assert "PRAISONAI_HOME=" not in windows._generate_startup_script(cfg)
+
+    # Set: PRAISONAI_HOME is exported cleanly in all three service configs
+    custom = str(tmp_path / "srv home")
+    monkeypatch.setenv("PRAISONAI_HOME", custom)
+
+    plist_set = plistlib.loads(launchd._generate_plist(cfg).encode("utf-8"))
+    assert plist_set["EnvironmentVariables"]["PRAISONAI_HOME"] == custom
+
+    unit_set = systemd._generate_unit(cfg)
+    assert f'Environment="PRAISONAI_HOME={custom}"' in unit_set
+
+    script_set = windows._generate_startup_script(cfg)
+    assert f'set "PRAISONAI_HOME={custom}"' in script_set
+
+    # Unsafe characters in PRAISONAI_HOME are rejected by all generators
+    monkeypatch.setenv("PRAISONAI_HOME", "/tmp/bad\nExecStartPre=/bin/sh")
+    for gen in (launchd._generate_plist, systemd._generate_unit, windows._generate_startup_script):
+        with pytest.raises(ValueError, match="PRAISONAI_HOME"):
+            gen(cfg)

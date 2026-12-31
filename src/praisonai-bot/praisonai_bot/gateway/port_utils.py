@@ -395,6 +395,41 @@ def state_lock(state_dir: Optional[Path] = None, host: str = "127.0.0.1",
                           port=port, lock_name="gateway.state.pid")
 
 
+def has_live_state_lock(state_dir: Path) -> bool:
+    """Return ``True`` if a live gateway currently holds the state lock in *state_dir*.
+
+    Performs a non-destructive read-only probe without creating *state_dir* or
+    any lock files. Checks both the PID lock file and the POSIX kernel lock
+    sidecar (without disturbing any kernel lock held by the current process).
+    """
+    root = Path(state_dir)
+    if not root.is_dir():
+        return False
+
+    lock_file = root / "gateway.state.pid"
+    if lock_file.is_file():
+        info = state_lock(state_dir=root).get_lock_info()
+        if info and info.get("is_running"):
+            return True
+
+    guard_path = os.path.realpath(lock_file) + ".guard"
+    if (os.getpid(), guard_path) in _kernel_locks:
+        return True
+    if os.path.isfile(guard_path):
+        try:
+            import fcntl
+        except ImportError:
+            return False
+        try:
+            with open(guard_path, "a") as guard:
+                fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            return True
+        except OSError:
+            return False
+    return False
+
+
 def tls_files(config) -> Tuple[Optional[str], Optional[str]]:
     """The certificate and key files the gateway serves HTTPS with, or two ``None``.
 

@@ -40,7 +40,8 @@ def _load_praisonai_env_file() -> Dict[str, str]:
     from praisonai_bot._paths import resolve_home_path
 
     env_path = Path(
-        os.environ.get("PRAISONAI_ENV_FILE") or resolve_home_path(".env")
+        os.environ.get("PRAISONAI_ENV_FILE")
+        or resolve_home_path(".env", migrate_legacy=True)
     )
     loaded: Dict[str, str] = {}
     if not env_path.exists():
