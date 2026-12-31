@@ -32,6 +32,9 @@ _DEPRECATION_MESSAGE = (
 )
 
 
+_NO_RUNTIME = object()
+
+
 def _warn_deprecated() -> None:
     """Emit a DeprecationWarning for the unused UnifiedExecutionMixin public API."""
     warnings.warn(_DEPRECATION_MESSAGE, DeprecationWarning, stacklevel=3)
@@ -47,6 +50,13 @@ class UnifiedExecutionMixin:
         ``Agent.execute_tool()`` instead.
     """
 
+    async def _try_chat_via_runtime(self, *args: Any, **kwargs: Any) -> Any:
+        """Resolve and execute a turn via a configured runtime, or return ``_NO_RUNTIME``."""
+        runtime_instance = await self._resolve_turn_runtime()
+        if runtime_instance is not None:
+            return await self._chat_via_runtime(runtime_instance, *args, **kwargs)
+        return _NO_RUNTIME
+
     async def _unified_chat_impl(self, *args: Any, **kwargs: Any) -> Optional[str]:
         """
         Deprecated async chat implementation delegating to :meth:`achat`.
@@ -56,9 +66,9 @@ class UnifiedExecutionMixin:
         ``self.achat(*args, **kwargs)``.
         """
         if getattr(self, "_runtime_config", None) is not None:
-            runtime_instance = await self._resolve_turn_runtime()
-            if runtime_instance is not None:
-                return await self._chat_via_runtime(runtime_instance, *args, **kwargs)
+            result = await self._try_chat_via_runtime(*args, **kwargs)
+            if result is not _NO_RUNTIME:
+                return result
         return await self.achat(*args, **kwargs)
 
     def _run_async_in_sync_context(self, coro):
@@ -77,21 +87,31 @@ class UnifiedExecutionMixin:
         """
         Deprecated sync entry point for unified chat — delegates to ``chat()``.
 
+        Preserves per-provider/model runtime routing when ``_runtime_config``
+        resolves a registered runtime, and delegates all other turns to
+        ``self.chat(*args, **kwargs)``.
+
         .. deprecated::
             Unused and scheduled for removal (Issue #2644). Use ``Agent.chat()``.
         """
         _warn_deprecated()
+        if getattr(self, "_runtime_config", None) is not None:
+            result = self._run_async_in_sync_context(
+                self._try_chat_via_runtime(*args, **kwargs)
+            )
+            if result is not _NO_RUNTIME:
+                return result
         return self.chat(*args, **kwargs)
 
     async def unified_achat(self, *args: Any, **kwargs: Any) -> Optional[str]:
         """
-        Deprecated async entry point for unified chat — delegates to ``achat()``.
+        Deprecated async entry point for unified chat — delegates via ``_unified_chat_impl()``.
 
         .. deprecated::
             Unused and scheduled for removal (Issue #2644). Use ``Agent.achat()``.
         """
         _warn_deprecated()
-        return await self.achat(*args, **kwargs)
+        return await self._unified_chat_impl(*args, **kwargs)
 
     async def _unified_tool_execution(
         self,

@@ -65,64 +65,46 @@ class TestGap1UnifiedExecution:
     
     @pytest.mark.asyncio
     async def test_async_first_implementation(self):
-        """Test that unified async implementation contains core logic."""
-        
+        """Test that unified async implementation delegates to ``achat``."""
+
         class MockAgent(UnifiedExecutionMixin):
             def __init__(self):
                 self.name = "mock"
-                self.role = "test"
-                self.goal = "test" 
-                self.tools = []
-                self.chat_history = []
-                self.llm_instance = Mock()
-                self.llm_instance.get_response_async = AsyncMock(return_value="Test response")
-                self._hook_runner = Mock()
-                self._hook_runner.execute = AsyncMock(return_value=[])
-                self._hook_runner.is_blocked = Mock(return_value=False)
-                self._using_custom_llm = False
-                
-            def _build_system_prompt(self, tools=None):
-                return "System prompt"
-                
-            def _build_multimodal_prompt(self, prompt, attachments):
-                return prompt
-        
+                self.achat = AsyncMock(return_value="Test response")
+
         agent = MockAgent()
-        
-        # Test async core implementation
-        result = await agent._unified_chat_impl("Test prompt")
-        
-        # Verify LLM was called with correct parameters
-        agent.llm_instance.get_response_async.assert_called_once()
-        call_kwargs = agent.llm_instance.get_response_async.call_args[1]
-        
-        assert call_kwargs['prompt'] == "Test prompt"
-        assert call_kwargs['system_prompt'] == "System prompt"
-        assert call_kwargs['chat_history'] == []
-        assert 'parallel_tool_calls' in call_kwargs  # Gap 2 integration
+
+        result = await agent._unified_chat_impl("Test prompt", temperature=0.5)
+
+        agent.achat.assert_awaited_once_with("Test prompt", temperature=0.5)
         assert result == "Test response"
-    
+
     def test_sync_bridge_functionality(self):
-        """Test that sync bridge correctly delegates to async core."""
-        
+        """Test that ``unified_chat`` delegates to ``chat`` and ``unified_execute_tool`` bridges async."""
+
         class TestAgent(UnifiedExecutionMixin):
             def __init__(self):
                 self.name = "test"
-                
-            async def _unified_chat_impl(self, prompt, **kwargs):
-                return f"Async result: {prompt}"
-        
+                self.chat = Mock(return_value="Sync result: test")
+                self.execute_tool_async = AsyncMock(return_value="tool-ok")
+
         agent = TestAgent()
-        
-        # Mock the async execution runner to avoid event loop complexities
-        with patch.object(agent, '_run_async_in_sync_context') as mock_runner:
-            mock_runner.return_value = "Sync result: test"
-            
-            result = agent.unified_chat("test")
-            
-            # Verify sync bridge was used
-            mock_runner.assert_called_once()
-            assert result == "Sync result: test"
+
+        with pytest.warns(DeprecationWarning):
+            result = agent.unified_chat("test", stream=False)
+
+        agent.chat.assert_called_once_with("test", stream=False)
+        assert result == "Sync result: test"
+
+        with pytest.warns(DeprecationWarning):
+            tool_result = agent.unified_execute_tool("my_tool", {"x": 1})
+
+        agent.execute_tool_async.assert_awaited_once_with(
+            function_name="my_tool",
+            arguments={"x": 1},
+            tool_call_id=None,
+        )
+        assert tool_result == "tool-ok"
     
     def test_backward_compatibility(self):
         """Test that existing chat/achat APIs remain unchanged."""

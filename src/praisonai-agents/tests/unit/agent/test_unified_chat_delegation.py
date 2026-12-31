@@ -16,6 +16,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from praisonaiagents import Agent
+from praisonaiagents.cli_backend import CliBackendResult
+from praisonaiagents.runtime.config import AgentRuntimeConfig
+from praisonaiagents.runtime.registry import register_runtime, unregister_runtime
 
 
 def _make_stub_server(reply_fn):
@@ -240,3 +243,83 @@ def test_unified_chat_executes_tools_like_chat_and_achat(stub_openai_env, route,
         m.get("role") == "assistant" and "42" in str(m.get("content", ""))
         for m in agent.chat_history
     )
+
+
+class _StubTurnRuntime:
+    """Minimal registered runtime for verifying ``_runtime_config`` turn routing."""
+
+    async def execute(self, prompt, **kwargs):
+        return CliBackendResult(content=f"runtime:{prompt}")
+
+    async def stream(self, prompt, **kwargs):
+        yield None
+
+
+@pytest.fixture
+def registered_turn_runtime():
+    name = "test-unified-delegation-runtime"
+    register_runtime(name, _StubTurnRuntime)
+    yield name
+    unregister_runtime(name)
+
+
+def test_unified_chat_routes_via_runtime_config(registered_turn_runtime):
+    agent = Agent(instructions="t", llm="gpt-4o-mini", runtime=True, output="silent")
+    agent._provider_runtime_configs = {
+        "openai": AgentRuntimeConfig(runtime=registered_turn_runtime)
+    }
+
+    with patch.object(agent, "chat", side_effect=AssertionError("chat must not run")):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = agent.unified_chat("ping")
+
+    assert result == "runtime:ping"
+    dep = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert len(dep) == 1
+    assert dep[0].filename == __file__
+
+
+@pytest.mark.asyncio
+async def test_unified_achat_routes_via_runtime_config(registered_turn_runtime):
+    agent = Agent(instructions="t", llm="gpt-4o-mini", runtime=True, output="silent")
+    agent._provider_runtime_configs = {
+        "openai": AgentRuntimeConfig(runtime=registered_turn_runtime)
+    }
+
+    with patch.object(
+        agent, "achat", new_callable=AsyncMock, side_effect=AssertionError("achat must not run")
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = await agent.unified_achat("ping")
+
+    assert result == "runtime:ping"
+    dep = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert len(dep) == 1
+    assert dep[0].filename == __file__
+
+
+@pytest.mark.asyncio
+async def test_runtime_config_without_resolved_runtime_falls_back_to_chat_and_achat():
+    agent = Agent(instructions="t", llm="gpt-4o-mini", runtime=True, output="silent")
+
+    with (
+        patch.object(
+            agent, "_resolve_turn_runtime", new_callable=AsyncMock, return_value=None
+        ) as mock_resolve,
+        patch.object(agent, "chat", return_value="fallback-sync") as mock_chat,
+        patch.object(
+            agent, "achat", new_callable=AsyncMock, return_value="fallback-async"
+        ) as mock_achat,
+    ):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            sync_result = agent.unified_chat("hi", stream=False)
+            async_result = await agent.unified_achat("hi", stream=False)
+
+    assert sync_result == "fallback-sync"
+    assert async_result == "fallback-async"
+    assert mock_resolve.await_count == 2
+    mock_chat.assert_called_once_with("hi", stream=False)
+    mock_achat.assert_awaited_once_with("hi", stream=False)
