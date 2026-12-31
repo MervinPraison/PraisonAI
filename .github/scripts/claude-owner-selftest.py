@@ -276,10 +276,11 @@ class OwnerClaudeTest(unittest.TestCase):
                          GH_COMMENT_HISTORY="<!-- claude-no-change:42 -->")
         self.assertFalse(any("POST" in call for call in self.calls()))
 
-    def test_issue_fix_asks_for_ten_agents_and_logs_only_usage_numbers(self):
+    def test_issue_fix_asks_for_one_agent_and_logs_only_usage_numbers(self):
         self.run_handler("fix-issue", "prepare")
         policy, _ = (self.handoff / "prompt").read_text().split("--- Issue context ---")
-        self.assertIn("at least 10 sub-agents", policy)
+        self.assertIn("exactly one sub-agent", policy)
+        self.assertNotIn("at least 10", policy)
         result = self.run_handler("fix-issue", "run")
         usage = ("Claude run: 12 sub-agents, 2 min, 321 input and 4000 output tokens, "
                  "$1.24 at list prices, weekly limit 35% used\n")
