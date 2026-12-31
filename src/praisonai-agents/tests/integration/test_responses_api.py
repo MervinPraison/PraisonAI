@@ -274,7 +274,7 @@ class TestResponsesAPIParamBuilder:
 
         assert items[0] == {
             "role": "assistant",
-            "content": [{"type": "input_text", "text": "Checking"}],
+            "content": [{"type": "output_text", "text": "Checking"}],
         }
         assert items[1]["type"] == "function_call"
         assert items[1]["call_id"] == "call_1"
@@ -646,7 +646,7 @@ class TestOpenAIClientResponsesAPI:
 
         assert items[0] == {
             "role": "assistant",
-            "content": [{"type": "input_text", "text": "Checking"}],
+            "content": [{"type": "output_text", "text": "Checking"}],
         }
         assert items[1]["type"] == "function_call"
         assert items[1]["call_id"] == "call_1"
