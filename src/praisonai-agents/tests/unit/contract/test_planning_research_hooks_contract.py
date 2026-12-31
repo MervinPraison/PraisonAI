@@ -138,4 +138,4 @@ def test_planning_stops_at_the_budget(stub, monkeypatch, route, spent, tools, ow
     agent._total_cost = 0.01 if spent else 0.0
     with pytest.raises(BudgetExceededError):
         agent.start("go")
-    assert len(REQUESTS) == 0 if spent else len(REQUESTS) < sent  # the answer is not asked for
+    assert len(REQUESTS) == (0 if spent else 1)  # the first reply spends it

@@ -1,5 +1,7 @@
 """Each paid panel reference reply counts once in the owning agent's totals and budget."""
 
+import contextlib
+
 import pytest
 
 from praisonaiagents.config.feature_configs import ExecutionConfig
@@ -56,6 +58,18 @@ def test_reference_replies_spend_the_budget(stub, mode):  # noqa: F811
     with pytest.raises(BudgetExceededError):
         _turn(agent, mode)
     assert len(REQUESTS) == 1
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_a_panel_that_checks_a_text_guardrail_asks_its_references(stub, mode):  # noqa: F811
+    agent = _panel(stub, CHEAP, guardrails="Answer politely.")
+    with contextlib.suppress(Exception):  # the stub's answer does not pass the check
+        _turn(agent, mode)
+    assert "reference call failed" not in str(REQUESTS)
+    references = sum(path == "/responses" for path, _ in REQUESTS)
+    assert references > 1 and agent._llm_call_count == len(REQUESTS)
+    others = len(REQUESTS) - references
+    assert agent._total_cost == pytest.approx(references * _cost(CHEAP) + others * _cost(UNPRICED))
 
 
 def test_a_reference_llm_outside_the_turn_is_not_counted(stub):  # noqa: F811
