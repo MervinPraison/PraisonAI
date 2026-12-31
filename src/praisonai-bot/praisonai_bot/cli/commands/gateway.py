@@ -2015,6 +2015,8 @@ def gateway_install(
             error = result.get("error", "Installation failed")
             output.print_error(f"Installation failed: {error}")
             raise typer.Exit(1)
+    except typer.Exit:
+        raise
     except Exception as e:
         output.print_error(f"Installation error: {str(e)}")
         raise typer.Exit(1)
@@ -2040,6 +2042,8 @@ def gateway_uninstall():
             error = result.get("error", "Uninstallation failed")
             output.print_error(f"Uninstallation failed: {error}")
             raise typer.Exit(1)
+    except typer.Exit:
+        raise
     except Exception as e:
         output.print_error(f"Uninstallation error: {str(e)}")
         raise typer.Exit(1)
@@ -2128,6 +2132,8 @@ def gateway_logs(
         else:
             output.print_error(f"Unsupported platform: {plat}")
             raise typer.Exit(1)
+    except typer.Exit:
+        raise
     except Exception as e:
         output.print_error(f"Error reading logs: {str(e)}")
         raise typer.Exit(1)

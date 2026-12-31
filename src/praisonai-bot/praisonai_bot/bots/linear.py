@@ -116,7 +116,7 @@ class LinearBot(OutboundResilienceMixin, ChatCommandMixin, MessageHookMixin):
         self._command_info: Dict[str, Dict[str, Any]] = {}
 
         # Register built-in commands
-        self._register_builtins("_session_mgr", with_stop=False)
+        self._register_builtins("_session_mgr")
 
     # ── Properties ──────────────────────────────────────────────────
 

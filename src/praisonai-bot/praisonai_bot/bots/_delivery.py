@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from praisonaiagents.bots import BotProtocol, PlatformCapabilities
 
 from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
-from ._streaming import DraftStreamer, StreamingConfig, StreamingMode
 from ._rate_limit import RateLimiter
 from ._resilience import (
     BackoffPolicy,
@@ -96,7 +95,6 @@ class UnifiedDelivery:
         self.bot = bot
         self._capabilities: Optional["PlatformCapabilities"] = None
         self._rate_limiter: Optional[RateLimiter] = None
-        self._streamer: Optional[DraftStreamer] = None
         self._background_tasks: set[asyncio.Task] = set()
     
     @property
@@ -180,14 +178,6 @@ class UnifiedDelivery:
             List containing the final message
         """
         caps = self.capabilities
-        
-        if self._streamer is None:
-            config = StreamingConfig(
-                mode=StreamingMode.DRAFT,
-                min_interval=caps.edit_interval_ms / 1000.0,
-                min_delta=50,
-            )
-            self._streamer = DraftStreamer(self.bot, config)
         
         # Send initial placeholder
         message = await self.bot.send_message(

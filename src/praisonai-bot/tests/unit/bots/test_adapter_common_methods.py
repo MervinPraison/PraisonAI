@@ -75,7 +75,7 @@ def test_builtin_commands(platform, monkeypatch):
     monkeypatch.setattr(
         bot, "_session_mgr" if platform in ("linear", "whatsapp") else "_session", session
     )
-    names = ["status", "new", "help"] + ([] if platform == "linear" else ["stop"])
+    names = ["status", "new", "help", "stop"]
     assert list(bot._command_handlers) == names
 
     def run(name, sender=SimpleNamespace(user_id="u1")):

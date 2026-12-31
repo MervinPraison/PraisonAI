@@ -976,9 +976,8 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
     async def send_typing(self, channel_id: str) -> None:
         """Send typing indicator."""
         if self._client:
-            channel = self._client.get_channel(int(channel_id))
-            if channel:
-                await channel.trigger_typing()
+            channel = await self._resolve_channel(channel_id)
+            await channel.typing()
     
     async def add_reaction(self, channel_id: str, message_id: str, emoji: str) -> bool:
         """Add a reaction to a message."""
@@ -986,11 +985,10 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             return False
         
         try:
-            channel = self._client.get_channel(int(channel_id))
-            if channel:
-                message = await channel.fetch_message(int(message_id))
-                await message.add_reaction(emoji)
-                return True
+            channel = await self._resolve_channel(channel_id)
+            message = await channel.fetch_message(int(message_id))
+            await message.add_reaction(emoji)
+            return True
         except Exception as e:
             logger.debug(f"Failed to add reaction: {e}")
         return False
@@ -1001,11 +999,10 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             return False
         
         try:
-            channel = self._client.get_channel(int(channel_id))
-            if channel:
-                message = await channel.fetch_message(int(message_id))
-                await message.remove_reaction(emoji, self._client.user)
-                return True
+            channel = await self._resolve_channel(channel_id)
+            message = await channel.fetch_message(int(message_id))
+            await message.remove_reaction(emoji, self._client.user)
+            return True
         except Exception as e:
             logger.debug(f"Failed to remove reaction: {e}")
         return False
