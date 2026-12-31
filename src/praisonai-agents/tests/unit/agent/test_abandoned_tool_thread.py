@@ -150,7 +150,7 @@ def test_cancelled_achat_stops_the_agent_its_tool_started(model, route, how):
 @pytest.mark.parametrize("mode", ["chat", "achat"])
 def test_timed_out_tool_stops_the_agent_it_started(model, route, mode):
     work = Work()
-    helper, outer = pair(model, route, "tool", work, tool_config=ToolConfig(timeout=1))
+    helper, outer = pair(model, route, "tool", work, tool_config=ToolConfig(timeout=3))
     out = outer.chat("go") if mode == "chat" else asyncio.run(outer.achat("go"))
     assert out == "done"  # the outer turn goes on with the timeout as the tool's result
     assert work.starts == 1

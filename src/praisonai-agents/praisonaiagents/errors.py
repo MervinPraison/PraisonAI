@@ -188,11 +188,11 @@ class ToolExecutionError(PraisonAIError):
             agent_id=agent_id, 
             run_id=run_id, 
             error_category=error_category,
-            is_retryable=is_retryable is not False,
+            is_retryable=True if is_retryable is None else bool(is_retryable),
             context=context
         )
         self.tool_name = tool_name
-        self._asked_for_retry = is_retryable is True
+        self._asked_for_retry = is_retryable is not None and bool(is_retryable)
 
 
 class LLMError(PraisonAIError):

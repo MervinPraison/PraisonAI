@@ -2,10 +2,17 @@
 import threading
 import time
 
+import pytest
 from praisonaiagents import Agent
 from praisonaiagents.approval import ApprovalDecision, require_approval
 from praisonaiagents.config.feature_configs import ToolConfig
-from tests.unit.agent.test_turn_time_limit import _own_home  # noqa: F401  (fixture)
+
+
+@pytest.fixture(autouse=True)
+def _own_home(monkeypatch, tmp_path):
+    """No settings of the developer. Not imported: that module needs litellm."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
 
 class Approver:
@@ -13,8 +20,10 @@ class Approver:
 
     def __init__(self):
         self.answer, self.done = threading.Event(), threading.Event()
+        self.asked = 0
 
     def request_approval_sync(self, request):
+        self.asked += 1
         self.answer.wait(20)
         self.done.set()
         return ApprovalDecision(approved=True)
@@ -65,3 +74,4 @@ def test_a_new_call_after_a_late_yes_is_asked_again_and_runs():
     time.sleep(0.5)
     assert agent.execute_tool("pay_late_test", {"amount": 5}) == "paid"
     assert runs == [5]
+    assert approver.asked == 2  # the late yes was not kept for the second payment
