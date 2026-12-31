@@ -319,8 +319,9 @@ class SteeringMixin:
         Returns:
             Steering message to inject into conversation, or None
         """
-        if self._message_steering is None:
-            return None
+        spent = getattr(self, "_budget_spent", None)  # a host without budgets has none to spend
+        if self._message_steering is None or (spent and spent()):
+            return None  # a refused turn leaves the note for the next one
             
         # Process steering messages
         context = {}

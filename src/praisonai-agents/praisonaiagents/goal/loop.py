@@ -10,11 +10,12 @@ byte-for-byte unchanged. Set it via :meth:`GoalLoopMixin.run_goal` (or the
 ``goal=``/``goal_criteria=`` params on ``start``).
 """
 
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple, Union, TYPE_CHECKING
 
 from praisonaiagents._logging import get_logger
-from praisonaiagents.errors import PraisonAIError
+from praisonaiagents.errors import BudgetExceededError, PraisonAIError
 
 
 if TYPE_CHECKING:
@@ -267,6 +268,7 @@ class GoalLoopMixin:
                 _tail(response),
                 judge_model=getattr(self, "_goal_judge_model", None),
                 verification_block=verification_block,
+                on_reply=self._count_goal_judge_reply,
             )
         state.last_verdict, state.last_reason = verdict, reason
 
@@ -298,6 +300,15 @@ class GoalLoopMixin:
 
         self._persist_goal_state()
         return "continue", reason
+
+    def _count_goal_judge_reply(self, reply: Any, model: str) -> None:
+        """Count a paid judge reply in this agent's totals and budget.
+
+        A verdict that spends the budget is still used: the next request of the
+        run is refused.
+        """
+        with suppress(BudgetExceededError):
+            self._reply_counter(model)(reply)
 
     async def _goal_gate_async(self, response: str) -> Optional[Tuple[str, str]]:
         """Async counterpart of :meth:`_goal_gate`.

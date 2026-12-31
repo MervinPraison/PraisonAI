@@ -20,13 +20,13 @@ import time
 import json
 import asyncio
 import threading
-from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, NoReturn, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Union, AsyncIterator, Iterator, Callable, Tuple, TYPE_CHECKING
 from dataclasses import dataclass, fields, is_dataclass
 from types import SimpleNamespace
 import inspect
 import weakref
 from contextlib import suppress
-from functools import partial
+from functools import partial, wraps
 from urllib.parse import urlsplit
 from pathlib import Path
 
@@ -745,6 +745,41 @@ def _tool_call_message(message, tool_calls):
 
 # Same bound as ParallelToolCallExecutor's default worker count.
 _NATIVE_PARALLEL_TOOL_WORKERS = 5
+
+
+class _PaidReplies:
+    """Reports each paid reply of a tool loop once, except the one the loop returns.
+
+    The caller accounts for the reply it gets back (F-07), so a reply is held
+    until the loop asks for another one or fails.
+    """
+
+    def __init__(self, report: Optional[Callable]):
+        self.report, self._held = report, None
+
+    def hold(self, reply: Any) -> None:
+        self._held = reply
+
+    def settle(self) -> None:
+        reply, self._held = self._held, None
+        if reply is not None and self.report is not None:
+            self.report(reply)
+
+
+def _settles_paid_replies(loop):
+    """Pass ``usage_callback`` to a tool loop as ``_paid`` and settle it when the loop fails."""
+    @wraps(loop)
+    async def run(self, *args, usage_callback=None, **kwargs):
+        paid = _PaidReplies(usage_callback)
+        try:
+            return await loop(self, *args, _paid=paid, **kwargs)
+        except BaseException as error:  # a cancelled task too: the reply is paid for
+            try:
+                paid.settle()
+            except Exception as usage_error:  # e.g. the budget is spent; the failure stays the outcome
+                raise error from (error.__cause__ or usage_error)
+            raise
+    return run
 
 
 def _native_batch_parallel_ok(parallel: bool, specs) -> bool:
@@ -2814,6 +2849,7 @@ class OpenAIClient:
             kwargs.get("_model_middleware"),
         )
     
+    @_settles_paid_replies
     async def achat_completion_with_tools(
         self,
         messages: List[Dict[str, Any]],
@@ -2875,8 +2911,7 @@ class OpenAIClient:
         # None keeps the previous unbounded behaviour for direct callers.
         max_tool_calls_per_turn = kwargs.pop("max_tool_calls_per_turn", None)
         tool_call_count = 0
-        # Agent hook: report each billed call except the final one (F-07).
-        usage_callback = kwargs.pop("usage_callback", None)
+        paid = kwargs.pop("_paid")
         # Display name and id: keeps the usage of same-named agents apart.
         usage_agent = kwargs.pop("_usage_agent", None) or (agent_name, None)
         rate_limiter = kwargs.pop("rate_limiter", None)
@@ -2938,44 +2973,24 @@ class OpenAIClient:
         # response. Keep its options out of the non-streaming fallback.
         if not stream:
             stream_options = kwargs.pop("stream_options", {"include_usage": True})
-        _unreported_usage = None
-
         def _is_cancelled() -> bool:
             return cancel_token is not None and getattr(cancel_token, "is_set", lambda: False)()
-
-        def _raise_with_pending_usage(error: BaseException) -> NoReturn:
-            # The agent accounts for the final response. When cancellation or a
-            # failed stream prevents returning one, report the last billed response here.
-            # A usage callback can raise (for example on a budget breach).
-            # Keep the error as the turn outcome and retain the cause.
-            if usage_callback is not None and _unreported_usage is not None:
-                try:
-                    usage_callback(_unreported_usage)
-                except Exception as usage_error:
-                    raise error from usage_error
-            raise error
-
-        async def _await_tool_result(awaitable):
-            try:
-                return await awaitable
-            except asyncio.CancelledError as cancelled:
-                _raise_with_pending_usage(cancelled)
 
         def _raise_if_cancelled() -> None:
             if _is_cancelled():
                 _set_stop_reason("cancelled")
                 reason = getattr(cancel_token, "reason", None) or "cancelled"
-                _raise_with_pending_usage(InterruptedError(f"OpenAI request cancelled: {reason}"))
+                raise InterruptedError(f"OpenAI request cancelled: {reason}")
 
         def _stop_waiting() -> None:
-            # For another thread: only the loop reports the usage, and only once.
+            # For another thread: only the loop sets the stop reason.
             if _is_cancelled():
                 raise InterruptedError("cancelled")
 
         def _count_late_reply(reply):
             self._track_token_usage(reply, model, agent_name)
-            if usage_callback is not None:
-                usage_callback(reply)
+            if paid.report is not None:
+                paid.report(reply)
 
         def _in_turn(create):
             # End the request, and each read of its stream, with the turn.
@@ -3011,7 +3026,7 @@ class OpenAIClient:
                             await acall(_raise_if_cancelled, acquire_async() if acquire_async else
                                         asyncio.to_thread(call, _stop_waiting, rate_limiter.acquire))
                     except asyncio.CancelledError as cancelled:
-                        _raise_with_pending_usage(_RequestLimitCancelled(*cancelled.args))
+                        raise _RequestLimitCancelled(*cancelled.args)
                 _raise_if_cancelled()
 
             kwargs["_before_request"] = _before_request
@@ -3071,11 +3086,9 @@ class OpenAIClient:
                     # Return every truncated piece gathered so far, not just the last.
                     final_response.choices[0].message.content = _continuation.text
                 break
-            # Charge the previous round before paying for the next one. Do this
-            # outside the transport fallback so a budget stop ends the turn.
-            if usage_callback is not None and _unreported_usage is not None:
-                preceding, _unreported_usage = _unreported_usage, None
-                usage_callback(preceding)
+            # Charge the previous round before the next request: a spent budget
+            # ends the turn here, and a limiter counts its tokens first.
+            paid.settle()
 
             # G2: Mid-run steering - inject pending steering notes before next call.
             _steering_notes += inject_steering(messages, steering_drain)
@@ -3098,24 +3111,19 @@ class OpenAIClient:
 
             if stream:
                 # Process as streaming response with formatted tools
-                try:
-                    final_response = await stream_request(
-                        messages=messages,
-                        model=model,
-                        temperature=temperature,
-                        tools=formatted_tools,
-                        start_time=start_time,
-                        console=console,
-                        display_fn=display_fn,
-                        reasoning_steps=reasoning_steps,
-                        stream_callback=stream_callback,
-                        emit_events=emit_events,
-                        **kwargs
-                    )
-                except InterruptedError:
-                    raise
-                except Exception as error:
-                    _raise_with_pending_usage(error)
+                final_response = await stream_request(
+                    messages=messages,
+                    model=model,
+                    temperature=temperature,
+                    tools=formatted_tools,
+                    start_time=start_time,
+                    console=console,
+                    display_fn=display_fn,
+                    reasoning_steps=reasoning_steps,
+                    stream_callback=stream_callback,
+                    emit_events=emit_events,
+                    **kwargs
+                )
             else:
                 # Process as regular non-streaming response
                 if display_fn and console:
@@ -3199,7 +3207,7 @@ class OpenAIClient:
             # not once after the loop — or intermediate completions are dropped
             # from session totals and by_model/by_agent rollups (Issue #3933).
             self._track_token_usage(final_response, model, *usage_agent)
-            _unreported_usage = final_response
+            paid.hold(final_response)
 
             # Trigger llm_end callback with cost/latency metrics — mirrors the
             # sync tool-loop so async agents also emit LLM spans and cost figures
@@ -3325,7 +3333,7 @@ class OpenAIClient:
                                 return exc
 
                     from ..agent.turn_lock import awaited
-                    _results = iter(await _await_tool_result(
+                    _results = iter(await (
                         asyncio.gather(*(awaited(_bounded(s), batch=True) for s in _specs))
                     ))
                 else:
@@ -3349,7 +3357,7 @@ class OpenAIClient:
                     try:
                         _raw_outcome = (
                             next(_results) if _results is not None
-                            else await _await_tool_result(_arun_tool(function_name, arguments, _tool_call_id))
+                            else await (_arun_tool(function_name, arguments, _tool_call_id))
                         )
                     except ToolExecutionError as exc:
                         raise _with_tool_turns(exc)

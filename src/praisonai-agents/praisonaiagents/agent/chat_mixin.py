@@ -4030,6 +4030,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         cost_usd = self._calculate_llm_cost(prompt_tokens, completion_tokens, response=response, model=model)
         return prompt_tokens, completion_tokens, cost_usd
 
+    def _charge_to(self, owner):
+        """Count the replies of this helper agent in ``owner``'s totals, and stop it at ``owner``'s budget."""
+        self._record_model_llm_usage = owner._record_model_llm_usage
+        self._budget_cost = owner._budget_cost
+        self._max_budget, self._on_budget_exceeded = owner._max_budget, owner._on_budget_exceeded
+
     def _record_llm_usage(self, prompt_tokens, completion_tokens, cost_usd):
         """Add one LLM call to the agent's cost/token totals and enforce ``max_budget``.
 
@@ -4072,9 +4078,18 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         """Preserve model identity for accounting extensions and charge the agent once."""
         self._record_llm_usage(prompt_tokens, completion_tokens, cost_usd)
 
+    def _undo_turn_over_budget(self, chat_history_length):
+        """End a turn that ``max_budget`` stopped as any failed turn: no unanswered prompt stays behind."""
+        self._last_stop_reason = "error"
+        self._rollback_chat_history_to(chat_history_length)
+
     def _budget_cost(self):
         with self._cost_lock:
             return self._total_cost
+
+    def _budget_spent(self):
+        """Whether ``max_budget`` refuses every further request of this agent."""
+        return bool(self._max_budget) and self._on_budget_exceeded == "stop" and self._budget_cost() >= self._max_budget
 
     def _check_budget_before_request(self, messages, *, model=None, max_tokens=None):
         """Raise BudgetExceededError when the next request would pass ``max_budget`` (``"stop"`` mode).
@@ -4118,16 +4133,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         Refuses to start when ``max_budget`` is already spent (``"stop"`` mode),
         so retrying after ``BudgetExceededError`` sends no further paid request.
         """
-        if self._max_budget and self._on_budget_exceeded == "stop":
+        if self._budget_spent():
             current_cost = self._budget_cost()
-            if current_cost >= self._max_budget:
-                raise BudgetExceededError(
-                    f"Agent '{self.name}' exceeded budget: ${current_cost:.4f} >= ${self._max_budget:.4f}",
-                    budget_type="cost",
-                    limit=self._max_budget,
-                    used=current_cost,
-                    agent_id=self.name
-                )
+            raise BudgetExceededError(
+                f"Agent '{self.name}' exceeded budget: ${current_cost:.4f} >= ${self._max_budget:.4f}",
+                budget_type="cost",
+                limit=self._max_budget,
+                used=current_cost,
+                agent_id=self.name
+            )
         from ..llm.llm import (
             LLM, _bind_deferred_tool_history, _retry_hook_sink, _stop_reason_sink, _usage_sink,
         )
@@ -4135,11 +4149,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
         llm = llm if llm is not None else self.llm_instance
 
-        def record(response, priced_model=None):
+        def record(response, priced_model=None, asked=llm):
             turn = _active_turn_cancel.get()
             if turn and len(turn) > 2 and turn[0] is self:  # another turn may be using ``llm`` too
                 turn[2]["token_metrics"] = getattr(llm, "last_token_metrics", None)
-            model = getattr(llm, "model", None) or self.llm
+            model = getattr(asked, "model", None) or self.llm
             prompt_tokens, completion_tokens, cost = self._extract_llm_usage(response, model=model)
             # Response labels can be gateway aliases. Retain the dispatched
             # model estimate, and consider only known alternative prices.
@@ -4694,7 +4708,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     completion_tokens=_completion_tokens,
                     cost_usd=_cost_usd,
                 )
-                if not custom_usage:
+                if not custom_usage and final_response is not None:  # None: no reply was paid for
                     self._record_model_llm_usage(
                         _prompt_tokens, _completion_tokens, _cost_usd, model=_answer_model or self.llm
                     )
@@ -5482,7 +5496,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             _prompt_tokens, _completion_tokens, _cost_usd = self._extract_llm_usage(
                 final_response, model=dispatched_model
             )
-            if not usage_tally:
+            if not usage_tally and final_response is not None:  # None: no reply was paid for
                 self._record_model_llm_usage(
                     _prompt_tokens, _completion_tokens, _cost_usd, model=dispatched_model
                 )
@@ -6295,6 +6309,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     return self._none_after_failed_turn(e)
             except (ToolExecutionError, BudgetExceededError) as e:
                 stopped_turns = _take_tool_turns(e)
+                if isinstance(e, BudgetExceededError):
+                    self._last_stop_reason = "error"
                 if stopped_turns:
                     commit_reply(_STOPPED_TURN, tool_turns=stopped_turns)
                 self._rollback_unanswered_prompt(stream_stored=prompt_stored)
@@ -6572,6 +6588,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                         commit_reply(validated_response, persist=bool(tool_turns), tool_turns=tool_turns, deferred=_deferred)
                                         self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                         return self._trigger_after_agent_hook(original_prompt, validated_response, start_time)
+                                    except BudgetExceededError:
+                                        raise
                                     except Exception as guard_e:
                                         logger.error(f"Agent {self.name}: Guardrail validation failed after reflection error: {guard_e}")
                                         self._rollback_chat_history_to(chat_history_length)
@@ -6585,6 +6603,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 raise
             except (ToolExecutionError, BudgetExceededError) as e:
                 stopped_turns = _take_tool_turns(e)
+                if isinstance(e, BudgetExceededError):
+                    self._last_stop_reason = "error"
                 if stopped_turns:
                     commit_reply(_STOPPED_TURN, tool_turns=stopped_turns, deferred=_deferred)
                 # Parity with the custom-LLM and async paths: a budget stop must
@@ -7113,7 +7133,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # Rollback chat history on guardrail failure
                         self._rollback_chat_history_to(chat_history_length)
                         return self._guardrail_blocked_message(e)
-                except (ToolExecutionError, BudgetExceededError):
+                except ToolExecutionError:
+                    raise
+                except BudgetExceededError:
+                    self._undo_turn_over_budget(chat_history_length)
                     raise
                 except Exception as e:
                     self._last_stop_reason = "error"
@@ -7432,6 +7455,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                             # Execute callback after validation
                                             self._execute_callback_and_display(original_prompt, validated_response, time.time() - start_time, task_name, task_description, task_id)
                                             return await self._atrigger_after_agent_hook(original_prompt, validated_response, start_time)
+                                        except BudgetExceededError:
+                                            raise
                                         except Exception as guard_e:
                                             logger.error(f"Agent {self.name}: Guardrail validation failed after reflection error: {guard_e}")
                                             # Rollback chat history on guardrail failure
@@ -7625,12 +7650,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if chat_history_length is not None:
                 self._rollback_unanswered_prompt(cancelled=isinstance(exc, asyncio.CancelledError))
             raise
+        except BudgetExceededError as exc:
+            # Raised on every route, as chat() does.
+            stopped_turns = _take_tool_turns(exc)
+            self._last_stop_reason = "error"
+            if stopped_turns:
+                await commit_reply(_STOPPED_TURN, tool_turns=stopped_turns)
+            if chat_history_length is not None:
+                self._rollback_unanswered_prompt()
+            raise
         except Exception as e:
-            # The custom-LLM path raises on an exhausted budget (sync parity).
-            if isinstance(e, BudgetExceededError) and self._using_custom_llm:
-                if chat_history_length is not None:
-                    self._rollback_unanswered_prompt()
-                raise
             self._last_stop_reason = "error"
             _get_display_functions()['display_error'](f"Error in achat: {e}")
             if get_logger().getEffectiveLevel() == logging.DEBUG:
@@ -7641,7 +7670,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if chat_history_length is not None:
                 self._rollback_chat_history_to(chat_history_length)
             # As in chat(), a budget stop reaches the caller, not a ``None`` reply.
-            if _is_fatal_model_error(e) or isinstance(e, BudgetExceededError):
+            if _is_fatal_model_error(e):
                 raise
             return await self._anone_after_failed_turn(e)
         finally:
@@ -8347,6 +8376,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     original_prompt = prompt
                 
                 messages = self._apply_context_to_native_messages(messages, tool_param)
+                # Before a steering note leaves its queue and before the prompt is stored.
+                self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
                 _steering_drain = self._drain_steering_messages
                 _steering_notes = inject_steering(messages, _steering_drain)
 
