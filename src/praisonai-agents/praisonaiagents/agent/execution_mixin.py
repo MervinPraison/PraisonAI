@@ -1936,7 +1936,9 @@ Write the complete compiled report:"""
             work_clock.reset(clock_token)
             _tool_retry_key.reset(key_token)
             _model_facing_holder.reset(token)
-        return _swap_in_model_facing(result, holder)
+        result = _swap_in_model_facing(result, holder)
+        # Small test classes use this mixin alone, without the sync tool methods.
+        return self._note_tool_result(result) if hasattr(self, "_note_tool_result") else result
 
     async def _gate_tool_async(self, function_name: str, arguments: Dict[str, Any], tools_override=None):
         """BEFORE_TOOL hook, loop detection and argument validation, once per call.

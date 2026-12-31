@@ -480,7 +480,7 @@ def _enter_turn(agent, cancel):
                 "outer": outer[2] if outer and len(outer) > 2 else None}
     for turns in _turn_counters.get():
         turns.append(counters)
-    slot = [agent, None, _new_loop_window(agent)]
+    slot = [agent, None, _new_loop_window(agent), []]
     return _active_turn_cancel.set((agent, cancel, counters)), _turn_loop_guard.set(slot), limit
 
 
@@ -527,6 +527,12 @@ def _current_turn_loop_window(agent):
     """This turn's loop detector window, or ``None`` when not inside one of ``agent``'s turns."""
     slot = _turn_loop_guard.get()
     return slot[2] if slot is not None and slot[0] is agent else None
+
+
+def _turn_results(agent):
+    """The list with the results of this turn's finished tool calls, or None outside a turn of ``agent``."""
+    slot = _turn_loop_guard.get()
+    return slot[3] if slot is not None and slot[0] is agent else None
 
 
 @contextlib.contextmanager
@@ -7967,7 +7973,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # A stream is a turn too: give it its own loop guard (as chat/achat get
         # via _enter_turn) so overlapping streams on a shared agent neither
         # exhaust nor inherit each other's per-turn limits.
-        guard_token = _turn_loop_guard.set([self, None, _new_loop_window(self)])
+        guard_token = _turn_loop_guard.set([self, None, _new_loop_window(self), []])
         # Record the streamed turn like chat()/achat() do, so a live replay can
         # show the agent running while its words stream (no-op when tracing is off).
         from ..trace.context_events import get_context_emitter

@@ -2022,7 +2022,13 @@ class AgentFlow:
         try:
             from ..trace.context_events import _workflow_scope
             _process = "hierarchical" if self.process == "hierarchical" else "flow"
-            with _workflow_scope("flow", self.name, _process, graph_fn=self._replay_graph) as _run:
+            from ..agent.agent import _run_histories
+            histories = self.__dict__.setdefault("_histories_of_last_run", {})
+
+            def find_agents():
+                return [] if histories is None else _step_agents(self.steps, include_composed=True)
+            with _workflow_scope("flow", self.name, _process, graph_fn=self._replay_graph) as _run, \
+                    _run_histories(find_agents, histories):
                 if self.tools_run_on is None:
                     result = self._run_impl(input, llm, verbose, stream)
                 else:
@@ -5830,6 +5836,7 @@ CONCISE SUMMARY:"""
         }
         run_copy._parent_missing_outputs = self._missing_outputs(all_variables)
         run_copy._parent_failed_outputs = self._failed_outputs()
+        run_copy._histories_of_last_run = None  # Its agents are part of this run
         result = run_copy.run(
             input=recipe_input or "", llm=model, verbose=verbose, stream=stream
         )

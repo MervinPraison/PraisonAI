@@ -116,6 +116,40 @@ class _AgentAnswerModel:
         return self._agent._extract_llm_response_content(response) or ""
 
 
+@contextlib.contextmanager
+def _run_histories(find_agents, runs, fresh=True):
+    """Start a run of a team or workflow without the messages of its earlier runs.
+
+    ``runs`` belongs to the team or workflow. It holds, for each agent, the history
+    before and after the last run, so the messages stay readable until the next run.
+    With ``fresh=False`` (a resumed run) the agents still see them. An agent with a
+    session, a database or a memory keeps its history.
+    """
+    lasting = ("_session_id", "_owner_session_id", "_db", "auto_save", "_memory_instance")
+
+    def histories():
+        return {id(agent): (agent, list(agent.chat_history)) for agent in find_agents()
+                if isinstance(agent, Agent) and isinstance(agent.chat_history, list)
+                and all(getattr(agent, name, None) in (None, False) for name in lasting)}
+
+    before = {}
+    for key, (agent, history) in histories().items():
+        owner, start, end = runs.get(key, (None, None, None))
+        if owner is agent and history[:len(end)] == end:
+            history = start + history[len(end):]
+            if fresh:
+                agent.chat_history = list(history)
+        before[key] = history
+    try:
+        yield
+    finally:
+        # Look again: the run may have created the agent of a task.
+        for key, (agent, history) in histories().items():
+            # A history of an inner scope ends with that scope.
+            if agent._history_lock is agent._history_state_for(None):
+                runs[key] = (agent, before.get(key, []), history)
+
+
 _SCOPED_CHAT_HISTORY = ContextVar("praisonai_scoped_chat_history", default=None)
 
 

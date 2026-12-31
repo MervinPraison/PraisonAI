@@ -2815,11 +2815,13 @@ class AgentTeam(SpawnAnnounceProtocol):
         # Re-entrant on the owning thread so batch runs (astart_for_each) can hold
         # the guard across the whole batch while still calling astart() per item.
         with self._guard_execution():
+            fresh = getattr(self, "_previous_run_finished", False)
             self._reset_if_previous_run_finished()
             try:
                 from ..trace.context_events import _workflow_scope
                 with _workflow_scope("team", self._replay_name(), self.process,
-                                     graph_fn=self.to_graph, run_id=self.run_id) as _run:
+                                     graph_fn=self.to_graph, run_id=self.run_id) as _run, \
+                        self._agent_histories(fresh):
                     result = await self._astart_impl(content=content, return_dict=return_dict, **kwargs)
                     self._mark_run_status(_run)
                     return result
@@ -3222,11 +3224,13 @@ class AgentTeam(SpawnAnnounceProtocol):
         # Re-entrant on the owning thread so batch runs (start_for_each) can hold
         # the guard across the whole batch while still calling start() per item.
         with self._guard_execution():
+            fresh = getattr(self, "_previous_run_finished", False)
             self._reset_if_previous_run_finished()
             try:
                 from ..trace.context_events import _workflow_scope
                 with _workflow_scope("team", self._replay_name(), self.process,
-                                     graph_fn=self.to_graph, run_id=self.run_id) as _run:
+                                     graph_fn=self.to_graph, run_id=self.run_id) as _run, \
+                        self._agent_histories(fresh):
                     result = self._start_impl(content=content, return_dict=return_dict,
                                               output=output, **kwargs)
                     self._mark_run_status(_run)
@@ -3521,6 +3525,13 @@ class AgentTeam(SpawnAnnounceProtocol):
                     variables.pop(name)
                 else:
                     variables[name] = previous
+
+    def _agent_histories(self, fresh):
+        """Scope of one run: a fresh one starts without the messages of earlier runs."""
+        from ..agent.agent import _run_histories
+        return _run_histories(
+            lambda: [*(self.agents or []), *(task.agent for task in self.tasks.values())],
+            self.__dict__.setdefault("_histories_of_last_run", {}), fresh)
 
     def _reset_if_previous_run_finished(self):
         """Make a repeated ``start()``/``astart()`` a fresh run.
