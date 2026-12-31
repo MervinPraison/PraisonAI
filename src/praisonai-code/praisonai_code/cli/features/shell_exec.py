@@ -470,9 +470,14 @@ def _run_sandboxed(
     ``runner`` defaults to the approval-gated real shell; the ACP executor,
     whose plan was already approved, passes :func:`_run_real_shell`.
     """
-    from .os_sandbox import probe_enforcement
+    from .os_sandbox import launcher_problem, probe_enforcement
 
-    enforcing, _backend, detail = probe_enforcement()
+    # The writable root is the configured workspace, not the model-chosen cwd:
+    # ``cwd="/"`` must not make ``/`` writable.
+    writable = list(writable_paths or [_workspace()])
+    enforcing, detail = False, launcher_problem(writable)
+    if detail is None:
+        enforcing, _backend, detail = probe_enforcement()
     if not enforcing:
         reason = (
             f"{MODE_ENV_VAR}=sandboxed was requested but containment could "
@@ -485,9 +490,6 @@ def _run_sandboxed(
             return _shell_syntax_refusal(command, operator, MODE_SANDBOXED, detail=reason)
         return _refusal(command, "", reason)
 
-    # The writable root is the configured workspace, not the model-chosen cwd:
-    # ``cwd="/"`` must not make ``/`` writable.
-    writable = list(writable_paths or [_workspace()])
     if cwd is None:
         cwd = writable[0]
     elif not _within(cwd, writable + [tempfile.gettempdir()]):

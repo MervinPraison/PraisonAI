@@ -63,7 +63,10 @@ _SECRET_DIRS = ("~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gcloud", "~/.azure",
 
 
 def _secret_dirs() -> List[str]:
-    return [p for p in (_resolve(d) for d in _SECRET_DIRS) if os.path.isdir(p)]
+    dirs = list(_SECRET_DIRS)
+    if os.environ.get("APPDATA"):  # can be moved out of the home folder
+        dirs.append(os.path.join(os.environ["APPDATA"], "gcloud"))
+    return [p for p in dict.fromkeys(_resolve(d) for d in dirs) if os.path.isdir(p)]
 
 
 class SandboxUnavailable(RuntimeError):
@@ -172,16 +175,31 @@ def _mxc_allowed() -> bool:
     return os.environ.get("PRAISONAI_ALLOW_MXC", "").strip().lower() in ("1", "true", "yes")
 
 
+def _wxc_exec_path() -> str:
+    """Not looked up on PATH, which can hold project folders such as ``node_modules\\.bin``."""
+    arch = "arm64" if platform.machine().lower() == "arm64" else "x64"
+    return os.path.join(os.environ.get("MXC_BIN_DIR", "").strip(), arch, "wxc-exec.exe")
+
+
 def _find_wxc_exec() -> Optional[str]:
-    """Not ``shutil.which``: on Windows it looks in the current folder first."""
-    folders = os.environ.get("PATH", "").split(os.pathsep)
-    if os.environ.get("MXC_BIN_DIR"):
-        arch = "arm64" if platform.machine().lower() == "arm64" else "x64"
-        folders.insert(0, os.path.join(os.environ["MXC_BIN_DIR"], arch))
-    for folder in folders:
-        exe = os.path.join(folder.strip('"'), "wxc-exec.exe")
-        if os.path.isabs(exe) and os.path.isfile(exe):
-            return _resolve(exe)
+    exe = _wxc_exec_path()
+    return _resolve(exe) if os.path.isabs(exe) and os.path.isfile(exe) else None
+
+
+def launcher_problem(writable_paths: Sequence[str]) -> Optional[str]:
+    """Why ``wxc-exec`` must not be started, not even to probe it, or ``None``.
+
+    It runs outside the jail, so commands must not be able to replace it.
+    """
+    if describe_backend() != "mxc":
+        return None
+    # Nor may they leave a git.exe that this program finds before the real one.
+    os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
+    folders = [_resolve(p) for p in (*writable_paths, tempfile.gettempdir())]
+    if (any(_inside(_find_wxc_exec(), f) for f in folders)
+            or _through_a_link_in(_wxc_exec_path(), folders)):
+        return (f"commands could replace {_wxc_exec_path()}: keep MXC outside the workspace "
+                f"and the temp folder")
     return None
 
 
@@ -196,7 +214,10 @@ def _mxc_problem() -> Optional[str]:
         return ("wxc-exec.exe was not found: install https://github.com/microsoft/mxc and set "
                 "MXC_BIN_DIR to the folder that holds x64\\wxc-exec.exe")
     try:
-        out = subprocess.run([exe, "--probe"], capture_output=True, timeout=20, text=True).stdout
+        from praisonaiagents.tools.shell_tools import build_subprocess_env
+
+        out = subprocess.run([exe, "--probe"], capture_output=True, timeout=20, text=True,
+                             env=build_subprocess_env()).stdout
         tier = json.loads(out)["tier"]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         return f"wxc-exec --probe failed: {exc!r}"

@@ -9,6 +9,7 @@ import base64
 import http.server
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -98,13 +99,33 @@ def test_windows_that_cannot_enforce_every_rule_refuses(windows, monkeypatch, ou
     assert said in result["error"]
 
 
-def test_the_launcher_is_not_taken_from_the_current_folder(windows, monkeypatch):
-    monkeypatch.delenv("MXC_BIN_DIR")
-    monkeypatch.chdir(windows.parent)
-    monkeypatch.setenv("PATH", os.pathsep.join(["", "."]))
-    assert os_sandbox._find_wxc_exec() is None
-    monkeypatch.setenv("PATH", os.pathsep.join(["", str(windows.parent)]))
+def test_the_launcher_comes_from_an_absolute_mxc_bin_dir_only(windows, box, monkeypatch):
     assert os_sandbox._find_wxc_exec() == os.path.realpath(windows)
+    monkeypatch.chdir(box)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(windows.parent)]))
+    for value in ("mxc", ""):
+        monkeypatch.setenv("MXC_BIN_DIR", value)
+        assert os_sandbox._find_wxc_exec() is None
+
+
+@pytest.mark.parametrize("place", ["workspace", "tmp"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_launcher_that_commands_could_replace_is_never_started(windows, box, monkeypatch, place, linked):
+    # The windows fixture fails the test when anything is started, also --probe.
+    if linked:
+        _link(box / place / "mxc", box / "mxc")
+    else:
+        (box / "mxc").rename(box / place / "mxc")
+    monkeypatch.setenv("MXC_BIN_DIR", str(box / place / "mxc"))
+    result = shell_exec.execute_command("echo hi")
+    assert result["exit_code"] == 126
+    assert "commands could replace" in result["error"]
+
+
+def test_a_moved_appdata_is_hidden_too(windows, box, monkeypatch):
+    (box / "outside/gcloud").mkdir()
+    monkeypatch.setenv("APPDATA", str(box / "outside"))
+    assert os.path.realpath(box / "outside/gcloud") in _request(os_sandbox.build_wrapper())["filesystem"]["deniedPaths"]
 
 
 @pytest.mark.parametrize("network,access", [(False, "deny"), (True, "allow")])
@@ -264,6 +285,20 @@ def test_a_timeout_ends_what_the_command_started(box):
     assert (box / "workspace/early.txt").exists()
     threading.Event().wait(4)
     assert not (box / "workspace/late.txt").exists()
+
+
+@real
+@pytest.mark.parametrize("on", [True, False])
+def test_programs_are_not_started_from_the_workspace(box, monkeypatch, on):
+    # taskkill, which ends a command after a timeout, and git are started by name.
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.chdir(box / "workspace")
+    copied = shell_exec.execute_command('copy "%ComSpec%" taskkill.exe')
+    assert copied["success"] is True, copied
+    if not on:
+        monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath")
+    ran = subprocess.run(["taskkill", "/c", "echo planted"], capture_output=True, text=True).stdout
+    assert ("planted" in ran) is not on
 
 
 @real
