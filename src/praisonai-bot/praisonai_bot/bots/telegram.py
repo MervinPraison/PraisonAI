@@ -1955,20 +1955,14 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         if thread_id:
             kwargs["message_thread_id"] = int(thread_id)
         
-        # Use retry wrapper for reliable delivery
-        self._ensure_outbound_resilience()
+        # Use shared durable outbound helper for retry, DLQ parking, and drain tracking
         send_kwargs = dict(kwargs)  # Copy to avoid closure issues
-        sent = await deliver_with_retry(
+        sent = await self.deliver_outbound(
             lambda: self._application.bot.send_message(**send_kwargs),
-            policy=self._outbound_backoff,
-            platform="telegram",
-            parked_store=self._outbound_dlq,
-            reply_data={
-                "channel_id": channel_id,
-                "reply_text": text,
-                "thread_id": thread_id or "",
-                "reply_to": reply_to or "",
-            }
+            channel_id=channel_id,
+            reply_text=text,
+            thread_id=thread_id,
+            reply_to=reply_to,
         )
         self._record_sent(kwargs["chat_id"], getattr(sent, "message_id", None), text)
 
@@ -1989,7 +1983,6 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         """Send a long message, splitting with markdown-aware chunking."""
         from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
 
-        self._ensure_outbound_resilience()
         max_len = self.config.max_message_length
         # Telegram measures message length in UTF-16 code units, not Python
         # codepoints — a single emoji is 2 UTF-16 units. Measuring in
@@ -2006,20 +1999,14 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             if message_thread_id is not None:
                 kwargs["message_thread_id"] = message_thread_id
             
-            # Use retry wrapper for reliable delivery
             # Create a lambda that captures kwargs properly
             send_kwargs = dict(kwargs)  # Copy to avoid closure issues
-            sent = await deliver_with_retry(
+            sent = await self.deliver_outbound(
                 lambda: self._application.bot.send_message(**send_kwargs),
-                policy=self._outbound_backoff,
-                platform="telegram",
-                parked_store=self._outbound_dlq,
-                reply_data={
-                    "channel_id": str(chat_id),
-                    "reply_text": text,
-                    "thread_id": thread_str,
-                    "reply_to": str(reply_to) if reply_to else "",
-                }
+                channel_id=str(chat_id),
+                reply_text=text,
+                thread_id=thread_str,
+                reply_to=str(reply_to) if reply_to else "",
             )
             self._record_sent(chat_id, getattr(sent, "message_id", None), text)
         else:
@@ -2046,19 +2033,14 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     if message_thread_id is not None:
                         kwargs["message_thread_id"] = message_thread_id
                 
-                    # Use retry wrapper for each chunk
+                    # Route each chunk through the shared outbound delivery helper
                     send_kwargs = dict(kwargs)  # Copy to avoid closure issues
-                    sent = await deliver_with_retry(
+                    sent = await self.deliver_outbound(
                         lambda: self._application.bot.send_message(**send_kwargs),
-                        policy=self._outbound_backoff,
-                        platform="telegram",
-                        parked_store=self._outbound_dlq,
-                        reply_data={
-                            "channel_id": str(chat_id),
-                            "reply_text": chunk,
-                            "thread_id": thread_str,
-                            "reply_to": str(reply_to) if reply_to and i == 0 else "",
-                        }
+                        channel_id=str(chat_id),
+                        reply_text=chunk,
+                        thread_id=thread_str,
+                        reply_to=str(reply_to) if reply_to and i == 0 else "",
                     )
                     self._record_sent(chat_id, getattr(sent, "message_id", None), chunk)
 
