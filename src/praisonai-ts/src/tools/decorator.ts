@@ -248,7 +248,11 @@ function resolveApproval(
 /** A value as text, to tell whether a guardrail changed it. One that cannot be read counts as changed. */
 function snapshot(value: unknown): unknown {
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value, (_, part) => {
+      // Written as `{}` whatever they hold, so a change to one would not show.
+      if (part instanceof Map || part instanceof Set) throw new TypeError('cannot be compared');
+      return part;
+    });
   } catch {
     return NaN;
   }

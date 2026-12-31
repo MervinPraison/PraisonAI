@@ -22,6 +22,7 @@ def without_litellm_data(monkeypatch):
     ("claude-sonnet-4-6", 1000000, 16384),
     ("openrouter/anthropic/claude-opus-4.6", 1000000, 16384),
     ("claude-opus-4.6", 1000000, 16384),
+    ("chatgpt-4o-latest", 128000, 16384),
     ("claude-opus-4-5-20251101", 200000, 16384),
     ("claude-sonnet-4-20250514", 200000, 16384),
     ("gemini-3.9-flash", 1048576, 8192),
@@ -55,6 +56,13 @@ def test_the_longest_entry_wins_wherever_it_stands():
 def test_a_name_that_only_looks_like_a_family_does_not_get_its_size(model):
     assert budgeter.resolved_model_limit(model) is None
     assert rag_budget.get_model_context_window(model) < 100000
+
+
+def test_dotted_and_capital_names_in_a_table_are_found():
+    assert rag_budget.get_model_context_window("claude-3.7-sonnet-20250219") == 200000
+    assert budgeter.closest_entry({"claude-3.7": 7}, "claude-3.7-sonnet") == 7
+    assert budgeter.closest_entry({"My-Model": 5}, "My-Model") == 5
+    assert budgeter.closest_entry({"My-Model": 5}, "host/my-model-v2") == 5
 
 
 def test_an_unknown_model_stays_unknown():

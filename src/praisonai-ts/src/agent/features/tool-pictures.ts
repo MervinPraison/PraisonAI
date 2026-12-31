@@ -128,7 +128,7 @@ function isRefused(error: any): boolean {
 
 /** What the model is told when pictures are left out: the names of them in the results say so too. */
 const notShown = <M extends { role: string; content?: unknown }>(message: M): M => (message.role === 'tool' && typeof message.content === 'string'
-  ? { ...message, content: message.content.replace(/\[image: ([\w.+/-]+)\]/g, '[image: $1, not shown]') } : message);
+  ? { ...message, content: message.content.replace(/\[image: (image\/[\w.+-]+)\]/g, '[image: $1, not shown]') } : message);
 
 /**
  * `port`, without the messages with pictures once the provider has refused them: the request is

@@ -234,3 +234,16 @@ def test_a_turn_that_fails_in_setup_stops_with_an_error(server, monkeypatch, run
         asyncio.run(agent.achat("go")) if run_async else agent.chat("go")
     assert agent.last_stop_reason == "error"
 
+
+
+def test_a_turn_that_is_cancelled_in_setup_stops_as_cancelled(server, monkeypatch):
+    agent = make(server, "native")
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(agent, "_db", object())
+    monkeypatch.setattr(agent, "_ainit_db_session", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(agent.achat("go"))
+    assert agent.last_stop_reason == "cancelled"

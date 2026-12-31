@@ -36,6 +36,7 @@ MODEL_LIMITS: Dict[str, int] = {
     # OpenAI — gpt-4o family
     "gpt-4o": 128000,
     "gpt-4o-mini": 128000,
+    "chatgpt-4o": 128000,
     "gpt-4-turbo": 128000,
     "gpt-4": 8192,
     "gpt-3.5-turbo": 16385,
@@ -80,6 +81,7 @@ OUTPUT_RESERVES: Dict[str, int] = {
     "gpt-4.1": 32768,
     "gpt-4o": 16384,
     "gpt-4o-mini": 16384,
+    "chatgpt-4o": 16384,
     "gpt-4-turbo": 4096,
     "gpt-4": 4096,
     "gpt-3.5-turbo": 4096,
@@ -162,14 +164,16 @@ _SMALL_KIND = re.compile(r"-(image|tts|live|transcribe)\b")
 
 def closest_entry(table: Dict[str, int], model: str) -> Optional[int]:
     """The value of the longest entry that ``model`` contains, or None."""
+    if model != "default" and model in table:
+        return table[model]
     name = model.lower()
-    if "claude" in name:
-        # OpenRouter writes claude-opus-4.6 for claude-opus-4-6.
-        name = name.replace(".", "-")
+    # OpenRouter writes claude-opus-4.6 for claude-opus-4-6, so both sides are compared with "-".
+    plain = (lambda text: text.lower().replace(".", "-")) if "claude" in name else str.lower
+    name = plain(name)
     keys = [
         key for key in table
         # At the start of a part of the name only: "o3" is not in "solar-pro3".
-        if key != "default" and re.search(r"(?:^|[/:._-])" + re.escape(key), name)
+        if key != "default" and re.search(r"(?:^|[/:._-])" + re.escape(plain(key)), name)
         and not (key in ("gemini-3", "gemini-4") and _SMALL_KIND.search(name))
     ]
     return table[max(keys, key=len)] if keys else None

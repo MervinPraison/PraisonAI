@@ -30,8 +30,9 @@ What changed in each release of the `praisonai` npm package.
 - `gemini-2.5-flash-image` keeps its own window of 32,768 tokens with `context: true`.
 - Langfuse: a score keeps the tags it was recorded with, scores dropped at the limit of 1,000 are counted,
   and a `flush()` with nothing to send no longer makes `shutdown()` miss a later score. A blank `apiKey`
-  or `baseUrl` falls back to the environment, values such as `BigInt` no longer throw, and the latency,
-  the retry count and a `traceName` of your own are kept.
+  falls back to the environment, and a `traceName` of your own is kept.
+- Traces over OpenTelemetry, for every vendor: a blank `baseUrl` falls back to the environment, values
+  such as `BigInt` no longer throw, and the latency and the retry count are kept.
 
 ## 1.15.0 (December 2026)
 

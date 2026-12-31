@@ -197,7 +197,10 @@ export class LangfuseObservabilityProvider extends BaseObservabilityProvider {
       this.reportDropped();
       return Promise.resolve();
     }
-    return (this.sendingScores ??= this.postScores().finally(() => { this.sendingScores = undefined; }));
+    return (this.sendingScores ??= this.postScores().finally(() => {
+      this.sendingScores = undefined;
+      this.reportDropped(); // those dropped while this pass was running
+    }));
   }
 
   /** Scores still go to this address, in batches; it is only closed for traces. */

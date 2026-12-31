@@ -184,6 +184,31 @@ describe('a model that cannot read pictures', () => {
     expect(warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'))).toHaveLength(1);
   });
 
+  it('goes by the model that a tool has switched to', async () => {
+    const agent: Agent = agentWith(() => { agent.switchModel('gpt-4o'); return shot(); }, blind(400));
+    expect(await agent.chat('go')).toBe('I cannot see it.');
+    expect(server.requests.map((r) => shownIn(r).length)).toEqual([0, 1, 0, 0]);
+  });
+
+  it('keeps a key that the provider quotes out of the warning', async () => {
+    const quoting: ModelScript = ({ rawBody }, index) => (rawBody.includes('iVBOR')
+      ? { status: 400, error: { message: 'bad image for key sk-abcdefghijklmnopqrstuvwx' } }
+      : index ? { text: 'I cannot see it.' } : { tools: [{ name: 'look', args: {} }] });
+    await agentWith(() => shot(), quoting).chat('go');
+    const logged = warn.mock.calls.filter(([line]) => String(line).includes('refused the pictures'));
+    expect(logged).toHaveLength(1);
+    expect(logged.map((call) => call.map((one: unknown) => (one instanceof Error ? one.message : String(one))).join(' ')).join()).not.toContain('sk-abcdefghijklmnop');
+  });
+
+  it('is sent once when a tool both adds it and returns it', async () => {
+    const both = tool({
+      name: 'look', description: 'look', parameters: { type: 'object', properties: {} },
+      execute: async (_: any, context?: any) => { context?.addPicture?.(shot()); return shot(); },
+    });
+    await agentWith(() => null, once(), { tools: [both] }).chat('go');
+    expect(shownIn(server.requests[1])).toEqual([png()]);
+  });
+
   it('gets the request without them: nothing stands after the tool results', async () => {
     const strict: ModelScript = (request, index) => {
       const after = request.messages.some((m: any, i: number) => m.role === 'user' && request.messages[i - 1]?.role === 'tool');

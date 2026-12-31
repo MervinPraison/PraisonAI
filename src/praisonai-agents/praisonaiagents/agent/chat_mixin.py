@@ -6756,6 +6756,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             raise
         except (InterruptedError, asyncio.CancelledError):
             db_status = "cancelled"
+            if self._last_stop_reason == "completed":  # cancelled before the turn had a reason
+                self._last_stop_reason = "cancelled"
             if durable_context is not None:
                 await durable_context.afinalize("cancelled")
                 self.execution.resume_run_id = None
