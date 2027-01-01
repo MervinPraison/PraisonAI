@@ -581,3 +581,186 @@ def test_agent_achat_and_sync_tool_loop_stream_incrementally_on_responses_api(mo
         (StreamEventType.DELTA_TEXT, "two"),
     ]
 
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("mid_event", ["reasoning", "tool_call"])
+def test_mid_stream_error_after_non_text_delta_never_falls_back_to_chat(mode, mid_event):
+    """Once a Responses stream is opened, a mid-stream error after reasoning/tool deltas must not fall back."""
+    client = _make_client()
+
+    if mid_event == "reasoning":
+        first = SimpleNamespace(type="response.reasoning_summary_text.delta", delta="thinking...")
+    else:
+        first = SimpleNamespace(
+            type="response.function_call_arguments.delta",
+            output_index=0,
+            item_id="fc_1",
+            delta='{"city":',
+        )
+
+    def _sync_stream(**kw):
+        def _gen():
+            yield first
+            raise ConnectionError("connection dropped mid-stream")
+
+        return _gen()
+
+    async def _async_stream(**kw):
+        async def _agen():
+            yield first
+            raise ConnectionError("connection dropped mid-stream")
+
+        return _agen()
+
+    client._sync_client.responses.create.side_effect = _sync_stream
+    client._async_client.responses.create = AsyncMock(side_effect=_async_stream)
+
+    messages = [{"role": "user", "content": "hi"}]
+    if mode == "sync":
+        resp = client.process_stream_response(messages=messages, model="gpt-4o-mini")
+        assert resp is None
+        assert client._sync_client.chat.completions.create.call_count == 0
+    else:
+        with pytest.raises(ConnectionError, match="connection dropped mid-stream"):
+            asyncio.run(
+                client.process_stream_response_async(
+                    messages=messages,
+                    model="gpt-4o-mini",
+                    _raise_errors=True,
+                )
+            )
+        assert client._async_client.chat.completions.create.call_count == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_cut_responses_stream_raises_on_openai_url(mode):
+    """On OpenAI's URL, a stream ending without response.completed raises LLMResponseError."""
+    client = _make_client()
+    cut_events = [
+        SimpleNamespace(type="response.created", response=_resp_obj(status="in_progress")),
+        SimpleNamespace(type="response.output_text.delta", delta="Partial"),
+    ]
+    client._sync_client.responses.create.side_effect = lambda **kw: iter(cut_events)
+    client._async_client.responses.create = AsyncMock(side_effect=lambda **kw: _aiter(cut_events))
+
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(LLMResponseError, match="cut before it finished"):
+        if mode == "sync":
+            client.process_stream_response(messages=messages, model="gpt-4o-mini")
+        else:
+            asyncio.run(client.process_stream_response_async(messages=messages, model="gpt-4o-mini"))
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_cut_responses_stream_with_incomplete_tool_call_raises_on_custom_gateway(mode, monkeypatch):
+    """Even on a custom gateway, a tool call that never got output_item.done raises LLMResponseError."""
+    client = OpenAIClient(api_key="sk-test", base_url="http://127.0.0.1:9999/v1")
+    client._sync_client = MagicMock()
+    client._async_client = MagicMock()
+    monkeypatch.setattr(client, "_use_responses_api", lambda _m: True)
+
+    cut_tool_events = [
+        SimpleNamespace(
+            type="response.output_item.added",
+            output_index=0,
+            item={**_TOOL_CALL_ITEM, "status": "in_progress", "arguments": ""},
+        ),
+        SimpleNamespace(
+            type="response.function_call_arguments.delta",
+            output_index=0,
+            item_id="fc_1",
+            delta='{"city":',
+        ),
+    ]
+    client._sync_client.responses.create.side_effect = lambda **kw: iter(cut_tool_events)
+    client._async_client.responses.create = AsyncMock(side_effect=lambda **kw: _aiter(cut_tool_events))
+
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(LLMResponseError, match="cut before it finished"):
+        if mode == "sync":
+            client.process_stream_response(messages=messages, model="gpt-4o-mini")
+        else:
+            asyncio.run(client.process_stream_response_async(messages=messages, model="gpt-4o-mini"))
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_custom_gateway_stream_without_completed_warns_and_synthesizes(mode, monkeypatch, caplog):
+    """A custom non-OpenAI gateway omitting response.completed warns and synthesizes complete output."""
+    import logging
+
+    client = OpenAIClient(api_key="sk-test", base_url="http://127.0.0.1:9999/v1")
+    client._sync_client = MagicMock()
+    client._async_client = MagicMock()
+    monkeypatch.setattr(client, "_use_responses_api", lambda _m: True)
+
+    evts = [
+        SimpleNamespace(type="response.output_text.delta", delta="Hi "),
+        SimpleNamespace(type="response.output_text.delta", delta="there"),
+    ]
+    client._sync_client.responses.create.side_effect = lambda **kw: iter(evts)
+    client._async_client.responses.create = AsyncMock(side_effect=lambda **kw: _aiter(evts))
+
+    messages = [{"role": "user", "content": "hi"}]
+    with caplog.at_level(logging.WARNING):
+        if mode == "sync":
+            resp = client.process_stream_response(messages=messages, model="gpt-4o-mini")
+        else:
+            resp = asyncio.run(client.process_stream_response_async(messages=messages, model="gpt-4o-mini"))
+
+    assert resp is not None
+    assert resp.choices[0].message.content == "Hi there"
+    assert any("ended without response.completed" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_limited_stream_wrapped_dict_response_is_unwrapped(mode):
+    """A LimitedStream wrapping a plain dict response must not be iterated as a stream."""
+    from praisonaiagents.utils.turn_limit import LimitedStream
+
+    client = _make_client()
+    plain_dict = _resp_obj(_MSG_HELLO, usage=_USAGE)
+    wrapped_dict = LimitedStream(lambda: None, plain_dict)
+
+    client._sync_client.responses.create.return_value = wrapped_dict
+    client._async_client.responses.create = AsyncMock(return_value=wrapped_dict)
+
+    messages = [{"role": "user", "content": "hi"}]
+    if mode == "sync":
+        resp = client.process_stream_response(messages=messages, model="gpt-4o-mini")
+    else:
+        resp = asyncio.run(client.process_stream_response_async(messages=messages, model="gpt-4o-mini"))
+
+    assert resp is not None
+    assert resp.choices[0].message.content == "Hello world!"
+    assert resp.usage.total_tokens == 18
+
+
+def test_async_bare_generator_stream_is_closed_via_aclose():
+    """Bare Python async generators (which define aclose, not close) are closed on early exit."""
+    client = _make_client()
+    closed = []
+
+    async def _agen():
+        try:
+            yield SimpleNamespace(type="response.created", response=_resp_obj(status="in_progress"))
+            yield SimpleNamespace(
+                type="response.failed",
+                response=_resp_obj(status="failed", error={"code": "server_error", "message": "boom"}),
+            )
+            yield SimpleNamespace(type="response.output_text.delta", delta="never reached")
+        finally:
+            closed.append(True)
+
+    client._async_client.responses.create = AsyncMock(side_effect=lambda **kw: _agen())
+
+    with pytest.raises(LLMResponseError, match="Responses API failed"):
+        asyncio.run(
+            client.process_stream_response_async(
+                messages=[{"role": "user", "content": "hi"}],
+                model="gpt-4o-mini",
+            )
+        )
+
+    assert closed == [True]
+
+

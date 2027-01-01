@@ -974,7 +974,7 @@ def _make_wrap_followup(client: Any, followup_backoff: Any, cancel_token: Any, i
                     if not await followup_backoff(error, attempt, cancel_token):
                         raise error if attempt else exc
                     if error is not exc:
-                        on_responses, params = True, responses[1]
+                        on_responses, params = True, {k: v for k, v in responses[1].items() if k != "stream"}
                     if rate_limiter is not None:
                         await before_request()
                     # The SDK made its quick retries on the first try. Each later try is
@@ -1090,19 +1090,28 @@ def response_failed(response: Any) -> bool:
     return not answers or any(_field(item, "status") in ("in_progress", "incomplete") for item in answers)
 
 
+def _unwrap_limited_stream(obj: Any) -> Any:
+    """Unwrap ``LimitedStream`` wrappers to inspect or handle the underlying object."""
+    while type(obj).__name__ == "LimitedStream" and hasattr(obj, "_stream"):
+        obj = obj._stream
+    return obj
+
+
 def _is_responses_stream(obj: Any, *, is_async: bool = False) -> bool:
     """True when ``obj`` is an event stream from ``responses.create(stream=True)``.
 
     Distinguishes real streams (SDK ``Stream``/``AsyncStream``, ``FastStream``/
     ``AsyncFastStream``, generators, event lists) from plain non-streaming
     Response objects (dicts, Pydantic ``Response`` models which define
-    ``__iter__``, ``ResponseView``, ``SimpleNamespace``, or ``MagicMock`` stubs).
+    ``__iter__``, ``ResponseView``, ``SimpleNamespace``, or ``MagicMock`` stubs),
+    including when wrapped in ``LimitedStream``.
     """
-    if obj is None or isinstance(obj, (dict, str, bytes, bytearray)):
+    inner = _unwrap_limited_stream(obj)
+    if inner is None or isinstance(inner, (dict, str, bytes, bytearray)):
         return False
-    if hasattr(obj, "output") or hasattr(obj, "status"):
+    if hasattr(inner, "output") or hasattr(inner, "status"):
         return False
-    return hasattr(obj, "__aiter__") if is_async else hasattr(obj, "__iter__")
+    return hasattr(inner, "__aiter__") if is_async else hasattr(inner, "__iter__")
 
 
 class _ResponsesStreamAccumulator:
@@ -1113,6 +1122,7 @@ class _ResponsesStreamAccumulator:
         self.reasoning_content: str = ""
         self.refusal_text: str = ""
         self.pending_tool_calls: Dict[int, Dict[str, str]] = {}
+        self.completed_tool_call_indices: set = set()
         self.completed_response: Any = None
         self.failed_response: Any = None
         self.first_token_emitted: bool = False
@@ -1270,6 +1280,7 @@ class _ResponsesStreamAccumulator:
                         "name": fn_name,
                         "arguments": fn_args,
                     }
+                self.completed_tool_call_indices.add(idx)
             return emitted, None
 
         return emitted, None
@@ -1287,6 +1298,9 @@ class _ResponsesStreamAccumulator:
                 raise LLMResponseError(
                     "The model server sent no stream events; it may have sent an error or web page instead."
                 )
+            incomplete_tool_calls = set(self.pending_tool_calls) - self.completed_tool_call_indices
+            if _is_openai_url(getattr(client, "base_url", "unknown")) or incomplete_tool_calls:
+                raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
             output_items: List[Dict[str, Any]] = []
             if self.full_response_text or self.refusal_text:
                 content_blocks: List[Dict[str, Any]] = []
@@ -1305,6 +1319,7 @@ class _ResponsesStreamAccumulator:
                 })
             if not output_items:
                 raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
+            logger.warning("The model stream ended without response.completed; the answer may be incomplete.")
             final = client._responses_to_chat_completion({
                 "id": "resp_stream",
                 "model": model,
@@ -2494,7 +2509,7 @@ class OpenAIClient:
             
             # ── Responses API path ───────────────────────────────────────
             if self._use_responses_api(model):
-                responses_streamed_text = False
+                responses_stream_opened = False
                 try:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
@@ -2502,6 +2517,7 @@ class OpenAIClient:
                     resp_params["stream"] = True
                     raw = self._stream_or_fallback(self.sync_client.responses.create, resp_params, model, wrap=False)
                     if _is_responses_stream(raw, is_async=False):
+                        responses_stream_opened = True
                         if _emit:
                             stream_callback(StreamEvent(
                                 type=StreamEventType.HEADERS_RECEIVED,
@@ -2512,15 +2528,13 @@ class OpenAIClient:
                         event_cls = (StreamEvent, StreamEventType) if _emit else None
 
                         def _consume_sync(live=None):
-                            nonlocal raw, responses_streamed_text
+                            nonlocal raw
                             for evt in stream_obj:
                                 emitted, live_kind = acc.apply_event(
                                     evt,
                                     request_start_perf=request_start_perf,
                                     event_cls=event_cls,
                                 )
-                                if acc.first_token_emitted:
-                                    responses_streamed_text = True
                                 for sev in emitted:
                                     stream_callback(sev)
                                 if live is not None and live_kind:
@@ -2591,6 +2605,7 @@ class OpenAIClient:
                             ))
                         return final_response
 
+                    raw = _unwrap_limited_stream(raw)
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -2622,7 +2637,7 @@ class OpenAIClient:
                 except (FileNotFoundError, ValueError):
                     raise
                 except Exception as e:
-                    if responses_streamed_text or response_failed(raw) or not _responses_error_should_fallback(e):
+                    if responses_stream_opened or response_failed(raw) or not _responses_error_should_fallback(e):
                         raise
                     self.logger.warning(f"Responses API streaming failed, falling back: {redact_outbound(str(e))}")
                     # Fall through to Chat Completions streaming
@@ -2880,7 +2895,7 @@ class OpenAIClient:
             
             # ── Responses API path ───────────────────────────────────────
             if self._use_responses_api(model):
-                responses_streamed_text = False
+                responses_stream_opened = False
                 try:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
@@ -2904,6 +2919,7 @@ class OpenAIClient:
                             stream_callback(evt)
 
                     if _is_responses_stream(raw, is_async=True):
+                        responses_stream_opened = True
                         if _emit:
                             await _emit_event(StreamEvent(
                                 type=StreamEventType.HEADERS_RECEIVED,
@@ -2914,15 +2930,13 @@ class OpenAIClient:
                         event_cls = (StreamEvent, StreamEventType) if _emit else None
 
                         async def _consume_async(live=None):
-                            nonlocal raw, responses_streamed_text
+                            nonlocal raw
                             async for evt in stream_obj:
                                 emitted, live_kind = acc.apply_event(
                                     evt,
                                     request_start_perf=request_start_perf,
                                     event_cls=event_cls,
                                 )
-                                if acc.first_token_emitted:
-                                    responses_streamed_text = True
                                 for sev in emitted:
                                     await _emit_event(sev)
                                 if live is not None and live_kind:
@@ -2955,7 +2969,7 @@ class OpenAIClient:
                             else:
                                 await _consume_async()
                         finally:
-                            close_fn = getattr(stream_obj, "close", None)
+                            close_fn = getattr(stream_obj, "close", None) or getattr(stream_obj, "aclose", None)
                             if callable(close_fn):
                                 closed = close_fn()
                                 if inspect.isawaitable(closed):
@@ -2995,6 +3009,7 @@ class OpenAIClient:
                             ))
                         return final_response
 
+                    raw = _unwrap_limited_stream(raw)
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -3026,10 +3041,12 @@ class OpenAIClient:
                 except (FileNotFoundError, InterruptedError, ValueError):
                     raise
                 except Exception as e:
-                    if responses_streamed_text or response_failed(raw) or not _responses_error_should_fallback(e):
+                    if responses_stream_opened or response_failed(raw) or not _responses_error_should_fallback(e):
                         raise
                     self.logger.warning(f"Responses API async streaming failed, falling back: {redact_outbound(str(e))}")
-                    responses_failure = resp_params and (e, resp_params)
+                    responses_failure = resp_params and (
+                        e, {k: v for k, v in resp_params.items() if k != "stream"}
+                    )
                     # Fall through to Chat Completions streaming
             
             # ── Chat Completions streaming path ─────────────────────────
