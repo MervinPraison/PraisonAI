@@ -6787,13 +6787,13 @@ Your Role: {self.role}
 
         See ``_apply_guardrail_with_retry`` for the ``messages`` contract.
         """
-        if not self._guardrail_fn:
-            success, result, error = self._validate_with_guardrail(response_text)
-            if success:
-                return result
-            prefetched = (success, result, error)
-        else:
-            prefetched = None
+        if not self._guardrail_fn and self.max_guardrail_retries >= 0:
+            validate = self._validate_with_guardrail
+            if getattr(validate, "__func__", None) is Agent._validate_with_guardrail:
+                success, result, _ = validate(response_text)
+                if success:
+                    logger.info(f"Agent {self.name}: Guardrail validation passed")
+                    return result
 
         from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
         from .retry_utils import interruptible_sleep
@@ -6809,27 +6809,23 @@ Your Role: {self.role}
         seen_turns = 0
 
         while retry_count <= self.max_guardrail_retries:
-            if prefetched is not None:
-                success, result, error = prefetched
-                prefetched = None
-            else:
-                # A string/LLMGuardrail guardrail fires a *blocking* LLM call inside
-                # _validate_with_guardrail. Offload it to a thread so it does not
-                # stall the event loop (and every other concurrently-running task
-                # under asyncio.gather), mirroring async_memory_mixin's
-                # _run_memory_in_thread executor-offload pattern.
-                loop = asyncio.get_event_loop()
-                # Preserve contextvars (trace emission, session context) across the
-                # executor thread so a custom guardrail sees the same contextual
-                # state as the synchronous path, matching every other
-                # run_in_executor call site in the SDK.
-                from ..trace.context_events import copy_context_to_callable
-                success, result, error = await loop.run_in_executor(
-                    None,
-                    copy_context_to_callable(
-                        lambda: self._validate_with_guardrail(current_response)
-                    ),
-                )
+            # A string/LLMGuardrail guardrail fires a *blocking* LLM call inside
+            # _validate_with_guardrail. Offload it to a thread so it does not
+            # stall the event loop (and every other concurrently-running task
+            # under asyncio.gather), mirroring async_memory_mixin's
+            # _run_memory_in_thread executor-offload pattern.
+            loop = asyncio.get_event_loop()
+            # Preserve contextvars (trace emission, session context) across the
+            # executor thread so a custom guardrail sees the same contextual
+            # state as the synchronous path, matching every other
+            # run_in_executor call site in the SDK.
+            from ..trace.context_events import copy_context_to_callable
+            success, result, error = await loop.run_in_executor(
+                None,
+                copy_context_to_callable(
+                    lambda: self._validate_with_guardrail(current_response)
+                ),
+            )
 
             if success:
                 logger.info(f"Agent {self.name}: Guardrail validation passed")

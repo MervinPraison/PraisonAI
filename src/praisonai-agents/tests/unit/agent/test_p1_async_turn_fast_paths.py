@@ -1,8 +1,10 @@
 """Focused regression tests for P1 async-turn fast paths and allocation reductions."""
 
 import asyncio
+import gc
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -113,15 +115,27 @@ async def test_aapply_guardrail_no_guardrail_skips_executor_and_preserves_outcom
         _active_turn_cancel.reset(tok)
 
 
+@pytest.mark.asyncio
+async def test_custom_validator_runs_off_the_event_loop():
+    validation_threads = []
+
+    class CustomValidator(Agent):
+        def _validate_with_guardrail(self, response_text):
+            validation_threads.append(threading.get_ident())
+            return True, response_text, None
+
+    agent = CustomValidator(name="custom", instructions="Be brief.", model="gpt-4o-mini", output="silent")
+    assert await agent._aapply_guardrail_with_retry("Final answer", "Hi") == "Final answer"
+    assert len(validation_threads) == 1
+    assert validation_threads[0] != threading.get_ident()
+
+
 # ── 3. DualLock & AsyncSafeState ─────────────────────────────────────────────
 
 
-def test_duallock_sync_cached_guard_reentrancy_and_timeout():
+def test_duallock_sync_reentrancy_and_timeout():
     lock = DualLock()
-    g1 = lock.sync()
-    g2 = lock.sync()
-    assert g1 is g2
-    assert not hasattr(g1, "__dict__")
+    assert not hasattr(lock.sync(), "__dict__")
 
     with lock.sync():
         assert lock._is_owned_by_current_thread()
@@ -154,6 +168,21 @@ def test_duallock_sync_cached_guard_reentrancy_and_timeout():
         t.join(5)
     assert errors == []
     assert not lock._thread_lock.locked()
+
+
+def test_duallock_sync_releases_last_reference_without_cyclic_gc():
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        lock = DualLock()
+        ref = weakref.ref(lock)
+        with lock.sync():
+            pass
+        del lock
+        assert ref() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 def test_async_safe_state_lock_returns_self_and_is_reentrant():

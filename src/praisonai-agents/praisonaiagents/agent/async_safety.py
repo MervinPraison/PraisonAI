@@ -111,7 +111,6 @@ class DualLock:
         self._owner_thread: Any = None         # Thread id currently holding for sync reentrancy
         self._owner_depth = 0
         self._async_locks = WeakKeyDictionary()  # Per-event-loop async gate
-        self._sync_guard = None
 
     def __deepcopy__(self, memo):
         """Return an unlocked primitive with no event-loop state sharing."""
@@ -154,11 +153,6 @@ class DualLock:
         already holds the mutex does not re-acquire (and cannot self-deadlock).
         A timed acquire raises TimeoutError without entering the context.
         """
-        if timeout is None:
-            guard = self._sync_guard
-            if guard is None:
-                guard = self._sync_guard = _DualSyncGuard(self)
-            return guard
         return _DualSyncGuard(self, timeout)
             
     def _get_async_lock(self):
