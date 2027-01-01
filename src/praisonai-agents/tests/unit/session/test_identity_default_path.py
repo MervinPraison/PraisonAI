@@ -11,6 +11,7 @@ from praisonaiagents import paths
 def isolated_home(tmp_path, monkeypatch):
     home = tmp_path / "praisonai-home"
     monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "user"))
     monkeypatch.setenv("PRAISONAI_HOME", str(home))
     monkeypatch.delenv("PRAISONAI_IDENTITY_PATH", raising=False)
     monkeypatch.chdir(tmp_path)
@@ -55,3 +56,19 @@ def test_default_path_without_praisonai_home_matches_bot_resolver(
     FileIdentityResolver().link("telegram", "12345", "alice")
 
     assert (tmp_path / "user" / ".praisonai" / "identity.json").is_file()
+
+
+def test_links_from_the_old_default_file_are_carried_over(isolated_home, tmp_path):
+    from praisonaiagents.session.identity import FileIdentityResolver
+
+    legacy = tmp_path / "user" / ".praisonai" / "identity.json"
+    legacy.parent.mkdir(parents=True)
+    FileIdentityResolver(path=legacy).link("telegram", "12345", "alice")
+
+    resolver = FileIdentityResolver()
+    assert resolver.resolve("telegram", "12345") == "alice"
+    resolver.link("discord", "snowflake-1", "alice")
+
+    assert (isolated_home / "identity.json").is_file()
+    legacy_links = FileIdentityResolver(path=legacy)
+    assert legacy_links.resolve("discord", "snowflake-1") == "discord:snowflake-1"

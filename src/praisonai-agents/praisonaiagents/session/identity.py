@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -130,9 +131,22 @@ def _default_identity_path() -> Path:
     env_path = os.environ.get("PRAISONAI_IDENTITY_PATH", "").strip()
     if env_path:
         return Path(env_path).expanduser()
+    legacy = Path.home() / ".praisonai" / "identity.json"
     home = os.environ.get("PRAISONAI_HOME", "").strip()
-    root = Path(home).expanduser() if home else Path.home() / ".praisonai"
-    return root / "identity.json"
+    if not home:
+        return legacy
+    target = Path(home).expanduser() / "identity.json"
+    if not target.exists() and legacy.is_file():
+        # Earlier versions ignored PRAISONAI_HOME; carry their links over
+        # once instead of starting empty. The old file is left in place.
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(legacy, target)
+        except OSError as e:
+            logger.warning(
+                "FileIdentityResolver: could not copy %s to %s: %s", legacy, target, e
+            )
+    return target
 
 
 class FileIdentityResolver(InMemoryIdentityResolver):
