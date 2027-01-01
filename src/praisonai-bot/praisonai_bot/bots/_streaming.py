@@ -968,7 +968,8 @@ class DraftStreamer:
             )
 
         pcaps = getattr(self._adapter, "platform_capabilities", None)
-        if should_upload_as_file(chunks, pcaps):
+        # The file upload cannot preserve an explicit reply-to reference.
+        if not self._target["reply_to"] and should_upload_as_file(chunks, pcaps):
             from ._outbound_media import deliver_long_reply_as_file
 
             if self._rate_limiter:

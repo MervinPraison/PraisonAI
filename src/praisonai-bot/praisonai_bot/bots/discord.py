@@ -807,16 +807,18 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
     def _outbound_account(self) -> str:
         return self._token.partition(".")[0]  # the id of the bot, without the secret
 
-    def _reply_senders(self, message: Any) -> Dict[str, Callable[..., Any]]:
+    def _reply_senders(self, message: Any) -> Dict[str, Any]:
         """Streamer senders: the answer points at *message*, its later chunks do not."""
         # The answer is still sent if the question was deleted meanwhile.
         reference = message.to_reference(fail_if_not_exists=False)
         send = self.send_message
+        reply_to = ""
         accepted = inspect.signature(send).parameters.values()
         if any(p.name == "reference" or p.kind is p.VAR_KEYWORD for p in accepted):
             send = partial(send, reference=reference)
+            reply_to = str(getattr(message, "id", "") or "")
         # else: a subclass whose send_message was written before ``reference`` existed
-        return {"send_message": send, "send_follow_on": self.send_message}
+        return {"send_message": send, "send_follow_on": self.send_message, "reply_to": reply_to}
 
     async def _resolve_channel(self, channel_id: str) -> Any:
         """The channel from the cache, or from the API: DM channels are not cached."""
@@ -850,7 +852,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         send_kwargs = {"reference": reference} if reference is not None else {}
         chunks = self._chunk_message(text)
         caps = self.platform_capabilities
-        if should_upload_as_file(chunks, caps):
+        if reference is None and not reply_to and should_upload_as_file(chunks, caps):
             from ._outbound_media import deliver_long_reply_as_file
 
             if await deliver_long_reply_as_file(
@@ -971,7 +973,7 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         chunks = self._chunk_message(text)
         channel_id = str(channel.id)
         caps = self.platform_capabilities
-        if should_upload_as_file(chunks, caps):
+        if reference is None and should_upload_as_file(chunks, caps):
             from ._outbound_media import deliver_long_reply_as_file
 
             if await deliver_long_reply_as_file(

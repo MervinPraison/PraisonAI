@@ -2078,7 +2078,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             # entire reply (Issue #4319).
             chunks = enforce_hard_cap(chunks, max_len, length_unit=length_unit)
             caps = self.platform_capabilities
-            if should_upload_as_file(chunks, caps):
+            if not reply_to and should_upload_as_file(chunks, caps):
                 from ._outbound_media import deliver_long_reply_as_file
 
                 if await deliver_long_reply_as_file(

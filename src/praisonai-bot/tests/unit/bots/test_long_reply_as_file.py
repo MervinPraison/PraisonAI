@@ -363,7 +363,8 @@ class TestBuiltInAdaptersLongReplyFileFallback:
             assert caps.max_split_messages == 8, f"{cls.__name__} unexpected max_split_messages"
 
     @pytest.mark.asyncio
-    async def test_telegram_send_long_message_uploads_file_above_ceiling(self):
+    @pytest.mark.parametrize("reply_to", [None, 7])
+    async def test_telegram_preserves_reply_reference_above_ceiling(self, reply_to):
         from praisonai_bot.bots.telegram import TelegramBot
 
         bot = TelegramBot.__new__(TelegramBot)
@@ -389,7 +390,23 @@ class TestBuiltInAdaptersLongReplyFileFallback:
         bot._outbound_dlq = None
 
         text = "\n\n".join(f"Section {i:02d} text here" for i in range(12))
-        await bot._send_long_message(chat_id=42, text=text, reply_to=7, message_thread_id=88)
+        await bot._send_long_message(
+            chat_id=42, text=text, reply_to=reply_to, message_thread_id=88,
+        )
+
+        if reply_to is not None:
+            assert uploaded == []
+            assert send_message.await_count > 8
+            assert send_message.await_args_list[0].kwargs["reply_to_message_id"] == reply_to
+            assert all(
+                "reply_to_message_id" not in call.kwargs
+                for call in send_message.await_args_list[1:]
+            )
+            assert all(
+                call.kwargs["message_thread_id"] == 88
+                for call in send_message.await_args_list
+            )
+            return
 
         assert len(uploaded) == 1
         assert uploaded[0]["chat_id"] == 42
@@ -413,7 +430,7 @@ class TestBuiltInAdaptersLongReplyFileFallback:
         bot._outbound_dlq = None
 
         text = "\n\n".join(f"Section {i:02d} text here" for i in range(10))
-        await bot._send_long_message(chat_id=42, text=text, reply_to=7)
+        await bot._send_long_message(chat_id=42, text=text)
 
         send_document.assert_awaited_once()
         assert send_message.await_count >= 9
@@ -451,6 +468,56 @@ class TestBuiltInAdaptersLongReplyFileFallback:
         assert channel.send.await_count >= 9
         reconstructed = "".join(c.args[0] for c in channel.send.await_args_list)
         assert reconstructed.replace("\n", "") == text.replace("\n", "")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["direct", "handler", "stream"])
+    async def test_discord_preserves_reply_reference_above_ceiling(self, route):
+        from praisonai_bot.bots.discord import DiscordBot
+
+        class ShortDiscordBot(DiscordBot):
+            @property
+            def capabilities(self):
+                return {**super().capabilities, "text_limit": 20}
+
+        bot = ShortDiscordBot.__new__(ShortDiscordBot)
+        bot.config = BotConfig(token="test", max_message_length=20)
+        bot._outbound_resilience_ready = True
+        bot._outbound_backoff = None
+        bot._outbound_dlq = None
+        native = SimpleNamespace(id=99, edit=AsyncMock(), delete=AsyncMock())
+        channel = SimpleNamespace(
+            id=555,
+            send=AsyncMock(return_value=native),
+            fetch_message=AsyncMock(return_value=native),
+        )
+        bot._client = SimpleNamespace(get_channel=lambda _id: channel)
+        bot.send_media = AsyncMock()
+        reference = object()
+        text = "\n\n".join(f"Paragraph {i:02d} text" for i in range(12))
+
+        if route == "direct":
+            result = await bot.send_message("555", text, reference=reference)
+            assert result.message_id == "99"
+        elif route == "handler":
+            await bot._send_long_message(channel, text, reference=reference)
+        else:
+            question = SimpleNamespace(id=7, to_reference=lambda **kwargs: reference)
+            streamer = DraftStreamer(
+                adapter=bot,
+                channel_id="555",
+                config=StreamingConfig(mode=StreamingMode.DRAFT),
+                platform="discord",
+                **bot._reply_senders(question),
+            )
+            await streamer.start()
+            assert await streamer.finalize(text)
+            native.edit.assert_awaited_once()
+            native.delete.assert_not_awaited()
+
+        bot.send_media.assert_not_awaited()
+        assert channel.send.await_count > 8
+        assert channel.send.await_args_list[0].kwargs["reference"] is reference
+        assert all("reference" not in call.kwargs for call in channel.send.await_args_list[1:])
 
     @pytest.mark.asyncio
     async def test_slack_send_long_message_uploads_file_and_falls_back(self):
