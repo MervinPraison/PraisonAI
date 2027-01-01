@@ -445,9 +445,13 @@ class WebhookBot:
         self._draining = True
         site = self._site
         runner = self._runner
-        await stop_aiohttp_server(site, runner, tasks=self._active_tasks)
-        if self._site is site:
-            self._site = None
+        def clear_stopped_site() -> None:
+            if self._site is site:
+                self._site = None
+
+        await stop_aiohttp_server(
+            site, runner, tasks=self._active_tasks, on_site_stopped=clear_stopped_site,
+        )
         if self._runner is runner:
             self._runner = None
         self._is_running = False

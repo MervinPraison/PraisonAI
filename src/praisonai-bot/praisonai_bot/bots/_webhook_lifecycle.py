@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import logging
 import time
-from typing import Any, Optional, Set
+from typing import Any, Callable, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -110,11 +110,14 @@ async def stop_aiohttp_server(
     *,
     tasks: Optional[Set[asyncio.Task[Any]]] = None,
     cleanup_timeout: float = WEBHOOK_SHUTDOWN_TIMEOUT + 1.0,
+    on_site_stopped: Optional[Callable[[], None]] = None,
 ) -> None:
     """Stop listening, cancel in-flight tasks, then run bounded runner cleanup."""
     try:
         if site is not None:
             await site.stop()
+            if on_site_stopped is not None:
+                on_site_stopped()
     finally:
         if tasks:
             await cancel_tasks(tasks)

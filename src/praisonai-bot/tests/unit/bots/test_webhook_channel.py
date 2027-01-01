@@ -565,3 +565,45 @@ async def test_webhook_stop_clears_site_and_runner_only_after_stop_completes():
     assert bot._runner is None
     assert bot._is_running is False
 
+
+
+@pytest.mark.asyncio
+async def test_webhook_stop_retries_runner_after_site_stops():
+    """An interrupted runner cleanup must not stop an unregistered site again."""
+    import asyncio
+
+    cleaning = asyncio.Event()
+    site_calls = 0
+    cleanup_calls = 0
+
+    class Site:
+        async def stop(self):
+            nonlocal site_calls
+            site_calls += 1
+            if site_calls > 1:
+                raise RuntimeError("site is not registered")
+
+    class Runner:
+        async def cleanup(self):
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+            if cleanup_calls == 1:
+                cleaning.set()
+                await asyncio.Future()
+
+    bot = WebhookBot(agent=object())
+    bot._is_running = True
+    bot._site = Site()
+    bot._runner = Runner()
+
+    stopping = asyncio.create_task(bot.stop())
+    await asyncio.wait_for(cleaning.wait(), timeout=1.0)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    await bot.stop()
+    assert site_calls == 1
+    assert cleanup_calls == 2
+    assert bot._site is None
+    assert bot._runner is None
