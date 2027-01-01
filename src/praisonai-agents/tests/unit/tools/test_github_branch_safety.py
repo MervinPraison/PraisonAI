@@ -79,6 +79,8 @@ def test_release_branch_refused(monkeypatch):
         ("config", "user.email"): ("me@example.com\n", 0),
         ("merge-base", "origin/main", "HEAD"): ("abc123\n", 0),
         ("log", "--format=%ae", "abc123..HEAD"): ("other@x.com\nme@example.com\n", 0),
+        # No local release/v2 yet: it is created from HEAD, so HEAD's commits are pushed.
+        ("show-ref", "--verify", "--quiet", "refs/heads/release/v2"): ("", 1),
     }
     calls = _call(monkeypatch, responses)
     result = _run_tool(github_tools.github_commit_and_push, "fix", branch="release/v2")
@@ -305,3 +307,79 @@ def test_refusal_leaves_index_untouched(monkeypatch):
     result = _run_tool(github_tools.github_commit_and_push, "fix", branch="release/v2")
     assert "Error" in result
     assert not [c for c in calls if c[:2] == ["git", "add"]]
+
+
+def _git_repo_with_two_pushed_branches(tmp_path, monkeypatch):
+    """Clone of a bare remote with ``feature-a`` checked out and ``feature-b``
+    pushed and in sync with its remote. Neither branch contains the other."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(key, raising=False)
+
+    def git(*args, cwd):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+        ).stdout
+
+    remote = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("init", "-q", str(work), cwd=tmp_path)
+    git("config", "user.email", "me@example.com", cwd=work)
+    git("config", "user.name", "me", cwd=work)
+    git("config", "commit.gpgsign", "false", cwd=work)
+    git("remote", "add", "origin", str(remote), cwd=work)
+    (work / "a.txt").write_text("a\n")
+    git("add", "a.txt", cwd=work)
+    git("commit", "-qm", "init", cwd=work)
+    git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=work)
+    git("fetch", "-q", "origin", cwd=work)
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", cwd=work)
+    base = git("rev-parse", "HEAD", cwd=work).strip()
+    for name in ("feature-a", "feature-b"):
+        git("checkout", "-qb", name, base, cwd=work)
+        (work / f"{name}.txt").write_text(name + "\n")
+        git("add", f"{name}.txt", cwd=work)
+        git("commit", "-qm", f"{name} work", cwd=work)
+        git("push", "-q", "-u", "origin", name, cwd=work)
+    git("checkout", "-q", "feature-a", cwd=work)
+    return work, git
+
+
+def test_push_to_other_existing_branch_checks_that_branch(tmp_path, monkeypatch):
+    # Current branch is feature-a; feature-b is in sync with origin. The
+    # divergence check must compare origin/feature-b with feature-b, not
+    # with feature-a, so the push is not refused.
+    work, git = _git_repo_with_two_pushed_branches(tmp_path, monkeypatch)
+    (work / "a.txt").write_text("a\nmore\n")
+
+    result = github_tools.github_commit_and_push(
+        "update a", branch="feature-b", repo_path=str(work)
+    )
+
+    assert result == "Successfully committed and pushed changes to branch 'feature-b'"
+    assert git("log", "-1", "--format=%s", "origin/feature-b", cwd=work).strip() == "update a"
+
+
+def test_foreign_commits_on_other_target_branch_refused(tmp_path, monkeypatch):
+    # The foreign-author check must inspect the branch being pushed
+    # (feature-b), not the branch that happens to be checked out.
+    work, git = _git_repo_with_two_pushed_branches(tmp_path, monkeypatch)
+    git("checkout", "-q", "feature-b", cwd=work)
+    (work / "other.txt").write_text("x\n")
+    git("add", "other.txt", cwd=work)
+    git(
+        "-c", "user.email=other@example.com", "-c", "user.name=other",
+        "commit", "-qm", "someone else", cwd=work,
+    )
+    git("checkout", "-q", "feature-a", cwd=work)
+    (work / "a.txt").write_text("a\nmore\n")
+
+    result = github_tools.github_commit_and_push(
+        "update a", branch="feature-b", repo_path=str(work)
+    )
+
+    assert result.startswith("Error: refusing to push to 'feature-b'")
+    assert "other@example.com" in result
+    assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=work).strip() == "feature-a"
