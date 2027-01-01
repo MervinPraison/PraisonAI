@@ -410,6 +410,25 @@ def estimate_messages_tokens(
     return total
 
 
+_JSON_SERIALIZABLE_TYPES = (dict, list, tuple, str, int, float, bool, type(None))
+
+
+def _estimate_tool_schema_tokens_per_tool(tools: List[Any], estimate_fn) -> int:
+    """Estimate tokens per tool entry without failing on non-JSON-serializable items."""
+    total = 0
+    for tool in tools:
+        if isinstance(tool, dict):
+            try:
+                tool_json = json.dumps(tool)
+            except (TypeError, ValueError):
+                total += 100  # Unserializable schema dict; use default estimate.
+            else:
+                total += estimate_fn(tool_json)
+        else:
+            total += 100  # Default estimate per tool
+    return total
+
+
 def estimate_tool_schema_tokens(
     tools: List[Dict[str, Any]],
     use_accurate: bool = False
@@ -428,25 +447,19 @@ def estimate_tool_schema_tokens(
         return 0
     
     estimate_fn = estimate_tokens_accurate if use_accurate else estimate_tokens_heuristic
-    
+
+    # Fast path: when any entry is a non-JSON-serializable object (e.g. raw
+    # Python callables or BaseTool instances), skip the doomed batch
+    # json.dumps(tools) call so we do not raise/catch TypeError on every turn.
+    if not all(isinstance(tool, _JSON_SERIALIZABLE_TYPES) for tool in tools):
+        return _estimate_tool_schema_tokens_per_tool(tools, estimate_fn)
+
     # Serialize tools to JSON and estimate
     try:
         tools_json = json.dumps(tools)
         return estimate_fn(tools_json)
     except (TypeError, ValueError):
-        # Fallback: estimate per-tool
-        total = 0
-        for tool in tools:
-            if isinstance(tool, dict):
-                try:
-                    tool_json = json.dumps(tool)
-                except (TypeError, ValueError):
-                    pass  # This schema caused the batch serialization failure.
-                else:
-                    total += estimate_fn(tool_json)
-                    continue
-            total += 100  # Default estimate per tool
-        return total
+        return _estimate_tool_schema_tokens_per_tool(tools, estimate_fn)
 
 
 class TokenEstimatorImpl:
