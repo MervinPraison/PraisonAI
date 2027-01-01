@@ -43,3 +43,17 @@ def test_relative_praisonai_home_resolves_against_cwd(
     assert result["success"] is True
     assert tools._get_todo_file() == str(tmp_path / "todos.json")
     assert (tmp_path / "todos.json").is_file()
+
+
+def test_unset_home_keeps_runtime_store_apart_from_legacy_cli_dir(
+    isolated_home, tmp_path, monkeypatch
+):
+    from praisonaiagents.tools.todo_tools import TodoTools
+
+    monkeypatch.delenv("PRAISONAI_HOME")
+    (tmp_path / "user" / ".praison").mkdir(parents=True)
+    tools = TodoTools()
+
+    assert tools._get_todo_file() == str(
+        tmp_path / "user" / ".praisonai" / "todos.json"
+    )

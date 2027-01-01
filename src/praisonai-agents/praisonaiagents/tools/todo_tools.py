@@ -34,8 +34,14 @@ class TodoTools:
         if self._workspace:
             self._todo_file = str(self._workspace.root / "todos.json")
         else:
-            from ..paths import get_data_dir
-            self._todo_file = os.path.abspath(get_data_dir() / "todos.json")
+            from ..paths import ENV_VAR, get_data_dir
+            if os.environ.get(ENV_VAR):
+                base = get_data_dir()
+            else:
+                # Not get_data_dir(): with only a legacy ~/.praison present it
+                # would pick the CLI's todos.json, which uses another schema.
+                base = os.path.join(os.path.expanduser("~"), ".praisonai")
+            self._todo_file = os.path.abspath(os.path.join(base, "todos.json"))
         
         # Ensure directory exists
         os.makedirs(os.path.dirname(self._todo_file), exist_ok=True)
