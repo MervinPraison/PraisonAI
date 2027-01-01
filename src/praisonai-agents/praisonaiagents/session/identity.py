@@ -140,13 +140,35 @@ def _default_identity_path() -> Path:
         # Earlier versions ignored PRAISONAI_HOME; carry their links over
         # once instead of starting empty. The old file is left in place.
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(legacy, target)
+            _copy_no_clobber(legacy, target)
         except OSError as e:
             logger.warning(
-                "FileIdentityResolver: could not copy %s to %s: %s", legacy, target, e
+                "FileIdentityResolver: could not copy %s to %s, using the old "
+                "file: %s",
+                legacy,
+                target,
+                e,
             )
+            return legacy
     return target
+
+
+def _copy_no_clobber(src: Path, dst: Path) -> None:
+    """Copy *src* to *dst* whole, never replacing a file already at *dst*."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(dst.parent), prefix=".identity-", suffix=".tmp")
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        try:
+            os.link(tmp, dst)
+        except FileExistsError:
+            pass  # another process created it first; keep that one
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 class FileIdentityResolver(InMemoryIdentityResolver):

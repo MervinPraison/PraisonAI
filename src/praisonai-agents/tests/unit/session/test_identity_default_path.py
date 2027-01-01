@@ -72,3 +72,34 @@ def test_links_from_the_old_default_file_are_carried_over(isolated_home, tmp_pat
     assert (isolated_home / "identity.json").is_file()
     legacy_links = FileIdentityResolver(path=legacy)
     assert legacy_links.resolve("discord", "snowflake-1") == "discord:snowflake-1"
+
+
+def test_failed_copy_keeps_using_the_old_file(isolated_home, tmp_path, monkeypatch):
+    from praisonaiagents.session import identity
+
+    legacy = tmp_path / "user" / ".praisonai" / "identity.json"
+    legacy.parent.mkdir(parents=True)
+    identity.FileIdentityResolver(path=legacy).link("telegram", "12345", "alice")
+
+    def fail(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(identity.shutil, "copy2", fail)
+    resolver = identity.FileIdentityResolver()
+
+    assert resolver.resolve("telegram", "12345") == "alice"
+    assert not (isolated_home / "identity.json").exists()
+    assert list(isolated_home.iterdir()) == []
+
+
+def test_existing_destination_is_not_replaced(isolated_home, tmp_path):
+    from praisonaiagents.session.identity import FileIdentityResolver
+
+    legacy = tmp_path / "user" / ".praisonai" / "identity.json"
+    legacy.parent.mkdir(parents=True)
+    FileIdentityResolver(path=legacy).link("telegram", "12345", "alice")
+    FileIdentityResolver(path=isolated_home / "identity.json").link(
+        "telegram", "12345", "bob"
+    )
+
+    assert FileIdentityResolver().resolve("telegram", "12345") == "bob"
