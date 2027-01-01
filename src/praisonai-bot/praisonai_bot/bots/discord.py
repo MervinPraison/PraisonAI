@@ -223,6 +223,8 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             max_files_per_message=10,
             max_file_size_mb=8,  # Default Discord limit (varies by boost level)
             supported_file_types=["*"],  # Discord supports most file types
+            supports_media=True,
+            max_split_messages=8,
         )
     
     async def start(self) -> None:
@@ -843,8 +845,28 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         
         # Durable delivery: retry transient failures with backoff and park the
         # reply in the outbound DLQ on permanent failure instead of dropping it.
+        from ._chunk import should_upload_as_file
+
         send_kwargs = {"reference": reference} if reference is not None else {}
         chunks = self._chunk_message(text)
+        caps = self.platform_capabilities
+        if should_upload_as_file(chunks, caps):
+            from ._outbound_media import deliver_long_reply_as_file
+
+            if await deliver_long_reply_as_file(
+                self,
+                channel_id,
+                text,
+                chunks_count=len(chunks),
+                caps=caps,
+                thread_id=thread_id,
+            ):
+                return BotMessage(
+                    message_id="",
+                    content=text,
+                    message_type=MessageType.FILE,
+                    channel=BotChannel(channel_id=channel_id),
+                )
         for idx, chunk in enumerate(chunks):
             remainder = "\n".join(chunks[idx:]) if idx > 0 else text
             try:
@@ -944,8 +966,22 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
 
     async def _send_long_message(self, channel, text: str, reference=None) -> None:
         """Send a long message, splitting with markdown-aware chunking."""
+        from ._chunk import should_upload_as_file
+
         chunks = self._chunk_message(text)
         channel_id = str(channel.id)
+        caps = self.platform_capabilities
+        if should_upload_as_file(chunks, caps):
+            from ._outbound_media import deliver_long_reply_as_file
+
+            if await deliver_long_reply_as_file(
+                self,
+                channel_id,
+                text,
+                chunks_count=len(chunks),
+                caps=caps,
+            ):
+                return
         async with self.stored_parts(chunks, channel_id=channel_id):
             for i, chunk in enumerate(chunks):
                 kwargs = {"reference": reference} if i == 0 and reference else {}

@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Dict, List, Optional, Protocol, TYPE_CHECKING
 
-from ._chunk import _calculate_length, chunk_message, enforce_hard_cap
+from ._chunk import _calculate_length, chunk_message, enforce_hard_cap, should_upload_as_file
 from ._redact import redact_outbound_text
 
 if TYPE_CHECKING:
@@ -966,6 +966,65 @@ class DraftStreamer:
                 chunk_message(final_content, self._text_limit, length_unit=self._length_unit),
                 self._text_limit, length_unit=self._length_unit,
             )
+
+        pcaps = getattr(self._adapter, "platform_capabilities", None)
+        if should_upload_as_file(chunks, pcaps):
+            from ._outbound_media import deliver_long_reply_as_file
+
+            if self._rate_limiter:
+                await self._rate_limiter.acquire(self._channel_id)
+            caption = f"Full reply attached ({len(chunks)} parts)."
+            thread_id = self._target.get("thread_id") or None
+            uploaded = await deliver_long_reply_as_file(
+                self._adapter,
+                self._channel_id,
+                final_content,
+                chunks_count=len(chunks),
+                caps=pcaps,
+                caption=caption,
+                thread_id=thread_id,
+            )
+            if uploaded:
+                # Only remove or replace the interim placeholder after the file
+                # upload is confirmed so a failed upload never loses the reply.
+                if self._message_id and not self._status_text_only:
+                    cleaned = False
+                    if getattr(pcaps, "supports_delete", False) and callable(
+                        getattr(self._adapter, "delete_message", None)
+                    ):
+                        try:
+                            res = await self._adapter.delete_message(
+                                self._channel_id, self._message_id
+                            )
+                            cleaned = res is not False
+                        except Exception as del_exc:  # noqa: BLE001 - best-effort cleanup
+                            logger.debug(
+                                "DraftStreamer placeholder delete after file upload failed: %s",
+                                del_exc,
+                            )
+                    if not cleaned and callable(
+                        getattr(self._adapter, "edit_message", None)
+                    ):
+                        try:
+                            await self._adapter.edit_message(
+                                self._channel_id, self._message_id, caption
+                            )
+                        except Exception as edit_exc:  # noqa: BLE001 - best-effort cleanup
+                            logger.debug(
+                                "DraftStreamer placeholder edit after file upload failed: %s",
+                                edit_exc,
+                            )
+                if self._status_text_only and self._last_status_text:
+                    try:
+                        await self._adapter.set_status_text(self._channel_id, "")
+                        self._last_status_text = ""
+                    except Exception as e:  # noqa: BLE001 - status is advisory
+                        logger.debug("DraftStreamer status clear failed: %s", e)
+                logger.debug(
+                    "DraftStreamer finalized message %s as file attachment, final_length=%d, chunks=%d",
+                    self._message_id, len(final_content), len(chunks),
+                )
+                return True
 
         async with self._stored(chunks) as sent:
             # Keep a posted preview readable for the configured dwell before replacing it.

@@ -907,6 +907,26 @@ class DeliveryRouter:
                 # The only chunk can be shorter than an over-cap text.
                 return await send(channel_id, chunks[0] if chunks else text, **kwargs)
             sent = payload.get("chunks_sent", 0)
+            if sent == 0:
+                from ._chunk import should_upload_as_file
+                from ._outbound_media import deliver_long_reply_as_file
+
+                media_target = getattr(bot, "adapter", None) or bot
+                caps = getattr(media_target, "platform_capabilities", None) or getattr(
+                    bot, "platform_capabilities", None
+                )
+                if should_upload_as_file(chunks, caps):
+                    if await deliver_long_reply_as_file(
+                        media_target,
+                        channel_id,
+                        text,
+                        chunks_count=len(chunks),
+                        caps=caps,
+                        thread_id=kwargs.get("thread_id"),
+                    ):
+                        payload["chunks_sent"] = len(chunks)
+                        await checkpoint(payload)
+                        return True
             for index in range(sent, len(chunks)):
                 if index > sent and limiter is not None:
                     await limiter.acquire(channel_id)

@@ -716,6 +716,8 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             max_files_per_message=1,
             max_file_size_mb=50,  # Telegram supports up to 50MB for bots
             supported_file_types=["image/*", "audio/*", "video/*", "application/*"],
+            supports_media=True,
+            max_split_messages=8,
         )
     
     def _webhook_secret(self) -> str:
@@ -2036,7 +2038,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         message_thread_id: Optional[int] = None,
     ) -> None:
         """Send a long message, splitting with markdown-aware chunking."""
-        from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
+        from ._chunk import chunk_message, enforce_hard_cap, _calculate_length, should_upload_as_file
 
         max_len = self.config.max_message_length
         # Telegram measures message length in UTF-16 code units, not Python
@@ -2075,6 +2077,19 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             # fence would otherwise raise "Message is too long" and drop the
             # entire reply (Issue #4319).
             chunks = enforce_hard_cap(chunks, max_len, length_unit=length_unit)
+            caps = self.platform_capabilities
+            if should_upload_as_file(chunks, caps):
+                from ._outbound_media import deliver_long_reply_as_file
+
+                if await deliver_long_reply_as_file(
+                    self,
+                    str(chat_id),
+                    text,
+                    chunks_count=len(chunks),
+                    caps=caps,
+                    thread_id=thread_str or None,
+                ):
+                    return
             async with self.stored_parts(
                 chunks,
                 channel_id=str(chat_id),

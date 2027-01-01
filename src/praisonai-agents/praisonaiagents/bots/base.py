@@ -860,6 +860,95 @@ class BasePlatformAdapter(ABC):
         if isinstance(content, str):
             formatted = self.format_message(content)
             chunks = self.chunk(formatted)
+            caps = _resolve_capabilities(self) or self.capabilities
+            max_split = int(getattr(caps, "max_split_messages", 0) or 0)
+            supports_media = bool(getattr(caps, "supports_media", False))
+            send_media = getattr(self, "send_media", None)
+            if (
+                max_split > 0
+                and supports_media
+                and len(chunks) > max_split
+                and callable(send_media)
+            ):
+                encoded = content.encode("utf-8")
+                max_mb = getattr(caps, "max_file_size_mb", 0) or 0
+                if (
+                    isinstance(max_mb, (int, float))
+                    and not isinstance(max_mb, bool)
+                    and max_mb > 0
+                    and len(encoded) > int(max_mb * 1024 * 1024)
+                ):
+                    logger.debug(
+                        "Long reply (%d bytes) exceeds max_file_size_mb (%s) for chat %s; "
+                        "falling back to %d text chunks",
+                        len(encoded),
+                        max_mb,
+                        chat_id,
+                        len(chunks),
+                    )
+                else:
+                    import inspect
+                    import os
+                    import tempfile
+
+                    caption = f"Full reply attached ({len(chunks)} parts)."
+                    thread_id = (
+                        metadata.get("thread_id")
+                        if isinstance(metadata, dict)
+                        else None
+                    )
+                    try:
+                        with tempfile.TemporaryDirectory(
+                            prefix="praisonai_reply_"
+                        ) as tmpdir:
+                            tmp_path = os.path.join(tmpdir, "reply.md")
+                            with open(tmp_path, "wb") as fh:
+                                fh.write(encoded)
+                            media_kwargs: Dict[str, Any] = {}
+                            try:
+                                params = inspect.signature(send_media).parameters
+                                has_var_kw = any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD
+                                    for p in params.values()
+                                )
+                                if "caption" in params or has_var_kw:
+                                    media_kwargs["caption"] = caption
+                                if thread_id is not None and (
+                                    "thread_id" in params or has_var_kw
+                                ):
+                                    media_kwargs["thread_id"] = thread_id
+                            except (TypeError, ValueError):
+                                media_kwargs["caption"] = caption
+                            media_result = await send_media(
+                                chat_id, tmp_path, **media_kwargs
+                            )
+                        if media_result is not False and (
+                            not isinstance(media_result, SendResult)
+                            or media_result.ok
+                        ):
+                            msg_id = (
+                                media_result.message_id
+                                if isinstance(media_result, SendResult)
+                                else getattr(media_result, "message_id", None)
+                            )
+                            return SendResult(
+                                ok=True,
+                                message_id=msg_id,
+                                chat_id=chat_id,
+                                message_ids=[msg_id] if msg_id else [],
+                                metadata={
+                                    "delivered_as": "file",
+                                    "chunks": len(chunks),
+                                },
+                            )
+                    except Exception:
+                        logger.warning(
+                            "Long reply file upload failed for chat %s; "
+                            "falling back to %d text chunks",
+                            chat_id,
+                            len(chunks),
+                            exc_info=True,
+                        )
         else:
             chunks = [content]  # type: ignore[list-item]
 

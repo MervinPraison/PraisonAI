@@ -542,6 +542,8 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             supports_delete=True,  # Slack supports chat.delete of bot messages
             markdown_dialect="slack",
             reconciles_unknown_send=True,
+            supports_media=True,
+            max_split_messages=8,
         )
 
     async def start(self) -> None:
@@ -1179,7 +1181,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
 
         With ``channel_id`` it is stored first, retried and kept if it fails.
         """
-        from ._chunk import chunk_message, enforce_hard_cap
+        from ._chunk import chunk_message, enforce_hard_cap, should_upload_as_file
 
         max_len = min(self.config.max_message_length, 4000)
         
@@ -1196,6 +1198,19 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             # reply (Issue #4319).
             chunks = enforce_hard_cap(chunks, max_len)
         chunks = [chunk.strip() for chunk in chunks if chunk and chunk.strip()]
+        caps = self.platform_capabilities
+        if channel_id and should_upload_as_file(chunks, caps):
+            from ._outbound_media import deliver_long_reply_as_file
+
+            if await deliver_long_reply_as_file(
+                self,
+                channel_id,
+                text,
+                chunks_count=len(chunks),
+                caps=caps,
+                thread_id=thread_ts,
+            ):
+                return
         if not channel_id:
             for chunk in chunks:
                 await say(text=chunk, thread_ts=thread_ts)

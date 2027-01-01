@@ -130,6 +130,10 @@ class PlatformCapabilities:
             curated activity line there instead of degrading to ``off``.
         supports_reactions: Whether the adapter supports adding message reactions.
             ``None`` keeps the legacy reaction callback behavior.
+        max_split_messages: Maximum number of split text messages allowed for a
+            single reply before collapsing the reply into a single file upload
+            (when ``supports_media`` is True). ``0`` disables the split-count
+            ceiling (unbounded legacy chunking).
     """
     
     max_message_length: int = 4096
@@ -153,6 +157,7 @@ class PlatformCapabilities:
     supports_delete: bool = False
     supports_status_text: bool = False
     supports_reactions: Optional[bool] = None
+    max_split_messages: int = 0
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -175,6 +180,7 @@ class PlatformCapabilities:
             "supports_media": self.supports_media,
             "supports_threads": self.supports_threads,
             "supports_status_text": self.supports_status_text,
+            "max_split_messages": self.max_split_messages,
         }
         if self.supports_reactions is not None:
             result["supports_reactions"] = self.supports_reactions
@@ -203,6 +209,7 @@ class PlatformCapabilities:
             supports_threads=data.get("supports_threads", False),
             supports_status_text=data.get("supports_status_text", False),
             supports_reactions=data.get("supports_reactions"),
+            max_split_messages=data.get("max_split_messages", 0),
         )
 
 

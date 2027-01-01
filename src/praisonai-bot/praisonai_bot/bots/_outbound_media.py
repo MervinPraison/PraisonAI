@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional
@@ -529,9 +530,72 @@ async def deliver_media_to_adapter(
     return False
 
 
+async def deliver_long_reply_as_file(
+    adapter: Any,
+    channel_id: str,
+    text: str,
+    *,
+    chunks_count: int,
+    caps: Any = None,
+    caption: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    filename: str = "reply.md",
+) -> bool:
+    """Deliver an over-long reply as a single UTF-8 file attachment.
+
+    Writes *text* to *filename* inside a temporary directory (cleaned up
+    automatically) and dispatches it through :func:`deliver_media_to_adapter`.
+    Returns ``True`` only when the upload primitive accepts the file; returns
+    ``False`` (logging a warning on exception) so the caller can fall back to
+    chunked text delivery with zero text loss.
+    """
+    encoded = text.encode("utf-8")
+    max_mb = getattr(caps, "max_file_size_mb", 0) if caps is not None else 0
+    if isinstance(max_mb, (int, float)) and not isinstance(max_mb, bool) and max_mb > 0:
+        if len(encoded) > int(max_mb * 1024 * 1024):
+            logger.debug(
+                "Long reply (%d bytes) exceeds platform max_file_size_mb (%s); "
+                "falling back to %d text chunks",
+                len(encoded),
+                max_mb,
+                chunks_count,
+            )
+            return False
+
+    effective_caption = (
+        caption
+        if caption is not None
+        else f"Full reply attached ({chunks_count} parts)."
+    )
+    safe_name = os.path.basename(filename) or "reply.md"
+    try:
+        with tempfile.TemporaryDirectory(prefix="praisonai_reply_") as tmpdir:
+            tmp_path = os.path.join(tmpdir, safe_name)
+            with open(tmp_path, "wb") as fh:
+                fh.write(encoded)
+            return bool(
+                await deliver_media_to_adapter(
+                    adapter,
+                    channel_id,
+                    tmp_path,
+                    caption=effective_caption,
+                    thread_id=thread_id,
+                )
+            )
+    except Exception:
+        logger.warning(
+            "Failed to deliver long reply as file to %s; falling back to %d text chunks",
+            channel_id,
+            chunks_count,
+            exc_info=True,
+        )
+        return False
+
+
 __all__ = [
     "MediaDeliveryError",
     "OutboundMediaPolicy",
     "validate_media_delivery_path",
     "deliver_media_to_adapter",
+    "deliver_long_reply_as_file",
 ]

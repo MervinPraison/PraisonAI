@@ -17,7 +17,7 @@ Usage::
 from __future__ import annotations
 
 import re
-from typing import List, Tuple
+from typing import Any, List, Optional, Tuple
 
 # The indentation and list markers that a line starts with.
 _LINE_PREFIX = re.compile(r"(?:\s|[-*+]\s|\d{1,9}[.)]\s)*")
@@ -371,3 +371,40 @@ def _hard_split(text: str, max_length: int, length_unit: str = "codepoints") -> 
     else:
         # Simple codepoint split
         return [text[i:i + max_length] for i in range(0, len(text), max_length)]
+
+
+def should_upload_as_file(
+    chunks: List[str],
+    caps: Any,
+    *,
+    enabled: bool = True,
+    max_split_messages: Optional[int] = None,
+) -> bool:
+    """Return True when a chunked reply exceeds the platform's split ceiling
+    and should be collapsed into a single file attachment instead.
+
+    Args:
+        chunks: Pre-split message chunks.
+        caps: Platform capabilities descriptor (``PlatformCapabilities`` or
+            compatible object exposing ``supports_media`` and
+            ``max_split_messages``).
+        enabled: Caller-level toggle (defaults to True).
+        max_split_messages: Optional explicit split-message ceiling overriding
+            ``caps.max_split_messages`` (``0`` disables file collapse).
+
+    Returns:
+        True iff ``enabled`` is True, ``caps.supports_media`` is True, the
+        effective ceiling is greater than 0, and ``len(chunks) > ceiling``.
+    """
+    if not enabled or caps is None:
+        return False
+    if not bool(getattr(caps, "supports_media", False)):
+        return False
+    cap = (
+        max_split_messages
+        if max_split_messages is not None
+        else getattr(caps, "max_split_messages", 0)
+    )
+    if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+        return False
+    return len(chunks) > cap
