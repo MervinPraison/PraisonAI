@@ -265,3 +265,186 @@ def test_tool_sessions_fails_safely_on_corrupt_or_unwritable_store(tmp_path, mon
     assert any("persist" in rec.message.lower() or "write" in rec.message.lower() or "save" in rec.message.lower() for rec in caplog.records)
     # In-memory cache still works even when disk persistence fails.
     assert sessions.to_resume(CliSessionBinding("s1", is_resume=True)) == "t1"
+
+
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_agent_restart_resumes_persisted_backend_session(tool, backend_of):
+    """A new Agent with the same session_id after restart sends is_resume=False on turn 1
+    and must still resume the persisted CLI backend conversation."""
+    from praisonaiagents import MemoryConfig
+
+    agent1 = Agent(
+        name="a",
+        instructions="x",
+        output="silent",
+        memory=MemoryConfig(session_id="agent-restart-s1"),
+    )
+    agent1.use_system_prompt = False
+    r1 = asyncio.run(agent1._chat_via_cli_backend("one", cli_backend=backend_of(tool)))
+    assert r1 == "one"
+
+    agent2 = Agent(
+        name="a",
+        instructions="x",
+        output="silent",
+        memory=MemoryConfig(session_id="agent-restart-s1"),
+    )
+    agent2.use_system_prompt = False
+    r2 = asyncio.run(agent2._chat_via_cli_backend("two", cli_backend=backend_of(tool)))
+    assert r2 == "one | two"
+
+
+@pytest.mark.parametrize(
+    "message, tool_id",
+    [
+        ("Failed to resume session: 429 Too Many Requests", "bar"),
+        ("Unable to resume thread: connection timed out", "bar"),
+        ("resume failed: 503 Service Unavailable", "bar"),
+        ("session token expired", "bar"),
+        ("Model foo not found for session bar", "bar"),
+        ("401 Unauthorized: invalid API key", "bar"),
+        ("403 Forbidden: authentication failed for session bar", "bar"),
+        ("500 Internal Server Error", "bar"),
+        ("502 Bad Gateway while resuming session", "bar"),
+        ("504 Gateway Timeout", "bar"),
+        ("network error: rate limit exceeded", "bar"),
+    ],
+)
+def test_is_stale_session_error_rejects_transient_auth_and_unrelated_errors(message, tool_id):
+    from praisonai_code.cli_backends._sessions import is_stale_session_error
+
+    assert is_stale_session_error(message, tool_id=tool_id) is False
+
+
+@pytest.mark.parametrize(
+    "message, tool_id",
+    [
+        ("no session gone", "gone"),
+        ("No such thread: thr-1", "thr-1"),
+        ("Session 'abc-123' not found", "abc-123"),
+        ("conversation has expired", "conv-9"),
+        ("Could not find session id xyz", "xyz"),
+        ("Invalid session id", None),
+        ("thr-99 does not exist", "thr-99"),
+    ],
+)
+def test_is_stale_session_error_detects_dead_session_ids(message, tool_id):
+    from praisonai_code.cli_backends._sessions import is_stale_session_error
+
+    assert is_stale_session_error(message, tool_id=tool_id) is True
+
+
+def test_forget_does_not_crash_on_unreadable_dir_and_prevents_readonly_reload(tmp_path, monkeypatch):
+    import os
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    if os.name == "nt":
+        pytest.skip("POSIX chmod permissions test")
+
+    # Part A: unreadable directory causes path.exists() to raise PermissionError;
+    # forget() must not crash execute().
+    locked_dir = tmp_path / "no_access"
+    locked_dir.mkdir()
+    sessions = ToolSessions("codex", store_path=locked_dir / "cli_backend_sessions.json")
+    sessions._ids["s-unreadable"] = "dead-1"
+    locked_dir.chmod(0o000)
+    try:
+        assert sessions.forget(CliSessionBinding("s-unreadable", is_resume=True), expected_id="dead-1") is True
+        assert sessions.to_resume(CliSessionBinding("s-unreadable", is_resume=True)) is None
+    finally:
+        locked_dir.chmod(0o700)
+
+    # Part B: read-only store on disk; after forget(), to_resume() must NOT reload
+    # the dead ID from disk (tombstone), until remember() writes a fresh ID.
+    ro_dir = tmp_path / "readonly"
+    ro_dir.mkdir()
+    store_file = ro_dir / "cli_backend_sessions.json"
+    store_file.write_text(json.dumps({"codex": {"s-ro": "dead-ro"}}), encoding="utf-8")
+    store_file.chmod(0o444)
+    ro_dir.chmod(0o555)
+    try:
+        ro_sessions = ToolSessions("codex", store_path=store_file)
+        binding = CliSessionBinding("s-ro", is_resume=True)
+        assert ro_sessions.to_resume(binding) == "dead-ro"
+        assert ro_sessions.forget(binding, expected_id="dead-ro") is True
+        # Must stay evicted even though disk still holds "dead-ro".
+        assert ro_sessions.to_resume(binding) is None
+        # Remembering a fresh ID clears the tombstone.
+        assert ro_sessions.remember(binding, ("ok", "fresh-ro")) == "ok"
+        assert ro_sessions.to_resume(binding) == "fresh-ro"
+    finally:
+        ro_dir.chmod(0o700)
+        store_file.chmod(0o600)
+
+
+def test_forget_expected_id_does_not_clobber_newer_session():
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    s1 = ToolSessions("codex")
+    s1.remember(CliSessionBinding("shared"), ("ok", "old-id"))
+
+    # Simulate another process replacing "shared" with "new-id".
+    s2 = ToolSessions("codex")
+    s2.remember(CliSessionBinding("shared"), ("ok", "new-id"))
+
+    # A stale failure carrying expected_id="old-id" must NOT delete "new-id" on disk.
+    s1.forget(CliSessionBinding("shared", is_resume=True), expected_id="old-id")
+    assert ToolSessions("codex").to_resume(CliSessionBinding("shared", is_resume=True)) == "new-id"
+    # And s1 itself recovers "new-id" from disk rather than tombstoning it.
+    assert s1.to_resume(CliSessionBinding("shared", is_resume=True)) == "new-id"
+
+    # Calling forget with mismatched expected_id when memory also holds "new-id" is a no-op.
+    assert s2.forget(CliSessionBinding("shared", is_resume=True), expected_id="old-id") is False
+    assert s2.to_resume(CliSessionBinding("shared", is_resume=True)) == "new-id"
+
+
+def test_store_permissions_and_whitespace_env_vars(tmp_path, monkeypatch):
+    import os
+    import stat
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    spaced_dir = tmp_path / "spaced_data"
+    monkeypatch.setenv("PRAISONAI_DATA_DIR", f"  {spaced_dir}  ")
+    ToolSessions("codex").remember(CliSessionBinding("s1"), ("ok", "t1"))
+    store_file = spaced_dir / "cli_backend_sessions.json"
+    assert store_file.exists()
+    if os.name != "nt":
+        assert stat.S_IMODE(store_file.stat().st_mode) == 0o600
+
+    # Whitespace-only PRAISONAI_DATA_DIR falls through to trimmed PRAISONAI_HOME.
+    spaced_home = tmp_path / "spaced_home"
+    monkeypatch.setenv("PRAISONAI_DATA_DIR", "   ")
+    monkeypatch.setenv("PRAISONAI_HOME", f"  {spaced_home}  ")
+    ToolSessions("gemini").remember(CliSessionBinding("s2"), ("ok", "t2"))
+    assert (spaced_home / "cli_backend_sessions.json").exists()
+    assert ToolSessions("gemini").to_resume(CliSessionBinding("s2", is_resume=True)) == "t2"
+
+
+def test_cross_process_concurrent_writes_preserve_all_sessions(tmp_path):
+    """Two processes writing distinct sessions concurrently must not clobber each other."""
+    import os
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    home = tmp_path / "concurrent_home"
+    worker = (
+        "import sys; "
+        "from praisonai_code.cli_backends._sessions import ToolSessions; "
+        "from praisonaiagents.cli_backend.protocols import CliSessionBinding; "
+        "backend, prefix = sys.argv[1], sys.argv[2]; "
+        "ts = ToolSessions(backend); "
+        "[ts.remember(CliSessionBinding(f'{prefix}-{i}'), ('ok', f'tid-{prefix}-{i}')) for i in range(10)]"
+    )
+    env = dict(os.environ)
+    env["PRAISONAI_HOME"] = str(home)
+    env.pop("PRAISONAI_DATA_DIR", None)
+
+    p1 = subprocess.Popen([sys.executable, "-c", worker, "codex", "p1"], env=env)
+    p2 = subprocess.Popen([sys.executable, "-c", worker, "gemini", "p2"], env=env)
+    assert p1.wait(timeout=30) == 0
+    assert p2.wait(timeout=30) == 0
+
+    codex = ToolSessions("codex", store_path=home / "cli_backend_sessions.json")
+    gemini = ToolSessions("gemini", store_path=home / "cli_backend_sessions.json")
+    for i in range(10):
+        assert codex.to_resume(CliSessionBinding(f"p1-{i}", is_resume=True)) == f"tid-p1-{i}"
+        assert gemini.to_resume(CliSessionBinding(f"p2-{i}", is_resume=True)) == f"tid-p2-{i}"

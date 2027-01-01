@@ -7,6 +7,7 @@ to the tool.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -14,60 +15,132 @@ import re
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
 
 logger = logging.getLogger(__name__)
 
 _STORE_FILENAME = "cli_backend_sessions.json"
 _STORE_LOCK = threading.Lock()
 
+# Transient, transport, rate-limit, and authentication failures must NEVER evict
+# a persisted backend session ID.
+_TRANSIENT_OR_AUTH_RE = re.compile(
+    r"(?:\b(?:401|403|429|500|502|503|504)\b|"
+    r"\brate\s+limit(?:ed|ing)?\b|"
+    r"\btoo\s+many\s+requests\b|"
+    r"\btime(?:d)?\s*out\b|"
+    r"\bconnection\b|"
+    r"\bnetwork\b|"
+    r"\bunauthorized\b|"
+    r"\bauthentication\b|"
+    r"\bapi\s+key\b|"
+    r"\btoken\s+expired\b|"
+    r"\bsession\s+token\b|"
+    r"\bservice\s+unavailable\b)",
+    re.IGNORECASE,
+)
+
+# Explicit missing/nonexistent/expired/deleted/unknown session-ID phrasing only.
 _STALE_SESSION_PATTERNS = (
     re.compile(r"\bno\s+(?:such\s+)?(?:session|thread|conversation)\b", re.IGNORECASE),
     re.compile(
-        r"\b(?:session|thread|conversation)\b.{0,80}\b"
+        r"\b(?:session|thread|conversation)(?:\s+id)?"
+        r"(?:\s+['\"`]?(?!token\b)[\w.:-]+['\"`]?)?\s+"
+        r"(?:was\s+|is\s+|has\s+been\s+|has\s+)?"
         r"(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|expired|invalid|unknown|missing|gone|deleted|closed|archived)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|expired|invalid|unknown|missing|gone|deleted|"
-        r"cannot\s+find|could\s+not\s+find|unable\s+to\s+find|failed\s+to\s+find|failed\s+to\s+load|"
-        r"failed\s+to\s+resume|cannot\s+resume|could\s+not\s+resume|unable\s+to\s+resume)\b"
-        r".{0,80}\b(?:session|thread|conversation|resume)\b",
+        r"\b(?:cannot\s+find|could\s+not\s+find|unable\s+to\s+find|failed\s+to\s+find|"
+        r"invalid|unknown|expired|missing|deleted|nonexistent|non-existent)\s+"
+        r"(?:the\s+)?(?:session|thread|conversation)(?:\s+id)?\b(?!\s+token\b)",
         re.IGNORECASE,
     ),
-    re.compile(
-        r"\bresume\b.{0,40}\b(?:failed|invalid|not\s+found|expired|unknown|does\s+not\s+exist)\b",
-        re.IGNORECASE,
-    ),
-)
-_STALE_ID_HINTS = (
-    "not found",
-    "does not exist",
-    "doesn't exist",
-    "expired",
-    "invalid",
-    "unknown",
-    "missing",
-    "gone",
-    "deleted",
-    "no such",
 )
 
 
 def _resolve_store_path() -> Path:
     """Resolve the JSON file storing CLI backend session mappings."""
-    data_dir_env = os.environ.get("PRAISONAI_DATA_DIR")
+    data_dir_env = (os.environ.get("PRAISONAI_DATA_DIR") or "").strip()
     if data_dir_env:
         base = Path(data_dir_env).expanduser()
     else:
-        try:
-            from praisonaiagents.paths import get_data_dir
+        raw_home = os.environ.get("PRAISONAI_HOME")
+        env_home = (raw_home or "").strip()
+        if env_home:
+            base = Path(env_home).expanduser()
+        elif raw_home is not None:
+            base = Path.home() / ".praisonai"
+        else:
+            try:
+                from praisonaiagents.paths import get_data_dir
 
-            base = get_data_dir()
-        except Exception:
-            env_home = os.environ.get("PRAISONAI_HOME")
-            base = Path(env_home).expanduser() if env_home else Path.home() / ".praisonai"
+                base = get_data_dir()
+            except Exception:
+                base = Path.home() / ".praisonai"
     return base / _STORE_FILENAME
+
+
+@contextmanager
+def _store_lock(path: Path, *, create_dir: bool = False) -> Iterator[None]:
+    """Serialize store access across threads and (best-effort) across processes."""
+    with _STORE_LOCK:
+        lock_file = None
+        locked = False
+        try:
+            parent = path.parent
+            if create_dir:
+                parent.mkdir(parents=True, exist_ok=True)
+            if parent.is_dir():
+                lock_path = parent / f".{path.name}.lock"
+                if _fcntl is not None:
+                    lock_file = open(lock_path, "a+", encoding="utf-8")
+                    _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_EX)
+                    locked = True
+                elif _msvcrt is not None:
+                    lock_file = open(lock_path, "a+b")
+                    if lock_file.tell() == 0:
+                        lock_file.write(b"\0")
+                        lock_file.flush()
+                    lock_file.seek(0)
+                    _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_LOCK, 1)
+                    locked = True
+        except OSError as exc:
+            logger.debug("Skipping cross-process lock for %s: %s", path, exc)
+            if lock_file is not None:
+                try:
+                    lock_file.close()
+                except OSError as close_exc:
+                    logger.debug("Failed to close lock file for %s: %s", path, close_exc)
+                lock_file = None
+                locked = False
+        try:
+            yield
+        finally:
+            if lock_file is not None:
+                try:
+                    if locked:
+                        if _fcntl is not None:
+                            _fcntl.flock(lock_file.fileno(), _fcntl.LOCK_UN)
+                        elif _msvcrt is not None:
+                            lock_file.seek(0)
+                            _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_UNLCK, 1)
+                except OSError as exc:
+                    logger.debug("Failed to unlock session store %s: %s", path, exc)
+                try:
+                    lock_file.close()
+                except OSError as exc:
+                    logger.debug("Failed to close session store lock %s: %s", path, exc)
 
 
 def _load_store(path: Path) -> Dict[str, Dict[str, str]]:
@@ -110,6 +183,10 @@ def _save_store(path: Path, data: Dict[str, Dict[str, str]]) -> None:
             json.dump(data, handle, indent=2, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError as exc:
+            logger.debug("Failed to chmod temporary session store %s: %s", tmp_path, exc)
         os.replace(tmp_path, path)
         tmp_path = None
     except (OSError, ValueError, TypeError) as exc:
@@ -126,11 +203,21 @@ def is_stale_session_error(message: str, tool_id: Optional[str] = None) -> bool:
     """Return True when a backend error indicates a dead or expired session ID."""
     if not message:
         return False
+    if _TRANSIENT_OR_AUTH_RE.search(message):
+        return False
     if any(pattern.search(message) for pattern in _STALE_SESSION_PATTERNS):
         return True
-    if tool_id and tool_id in message:
-        lowered = message.lower()
-        return any(hint in lowered for hint in _STALE_ID_HINTS)
+    if tool_id:
+        escaped = re.escape(str(tool_id))
+        id_stale_re = re.compile(
+            rf"(?:(?<!\w){escaped}(?!\w)['\"`]?[\s:,]+(?:was\s+|is\s+|has\s+been\s+|has\s+)?"
+            rf"(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|expired|invalid|unknown|missing|gone|deleted)\b|"
+            rf"\b(?:no\s+such|cannot\s+find|could\s+not\s+find|unable\s+to\s+find|"
+            rf"unknown|invalid|expired|missing|deleted)\s+['\"`]?(?<!\w){escaped}(?!\w))",
+            re.IGNORECASE,
+        )
+        if id_stale_re.search(message):
+            return True
     return False
 
 
@@ -183,28 +270,38 @@ class ToolSessions:
         self._backend = backend or "default"
         self._store_path = Path(store_path) if store_path is not None else None
         self._ids: Dict[str, str] = {}
+        self._evicted: set[str] = set()
 
     def _path(self) -> Path:
         return self._store_path or _resolve_store_path()
 
     def to_resume(self, session: Any) -> Optional[str]:
         """The tool's own id to go on with, or None to start a new conversation."""
-        if session and session.session_id and getattr(session, "is_resume", False):
-            sid = str(session.session_id)
-            tool_id = self._ids.get(sid)
-            if tool_id is None:
-                with _STORE_LOCK:
-                    persisted = _load_store(self._path()).get(self._backend, {})
-                tool_id = persisted.get(sid)
-                if tool_id is not None:
-                    self._ids[sid] = tool_id
-            if tool_id is None:
+        if not session or not session.session_id:
+            return None
+        sid = str(session.session_id)
+        is_resume = bool(getattr(session, "is_resume", False))
+        if sid in self._evicted:
+            if is_resume:
                 logger.warning(
-                    "Session %r not found; starting a fresh backend conversation.",
+                    "Session %r was evicted; starting a fresh backend conversation.",
                     session.session_id,
                 )
-            return tool_id
-        return None
+            return None
+        tool_id = self._ids.get(sid)
+        if tool_id is None:
+            path = self._path()
+            with _store_lock(path, create_dir=False):
+                persisted = _load_store(path).get(self._backend, {})
+            tool_id = persisted.get(sid)
+            if tool_id is not None:
+                self._ids[sid] = tool_id
+        if tool_id is None and is_resume:
+            logger.warning(
+                "Session %r not found; starting a fresh backend conversation.",
+                session.session_id,
+            )
+        return tool_id
 
     def remember(self, session: Any, reply: Tuple[str, Optional[str]]) -> str:
         """Keep the id of ``reply`` (answer, tool id) for the next turn; return the answer."""
@@ -212,9 +309,10 @@ class ToolSessions:
         if tool_id and session and session.session_id:
             sid = str(session.session_id)
             tid = str(tool_id)
+            self._evicted.discard(sid)
             self._ids[sid] = tid
-            with _STORE_LOCK:
-                path = self._path()
+            path = self._path()
+            with _store_lock(path, create_dir=True):
                 data = _load_store(path)
                 bucket = data.setdefault(self._backend, {})
                 if bucket.get(sid) != tid:
@@ -222,22 +320,39 @@ class ToolSessions:
                     _save_store(path, data)
         return content.strip()
 
-    def forget(self, session: Any) -> bool:
-        """Evict the backend id bound to ``session`` from both memory and disk."""
+    def forget(self, session: Any, *, expected_id: Optional[str] = None) -> bool:
+        """Evict the backend id bound to ``session`` from both memory and disk.
+
+        When ``expected_id`` is given, only evicts if the stored mapping still
+        matches ``expected_id`` so a newer replacement id is never clobbered.
+        """
         sid = session if isinstance(session, str) else getattr(session, "session_id", None)
         if not sid:
             return False
         sid = str(sid)
-        removed = self._ids.pop(sid, None) is not None
-        with _STORE_LOCK:
-            path = self._path()
-            if path.exists():
-                data = _load_store(path)
-                bucket = data.get(self._backend)
-                if isinstance(bucket, dict) and sid in bucket:
+        expected = str(expected_id) if expected_id is not None else None
+        removed = False
+
+        current_mem = self._ids.get(sid)
+        if current_mem is not None and (expected is None or current_mem == expected):
+            self._ids.pop(sid, None)
+            removed = True
+
+        path = self._path()
+        disk_has_other = False
+        with _store_lock(path, create_dir=False):
+            data = _load_store(path)
+            bucket = data.get(self._backend)
+            if isinstance(bucket, dict) and sid in bucket:
+                if expected is None or bucket.get(sid) == expected:
                     del bucket[sid]
                     if not bucket:
                         data.pop(self._backend, None)
                     _save_store(path, data)
                     removed = True
+                else:
+                    disk_has_other = True
+
+        if (removed or expected is None) and not disk_has_other:
+            self._evicted.add(sid)
         return removed

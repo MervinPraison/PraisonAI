@@ -87,7 +87,7 @@ class CodexBackend:
         except subprocess.CalledProcessError as exc:
             error_msg = called_process_error_message(exc)
             if resumed_id and is_stale_session_error(error_msg, tool_id=resumed_id):
-                self._sessions.forget(session)
+                self._sessions.forget(session, expected_id=resumed_id)
             return CliBackendResult(
                 content="",
                 error=f"Codex CLI failed: {error_msg}",

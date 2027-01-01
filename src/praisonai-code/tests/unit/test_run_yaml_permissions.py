@@ -231,6 +231,8 @@ def test_custom_agent_usage_respects_no_save(monkeypatch, tmp_path, no_save):
             session="s1",
             no_save=no_save,
         )
+        # Verify accumulate_session_usage itself drained the collector (not our finally).
+        assert collector.get_session_summary()["total_metrics"]["total_tokens"] == 0
     finally:
         collector.reset()
         project_sessions.reset_tool_stats()
@@ -243,8 +245,8 @@ def test_custom_agent_usage_respects_no_save(monkeypatch, tmp_path, no_save):
         assert persisted["total_tokens"] == 150
         assert persisted["cost"] == 0.01
         assert "tool_stats" not in persisted
-        # In-memory usage footer is still displayed cleanly.
-        assert any("in /" in msg and "out" in msg for msg in output.info_messages)
+        # In-memory usage footer is still displayed cleanly with exact running totals.
+        assert any("140 in / 70 out" in msg for msg in output.info_messages)
     else:
         assert metadata_writes
         assert auto_titles == ["s1"]
