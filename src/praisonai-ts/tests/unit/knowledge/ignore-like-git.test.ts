@@ -46,6 +46,13 @@ describe('IgnoreMatcher matches what git matches', () => {
 
   // The same lists as in test_ignore_like_git.py of the Python package.
   it.each([
+    [['src/build', '!src/build/keep.txt'], 'src/build/keep.txt', true],
+    [['*', '!keep.txt'], 'sub/keep.txt', true],
+    [['*.env', '!config/'], 'config/x.env', true],
+    [['*', '!sub/', '!keep.txt'], 'sub/keep.txt', false],
+    [['*', '!keep.txt'], './keep.txt', false],
+    [['*.env', '!config/'], 'config/', false],
+    [['build/'], 'build/', true],
     [['.env', '!apps/web'], 'apps/web/.env', true],
     [['apps/web', '!apps/web'], 'apps/web/a.txt', false],
     [['!a.log', '*.log'], 'a.log', true],

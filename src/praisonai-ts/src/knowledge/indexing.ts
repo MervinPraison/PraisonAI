@@ -402,33 +402,33 @@ export class IgnoreMatcher {
    * @returns True if path should be ignored
    */
   shouldIgnore(filePath: string, isFolder = false): boolean {
-    // Normalize path
-    const normalized = filePath.replace(/\\/g, '/');
+    if (!this.rules.length) return false;
+    let normalized = filePath.replace(/\\/g, '/');
+    while (normalized.startsWith('./')) normalized = normalized.slice(2);
+    if (normalized.endsWith('/')) {
+      normalized = normalized.replace(/\/+$/, '');
+      isFolder = true;
+    }
+    if (!normalized) return false;
 
-    const folder = normalized.slice(0, Math.max(normalized.lastIndexOf('/'), 0));
+    // Git cannot re-include a child of an excluded directory.
+    for (let i = 1; i < normalized.length; i++) {
+      if (normalized[i] !== '/' || normalized[i - 1] === '/') continue;
+      if (i === 2 && normalized[1] === ':') continue;
+      if (this.excluded(normalized.slice(0, i), true)) return true;
+    }
+    return this.excluded(normalized, isFolder);
+  }
 
-    // The last rule that matches decides, as in gitignore.
-    // A rule that keeps a folder undoes the rules that ignore that folder, not
-    // those that ignore the file itself.
-    let folderKept = false;
+  private excluded(filePath: string, isFolder: boolean): boolean {
     for (let index = this.rules.length - 1; index >= 0; index--) {
-      const keeps = this.rules[index].startsWith('!');
-      const pattern = keeps ? this.rules[index].slice(1) : this.rules[index];
-      if (!this.matches(normalized, pattern, isFolder)) continue;
-      // "!*/" brings back folders only: it says nothing about the files in them.
-      if (keeps && pattern.endsWith('/') && !isFolder && /[*?[]/.test(pattern)) continue;
-      const throughFolder = pattern.includes('/') && !pattern.startsWith('/') && !pattern.endsWith('/')
-        && !pattern.includes('**') && folder !== '' && this.matches(folder, pattern, true);
-      if (throughFolder && (keeps || folderKept)) {
-        folderKept = true;
-        continue;
-      }
-      return !keeps;
+      const rule = this.rules[index];
+      const keeps = rule.startsWith('!');
+      if (this.matches(filePath, keeps ? rule.slice(1) : rule, isFolder)) return !keeps;
     }
     return false;
   }
 
-  /** Check if the pattern matches the path or one of its folders. */
   private matches(filePath: string, pattern: string, isFolder: boolean): boolean {
     // As in git, only a pattern without a slash matches at every depth.
     const anchored = pattern.slice(0, -1).includes('/') ? pattern : `**/${pattern}`;
@@ -436,7 +436,6 @@ export class IgnoreMatcher {
   }
 
   private matchesRecursive(filePath: string, pattern: string, isFolder: boolean): boolean {
-    while (filePath.startsWith('./')) filePath = filePath.slice(2);
     if (pattern.startsWith('/')) pattern = pattern.slice(1);
     const directoryOnly = pattern.endsWith('/');
     if (directoryOnly) pattern = pattern.slice(0, -1);
@@ -490,10 +489,9 @@ export class IgnoreMatcher {
     }
 
     // Each row records which path suffixes match the remaining tokens.
-    // A match can end at a slash to include an ignored directory's descendants.
     const path = Array.from(filePath);
     const size = path.length;
-    let reachable = path.map(char => char === '/');
+    let reachable = new Array<boolean>(size).fill(false);
     reachable.push(isFolder || !directoryOnly);
     for (let t = tokens.length - 1; t >= 0; t--) {
       const token = tokens[t];
