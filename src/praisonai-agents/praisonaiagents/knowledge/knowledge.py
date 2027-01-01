@@ -927,28 +927,34 @@ class Knowledge:
         return failed
 
     def _unshared_chunks(self, tracker, filepath, ids):
-        """``ids`` without those another file's record holds too, as a merging store can give."""
-        if not ids or not getattr(self.memory, "merges_entries", False):
+        """``ids`` without those another file's record (including sibling folders) holds too."""
+        if not ids:
             return ids
         shared = tracker._other_memory_ids(filepath)
         return [i for i in ids if i not in shared]
 
-    def _remove_gone_files(self, tracker, folder, ignore_matcher):
+    def _remove_gone_files(self, tracker, folder, ignore_matcher, skip_hashes=None):
         """Delete the chunks of files that were deleted from ``folder`` or are ignored now.
 
         Returns a message for each file whose chunks could not all be deleted.
         """
         errors = []
         for filepath in tracker.files():
+            deleted = False
             try:
                 os.lstat(filepath)
                 gone = ignore_matcher.should_ignore(os.path.relpath(filepath, folder))
             except (FileNotFoundError, NotADirectoryError):
                 gone = True
+                deleted = True
             except OSError:
                 gone = False  # not readable at the moment
             if not gone:
                 continue
+            if deleted and skip_hashes:
+                tracked_hash = tracker.get_file_hash(filepath)
+                if tracked_hash and tracked_hash in skip_hashes:
+                    continue
             stale = self._unshared_chunks(tracker, filepath, tracker.get_memory_ids(filepath))
             kept = self._delete_stale_chunks(stale, filepath)
             if kept:
@@ -1065,12 +1071,9 @@ class Knowledge:
                     
                     files_to_index.append(filepath)
         
-        # Only a run over the whole folder can tell which files are gone.
-        if os.path.isdir(path) and not include_glob and not exclude_glob:
-            result.errors.extend(self._remove_gone_files(tracker, path, ignore_matcher))
-
         # Index files
         total_chunks = 0
+        failed_hashes = set()
         saved = time_module.monotonic()
         for filepath in files_to_index:
             # A run that is killed keeps its record, except for the last second.
@@ -1159,6 +1162,9 @@ class Knowledge:
                 if not delete_first and failed:
                     file_info["stale_ids"] = failed
                 if failed_chunks:
+                    original_hash = file_info.get("hash")
+                    if original_hash:
+                        failed_hashes.add(original_hash)
                     file_info["hash"] = None  # incomplete: index it again next time
                     file_info["partial_ids"] = [i for i in old_ids if i in partial_ids] + [
                         i for i in new_memory_ids if i not in complete_ids]
@@ -1173,13 +1179,25 @@ class Knowledge:
                 tracker.mark_indexed(filepath, {"hash": None, "mtime": None}, memory_ids=kept)
                 result.errors.append(f"{filepath}: {str(e)}")
             except Exception as e:
+                try:
+                    failed_hash = tracker.get_file_info(filepath).get("hash")
+                    if failed_hash:
+                        failed_hashes.add(failed_hash)
+                except OSError as hash_err:
+                    logger.debug("Could not hash failed file %s: %s", filepath, hash_err)
                 lost = ("; its earlier text was already removed (this store merges entries), "
                         "and the next run indexes it again") if removed else ""
                 result.errors.append(f"{filepath}: {str(e)}{lost}")
             except BaseException:  # Ctrl+C
                 tracker.save()
                 raise
-        
+
+        # Only a run over the whole folder can tell which files are gone.
+        # Run after indexing so a renamed file whose re-indexing failed keeps
+        # its old chunks until a subsequent successful run.
+        if os.path.isdir(path) and not include_glob and not exclude_glob:
+            result.errors.extend(self._remove_gone_files(tracker, path, ignore_matcher, skip_hashes=failed_hashes))
+
         # Save tracker state
         tracker.save()
         

@@ -49,7 +49,7 @@ def _same_message(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
 
 
 async def _sync_client_history(entity: Any, history: List[Dict[str, Any]]) -> None:
-    """Apply AG-UI client history after DB/session init and keep auto-save cursor accurate."""
+    """Apply AG-UI client history after DB/session init and persist new turns."""
     if getattr(entity, "_db", None) is not None and hasattr(entity, "_ainit_db_session"):
         await entity._ainit_db_session()
     elif (
@@ -62,8 +62,9 @@ async def _sync_client_history(entity: Any, history: List[Dict[str, Any]]) -> No
     auto_save_lock = getattr(entity, "_auto_save_lock", None)
     lock_ctx = auto_save_lock if auto_save_lock is not None else nullcontext()
     with lock_ctx:
+        restored = list(getattr(entity, "chat_history", ()))
         last_saved = getattr(entity, "_auto_save_last_index", 0)
-        saved_prefix = list(getattr(entity, "chat_history", ()))[:last_saved]
+        saved_prefix = restored[:last_saved]
     matched = 0
     for old_msg, new_msg in zip(saved_prefix, history):
         if not _same_message(old_msg, new_msg):
@@ -74,8 +75,34 @@ async def _sync_client_history(entity: Any, history: List[Dict[str, Any]]) -> No
     with lock_ctx:
         if hasattr(entity, "_auto_save_last_index"):
             entity._auto_save_last_index = matched
-    if getattr(entity, "auto_save", None) and matched < len(history) and hasattr(entity, "_auto_save_session"):
+
+    has_auto_save = bool(getattr(entity, "auto_save", None))
+    if has_auto_save and matched < len(history) and hasattr(entity, "_auto_save_session"):
         await asyncio.to_thread(entity._auto_save_session)
+
+    has_db = getattr(entity, "_db", None) is not None and getattr(entity, "_db_initialized", True)
+    has_session_store = (
+        getattr(entity, "_session_store", None) is not None
+        and getattr(entity, "_session_store_initialized", True)
+    )
+    if has_db or (not has_auto_save and has_session_store):
+        restored_matched = 0
+        for old_msg, new_msg in zip(restored, history):
+            if not _same_message(old_msg, new_msg):
+                break
+            restored_matched += 1
+        if restored_matched == len(restored) and restored_matched < len(history):
+            new_messages = history[restored_matched:]
+            if has_db and hasattr(entity, "_apersist_message"):
+                for msg in new_messages:
+                    await entity._apersist_message(
+                        msg.get("role", "user"),
+                        msg.get("content") or "",
+                        tool_calls=msg.get("tool_calls"),
+                        tool_call_id=msg.get("tool_call_id"),
+                    )
+            elif has_session_store and hasattr(entity, "_persist_messages"):
+                await asyncio.to_thread(entity._persist_messages, new_messages)
 
 class AGUI:
     """

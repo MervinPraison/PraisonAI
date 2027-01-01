@@ -79,3 +79,56 @@ def test_a_loop_inside_a_parallel_loop_keeps_each_turn_once(monkeypatch, tmp_pat
     assert len(asked) == 4 and len({id(m) for m in agent.chat_history}) == len(agent.chat_history)
     # No inner item was sent a turn of the other outer item.
     assert all(len(sent) == 0 for sent in seen)
+
+
+@pytest.mark.parametrize("inner_parallel", [False, True])
+def test_a_loop_inside_a_parallel_branch_keeps_session_agent_turns(monkeypatch, tmp_path, inner_parallel):
+    from praisonaiagents.workflows import parallel
+    from praisonaiagents.task.task import Task
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    seen = []
+    agent = Session(session_id="s-par-loop", memory_config={"provider": "sqlite"}).Agent(
+        name="A", role="r", llm="gpt-4o-mini"
+    )
+    monkeypatch.setattr(Agent, "chat", _scripted(agent, seen))
+
+    branch_0 = loop(Task(agent=agent, action="item-{{item}}"), over="items", parallel=inner_parallel)
+    branch_1 = Task(agent=agent, action="sibling-branch")
+    AgentFlow(
+        steps=[parallel([branch_0, branch_1])],
+        variables={"items": ["one", "two"]},
+    ).start("go")
+
+    asked = _asked(agent)
+    assert len(asked) == 3
+    assert asked[0].startswith("item-one")
+    assert asked[1].startswith("item-two")
+    assert asked[2].startswith("sibling-branch")
+    assert len({id(m) for m in agent.chat_history}) == len(agent.chat_history)
+    # Parallel branches and loop items stay isolated from each other while running.
+    assert seen == [[], [], []]
+
+
+@pytest.mark.parametrize("inner_parallel", [False, True])
+def test_a_loop_inside_a_parallel_branch_for_non_session_agent_keeps_none(monkeypatch, tmp_path, inner_parallel):
+    from praisonaiagents.workflows import parallel
+    from praisonaiagents.task.task import Task
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    seen = []
+    agent = Agent(name="A", role="r", llm="gpt-4o-mini")
+    monkeypatch.setattr(Agent, "chat", _scripted(agent, seen))
+
+    branch_0 = loop(Task(agent=agent, action="item-{{item}}"), over="items", parallel=inner_parallel)
+    branch_1 = Task(agent=agent, action="sibling-branch")
+    AgentFlow(
+        steps=[parallel([branch_0, branch_1])],
+        variables={"items": ["one", "two"]},
+    ).start("go")
+
+    assert agent.chat_history == []
+    assert seen == [[], [], []]
+
