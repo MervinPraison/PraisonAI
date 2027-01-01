@@ -224,15 +224,19 @@ def test_the_release_workflow_raises_the_minimum_in_the_same_way(scripts, tmp_pa
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/pypi-release.yml").read_text())
     step = next(step for job in workflow["jobs"].values() for step in job["steps"]
                 if step.get("name") == "Raise the praisonaiagents minimum of the small packages")
-    script = re.search(r"<<'PY'\n(.*?)\nPY", step["run"], re.S)[1]
+    assert "_release_lib.py raise-core-min" in step["run"]
     trees = []
     for name in ("workflow", "script"):
         trees.append(tmp_path / name)
         _packages(trees[-1])
     env = {**os.environ, "AGENTS_VERSION": "1.10.0",
-           "PYTHONPATH": str(REPO_ROOT / "src/praisonai/scripts"),
            "FLAGS": json.dumps({"skip_agents": "true", "skip_train": "true"})}
-    subprocess.run([sys.executable, "-"], input=script, text=True, cwd=trees[0], env=env, check=True)
+    release_lib = REPO_ROOT / "src/praisonai/scripts/_release_lib.py"
+    subprocess.run(
+        [sys.executable, str(release_lib), "raise-core-min", "--root", str(trees[0])],
+        env=env,
+        check=True,
+    )
     lib.raise_core_minimum("1.10.0", [key for key in SMALL if key != "train"], trees[1])
     contents = [{str(path.relative_to(tree)): path.read_text() for path in tree.rglob("*") if path.is_file()}
                 for tree in trees]
