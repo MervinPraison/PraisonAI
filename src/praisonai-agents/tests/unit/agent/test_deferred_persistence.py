@@ -426,3 +426,146 @@ def test_async_deferred_session_io_offloads_off_event_loop_and_preserves_order(t
         {"role": "tool", "tool_call_id": "call_sync", "content": "ok"}, "started"
     )
     assert events == [("replace", "call_sync", threading.get_ident())]
+
+
+def test_async_deferred_session_io_cancelled_future_preserves_fifo_order(tmp_path):
+    """Cancelling an executor future after _drain started must not spawn a concurrent worker out of order."""
+    import asyncio
+    import threading
+    import time
+    from praisonaiagents.session.store import DefaultSessionStore
+
+    completed = []
+    first_started = threading.Event()
+    allow_first = threading.Event()
+    third_done = threading.Event()
+
+    class BlockingStore(DefaultSessionStore):
+        def _replace_deferred_result(self, session_id, message, note):
+            cid = message["tool_call_id"]
+            if cid == "call_1":
+                first_started.set()
+                allow_first.wait(timeout=2.0)
+            completed.append(cid)
+            if cid == "call_3":
+                third_done.set()
+
+    async def scenario():
+        agent = Agent(name="cancel-fifo-agent", instructions="test", output="silent")
+        agent._session_id = "sess-cancel-fifo"
+        agent._session_store = BlockingStore(session_dir=str(tmp_path))
+        agent._db = None
+        agent.chat_history = [
+            {"role": "tool", "tool_call_id": "call_1", "content": "started"},
+            {"role": "tool", "tool_call_id": "call_2", "content": "started"},
+            {"role": "tool", "tool_call_id": "call_3", "content": "started"},
+        ]
+
+        agent._append_deferred_tool_message(
+            {"role": "tool", "tool_call_id": "call_1", "content": "r1"}, "started"
+        )
+        agent._append_deferred_tool_message(
+            {"role": "tool", "tool_call_id": "call_2", "content": "r2"}, "started"
+        )
+
+        # Wait until _drain is actively executing call_1 on the worker thread.
+        deadline = time.monotonic() + 2.0
+        while not first_started.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert first_started.is_set()
+
+        # Cancel the asyncio wrapper future while _drain is still running, then enqueue call_3.
+        for fut in list(getattr(agent, "_deferred_io_futures", ())):
+            fut.cancel()
+        await asyncio.sleep(0.02)  # let _on_done callback run
+
+        agent._append_deferred_tool_message(
+            {"role": "tool", "tool_call_id": "call_3", "content": "r3"}, "started"
+        )
+        # While call_1 is still blocked, neither call_2 nor call_3 may overtake it.
+        await asyncio.sleep(0.05)
+        assert completed == [], f"Second worker overtook running drain: {completed}"
+
+        allow_first.set()
+        deadline = time.monotonic() + 2.0
+        while not third_done.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert third_done.is_set()
+
+    asyncio.run(scenario())
+    assert completed == ["call_1", "call_2", "call_3"]
+
+
+def test_async_deferred_session_io_recovers_after_base_exception(tmp_path, caplog):
+    """A BaseException inside a background deferred write must not wedge subsequent writes."""
+    import asyncio
+    import threading
+    import time
+    from praisonaiagents.session.store import DefaultSessionStore
+
+    class _SimulatedBaseError(BaseException):
+        pass
+
+    completed = []
+    first_started = threading.Event()
+    allow_first = threading.Event()
+    queued_done = threading.Event()
+    fresh_done = threading.Event()
+
+    class FailingStore(DefaultSessionStore):
+        def _replace_deferred_result(self, session_id, message, note):
+            cid = message["tool_call_id"]
+            if cid == "call_fatal":
+                first_started.set()
+                allow_first.wait(timeout=2.0)
+                raise _SimulatedBaseError("worker interrupted")
+            completed.append(cid)
+            if cid == "call_queued":
+                queued_done.set()
+            elif cid == "call_fresh":
+                fresh_done.set()
+
+    async def scenario():
+        agent = Agent(name="base-exc-agent", instructions="test", output="silent")
+        agent._session_id = "sess-base-exc"
+        agent._session_store = FailingStore(session_dir=str(tmp_path))
+        agent._db = None
+        agent.chat_history = [
+            {"role": "tool", "tool_call_id": "call_fatal", "content": "started"},
+            {"role": "tool", "tool_call_id": "call_queued", "content": "started"},
+            {"role": "tool", "tool_call_id": "call_fresh", "content": "started"},
+        ]
+
+        agent._append_deferred_tool_message(
+            {"role": "tool", "tool_call_id": "call_fatal", "content": "r0"}, "started"
+        )
+        agent._append_deferred_tool_message(
+            {"role": "tool", "tool_call_id": "call_queued", "content": "r1"}, "started"
+        )
+
+        deadline = time.monotonic() + 2.0
+        while not first_started.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert first_started.is_set()
+        allow_first.set()
+
+        # Queued item after BaseException must still be drained automatically.
+        deadline = time.monotonic() + 2.0
+        while not queued_done.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert queued_done.is_set(), "Queued write wedged after BaseException"
+
+        # A brand-new deferred write after the queue emptied must also run cleanly.
+        agent._append_deferred_tool_message(
+            {"role": "tool", "tool_call_id": "call_fresh", "content": "r2"}, "started"
+        )
+        deadline = time.monotonic() + 2.0
+        while not fresh_done.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert fresh_done.is_set(), "Fresh write wedged after BaseException"
+
+    with caplog.at_level(logging.WARNING, logger="praisonaiagents.agent.chat_mixin"):
+        asyncio.run(scenario())
+
+    assert completed == ["call_queued", "call_fresh"]
+    assert any("worker interrupted" in r.message for r in caplog.records)

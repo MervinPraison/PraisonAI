@@ -111,3 +111,21 @@ def test_helper_llm_sharing_console_with_agent_still_shows_its_own_answer(capsys
     assert out.count("a side question") == 1
     assert out.count("from the helper") == 2  # once in helper's own display, once in tool return
     assert out.count("the answer") == 1
+
+
+def test_verbose_planner_model_still_prints_plan_while_chat_suppresses_duplicate(capsys):
+    from types import SimpleNamespace
+
+    planner_llm = ScriptedModel(["Step 1: inspect files"])
+    planner = SimpleNamespace(_get_llm=lambda: planner_llm, llm_model=planner_llm.model)
+    agent = _agent(ScriptedModel(["the final answer"]))
+
+    plan = agent._ask_planner_model(planner, {"prompt": "make a plan"})
+    assert plan == "Step 1: inspect files"
+    plan_out = capsys.readouterr().out
+    assert "make a plan" in plan_out
+    assert "Step 1: inspect files" in plan_out
+
+    assert agent.chat("the question") == "the final answer"
+    chat_out = capsys.readouterr().out
+    assert (chat_out.count("the question"), chat_out.count("the final answer")) == (1, 1)
