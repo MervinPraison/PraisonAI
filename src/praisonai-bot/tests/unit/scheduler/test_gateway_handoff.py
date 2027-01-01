@@ -5,6 +5,7 @@ If it can send but the send fails for a temporary reason, it keeps them for a la
 
 import asyncio
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -270,6 +271,27 @@ def test_no_gateway_reports_the_usual_error(caplog):
     assert "no standalone sender" in result.delivery_error
     assert "no gateway is running" in caplog.text
     assert _rows() == []
+
+
+def test_handoff_ignores_a_legacy_gateway_outside_its_outbox(tmp_path, monkeypatch):
+    legacy = tmp_path / ".praisonai"
+    legacy.mkdir()
+    (legacy / "gateway.state.pid").write_text(f"{os.getpid()}\n127.0.0.1\n8765\n0\n")
+    custom = tmp_path / "custom-praison-home"
+    custom.mkdir()
+    monkeypatch.setenv("PRAISONAI_HOME", str(custom))
+    probes = []
+
+    def gateway_health(*args):
+        probes.append(args)
+        return 200, {
+            "accepts_scheduled_results": True,
+            "channels": {"whatsapp": {"platform": "whatsapp", "running": True}},
+        }
+
+    monkeypatch.setattr(gateway_cli, "_fetch_gateway", gateway_health)
+    assert _handoff._route(_job().delivery) == (None, "no gateway is running")
+    assert probes == []
 
 
 def test_gateway_without_a_scheduler_tick_takes_nothing():

@@ -201,9 +201,13 @@ def test_custom_praisonai_home_discovers_live_legacy_pid_lock_and_ignores_stale(
     assert info["pid"] == os.getppid()
     assert info["is_running"] is True
 
-    # Releasing after stopping cleans up the discovered legacy PID file
+    # A custom gateway can start once the legacy process exits. Preserve its
+    # lock if the legacy stop command has not finished cleaning up yet.
+    lock.lock_file.write_text("new gateway lock")
     lock.release_lock()
     assert not legacy_lock_file.exists()
+    assert lock.lock_file.read_text() == "new gateway lock"
+    lock.lock_file.unlink()
 
     # 2. Stale (dead) PID lock in legacy ~/.praisonai is NOT reported as running
     legacy_lock_file.write_text("999999\n127.0.0.1\n8765\n0\n\n")

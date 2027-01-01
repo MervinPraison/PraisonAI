@@ -90,7 +90,8 @@ def _route(delivery: Any) -> Tuple[Optional[str], Any]:
     """
     from ..gateway.port_utils import resolve_state_dir, state_lock
 
-    lock = state_lock().get_lock_info() if resolve_state_dir().is_dir() else None
+    state_dir = resolve_state_dir()
+    lock = state_lock(state_dir).get_lock_info() if state_dir.is_dir() else None
     if not lock or not lock["is_running"]:
         return None, "no gateway is running"
 

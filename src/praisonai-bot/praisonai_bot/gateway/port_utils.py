@@ -181,6 +181,8 @@ class GatewayPIDLock:
         finally:
             if not acquired:
                 self._release_kernel_lock()
+        if acquired:
+            self._resolved_legacy_lock_file = None
         return acquired
 
     def _kernel_lock_key(self) -> Tuple[int, str]:
@@ -287,16 +289,16 @@ class GatewayPIDLock:
     
     def release_lock(self) -> None:
         """Release the PID lock."""
-        target = self.lock_file
-        if not target.exists() and self._resolved_legacy_lock_file is not None:
-            target = self._resolved_legacy_lock_file
+        legacy_target = self._resolved_legacy_lock_file
+        target = legacy_target or self.lock_file
         self._resolved_legacy_lock_file = None
         try:
             if target.exists():
                 target.unlink()
         except OSError:
             pass
-        self._release_kernel_lock()  # last, so the next owner's file is not removed
+        if legacy_target is None:
+            self._release_kernel_lock()  # last, so the next owner's file is not removed
 
     def _read_lock_file(self, lock_file: Path) -> Optional[dict]:
         """Parse a PID lock file and check whether its recorded process is live."""
