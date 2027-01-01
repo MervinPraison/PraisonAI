@@ -1195,10 +1195,13 @@ class KanbanDispatcher:
                             )
                             failure_snippet = reason[:500]
                         elif stdout_data.strip():
-                            failure_snippet = (
-                                _extract_error_reason(stdout_data)
-                                or _extract_error_reason(stderr_data)
-                            )[:500]
+                            cleaned = _extract_error_reason(stdout_data)
+                            if cleaned:
+                                failure_snippet = (
+                                    stdout_data if cleaned == stdout_data.strip() else cleaned
+                                )[:500]
+                            else:
+                                failure_snippet = _extract_error_reason(stderr_data)[:500]
                         elif stderr_data.strip():
                             failure_snippet = _extract_error_reason(stderr_data)[:500]
                         else:

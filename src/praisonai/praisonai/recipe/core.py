@@ -455,7 +455,10 @@ def _run_impl(
                 )
         
         # Check tool permissions (always run so explicit --policy rules cannot be bypassed)
-        policy_error = _check_tool_policy(recipe_config, options, policy_pack=policy_pack)
+        if policy_pack is not None:
+            policy_error = _check_tool_policy(recipe_config, options, policy_pack=policy_pack)
+        else:
+            policy_error = _check_tool_policy(recipe_config, options)
         if policy_error:
             _replay_failed()
             return RecipeResult(
@@ -501,14 +504,16 @@ def _run_impl(
             merged_config = {**builtin_vars, **recipe_config.defaults, **input, **config}
         
         # Execute recipe (pass trace_emitter for event tracking)
+        exec_kwargs: Dict[str, Any] = {"trace_emitter": trace_emitter}
+        if policy_pack is not None:
+            exec_kwargs["policy_pack"] = policy_pack
         output = _run_with_timeout(
             lambda: _execute_recipe(
                 recipe_config,
                 merged_config,
                 session_id,
                 options,
-                trace_emitter=trace_emitter,
-                policy_pack=policy_pack,
+                **exec_kwargs,
             ),
             timeout_sec,
             recipe_config.name,
