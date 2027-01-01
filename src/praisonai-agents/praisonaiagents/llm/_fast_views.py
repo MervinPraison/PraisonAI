@@ -146,6 +146,19 @@ def parse_completion(data):
 
 def parse_chunk(data):
     """What the SDK yields for one event of a chat completion stream: a view when one fits."""
+    if type(data) is dict and data.get("usage") is None and data.get("moderation") in (None, []):
+        choices = data.get("choices")
+        if type(choices) is list and len(choices) == 1:
+            c0 = choices[0]
+            if type(c0) is dict and c0.get("logprobs") in (None, []):
+                delta = c0.get("delta")
+                if (
+                    type(delta) is dict
+                    and delta.get("tool_calls") is None
+                    and delta.get("function_call") is None
+                    and delta.get("audio") in (None, [])
+                ):
+                    return _make_fast_chunk(data, c0, delta)
     if _viewable(data, "ChatCompletionChunk"):
         return FastView(data, "ChatCompletionChunk")
     from openai.types.chat import ChatCompletionChunk
@@ -388,6 +401,234 @@ class FastView:
 
     def __str__(self):
         return str(self._sdk_object())
+
+
+def _unpickle_fast_chunk(cls, raw, kind, slot_values, kids, lists, request_id):
+    """Reconstruct a slotted chunk view for pickle / ``copy.deepcopy``."""
+    obj = object.__new__(cls)
+    _set = object.__setattr__
+    _set(obj, "_raw", raw)
+    _set(obj, "_kind", kind)
+    _set(obj, "_origin", None)
+    _set(obj, "_kids", kids)
+    _set(obj, "_lists", lists)
+    for k, v in slot_values:
+        _set(obj, k, v)
+    if request_id is not _MISSING:
+        _set(obj, "_request_id", request_id)
+    return obj
+
+
+class _FastChunkNode(FastView):
+    """Slotted fast-path base for standard chat completion stream chunks.
+
+    Hot fields live directly in ``__slots__`` so streaming reads avoid
+    ``__getattr__``, ``_kids``/``_lists`` dict allocations, and ``_origin``
+    tuples while preserving the full :class:`FastView` contract.
+    """
+
+    __slots__ = ()
+    _SLOT_FIELDS = frozenset()
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if self._kids is None:
+            if name.startswith("model_") or name in _DELEGATED:
+                return getattr(self._sdk_object(), name)
+            val = self._raw.get(name, _MISSING)
+            if val is not _MISSING:
+                if type(val) in _SCALAR_TYPES:
+                    return val
+                object.__setattr__(self, "_kids", {})
+                return FastView.__getattr__(self, name)
+            if name in _FIELDS_SET.get(self._kind, _EMPTY_SET):
+                return None
+            if name in _LATER.get(self._kind, _EMPTY_SET):
+                return getattr(self._sdk_object(), name)
+            raise AttributeError(f"{type(self).__name__!s} object has no attribute {name!r}")
+        return FastView.__getattr__(self, name)
+
+    def __setattr__(self, name, value):
+        if name in ("_request_id", "_kids", "_lists"):
+            return object.__setattr__(self, name, value)
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name in self._SLOT_FIELDS:
+            object.__setattr__(self, name, value)
+            if self._lists is not None:
+                self._lists.pop(name, None)
+            self._raw[name] = value
+            if self._kids is not None:
+                self._kids[name] = value
+            return None
+        if self._kids is None:
+            object.__setattr__(self, "_kids", {})
+        return FastView.__setattr__(self, name, value)
+
+    def _flush(self):
+        if self._kids is not None:
+            FastView._flush(self)
+
+
+class _FastDeltaView(_FastChunkNode):
+    __slots__ = ("content", "tool_calls", "refusal")
+    _SLOT_FIELDS = frozenset(("content", "tool_calls", "refusal"))
+
+    def _sdk_class(self):
+        from openai.types.chat import ChatCompletionChunk
+        return _child_class(_child_class(ChatCompletionChunk, "choices"), "delta")
+
+    def __copy__(self):
+        self._flush()
+        new = _new_obj(_FastDeltaView)
+        _set_fv_raw(new, dict(self._raw))
+        _set_fv_kind(new, "Delta")
+        _set_fv_origin(new, None)
+        _set_fv_kids(new, dict(self._kids) if self._kids is not None else None)
+        _set_fv_lists(new, None)
+        _set_fd_content(new, self.content)
+        _set_fd_tool_calls(new, self.tool_calls)
+        _set_fd_refusal(new, self.refusal)
+        if hasattr(self, "_request_id"):
+            new._request_id = self._request_id
+        return new
+
+    def __reduce__(self):
+        self._flush()
+        slots = (("content", self.content), ("tool_calls", self.tool_calls), ("refusal", self.refusal))
+        return _unpickle_fast_chunk, (
+            _FastDeltaView, self._raw, "Delta", slots,
+            self._kids, self._lists, getattr(self, "_request_id", _MISSING),
+        )
+
+
+class _FastChunkChoiceView(_FastChunkNode):
+    __slots__ = ("delta", "finish_reason")
+    _SLOT_FIELDS = frozenset(("delta", "finish_reason"))
+
+    def _flush(self):
+        delta = self.delta
+        if isinstance(delta, FastView):
+            delta._flush()
+        if self._kids is not None:
+            FastView._flush(self)
+
+    def _sdk_class(self):
+        from openai.types.chat import ChatCompletionChunk
+        return _child_class(ChatCompletionChunk, "choices")
+
+    def __copy__(self):
+        self._flush()
+        new = _new_obj(_FastChunkChoiceView)
+        _set_fv_raw(new, dict(self._raw))
+        _set_fv_kind(new, "ChunkChoice")
+        _set_fv_origin(new, None)
+        _set_fv_kids(new, dict(self._kids) if self._kids is not None else None)
+        _set_fv_lists(new, None)
+        _set_fc_delta(new, self.delta)
+        _set_fc_finish_reason(new, self.finish_reason)
+        if hasattr(self, "_request_id"):
+            new._request_id = self._request_id
+        return new
+
+    def __reduce__(self):
+        self._flush()
+        slots = (("delta", self.delta), ("finish_reason", self.finish_reason))
+        return _unpickle_fast_chunk, (
+            _FastChunkChoiceView, self._raw, "ChunkChoice", slots,
+            self._kids, self._lists, getattr(self, "_request_id", _MISSING),
+        )
+
+
+class _FastChunkView(_FastChunkNode):
+    __slots__ = ("choices", "usage")
+    _SLOT_FIELDS = frozenset(("choices", "usage"))
+
+    def _flush(self):
+        items = self.choices
+        if isinstance(items, list):
+            old = self._raw.get("choices")
+            if not isinstance(old, list) or len(old) != len(items) \
+                    or any(a is not (b._raw if isinstance(b, FastView) else b) for a, b in zip(old, items)):
+                self._raw["choices"] = [v._raw if isinstance(v, FastView) else v for v in items]
+            for item in items:
+                if isinstance(item, FastView):
+                    item._flush()
+        usage = self.usage
+        if isinstance(usage, FastView):
+            usage._flush()
+        if self._kids is not None:
+            FastView._flush(self)
+
+    def __copy__(self):
+        self._flush()
+        new = _new_obj(_FastChunkView)
+        _set_fv_raw(new, dict(self._raw))
+        _set_fv_kind(new, "ChatCompletionChunk")
+        _set_fv_origin(new, None)
+        _set_fv_kids(new, dict(self._kids) if self._kids is not None else None)
+        _set_fv_lists(new, None)
+        _set_fk_choices(new, self.choices)
+        _set_fk_usage(new, self.usage)
+        if hasattr(self, "_request_id"):
+            new._request_id = self._request_id
+        return new
+
+    def __reduce__(self):
+        self._flush()
+        slots = (("choices", self.choices), ("usage", self.usage))
+        return _unpickle_fast_chunk, (
+            _FastChunkView, self._raw, "ChatCompletionChunk", slots,
+            self._kids, self._lists, getattr(self, "_request_id", _MISSING),
+        )
+
+
+_new_obj = object.__new__
+_set_fv_raw = FastView._raw.__set__
+_set_fv_kind = FastView._kind.__set__
+_set_fv_origin = FastView._origin.__set__
+_set_fv_kids = FastView._kids.__set__
+_set_fv_lists = FastView._lists.__set__
+_set_fd_content = _FastDeltaView.content.__set__
+_set_fd_tool_calls = _FastDeltaView.tool_calls.__set__
+_set_fd_refusal = _FastDeltaView.refusal.__set__
+_set_fc_delta = _FastChunkChoiceView.delta.__set__
+_set_fc_finish_reason = _FastChunkChoiceView.finish_reason.__set__
+_set_fk_choices = _FastChunkView.choices.__set__
+_set_fk_usage = _FastChunkView.usage.__set__
+
+
+def _make_fast_chunk(raw, choice_raw, delta_raw):
+    """Build a 3-node slotted view for a standard text/finish SSE chunk with zero dict allocations."""
+    delta = _new_obj(_FastDeltaView)
+    _set_fv_raw(delta, delta_raw)
+    _set_fv_kind(delta, "Delta")
+    _set_fv_origin(delta, None)
+    _set_fv_kids(delta, None)
+    _set_fv_lists(delta, None)
+    _set_fd_content(delta, delta_raw.get("content"))
+    _set_fd_tool_calls(delta, None)
+    _set_fd_refusal(delta, delta_raw.get("refusal"))
+
+    choice = _new_obj(_FastChunkChoiceView)
+    _set_fv_raw(choice, choice_raw)
+    _set_fv_kind(choice, "ChunkChoice")
+    _set_fv_origin(choice, None)
+    _set_fv_kids(choice, None)
+    _set_fv_lists(choice, None)
+    _set_fc_delta(choice, delta)
+    _set_fc_finish_reason(choice, choice_raw.get("finish_reason"))
+
+    chunk = _new_obj(_FastChunkView)
+    _set_fv_raw(chunk, raw)
+    _set_fv_kind(chunk, "ChatCompletionChunk")
+    _set_fv_origin(chunk, None)
+    _set_fv_kids(chunk, None)
+    _set_fv_lists(chunk, None)
+    _set_fk_choices(chunk, [choice])
+    _set_fk_usage(chunk, None)
+    return chunk
 
 
 class ResponseView(FastView):

@@ -42,16 +42,21 @@ class _Events:
             elif lines[-1].endswith(b"\r"):  # standalone CR, or first half of a split CRLF
                 self._eat_lf = True
         found = []
+        data = self._data
         for line in lines:
             line = line.rstrip(b"\r\n")
             if not line:
-                if self._data:
-                    found.append(b"\n".join(self._data).decode("utf-8", "replace"))
-                    self._data = []
+                if data:
+                    if len(data) == 1:
+                        found.append(data[0].decode("utf-8", "replace"))
+                    else:
+                        found.append(b"\n".join(data).decode("utf-8", "replace"))
+                    data.clear()
                 continue
-            field, _, value = line.partition(b":")
-            if field == b"data":  # comments, "event:", "id:" and "retry:" carry nothing for chat/responses streams
-                self._data.append(value[1:] if value[:1] == b" " else value)
+            if line.startswith(b"data: "):
+                data.append(line[6:])
+            elif line.startswith(b"data:"):
+                data.append(line[5:])
         return found
 
 
@@ -75,7 +80,7 @@ def _chunk(url, text, parse=parse_chunk):
     if text.startswith("[DONE]"):
         return _DONE
     data = json.loads(text)
-    if isinstance(data, dict) and data.get("error"):
+    if isinstance(data, dict) and "error" in data and data["error"]:
         from ._fast_client import _sdk_tools
         tools = _sdk_tools()
         error = data["error"]
