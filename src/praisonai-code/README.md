@@ -160,9 +160,10 @@ $env:MXC_BIN_DIR = "C:\tools\mxc\bin"   # holds x64\wxc-exec.exe; PATH is not se
 - **Windows version:** Windows 11 build 26100.9278 (24H2), 26200.9278 (25H2),
   26300.9550 (26H2), 28000.2804 (26H1) or later. On older versions, or when
   `wxc-exec.exe` is missing, commands are refused. They never run unprotected.
-- Commands run in `cmd.exe`, so `;`, `` ` ``, `$(` and single quotes are refused: use `&&`
-  and double quotes.
-- With `PRAISONAI_ALLOW_MXC` set, PraisonAI does not start programs from the current folder
+- Commands run in `cmd.exe`, so line breaks, `` ` ``, `$(`, and `;` or single quotes outside
+  double quotes are refused: use `&&` and double quotes. What `cmd.exe` itself prints, such as
+  `echo` and `dir`, loses characters that its code page lacks.
+- With MXC on, PraisonAI does not start programs from the current folder
   by name alone, because a command could have left them there: write `.\tool.exe`.
 - Keep MXC outside the workspace and the temp dir. A workspace is refused when its path
   goes through a link in a writable folder, or when a hidden credential folder sits
