@@ -16,7 +16,7 @@ import { addToolResults, leavingOutPictures, withPictures } from './features/too
 import { ranOutOfTime, resolveTimeLimit, runTurnUntil } from './features/turn-end';
 import { handoffTools, runToolCalls, toolObjects, type ToolAnswer, type ToolHost, type ToolTurn } from './loop/tool-calls';
 import { roundToolChoice } from './features/step-limit';
-import { completeToolRounds, ConversationWindow, followModel, readOwnChat, replayedMessages, restoredMessages } from './features/conversation-window';
+import { completeToolRounds, ConversationWindow, followModel, replayedMessages } from './features/conversation-window';
 import { flatTools, providerPort, servicePort } from './loop/model-port';
 import { runLoop } from './loop/run-loop';
 import type { LoopMessage, ModelPort } from './loop/types';
@@ -1638,6 +1638,7 @@ export class Agent {
     
     try {
       // Restore previous messages from DB
+      const { readOwnChat, restoredMessages } = await import('./features/conversation-window');
       const { rows: history, limited } = await readOwnChat(this.dbAdapter, this.sessionId, this.historyLimit);
       // dbInitialized: setHistory() was called while the rows were being read.
       if (history.length > 0 && !this.dbInitialized) {
