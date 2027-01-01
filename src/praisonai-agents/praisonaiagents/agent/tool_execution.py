@@ -37,6 +37,41 @@ logger = get_logger(__name__)
 
 _PLUGIN_MANAGER_MODULE = "praisonaiagents.plugins.manager"
 _BASE_TOOL_CLS = None
+_AGENT_CLS = None
+_MANGLED_STREAM_EMITTER_KEYS_CACHE: "weakref.WeakKeyDictionary[type, tuple[str, ...]]" = (
+    weakref.WeakKeyDictionary()
+)
+_MANGLED_STREAM_EMITTER_KEYS_LOCK = threading.Lock()
+
+
+def _mangled_stream_emitter_keys(cls: type) -> tuple:
+    """Return cached private-mangled ``__stream_emitter`` attribute names for ``cls``."""
+    with _MANGLED_STREAM_EMITTER_KEYS_LOCK:
+        try:
+            keys = _MANGLED_STREAM_EMITTER_KEYS_CACHE.get(cls)
+        except TypeError:
+            logger.debug("Cannot look up mangled stream emitter keys for %r", cls)
+            keys = None
+    if keys is not None:
+        return keys
+    keys = tuple(
+        dict.fromkeys(
+            f"_{stripped}__stream_emitter" if stripped else "__stream_emitter"
+            for c in cls.__mro__
+            if c is not object
+            and (
+                c.__name__ == "Agent"
+                or not (c.__module__ or "").startswith("praisonaiagents.agent.")
+            )
+            for stripped in (c.__name__.lstrip("_"),)
+        )
+    )
+    with _MANGLED_STREAM_EMITTER_KEYS_LOCK:
+        try:
+            _MANGLED_STREAM_EMITTER_KEYS_CACHE[cls] = keys
+        except TypeError:
+            logger.debug("Cannot cache mangled stream emitter keys for %r", cls)
+    return keys
 
 
 def _get_base_tool_cls():
@@ -1349,17 +1384,28 @@ class ToolExecutionMixin:
 
     def _get_existing_stream_emitter(self):
         """Return an already-initialized stream emitter without creating one."""
+        global _AGENT_CLS
+        cls = type(self)
+        agent_cls = _AGENT_CLS
+        if agent_cls is None:
+            agent_mod = sys.modules.get("praisonaiagents.agent.agent")
+            if agent_mod is not None:
+                agent_cls = getattr(agent_mod, "Agent", None)
+                _AGENT_CLS = agent_cls
+        if cls is agent_cls:
+            inst_dict = self.__dict__
+            emitter = inst_dict.get("_stream_emitter")
+            if emitter is not None:
+                return emitter
+            return inst_dict.get("_Agent__stream_emitter")
+
         emitter = getattr(self, "_stream_emitter", None)
         if emitter is not None:
             return emitter
-
-        # Support name-mangled private attributes across class renames/inheritance.
-        for cls in type(self).mro():
-            mangled = f"_{cls.__name__}__stream_emitter"
-            if hasattr(self, mangled):
-                emitter = getattr(self, mangled, None)
-                if emitter is not None:
-                    return emitter
+        for mangled in _mangled_stream_emitter_keys(cls):
+            emitter = getattr(self, mangled, None)
+            if emitter is not None:
+                return emitter
         return None
 
     def _tool_stream_event(self, event_type, function_name, arguments,
