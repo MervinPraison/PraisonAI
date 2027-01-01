@@ -1759,11 +1759,12 @@ class AgentTeam(SpawnAnnounceProtocol):
 
         with _record_turns():
             async with get_concurrency_registry().throttle(context.executor_agent.name):
-                agent_output = await _execute_with_agent_async(
-                    context.executor_agent, context.task_prompt, context.task,
-                    context.tools, stream=self.stream,
-                    task_description=context.task_description
-                )
+                with self._track_task_history(context.executor_agent):
+                    agent_output = await _execute_with_agent_async(
+                        context.executor_agent, context.task_prompt, context.task,
+                        context.tools, stream=self.stream,
+                        task_description=context.task_description
+                    )
 
             # Process result using DRY helper
             task_result = _process_task_result(self, context, agent_output)
@@ -2168,7 +2169,8 @@ class AgentTeam(SpawnAnnounceProtocol):
             forks, self._task_forks = self._task_forks, {}
             for agent, ids, known in shared:
                 for fork in filter(None, map(forks.get, ids)):
-                    agent._adopt_fork(fork, known)
+                    with self._track_task_history(agent):
+                        agent._adopt_fork(fork, known)
 
     async def _gather_with_isolation(self, coros):
         """Gather async tasks with exception isolation.
@@ -2929,11 +2931,12 @@ class AgentTeam(SpawnAnnounceProtocol):
         from ..agent.chat_mixin import _record_turns
 
         with _record_turns():
-            agent_output = _execute_with_agent_sync(
-                context.executor_agent, context.task_prompt, context.task,
-                context.tools, stream=self.stream,
-                task_description=context.task_description
-            )
+            with self._track_task_history(context.executor_agent):
+                agent_output = _execute_with_agent_sync(
+                    context.executor_agent, context.task_prompt, context.task,
+                    context.tools, stream=self.stream,
+                    task_description=context.task_description
+                )
 
             # Process result using DRY helper
             task_result = _process_task_result(self, context, agent_output)
@@ -3534,12 +3537,32 @@ class AgentTeam(SpawnAnnounceProtocol):
                 else:
                     variables[name] = previous
 
+    @contextlib.contextmanager
     def _agent_histories(self, fresh):
         """Scope of one run: a fresh one starts without the messages of earlier runs."""
         from ..agent.agent import _run_histories
-        return _run_histories(
+        prev = getattr(self, "_active_run_history", None)
+        with _run_histories(
             lambda: [*(self.agents or []), *(task.agent for task in self.tasks.values())],
-            self.__dict__.setdefault("_histories_of_last_run", {}), fresh)
+            self.__dict__.setdefault("_histories_of_last_run", {}),
+            fresh,
+            per_step=True,
+        ) as tracker:
+            self._active_run_history = tracker
+            try:
+                yield tracker
+            finally:
+                self._active_run_history = prev
+
+    @contextlib.contextmanager
+    def _track_task_history(self, agent):
+        """Attribute only messages added during this task execution to the active run."""
+        tracker = getattr(self, "_active_run_history", None)
+        if tracker is None:
+            yield
+            return
+        with tracker.step(agent):
+            yield
 
     def _reset_if_previous_run_finished(self):
         """Make a repeated ``start()``/``astart()`` a fresh run.

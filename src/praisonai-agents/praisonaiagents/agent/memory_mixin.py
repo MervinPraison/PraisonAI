@@ -24,6 +24,21 @@ _active_turn_owned: "contextvars.ContextVar[Optional[list]]" = contextvars.Conte
     "praisonai_active_turn_owned", default=None
 )
 
+# Active managed team/workflow step handle set by _RunHistoryTracker.step().
+# Recorded alongside _active_turn_owned so every message appended by a real
+# Agent.chat()/achat() turn (including "user" prompts and delegated agents) is
+# attributed to the managed step under tracker._lock.
+_ACTIVE_RUN_STEP: "contextvars.ContextVar[Optional[Any]]" = contextvars.ContextVar(
+    "praisonai_active_run_step", default=None
+)
+
+
+def _record_active_run_step_messages(agent: Any, messages: Any) -> None:
+    """Record messages appended to ``agent`` into the active managed run step, if any."""
+    step = _ACTIVE_RUN_STEP.get()
+    if step is not None:
+        step.record(id(agent), messages)
+
 # Registry of the ownership lists of every currently in-flight chat()/achat()
 # turn, keyed by id() of the list. A turn registers its list in
 # _begin_turn_tracking and removes it in _end_turn_tracking. ephemeral() reads
@@ -220,6 +235,7 @@ class MemoryMixin:
             owned = _active_turn_owned.get()
             if owned is not None:
                 owned.append(msg)
+            _record_active_run_step_messages(self, (msg,))
 
     def _add_to_chat_history_if_not_duplicate(self, role, content, prompt=None, *, staging=False) -> Optional[dict]:
         """Thread-safe method to add messages to chat history only if not duplicate.
@@ -257,6 +273,7 @@ class MemoryMixin:
             owned = _active_turn_owned.get()
             if owned is not None:
                 owned.append(msg)
+            _record_active_run_step_messages(self, (msg,))
             return msg
 
     def _remove_unanswered_prompt(self, prompt):

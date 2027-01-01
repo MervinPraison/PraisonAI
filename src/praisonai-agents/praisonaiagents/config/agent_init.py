@@ -1156,18 +1156,16 @@ def resolve_agent_llm_init_params(
     if isinstance(llm, dict) and "model" in llm:
         config = llm.copy()
         # Settings that name no endpoint or sign-in of their own go to the model's provider.
-        from ..llm.model_providers import names_own_route, own_provider_model_name
-        if not (auth or names_own_route(config)):
-            config['model'] = own_provider_model_name(config['model'])
+        from ..llm.model_providers import qualify_model_for_route
+        config['model'] = qualify_model_for_route(config['model'], auth=auth, settings=config)
         if api_key and 'api_key' not in config:
             config['api_key'] = api_key
         if auth and 'auth' not in config:
             config['auth'] = auth
         config = _from_dict(config)
         return config.get('model', default_model()), config
-    from ..llm.model_providers import own_provider_model_name
-    if not auth:  # a subscription sign-in names its provider itself; keep the name as given
-        llm = own_provider_model_name(llm)
+    from ..llm.model_providers import qualify_model_for_route
+    llm = qualify_model_for_route(llm, auth=auth)
     if isinstance(llm, str) and "/" in llm:
         return llm, provider_llm_params(llm, api_key, auth, options)
     return None

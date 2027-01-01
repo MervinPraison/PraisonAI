@@ -269,8 +269,8 @@ def resolve_provider(model_name: str) -> Optional[str]:
     return None
 
 
-# Bare names that OpenAI never serves -> the prefix that selects their own provider.
-_OWN_PROVIDER_PREFIXES = (("claude-", "anthropic/"), ("gemini-", "gemini/"))
+# Providers whose bare hosted family names OpenAI never serves -> LiteLLM prefix.
+_OWN_PROVIDER_PREFIX = {"anthropic": "anthropic/", "google": "gemini/"}
 
 
 def own_provider_model_name(model):
@@ -284,11 +284,16 @@ def own_provider_model_name(model):
     if not isinstance(model, str) or "/" in model or "@" in model:
         return model
     lower = model.lower()
-    for start, prefix in _OWN_PROVIDER_PREFIXES:
-        if lower.startswith(start):
-            from .openai_client import _env_base_url, _is_openai_url
-            return prefix + model if _is_openai_url(_env_base_url()) else model
-    return model
+    # Narrow to bare hosted Claude/Gemini names before consulting resolve_provider
+    # (which also matches Bedrock/proxy forms like ``us.anthropic.claude-...`` and
+    # open-weights ``gemma-...``) and avoid entry-point discovery on default OpenAI names.
+    if not lower.startswith(("claude-", "gemini-")):
+        return model
+    prefix = _OWN_PROVIDER_PREFIX.get(resolve_provider(model))
+    if not prefix:
+        return model
+    from .openai_client import _env_base_url, _is_openai_url
+    return prefix + model if _is_openai_url(_env_base_url()) else model
 
 
 def is_direct_openai_model(model: Optional[str]) -> bool:
@@ -304,6 +309,18 @@ def is_direct_openai_model(model: Optional[str]) -> bool:
 def names_own_route(settings) -> bool:
     """True when LLM settings name an endpoint, sign-in or provider of their own."""
     return any(settings.get(key) for key in ('auth', 'base_url', 'api_base', 'provider', 'custom_llm_provider'))
+
+
+def qualify_model_for_route(model, *, base_url=None, auth=None, settings=None):
+    """Qualify a bare model name with its provider unless an own route is given.
+
+    When ``base_url``, ``auth``, or ``settings`` (via :func:`names_own_route`)
+    names an endpoint, sign-in, or provider of its own, ``model`` is returned
+    as given; otherwise delegates to :func:`own_provider_model_name`.
+    """
+    if base_url or auth or (settings and names_own_route(settings)):
+        return model
+    return own_provider_model_name(model)
 
 
 def _resolve_agent_provider(model_name: str) -> Optional[str]:

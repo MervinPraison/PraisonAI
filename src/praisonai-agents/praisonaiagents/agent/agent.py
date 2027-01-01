@@ -34,7 +34,7 @@ from .message_steering import SteeringMixin
 from .skill_review import SkillReviewMixin
 from .turn_model import TurnModelMixin
 from ..goal.loop import GoalLoopMixin
-from ..llm.model_providers import DEFAULT_MODEL, names_own_route, own_provider_model_name
+from ..llm.model_providers import DEFAULT_MODEL, qualify_model_for_route
 
 # Module-level logger for thread safety errors and debugging
 logger = get_logger(__name__)
@@ -116,8 +116,85 @@ class _AgentAnswerModel:
         return self._agent._extract_llm_response_content(response) or ""
 
 
+from .memory_mixin import _ACTIVE_RUN_STEP, _record_active_run_step_messages
+
+
+class _RunHistoryStep:
+    """Thread-safe per-step handle stored in ``_ACTIVE_RUN_STEP``."""
+
+    __slots__ = ("_tracker", "_seen")
+
+    def __init__(self, tracker: "_RunHistoryTracker") -> None:
+        self._tracker = tracker
+        self._seen: set = set()
+
+    def record(self, key: int, messages: Any) -> None:
+        self._tracker._add(key, messages, seen_keys=self._seen)
+
+    def saw(self, key: int) -> bool:
+        with self._tracker._lock:
+            return key in self._seen
+
+
+class _RunHistoryTracker:
+    """Per-step recorder yielded by ``_run_histories`` when a caller scopes its own tasks."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._recorded: Dict[int, List[Dict[str, Any]]] = {}
+
+    def _add(
+        self,
+        key: int,
+        messages: Any,
+        *,
+        seen_keys: Optional[set] = None,
+    ) -> None:
+        if not messages:
+            return
+        with self._lock:
+            if seen_keys is not None:
+                seen_keys.add(key)
+            bucket = self._recorded.setdefault(key, [])
+            seen = {id(m) for m in bucket}
+            for m in messages:
+                mid = id(m)
+                if mid not in seen:
+                    seen.add(mid)
+                    bucket.append(m)
+
+    def messages_for(self, key: int) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._recorded.get(key, ()))
+
+    @contextlib.contextmanager
+    def step(self, agent: Any):
+        """Attribute only messages added during this managed task call to the run."""
+        is_agent = isinstance(agent, Agent) and isinstance(agent.chat_history, list)
+        if is_agent:
+            with agent._history_lock.lock():
+                known = list(agent.chat_history)
+        else:
+            known = []
+        step_handle = _RunHistoryStep(self)
+        token = _ACTIVE_RUN_STEP.set(step_handle)
+        try:
+            yield
+        finally:
+            _ACTIVE_RUN_STEP.reset(token)
+            if is_agent and not step_handle.saw(id(agent)):
+                with agent._history_lock.lock():
+                    history = list(agent.chat_history)
+                known_ids = {id(m) for m in known}
+                start = max((i + 1 for i, m in enumerate(history) if id(m) in known_ids), default=0)
+                if known and not start:
+                    start = len(history)
+                diff = [m for m in history[start:] if id(m) not in known_ids]
+                self._add(id(agent), diff)
+
+
 @contextlib.contextmanager
-def _run_histories(find_agents, runs, fresh=True):
+def _run_histories(find_agents, runs, fresh=True, *, per_step=False):
     """Start a run of a team or workflow without the messages of its earlier runs.
 
     ``runs`` belongs to the team or workflow. It holds, for each agent, the messages
@@ -125,6 +202,10 @@ def _run_histories(find_agents, runs, fresh=True):
     removed then: a message that anything else put in the history stays.
     With ``fresh=False`` (a resumed run) the agents still see them. An agent with a
     session, a database or a memory keeps its history.
+
+    When ``per_step=True``, yields a :class:`_RunHistoryTracker` and attributes
+    only messages recorded inside ``tracker.step(agent)`` to the run, so direct
+    ``agent.chat()`` calls interleaved between tasks are never swept in.
     """
     lasting = ("_session_id", "_owner_session_id", "_db", "auto_save", "_memory_instance")
 
@@ -147,13 +228,32 @@ def _run_histories(find_agents, runs, fresh=True):
                 state.value = history = [message for message in history if id(message) not in own]
                 added = []
             before[key] = (added, list(history))  # the list keeps these ids in use
+    tracker = _RunHistoryTracker() if per_step else None
     try:
-        yield
+        yield tracker
     finally:
         # Look again: the run may have created the agent of a task.
         for key, agent in agents().items():
             # A history of an inner scope ends with that scope.
             if agent._history_lock is not agent._history_state_for(None):
+                continue
+            if tracker is not None:
+                added = before[key][0] if key in before else []
+                recorded = tracker.messages_for(key)
+                if not added and not recorded:
+                    if key in before:
+                        runs[key] = (agent, [])
+                    continue
+                with agent._history_lock.lock():
+                    live_ids = {id(m) for m in agent.chat_history}
+                combined = []
+                seen = set()
+                for m in (*added, *recorded):
+                    mid = id(m)
+                    if mid in live_ids and mid not in seen:
+                        seen.add(mid)
+                        combined.append(m)
+                runs[key] = (agent, combined)
                 continue
             if key in before:
                 added, known = before[key]
@@ -161,7 +261,9 @@ def _run_histories(find_agents, runs, fresh=True):
                 added, known = [], []
             else:  # given to a task during the run: what it already had stays
                 continue
-            history, known_ids = agent.chat_history, {id(message) for message in known}
+            with agent._history_lock.lock():
+                history = list(agent.chat_history)
+            known_ids = {id(message) for message in known}
             # What compaction wrote in place of older messages stands before the last
             # of them that is still there. Only what follows that one is the run's own.
             start = max((i + 1 for i, m in enumerate(history) if id(m) in known_ids), default=0)
@@ -1900,8 +2002,9 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
         else:
             # OPENAI_MODEL_NAME and PRAISONAI_MODEL may hold a bare Claude or Gemini name.
             # With an endpoint given here, the name goes to that server as it is.
-            model_name = llm or (Agent._get_default_model() if base_url or auth
-                                 else own_provider_model_name(Agent._get_default_model()))
+            model_name = llm or qualify_model_for_route(
+                Agent._get_default_model(), base_url=base_url, auth=auth
+            )
             # Pointing at a non-OpenAI endpoint without naming a model leaves the
             # OpenAI default in place, so the endpoint is asked for a model it
             # has never heard of -- Ollama answers 404 "model 'gpt-4o-mini' not
@@ -1969,9 +2072,12 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
         # Store fallback models for resilience (defensive copy to avoid external mutations)
         self.fallback_models = list(fallback_models) if fallback_models else []
         # An endpoint or sign-in of the agent's own serves bare names as they are.
-        own_route = getattr(self, "_llm_init_params", None) or {}
-        if not (base_url or auth or names_own_route(own_route)):
-            self.fallback_models = [own_provider_model_name(m) for m in self.fallback_models]
+        if self.fallback_models:
+            own_route = getattr(self, "_llm_init_params", None)
+            self.fallback_models = [
+                qualify_model_for_route(m, base_url=base_url, auth=auth, settings=own_route)
+                for m in self.fallback_models
+            ]
         
         # tools= / toolsets= -> the tool list (names resolved, toolsets merged).
         self.tools = resolve_agent_tools(
@@ -1981,34 +2087,8 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
         self._explicit_empty_tools = isinstance(tools, (list, tuple)) and not self.tools
 
         # Inject default tools for autonomy mode (after self.tools is initialized)
-        # ONLY inject if caller didn't provide tools - avoid duplicates with CLI/wrapper tools
-        if self.autonomy_enabled and hasattr(self, '_autonomy_config_obj'):
-            config = self._autonomy_config_obj
-            if config.default_tools is not None:
-                # User provided custom default tools via AutonomyConfig
-                self.tools.extend(config.default_tools)
-            elif not self.tools and not self._explicit_empty_tools:
-                # Only inject AUTONOMY_PROFILE if no tools were provided by caller
-                # This prevents duplicates when CLI/wrapper already provides tools
-                try:
-                    from ..tools.profiles import AUTONOMY_PROFILE
-                    from .. import tools as tools_module
-                    resolved_tools = []
-                    for tool_name in AUTONOMY_PROFILE.tools:
-                        try:
-                            tool = getattr(tools_module, tool_name)
-                            if tool is not None:
-                                resolved_tools.append(tool)
-                        except AttributeError:
-                            pass  # Tool not available, skip
-                    self.tools.extend(resolved_tools)
-                except ImportError:
-                    # Fallback to ast-grep tools if profiles not available
-                    try:
-                        from ..tools.ast_grep_tool import get_ast_grep_tools
-                        self.tools.extend(get_ast_grep_tools())
-                    except ImportError:
-                        pass  # No default tools available
+        if self.autonomy_enabled:
+            self._apply_autonomy_default_tools()
 
         # Merge tools contributed by enabled PluginType.TOOL plugins so a plugin's
         # get_tools() output is actually callable by this agent. Existing tools win
@@ -3103,6 +3183,7 @@ Your Role: {self.role}
             owned = _active_turn_owned.get()
             if owned is not None:
                 owned.extend(messages)
+            _record_active_run_step_messages(self, messages)
     
     def _replace_chat_history(
         self, new_history: List[Dict[str, Any]], *, previous_history=None, require_current_prefix=False
@@ -3992,7 +4073,7 @@ Your Role: {self.role}
                 self._file_snapshot._enable_history()
             except Exception as e:
                 logger.debug(f"FileSnapshot init failed (git may not be available): {e}")
-        
+
         # Wire ObservabilityHooks when observe=True (G-UNUSED-2 fix)
         if config.observe:
             from ..escalation.observability import ObservabilityHooks
@@ -4002,6 +4083,47 @@ Your Role: {self.role}
         
         # Wire level → approval bridge (G3 fix)
         self._bridge_autonomy_level(config.level)
+
+        # Apply default tools when autonomy is enabled post-construction
+        # (e.g. AgentTeam propagation or _create_agent_from_config).
+        if hasattr(self, "tools"):
+            self._apply_autonomy_default_tools()
+
+    def _apply_autonomy_default_tools(self) -> None:
+        """Inject autonomy default_tools / AUTONOMY_PROFILE into ``self.tools`` (idempotent)."""
+        if not self.autonomy_enabled or not hasattr(self, "_autonomy_config_obj"):
+            return
+        if not isinstance(getattr(self, "tools", None), list):
+            return
+        config = self._autonomy_config_obj
+        if config.default_tools is not None:
+            existing = {id(tool) for tool in self.tools}
+            for tool in config.default_tools:
+                if id(tool) not in existing:
+                    self.tools.append(tool)
+                    existing.add(id(tool))
+        elif not self.tools and not getattr(self, "_explicit_empty_tools", False):
+            # Only inject AUTONOMY_PROFILE if no tools were provided by caller
+            # This prevents duplicates when CLI/wrapper already provides tools
+            try:
+                from ..tools.profiles import AUTONOMY_PROFILE
+                from .. import tools as tools_module
+                resolved_tools = []
+                for tool_name in AUTONOMY_PROFILE.tools:
+                    try:
+                        tool = getattr(tools_module, tool_name)
+                        if tool is not None:
+                            resolved_tools.append(tool)
+                    except AttributeError:
+                        pass  # Tool not available, skip
+                self.tools.extend(resolved_tools)
+            except ImportError:
+                # Fallback to ast-grep tools if profiles not available
+                try:
+                    from ..tools.ast_grep_tool import get_ast_grep_tools
+                    self.tools.extend(get_ast_grep_tools())
+                except ImportError:
+                    pass  # No default tools available
     
     # ================================================================
     # Filesystem tracking convenience methods (powered by FileSnapshot)

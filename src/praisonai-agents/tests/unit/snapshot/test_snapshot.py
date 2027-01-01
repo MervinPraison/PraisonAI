@@ -636,3 +636,22 @@ def test_a_snapshot_of_a_project_without_files_can_be_restored(tmp_path):
     snapshots.track(message="after")
     assert snapshots.restore(empty.commit_hash)
     assert list(project.iterdir()) == []
+
+
+def test_a_snapshot_of_a_project_with_only_ignored_files_can_be_restored(tmp_path):
+    project = tmp_path / "project"
+    dep = project / "node_modules" / "dep.js"
+    dep.parent.mkdir(parents=True)
+    dep.write_text("module.exports = 1;\n")
+
+    snapshots = FileSnapshot(str(project), snapshot_dir=str(tmp_path / "shadow"))
+    baseline = snapshots.track(message="only ignored")
+
+    tracked = project / "made.txt"
+    tracked.write_text("added later\n")
+    snapshots.track(message="added tracked")
+
+    assert snapshots.restore(baseline.commit_hash) is True
+    assert not tracked.exists()
+    assert dep.exists()
+    assert dep.read_text() == "module.exports = 1;\n"
