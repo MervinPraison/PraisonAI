@@ -117,7 +117,7 @@ class DoomLoopDetector:
         self._loop_events: List[DoomLoopEvent] = []
         self._recovery_attempts: int = 0
         self._start_time: Optional[float] = None
-        self._progress_markers: List[Tuple[str, float]] = []
+        self._progress_markers: List[Tuple[str, int]] = []
         self._current_backoff: float = self.config.initial_backoff
         self._content_chunk_counts: Dict[str, int] = {}  # hash -> count
     
@@ -193,7 +193,7 @@ class DoomLoopDetector:
         Call this when the agent makes real progress (e.g., file modified,
         test passed, user goal partially achieved).
         """
-        self._progress_markers.append((marker, time.time()))
+        self._progress_markers.append((marker, len(self._actions)))
     
     def is_doom_loop(self) -> bool:
         """
@@ -360,11 +360,13 @@ class DoomLoopDetector:
         recent = self._actions[-self.config.max_similar_actions:]
         action_types = [a.action_type for a in recent]
         
-        # Check if same action type repeated
-        if len(set(action_types)) == 1:
-            return True
-        
-        return False
+        if len(set(action_types)) != 1:
+            return False
+        # Every autonomous turn is called "chat", even when it completed
+        # different work. Only count it as similar if the outcome repeats.
+        if action_types[0] == "chat":
+            return len({action.result_hash for action in recent}) == 1
+        return True
     
     def _check_consecutive_failures(self) -> bool:
         """Check for consecutive failures."""
@@ -379,23 +381,13 @@ class DoomLoopDetector:
         if len(self._actions) < self.config.max_no_progress_steps:
             return False
         
-        # Only count progress markers within the current no-progress window.
-        # Without this recency filter a single early success would suppress
-        # NO_PROGRESS detection for the rest of the session.
-        # Use the boundary *before* the window (the completion timestamp of the
-        # action immediately preceding it, or 0 if the window is the whole
-        # history) so a marker recorded *during* the window's first action —
-        # whose own record_action timestamp is set at completion, i.e. after the
-        # marker — is still counted rather than filtered out.
-        n = self.config.max_no_progress_steps
-        boundary = self._actions[-n - 1].timestamp if len(self._actions) > n else 0.0
-        recent_markers = [
-            m for (m, ts) in self._progress_markers
-            if ts >= boundary
-        ]
-        if recent_markers:
+        # A marker during the first action in the window counts. A marker
+        # before the preceding action finished does not, even if the clock
+        # returned the same timestamp for both. Actions are append-only.
+        window_start = len(self._actions) - self.config.max_no_progress_steps
+        if self._progress_markers and self._progress_markers[-1][1] >= window_start:
             return False
-        
+
         # Check if recent actions produced different results
         recent = self._actions[-self.config.max_no_progress_steps:]
         result_hashes = [a.result_hash for a in recent if a.result_hash]

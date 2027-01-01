@@ -124,3 +124,60 @@ def test_async_cancel_during_snapshot_propagates_and_keeps_partial_result(stub):
     result = holder["agent"]._last_autonomy_result
     assert result.completion_reason == "cancelled"
     assert result.iterations == 0
+
+
+@pytest.mark.parametrize("finish, shared_header", [(5, False), (5, True), (16, False)])
+def test_progressing_chat_reaches_its_promise(monkeypatch, tmp_path, finish, shared_header):
+    from praisonaiagents.model_harness import ScriptedModel
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    replies = [f"Migrated file {i}." for i in range(1, 21)]
+    if shared_header:
+        # The changed part of a structured report can follow a shared header.
+        header = " ".join(f"column{i}" for i in range(80))
+        replies = [f"{header}\n{reply}" for reply in replies]
+    replies[finish - 1] += " <promise>SHIPPED</promise>"
+    model = ScriptedModel(replies)
+    agent = Agent(
+        name="worker", instructions="Migrate files", model=model, output="silent",
+        autonomy={"level": "full_auto", "mode": "iterative", "max_iterations": 20},
+    )
+    result = agent.run_autonomous("Migrate one at a time", completion_promise="SHIPPED")
+    assert result.completion_reason == "promise"
+    assert result.success and result.iterations == finish
+    assert model.request_count == finish
+    assert len(result.actions) == finish
+
+
+def test_autonomous_tracker_leaves_elapsed_time_to_the_run(monkeypatch):
+    from types import SimpleNamespace
+
+    from praisonaiagents.agent.autonomy import DoomLoopTracker
+    from praisonaiagents.escalation import doom_loop
+
+    now = 100.0
+    monkeypatch.setattr(doom_loop, "time", SimpleNamespace(time=lambda: now))
+    tracker = DoomLoopTracker()
+    standalone = doom_loop.DoomLoopDetector()
+    standalone.start_session()
+    for index in range(2):
+        now += 160.0
+        args = ("chat", {"response_hash": index}, f"File {index}", True)
+        tracker.record(*args)
+        standalone.record_action(*args)
+    assert standalone.is_doom_loop()
+    assert not tracker.is_doom_loop()
+
+
+def test_repeated_chat_or_failed_actions_still_trigger_recovery():
+    from praisonaiagents.agent.autonomy import DoomLoopTracker
+
+    tracker = DoomLoopTracker()
+    for _ in range(3):
+        tracker.record("chat", {"response_hash": 1}, "stuck", True)
+    assert tracker.is_doom_loop()
+    tracker.reset()
+    for index in range(3):
+        tracker.record("chat", {"response_hash": index}, f"failed {index}", False)
+    assert tracker.is_doom_loop()

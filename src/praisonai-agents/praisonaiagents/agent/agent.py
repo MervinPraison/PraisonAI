@@ -4584,15 +4584,15 @@ Your Role: {self.role}
                 # The result-aware tool-loop detector (name+args+result-hash,
                 # ping-pong) now owns per-tool-call loop detection in the
                 # tool-execution path; DoomLoopDetector is kept for the
-                # content-loop/"chanting" and time checks it does uniquely.
+                # repeated responses and content-loop/"chanting" checks.
                 # Derive a REAL success signal instead of the old hard-coded True
                 # (which made the failure-streak detector impossible to fire).
                 iteration_success = not self._response_indicates_failure(response_str)
+                # A shared report header can fill both preview windows.
+                # Compare the complete turn without retaining its text in the detector.
+                response_hash = hash(response_str)
                 self._record_action(
-                    "chat",
-                    {"response_hash": hash(response_str[:500])},
-                    response_str[:200],
-                    iteration_success,
+                    "chat", {"response_hash": response_hash}, str(response_hash), iteration_success,
                 )
                 
                 # Check doom loop AFTER recording action so detector sees

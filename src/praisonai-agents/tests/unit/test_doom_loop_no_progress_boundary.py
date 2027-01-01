@@ -59,3 +59,21 @@ def test_recent_marker_within_window_suppresses():
     det.record_action("poll", {"i": 2}, "stuck", True)
 
     assert det._check_no_progress() is False
+
+
+def test_same_clock_tick_distinguishes_progress_before_and_inside_window(monkeypatch):
+    from types import SimpleNamespace
+
+    from praisonaiagents.escalation import doom_loop
+
+    monkeypatch.setattr(doom_loop, "time", SimpleNamespace(time=lambda: 100.0))
+    for during_window in (False, True):
+        detector = _make_detector(steps=3)
+        if not during_window:
+            detector.mark_progress("before setup")
+        detector.record_action("setup", {}, "start", True)
+        if during_window:
+            detector.mark_progress("first poll")
+        for index in range(3):
+            detector.record_action("poll", {"i": index}, "waiting", True)
+        assert detector._check_no_progress() is (not during_window)

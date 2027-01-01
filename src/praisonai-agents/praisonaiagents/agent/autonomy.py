@@ -450,6 +450,9 @@ class DoomLoopTracker:
             max_identical_actions=threshold,
             max_consecutive_failures=threshold,
             max_similar_actions=threshold + 2,
+            # run_autonomous enforces timeout_seconds. Elapsed time alone
+            # must not spend its loop recovery attempts.
+            max_total_time=float("inf"),
         ))
         self._delegate.start_session()
         self._recovery_attempts: int = 0
