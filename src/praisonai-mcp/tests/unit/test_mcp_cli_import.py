@@ -316,3 +316,27 @@ def test_mcp_import_file_tool_timeout_sec_and_preserves_existing_ms_timeout(tmp_
     saved2 = {call.args[0]: call.args[1] for call in loader2.set.call_args_list}
     assert saved2["mcp.servers.standard_ms"]["timeout"] == 30000
     assert saved2["mcp.servers.small_ms"]["timeout"] == 500
+
+
+@pytest.mark.parametrize(
+    "toml_value",
+    ["nan", "inf", "-inf", "1e308", '"nan"', '"inf"', '"-inf"', '"1e308"'],
+)
+def test_mcp_import_rejects_non_finite_tool_timeout_sec(tmp_path, monkeypatch, toml_value):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex_file = tmp_path / "bad-timeout.toml"
+    codex_file.write_text(
+        '[mcp_servers.good]\n'
+        'url = "https://good.example.com/mcp"\n'
+        'tool_timeout_sec = 10\n'
+        '\n'
+        '[mcp_servers.broken]\n'
+        'url = "https://broken.example.com/mcp"\n'
+        f'tool_timeout_sec = {toml_value}\n',
+        encoding="utf-8",
+    )
+
+    res, loader, output = _invoke_cli(["import", "--file", str(codex_file)])
+    assert res.exit_code == 1
+    loader.set.assert_not_called()
+    assert any(k == "error" and "broken" in str(m) for k, m in output.messages)

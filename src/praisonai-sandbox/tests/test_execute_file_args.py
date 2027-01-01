@@ -124,3 +124,41 @@ def test_backends_share_is_shell_script_helper():
         assert '.endswith((".sh", ".bash"))' not in text, f"{name} duplicates shell extension check"
         assert ".endswith(('.sh', '.bash'))" not in text, f"{name} duplicates shell extension check"
         assert "is_shell_script" in text, f"{name} does not use shared is_shell_script helper"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["RUN.SH", "SCRIPT.BASH"])
+async def test_uppercase_shell_file_executes_in_bash(tmp_path, name):
+    path = _write(tmp_path, name, 'for a in "$@"; do echo "[$a]"; done')
+    result = await _run(path, ARGS, allow_subprocess=True)
+    assert result.status == SandboxStatus.COMPLETED, result.error
+    assert result.stdout.splitlines() == [f"[{a}]" for a in ARGS]
+
+    denied = await _run(path, ARGS, allow_subprocess=False)
+    assert denied.status == SandboxStatus.FAILED
+    assert "Subprocess execution is disabled" in denied.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["script.sh.bak", "script.bash.py"])
+async def test_non_shell_suffix_executes_as_python_not_bash(tmp_path, name):
+    path = _write(tmp_path, name, "import sys; print(sys.argv[1:])")
+    result = await _run(path, ARGS, allow_subprocess=False)
+    assert result.status == SandboxStatus.COMPLETED, result.error
+    assert result.stdout.strip() == repr(ARGS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name, interpreter", [("RUN.SH", "bash"), ("script.sh.bak", "python")])
+async def test_docker_handles_uppercase_shell_and_non_shell_paths(tmp_path, name, interpreter):
+    sandbox = DockerSandbox()
+    sandbox._is_running = True
+    sandbox._temp_dir = str(tmp_path)
+    process = Mock(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+    with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=process)) as start:
+        await sandbox.execute_file(_write(tmp_path, name, "code"), args=ARGS)
+
+    argv = list(start.call_args.args)
+    assert argv[-6] == interpreter
+    assert argv[-4:] == ARGS
