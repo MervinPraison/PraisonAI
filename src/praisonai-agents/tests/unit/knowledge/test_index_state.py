@@ -520,4 +520,214 @@ def test_renaming_a_file_on_a_merging_store_keeps_merged_entry(tmp_path, monkeyp
     assert mem.rows == {}
 
 
+def test_index_source_merging_store_edited_rename_preserves_updated_entry(tmp_path, monkeypatch):
+    """index_source must keep an entry updated via UPDATE/NONE on an edited rename (H2 != H1)."""
+    from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
+    from praisonaiagents.knowledge.indexing import index_source, stored_entries
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Refunds take 14 days.\n")
+
+    class UpdatingMem0:
+        def __init__(self):
+            self.rows = {}
+            self.meta = {}
+            self.next_id = 0
+
+        def add(self, messages, metadata=None, **kwargs):
+            text = messages[0]["content"]
+            # Simulate Mem0 updating an existing entry in-place on edited rename (different hash).
+            if self.rows and "Refunds" in text:
+                existing_id = next(iter(self.rows))
+                self.rows[existing_id] = text
+                return {"results": [{"id": existing_id, "event": "UPDATE"}]}
+            self.next_id += 1
+            entry_id = f"m-{self.next_id}"
+            self.rows[entry_id] = text
+            self.meta[entry_id] = dict(metadata or {})
+            return {"results": [{"id": entry_id, "event": "ADD"}]}
+
+        def delete(self, item_id):
+            self.rows.pop(item_id, None)
+            self.meta.pop(item_id, None)
+
+        def get_all(self, **kwargs):
+            return {
+                "results": [
+                    {"id": k, "memory": v, "metadata": dict(self.meta.get(k, {}))}
+                    for k, v in self.rows.items()
+                ]
+            }
+
+    knowledge = open_store(tmp_path / "mem0_src.db")
+    adapter = Mem0Adapter()
+    adapter._memory = mem = UpdatingMem0()
+    knowledge.__dict__["memory"] = adapter
+
+    scope = {"user_id": "alice"}
+    index_source(knowledge, str(folder), scope, stored_entries(knowledge, scope))
+    assert list(mem.rows.values()) == ["Refunds take 14 days."]
+    orig_id = next(iter(mem.rows))
+
+    # Rename AND edit so source_hash changes (H2 != H1); Mem0 updates orig_id in place.
+    (folder / "a.txt").unlink()
+    (folder / "b.txt").write_text("Refunds take 30 days.\n")
+
+    index_source(knowledge, str(folder), scope, stored_entries(knowledge, scope))
+    # The just-updated entry MUST survive gone-file cleanup.
+    assert mem.rows == {orig_id: "Refunds take 30 days."}
+
+
+def test_index_source_partition_state_merging_store_rename_transfers_ids(tmp_path, monkeypatch):
+    """On an unlistable merging store (_PartitionState), unedited and edited renames transfer IDs cleanly."""
+    from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
+    from praisonaiagents.knowledge.indexing import _PartitionState, index_source
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Refunds take 14 days.\n")
+
+    class UnlistableMergingMem0:
+        def __init__(self):
+            self.rows = {}
+            self.next_id = 0
+            self.add_calls = 0
+
+        def add(self, messages, metadata=None, **kwargs):
+            self.add_calls += 1
+            text = messages[0]["content"]
+            for existing_id, existing_text in self.rows.items():
+                if existing_text == text:
+                    return {"results": [{"id": existing_id, "event": "NONE"}]}
+                if "Refunds" in existing_text and "Refunds" in text:
+                    self.rows[existing_id] = text
+                    return {"results": [{"id": existing_id, "event": "UPDATE"}]}
+            self.next_id += 1
+            entry_id = f"m-{self.next_id}"
+            self.rows[entry_id] = text
+            return {"results": [{"id": entry_id, "event": "ADD"}]}
+
+        def delete(self, item_id):
+            self.rows.pop(item_id, None)
+
+        def get_all(self, **kwargs):
+            raise NotImplementedError("cannot list")
+
+    knowledge = open_store(tmp_path / "unlistable_mem0.db")
+    adapter = Mem0Adapter()
+    adapter._memory = mem = UnlistableMergingMem0()
+    knowledge.__dict__["memory"] = adapter
+
+    partition = {"agent_id": "named-part"}
+    index_source(knowledge, str(folder), partition, _PartitionState.load(knowledge, partition))
+    assert list(mem.rows.values()) == ["Refunds take 14 days."]
+    orig_id = next(iter(mem.rows))
+
+    # 1. Unedited rename: transfers ID onto b.txt and drops a.txt from _PartitionState.
+    (folder / "a.txt").rename(folder / "b.txt")
+    index_source(knowledge, str(folder), partition, _PartitionState.load(knowledge, partition))
+    assert mem.rows == {orig_id: "Refunds take 14 days."}
+
+    reloaded = _PartitionState.load(knowledge, partition)
+    b_key = str((folder / "b.txt").resolve())
+    assert list(reloaded) == [b_key]
+    assert [e.id for e in reloaded[b_key]] == [orig_id]
+
+    # Subsequent run skips b.txt completely (no infinite re-indexing loop).
+    calls_before = mem.add_calls
+    index_source(knowledge, str(folder), partition, reloaded)
+    assert mem.add_calls == calls_before
+
+    # 2. Edited rename: Mem0 returns UPDATE -> keeps entry and transfers ownership to c.txt.
+    (folder / "b.txt").unlink()
+    (folder / "c.txt").write_text("Refunds take 30 days.\n")
+    index_source(knowledge, str(folder), partition, _PartitionState.load(knowledge, partition))
+    assert mem.rows == {orig_id: "Refunds take 30 days."}
+
+    reloaded2 = _PartitionState.load(knowledge, partition)
+    c_key = str((folder / "c.txt").resolve())
+    assert list(reloaded2) == [c_key]
+    assert [e.id for e in reloaded2[c_key]] == [orig_id]
+
+    # 3. Deleting c.txt cleans up the transferred entry.
+    (folder / "c.txt").unlink()
+    index_source(knowledge, str(folder), partition, reloaded2)
+    assert mem.rows == {}
+
+
+def test_knowledge_index_merging_store_excludes_delete_event_and_handles_newly_ignored_copy(tmp_path, monkeypatch):
+    """Knowledge.index must not retain Mem0 DELETE IDs and must transfer ownership from newly-ignored files."""
+    from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.md").write_text("Refunds take 14 days.\n")
+
+    class DeleteAndIgnoreMem0:
+        def __init__(self):
+            self.rows = {}
+            self.next_id = 0
+            self.delete_on_text = None
+
+        def add(self, messages, **kwargs):
+            text = messages[0]["content"]
+            if self.delete_on_text and text == self.delete_on_text:
+                old_id = next(iter(self.rows))
+                self.rows.pop(old_id, None)
+                self.next_id += 1
+                new_id = f"m-{self.next_id}"
+                self.rows[new_id] = text
+                return {
+                    "results": [
+                        {"id": old_id, "event": "DELETE"},
+                        {"id": new_id, "event": "ADD"},
+                    ]
+                }
+            for existing_id, existing_text in self.rows.items():
+                if existing_text == text:
+                    return {"results": [{"id": existing_id, "event": "NONE"}]}
+            self.next_id += 1
+            entry_id = f"m-{self.next_id}"
+            self.rows[entry_id] = text
+            return {"results": [{"id": entry_id, "event": "ADD"}]}
+
+        def delete(self, item_id):
+            self.rows.pop(item_id, None)
+
+        def get_all(self, **kwargs):
+            return {"results": [{"id": k, "memory": v, "metadata": {}} for k, v in self.rows.items()]}
+
+    knowledge = open_store(tmp_path / "mem0_del_ign.db")
+    adapter = Mem0Adapter()
+    adapter._memory = mem = DeleteAndIgnoreMem0()
+    knowledge.__dict__["memory"] = adapter
+
+    assert knowledge.index(str(folder), user_id="alice").success
+    orig_id = next(iter(mem.rows))
+
+    # 1. Newly-ignored file copied to a new non-ignored path transfers ownership cleanly.
+    (folder / "b.md").write_text("Refunds take 14 days.\n")
+    (folder / ".praisonignore").write_text("a.md\n.praisonignore\n")
+    assert knowledge.index(str(folder), user_id="alice").success
+    assert mem.rows == {orig_id: "Refunds take 14 days."}
+    records = json.loads(states(folder)[0].read_text())
+    assert list(records) == ["b.md"]
+    assert records["b.md"]["memory_ids"] == [orig_id]
+
+    # 2. Mem0 DELETE event is NOT retained in the new file's memory_ids.
+    (folder / "b.md").unlink()
+    (folder / "c.md").write_text("Refunds take 30 days.\n")
+    mem.delete_on_text = "Refunds take 30 days."
+    assert knowledge.index(str(folder), user_id="alice").success
+    records = json.loads(states(folder)[0].read_text())
+    assert list(records) == ["c.md"]
+    assert orig_id not in records["c.md"]["memory_ids"]
+    assert records["c.md"]["memory_ids"] == list(mem.rows.keys())
+
+
+
 

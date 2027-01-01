@@ -1079,17 +1079,21 @@ class Knowledge:
         all_gone_ids = set()
         if merges_entries and os.path.isdir(path) and not include_glob and not exclude_glob:
             for tracked_path in tracker.files():
+                gone = False
                 try:
                     os.lstat(tracked_path)
+                    gone = ignore_matcher.should_ignore(os.path.relpath(tracked_path, path))
                 except (FileNotFoundError, NotADirectoryError):
+                    gone = True
+                except OSError as stat_err:
+                    logger.debug("Could not stat tracked file %s: %s", tracked_path, stat_err)
+                if gone:
                     tracked_ids = tracker.get_memory_ids(tracked_path)
                     if tracked_ids:
                         all_gone_ids.update(tracked_ids)
                         tracked_hash = tracker._get_file_hash(tracked_path)
                         if tracked_hash:
                             gone_ids_by_hash.setdefault(tracked_hash, []).extend(tracked_ids)
-                except OSError as stat_err:
-                    logger.debug("Could not stat tracked file %s: %s", tracked_path, stat_err)
         saved = time_module.monotonic()
         for filepath in files_to_index:
             # A run that is killed keeps its record, except for the last second.
@@ -1138,6 +1142,7 @@ class Knowledge:
                 # Count chunks and collect the new memory IDs for this file
                 new_memory_ids = []
                 updated_memory_ids = []
+                deleted_memory_ids = set()
                 failed_chunks = 0
                 if add_result and isinstance(add_result, dict):
                     results_list = add_result.get('results', [])
@@ -1146,11 +1151,14 @@ class Knowledge:
                     total_chunks += stored or len(results_list)
                     for entry in results_list:
                         if isinstance(entry, dict) and entry.get('id') is not None:
-                            # mem0 also names entries it only changed: maybe another file's.
-                            if entry.get('event', 'ADD') == 'ADD':
+                            # mem0 also names entries it only changed or deleted: maybe another file's.
+                            event = str(entry.get('event') or 'ADD').upper()
+                            if event == 'ADD':
                                 new_memory_ids.append(entry['id'])
-                            else:
+                            elif event in ('UPDATE', 'NONE'):
                                 updated_memory_ids.append(entry['id'])
+                            elif event == 'DELETE':
+                                deleted_memory_ids.add(entry['id'])
                         elif entry and isinstance(entry, str):
                             new_memory_ids.append(entry)
 
@@ -1187,7 +1195,10 @@ class Knowledge:
                     if updated_memory_ids:
                         carried.extend(i for i in updated_memory_ids if i in all_gone_ids)
                     if not new_memory_ids:
-                        carried.extend(gone_ids_by_hash.get(file_info.get("hash"), ()))
+                        carried.extend(
+                            i for i in gone_ids_by_hash.get(file_info.get("hash"), ())
+                            if i not in deleted_memory_ids
+                        )
                     if carried:
                         new_memory_ids = list(dict.fromkeys(new_memory_ids + carried))
                 if not delete_first and failed:

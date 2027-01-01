@@ -396,6 +396,19 @@ def _emitter_is_active(emitter) -> bool:
     return bool(has_cb or getattr(emitter, "_collect_metrics", False))
 
 
+class _DeferredIOState:
+    """Per-agent deferred session I/O coordination state (atomic across shallow copy)."""
+    __slots__ = ("lock", "exec_lock", "queue", "pending", "owner")
+
+    def __init__(self):
+        from collections import deque
+        self.lock = threading.Lock()
+        self.exec_lock = threading.RLock()
+        self.queue = deque()
+        self.pending = set()
+        self.owner = None
+
+
 class _ReplyCounter:
     __slots__ = ("_agent", "_model")
 
@@ -5429,51 +5442,70 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             return {}
         return {'reasoning_effort': native['reasoning_effort']}
 
+    @property
+    def _deferred_io_futures(self):
+        state = self.__dict__.get("_deferred_io_state")
+        if state is None:
+            return ()
+        with state.lock:
+            return tuple(state.pending)
+
     def _run_deferred_session_io(self, work):
-        """Run deferred session-file I/O; offload off a running asyncio loop in FIFO order."""
-        exec_lock = self.__dict__.setdefault("_deferred_io_exec_lock", threading.RLock())
+        """Run deferred session-file I/O in strict FIFO order; offload off a running asyncio loop."""
+        state = self.__dict__.get("_deferred_io_state")
+        if state is None:
+            state = self.__dict__.setdefault("_deferred_io_state", _DeferredIOState())
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            with exec_lock:
-                work()
-            return
-        from collections import deque
-
-        lock = self.__dict__.setdefault("_deferred_io_lock", threading.Lock())
-        queue = self.__dict__.setdefault("_deferred_io_queue", deque())
-        pending = self.__dict__.setdefault("_deferred_io_futures", set())
+            with state.lock:
+                state.queue.append(work)
+            with state.exec_lock:
+                while True:
+                    with state.lock:
+                        if not state.queue:
+                            state.owner = None
+                            return
+                        item = state.queue.popleft()
+                    if item is work:
+                        item()
+                    else:
+                        try:
+                            item()
+                        except Exception as exc:  # noqa: BLE001 — keep draining remaining deferred writes
+                            logger.warning("Failed to save a deferred tool result: %s", exc)
 
         def _schedule(target_loop, owner):
             started = False
 
             def _drain():
                 nonlocal started
-                with lock:
-                    if self.__dict__.get("_deferred_io_owner") is not owner:
-                        return
-                    started = True
+                next_owner = None
                 try:
-                    while True:
-                        with lock:
-                            if not queue:
-                                self.__dict__["_deferred_io_owner"] = None
+                    with state.exec_lock:
+                        with state.lock:
+                            if state.owner is not owner:
                                 return
-                            item = queue.popleft()
-                        try:
-                            with exec_lock:
+                            started = True
+                        while True:
+                            with state.lock:
+                                if not state.queue:
+                                    if state.owner is owner:
+                                        state.owner = None
+                                    return
+                                item = state.queue.popleft()
+                            try:
                                 item()
-                        except Exception as exc:  # noqa: BLE001 — keep draining remaining deferred writes
-                            logger.warning("Failed to save a deferred tool result: %s", exc)
+                            except Exception as exc:  # noqa: BLE001 — keep draining remaining deferred writes
+                                logger.warning("Failed to save a deferred tool result: %s", exc)
                 finally:
-                    next_owner = None
-                    with lock:
-                        if self.__dict__.get("_deferred_io_owner") is owner:
-                            if queue:
-                                next_owner = object()
-                                self.__dict__["_deferred_io_owner"] = next_owner
+                    with state.lock:
+                        if state.owner is owner:
+                            if state.queue:
+                                next_owner = (object(), target_loop)
+                                state.owner = next_owner
                             else:
-                                self.__dict__["_deferred_io_owner"] = None
+                                state.owner = None
                     if next_owner is not None:
                         try:
                             target_loop.call_soon_threadsafe(_schedule, target_loop, next_owner)
@@ -5481,9 +5513,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                             logger.debug(
                                 "Event loop unavailable to reschedule deferred session I/O: %s", exc
                             )
-                            with lock:
-                                if self.__dict__.get("_deferred_io_owner") is next_owner:
-                                    self.__dict__["_deferred_io_owner"] = None
+                            with state.lock:
+                                if state.owner is next_owner:
+                                    state.owner = None
 
             try:
                 future = target_loop.run_in_executor(None, _drain)
@@ -5492,19 +5524,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 _drain()
                 return
 
-            pending.add(future)
+            with state.lock:
+                state.pending.add(future)
 
             def _on_done(fut):
-                pending.discard(fut)
-                if fut.cancelled():
-                    next_owner = None
-                    with lock:
-                        if not started and self.__dict__.get("_deferred_io_owner") is owner:
-                            if queue:
-                                next_owner = object()
-                                self.__dict__["_deferred_io_owner"] = next_owner
-                            else:
-                                self.__dict__["_deferred_io_owner"] = None
+                next_owner = None
+                cancelled = fut.cancelled()
+                with state.lock:
+                    state.pending.discard(fut)
+                    if cancelled and not started and state.owner is owner:
+                        if state.queue:
+                            next_owner = (object(), target_loop)
+                            state.owner = next_owner
+                        else:
+                            state.owner = None
+                if cancelled:
                     if next_owner is not None:
                         _schedule(target_loop, next_owner)
                     return
@@ -5514,12 +5548,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
             future.add_done_callback(_on_done)
 
-        with lock:
-            queue.append(work)
-            if self.__dict__.get("_deferred_io_owner") is not None:
+        with state.lock:
+            state.queue.append(work)
+            if state.owner is not None and not state.owner[1].is_closed():
                 return
-            owner = object()
-            self.__dict__["_deferred_io_owner"] = owner
+            owner = (object(), loop)
+            state.owner = owner
 
         _schedule(loop, owner)
 
