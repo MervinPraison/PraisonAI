@@ -117,8 +117,23 @@ def _stable_json_fallback(value: Any) -> str:
     return json.dumps(_safe_str(value))
 
 
+def _has_only_string_keys(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or not _has_only_string_keys(item):
+                return False
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if not _has_only_string_keys(item):
+                return False
+    return True
+
+
 def _stable_json(value: Any) -> str:
     """Deterministic JSON serialization (sorted keys, str fallback)."""
+    # The JSON encoder coerces numeric keys to strings, losing their identity.
+    if not _has_only_string_keys(value):
+        return _stable_json_fallback(value)
     try:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), default=_safe_str)
     except TypeError:

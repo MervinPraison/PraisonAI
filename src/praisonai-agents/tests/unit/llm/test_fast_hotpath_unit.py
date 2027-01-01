@@ -145,6 +145,15 @@ class TestFastViewContracts:
         assert dumped["refusal"] is None
 
 
+    def test_assigned_extra_cannot_hide_a_model_helper(self):
+        from praisonaiagents.llm._fast_views import FastView
+
+        message = FastView({"role": "assistant", "content": "ok"}, "Message")
+        message.model_dump = "an extra model field"
+
+        assert message.model_dump()["content"] == "ok"
+
+
 class TestStableJsonFallback:
     def test_standard_json_matches_compact_sorted_format(self):
         from praisonaiagents.agent.loop_detection import _stable_json
@@ -165,6 +174,13 @@ class TestStableJsonFallback:
         m2 = _stable_json({"a": "alpha", 2: "two", 1: "one"})
         assert m1 == m2
         assert hash_tool_call("tool", {1: "one", "a": "alpha"}) == hash_tool_call("tool", {"a": "alpha", 1: "one"})
+
+    def test_distinct_mapping_key_types_remain_distinct_inside_sequences(self):
+        from praisonaiagents.agent.loop_detection import _stable_json
+
+        integer_key = {"state": [{1: "ready"}]}
+        string_key = {"state": [{"1": "ready"}]}
+        assert _stable_json(integer_key) != _stable_json(string_key)
 
     def test_unserializable_str_raising_object_handled(self):
         from praisonaiagents.agent.loop_detection import _stable_json
@@ -235,9 +251,11 @@ class TestSlottedContextManagers:
         assert isinstance(outer, _ContextVarCM)
         with outer:
             assert _native_call_kwargs(agent1) == {"tool_choice": "required", "seed": 42}
-            # Different agent does not inherit agent1's options and uses no-op CM.
-            assert _bind_native_call_options(agent2, None, None) is _NOOP_CM
-            assert _native_call_kwargs(agent2) == {"tool_choice": "auto"}
+            # An inner agent without overrides still shadows the outer options.
+            with _bind_native_call_options(agent2, None, None):
+                assert _native_call_kwargs(agent2) == {"tool_choice": "auto"}
+                assert _native_call_kwargs(agent1) == {"tool_choice": None}
+            assert _native_call_kwargs(agent1) == {"tool_choice": "required", "seed": 42}
             # Same agent with None options MUST shadow outer binding.
             inner = _bind_native_call_options(agent1, None, None)
             assert inner is not _NOOP_CM

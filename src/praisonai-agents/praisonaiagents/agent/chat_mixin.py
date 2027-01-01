@@ -323,10 +323,8 @@ class _ReplyCounter:
 
 def _bind_native_call_options(agent, tool_choice, seed):
     effective_tool_choice = tool_choice or getattr(agent, '_yaml_tool_choice', None)
-    if effective_tool_choice is None and seed is None:
-        cur = _native_call_options.get()
-        if cur is None or cur[0] is not agent:
-            return _NOOP_CM
+    if effective_tool_choice is None and seed is None and _native_call_options.get() is None:
+        return _NOOP_CM
     return _ContextVarCM(_native_call_options, (agent, effective_tool_choice, seed))
 
 

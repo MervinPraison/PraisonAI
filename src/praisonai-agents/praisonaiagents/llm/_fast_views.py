@@ -285,16 +285,16 @@ class FastView:
                         item._flush()
 
     def __getattr__(self, name):
-        kids = self._kids
-        cached = kids.get(name, _MISSING)
-        if cached is not _MISSING:
-            return cached
         if name.startswith("_"):
             raise AttributeError(name)
         if name == "model_dump" and self._kind in _NATIVE_DUMP:
             return self._model_dump
         if name.startswith("model_") or name in _DELEGATED:
             return getattr(self._sdk_object(), name)
+        kids = self._kids
+        cached = kids.get(name, _MISSING)
+        if cached is not _MISSING:
+            return cached
         val = self._raw.get(name, _MISSING)
         if val is not _MISSING:
             if type(val) not in _SCALAR_TYPES:
