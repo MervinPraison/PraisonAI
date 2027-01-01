@@ -436,7 +436,13 @@ async def deliver_media_to_adapter(
             kwargs["caption"] = caption
         if thread_id is not None and _accepts_kwarg(send_media, "thread_id"):
             kwargs["thread_id"] = thread_id
-        await send_media(channel_id, path, **kwargs)
+        res = await send_media(channel_id, path, **kwargs)
+        if (
+            res is False
+            or getattr(res, "ok", True) is False
+            or getattr(res, "status", None) == "failed"
+        ):
+            return False
         return True
 
     platform = (getattr(adapter, "platform", "") or "").lower()
@@ -568,12 +574,15 @@ async def deliver_long_reply_as_file(
         else f"Full reply attached ({chunks_count} parts)."
     )
     safe_name = os.path.basename(filename) or "reply.md"
+    uploaded = False
     try:
-        with tempfile.TemporaryDirectory(prefix="praisonai_reply_") as tmpdir:
+        with tempfile.TemporaryDirectory(
+            prefix="praisonai_reply_", ignore_cleanup_errors=True
+        ) as tmpdir:
             tmp_path = os.path.join(tmpdir, safe_name)
             with open(tmp_path, "wb") as fh:
                 fh.write(encoded)
-            return bool(
+            uploaded = bool(
                 await deliver_media_to_adapter(
                     adapter,
                     channel_id,
@@ -583,6 +592,13 @@ async def deliver_long_reply_as_file(
                 )
             )
     except Exception:
+        if uploaded:
+            logger.warning(
+                "Long reply uploaded to %s, but temporary file cleanup failed",
+                channel_id,
+                exc_info=True,
+            )
+            return True
         logger.warning(
             "Failed to deliver long reply as file to %s; falling back to %d text chunks",
             channel_id,
@@ -590,6 +606,7 @@ async def deliver_long_reply_as_file(
             exc_info=True,
         )
         return False
+    return uploaded
 
 
 __all__ = [

@@ -861,7 +861,14 @@ class BasePlatformAdapter(ABC):
             formatted = self.format_message(content)
             chunks = self.chunk(formatted)
             caps = _resolve_capabilities(self) or self.capabilities
-            max_split = int(getattr(caps, "max_split_messages", 0) or 0)
+            raw_max_split = getattr(caps, "max_split_messages", 0)
+            max_split = (
+                raw_max_split
+                if isinstance(raw_max_split, int)
+                and not isinstance(raw_max_split, bool)
+                and raw_max_split > 0
+                else 0
+            )
             supports_media = bool(getattr(caps, "supports_media", False))
             send_media = getattr(self, "send_media", None)
             if (
@@ -897,9 +904,12 @@ class BasePlatformAdapter(ABC):
                         if isinstance(metadata, dict)
                         else None
                     )
+                    uploaded = False
+                    media_result: Any = None
                     try:
                         with tempfile.TemporaryDirectory(
-                            prefix="praisonai_reply_"
+                            prefix="praisonai_reply_",
+                            ignore_cleanup_errors=True,
                         ) as tmpdir:
                             tmp_path = os.path.join(tmpdir, "reply.md")
                             with open(tmp_path, "wb") as fh:
@@ -922,32 +932,42 @@ class BasePlatformAdapter(ABC):
                             media_result = await send_media(
                                 chat_id, tmp_path, **media_kwargs
                             )
-                        if media_result is not False and (
-                            not isinstance(media_result, SendResult)
-                            or media_result.ok
-                        ):
-                            msg_id = (
-                                media_result.message_id
-                                if isinstance(media_result, SendResult)
-                                else getattr(media_result, "message_id", None)
-                            )
-                            return SendResult(
-                                ok=True,
-                                message_id=msg_id,
-                                chat_id=chat_id,
-                                message_ids=[msg_id] if msg_id else [],
-                                metadata={
-                                    "delivered_as": "file",
-                                    "chunks": len(chunks),
-                                },
+                            uploaded = (
+                                media_result is not False
+                                and getattr(media_result, "ok", True) is not False
+                                and getattr(media_result, "status", None) != "failed"
                             )
                     except Exception:
-                        logger.warning(
-                            "Long reply file upload failed for chat %s; "
-                            "falling back to %d text chunks",
-                            chat_id,
-                            len(chunks),
-                            exc_info=True,
+                        if uploaded:
+                            logger.warning(
+                                "Long reply uploaded for chat %s, but temporary "
+                                "file cleanup failed",
+                                chat_id,
+                                exc_info=True,
+                            )
+                        else:
+                            logger.warning(
+                                "Long reply file upload failed for chat %s; "
+                                "falling back to %d text chunks",
+                                chat_id,
+                                len(chunks),
+                                exc_info=True,
+                            )
+                    if uploaded:
+                        msg_id = (
+                            media_result.message_id
+                            if isinstance(media_result, SendResult)
+                            else getattr(media_result, "message_id", None)
+                        )
+                        return SendResult(
+                            ok=True,
+                            message_id=msg_id,
+                            chat_id=chat_id,
+                            message_ids=[msg_id] if msg_id else [],
+                            metadata={
+                                "delivered_as": "file",
+                                "chunks": len(chunks),
+                            },
                         )
         else:
             chunks = [content]  # type: ignore[list-item]

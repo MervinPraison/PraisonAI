@@ -134,6 +134,87 @@ class TestDeliverLongReplyAsFile:
         )
         assert ok is False
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure_return",
+        [
+            False,
+            SimpleNamespace(ok=False, error="rejected"),
+            SimpleNamespace(status="failed", error="rejected"),
+        ],
+    )
+    async def test_send_media_failure_return_values_return_false_and_fallback(
+        self, failure_return
+    ):
+        from praisonaiagents.bots import SendResult
+        from praisonai_bot.bots._outbound_media import deliver_media_to_adapter
+
+        class _RejectingAdapter:
+            async def send_media(self, channel_id, path, *, caption=None):
+                return failure_return
+
+        ok_long = await deliver_long_reply_as_file(
+            _RejectingAdapter(), "chan-1", "long text", chunks_count=10
+        )
+        assert ok_long is False
+
+        # Real core SendResult(ok=False) must also be treated as failure.
+        class _SendResultFailedAdapter:
+            async def send_media(self, channel_id, path, *, caption=None):
+                return SendResult(ok=False, error="quota exceeded")
+
+        assert (
+            await deliver_long_reply_as_file(
+                _SendResultFailedAdapter(), "chan-1", "long text", chunks_count=10
+            )
+            is False
+        )
+
+        # Direct deliver_media_to_adapter must also report False (not True).
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".md") as fh:
+            fh.write("hello")
+            fh.flush()
+            ok_direct = await deliver_media_to_adapter(
+                _RejectingAdapter(), "chan-1", fh.name
+            )
+        assert ok_direct is False
+
+    @pytest.mark.asyncio
+    async def test_post_upload_tempdir_cleanup_error_returns_true_without_fallback(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        import tempfile
+
+        class _CleanupFailingTempDir:
+            def __init__(self, *args, **kwargs):
+                self._dir = tmp_path / "locked_bot_reply"
+                self._dir.mkdir(exist_ok=True)
+
+            def __enter__(self):
+                return str(self._dir)
+
+            def __exit__(self, exc_type, exc, tb):
+                raise PermissionError("file handle locked")
+
+        monkeypatch.setattr(tempfile, "TemporaryDirectory", _CleanupFailingTempDir)
+        uploads = []
+
+        class _Adapter:
+            async def send_media(self, channel_id, path, *, caption=None):
+                uploads.append((channel_id, caption))
+                return True
+
+        with caplog.at_level(logging.WARNING):
+            ok = await deliver_long_reply_as_file(
+                _Adapter(), "chan-1", "long reply body", chunks_count=12
+            )
+
+        assert ok is True
+        assert len(uploads) == 1
+        assert any("cleanup failed" in rec.message for rec in caplog.records)
+
 
 # ---------------------------------------------------------------------------
 # 3. DraftStreamer.finalize()

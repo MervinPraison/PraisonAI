@@ -105,6 +105,11 @@ class TestPlatformCapabilitiesMaxSplitMessages:
         assert caps.supports_typing is False
         assert caps.max_split_messages == 0
 
+    @pytest.mark.parametrize("bad_value", [True, False, -5, "invalid", None, 3.5])
+    def test_from_dict_sanitizes_invalid_max_split_messages(self, bad_value):
+        restored = PlatformCapabilities.from_dict({"max_split_messages": bad_value})
+        assert restored.max_split_messages == 0
+
 
 class TestBasePlatformAdapterDeliverAsFile:
     @pytest.mark.asyncio
@@ -248,3 +253,63 @@ class TestBasePlatformAdapterDeliverAsFile:
         assert result.ok is True
         assert adapter.uploaded_files == []
         assert "".join(adapter.sent_chunks) == reply
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_cap", [True, -5, "invalid"])
+    async def test_non_int_or_bool_or_negative_max_split_does_not_crash_or_upload(
+        self, bad_cap
+    ):
+        caps = PlatformCapabilities(
+            max_message_length=10,
+            supports_typing=False,
+            supports_media=True,
+            max_split_messages=bad_cap,  # type: ignore[arg-type]
+        )
+        adapter = _FileCapableAdapter(caps)
+        reply = "\n\n".join(f"chunk {i:02d}" for i in range(4))
+
+        result = await adapter.deliver("c1", reply, typing=False)
+
+        assert result.ok is True
+        assert adapter.uploaded_files == []
+        assert len(adapter.sent_chunks) == 4
+
+    @pytest.mark.asyncio
+    async def test_post_upload_tempdir_cleanup_error_does_not_duplicate_chunks(
+        self, monkeypatch, tmp_path, caplog
+    ):
+        import tempfile
+
+        class _CleanupFailingTempDir:
+            def __init__(self, *args, **kwargs):
+                self._dir = tmp_path / "locked_reply"
+                self._dir.mkdir(exist_ok=True)
+
+            def __enter__(self):
+                return str(self._dir)
+
+            def __exit__(self, exc_type, exc, tb):
+                raise PermissionError("Windows handle still locked")
+
+        monkeypatch.setattr(tempfile, "TemporaryDirectory", _CleanupFailingTempDir)
+        caps = PlatformCapabilities(
+            max_message_length=10,
+            supports_typing=False,
+            supports_media=True,
+            max_split_messages=2,
+        )
+        adapter = _FileCapableAdapter(
+            caps,
+            media_result=SendResult(ok=True, message_id="file-9", chat_id="c1"),
+        )
+        reply = "\n\n".join(f"chunk {i:02d}" for i in range(5))
+
+        with caplog.at_level(logging.WARNING):
+            result = await adapter.deliver("c1", reply, typing=False)
+
+        assert result.ok is True
+        assert result.message_id == "file-9"
+        assert result.metadata["delivered_as"] == "file"
+        assert len(adapter.uploaded_files) == 1
+        assert adapter.sent_chunks == []
+        assert any("cleanup failed" in rec.message for rec in caplog.records)

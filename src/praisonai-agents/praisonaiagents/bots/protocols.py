@@ -189,6 +189,14 @@ class PlatformCapabilities:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PlatformCapabilities":
         """Create from dictionary."""
+        raw_max_split = data.get("max_split_messages", 0)
+        max_split_messages = (
+            raw_max_split
+            if isinstance(raw_max_split, int)
+            and not isinstance(raw_max_split, bool)
+            and raw_max_split > 0
+            else 0
+        )
         return cls(
             max_message_length=data.get("max_message_length", 4096),
             length_unit=data.get("length_unit", "codepoints"),
@@ -209,7 +217,7 @@ class PlatformCapabilities:
             supports_threads=data.get("supports_threads", False),
             supports_status_text=data.get("supports_status_text", False),
             supports_reactions=data.get("supports_reactions"),
-            max_split_messages=data.get("max_split_messages", 0),
+            max_split_messages=max_split_messages,
         )
 
 
