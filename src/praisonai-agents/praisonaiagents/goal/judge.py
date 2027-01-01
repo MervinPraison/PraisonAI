@@ -197,6 +197,8 @@ def judge_goal(
     verification_block: Optional[str] = None,
     on_reply: Optional[Callable[[Any, str], None]] = None,
     before_request: Optional[Callable[[], None]] = None,
+    api_key: Optional[str] = None,
+    base_url: Optional[str] = None,
 ) -> Tuple[str, str]:
     """Judge whether ``state.goal`` is met given the latest agent output.
 
@@ -209,35 +211,42 @@ def judge_goal(
             model, so that the caller can count what it paid for.
         before_request: Called before each provider request so a spent budget
             refuses repeated or additional judge calls.
+        api_key: Optional provider API key forwarded to the judge backend.
+        base_url: Optional OpenAI-compatible base URL forwarded to the judge.
 
     Returns:
         ``(verdict, reason)`` where verdict is ``"done"`` or ``"continue"``.
         Fails open to ``("continue", "judge unavailable")`` on any error.
     """
-    from ..eval.grader import _normalize_litellm_params
+    from ..eval.grader import _complete_eval
     from ..eval.judge import Judge
     from ..llm._model_middleware import send
 
+    model = judge_model or _default_judge_model()
     prompt = _build_goal_judge_prompt(state, transcript_tail, verification_block)
     try:
-        judge = Judge(model=judge_model or _default_judge_model(), temperature=0.0)
-        litellm = judge._get_litellm()
+        def _lazy_litellm():
+            return Judge(model=model, temperature=0.0)._get_litellm()
 
         def request(**params):  # model hooks may skip or repeat it
             if before_request is not None:
                 before_request()
-            reply = litellm.completion(**params)
+            reply = _complete_eval(
+                params,
+                get_litellm=_lazy_litellm,
+                api_key=api_key,
+                base_url=base_url,
+            )
             if on_reply is not None:
-                on_reply(reply, judge.model)
+                on_reply(reply, params.get("model", model))
             return reply
+
         response = send(
             request,
-            **_normalize_litellm_params({
-                "model": judge.model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.0,
-                "max_tokens": 300,
-            })
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+            max_tokens=300,
         )
         raw = response.choices[0].message.content or ""
     except Exception as exc:  # pragma: no cover - network/optional dep
