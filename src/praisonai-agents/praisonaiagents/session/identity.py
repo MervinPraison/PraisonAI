@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -120,12 +121,55 @@ class InMemoryIdentityResolver:
             ]
 
 
-_DEFAULT_IDENTITY_PATH = Path(
-    os.environ.get(
-        "PRAISONAI_IDENTITY_PATH",
-        os.path.expanduser("~/.praisonai/identity.json"),
-    )
-)
+def _default_identity_path() -> Path:
+    """``$PRAISONAI_IDENTITY_PATH``, else ``identity.json`` in the PraisonAI home.
+
+    Resolved per resolver, not at import, so ``PRAISONAI_HOME`` and an
+    environment set after import are honoured. Same file as the bot's
+    ``StoreBackedIdentityResolver``: ``$PRAISONAI_HOME`` or ``~/.praisonai``.
+    """
+    env_path = os.environ.get("PRAISONAI_IDENTITY_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    # expanduser, not Path.home(): it never raises when no home is known.
+    legacy = Path(os.path.expanduser("~/.praisonai/identity.json"))
+    home = os.environ.get("PRAISONAI_HOME", "").strip()
+    if not home:
+        return legacy
+    target = Path(home).expanduser() / "identity.json"
+    if not target.exists() and legacy.is_file():
+        # Earlier versions ignored PRAISONAI_HOME; carry their links over
+        # once instead of starting empty. The old file is left in place.
+        try:
+            _copy_no_clobber(legacy, target)
+        except OSError as e:
+            logger.warning(
+                "FileIdentityResolver: could not copy %s to %s, using the old "
+                "file: %s",
+                legacy,
+                target,
+                e,
+            )
+            return legacy
+    return target
+
+
+def _copy_no_clobber(src: Path, dst: Path) -> None:
+    """Copy *src* to *dst* whole, never replacing a file already at *dst*."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(dst.parent), prefix=".identity-", suffix=".tmp")
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        try:
+            os.link(tmp, dst)
+        except FileExistsError:
+            pass  # another process created it first; keep that one
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 class FileIdentityResolver(InMemoryIdentityResolver):
@@ -134,7 +178,8 @@ class FileIdentityResolver(InMemoryIdentityResolver):
     Loads links from disk on construction; persists on every mutation
     via atomic temp-file + ``os.replace``. Thread-safe.
 
-    Default path: ``$PRAISONAI_IDENTITY_PATH`` or ``~/.praisonai/identity.json``.
+    Default path: ``$PRAISONAI_IDENTITY_PATH``, else ``identity.json`` in
+    ``$PRAISONAI_HOME`` or ``~/.praisonai``.
 
     Storage format (version 2)::
 
@@ -165,7 +210,7 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
     def __init__(self, path: Optional[Path | str] = None) -> None:
         super().__init__()
-        self._path: Path = Path(path) if path else _DEFAULT_IDENTITY_PATH
+        self._path: Path = Path(path) if path else _default_identity_path()
         self._unsupported_version = False
         self._unsupported_version_value: object = None
         # Last state known to be on disk, restored if a mutation is
