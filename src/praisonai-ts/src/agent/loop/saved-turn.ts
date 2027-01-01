@@ -7,16 +7,18 @@ import type { RecordedRun } from '../../db/run-recorder';
 import { Logger } from '../../utils/logger';
 import { randomUUID } from '../../utils/uuid';
 import type { AgentEvent } from '../simple';
+import { BRANCH_ROW } from '../features/conversation-window';
+export { readOwnChat, restoredMessages } from '../features/conversation-window';
 
 export async function openSavedTurn(db: DbAdapter, run: RecordedRun) {
   const recorder = typeof db.createRun === 'function'
     ? (await import('../../db/run-recorder')).RunRecorder.start(db, run)
     : undefined;
 
-  const save = async (id: string, createdAt: number, { role, content, tool_calls, tool_call_id, name }: any, metadata?: Record<string, any>) => {
+  const save = async (id: string, createdAt: number, { role, content, tool_calls, tool_call_id, name }: any, branch: boolean) => {
     const message: DbMessage = {
       id, sessionId: run.sessionId, runId: run.id, role, content, createdAt, toolCalls: tool_calls, toolCallId: tool_call_id, name,
-      ...(metadata && { metadata }),
+      ...(branch && { metadata: BRANCH_ROW }),
     };
     try {
       await db.saveMessage(message);
@@ -36,11 +38,11 @@ export async function openSavedTurn(db: DbAdapter, run: RecordedRun) {
      * @param ids - gets the id of each row, when the messages are in memory too
      * @param idOf - gives the id of a row that a resumed run writes again
      */
-    keep: async (messages: readonly object[], askedAt: number, answeredAt: number, ids?: Set<string>, idOf?: (at: number) => string, metadata?: Record<string, any>) => {
+    keep: async (messages: readonly object[], askedAt: number, answeredAt: number, ids?: Set<string>, idOf?: (at: number) => string, branch = false) => {
       for (const [i, message] of messages.entries()) {
         const id = idOf?.(i) ?? randomUUID();
         ids?.add(id);
-        await save(id, i === messages.length - 1 ? answeredAt : askedAt + i, message, metadata);
+        await save(id, i === messages.length - 1 ? answeredAt : askedAt + i, message, branch);
       }
       await recorder?.end();
     },
