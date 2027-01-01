@@ -5,6 +5,7 @@ Same routes and stub server as tests/unit/contract/test_chat_path_contract.py.
 
 import warnings
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from pydantic import BaseModel
@@ -14,16 +15,17 @@ from praisonaiagents.errors import LLMError
 from praisonaiagents.llm._continuation import CONTINUE_PROMPT, OutputContinuation, continue_cut_stream
 from praisonaiagents.llm.llm import LLMResponseError
 from tests.unit.contract import test_chat_path_contract as server
-from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
-    MODES, REQUESTS, ROUTES, STATE, USAGE_IN, USAGE_OUT, _agent, _turn, stub,
-)
+from tests.unit.contract.test_chat_path_contract import MODES, REQUESTS, ROUTES, USAGE_IN, USAGE_OUT, _agent, _turn
+
+stub = server.stub
 
 every_path = pytest.mark.parametrize("mode,route", [
     pytest.param(mode, route, id=f"{mode}-{route}") for mode in MODES for route in ROUTES])
 
 
 @pytest.fixture(autouse=True)
-def _quiet():
+def _quiet(monkeypatch):
+    monkeypatch.delenv("PRAISONAI_PREFILL_BASE_URL", raising=False)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         yield
@@ -70,12 +72,23 @@ def parts(monkeypatch):
 
 
 @every_path
-def test_a_cut_answer_is_continued(stub, parts, mode, route):
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_a_cut_answer_is_continued(stub, parts, mode, route, monkeypatch, opt_in):
+    if opt_in:
+        monkeypatch.setenv("PRAISONAI_PREFILL_BASE_URL", stub)
     parts[:] = ["one, ", "two, ", "three."]
     agent = _agent(route, stub)
     assert _turn(agent, mode) == "one, two, three."
     assert len(REQUESTS) == 3 and agent.last_stop_reason == "completed"
-    assert str(REQUESTS[-1][1]).count(CONTINUE_PROMPT) == 2
+    if route == "openai_client" and opt_in:
+        first = REQUESTS[0][1]
+        assert "continue_final_message" not in first and "add_generation_prompt" not in first
+        for (_, body), prefix in zip(REQUESTS[1:], ["one, ", "one, two, "], strict=True):
+            assert body["messages"] == [*first["messages"], {"role": "assistant", "content": prefix}]
+            assert body["continue_final_message"] is True
+            assert body["add_generation_prompt"] is False
+    else:
+        assert str(REQUESTS[-1][1]).count(CONTINUE_PROMPT) == 2
     assert [(m["role"], m["content"]) for m in agent.chat_history] == [
         ("user", "go"), ("assistant", "one, two, three.")]
     assert (agent._total_tokens_in, agent._total_tokens_out) == (3 * USAGE_IN, 3 * USAGE_OUT)
@@ -167,6 +180,7 @@ def test_a_cut_tool_call_is_not_continued_and_streams_are_closed():
 
 @pytest.mark.parametrize("route", ROUTES)
 def test_a_continuation_that_fails_keeps_what_was_shown(stub, parts, monkeypatch, route):
+    monkeypatch.setenv("PRAISONAI_PREFILL_BASE_URL", stub)
     parts[:] = ["one, ", "two."]
     send = server._Handler._send
 
@@ -180,6 +194,76 @@ def test_a_continuation_that_fails_keeps_what_was_shown(stub, parts, monkeypatch
     assert _turn(agent, "stream") == "one, "
     assert agent.last_stop_reason == "length_truncated"
     assert len(REQUESTS) == 2
+
+
+def test_native_stream_retries_rejected_prefill_once(stub, parts, monkeypatch):
+    from praisonaiagents.hooks import before_model
+
+    prepared = []
+
+    @before_model
+    def observe(request):
+        prepared.append(len(REQUESTS))
+        return request
+
+    def reject_prefill(request):
+        if request.get("continue_final_message"):
+            return "unsupported continue_final_message"
+
+    monkeypatch.setenv("PRAISONAI_PREFILL_BASE_URL", stub)
+    monkeypatch.setattr(server, "_order_error", reject_prefill)
+    agent = _agent("openai_client", stub, hooks=[observe])
+    gate = Mock(wraps=agent._before_llm_gate)
+    budget = Mock(wraps=agent._check_budget_before_request)
+    monkeypatch.setattr(agent, "_before_llm_gate", gate)
+    monkeypatch.setattr(agent, "_check_budget_before_request", budget)
+    parts[:] = ["one, ", "two."]
+    stream = agent.iter_stream("go")
+    assert next(stream) == "one, "
+    gate.reset_mock()
+    budget.reset_mock()
+    prepared.clear()
+    assert "".join(stream) == "two."
+    gate.assert_called_once()
+    budget.assert_called_once()
+    assert prepared == [1]
+    assert len(REQUESTS) == 3
+    assert REQUESTS[1][1]["continue_final_message"] is True
+    retry = REQUESTS[2][1]
+    assert retry["messages"] == [
+        *REQUESTS[1][1]["messages"],
+        {"role": "user", "content": CONTINUE_PROMPT},
+    ]
+    assert "continue_final_message" not in retry and "add_generation_prompt" not in retry
+    assert (agent._total_tokens_in, agent._total_tokens_out) == (2 * USAGE_IN, 2 * USAGE_OUT)
+
+
+def test_native_stream_hook_rewritten_prefix_falls_back_to_prompt(stub, parts, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_PREFILL_BASE_URL", stub)
+    from praisonaiagents.hooks import before_model
+
+    @before_model
+    def rewrite(request):
+        if request.messages and request.messages[-1].get("role") == "assistant":
+            request.messages[-1]["content"] = request.messages[-1]["content"].replace("one", "ONE")
+        return request
+
+    agent = _agent("openai_client", stub, hooks=[rewrite])
+    parts[:] = ["one, ", "two, ", "three."]
+    assert _turn(agent, "stream") == "one, two, three."
+    assert len(REQUESTS) == 3
+    assert REQUESTS[1][1]["messages"][-2:] == [
+        {"role": "assistant", "content": "ONE, "},
+        {"role": "user", "content": CONTINUE_PROMPT},
+    ]
+    assert "continue_final_message" not in REQUESTS[1][1]
+    assert "add_generation_prompt" not in REQUESTS[1][1]
+    assert REQUESTS[2][1]["messages"][-2:] == [
+        {"role": "user", "content": CONTINUE_PROMPT},
+        {"role": "assistant", "content": "two, "},
+    ]
+    assert REQUESTS[2][1]["continue_final_message"] is True
+    assert REQUESTS[2][1]["add_generation_prompt"] is False
 
 
 def test_a_continuation_without_an_end_is_not_reported_as_cut(stub, parts, monkeypatch):
@@ -293,3 +377,30 @@ def test_a_responses_continuation_lost_midway_is_raised(stub, parts, monkeypatch
     agent = _agent("litellm_responses", stub)
     with pytest.raises(RuntimeError, match="connection lost"):
         _turn(agent, "stream")
+
+
+def test_native_stream_tool_after_prefill(stub, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_PREFILL_BASE_URL", stub + "/")
+    chat_reply = server._chat_reply
+
+    def reply(request):
+        if len(REQUESTS) == 1:
+            return {"role": "assistant", "content": "Thinking: "}, "length"
+        message, finish = chat_reply(request)
+        message["content"] = "calling tool" if message.get("tool_calls") else "done"
+        return message, finish
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found"
+
+    monkeypatch.setattr(server, "_chat_reply", reply)
+    agent = _agent("openai_client", stub, tools=[lookup])
+    list(agent.iter_stream("go"))
+    (_, first), (_, second), (_, third) = REQUESTS
+    assert second["continue_final_message"] is True
+    assert third["messages"][:-2] == first["messages"]
+    assert third["messages"][-2]["content"] == "Thinking: calling tool"
+    assert third["messages"][-2]["tool_calls"] and third["messages"][-1]["role"] == "tool"
+    assert "continue_final_message" not in third and "add_generation_prompt" not in third
+    assert agent.chat_history[-1]["content"] == "done"

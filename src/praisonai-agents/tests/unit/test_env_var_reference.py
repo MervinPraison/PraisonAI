@@ -79,6 +79,12 @@ def scan():
 
 
 def _kind(name):
+    if name == "PRAISONAI_PREFILL_BASE_URL":
+        return (
+            "Enables assistant prefill for native `OpenAIClient` Chat Completions when the base URL matches "
+            "after trimming whitespace and trailing slashes. Does not apply to LiteLLM routes such as "
+            "`hosted_vllm/`, `ollama/` or `openai/org/model`."
+        )
     if _SECURITY.search(name):
         return "security switch"
     if _CREDENTIAL.search(name):

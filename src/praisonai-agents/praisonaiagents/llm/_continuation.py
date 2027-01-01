@@ -9,6 +9,7 @@ existing ``length_truncated`` outcome is surfaced unchanged.
 ``ExecutionConfig(output_continuation=False)``.
 """
 
+import re
 import warnings
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
@@ -24,9 +25,10 @@ DEFAULT_MAX_CONTINUATIONS = 3
 class OutputContinuation:
     """Per-turn continuation state. ``setting``: True/None=default cap, False/0=off, int=cap."""
 
-    __slots__ = ("remaining", "text")
+    __slots__ = ("client", "prefix", "remaining", "text")
 
     def __init__(self, setting: Any = True) -> None:
+        self.client = self.prefix = None
         if setting is None or setting is True:
             self.remaining = DEFAULT_MAX_CONTINUATIONS
         elif setting is False:
@@ -35,10 +37,10 @@ class OutputContinuation:
             self.remaining = max(0, int(setting))
         self.text = ""
 
-    def take(self, messages: List[Dict[str, Any]], partial: Optional[str], truncated: bool) -> bool:
+    def take(self, messages: list[dict[str, Any]], partial: str | None, truncated: bool, *, prefill=False) -> bool:
         """Queue a continuation request for a length-truncated ``partial``.
 
-        Appends the partial assistant turn plus a continue prompt to
+        Appends the partial assistant turn and, unless prefilling, a continue prompt to
         ``messages`` and returns True, or returns False (no-op) when not
         truncated, empty, or the cap is exhausted.
         """
@@ -53,8 +55,59 @@ class OutputContinuation:
             )
         self.remaining -= 1
         self.text += partial
+        if self.prefix and messages and messages[-1] == self.prefix:
+            partial = messages.pop()["content"] + partial
         messages.append({"role": "assistant", "content": partial})
+        endpoint = getattr(self.client, "_prefill_base_url", None)
+        enabled = prefill and endpoint and endpoint == str(self.client.base_url or "").strip().rstrip("/")
+        if enabled and re.sub(r"(?is)<think(?:ing)?>.*?(?:</think(?:ing)?>|$)", "", partial).strip():
+            self.prefix = messages[-1].copy()
+        else:
+            self.prefix = None
+            messages.append({"role": "user", "content": CONTINUE_PROMPT})
+        return True
+
+    def finish_tool_turn(self, messages=None, assistant=None):
+        """Streams already collect all chunks. In the tool loop, fold the open prefix into the call."""
+        if self.prefix and messages and messages[-1] == self.prefix:
+            assistant.content = messages.pop()["content"] + (assistant.content or "")
+        self.prefix, self.text = None, ""
+
+    def prepare(self, params, messages):
+        """Apply flags only to an intact assistant prefix after hooks have run."""
+        if self.prefix:
+            tail = params["messages"][-1] if params.get("messages") else {}
+            if tail == self.prefix:
+                body = dict(params.get("extra_body") or {}, continue_final_message=True, add_generation_prompt=False)
+                return dict(params, extra_body=body)
+            self.prefix = None
+            if tail.get("role") == "assistant" and not tail.get("tool_calls"):
+                self._prompt(params, messages)
+        return params
+
+    def _prompt(self, params, messages):
         messages.append({"role": "user", "content": CONTINUE_PROMPT})
+        if params["messages"] is not messages:  # mutate middleware copy in place so outer fallbacks see it
+            params["messages"].append(messages[-1])
+
+    def retry_with_prompt(self, error, params, messages):
+        from .error_classifier import _extract_status_code, _refine_ambiguous_category
+
+        if not self.prefix or _extract_status_code(error) not in (400, 422):
+            return False
+        detail = f"{error} {getattr(error, 'body', '')} {getattr(error, 'code', '')}".lower().strip()
+        unrelated = r"context.(length|size|overflow|window)|rate.limit|invalid.model|model.not.found|server.error"
+        rejection = (
+            r"""(?:continue_final_message|add_generation_prompt)\b(?!['"]?\s*:\s*(?:true|false))|"""
+            r"assistant prefill|trailing assistant message|last message (?:role|must (?:be|have)|cannot be)|"
+            r"(?:unknown|extra|unsupported) (?:parameter|field)s?(?: not permitted)?(?:[.'\"]|$)"
+        )
+        cleaned = re.sub(r"\bextra_forbidden\b", "", str(error), flags=re.IGNORECASE)
+        probe = Exception(f"{type(error).__name__} {cleaned}")
+        if _refine_ambiguous_category(probe) or re.search(unrelated, detail) or not re.search(rejection, detail):
+            raise error  # Unrelated 400/422 errors must also bypass follow-up backoff.
+        self.client._prefill_base_url = self.prefix = None
+        self._prompt(params, messages)
         return True
 
     def stitch(self, text: Optional[str]) -> Optional[str]:
@@ -138,7 +191,7 @@ def continue_cut_stream(
                 return
         if copied_messages is None:
             copied_messages = list(messages)
-        if not continuation.take(copied_messages, answer, True):
+        if not continuation.take(copied_messages, answer, True, prefill=finish_reason == "length"):
             return
         stream = send(copied_messages)
         if stream is None:
