@@ -55,10 +55,12 @@ class _RedisLease:
         self._renew_task: Optional[asyncio.Task] = None
 
     async def __aenter__(self) -> "_RedisLease":
+        from ._debounce import acquire_with_turn_handoff, release_turn_handoff
+
         # Always hold the in-process lock too: it serialises same-process
         # waiters cheaply and is the fail-open fallback when Redis is down.
         self._local_lock = self._lock._local.get(self._local_key)
-        await self._local_lock.acquire()
+        await acquire_with_turn_handoff(self._local_lock)
         # Any failure or cancellation after this point (e.g. BotOS.stop cancels
         # in-flight bot tasks during the drain window) must release the local
         # lock — otherwise the held asyncio.Lock is never evicted and every later
@@ -84,6 +86,7 @@ class _RedisLease:
                     return self
                 # Held by another replica; poll until its lease frees or expires
                 # (the holder's ``px`` TTL guarantees this loop is bounded).
+                release_turn_handoff()
                 await asyncio.sleep(poll)
         except BaseException:
             if self._local_lock.locked():
