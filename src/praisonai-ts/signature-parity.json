@@ -3614,7 +3614,7 @@
       "ts_only": [],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/knowledge/indexing.ts:613",
+        "location": "src/praisonai-ts/src/knowledge/indexing.ts:611",
         "resolved_class": "FileTracker"
       }
     },
