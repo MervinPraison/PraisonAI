@@ -120,12 +120,18 @@ class InMemoryIdentityResolver:
             ]
 
 
-_DEFAULT_IDENTITY_PATH = Path(
-    os.environ.get(
-        "PRAISONAI_IDENTITY_PATH",
-        os.path.expanduser("~/.praisonai/identity.json"),
-    )
-)
+def _default_identity_path() -> Path:
+    """``$PRAISONAI_IDENTITY_PATH``, else ``identity.json`` in the data dir.
+
+    Resolved per resolver, not at import, so ``PRAISONAI_HOME`` and an
+    environment set after import are honoured.
+    """
+    env_path = os.environ.get("PRAISONAI_IDENTITY_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    from ..paths import get_data_dir
+
+    return get_data_dir() / "identity.json"
 
 
 class FileIdentityResolver(InMemoryIdentityResolver):
@@ -134,7 +140,8 @@ class FileIdentityResolver(InMemoryIdentityResolver):
     Loads links from disk on construction; persists on every mutation
     via atomic temp-file + ``os.replace``. Thread-safe.
 
-    Default path: ``$PRAISONAI_IDENTITY_PATH`` or ``~/.praisonai/identity.json``.
+    Default path: ``$PRAISONAI_IDENTITY_PATH``, else ``identity.json`` in the
+    PraisonAI data dir (``$PRAISONAI_HOME`` or ``~/.praisonai``).
 
     Storage format (version 2)::
 
@@ -165,7 +172,7 @@ class FileIdentityResolver(InMemoryIdentityResolver):
 
     def __init__(self, path: Optional[Path | str] = None) -> None:
         super().__init__()
-        self._path: Path = Path(path) if path else _DEFAULT_IDENTITY_PATH
+        self._path: Path = Path(path) if path else _default_identity_path()
         self._unsupported_version = False
         self._unsupported_version_value: object = None
         # Last state known to be on disk, restored if a mutation is
