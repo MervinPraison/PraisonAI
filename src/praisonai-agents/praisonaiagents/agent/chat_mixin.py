@@ -4836,8 +4836,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # surface as chat(stream=True) -> None (#5737).
             try:
                 # First attempt: try with streaming enabled for better user experience
-                _em = _existing_stream_emitter(self)
-                stream_callback = _em.emit if _em is not None else None
+                stream_emitter = _existing_stream_emitter(self)
+                stream_callback = stream_emitter.emit if stream_emitter is not None else None
                 streaming_response = run_completion(
                     cancel_token=cancel_token,
                     messages=messages,
@@ -4888,8 +4888,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # NEW: Unified protocol dispatch path (Issue #1304, #1362)
             # UNIFIED: Single protocol-driven dispatch path (fixes DRY violation)
             # All LLM providers now go through unified dispatcher for consistency and maintainability
-            _em = _existing_stream_emitter(self)
-            stream_callback = _em.emit if _em is not None else None
+            stream_emitter = _existing_stream_emitter(self)
+            stream_callback = stream_emitter.emit if stream_emitter is not None else None
             _raise_failed_stream_request(self)
             if request_error is not None:
                 raise request_error
