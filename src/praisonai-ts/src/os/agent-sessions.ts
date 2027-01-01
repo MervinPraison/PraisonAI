@@ -17,6 +17,7 @@
  * Tools, hooks, knowledge, learnings, budget, approval and the model client
  * stay shared with the template. So does a memory file or a custom memory
  * store, because sharing it between conversations is what it is for.
+ * `Agent` subclasses (including `#private` fields) are isolated by `forkAgent()`.
  * An object that is not an SDK Agent (a test double, a custom `chat()` object)
  * cannot be copied safely and is used as it is, as in Python.
  */

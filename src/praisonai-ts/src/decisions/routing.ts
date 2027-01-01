@@ -2,9 +2,7 @@ import type { QuestionSpec, SystemOneResult } from './system-one';
 import { getChoice, systemOne } from './system-one';
 import { startWithoutHistory } from '../agent/run-scope';
 
-function hasOwnRoute(routes: Record<string, RouteTarget>, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(routes, key);
-}
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 
 export interface AgentLike {
   start(prompt: string): Promise<unknown> | unknown;
@@ -16,11 +14,21 @@ export interface DecisionRoutePlan {
   routeQuestion?: string;
   decisionModel?: string;
   apiBase?: string;
+  apiKey?: string;
   stateKey?: string;
   questions: Record<string, QuestionSpec>;
   routes: Record<string, RouteTarget>;
   fallbackRoute?: string;
   minConfidence?: number;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export interface TriageDecisionOptions extends Pick<
+  DecisionRoutePlan,
+  'questions' | 'decisionModel' | 'apiBase' | 'apiKey' | 'stateKey' | 'timeoutMs' | 'fetchImpl'
+> {
+  extraState?: Record<string, unknown>;
 }
 
 export function defaultTicketTriageQuestions(): Record<string, QuestionSpec> {
@@ -43,40 +51,53 @@ export function defaultTicketTriageQuestions(): Record<string, QuestionSpec> {
   };
 }
 
+export async function triageDecision(
+  message: string,
+  { stateKey = 'message', extraState, questions, decisionModel: model, apiBase, apiKey, timeoutMs, fetchImpl }: TriageDecisionOptions,
+): Promise<SystemOneResult> {
+  return systemOne({ ...extraState, [stateKey]: message }, questions, { model, apiBase, apiKey, timeoutMs, fetchImpl });
+}
+
+export const triage_decision = triageDecision;
+
 export async function triagedStart(
   prompt: string,
   plan: DecisionRoutePlan,
   createAgent?: (model: string) => AgentLike,
-): Promise<{ decision: SystemOneResult; route: string; response: unknown }> {
-  const stateKey = plan.stateKey ?? 'message';
-  const routeQuestion = plan.routeQuestion ?? 'team';
-  const decision = await systemOne({ [stateKey]: prompt }, plan.questions, {
-    model: plan.decisionModel,
-    apiBase: plan.apiBase,
-  });
-  let route = getChoice(decision, routeQuestion);
-  const conf = decision.answers[routeQuestion]?.confidence;
-  if (plan.minConfidence != null && (conf == null || conf < plan.minConfidence)) {
-    route = plan.fallbackRoute ?? route;
+  extraState?: Record<string, unknown>,
+): Promise<{ decision: SystemOneResult; route: string; confidence?: number; response: unknown }> {
+  const { routeQuestion: rq = 'team', fallbackRoute, minConfidence, routes } = plan;
+  const decision = await triageDecision(prompt, { ...plan, extraState });
+  let route = getChoice(decision, rq);
+  const conf = decision.answers[rq]?.confidence;
+  if ((minConfidence != null && (conf == null || conf < minConfidence)) || !route || !hasOwn(routes, route)) {
+    route = fallbackRoute ?? route;
   }
-  if (!route || !hasOwnRoute(plan.routes, route)) {
-    route = plan.fallbackRoute ?? route;
+  if (!route || !hasOwn(routes, route)) throw new Error(`No route for ${rq}=${String(route)}`);
+  const target = routes[route];
+  const response = typeof target === 'string'
+    ? (createAgent ? await startWithoutHistory(createAgent(target), prompt) : (() => { throw new Error('createAgent required when route target is a model string'); })())
+    : typeof target === 'function' ? await target(decision) : await startWithoutHistory(target, prompt);
+  return { decision, route, confidence: conf, response };
+}
+
+export class DecisionTriageRouter {
+  constructor(
+    public readonly plan: DecisionRoutePlan,
+    private readonly createAgent?: (model: string) => AgentLike,
+  ) {
+    const qs = plan?.questions, keys = qs ? Object.keys(qs) : [];
+    if (!keys.length) throw new Error('DecisionRoutePlan requires a non-empty questions mapping');
+    const rq = plan.routeQuestion ?? 'team';
+    if (!hasOwn(qs, rq)) throw new Error(`routeQuestion '${rq}' missing from questions keys [${keys.join(', ')}]`);
+    if (qs[rq]?.type !== 'choice') throw new Error(`routeQuestion '${rq}' must be a choice question, got type '${String(qs[rq]?.type)}'`);
   }
-  if (!route || !hasOwnRoute(plan.routes, route)) {
-    throw new Error(`No route for ${routeQuestion}=${String(route)}`);
+
+  decide(message: string, extraState?: Record<string, unknown>): Promise<SystemOneResult> {
+    return triageDecision(message, { ...this.plan, extraState });
   }
-  const target = plan.routes[route];
-  let response: unknown;
-  if (typeof target === 'string') {
-    if (!createAgent) {
-      throw new Error('createAgent required when route target is a model string');
-    }
-    response = await startWithoutHistory(createAgent(target), prompt);
-  } else if (typeof target === 'function') {
-    response = await target(decision);
-  } else {
-    // One route may serve many callers: keep their requests apart.
-    response = await startWithoutHistory(target, prompt);
+
+  start(prompt: string, extraState?: Record<string, unknown>) {
+    return triagedStart(prompt, this.plan, this.createAgent, extraState);
   }
-  return { decision, route, response };
 }

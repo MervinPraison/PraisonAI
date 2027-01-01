@@ -1,6 +1,6 @@
 # Feature Parity Tracker
 
-> **Version:** 1.7.6 | **Last Updated:** 2026-12-30
+> **Version:** 1.7.6 | **Last Updated:** 2027-01-01
 > **Source of Truth:** Python SDK (praisonaiagents)
 
 > [!IMPORTANT]
@@ -24,13 +24,13 @@
 |--------|-------|
 | Python Core Features | 435 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2304 |
-| **Gap Count** | **4** |
+| TypeScript Features | 2311 |
+| **Gap Count** | **1** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
 | P1 (High) | 0 |
 | P2 (Medium) | 0 |
-| P3 (Low) | 4 |
+| P3 (Low) | 1 |
 
 ## Gap Matrix
 
@@ -176,14 +176,11 @@
 | `validate` | ✅ | ✅ | low | ✅ exported |
 | `validate\_metadata` | ✅ | ✅ | low | ✅ exported |
 
-### P3_Advanced (304 exported, 0 stub, 4 missing)
+### P3_Advanced (307 exported, 0 stub, 1 missing)
 
 | Feature | Python | TypeScript | Effort | Status |
 |---------|--------|------------|--------|--------|
-| `DecisionTriageRouter` | ✅ | ❌ | high | ⏳ missing |
-| `asystem\_one` | ✅ | ❌ | low | ⏳ missing |
 | `require\_approval` | ✅ | ❌ | low | ⏳ missing |
-| `triage\_decision` | ✅ | ❌ | low | ⏳ missing |
 | `A2A` | ✅ | ✅ | low | ✅ exported |
 | `A2UI` | ✅ | ✅ | low | ✅ exported |
 | `AGGRESSIVE\_POLICY` | ✅ | ✅ | low | ✅ exported |
@@ -251,6 +248,7 @@
 | `CorpusStats` | ✅ | ✅ | high | ✅ exported |
 | `CustomToolUseEvent` | ✅ | ✅ | high | ✅ exported |
 | `DecisionRoutePlan` | ✅ | ✅ | high | ✅ exported |
+| `DecisionTriageRouter` | ✅ | ✅ | high | ✅ exported |
 | `DefaultsConfig` | ✅ | ✅ | low | ✅ exported |
 | `DictCondition` | ✅ | ✅ | high | ✅ exported |
 | `DoomLoopDetector` | ✅ | ✅ | high | ✅ exported |
@@ -397,6 +395,7 @@
 | `allow\_model\_requests` → `allowModelRequests` | ✅ | ✅ | low | ✅ exported |
 | `apply\_config\_defaults` | ✅ | ✅ | low | ✅ exported |
 | `async\_display\_callbacks` | ✅ | ✅ | low | ✅ exported |
+| `asystem\_one` | ✅ | ✅ | low | ✅ exported |
 | `choice\_question` → `choiceQuestion` | ✅ | ✅ | low | ✅ exported |
 | `clean\_triple\_backticks` | ✅ | ✅ | low | ✅ exported |
 | `collapse` | ✅ | ✅ | low | ✅ exported |
@@ -483,6 +482,7 @@
 | `tools` | ✅ | ✅ | low | ✅ exported |
 | `trace\_context` | ✅ | ✅ | low | ✅ exported |
 | `track\_workflow` | ✅ | ✅ | low | ✅ exported |
+| `triage\_decision` | ✅ | ✅ | low | ✅ exported |
 | `triaged\_start` → `triagedStart` | ✅ | ✅ | low | ✅ exported |
 | `unregister\_toolset` | ✅ | ✅ | low | ✅ exported |
 | `validate\_config` | ✅ | ✅ | low | ✅ exported |
@@ -858,10 +858,10 @@ import { ApprovalCallbackFn, ApprovalDecision, ApprovalRequest, DisplayCallbackD
 </details>
 
 <details>
-<summary><strong>integrations</strong> (58 exports)</summary>
+<summary><strong>integrations</strong> (59 exports)</summary>
 
 ```typescript
-import { BaseObservabilityProvider, BaseVectorStore, BaseVoiceProvider, ChromaVectorStore, ColumnSchema, ComputerAction, ComputerUseClient, ComputerUseConfig, ComputerUseTools, ConsoleObservabilityProvider... } from 'praisonai';
+import { BaseObservabilityProvider, BaseVectorStore, BaseVoiceProvider, ChromaVectorStore, ColumnSchema, ComputerAction, ComputerUseCapabilities, ComputerUseClient, ComputerUseConfig, ComputerUseTools... } from 'praisonai';
 ```
 
 </details>
@@ -921,7 +921,7 @@ import { AgentApp, AgentAppConfig, AgentAppOptions, AgentAppProtocol, AgentOS, A
 </details>
 
 <details>
-<summary><strong>other</strong> (600 exports)</summary>
+<summary><strong>other</strong> (606 exports)</summary>
 
 ```typescript
 import { A2UI, A2UIAdapter, A2UINotInstalledError, A2UISystemPromptOptions, A2UIToolResultProtocol, A2UI_MIME_TYPE, AGENT_ERROR_KINDS, ARITY, AUTONOMY_PRESETS, ActionRecord... } from 'praisonai';
