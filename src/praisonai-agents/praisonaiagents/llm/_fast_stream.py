@@ -57,6 +57,8 @@ class _Events:
                 data.append(line[6:])
             elif line.startswith(b"data:"):
                 data.append(line[5:])
+            elif line == b"data":
+                data.append(b"")
         return found
 
 

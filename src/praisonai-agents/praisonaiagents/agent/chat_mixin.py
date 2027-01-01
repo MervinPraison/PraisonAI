@@ -311,13 +311,22 @@ def _existing_stream_emitter(agent):
     """Return an already-initialized stream emitter without triggering lazy creation."""
     getter = getattr(agent, "_get_existing_stream_emitter", None)
     if getter is not None:
-        return getter()
+        emitter = getter()
+        if emitter is not None:
+            return emitter
     inst_dict = getattr(agent, "__dict__", None)
     if inst_dict is not None:
-        if "_stream_emitter" in inst_dict:
-            return inst_dict["_stream_emitter"]
-        if "stream_emitter" in inst_dict:
-            return inst_dict["stream_emitter"]
+        emitter = inst_dict.get("_stream_emitter")
+        if emitter is not None:
+            return emitter
+        emitter = inst_dict.get("stream_emitter")
+        if emitter is not None:
+            return emitter
+    for cls in type(agent).__mro__:
+        cls_dict = cls.__dict__
+        if "stream_emitter" in cls_dict:
+            val = cls_dict["stream_emitter"]
+            return None if isinstance(val, property) else val
     return None
 
 
@@ -8888,8 +8897,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     StreamEvent = StreamEventType = None
                     if _emit_stream:
                         from ..streaming.events import StreamEvent, StreamEventType
+                    from .memory_mixin import MemoryMixin as _MemoryMixin
+                    _persist_fn = getattr(self, "_persist_assistant_delta", None)
+                    _persist_overridden = (
+                        _persist_fn is not None
+                        and getattr(_persist_fn, "__func__", None) is not _MemoryMixin._persist_assistant_delta
+                    )
                     _store = getattr(self, "_session_store", None)
-                    _can_persist_delta = (
+                    _can_persist_delta = _persist_overridden or (
                         _store is not None
                         and getattr(self, "_session_id", None) is not None
                         and getattr(_store, "upsert_partial_assistant_message", None) is not None
@@ -8971,79 +8986,85 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         nonlocal _part_budget_error
                         _part_budget_error = exc
 
-                    if _continuation.remaining > 0:
+                    _wrapped_continuation = _continuation.remaining > 0
+                    if _wrapped_continuation:
                         provider_stream = continue_cut_stream(
                             provider_stream, completion_args["messages"], _continuation,
                             _continue_with(completion_args, _record_part, _set_part_budget_error), _close_quietly)
                     # A typed answer is the text of the last round only: hold each round's
                     # text until it is known that no tool call follows it.
                     _hold_text = bool(schema_model and completion_args.get("tools"))
-                    for chunk in provider_stream:
-                        _last = chunk
-                        if getattr(chunk, "usage", None):
-                            _stream_usage = chunk
-                        # Azure opens with a content-filter chunk and usage
-                        # chunks carry no choices; skip them, as the follow-up
-                        # loop below does (F-10).
-                        choices = chunk.choices
-                        if not choices:
-                            continue
-                        choice0 = choices[0]
-                        if getattr(choice0, "finish_reason", None):
-                            _finish = chunk
-                        delta = choice0.delta
-                        reasoning = (
-                            delta._raw.get("reasoning_content")
-                            if isinstance(delta, _FastView)
-                            else getattr(delta, "reasoning_content", None)
-                        )
-                        if isinstance(reasoning, str) and reasoning:
-                            response_reasoning.append(reasoning)
-                            if _emit_stream:
-                                _stream_emitter.emit(StreamEvent(
-                                    type=StreamEventType.DELTA_TEXT,
-                                    timestamp=time_module.perf_counter(),
-                                    content=reasoning,
-                                    is_reasoning=True,
-                                ))
-                        
-                        # Ignore empty opening deltas when tracking emitted text.
-                        chunk_content = delta.content
-                        if chunk_content:
-                            response_parts.append(chunk_content)
-                            if _emit_stream:
-                                last_content_time = time_module.perf_counter()
-                                # Emit FIRST_TOKEN on first content
-                                if not first_token_emitted:
-                                    _stream_emitter.emit(StreamEvent(
-                                        type=StreamEventType.FIRST_TOKEN,
-                                        timestamp=last_content_time,
-                                        content=chunk_content
-                                    ))
-                                    first_token_emitted = True
-                                else:
-                                    # Emit DELTA_TEXT for subsequent tokens
+                    try:
+                        for chunk in provider_stream:
+                            _last = chunk
+                            if getattr(chunk, "usage", None):
+                                _stream_usage = chunk
+                            # Azure opens with a content-filter chunk and usage
+                            # chunks carry no choices; skip them, as the follow-up
+                            # loop below does (F-10).
+                            choices = chunk.choices
+                            if not choices:
+                                continue
+                            choice0 = choices[0]
+                            if getattr(choice0, "finish_reason", None):
+                                _finish = chunk
+                            delta = choice0.delta
+                            reasoning = (
+                                delta._raw.get("reasoning_content")
+                                if isinstance(delta, _FastView)
+                                else getattr(delta, "reasoning_content", None)
+                            )
+                            if isinstance(reasoning, str) and reasoning:
+                                response_reasoning.append(reasoning)
+                                if _emit_stream:
                                     _stream_emitter.emit(StreamEvent(
                                         type=StreamEventType.DELTA_TEXT,
-                                        timestamp=last_content_time,
-                                        content=chunk_content
+                                        timestamp=time_module.perf_counter(),
+                                        content=reasoning,
+                                        is_reasoning=True,
                                     ))
                             
-                            # Flush the growing partial turn so an interrupt
-                            # mid stream retains it in the store (Issue #5407,
-                            # debounced).
-                            if _can_persist_delta:
-                                if time_module.monotonic() - getattr(self, "_partial_persist_last", 0.0) >= 0.2:
-                                    self._persist_assistant_delta("".join(response_parts))
-                            if not _hold_text:
-                                _yielded_text = True
-                                yield chunk_content
-                        
-                        # Handle tool calls (accumulate but don't yield as chunks)
-                        tool_calls = getattr(delta, 'tool_calls', None)
-                        if tool_calls:
-                            for tool_call_delta in tool_calls:
-                                stream_tool_calls.add(tool_call_delta)
+                            # Ignore empty opening deltas when tracking emitted text.
+                            chunk_content = delta.content
+                            if chunk_content:
+                                response_parts.append(chunk_content)
+                                if _emit_stream:
+                                    last_content_time = time_module.perf_counter()
+                                    # Emit FIRST_TOKEN on first content
+                                    if not first_token_emitted:
+                                        _stream_emitter.emit(StreamEvent(
+                                            type=StreamEventType.FIRST_TOKEN,
+                                            timestamp=last_content_time,
+                                            content=chunk_content
+                                        ))
+                                        first_token_emitted = True
+                                    else:
+                                        # Emit DELTA_TEXT for subsequent tokens
+                                        _stream_emitter.emit(StreamEvent(
+                                            type=StreamEventType.DELTA_TEXT,
+                                            timestamp=last_content_time,
+                                            content=chunk_content
+                                        ))
+                                
+                                # Flush the growing partial turn so an interrupt
+                                # mid stream retains it in the store (Issue #5407,
+                                # debounced).
+                                if _can_persist_delta:
+                                    if _persist_overridden or time_module.monotonic() - getattr(self, "_partial_persist_last", 0.0) >= 0.2:
+                                        self._persist_assistant_delta("".join(response_parts))
+                                if not _hold_text:
+                                    _yielded_text = True
+                                    yield chunk_content
+                            
+                            # Handle tool calls (accumulate but don't yield as chunks)
+                            tool_calls = getattr(delta, 'tool_calls', None)
+                            if tool_calls:
+                                for tool_call_delta in tool_calls:
+                                    stream_tool_calls.add(tool_call_delta)
+                    finally:
+                        if not _wrapped_continuation:
+                            _close_quietly(provider_stream)
+                            provider_stream = None
                     
                     response_text = "".join(response_parts)
                     active_stream["text"] = response_text
@@ -9478,65 +9499,71 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 nonlocal _followup_part_budget_error
                                 _followup_part_budget_error = exc
 
-                            if _continuation.remaining > 0:
+                            _wrapped_followup = _continuation.remaining > 0
+                            if _wrapped_followup:
                                 provider_stream = continue_cut_stream(
                                     provider_stream, _unprepared["messages"], _continuation,
                                     _continue_with(_unprepared, _record_followup_part, _set_followup_budget_error),
                                     _close_quietly)
-                            for followup_chunk in provider_stream:
-                                _last = followup_chunk
-                                if getattr(followup_chunk, "usage", None):
-                                    _followup_usage = followup_chunk
-                                _fchoices = followup_chunk.choices
-                                if not _fchoices:
-                                    continue
-                                _fchoice0 = _fchoices[0]
-                                if getattr(_fchoice0, "finish_reason", None):
-                                    _finish = followup_chunk
-                                _fdelta = _fchoice0.delta
-                                _refusal = _refusal or getattr(_fdelta, "refusal", None)
-                                reasoning = (
-                                    _fdelta._raw.get("reasoning_content")
-                                    if isinstance(_fdelta, _FastView)
-                                    else getattr(_fdelta, "reasoning_content", None)
-                                )
-                                if isinstance(reasoning, str) and reasoning:
-                                    followup_reasoning.append(reasoning)
-                                    if _emit_stream:
-                                        _stream_emitter.emit(StreamEvent(
-                                            type=StreamEventType.DELTA_TEXT,
-                                            timestamp=time_module.perf_counter(),
-                                            content=reasoning,
-                                            is_reasoning=True,
-                                        ))
-                                _ftool_calls = getattr(_fdelta, 'tool_calls', None)
-                                if _ftool_calls:
-                                    for _tcd in _ftool_calls:
-                                        _next_stream_calls.add(_tcd)
-                                piece = _fdelta.content
-                                if piece:
-                                    followup_parts.append(piece)
-                                    if _emit_stream:
-                                        event_type = (
-                                            StreamEventType.FIRST_TOKEN
-                                            if followup_last_content_time is None
-                                            else StreamEventType.DELTA_TEXT
-                                        )
-                                        followup_last_content_time = time_module.perf_counter()
-                                        _stream_emitter.emit(StreamEvent(
-                                            type=event_type,
-                                            timestamp=followup_last_content_time,
-                                            content=piece,
-                                        ))
-                                    # Flush the post-tool answer incrementally too so
-                                    # an interrupt during the follow-up keeps it
-                                    # (Issue #5407, debounced).
-                                    if _can_persist_delta:
-                                        if time_module.monotonic() - getattr(self, "_partial_persist_last", 0.0) >= 0.2:
-                                            self._persist_assistant_delta("".join(followup_parts))
-                                    if not _hold_text:
-                                        _yielded_text = True
-                                        yield piece
+                            try:
+                                for followup_chunk in provider_stream:
+                                    _last = followup_chunk
+                                    if getattr(followup_chunk, "usage", None):
+                                        _followup_usage = followup_chunk
+                                    _fchoices = followup_chunk.choices
+                                    if not _fchoices:
+                                        continue
+                                    _fchoice0 = _fchoices[0]
+                                    if getattr(_fchoice0, "finish_reason", None):
+                                        _finish = followup_chunk
+                                    _fdelta = _fchoice0.delta
+                                    _refusal = _refusal or getattr(_fdelta, "refusal", None)
+                                    reasoning = (
+                                        _fdelta._raw.get("reasoning_content")
+                                        if isinstance(_fdelta, _FastView)
+                                        else getattr(_fdelta, "reasoning_content", None)
+                                    )
+                                    if isinstance(reasoning, str) and reasoning:
+                                        followup_reasoning.append(reasoning)
+                                        if _emit_stream:
+                                            _stream_emitter.emit(StreamEvent(
+                                                type=StreamEventType.DELTA_TEXT,
+                                                timestamp=time_module.perf_counter(),
+                                                content=reasoning,
+                                                is_reasoning=True,
+                                            ))
+                                    _ftool_calls = getattr(_fdelta, 'tool_calls', None)
+                                    if _ftool_calls:
+                                        for _tcd in _ftool_calls:
+                                            _next_stream_calls.add(_tcd)
+                                    piece = _fdelta.content
+                                    if piece:
+                                        followup_parts.append(piece)
+                                        if _emit_stream:
+                                            event_type = (
+                                                StreamEventType.FIRST_TOKEN
+                                                if followup_last_content_time is None
+                                                else StreamEventType.DELTA_TEXT
+                                            )
+                                            followup_last_content_time = time_module.perf_counter()
+                                            _stream_emitter.emit(StreamEvent(
+                                                type=event_type,
+                                                timestamp=followup_last_content_time,
+                                                content=piece,
+                                            ))
+                                        # Flush the post-tool answer incrementally too so
+                                        # an interrupt during the follow-up keeps it
+                                        # (Issue #5407, debounced).
+                                        if _can_persist_delta:
+                                            if _persist_overridden or time_module.monotonic() - getattr(self, "_partial_persist_last", 0.0) >= 0.2:
+                                                self._persist_assistant_delta("".join(followup_parts))
+                                        if not _hold_text:
+                                            _yielded_text = True
+                                            yield piece
+                            finally:
+                                if not _wrapped_followup:
+                                    _close_quietly(provider_stream)
+                                    provider_stream = None
                             followup_text = "".join(followup_parts)
                             active_stream["text"] = followup_text
                             active_stream["parts"] = None

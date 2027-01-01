@@ -561,3 +561,137 @@ class TestIterStreamHotPathAndPersistence:
         agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent")
         history = [{"role": "user", "content": f"m{i}"} for i in range(100)]
         assert agent._history_with_images(history) is history
+
+    def test_intermediate_provider_stream_closed_between_tool_rounds_when_continuation_off(
+        self, monkeypatch, tmp_path
+    ):
+        from praisonaiagents import Agent
+        from praisonaiagents.config.feature_configs import ExecutionConfig
+        from praisonaiagents.llm import openai_client
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setattr(openai_client, "_global_client", None)
+
+        def ping(msg: str) -> str:
+            """Echo a message."""
+            return f"pong:{msg}"
+
+        closed = []
+
+        class _TrackedStream:
+            def __init__(self, tag, items):
+                self._tag = tag
+                self._items = iter(items)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self._items)
+
+            def close(self):
+                closed.append(self._tag)
+
+        def _chunk(content=None, tool_calls=None, finish=None):
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content=content, tool_calls=tool_calls, refusal=None),
+                        finish_reason=finish,
+                    )
+                ],
+                usage=None,
+            )
+
+        round1_tc = SimpleNamespace(
+            index=0,
+            id="call_1",
+            type="function",
+            function=SimpleNamespace(name="ping", arguments='{"msg":"ok"}'),
+        )
+        streams = [
+            _TrackedStream("round1", [_chunk(tool_calls=[round1_tc]), _chunk(finish="tool_calls")]),
+            _TrackedStream("round2", [_chunk(content="done"), _chunk(finish="stop")]),
+        ]
+
+        agent = Agent(
+            instructions="Be concise.",
+            llm="gpt-4o-mini",
+            tools=[ping],
+            output="silent",
+            execution=ExecutionConfig(output_continuation=False),
+        )
+        fake_completions = SimpleNamespace(create=lambda **kw: streams.pop(0))
+        fake_sync_client = SimpleNamespace(chat=SimpleNamespace(completions=fake_completions))
+        monkeypatch.setattr(agent._openai_client, "_sync_client", fake_sync_client, raising=False)
+        monkeypatch.setattr(type(agent._openai_client), "sync_client", property(lambda _s: fake_sync_client))
+
+        out = "".join(agent.iter_stream("run ping"))
+        assert out == "done"
+        assert closed == ["round1", "round2"]
+
+    def test_existing_stream_emitter_finds_plain_attr_on_tool_execution_mixin_subclass(self):
+        from praisonaiagents.agent.chat_mixin import _existing_stream_emitter
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        fake = SimpleNamespace(emit=lambda e: None, has_callbacks=True)
+
+        class _InstanceAttrSubclass(ToolExecutionMixin):
+            def __init__(self):
+                self.stream_emitter = fake
+
+        class _ClassAttrSubclass(ToolExecutionMixin):
+            stream_emitter = fake
+
+        class _PropertySubclass(ToolExecutionMixin):
+            created = False
+
+            @property
+            def stream_emitter(self):
+                type(self).created = True
+                return fake
+
+        assert _existing_stream_emitter(_InstanceAttrSubclass()) is fake
+        assert _existing_stream_emitter(_ClassAttrSubclass()) is fake
+        prop_obj = _PropertySubclass()
+        assert _existing_stream_emitter(prop_obj) is None
+        assert _PropertySubclass.created is False
+
+    def test_overridden_persist_assistant_delta_is_still_called(self, monkeypatch, tmp_path):
+        from praisonaiagents import Agent
+        from praisonaiagents.llm import openai_client
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setattr(openai_client, "_global_client", None)
+
+        pieces = [
+            _sse_event({"role": "assistant", "content": ""}),
+            _sse_event({"content": "hi "}),
+            _sse_event({"content": "there"}),
+            _sse_event({}, finish="stop"),
+            b"data: [DONE]\n\n",
+        ]
+        srv = _SSEServer([pieces])
+        try:
+            monkeypatch.setenv("OPENAI_BASE_URL", srv.url)
+            agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent")
+            recorded = []
+            monkeypatch.setattr(
+                agent,
+                "_persist_assistant_delta",
+                lambda content, *, force=False: recorded.append((content, force)),
+            )
+            assert "".join(agent.iter_stream("hello")) == "hi there"
+            assert recorded == [("hi ", False), ("hi there", False)]
+        finally:
+            srv.close()
+
+    def test_sse_events_bare_data_line_whatwg_parity(self):
+        from praisonaiagents.llm._fast_stream import _Events
+
+        ev = _Events()
+        assert ev.feed(b"data\n\n") == [""]
+        assert ev.feed(b"data: line1\ndata\ndata: line2\n\n") == ["line1\n\nline2"]
+        assert ev.feed(b"data:\n\n") == [""]
