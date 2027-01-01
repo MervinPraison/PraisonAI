@@ -51,14 +51,19 @@ export function defaultTicketTriageQuestions(): Record<string, QuestionSpec> {
   };
 }
 
-export async function triageDecision(
+/** Ask the decision model the questions of `plan`, without starting an agent. Python: `triage_decision`. */
+export function triageDecision(
   message: string,
-  { stateKey = 'message', extraState, questions, decisionModel: model, apiBase, apiKey, timeoutMs, fetchImpl }: TriageDecisionOptions,
+  plan: DecisionRoutePlan | TriageDecisionOptions,
+  extraState?: Record<string, unknown>,
 ): Promise<SystemOneResult> {
-  return systemOne({ ...extraState, [stateKey]: message }, questions, { model, apiBase, apiKey, timeoutMs, fetchImpl });
+  const { stateKey = 'message', questions, decisionModel: model, apiBase, apiKey, timeoutMs, fetchImpl } = plan;
+  return systemOne(
+    { ...('extraState' in plan ? plan.extraState : undefined), ...extraState, [stateKey]: message },
+    questions,
+    { model, apiBase, apiKey, timeoutMs, fetchImpl },
+  );
 }
-
-export const triage_decision = triageDecision;
 
 export async function triagedStart(
   prompt: string,
@@ -67,7 +72,7 @@ export async function triagedStart(
   extraState?: Record<string, unknown>,
 ): Promise<{ decision: SystemOneResult; route: string; confidence?: number; response: unknown }> {
   const { routeQuestion: rq = 'team', fallbackRoute, minConfidence, routes } = plan;
-  const decision = await triageDecision(prompt, { ...plan, extraState });
+  const decision = await triageDecision(prompt, plan, extraState);
   let route = getChoice(decision, rq);
   const conf = decision.answers[rq]?.confidence;
   if ((minConfidence != null && (conf == null || conf < minConfidence)) || !route || !hasOwn(routes, route)) {
@@ -81,6 +86,7 @@ export async function triagedStart(
   return { decision, route, confidence: conf, response };
 }
 
+/** A plan that is kept, to triage many requests. Python: `DecisionTriageRouter`. */
 export class DecisionTriageRouter {
   constructor(
     public readonly plan: DecisionRoutePlan,
@@ -94,7 +100,7 @@ export class DecisionTriageRouter {
   }
 
   decide(message: string, extraState?: Record<string, unknown>): Promise<SystemOneResult> {
-    return triageDecision(message, { ...this.plan, extraState });
+    return triageDecision(message, this.plan, extraState);
   }
 
   start(prompt: string, extraState?: Record<string, unknown>) {
