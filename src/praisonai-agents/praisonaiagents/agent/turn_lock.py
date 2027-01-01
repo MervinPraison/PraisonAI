@@ -54,7 +54,10 @@ class _Turn:
         whole = self.whole
         branches = whole.branches
         if branches is None:
-            branches = whole.branches = []
+            with _create_guard:
+                branches = whole.branches
+                if branches is None:
+                    branches = whole.branches = []
         branches.append(branch)
         token = _turn.set(branch)
         try:
@@ -258,6 +261,10 @@ def awaited(work, *, batch=False):
     if turn is None:
         return work
     turn.lent = True
+    if batch and turn.whole.branches is None:
+        with _create_guard:
+            if turn.whole.branches is None:
+                turn.whole.branches = []
     here = turn.branch if batch else turn.here
     if not asyncio.iscoroutine(work):
         return here()(work)
@@ -476,8 +483,9 @@ def serial_turn(method):
             with lock:
                 turn = _owners[lock] = _Turn()
                 turn_token = _turn.set(turn)
-                before_place, turn.place = turn.place, _place()
+                before_place = turn.place
                 try:
+                    turn.place = _place()
                     active = _turn_ids.get()
                     run_id = active.get(agent_id) or uuid4().hex
                     ids_token = _turn_ids.set({**active, agent_id: run_id})
@@ -535,8 +543,9 @@ def serial_aturn(method):
                 try:
                     turn = _owners[lock] = _Turn()
                     turn_token = _turn.set(turn)
-                    before_place, turn.place = turn.place, _place()
+                    before_place = turn.place
                     try:
+                        turn.place = _place()
                         active = _turn_ids.get()
                         run_id = active.get(agent_id) or uuid4().hex
                         ids_token = _turn_ids.set({**active, agent_id: run_id})

@@ -171,8 +171,78 @@ class LLMProviderRegistry(PluginRegistry[ProviderType]):
                 for alias in aliases:
                     self.unregister(alias)
         
-        # Use parent class registration
+        # Use parent class registration (mirrors default-registry updates to core)
         self.register(name, provider, aliases=aliases)
+
+    def register(
+        self,
+        name: str,
+        plugin: ProviderType,
+        *,
+        aliases: Optional[List[str]] = None,
+    ) -> None:
+        """Register a provider and mirror default-registry user entries to core."""
+        super().register(name, plugin, aliases=aliases)
+        if (
+            self is LLMProviderRegistry.__dict__.get("_default_instance")
+            and not getattr(_gateway_registration_local, "active", False)
+        ):
+            from praisonaiagents.llm.provider_registry import (
+                register_llm_provider as _core_register,
+            )
+            _core_register(name, plugin, override=True, aliases=aliases)
+
+    def unregister(self, name: str) -> bool:
+        """Unregister a provider (and mirror default-registry removal to core)."""
+        removed = super().unregister(name)
+        if (
+            self is LLMProviderRegistry.__dict__.get("_default_instance")
+            and not getattr(_gateway_registration_local, "active", False)
+        ):
+            from praisonaiagents.llm.provider_registry import (
+                unregister_llm_provider as _core_unregister,
+            )
+            removed = _core_unregister(name) or removed
+        return removed
+
+    def is_available(self, name: str) -> bool:
+        """Check availability in this registry (falling back to core for default)."""
+        if super().is_available(name):
+            return True
+        if self is LLMProviderRegistry.__dict__.get("_default_instance"):
+            from praisonaiagents.llm.provider_registry import (
+                has_llm_provider as _core_has,
+            )
+            return _core_has(name)
+        return False
+
+    def resolve(self, name: str) -> ProviderType:
+        """Resolve a provider (falling back to core for default registry)."""
+        try:
+            return super().resolve(name)
+        except ValueError:
+            if self is LLMProviderRegistry.__dict__.get("_default_instance"):
+                from praisonaiagents.llm.provider_registry import (
+                    get_llm_provider as _core_get,
+                )
+                core_provider = _core_get(name)
+                if core_provider is not None:
+                    return core_provider
+            raise
+
+    def list_names(self) -> List[str]:
+        """List provider names (including Tier 1 registrations for default registry)."""
+        names = list(super().list_names())
+        if self is LLMProviderRegistry.__dict__.get("_default_instance"):
+            from praisonaiagents.llm.provider_registry import (
+                list_llm_providers as _core_list,
+            )
+            seen = set(names)
+            for name in _core_list():
+                if name not in seen:
+                    names.append(name)
+                    seen.add(name)
+        return names
     
     # Inherit unregister, is_available, list_names from parent
     # Add backwards compatibility aliases
@@ -211,6 +281,7 @@ class LLMProviderRegistry(PluginRegistry[ProviderType]):
 # Guard so gateway providers are registered exactly once, on first registry use.
 _gateways_registered = False
 _gateways_lock = threading.Lock()
+_gateway_registration_local = threading.local()
 
 
 def _ensure_gateways_registered() -> None:
@@ -235,12 +306,15 @@ def _ensure_gateways_registered() -> None:
         # back into get_default_llm_registry() -> _ensure_gateways_registered();
         # setting the flag first makes that re-entrant call a cheap no-op.
         _gateways_registered = True
+        _gateway_registration_local.active = True
         try:
             from .gateways import register_gateway_providers
             register_gateway_providers()
         except ImportError:
             # Gateways module not available, skip registration
             pass
+        finally:
+            _gateway_registration_local.active = False
 
 
 # Default registry access - replaced by LLMProviderRegistry.default()
@@ -502,3 +576,5 @@ def _reset_default_registry() -> None:
     # Reset the run-once guard so gateways re-register on next registry access.
     global _gateways_registered
     _gateways_registered = False
+    from praisonaiagents.llm.provider_registry import clear_llm_providers
+    clear_llm_providers()

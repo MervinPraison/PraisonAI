@@ -547,3 +547,44 @@ async def test_caller_cancel_during_timeout_cleanup_is_not_converted_to_timeout(
 
     release_cleanup.set()
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_caller_cancel_during_timeout_teardown_error_never_logs_unretrieved_exception(local_ssh):
+    """#9107: If outer caller cancels during timeout cleanup and SSH teardown raises, no unretrieved task exception is logged."""
+    import gc
+
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    loop_errors = []
+
+    loop = asyncio.get_running_loop()
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+
+    async def failing_cancel_run(_cmd):
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            raise RuntimeError("ssh teardown transport error")
+
+    local_ssh._connection = SimpleNamespace(run=failing_cancel_run)
+    limits = ResourceLimits(timeout_seconds=0.05)
+
+    try:
+        outer = asyncio.create_task(local_ssh.run_command("sleep 5", limits=limits))
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+
+        outer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await outer
+
+        release_cleanup.set()
+        await asyncio.sleep(0.05)
+        gc.collect()
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+    assert loop_errors == [], f"Unexpected unretrieved task exceptions: {loop_errors}"

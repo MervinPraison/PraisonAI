@@ -130,6 +130,108 @@ async def test_custom_validator_runs_off_the_event_loop():
     assert validation_threads[0] != threading.get_ident()
 
 
+@pytest.mark.asyncio
+async def test_class_level_monkeypatched_validator_runs_once_off_event_loop(monkeypatch):
+    """#9113: Class-level monkeypatching of Agent._validate_with_guardrail must not double-call on the event loop."""
+    calls = []
+    event_loop_tid = threading.get_ident()
+
+    def patched_validate(self, response_text):
+        calls.append(threading.get_ident())
+        return False, None, "rejected once"
+
+    monkeypatch.setattr(Agent, "_validate_with_guardrail", patched_validate)
+    agent = Agent(name="monkey", instructions="Be brief.", model="gpt-4o-mini", output="silent")
+    agent.max_guardrail_retries = 0
+
+    with pytest.raises(Exception, match="failed guardrail validation"):
+        await agent._aapply_guardrail_with_retry("Bad answer", "Hi")
+
+    assert len(calls) == 1
+    assert calls[0] != event_loop_tid
+
+
+def test_turn_branch_concurrent_lazy_init_does_not_drop_branches():
+    """#9113: Concurrent worker threads entering _Turn.branch() must share one branches list."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    turn = _Turn()
+    barrier = threading.Barrier(8)
+    inside = threading.Barrier(8)
+    done_reading = threading.Barrier(8)
+    observed_counts = []
+
+    def worker():
+        barrier.wait(5)
+        with turn.branch():
+            inside.wait(5)
+            observed_counts.append(len(turn.branches))
+            done_reading.wait(5)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(worker) for _ in range(8)]
+        for f in futs:
+            f.result(timeout=5)
+
+    assert observed_counts == [8] * 8
+    assert turn.branches == []
+
+
+def test_serial_turn_cleans_up_owners_and_turn_when_place_raises_base_exception(monkeypatch):
+    """#9113: BaseException inside _place() must not leak _owners[lock] or _turn."""
+    from praisonaiagents.agent import turn_lock
+
+    class _Boom(BaseException):
+        pass
+
+    class _SyncAgent:
+        name = "boom-sync"
+
+        @serial_turn
+        def work(self):
+            return "ok"
+
+    agent = _SyncAgent()
+    orig_place = turn_lock._place
+    # Let _enter_waiting's _place() succeed (no active turn so it doesn't call _place),
+    # and raise inside serial_turn's own _place() call.
+    monkeypatch.setattr(turn_lock, "_place", lambda: (_ for _ in ()).throw(_Boom("boom")))
+
+    with pytest.raises(_Boom):
+        agent.work()
+
+    lock = turn_lock._thread_lock(agent)
+    assert lock not in turn_lock._owners
+    assert turn_lock._turn.get() is None
+    monkeypatch.setattr(turn_lock, "_place", orig_place)
+
+
+@pytest.mark.asyncio
+async def test_serial_aturn_cleans_up_owners_and_turn_when_place_raises_base_exception(monkeypatch):
+    """#9113: BaseException inside _place() in serial_aturn must not leak _owners[lock] or _turn."""
+    from praisonaiagents.agent import turn_lock
+
+    class _Boom(BaseException):
+        pass
+
+    class _AsyncAgent:
+        name = "boom-async"
+
+        @serial_aturn
+        async def work(self):
+            return "ok"
+
+    agent = _AsyncAgent()
+    monkeypatch.setattr(turn_lock, "_place", lambda: (_ for _ in ()).throw(_Boom("boom")))
+
+    with pytest.raises(_Boom):
+        await agent.work()
+
+    lock = turn_lock._loop_lock(agent)
+    assert lock not in turn_lock._owners
+    assert turn_lock._turn.get() is None
+
+
 # ── 3. DualLock & AsyncSafeState ─────────────────────────────────────────────
 
 

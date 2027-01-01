@@ -237,6 +237,34 @@ def __getattr__(name):
             from .model_providers import DEFAULT_MODEL
             _lazy_cache[name] = DEFAULT_MODEL
             return DEFAULT_MODEL
+        elif name == "register_llm_provider":
+            from .provider_registry import register_llm_provider
+            _lazy_cache[name] = register_llm_provider
+            return register_llm_provider
+        elif name == "unregister_llm_provider":
+            from .provider_registry import unregister_llm_provider
+            _lazy_cache[name] = unregister_llm_provider
+            return unregister_llm_provider
+        elif name == "get_llm_provider":
+            from .provider_registry import get_llm_provider
+            _lazy_cache[name] = get_llm_provider
+            return get_llm_provider
+        elif name == "has_llm_provider":
+            from .provider_registry import has_llm_provider
+            _lazy_cache[name] = has_llm_provider
+            return has_llm_provider
+        elif name == "list_llm_providers":
+            from .provider_registry import list_llm_providers
+            _lazy_cache[name] = list_llm_providers
+            return list_llm_providers
+        elif name == "resolve_llm_provider":
+            from .provider_registry import resolve_llm_provider
+            _lazy_cache[name] = resolve_llm_provider
+            return resolve_llm_provider
+        elif name == "clear_llm_providers":
+            from .provider_registry import clear_llm_providers
+            _lazy_cache[name] = clear_llm_providers
+            return clear_llm_providers
 
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -301,4 +329,12 @@ __all__ = [
     # Model-name → provider-id resolution & default model
     "resolve_provider",
     "DEFAULT_MODEL",
+    # Tier 1 LLM provider registry (TRI-99)
+    "register_llm_provider",
+    "unregister_llm_provider",
+    "get_llm_provider",
+    "has_llm_provider",
+    "list_llm_providers",
+    "resolve_llm_provider",
+    "clear_llm_providers",
 ]

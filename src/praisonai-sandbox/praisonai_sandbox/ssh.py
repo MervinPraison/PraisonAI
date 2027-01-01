@@ -605,6 +605,7 @@ class SSHSandbox:
                 raise
             if pending:
                 task.cancel()
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
                 await asyncio.wait({task})
                 if not task.cancelled():
                     task.exception()
