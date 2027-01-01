@@ -2484,7 +2484,12 @@ class BotSessionManager:
                     return _TurnNotice(_rej.message)
                 # The gate is held for the full turn; released in the outer
                 # finally below so a slot is never leaked on any exit path.
-                async with user_lock:
+                from ._debounce import (
+                    acquire_with_turn_handoff,
+                    hold_lock_with_turn_handoff,
+                    release_turn_handoff,
+                )
+                async with hold_lock_with_turn_handoff(user_lock):
                     # Issue #3804: this session now has a live turn; record it so
                     # the pressure sweep skips it (never abort in-flight work).
                     _inflight_key = self._storage_key(user_id, **route)
@@ -2525,7 +2530,7 @@ class BotSessionManager:
                     # (not only the history swap) so concurrent users on a shared
                     # Agent instance never observe each other's chat_history.
                     try:
-                        await agent_lock.acquire()
+                        await acquire_with_turn_handoff(agent_lock)
                     except AdmissionRejected as rejection:
                         if claim_ctx is not None:
                             try:
@@ -2651,7 +2656,6 @@ class BotSessionManager:
                             # and active-run registration: let any queued handler
                             # waiting on ArrivalOrders enter chat() immediately so
                             # durable ingress and busy_mode see it mid-turn.
-                            from ._debounce import release_turn_handoff
                             release_turn_handoff()
                             # Prompt-cache-stability contract (Issue #3352): now
                             # that the per-turn tool/model swaps are applied, meter

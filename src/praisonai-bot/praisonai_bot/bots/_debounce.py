@@ -16,7 +16,7 @@ Usage::
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import contextvars
 import logging
 from dataclasses import dataclass
@@ -295,6 +295,41 @@ def release_turn_handoff() -> None:
     handoff = _TURN_HANDOFF.get()
     if handoff is not None:
         handoff()
+
+
+async def acquire_with_turn_handoff(lock: asyncio.Lock) -> bool:
+    """Acquire *lock*, releasing any active turn handoff if acquisition waits.
+
+    When *lock* is uncontended, ``lock.acquire()`` finishes on the current
+    event-loop tick without yielding, so the scheduled callback is cancelled
+    before it runs and ``ArrivalOrders`` stays held until the turn registers
+    its active run. When *lock* is contended, ``lock.acquire()`` enqueues this
+    waiter before yielding; the callback then runs on the next tick so the next
+    queued message enters ``chat()`` immediately for durable ingress and
+    ``busy_mode`` while preserving FIFO waiter order on *lock*.
+    """
+    handoff = _TURN_HANDOFF.get()
+    if handoff is None:
+        return await lock.acquire()
+    handle = asyncio.get_running_loop().call_soon(handoff)
+    try:
+        return await lock.acquire()
+    finally:
+        handle.cancel()
+
+
+@asynccontextmanager
+async def hold_lock_with_turn_handoff(lock: Any):
+    """Async context manager for *lock* that hands off ``ArrivalOrders`` if waiting."""
+    if isinstance(lock, asyncio.Lock):
+        await acquire_with_turn_handoff(lock)
+        try:
+            yield None
+        finally:
+            lock.release()
+        return
+    async with lock as entered:
+        yield entered
 
 
 class ArrivalOrders:

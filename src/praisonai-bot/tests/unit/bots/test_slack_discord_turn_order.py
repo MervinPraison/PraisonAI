@@ -388,3 +388,410 @@ async def test_a_conversation_with_nobody_waiting_is_forgotten():
     second.leave()
     await asyncio.sleep(0)
     assert orders._orders == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory", [_slack, _discord], ids=["slack", "discord"])
+async def test_third_message_reaches_busy_mode_while_second_waits_on_user_lock(
+    factory, monkeypatch, tmp_path
+):
+    """When turn 1 holds user_lock and message 2 waits on user_lock without
+    cancelling turn 1 (e.g. an approval keyword), message 3 must NOT stall behind
+    message 2's ArrivalOrders place: it must reach chat(), persist to the
+    ingress journal, and trigger busy_mode='interrupt' immediately while turn 1
+    is still running, while preserving FIFO execution order."""
+    from praisonai_bot.bots._ingress import InboundJournal
+    from praisonai_bot.bots._session import BotSessionManager
+
+    turn1_entered = threading.Event()
+    release_turn1 = threading.Event()
+    seen_prompts = []
+    interrupted_seen = []
+
+    class _BlockingAgent:
+        def __init__(self):
+            self.chat_history = []
+            self.interrupt_controller = None
+            self.active_cancel = None
+
+        def chat(self, prompt, cancel_token=None, **_):
+            seen_prompts.append(prompt)
+            if prompt == "first":
+                self.active_cancel = cancel_token
+                turn1_entered.set()
+                release_turn1.wait(timeout=3.0)
+                if cancel_token is not None and cancel_token.is_set():
+                    interrupted_seen.append(prompt)
+                    raise InterruptedError("superseded")
+            return f"reply:{prompt}"
+
+    bot, message = factory(monkeypatch, {})
+    agent = _BlockingAgent()
+    bot._agent = agent
+    journal = InboundJournal(tmp_path / "ingress.db")
+    session = BotSessionManager(
+        platform="test",
+        ingress_journal=journal,
+        timestamps=False,
+    )
+    session._busy_mode = "interrupt"
+    bot._session = session
+    await bot.start()
+    bot._ack = SimpleNamespace(enabled=False)
+    bot._streaming_config = None
+    bot._maybe_send_voice_reply = AsyncMock()
+
+    loop = asyncio.get_running_loop()
+
+    # Turn 1 starts and blocks inside agent.chat().
+    t1 = asyncio.create_task(message("first"))
+    assert await loop.run_in_executor(None, turn1_entered.wait, 2.0)
+
+    # Message 2 is an approval keyword ("yes"): supersede_run() deliberately
+    # leaves turn 1 running, so message 2 persists to the journal and blocks on
+    # user_lock.
+    t2 = asyncio.create_task(message("yes"))
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline and journal.size() < 2:
+        await asyncio.sleep(0.01)
+    assert journal.size() == 2
+    assert agent.active_cancel is not None and not agent.active_cancel.is_set()
+
+    # Give message 2 ticks to reach and block on user_lock.
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+    # Message 3 arrives while turn 1 is running and message 2 waits on user_lock.
+    t3 = asyncio.create_task(message("third"))
+
+    deadline = loop.time() + 1.5
+    while loop.time() < deadline:
+        if agent.active_cancel.is_set() and journal.size() == 3:
+            break
+        await asyncio.sleep(0.01)
+
+    try:
+        assert agent.active_cancel.is_set(), (
+            "Message 3 was blocked by message 2's ArrivalOrders place and could not interrupt turn 1"
+        )
+        assert journal.size() == 3, (
+            f"Expected all 3 messages persisted while turn 1 ran, got {journal.size()}"
+        )
+    finally:
+        release_turn1.set()
+
+    await asyncio.wait_for(asyncio.gather(t1, t2, t3, return_exceptions=True), 3)
+    assert seen_prompts == ["first", "yes", "third"]
+    assert interrupted_seen == ["first"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory", [_slack, _discord], ids=["slack", "discord"])
+async def test_three_messages_journal_mid_turn_and_preserve_fifo_order(
+    factory, monkeypatch, tmp_path
+):
+    """In default queue mode, a voice note followed by two texts executes
+    strictly in arrival order (voice -> second -> third) while both queued texts
+    persist to the ingress journal before turn 1 finishes."""
+    from praisonai_bot.bots._ingress import InboundJournal
+    from praisonai_bot.bots._session import BotSessionManager
+
+    transcribe_started = asyncio.Event()
+    release_transcribe = asyncio.Event()
+    turn1_entered = threading.Event()
+    release_turn1 = threading.Event()
+    seen_prompts = []
+
+    class _RecordingAgent:
+        def __init__(self):
+            self.chat_history = []
+
+        def chat(self, prompt, **_):
+            seen_prompts.append(prompt)
+            if prompt == "voice":
+                turn1_entered.set()
+                release_turn1.wait(timeout=3.0)
+            return f"reply:{prompt}"
+
+    bot, message = factory(monkeypatch, {})
+    bot._agent = _RecordingAgent()
+    journal = InboundJournal(tmp_path / "ingress.db")
+    bot._session = BotSessionManager(
+        platform="test",
+        ingress_journal=journal,
+        timestamps=False,
+    )
+    await bot.start()
+    bot._ack = SimpleNamespace(enabled=False)
+    bot._streaming_config = None
+    bot._maybe_send_voice_reply = AsyncMock()
+
+    async def transcribe(_message):
+        transcribe_started.set()
+        await release_transcribe.wait()
+        return "voice"
+
+    bot._transcribe_audio = transcribe
+
+    t1 = asyncio.create_task(message(voice=True))
+    await asyncio.wait_for(transcribe_started.wait(), 2)
+    t2 = asyncio.create_task(message("second"))
+    t3 = asyncio.create_task(message("third"))
+
+    # While the voice note is transcribing, neither text may enter chat().
+    for _ in range(25):
+        await asyncio.sleep(0)
+    assert seen_prompts == []
+    assert journal.size() == 0
+
+    release_transcribe.set()
+    loop = asyncio.get_running_loop()
+    assert await loop.run_in_executor(None, turn1_entered.wait, 2.0)
+
+    deadline = loop.time() + 1.5
+    while loop.time() < deadline and journal.size() < 3:
+        await asyncio.sleep(0.01)
+    try:
+        assert journal.size() == 3, (
+            f"Expected both queued texts persisted while voice note ran, got {journal.size()}"
+        )
+    finally:
+        release_turn1.set()
+
+    await asyncio.wait_for(asyncio.gather(t1, t2, t3), 3)
+    assert seen_prompts == ["voice", "second", "third"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory", [_slack, _discord], ids=["slack", "discord"])
+async def test_contended_agent_lock_releases_arrival_order_and_preserves_fifo(
+    factory, monkeypatch, tmp_path
+):
+    """When user 8 holds the shared agent_lock and user 7's first message blocks
+    on agent_lock, user 7's second message must still reach chat() and persist to
+    the ingress journal while preserving FIFO order for user 7."""
+    from praisonai_bot.bots._ingress import InboundJournal
+    from praisonai_bot.bots._session import BotSessionManager
+
+    u8_entered = threading.Event()
+    release_u8 = threading.Event()
+    seen_prompts = []
+
+    class _SharedAgent:
+        def __init__(self):
+            self.chat_history = []
+
+        def chat(self, prompt, **_):
+            seen_prompts.append(prompt)
+            if prompt == "u8-first":
+                u8_entered.set()
+                release_u8.wait(timeout=3.0)
+            return f"reply:{prompt}"
+
+    bot, message = factory(monkeypatch, {})
+    bot._agent = _SharedAgent()
+    journal = InboundJournal(tmp_path / "ingress.db")
+    bot._session = BotSessionManager(
+        platform="test",
+        ingress_journal=journal,
+        timestamps=False,
+    )
+    await bot.start()
+    bot._ack = SimpleNamespace(enabled=False)
+    bot._streaming_config = None
+    bot._maybe_send_voice_reply = AsyncMock()
+
+    loop = asyncio.get_running_loop()
+
+    # User 8 takes the shared agent_lock.
+    t_u8 = asyncio.create_task(message("u8-first", user=8))
+    assert await loop.run_in_executor(None, u8_entered.wait, 2.0)
+
+    # User 7 sends message 1 (acquires user_lock_7, then blocks on agent_lock)
+    # and message 2 right after.
+    t_u7_1 = asyncio.create_task(message("u7-first", user=7))
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline and journal.size() < 2:
+        await asyncio.sleep(0.01)
+    assert journal.size() == 2
+
+    t_u7_2 = asyncio.create_task(message("u7-second", user=7))
+    deadline = loop.time() + 1.5
+    while loop.time() < deadline and journal.size() < 3:
+        await asyncio.sleep(0.01)
+    try:
+        assert journal.size() == 3, (
+            f"User 7's second message stalled behind ArrivalOrders while first waited on agent_lock (journal={journal.size()})"
+        )
+    finally:
+        release_u8.set()
+
+    await asyncio.wait_for(asyncio.gather(t_u8, t_u7_1, t_u7_2), 3)
+    assert seen_prompts == ["u8-first", "u7-first", "u7-second"]
+
+
+@pytest.mark.asyncio
+async def test_uncontended_turn_holds_arrival_order_until_active_run_registered(
+    monkeypatch, tmp_path
+):
+    """Turn 1 on the uncontended path must keep holding ArrivalOrders across
+    history load until _active_runs is registered, so message 2 in interrupt
+    mode still sees and cancels turn 1 instead of racing ahead."""
+    from praisonai_bot.bots._ingress import InboundJournal
+    from praisonai_bot.bots._session import BotSessionManager
+
+    load_entered = threading.Event()
+    release_load = threading.Event()
+    turn1_entered = threading.Event()
+    release_turn1 = threading.Event()
+    interrupted = []
+
+    class _BlockingAgent:
+        def __init__(self):
+            self.chat_history = []
+            self.interrupt_controller = None
+            self.active_cancel = None
+
+        def chat(self, prompt, cancel_token=None, **_):
+            if prompt == "first":
+                self.active_cancel = cancel_token
+                turn1_entered.set()
+                release_turn1.wait(timeout=3.0)
+                if cancel_token is not None and cancel_token.is_set():
+                    interrupted.append(prompt)
+                    raise InterruptedError("superseded")
+            return f"reply:{prompt}"
+
+    bot, message = _discord(monkeypatch, {})
+    agent = _BlockingAgent()
+    bot._agent = agent
+    journal = InboundJournal(tmp_path / "ingress.db")
+    session = BotSessionManager(
+        platform="test",
+        ingress_journal=journal,
+        timestamps=False,
+    )
+    session._busy_mode = "interrupt"
+    orig_load = session._load_history
+
+    def slow_load(*args, **kwargs):
+        if not load_entered.is_set():
+            load_entered.set()
+            release_load.wait(timeout=3.0)
+        return orig_load(*args, **kwargs)
+
+    session._load_history = slow_load
+    bot._session = session
+    await bot.start()
+    bot._ack = SimpleNamespace(enabled=False)
+    bot._streaming_config = None
+    bot._maybe_send_voice_reply = AsyncMock()
+
+    loop = asyncio.get_running_loop()
+    t1 = asyncio.create_task(message("first"))
+    assert await loop.run_in_executor(None, load_entered.wait, 2.0)
+
+    # Message 2 arrives while turn 1 is still loading history (uncontended).
+    t2 = asyncio.create_task(message("second"))
+    for _ in range(25):
+        await asyncio.sleep(0)
+    # Turn 1 must STILL hold ArrivalOrders so message 2 has not raced ahead of
+    # active-run registration.
+    assert journal.size() == 1
+
+    release_load.set()
+    assert await loop.run_in_executor(None, turn1_entered.wait, 2.0)
+
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline:
+        if agent.active_cancel is not None and agent.active_cancel.is_set():
+            break
+        await asyncio.sleep(0.01)
+    try:
+        assert agent.active_cancel is not None and agent.active_cancel.is_set()
+    finally:
+        release_turn1.set()
+
+    await asyncio.wait_for(asyncio.gather(t1, t2, return_exceptions=True), 3)
+    assert interrupted == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_contended_redis_turn_lock_releases_arrival_order(monkeypatch, tmp_path):
+    """RedisTurnLock also releases ArrivalOrders on local contention while
+    preserving FIFO execution order."""
+    from praisonai_bot.bots._ingress import InboundJournal
+    from praisonai_bot.bots._redis_turn_lock import RedisTurnLock
+    from praisonai_bot.bots._session import BotSessionManager
+
+    class _FakeRedis:
+        def __init__(self):
+            self._store = {}
+
+        async def set(self, key, val, nx=False, px=None):
+            if nx and key in self._store:
+                return False
+            self._store[key] = val
+            return True
+
+        async def get(self, key):
+            return self._store.get(key)
+
+        async def delete(self, key):
+            self._store.pop(key, None)
+
+        async def eval(self, script, numkeys, key, token, *rest):
+            if self._store.get(key) != token:
+                return 0
+            if "del" in script:
+                del self._store[key]
+            return 1
+
+    turn1_entered = threading.Event()
+    release_turn1 = threading.Event()
+    seen_prompts = []
+
+    class _RecordingAgent:
+        def __init__(self):
+            self.chat_history = []
+
+        def chat(self, prompt, **_):
+            seen_prompts.append(prompt)
+            if prompt == "first":
+                turn1_entered.set()
+                release_turn1.wait(timeout=3.0)
+            return f"reply:{prompt}"
+
+    bot, message = _discord(monkeypatch, {})
+    bot._agent = _RecordingAgent()
+    journal = InboundJournal(tmp_path / "ingress.db")
+    bot._session = BotSessionManager(
+        platform="test",
+        ingress_journal=journal,
+        turn_lock_map=RedisTurnLock(_FakeRedis(), ttl=5.0, poll_interval=0.01),
+        timestamps=False,
+    )
+    await bot.start()
+    bot._ack = SimpleNamespace(enabled=False)
+    bot._streaming_config = None
+    bot._maybe_send_voice_reply = AsyncMock()
+
+    loop = asyncio.get_running_loop()
+    t1 = asyncio.create_task(message("first"))
+    assert await loop.run_in_executor(None, turn1_entered.wait, 2.0)
+
+    t2 = asyncio.create_task(message("second"))
+    t3 = asyncio.create_task(message("third"))
+
+    deadline = loop.time() + 1.5
+    while loop.time() < deadline and journal.size() < 3:
+        await asyncio.sleep(0.01)
+    try:
+        assert journal.size() == 3, (
+            f"Expected all 3 messages persisted with RedisTurnLock, got {journal.size()}"
+        )
+    finally:
+        release_turn1.set()
+
+    await asyncio.wait_for(asyncio.gather(t1, t2, t3), 3)
+    assert seen_prompts == ["first", "second", "third"]
