@@ -6,9 +6,10 @@ Inspired by CrewAI's ContextualMemory pattern.
 """
 
 import asyncio
+import inspect
 from praisonaiagents._logging import get_logger
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
 logger = get_logger(__name__)
 
@@ -98,7 +99,7 @@ class ContextAggregator:
     def register_source(
         self,
         name: str,
-        fetch_fn: Callable[[str], Union[str, List[Dict[str, Any]]]],
+        fetch_fn: Callable[[str], Union[str, List[Dict[str, Any]], Awaitable[Any]]],
         priority: int = 50,
     ) -> None:
         """
@@ -138,13 +139,16 @@ class ContextAggregator:
         
         start = time.time()
         try:
-            # Call the fetch function
-            if asyncio.iscoroutinefunction(fetch_fn):
-                result = await fetch_fn(query)
+            # Keep request context in worker threads. Async callable objects
+            # and sync wrappers can return awaitables too.
+            if asyncio.iscoroutinefunction(fetch_fn) or inspect.iscoroutinefunction(
+                getattr(fetch_fn, "__call__", None)
+            ):
+                result = fetch_fn(query)
             else:
-                # Run sync function in executor
-                loop = asyncio.get_event_loop()
-                result = await loop.run_in_executor(None, fetch_fn, query)
+                result = await asyncio.to_thread(fetch_fn, query)
+            if inspect.isawaitable(result):
+                result = await result
             
             # Read the prompt-ready ContextPack text or SearchResult hits.
             # Stringifying either wrapper would also inject query and metadata.

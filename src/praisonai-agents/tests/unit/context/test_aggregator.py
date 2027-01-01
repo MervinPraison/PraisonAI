@@ -147,3 +147,41 @@ def test_aggregate_sdk_legacy_envelope_preserves_flat_hits():
         "metadata": {"internal": "exclude"},
     })
     assert aggregator.aggregate_sync("query").context == "A\nB\nC\nD"
+
+
+def test_sync_source_context_is_preserved_and_isolated_across_requests():
+    from contextvars import ContextVar
+
+    session = ContextVar("session", default="unset")
+    aggregator = ContextAggregator(include_source_labels=False)
+    aggregator.register_source("memory", lambda query: session.get())
+
+    async def request(name):
+        session.set(name)
+        return (await aggregator.aggregate("last order")).context
+
+    async def both():
+        return await asyncio.gather(request("first"), request("second"))
+
+    assert _run(both()) == ["first", "second"]
+    token = session.set("third")
+    try:
+        assert aggregator.aggregate_sync("last order").context == "third"
+    finally:
+        session.reset(token)
+
+
+def test_async_source_object_and_wrapped_fetch_return_their_evidence():
+    class Knowledge:
+        async def __call__(self, query):
+            return [{"text": "policy " + query}]
+
+    async def lookup(query):
+        return "order " + query
+
+    aggregator = ContextAggregator(include_source_labels=False, separator=" | ")
+    aggregator.register_source("knowledge", Knowledge(), priority=20)
+    aggregator.register_source("memory", lambda query: lookup(query), priority=10)
+    result = _run(aggregator.aggregate("A1"))
+    assert result.context == "order A1 | policy A1"
+    assert result.sources_used == ["memory", "knowledge"]
