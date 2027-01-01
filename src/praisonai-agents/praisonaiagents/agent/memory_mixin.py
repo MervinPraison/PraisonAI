@@ -39,6 +39,13 @@ def _record_active_run_step_messages(agent: Any, messages: Any) -> None:
     if step is not None:
         step.record(id(agent), messages)
 
+
+def _record_active_run_step_replacement(agent: Any, old_ids: Any, new_messages: Any) -> None:
+    """Attribute messages synthesized by a history replacement (e.g. compaction) to the active run step."""
+    step = _ACTIVE_RUN_STEP.get()
+    if step is not None:
+        step.record_replacement(id(agent), old_ids, new_messages)
+
 # Registry of the ownership lists of every currently in-flight chat()/achat()
 # turn, keyed by id() of the list. A turn registers its list in
 # _begin_turn_tracking and removes it in _end_turn_tracking. ephemeral() reads

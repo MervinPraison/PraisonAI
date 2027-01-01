@@ -335,3 +335,130 @@ def test_delegated_agent_user_and_assistant_turns_are_removed_on_next_fresh_run(
     assert "DIRECT_B_KEEP_ME" in b_contents
     assert "DELEGATED_SECRET_RUN_1" not in b_contents
     assert "delegated-b-reply-run1" not in b_contents
+
+
+def test_mid_task_compaction_of_run_messages_is_removed_on_next_fresh_run(monkeypatch):
+    """A compaction summary replacing only Run 1's own messages is removed on Run 2 (fresh=True)."""
+    from praisonaiagents import AgentTeam
+
+    agent = Agent(name="worker", instructions="x", output="silent")
+
+    def fake_chat(prompt, **kwargs):
+        label = kwargs.get("task_name") or prompt
+        if label == "t2" and any(m["content"] == "t1-run1" for m in agent.chat_history):
+            # Mid-task compaction replaces Task 1's run-owned message with a summary.
+            agent._replace_chat_history([{"role": "system", "content": "[Summary] of t1-run1"}])
+            agent._append_to_chat_history({"role": "user", "content": "t2-run1"})
+            return "done:t2-run1"
+        tag = f"{label}-run1" if "RUN_1" in prompt else f"{label}-run2"
+        agent._append_to_chat_history({"role": "user", "content": tag})
+        return f"done:{tag}"
+
+    monkeypatch.setattr(agent, "chat", fake_chat)
+
+    t1 = Task(name="t1", description="first", expected_output="out", agent=agent)
+    t2 = Task(name="t2", description="second", expected_output="out", agent=agent)
+    team = AgentTeam(agents=[agent], tasks=[t1, t2], output="silent")
+
+    team.start("RUN_1")
+    assert _texts(agent) == ["[Summary] of t1-run1", "t2-run1"]
+
+    # Run 2 (fresh=True) must drop both the compaction summary and t2-run1.
+    team.start("RUN_2")
+    assert _texts(agent) == ["t1-run2", "t2-run2"]
+
+
+def test_resumed_run_compaction_of_prior_run_messages_is_removed_on_next_fresh_run():
+    """With fresh=False, compacting prior run messages attributes the summary to the run."""
+    agent, runs = Agent(name="worker", instructions="x", output="silent"), {}
+
+    with _run_histories(lambda: [agent], runs, fresh=True, per_step=True) as tracker:
+        with tracker.step(agent):
+            agent._append_to_chat_history({"role": "user", "content": "run1-msg"})
+
+    with _run_histories(lambda: [agent], runs, fresh=False, per_step=True) as tracker:
+        with tracker.step(agent):
+            agent._replace_chat_history([{"role": "system", "content": "[Summary] of run1"}])
+            agent._append_to_chat_history({"role": "user", "content": "resumed-msg"})
+
+    assert _texts(agent) == ["[Summary] of run1", "resumed-msg"]
+
+    with _run_histories(lambda: [agent], runs, fresh=True, per_step=True) as tracker:
+        with tracker.step(agent):
+            agent._append_to_chat_history({"role": "user", "content": "run3-msg"})
+
+    assert _texts(agent) == ["run3-msg"]
+
+
+def test_mid_task_compaction_folding_preexisting_direct_chat_keeps_summary(monkeypatch):
+    """When compaction folds a pre-existing direct chat message into a summary,
+    the summary stays unattributed and survives the next fresh run."""
+    from praisonaiagents import AgentTeam
+
+    agent = Agent(name="worker", instructions="x", output="silent")
+    _say(agent, "direct-keep", "direct-older")
+
+    def fake_chat(prompt, **kwargs):
+        label = kwargs.get("task_name") or prompt
+        if label == "t2" and any(m["content"] == "t1-run1" for m in agent.chat_history):
+            # Fold pre-existing "direct-older" together with "t1-run1" into [Summary]
+            # placed after surviving "direct-keep".
+            agent._replace_chat_history([
+                agent.chat_history[0],
+                {"role": "system", "content": "[Summary] direct-older + t1-run1"},
+            ])
+            agent._append_to_chat_history({"role": "user", "content": "t2-run1"})
+            return "done:t2-run1"
+        tag = f"{label}-run1" if "RUN_1" in prompt else f"{label}-run2"
+        agent._append_to_chat_history({"role": "user", "content": tag})
+        return f"done:{tag}"
+
+    monkeypatch.setattr(agent, "chat", fake_chat)
+
+    t1 = Task(name="t1", description="first", expected_output="out", agent=agent)
+    t2 = Task(name="t2", description="second", expected_output="out", agent=agent)
+    team = AgentTeam(agents=[agent], tasks=[t1, t2], output="silent")
+
+    team.start("RUN_1")
+    assert _texts(agent) == ["direct-keep", "[Summary] direct-older + t1-run1", "t2-run1"]
+
+    # Run 2 (fresh=True) must drop t2-run1 while preserving direct-keep and [Summary].
+    team.start("RUN_2")
+    assert _texts(agent) == [
+        "direct-keep",
+        "[Summary] direct-older + t1-run1",
+        "t1-run2",
+        "t2-run2",
+    ]
+
+
+def test_empty_adopt_fork_marks_seen_keys_so_concurrent_direct_chat_is_not_swept():
+    """An empty/rolled-back _adopt_fork must still mark seen_keys so step()'s
+    fallback diff does not sweep a concurrent direct agent.chat() message."""
+    import threading
+
+    agent, runs = Agent(name="worker", instructions="x", output="silent"), {}
+    _say(agent, "before")
+    known = {id(m): m for m in agent.chat_history}
+    fork = agent._fork_history()  # fork adds zero turns (e.g. rolled-back parallel task)
+
+    with _run_histories(lambda: [agent], runs, fresh=True, per_step=True) as tracker:
+        with tracker.step(agent):
+            # Simulate a concurrent direct chat on another thread (no _ACTIVE_RUN_STEP).
+            t = threading.Thread(
+                target=lambda: agent._append_to_chat_history(
+                    {"role": "user", "content": "concurrent-direct-chat"}
+                )
+            )
+            t.start()
+            t.join()
+            agent._adopt_fork(fork, known)
+
+    assert _texts(agent) == ["before", "concurrent-direct-chat"]
+
+    # Next fresh run must NOT drop the concurrent direct chat message.
+    with _run_histories(lambda: [agent], runs, fresh=True, per_step=True) as tracker:
+        with tracker.step(agent):
+            agent._append_to_chat_history({"role": "user", "content": "run2-msg"})
+
+    assert _texts(agent) == ["before", "concurrent-direct-chat", "run2-msg"]
