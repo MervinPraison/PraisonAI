@@ -1,4 +1,4 @@
-"""Character terms shared by memory and tool search."""
+"""Character terms shared by memory, tool and knowledge keyword search."""
 
 import re
 from typing import Iterator
