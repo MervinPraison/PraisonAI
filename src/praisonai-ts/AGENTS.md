@@ -427,7 +427,7 @@ const agent = new Agent({
 | **Google** | `google/gemini-1.5-flash` | Any Gemini model id |
 | **AI SDK** | via peer dependency | All AI SDK providers |
 
-Model precedence: `model` > `llm` > the model from `auth`, then `resolveDefaultModel()` in `src/llm/default-model.ts`. That function checks `OPENAI_MODEL_NAME`, then `PRAISONAI_MODEL`, and only then walks the provider credentials in `PROVIDER_DEFAULT_MODELS` (same rows and order as Python, including `groq/openai/gpt-oss-120b` and `cohere/command-a-03-2025`), taking the model of the first API key found. Final fallback: `gpt-6-luna`.
+Model precedence: `model` > `llm` > the model from `auth`, then `resolveDefaultModel()` in `src/llm/default-model.ts`. That function checks `OPENAI_MODEL_NAME`, then `PRAISONAI_MODEL`, and only then walks the provider credentials in `PROVIDER_DEFAULT_MODELS` (the same rows in the same order as Python's `Agent._PROVIDER_DEFAULT_MODELS`), taking the model of the first API key found. Final fallback: `gpt-6-luna`.
 
 OpenAI is asked over Chat Completions. GPT-6 Astra and GPT-6.1 and later take tools only through the Responses API, so on OpenAI's own server `createChat` loads `src/llm/openai-responses.ts` for them; `llm: { model, api: 'responses' }` asks for it with any model or server.
 

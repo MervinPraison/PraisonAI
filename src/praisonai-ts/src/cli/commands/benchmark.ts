@@ -110,9 +110,17 @@ export async function execute(args: string[], options: BenchmarkOptions): Promis
       return exitWithError(outputFormat, `Unknown subcommand: ${subcommand}`, {
         code: ERROR_CODES.INVALID_ARGS,
         exitCode: EXIT_CODES.INVALID_ARGUMENTS,
-        hint: 'Available subcommands: run, import, memory, latency, streaming, embedding',
+        hint: () => pretty.info('Available subcommands: run, import, memory, latency, streaming, embedding'),
       });
   }
+}
+
+async function printBenchmarkHeader(outputFormat: string, title: string, iterations: number, useReal?: boolean): Promise<void> {
+  if (outputFormat === 'json') return;
+  await pretty.success(title);
+  console.log(`Iterations: ${iterations}`);
+  if (useReal !== undefined) console.log(`Mode: ${useReal ? 'Real API' : 'Mock'}`);
+  console.log('');
 }
 
 /**
@@ -121,12 +129,7 @@ export async function execute(args: string[], options: BenchmarkOptions): Promis
 async function runAllBenchmarks(args: string[], options: BenchmarkOptions, outputFormat: string): Promise<void> {
   const iterations = options.iterations || 5;
   const results: BenchmarkResult[] = [];
-  
-  if (outputFormat !== 'json') {
-    await pretty.success('Running All Benchmarks');
-    console.log(`Iterations: ${iterations}`);
-    console.log('');
-  }
+  await printBenchmarkHeader(outputFormat, 'Running All Benchmarks', iterations);
   
   // Import benchmark
   const importResult = await measureImportTime(iterations);
@@ -164,12 +167,7 @@ async function runAllBenchmarks(args: string[], options: BenchmarkOptions, outpu
  */
 async function importBenchmark(args: string[], options: BenchmarkOptions, outputFormat: string): Promise<void> {
   const iterations = options.iterations || 10;
-  
-  if (outputFormat !== 'json') {
-    await pretty.success('Import Time Benchmark');
-    console.log(`Iterations: ${iterations}`);
-    console.log('');
-  }
+  await printBenchmarkHeader(outputFormat, 'Import Time Benchmark', iterations);
   
   const results: BenchmarkResult[] = [];
   
@@ -203,12 +201,7 @@ async function importBenchmark(args: string[], options: BenchmarkOptions, output
  */
 async function memoryBenchmark(args: string[], options: BenchmarkOptions, outputFormat: string): Promise<void> {
   const iterations = options.iterations || 5;
-  
-  if (outputFormat !== 'json') {
-    await pretty.success('Memory Usage Benchmark');
-    console.log(`Iterations: ${iterations}`);
-    console.log('');
-  }
+  await printBenchmarkHeader(outputFormat, 'Memory Usage Benchmark', iterations);
   
   const result = await measureMemory(iterations);
   
@@ -224,14 +217,8 @@ async function memoryBenchmark(args: string[], options: BenchmarkOptions, output
  */
 async function latencyBenchmark(args: string[], options: BenchmarkOptions, outputFormat: string): Promise<void> {
   const iterations = options.iterations || 3;
-  const useReal = options.real || false;
-  
-  if (outputFormat !== 'json') {
-    await pretty.success('First-Call Latency Benchmark');
-    console.log(`Iterations: ${iterations}`);
-    console.log(`Mode: ${useReal ? 'Real API' : 'Mock'}`);
-    console.log('');
-  }
+  const useReal = !!options.real;
+  await printBenchmarkHeader(outputFormat, 'First-Call Latency Benchmark', iterations, useReal);
   
   const results = await measureEach(options, (backend) => measureLatency(iterations, useReal, backend));
   
@@ -246,34 +233,31 @@ async function latencyBenchmark(args: string[], options: BenchmarkOptions, outpu
   }
 }
 
-/**
- * Benchmark streaming throughput
- */
-async function streamingBenchmark(args: string[], options: BenchmarkOptions, outputFormat: string): Promise<void> {
+async function runRealBenchmark(
+  title: string,
+  kind: string,
+  measure: (iterations: number, backend?: Backend) => Promise<BenchmarkResult>,
+  options: BenchmarkOptions,
+  outputFormat: string,
+): Promise<void> {
   const iterations = options.iterations || 3;
-  const useReal = options.real || false;
-  
-  if (outputFormat !== 'json') {
-    await pretty.success('Streaming Throughput Benchmark');
-    console.log(`Iterations: ${iterations}`);
-    console.log(`Mode: ${useReal ? 'Real API' : 'Mock'}`);
-    console.log('');
-  }
-  
+  const useReal = !!options.real;
+  await printBenchmarkHeader(outputFormat, `${title} Benchmark`, iterations, useReal);
+
   if (!useReal) {
     if (outputFormat === 'json') {
-      outputJson(formatBenchmarkSuccess({ 
-        message: 'Streaming benchmark requires --real flag',
-        result: null 
+      outputJson(formatBenchmarkSuccess({
+        message: `${kind} benchmark requires --real flag`,
+        result: null,
       }));
     } else {
-      await pretty.info('Streaming benchmark requires --real flag for meaningful results');
+      await pretty.info(`${kind} benchmark requires --real flag for meaningful results`);
     }
     return;
   }
-  
-  const results = await measureEach(options, (backend) => measureStreaming(iterations, backend));
-  
+
+  const results = await measureEach(options, (backend) => measure(iterations, backend));
+
   if (outputFormat === 'json') {
     outputJson(formatBenchmarkSuccess(results.length === 1 ? { result: results[0] } : { results }));
   } else {
@@ -282,38 +266,17 @@ async function streamingBenchmark(args: string[], options: BenchmarkOptions, out
 }
 
 /**
+ * Benchmark streaming throughput
+ */
+function streamingBenchmark(_args: string[], options: BenchmarkOptions, outputFormat: string): Promise<void> {
+  return runRealBenchmark('Streaming Throughput', 'Streaming', measureStreaming, options, outputFormat);
+}
+
+/**
  * Benchmark embedding throughput
  */
-async function embeddingBenchmark(args: string[], options: BenchmarkOptions, outputFormat: string): Promise<void> {
-  const iterations = options.iterations || 3;
-  const useReal = options.real || false;
-  
-  if (outputFormat !== 'json') {
-    await pretty.success('Embedding Throughput Benchmark');
-    console.log(`Iterations: ${iterations}`);
-    console.log(`Mode: ${useReal ? 'Real API' : 'Mock'}`);
-    console.log('');
-  }
-  
-  if (!useReal) {
-    if (outputFormat === 'json') {
-      outputJson(formatBenchmarkSuccess({ 
-        message: 'Embedding benchmark requires --real flag',
-        result: null 
-      }));
-    } else {
-      await pretty.info('Embedding benchmark requires --real flag for meaningful results');
-    }
-    return;
-  }
-  
-  const results = await measureEach(options, (backend) => measureEmbedding(iterations, backend));
-  
-  if (outputFormat === 'json') {
-    outputJson(formatBenchmarkSuccess(results.length === 1 ? { result: results[0] } : { results }));
-  } else {
-    printBenchmarkTable(results);
-  }
+function embeddingBenchmark(_args: string[], options: BenchmarkOptions, outputFormat: string): Promise<void> {
+  return runRealBenchmark('Embedding Throughput', 'Embedding', measureEmbedding, options, outputFormat);
 }
 
 // Measurement functions

@@ -219,37 +219,40 @@ function usesAISDK(model: string, backend: string): boolean {
   return AI_SDK_EMBEDDING_PROVIDERS[parseEmbeddingModel(model).provider] !== 'openai' || !!getCustomProvider('openai');
 }
 
-/**
- * Embed a single text: OpenAI models with the built-in client, others with the AI SDK
- */
-export async function embed(
-  text: string,
-  given: EmbeddingOptions = {}
-): Promise<EmbeddingResult> {
+/** One call with the client that the model and the settings ask for. */
+async function withBackend<I, R>(
+  input: I,
+  given: EmbeddingOptions,
+  viaAISDK: (input: I, model: string, options: EmbeddingOptions) => Promise<R>,
+  viaNative: (input: I, model: string, options: EmbeddingOptions, own: boolean) => Promise<R>
+): Promise<R> {
   const { options, own } = forOwnServer(given);
   const modelString = resolveEmbeddingModel(options);
   checkModelRequest(modelString);
   const preferredBackend = options.backend || getPreferredBackend();
   const refusal = nativeRefusal(modelString, preferredBackend, options);
-  
-  if (usesAISDK(modelString, preferredBackend)) {
-    const aiSdkAvailable = await isAISDKAvailable();
-    
-    if (aiSdkAvailable) {
-      try {
-        return await embedWithAISDK(text, modelString, options);
-      } catch (error: any) {
-        if (preferredBackend === 'ai-sdk' || options.abortSignal?.aborted || refusal) {
-          throw error;
-        }
-        // Fall through to native
-      }
+
+  if (usesAISDK(modelString, preferredBackend) && await isAISDKAvailable()) {
+    try {
+      return await viaAISDK(input, modelString, options);
+    } catch (error) {
+      if (preferredBackend === 'ai-sdk' || options.abortSignal?.aborted || refusal) throw error;
+      // Fall through to native
     }
   }
-  
-  // Fall back to native OpenAI
+
   if (refusal) throw refusal;
-  return await embedWithNative(text, modelString, options, own);
+  return viaNative(input, modelString, options, own);
+}
+
+/**
+ * Embed a single text: OpenAI models with the built-in client, others with the AI SDK
+ */
+export function embed(
+  text: string,
+  given: EmbeddingOptions = {}
+): Promise<EmbeddingResult> {
+  return withBackend(text, given, embedWithAISDK, embedWithNative);
 }
 
 /**
@@ -262,31 +265,22 @@ export async function embedMany(
   if (texts.length === 0) {
     return { embeddings: [] };
   }
-  
-  const { options, own } = forOwnServer(given);
-  const modelString = resolveEmbeddingModel(options);
-  checkModelRequest(modelString);
-  const preferredBackend = options.backend || getPreferredBackend();
-  const refusal = nativeRefusal(modelString, preferredBackend, options);
-  
-  if (usesAISDK(modelString, preferredBackend)) {
-    const aiSdkAvailable = await isAISDKAvailable();
-    
-    if (aiSdkAvailable) {
-      try {
-        return await embedManyWithAISDK(texts, modelString, options);
-      } catch (error: any) {
-        if (preferredBackend === 'ai-sdk' || options.abortSignal?.aborted || refusal) {
-          throw error;
-        }
-        // Fall through to native
-      }
-    }
-  }
-  
-  // Fall back to native OpenAI
-  if (refusal) throw refusal;
-  return await embedManyWithNative(texts, modelString, options, own);
+  return withBackend(texts, given, embedManyWithAISDK, embedManyWithNative);
+}
+
+async function prepareAISDKCall(model: string, options: EmbeddingOptions) {
+  const { provider, model: modelId } = parseEmbeddingModel(model);
+  const ai = await importAISDK();
+  return {
+    ai,
+    base: {
+      model: await getAISDKEmbeddingModel(provider, modelId, options),
+      maxRetries: options.maxRetries ?? 2,
+      abortSignal: options.abortSignal,
+      headers: options.headers,
+      ...providerDimensionsOption(provider, options.dimensions),
+    },
+  };
 }
 
 /**
@@ -297,22 +291,8 @@ async function embedWithAISDK(
   model: string,
   options: EmbeddingOptions
 ): Promise<EmbeddingResult> {
-  const { provider, model: modelId } = parseEmbeddingModel(model);
-  
-  const ai = await importAISDK();
-  
-  // Get the embedding model from the appropriate provider
-  const embeddingModel = await getAISDKEmbeddingModel(provider, modelId, options);
-  
-  const result = await ai.embed({
-    model: embeddingModel,
-    value: text,
-    maxRetries: options.maxRetries ?? 2,
-    abortSignal: options.abortSignal,
-    headers: options.headers,
-    ...providerDimensionsOption(provider, options.dimensions),
-  });
-  
+  const { ai, base } = await prepareAISDKCall(model, options);
+  const result = await ai.embed({ ...base, value: text });
   return {
     embedding: result.embedding,
     usage: result.usage ? { tokens: result.usage.tokens } : undefined,
@@ -329,22 +309,8 @@ async function embedManyWithAISDK(
   model: string,
   options: EmbeddingOptions
 ): Promise<EmbeddingBatchResult> {
-  const { provider, model: modelId } = parseEmbeddingModel(model);
-  
-  const ai = await importAISDK();
-  
-  // Get the embedding model from the appropriate provider
-  const embeddingModel = await getAISDKEmbeddingModel(provider, modelId, options);
-  
-  const result = await ai.embedMany({
-    model: embeddingModel,
-    values: texts,
-    maxRetries: options.maxRetries ?? 2,
-    abortSignal: options.abortSignal,
-    headers: options.headers,
-    ...providerDimensionsOption(provider, options.dimensions),
-  });
-  
+  const { ai, base } = await prepareAISDKCall(model, options);
+  const result = await ai.embedMany({ ...base, values: texts });
   return {
     embeddings: result.embeddings,
     usage: result.usage ? { tokens: result.usage.tokens } : undefined,

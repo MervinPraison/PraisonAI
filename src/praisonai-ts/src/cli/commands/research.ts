@@ -23,7 +23,8 @@ export async function execute(args: string[], options: ResearchOptions): Promise
   const config = resolveConfig(options);
 
   if (!query) {
-    return exitMissingArg(outputFormat, 'Please provide a research query', 'Usage: praisonai-ts research "What are the latest AI trends?"');
+    return exitMissingArg(outputFormat, 'Please provide a research query',
+      () => pretty.dim('Usage: praisonai-ts research "What are the latest AI trends?"'));
   }
 
   const startTime = Date.now();

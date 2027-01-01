@@ -86,7 +86,7 @@ async function showCommandHelp(command: string, outputFormat: string): Promise<v
     return exitWithError(outputFormat, `Unknown command: ${command}`, {
       code: ERROR_CODES.INVALID_ARGS,
       exitCode: EXIT_CODES.INVALID_ARGUMENTS,
-      hint: 'Run "praisonai-ts help" to see available commands',
+      hint: () => pretty.info('Run "praisonai-ts help" to see available commands'),
     });
   }
 

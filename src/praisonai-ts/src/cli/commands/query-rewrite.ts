@@ -23,7 +23,8 @@ export async function execute(args: string[], options: QueryRewriteOptions): Pro
   const config = resolveConfig(options);
 
   if (!query) {
-    return exitMissingArg(outputFormat, 'Please provide a query to rewrite', 'Usage: praisonai-ts query-rewrite "your search query"');
+    return exitMissingArg(outputFormat, 'Please provide a query to rewrite',
+      () => pretty.dim('Usage: praisonai-ts query-rewrite "your search query"'));
   }
 
   const startTime = Date.now();

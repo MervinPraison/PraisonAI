@@ -1,8 +1,8 @@
 // Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { MCPTool, MCPToolInfo, type MCPToolSettings } from './mcpSse';
+import { MCPTool, type MCPToolInfo, type MCPToolSettings } from './mcpSse';
 import type { MCPConnectionOptions } from './mcpHttpStreaming';
-import { connectFailed, connectWithin, createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
+import { connectWithin, createToolDiscoveryClient, discoverMcpTools, MCPToolClient } from '../utils/mcp-pagination';
 import { setHidden } from '../utils/hidden';
 
 export type TransportType = 'auto' | 'sse' | 'http-streaming' | 'stdio' | 'websocket';
@@ -44,12 +44,11 @@ const MAX_RESTARTS = 3;
  * const agent = new Agent({ instructions: 'Use the tools.', tools: [...mcp] });
  * ```
  */
-export class MCP implements Iterable<MCPTool> {
-  tools: MCPTool[] = [];
-  private client!: Client | null;
+export class MCP extends MCPToolClient {
+  protected client!: Client | null;
   private transport: TransportType;
   private actualTransport: Exclude<TransportType, 'auto'>;
-  private debug: boolean;
+  protected debug: boolean;
   private options!: MCPOptions;
   private reopening!: Promise<Client> | undefined;
   private readonly lost!: WeakSet<Client>;
@@ -64,6 +63,7 @@ export class MCP implements Iterable<MCPTool> {
     debug = false,
     options: MCPOptions = {},
   ) {
+    super();
     if (typeof transport === 'object') {
       options = transport;
       transport = options.transport ?? 'auto';
@@ -89,42 +89,23 @@ export class MCP implements Iterable<MCPTool> {
     }
   }
 
-  private readonly setConnected = createMcpLifecycle(signal => this.openClient(signal), () => this.closeClient());
+  protected async loadTools(signal: AbortSignal): Promise<void> {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const client = this.client = this.createClient(Client);
+    const { transport, timeout } = await this.createTransport();
+    const { tools } = await discoverMcpTools(client, transport, signal, timeout);
+    const remote = { callTool: this.callTool.bind(this) as Client['callTool'] };
+    const { timeout: callTimeout, approval } = this.options;
+    this.restarts = 0;
+    this.tools = [
+      ...tools.map((t: MCPToolInfo) => new MCPTool(t, remote, { timeout: callTimeout, approval })),
+      // As in Python, for local servers only.
+      ...(this.actualTransport === 'stdio' ? await this.resourceTools(client, tools.map((t: any) => t.name)) : []),
+    ].filter(tool => this.allows(tool.name));
+    if (this.prefix) this.withToolPrefix(this.prefix);
 
-  initialize(): Promise<void> {
-    return this.setConnected(true);
-  }
-
-  private async openClient(signal: AbortSignal): Promise<void> {
-    try {
-      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-      const client = this.client = this.createClient(Client);
-      const { transport, timeout } = await this.createTransport();
-      const { tools } = await discoverMcpTools(client, transport, signal, timeout);
-      const remote = { callTool: this.callTool.bind(this) as Client['callTool'] };
-      const { timeout: callTimeout, approval } = this.options;
-      this.restarts = 0;
-      this.tools = [
-        ...tools.map((t: any) => new MCPTool({
-          name: t.name,
-          description: t.description,
-          inputSchema: t.inputSchema,
-          annotations: t.annotations
-        }, remote, { timeout: callTimeout, approval })),
-        // As in Python, for local servers only.
-        ...(this.actualTransport === 'stdio' ? await this.resourceTools(client, tools.map((t: any) => t.name)) : []),
-      ].filter(tool => this.allows(tool.name));
-      if (this.prefix) this.withToolPrefix(this.prefix);
-
-      if (this.debug) {
-        console.log(`Initialized MCP with ${this.tools.length} tools using ${this.actualTransport} transport`);
-      }
-    } catch (error) {
-      if (this.client) {
-        await this.client.close().catch(() => {});
-        this.client = null;
-      }
-      throw connectFailed('Failed to initialize MCP client', error);
+    if (this.debug) {
+      console.log(`Initialized MCP with ${this.tools.length} tools using ${this.actualTransport} transport`);
     }
   }
 
@@ -232,37 +213,6 @@ export class MCP implements Iterable<MCPTool> {
     this.prefix = prefix.replace(/[^a-zA-Z0-9_]/g, '_').replace(/^_+|_+$/g, '');
     for (const tool of this.tools) tool.setPrefix(this.prefix);
     return this;
-  }
-
-  [Symbol.iterator](): Iterator<MCPTool> {
-    return this.tools[Symbol.iterator]();
-  }
-
-  toOpenAITools() {
-    return this.tools.map(t => t.toOpenAITool());
-  }
-
-  close(): Promise<void> {
-    return this.setConnected(false);
-  }
-
-  private async closeClient(): Promise<void> {
-    const client = this.client;
-    this.client = null;
-    this.tools = [];
-    if (client) {
-      try {
-        await client.close();
-      } catch (error) {
-        if (this.debug) {
-          console.warn('Error closing MCP client:', error);
-        }
-      }
-    }
-  }
-
-  get isConnected(): boolean {
-    return this.client !== null;
   }
 
   get transportType(): string {

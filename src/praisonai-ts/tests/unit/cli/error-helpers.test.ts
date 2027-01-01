@@ -3,6 +3,7 @@
  * `handleCommandError`) and consolidated `EXIT_CODES` usage across commands.
  */
 import { ERROR_CODES, exitMissingArg, exitWithError, handleCommandError } from '../../../src/cli/output/errors';
+import * as pretty from '../../../src/cli/output/pretty';
 import { EXIT_CODES } from '../../../src/cli/spec/cli-spec';
 
 describe('CLI error helpers', () => {
@@ -23,8 +24,10 @@ describe('CLI error helpers', () => {
     jest.restoreAllMocks();
   });
 
-  it('exitMissingArg outputs JSON error and exits with INVALID_ARGUMENTS (2)', async () => {
-    await expect(exitMissingArg('json', 'Missing prompt', 'Usage: cmd <prompt>')).rejects.toThrow(`EXIT:${EXIT_CODES.INVALID_ARGUMENTS}`);
+  it('exitMissingArg outputs JSON error without invoking text hint and exits with INVALID_ARGUMENTS (2)', async () => {
+    const hint = jest.fn();
+    await expect(exitMissingArg('json', 'Missing prompt', hint)).rejects.toThrow(`EXIT:${EXIT_CODES.INVALID_ARGUMENTS}`);
+    expect(hint).not.toHaveBeenCalled();
     expect(stderr).toEqual([]);
     expect(JSON.parse(stdout.join(''))).toEqual({
       success: false,
@@ -35,37 +38,40 @@ describe('CLI error helpers', () => {
     });
   });
 
-  it('exitMissingArg outputs pretty error plus single or multi-line hint', async () => {
-    await expect(exitMissingArg('pretty', 'Missing url', ['Line 1', 'Line 2'])).rejects.toThrow(`EXIT:${EXIT_CODES.INVALID_ARGUMENTS}`);
+  it('exitMissingArg outputs pretty error and awaits hint callback in text mode', async () => {
+    await expect(exitMissingArg('pretty', 'Missing url', async () => {
+      await pretty.dim('Line 1');
+      await pretty.dim('Line 2');
+    })).rejects.toThrow(`EXIT:${EXIT_CODES.INVALID_ARGUMENTS}`);
     expect(stderr.join('\n')).toContain('Missing url');
     expect(stdout).toEqual(['Line 1', 'Line 2']);
   });
 
-  it('exitWithError supports custom code, exitCode, details, and string hint', async () => {
+  it('exitWithError supports custom ErrorCode and exitCode in JSON mode without invoking hint', async () => {
+    const hint = jest.fn();
     await expect(
       exitWithError('json', 'Bad provider', {
-        code: 'PROVIDER_NOT_FOUND',
+        code: ERROR_CODES.PROVIDER_ERROR,
         exitCode: EXIT_CODES.AUTH_ERROR,
-        details: { provider: 'nope' },
-        hint: 'Try openai',
+        hint,
       })
     ).rejects.toThrow(`EXIT:${EXIT_CODES.AUTH_ERROR}`);
+    expect(hint).not.toHaveBeenCalled();
     expect(JSON.parse(stdout.join(''))).toEqual({
       success: false,
       error: {
-        code: 'PROVIDER_NOT_FOUND',
+        code: ERROR_CODES.PROVIDER_ERROR,
         message: 'Bad provider',
-        details: { provider: 'nope' },
       },
     });
   });
 
-  it('exitWithError prints pretty error and single hint in non-json mode', async () => {
+  it('exitWithError prints pretty error and invokes hint callback in non-json mode', async () => {
     await expect(
       exitWithError('pretty', 'Unknown subcommand: foo', {
         code: ERROR_CODES.INVALID_ARGS,
         exitCode: EXIT_CODES.INVALID_ARGUMENTS,
-        hint: 'Available: a, b',
+        hint: () => pretty.plain('Available: a, b'),
       })
     ).rejects.toThrow(`EXIT:${EXIT_CODES.INVALID_ARGUMENTS}`);
     expect(stderr.join('\n')).toContain('Unknown subcommand: foo');

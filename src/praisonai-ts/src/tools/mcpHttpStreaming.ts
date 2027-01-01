@@ -1,9 +1,11 @@
 // Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
 import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { StreamableHTTPClientTransport, StreamableHTTPClientTransportOptions } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport, TransportSendOptions } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import { MCP as MCPSse } from './mcpSse';
+import { MCPTool, type MCPToolInfo } from './mcpSse';
+import { createToolDiscoveryClient, discoverMcpTools, MCPToolClient } from '../utils/mcp-pagination';
 import { setHidden } from '../utils/hidden';
 import type { MCPOAuthOptions, MCPOAuthProvider } from '../mcp/oauth';
 
@@ -153,23 +155,30 @@ export class HTTPStreamingTransport implements Transport {
   }
 }
 
-export class MCPHttpStreaming extends MCPSse {
+export class MCPHttpStreaming extends MCPToolClient {
+  protected client!: Client | null;
   private options!: MCPConnectionOptions;
 
-  constructor(url: string, debug = false, options: MCPConnectionOptions = {}) {
-    super(url, debug);
-    setHidden(this, { options });
+  constructor(private url: string, protected debug = false, options: MCPConnectionOptions = {}) {
+    super();
+    setHidden(this, { client: null, options });
+    if (debug) {
+      console.log(`MCP HTTP-Streaming client initialized for URL: ${url}`);
+    }
   }
 
-  protected override get transportKind(): 'http' {
-    return 'http';
+  protected get label(): string {
+    return 'MCP HTTP-Streaming client';
   }
 
-  protected override get clientLabel(): string {
-    return 'MCP HTTP-Streaming';
-  }
+  protected async loadTools(signal: AbortSignal): Promise<void> {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
+    const { connectTimeout, createTransport } = await import('../mcp/connect');
+    const transport = await createTransport({ type: 'http', url: this.url, ...this.options });
+    const { tools } = await discoverMcpTools(this.client, transport, signal, connectTimeout(transport));
+    this.tools = tools.map((t: MCPToolInfo) => new MCPTool(t, this.client as Client));
 
-  protected override getConnectionOptions(): Record<string, unknown> {
-    return this.options as Record<string, unknown>;
+    if (this.debug) console.log(`Initialized MCP HTTP-Streaming with ${this.tools.length} tools`);
   }
 }

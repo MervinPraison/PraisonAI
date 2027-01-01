@@ -2,9 +2,10 @@
  * DB command - Database adapter management with full operations
  */
 
-import { outputJson, formatSuccess } from '../output/json';
+import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
-import { exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
+import { EXIT_CODES } from '../spec/cli-spec';
+import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 import { randomUUID } from '../../utils/uuid';
 import { redactText } from '../../observability/redact';
@@ -44,16 +45,29 @@ export async function execute(args: string[], options: DbOptions): Promise<void>
   }
 }
 
+async function openAdapter(dbUrl: string) {
+  const { db } = await import('../../db');
+  const adapter = db(dbUrl);
+  // Support both initialize() and connect() for different adapters
+  if (typeof (adapter as any).initialize === 'function') await (adapter as any).initialize();
+  else if (typeof adapter.connect === 'function') await adapter.connect();
+  return adapter;
+}
+
 async function connectDb(args: string[], options: DbOptions, outputFormat: string): Promise<void> {
   const dbUrl = args[0];
 
   if (!dbUrl) {
-    return exitMissingArg(outputFormat, 'Usage: db connect <url> (e.g., sqlite:./data.db)', [
-      'Examples:',
-      '  db connect sqlite:./data.db',
-      '  db connect postgres://user:pass@host:5432/db',
-      '  db connect redis://localhost:6379',
-    ]);
+    if (outputFormat === 'json') {
+      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Usage: db connect <url> (e.g., sqlite:./data.db)'));
+    } else {
+      await pretty.error('Usage: db connect <url>');
+      await pretty.dim('Examples:');
+      await pretty.dim('  db connect sqlite:./data.db');
+      await pretty.dim('  db connect postgres://user:pass@host:5432/db');
+      await pretty.dim('  db connect redis://localhost:6379');
+    }
+    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
   }
 
   if (outputFormat !== 'json') {
@@ -61,16 +75,8 @@ async function connectDb(args: string[], options: DbOptions, outputFormat: strin
   }
 
   try {
-    const { db } = await import('../../db');
-    const adapter = db(dbUrl);
-
     const startTime = Date.now();
-    // Support both initialize() and connect() for different adapters
-    if (typeof (adapter as any).initialize === 'function') {
-      await (adapter as any).initialize();
-    } else if (typeof adapter.connect === 'function') {
-      await adapter.connect();
-    }
+    await openAdapter(dbUrl);
     const latency = Date.now() - startTime;
 
     if (outputFormat === 'json') {
@@ -96,16 +102,8 @@ async function testDb(args: string[], options: DbOptions, outputFormat: string):
   }
 
   try {
-    const { db } = await import('../../db');
-    const adapter = db(dbUrl);
-
     const startTime = Date.now();
-    // Support both initialize() and connect() for different adapters
-    if (typeof (adapter as any).initialize === 'function') {
-      await (adapter as any).initialize();
-    } else if (typeof adapter.connect === 'function') {
-      await adapter.connect();
-    }
+    const adapter = await openAdapter(dbUrl);
 
     // Every step must work, and the message must come back as it was saved.
     const sessionId = `test_${randomUUID()}`;
@@ -142,7 +140,7 @@ async function testDb(args: string[], options: DbOptions, outputFormat: string):
       await pretty.plain('  ✓ Delete session');
     }
   } catch (error: any) {
-    await exitWithError(outputFormat, `Test failed: ${error.message}`);
+    return exitWithError(outputFormat, `Test failed: ${error.message}`);
   }
 }
 

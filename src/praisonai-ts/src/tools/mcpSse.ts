@@ -5,7 +5,7 @@ import { toolCallOutput } from '../mcp/result';
 import { BaseTool } from './base';
 import type { ToolContext } from './decorator';
 import { setHidden } from '../utils/hidden';
-import { connectFailed, createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools, markMcpTool, moreTimeOnProgress } from '../utils/mcp-pagination';
+import { createToolDiscoveryClient, discoverMcpTools, markMcpTool, MCPToolClient, moreTimeOnProgress } from '../utils/mcp-pagination';
 
 export interface MCPToolInfo {
   name: string;
@@ -92,91 +92,24 @@ export class MCPTool extends BaseTool<any, any> {
   }
 }
 
-export class MCP implements Iterable<MCPTool> {
-  tools: MCPTool[] = [];
-  protected client!: Client | null;
+export class MCP extends MCPToolClient {
+  protected client: Client | null = null;
 
-  constructor(protected url: string, protected debug = false) {
-    setHidden(this, { client: null });
+  constructor(private url: string, protected debug = false) {
+    super();
     if (debug) {
-      console.log(`${this.clientLabel} client initialized for URL: ${url}`);
+      console.log(`MCP client initialized for URL: ${url}`);
     }
   }
 
-  protected get transportKind(): 'sse' | 'http' {
-    return 'sse';
-  }
+  protected async loadTools(signal: AbortSignal): Promise<void> {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
+    this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
+    const transport = new SSEClientTransport(new URL(this.url));
+    const { tools } = await discoverMcpTools(this.client, transport, signal);
+    this.tools = tools.map((t: MCPToolInfo) => new MCPTool(t, this.client as Client));
 
-  protected get clientLabel(): string {
-    return 'MCP';
-  }
-
-  protected getConnectionOptions(): Record<string, unknown> {
-    return {};
-  }
-
-  private readonly setConnected = createMcpLifecycle(signal => this.openClient(signal), () => this.closeClient());
-
-  initialize(): Promise<void> {
-    return this.setConnected(true);
-  }
-
-  private async openClient(signal: AbortSignal): Promise<void> {
-    try {
-      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-      this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
-      const { connectTimeout, createTransport } = await import('../mcp/connect');
-      const transport = await createTransport({
-        type: this.transportKind,
-        url: this.url,
-        ...this.getConnectionOptions(),
-      });
-      const { tools } = await discoverMcpTools(this.client, transport, signal, connectTimeout(transport));
-      this.tools = tools.map((t: any) => new MCPTool({
-        name: t.name,
-        description: t.description,
-        inputSchema: t.inputSchema,
-        annotations: t.annotations
-      }, this.client as Client));
-
-      if (this.debug) console.log(`Initialized ${this.clientLabel} with ${this.tools.length} tools`);
-    } catch (error) {
-      if (this.client) {
-        await this.client.close().catch(() => {});
-        this.client = null;
-      }
-      throw connectFailed(`Failed to initialize ${this.clientLabel} client`, error);
-    }
-  }
-
-  [Symbol.iterator](): Iterator<MCPTool> {
-    return this.tools[Symbol.iterator]();
-  }
-
-  toOpenAITools() {
-    return this.tools.map(t => t.toOpenAITool());
-  }
-
-  close(): Promise<void> {
-    return this.setConnected(false);
-  }
-
-  private async closeClient(): Promise<void> {
-    const client = this.client;
-    this.client = null;
-    this.tools = [];
-    if (client) {
-      try {
-        await client.close();
-      } catch (error) {
-        if (this.debug) {
-          console.warn(`Error closing ${this.clientLabel} client:`, error);
-        }
-      }
-    }
-  }
-
-  get isConnected(): boolean {
-    return this.client !== null;
+    if (this.debug) console.log(`Initialized MCP with ${this.tools.length} tools`);
   }
 }
