@@ -56,7 +56,7 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union
 
@@ -876,6 +876,8 @@ class BasePlatformAdapter(ABC):
                 and supports_media
                 and len(chunks) > max_split
                 and callable(send_media)
+                # The media primitive has no guaranteed reply-to contract.
+                and reply_to is None
             ):
                 encoded = content.encode("utf-8")
                 max_mb = getattr(caps, "max_file_size_mb", 0) or 0
@@ -932,11 +934,14 @@ class BasePlatformAdapter(ABC):
                             media_result = await send_media(
                                 chat_id, tmp_path, **media_kwargs
                             )
-                            uploaded = (
-                                media_result is not False
-                                and getattr(media_result, "ok", True) is not False
-                                and getattr(media_result, "status", None) != "failed"
-                            )
+                            if isinstance(media_result, SendResult):
+                                uploaded = media_result.status != "failed"
+                            else:
+                                uploaded = (
+                                    media_result is not False
+                                    and getattr(media_result, "ok", True) is not False
+                                    and getattr(media_result, "status", None) != "failed"
+                                )
                     except Exception:
                         if uploaded:
                             logger.warning(
@@ -954,20 +959,22 @@ class BasePlatformAdapter(ABC):
                                 exc_info=True,
                             )
                     if uploaded:
-                        msg_id = (
-                            media_result.message_id
-                            if isinstance(media_result, SendResult)
-                            else getattr(media_result, "message_id", None)
-                        )
+                        details = {"delivered_as": "file", "chunks": len(chunks)}
+                        msg_id = getattr(media_result, "message_id", None)
+                        message_ids = [msg_id] if msg_id else []
+                        if isinstance(media_result, SendResult):
+                            return replace(
+                                media_result,
+                                chat_id=media_result.chat_id if media_result.chat_id is not None else chat_id,
+                                message_ids=list(media_result.message_ids) or message_ids,
+                                metadata={**media_result.metadata, **details},
+                            )
                         return SendResult(
                             ok=True,
                             message_id=msg_id,
                             chat_id=chat_id,
-                            message_ids=[msg_id] if msg_id else [],
-                            metadata={
-                                "delivered_as": "file",
-                                "chunks": len(chunks),
-                            },
+                            message_ids=message_ids,
+                            metadata=details,
                         )
         else:
             chunks = [content]  # type: ignore[list-item]

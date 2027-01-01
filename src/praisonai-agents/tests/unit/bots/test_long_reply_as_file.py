@@ -29,6 +29,7 @@ class _FileCapableAdapter(BasePlatformAdapter):
         self._media_error = media_error
         self._media_result = media_result
         self.sent_chunks: List[str] = []
+        self.sent_replies: List[Optional[str]] = []
         self.uploaded_files: List[Dict[str, Any]] = []
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
@@ -49,6 +50,7 @@ class _FileCapableAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
         self.sent_chunks.append(str(content))
+        self.sent_replies.append(reply_to)
         return SendResult(
             ok=True,
             message_id=f"msg-{len(self.sent_chunks)}",
@@ -144,6 +146,52 @@ class TestBasePlatformAdapterDeliverAsFile:
         assert "Full reply attached" in uploaded["caption"]
         # Temp directory must be cleaned up once deliver() returns.
         assert not os.path.exists(uploaded["path"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["queued", "duplicate"])
+    async def test_native_media_delivery_status_and_details_are_preserved(self, status):
+        native = SendResult(
+            message_id="file-1",
+            message_ids=["file-1", "receipt-2"],
+            chat_id="c1",
+            queued=status == "queued",
+            duplicate=status == "duplicate",
+            metadata={"transport": "native"},
+        )
+        caps = PlatformCapabilities(
+            max_message_length=10,
+            supports_typing=False,
+            supports_media=True,
+            max_split_messages=2,
+        )
+        adapter = _FileCapableAdapter(caps, media_result=native)
+        reply = "\n\n".join(f"chunk {i:02d}" for i in range(4))
+
+        result = await adapter.deliver("c1", reply, typing=False)
+
+        assert result.status == status
+        assert result.message_ids == ["file-1", "receipt-2"]
+        assert result.metadata["transport"] == "native"
+        assert result.metadata["delivered_as"] == "file"
+        assert native.metadata == {"transport": "native"}
+        assert adapter.sent_chunks == []
+
+    @pytest.mark.asyncio
+    async def test_explicit_reply_preserves_original_message_reference(self):
+        caps = PlatformCapabilities(
+            max_message_length=10,
+            supports_typing=False,
+            supports_media=True,
+            max_split_messages=2,
+        )
+        adapter = _FileCapableAdapter(caps)
+        reply = "\n\n".join(f"chunk {i:02d}" for i in range(4))
+
+        result = await adapter.deliver("c1", reply, reply_to="origin", typing=False)
+
+        assert result.ok is True
+        assert adapter.uploaded_files == []
+        assert adapter.sent_replies == ["origin", None, None, None]
 
     @pytest.mark.asyncio
     async def test_within_ceiling_uses_text_chunks(self):
