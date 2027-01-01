@@ -13,15 +13,22 @@ import { plannerCredentials, planningSettings } from './planner-credentials';
  */
 export async function draftPlan(agent: Agent, prompt: string, signal: AbortSignal | undefined, print: boolean | 'never', call: { temperature?: number; seed?: number } = {}): Promise<Plan> {
   const [settings, named] = planningSettings(agent.planning);
-  const model = named ?? settings.llm;
-  const llm = model ?? agent['_modelObject'] ?? agent['llm'];
-  const { apiKey, baseURL } = connectionOf(settings);
-  const { fetch } = settings;
-  const elsewhere = apiKey || baseURL || fetch || (model !== undefined && model !== agent['llm']);
-  const connection = elsewhere && typeof llm === 'string' ? {
-    ...plannerCredentials(agent['llm'], llm, { apiKey: agent['_apiKey'], baseURL: agent['_baseURL'], fetch: agent['_plainFetch'] }, settings),
+  const a: any = agent, model = named ?? settings.llm, llm = model ?? a._modelObject ?? a.llm;
+  const { apiKey, baseURL } = connectionOf(settings), { fetch } = settings;
+  const creds = () => (typeof llm === 'string' ? {
+    ...plannerCredentials(a.llm, llm, { apiKey: a._apiKey, baseURL: a._baseURL, fetch: a._plainFetch }, settings),
     ...(apiKey && { apiKey }), ...(baseURL && { baseURL }), ...(fetch && { fetch }),
-  } : undefined;
+  } : undefined);
+
+  if (Array.isArray(settings.tools) && settings.tools.length > 0) {
+    await a.ensureAuthCredentials();
+    const planner = new PlanningAgent({ ...settings, llm, ...creds(), verbose: print !== 'never' && Boolean(settings.verbose ?? print) });
+    // Share the owning agent's budget so planner tool-loop tokens, USD cost, DB run usage, and maxBudget are metered together.
+    (planner as any)._sharedBudget = a._budget;
+    return planner.createPlan(prompt, signal, undefined, { temperature: call.temperature, seed: call.seed });
+  }
+
+  const connection = apiKey || baseURL || fetch || (model !== undefined && model !== a.llm) ? creds() : undefined;
 
   const planner = new PlanningAgent({ ...settings, llm });
   return planner.createPlan(prompt, signal, async (messages) => {

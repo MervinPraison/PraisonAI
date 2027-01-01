@@ -40,7 +40,7 @@ export function planningSettings(planning: boolean | string | PlanningAgentConfi
     return [{}, undefined];
   }
   if (typeof planning !== 'object' || planning === null) return [{}, undefined];
-  for (const name of ['tools', 'reasoning', 'readOnly']) {
+  for (const name of ['reasoning', 'readOnly']) {
     if ((planning as Record<string, unknown>)[name]) notYetHonoured('Agent', `planning.${name}`);
   }
   return [planning, undefined];

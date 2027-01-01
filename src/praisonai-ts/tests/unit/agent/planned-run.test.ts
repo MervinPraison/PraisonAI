@@ -126,3 +126,112 @@ describe('seed and temperature of the call', () => {
     expect(settingsOf()).toEqual([['gpt-4o-mini', undefined, undefined], ['gpt-4o-mini', undefined, undefined]]);
   });
 });
+
+describe('planning.tools on a single Agent (JS-17)', () => {
+  it('runs the planner with planning.tools without emitting a notYetHonoured warning', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { resetParityNotices } = await import('../../../src/utils/parity-notice');
+    resetParityNotices();
+
+    const inspected: string[] = [];
+    function inspectRepo(topic: string) {
+      inspected.push(topic);
+      return `found docs for ${topic}`;
+    }
+
+    await serve([
+      { tools: [{ name: 'inspectRepo', args: { topic: 'auth' } }] },
+      { text: '1. update auth middleware' },
+      { text: 'middleware updated' },
+    ]);
+
+    const a = agent({
+      planning: { tools: [inspectRepo] },
+    });
+    const out = await a.start('Fix auth');
+
+    expect(out).toBe('middleware updated');
+    expect(inspected).toEqual(['auth']);
+    // Planner request received the planning tool schema
+    expect(server.requests[0].toolNames).toContain('inspectRepo');
+    // Second planner turn saw the tool output before returning the plan
+    expect(JSON.stringify(server.requests[1].messages)).toContain('found docs for auth');
+    expect(a.lastPlan?.steps.map((s) => s.description)).toEqual(['update auth middleware']);
+    // No unhonoured notice for planning.tools
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('planning.tools');
+  });
+
+  it('forwards tools in PlanningAgent directly', async () => {
+    const { PlanningAgent } = await import('../../../src/planning');
+    const calls: string[] = [];
+    function lookup(q: string) {
+      calls.push(q);
+      return `info:${q}`;
+    }
+    await serve([
+      { tools: [{ name: 'lookup', args: { q: 'db' } }] },
+      { text: '1. migrate db' },
+    ]);
+    const planner = new PlanningAgent({
+      llm: 'gpt-4o-mini',
+      apiKey: 'test',
+      baseURL: server.url,
+      verbose: false,
+      tools: [lookup],
+    } as any);
+    const plan = await planner.createPlan('Migrate database');
+    expect(calls).toEqual(['db']);
+    expect(plan.steps.map((s) => s.description)).toEqual(['migrate db']);
+  });
+
+  it('supports returnOutcome: true and meters planner tool-loop tokens on costSummary and db.listRuns', async () => {
+    const usage = { prompt: 10, completion: 5 };
+    function inspectRepo(topic: string) { return `docs:${topic}`; }
+    await serve([
+      { tools: [{ name: 'inspectRepo', args: { topic: 'auth' } }], usage },
+      { text: '1. step one\n2. step two', usage },
+      { text: 'did one', usage },
+      { text: 'did two', usage },
+      { text: 'final report', usage },
+    ]);
+    const db = new MemoryDbAdapter();
+    const a = agent({ db, sessionId: 's-tools', planning: { tools: [inspectRepo] } });
+    const outcome = await a.start('Fix auth', { returnOutcome: true });
+
+    expect(outcome.text).toBe('final report');
+    // 2 planner calls + 2 step calls + 1 report = 5 * 15 = 75 tokens
+    expect(a.costSummary.tokensIn + a.costSummary.tokensOut).toBe(75);
+    expect(a.costSummary.llmCalls).toBe(5);
+    const runs = await db.listRuns('s-tools');
+    // First recorded run captures both planner calls (30) + step 1 (15) = 45 tokens
+    expect(runs.map((r) => r.tokenUsage?.totalTokens).sort((x = 0, y = 0) => x - y)).toEqual([15, 15, 45]);
+  });
+
+  it('enforces maxBudget across planner tool-loop calls (pre-call estimate and post-call settlement)', async () => {
+    const usage = { prompt: 10000, completion: 10000 };
+    function inspectRepo(topic: string) { return `docs:${topic}`; }
+    await serve([
+      { tools: [{ name: 'inspectRepo', args: { topic: 'auth' } }], usage },
+      { text: '1. step one', usage },
+      { text: 'done', usage },
+    ]);
+    // Post-call settlement: $0.002 allows the first planner call's estimate (~$0.0006), then actual usage (~$0.0075) trips maxBudget
+    const a = agent({ maxBudget: 0.002, planning: { tools: [inspectRepo] } });
+    await expect(a.start('Fix auth')).rejects.toThrow(/budget/i);
+    expect(a.costSummary.tokensIn + a.costSummary.tokensOut).toBe(20000);
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('aborts cleanly on signal during planner tool loop', async () => {
+    function inspectRepo(topic: string) { return `docs:${topic}`; }
+    await serve([
+      { tools: [{ name: 'inspectRepo', args: { topic: 'auth' } }] },
+      { hang: true },
+    ]);
+    const controller = new AbortController();
+    const run = agent({ signal: controller.signal, planning: { tools: [inspectRepo] } }).start('Fix auth');
+    await server.waitForRequests(2);
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ code: 'CANCELLED' });
+  });
+});

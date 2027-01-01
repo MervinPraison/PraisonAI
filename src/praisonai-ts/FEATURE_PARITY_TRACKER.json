@@ -1,18 +1,18 @@
 {
   "version": "1.7.6",
-  "lastUpdated": "2026-12-30",
+  "lastUpdated": "2027-01-01",
   "generatedBy": "praisonai._dev.parity.generator",
   "sourceOfTruth": "Python SDK (praisonaiagents)",
   "summary": {
     "pythonCoreFeatures": 435,
     "pythonWrapperFeatures": 21,
-    "typescriptFeatures": 2304,
-    "gapCount": 4,
+    "typescriptFeatures": 2311,
+    "gapCount": 1,
     "stubCount": 0,
     "priorityP0": 0,
     "priorityP1": 0,
     "priorityP2": 0,
-    "priorityP3": 4
+    "priorityP3": 1
   },
   "pythonCoreSDK": {
     "path": "src/praisonai-agents/praisonaiagents",
@@ -1127,6 +1127,7 @@
       "DEFAULT_STRATEGY",
       "DOCUMENT_EXTENSIONS",
       "DecisionStore",
+      "DecisionTriageRouter",
       "DeepResearchAgent",
       "DictCondition",
       "DiffViewer",
@@ -1498,6 +1499,8 @@
       "approvalRequest",
       "asyncDisplayCallbacks",
       "async_display_callbacks",
+      "asystemOne",
+      "asystem_one",
       "autoEnableDevTools",
       "base64ToUint8Array",
       "bedrockBrowserClick",
@@ -2179,6 +2182,8 @@
       "trackWorkflow",
       "track_workflow",
       "transcribe",
+      "triageDecision",
+      "triage_decision",
       "triagedStart",
       "triggerN8NWebhook",
       "tryCreateToolInstance",
@@ -3027,6 +3032,7 @@
         "ChromaVectorStore",
         "ColumnSchema",
         "ComputerAction",
+        "ComputerUseCapabilities",
         "ComputerUseClient",
         "ComputerUseConfig",
         "ComputerUseTools",
@@ -3603,6 +3609,7 @@
         "DEFAULT_RAG_TEMPLATE",
         "DecisionAgentLike",
         "DecisionRoutePlan",
+        "DecisionTriageRouter",
         "DefaultsConfig",
         "DeliverOptions",
         "DictCondition",
@@ -3889,6 +3896,7 @@
         "TraceCtx",
         "TraceSink",
         "TraceSinkProtocol",
+        "TriageDecisionOptions",
         "TurnContextBuilderProtocol",
         "TurnRuntimeProtocol",
         "UnknownUserPolicy",
@@ -3918,6 +3926,8 @@
         "approvalRequest",
         "asyncDisplayCallbacks",
         "async_display_callbacks",
+        "asystemOne",
+        "asystem_one",
         "buildPermissionTarget",
         "choiceQuestion",
         "chunkText",
@@ -4089,6 +4099,8 @@
         "trace_context",
         "trackWorkflow",
         "track_workflow",
+        "triageDecision",
+        "triage_decision",
         "triagedStart",
         "unregisterRuntime",
         "validate_config"
@@ -6272,10 +6284,10 @@
       {
         "feature": "DecisionTriageRouter",
         "python": true,
-        "typescript": false,
+        "typescript": true,
         "priority": "P3",
         "effort": "high",
-        "status": "TODO",
+        "status": "DONE",
         "category": "other"
       },
       {
@@ -7596,10 +7608,10 @@
       {
         "feature": "asystem_one",
         "python": true,
-        "typescript": false,
+        "typescript": true,
         "priority": "P3",
         "effort": "low",
-        "status": "TODO",
+        "status": "DONE",
         "category": "other"
       },
       {
@@ -8396,10 +8408,10 @@
       {
         "feature": "triage_decision",
         "python": true,
-        "typescript": false,
+        "typescript": true,
         "priority": "P3",
         "effort": "low",
-        "status": "TODO",
+        "status": "DONE",
         "category": "other"
       },
       {

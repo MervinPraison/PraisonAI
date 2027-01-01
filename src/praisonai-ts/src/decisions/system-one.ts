@@ -57,23 +57,22 @@ export function scoreQuestion(instructions: string, criteria: string[]): Questio
   return { type: 'score', instructions, criteria: [...criteria] };
 }
 
+const env = () => (typeof process !== 'undefined' ? process.env : undefined);
+
 export function resolveSystemOneBaseUrl(apiBase?: string): string {
   if (apiBase) return apiBase.replace(/\/+$/, '');
-  const fromEnv =
-    (typeof process !== 'undefined' && process.env?.TYPESAFE_BASE_URL) ||
-    (typeof process !== 'undefined' && process.env?.OLLAMA_HOST) ||
-    'http://127.0.0.1:11434';
+  const e = env();
+  const fromEnv = e?.TYPESAFE_BASE_URL || e?.OLLAMA_HOST || 'http://127.0.0.1:11434';
   // OLLAMA_HOST is often a bare host:port (e.g. 127.0.0.1:11434) without a
   // scheme; fetch() rejects such URLs. Mirror the Python client by prepending
   // http:// when no scheme is present.
-  const withScheme = /^https?:\/\//i.test(fromEnv) ? fromEnv : `http://${fromEnv}`;
-  return withScheme.replace(/\/+$/, '');
+  return (/^https?:\/\//i.test(fromEnv) ? fromEnv : `http://${fromEnv}`).replace(/\/+$/, '');
 }
 
 function defaultApiKey(apiKey?: string): string | undefined {
   if (apiKey !== undefined) return apiKey;
-  if (typeof process === 'undefined') return 'ollama';
-  return process.env.TYPESAFE_API_KEY || process.env.OLLAMA_API_KEY || 'ollama';
+  const e = env();
+  return e?.TYPESAFE_API_KEY || e?.OLLAMA_API_KEY || 'ollama';
 }
 
 export async function systemOne(
@@ -82,62 +81,36 @@ export async function systemOne(
   options: SystemOneOptions = {},
 ): Promise<SystemOneResult> {
   const fetchFn = options.fetchImpl ?? fetch;
-  const base = resolveSystemOneBaseUrl(options.apiBase);
-  const model =
-    options.model ||
-    (typeof process !== 'undefined' && process.env.TYPESAFE_DEFAULT_MODEL) ||
-    (typeof process !== 'undefined' && process.env.OLLAMA_DECISION_MODEL) ||
-    'nimble';
-  const url = `${base}/v1/systemone`;
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-  };
+  const e = env();
+  const model = options.model || e?.TYPESAFE_DEFAULT_MODEL || e?.OLLAMA_DECISION_MODEL || 'nimble';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'application/json' };
   const key = defaultApiKey(options.apiKey);
   if (key) headers.Authorization = `Bearer ${key}`;
 
   const controller = new AbortController();
-  const timeoutMs = options.timeoutMs ?? 120_000;
-  const timer = setTimeout(() => controller.abort(), timerDelay(timeoutMs));
+  const timer = setTimeout(() => controller.abort(), timerDelay(options.timeoutMs ?? 120_000));
 
   try {
-    const res = await fetchFn(url, {
+    const res = await fetchFn(`${resolveSystemOneBaseUrl(options.apiBase)}/v1/systemone`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model, state, questions }),
       signal: controller.signal,
     });
     const text = await res.text();
-    if (!res.ok) {
-      throw new Error(`system_one HTTP ${res.status}: ${text.slice(0, 2000)}`);
-    }
-    const data = JSON.parse(text) as {
-      model?: string;
-      answers?: Record<string, SystemOneAnswer>;
-      usage?: SystemOneResult['usage'];
-    };
-    return {
-      model: data.model ?? model,
-      answers: data.answers ?? {},
-      usage: data.usage,
-      raw: data as Record<string, unknown>,
-    };
+    if (!res.ok) throw new Error(`system_one HTTP ${res.status}: ${text.slice(0, 2000)}`);
+    const data = JSON.parse(text) as { model?: string; answers?: Record<string, SystemOneAnswer>; usage?: SystemOneResult['usage'] };
+    return { model: data.model ?? model, answers: data.answers ?? {}, usage: data.usage, raw: data as Record<string, unknown> };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export function getChoice(result: SystemOneResult, name: string): string | undefined {
-  const a = result.answers[name];
-  return a?.type === 'choice' ? a.choice : undefined;
-}
+export const asystemOne = systemOne;
+export const asystem_one = systemOne;
 
-export function getNoul(result: SystemOneResult, name: string): number | undefined {
-  const a = result.answers[name];
-  return a?.type === 'noul' ? a.noul : undefined;
-}
-
-export function getScore(result: SystemOneResult, name: string): number | undefined {
-  const a = result.answers[name];
-  return a?.type === 'score' ? a.score : undefined;
-}
+const field = <K extends 'choice' | 'noul' | 'score'>(r: SystemOneResult, n: string, k: K): SystemOneAnswer[K] =>
+  r.answers[n]?.type === k ? r.answers[n][k] : undefined;
+export const getChoice = (result: SystemOneResult, name: string): string | undefined => field(result, name, 'choice');
+export const getNoul = (result: SystemOneResult, name: string): number | undefined => field(result, name, 'noul');
+export const getScore = (result: SystemOneResult, name: string): number | undefined => field(result, name, 'score');
