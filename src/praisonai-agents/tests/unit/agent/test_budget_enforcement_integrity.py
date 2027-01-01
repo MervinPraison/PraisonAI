@@ -208,6 +208,7 @@ def test_openai_tool_loop_settle_budget_error_preserves_ran_tool_turns(
     """When paid.settle() raises BudgetExceededError after a tool ran, keep the tool turns."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
     call = SimpleNamespace(
         id="call_ran_1",

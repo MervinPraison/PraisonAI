@@ -191,6 +191,36 @@ def test_a_stream_refused_by_the_estimate_keeps_the_note_and_stores_nothing(serv
     assert (REQUESTS, stored, len(agent._message_steering.get_pending_messages())) == ([], [], 1)
 
 
+@pytest.mark.parametrize("use_subclass", [False, True], ids=["builtin", "subclass"])
+def test_preflight_reserves_steering_capacity_and_preserves_priority(server, monkeypatch, use_subclass):
+    from praisonaiagents.agent.message_steering import MessageSteering
+
+    class CustomSteering(MessageSteering):
+        pass
+
+    agent = _agent("native_chat", server, monkeypatch, message_steering=True,
+                   execution=ExecutionConfig(max_budget=0.005))
+    steering_type = CustomSteering if use_subclass else MessageSteering
+    agent._message_steering = steering_type(max_messages=2)
+    assert agent.steer("earlier and higher", priority=19)
+    monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.01)
+    before_llm_gate = agent._before_llm_gate
+    admitted = []
+
+    def refill(messages, temperature):
+        admitted.append(bool(agent.steer("later and lower", priority=18)))
+        return before_llm_gate(messages, temperature)
+
+    monkeypatch.setattr(agent, "_before_llm_gate", refill)
+    for _ in range(3):
+        result = _turn(agent, "iter_stream", faults._always(None))
+        assert isinstance(result.error, BudgetExceededError)
+    assert admitted == [True, False, False]
+    assert REQUESTS == []
+    pending = agent._message_steering.get_pending_messages()
+    assert [message.content for message in pending] == ["earlier and higher", "later and lower"]
+
+
 @pytest.mark.parametrize("route", ROUTES)
 def test_parallel_turns_of_one_agent_share_the_budget(server, paid, monkeypatch, route):  # noqa: F811
     faults._FaultyHandler.fault = staticmethod(faults._always(None))

@@ -21,6 +21,13 @@ from praisonaiagents.runtime.config import AgentRuntimeConfig
 from praisonaiagents.runtime.registry import register_runtime, unregister_runtime
 
 
+@pytest.fixture(autouse=True)
+def _isolate_home_and_cwd(monkeypatch, tmp_path):
+    """Isolate PRAISONAI_HOME and CWD for every test in this module."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 def _make_stub_server(reply_fn):
     """Spin up a local loopback OpenAI-compatible stub server."""
 
@@ -323,3 +330,64 @@ async def test_runtime_config_without_resolved_runtime_falls_back_to_chat_and_ac
     assert mock_resolve.await_count == 2
     mock_chat.assert_called_once_with("hi", stream=False)
     mock_achat.assert_awaited_once_with("hi", stream=False)
+
+
+def test_unified_chat_runtime_binds_positional_args_beyond_prompt(registered_turn_runtime):
+    """Positional args beyond ``prompt`` are bound to kwargs before ``_chat_via_runtime``."""
+    agent = Agent(instructions="t", llm="gpt-4o-mini", runtime=True, output="silent")
+    agent._provider_runtime_configs = {
+        "openai": AgentRuntimeConfig(runtime=registered_turn_runtime)
+    }
+
+    captured = {}
+
+    async def fake_chat_via_runtime(runtime_instance, prompt, **kwargs):
+        captured["prompt"] = prompt
+        captured["kwargs"] = kwargs
+        return f"bound:{prompt}:{kwargs.get('temperature')}"
+
+    with patch.object(agent, "_chat_via_runtime", side_effect=fake_chat_via_runtime):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            result = agent.unified_chat("ping", 0.25, stream=False)
+
+    assert result == "bound:ping:0.25"
+    assert captured == {"prompt": "ping", "kwargs": {"temperature": 0.25, "stream": False}}
+
+
+def test_runtime_unified_chat_keeps_positional_prompt_on_a_subclass(registered_turn_runtime):
+    class CustomAgent(Agent):
+        def chat(self, text, **kwargs):
+            raise AssertionError("the configured runtime owns this turn")
+
+    agent = CustomAgent(instructions="t", llm="gpt-4o-mini", runtime=True, output="silent")
+    agent._provider_runtime_configs = {
+        "openai": AgentRuntimeConfig(runtime=registered_turn_runtime),
+    }
+    with patch.object(agent, "_chat_via_runtime", return_value="runtime reply") as delegated:
+        with pytest.warns(DeprecationWarning):
+            assert agent.unified_chat("hello") == "runtime reply"
+    assert delegated.await_args.args[1] == "hello"
+
+
+@pytest.mark.parametrize("method_name", ["unified_chat", "unified_achat"])
+def test_runtime_unified_chat_binds_arguments_with_a_renamed_receiver(
+    method_name, registered_turn_runtime
+):
+    class CustomAgent(Agent):
+        def chat(agent, prompt, temperature=None, **kwargs):
+            raise AssertionError("the configured runtime owns this turn")
+
+    agent = CustomAgent(instructions="t", llm="gpt-4o-mini", runtime=True, output="silent")
+    agent._provider_runtime_configs = {
+        "openai": AgentRuntimeConfig(runtime=registered_turn_runtime),
+    }
+    with patch.object(agent, "_chat_via_runtime", return_value="runtime reply") as delegated:
+        with pytest.warns(DeprecationWarning):
+            result = getattr(agent, method_name)("hello", 0.25)
+            if asyncio.iscoroutine(result):
+                result = asyncio.run(result)
+
+    assert result == "runtime reply"
+    assert delegated.await_args.args[1] == "hello"
+    assert delegated.await_args.kwargs == {"temperature": 0.25}

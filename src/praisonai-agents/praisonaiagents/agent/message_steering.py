@@ -6,6 +6,7 @@ Integrates with existing message queue infrastructure.
 """
 import time
 import logging
+from contextlib import contextmanager
 from typing import List, Optional, Dict, Any
 from .message_queue import AgentMessageQueue, MessagePriority
 from .protocols import (
@@ -15,6 +16,7 @@ from .protocols import (
     AgentSteeringProtocol
 )
 from .turn_lock import _current_turn_id
+from ..errors import BudgetExceededError
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +65,10 @@ class MessageSteering:
     def _queue_event(self, event: _ExternalEvent, priority: int) -> str:
         """Queue an outside event; these fill at most half of the queue, the rest is for the user."""
         with self._message_queue._lock:  # two MCP connections may send at the same moment
-            pending = sum(isinstance(m.content, _ExternalEvent) for m in self.get_pending_messages())
+            pending = self._message_queue._count_pending(
+                lambda note: isinstance(note, SteeringMessage)
+                and isinstance(note.content, _ExternalEvent)
+            )
             if 0 < self._max_external <= pending:
                 logger.warning("Dropped a message from an outside source - too many are pending")
                 return ""
@@ -399,30 +404,51 @@ class SteeringMixin:
         steering = getattr(self, "_message_steering", None)
         if steering is None:
             return []
-        notes: List[str] = []
-        try:
+        def take():
             while steering.has_pending_messages():
                 msg = steering._message_queue.dequeue(timeout=0)
                 if msg is None:
-                    break
+                    return
                 if _raw is not None:
                     _raw.append(msg)
+                yield msg
+
+        return self._format_drained_steering(take())
+
+    def _format_drained_steering(self, messages) -> List[str]:
+        notes: List[str] = []
+        try:
+            for msg in messages:
                 content = getattr(msg, "content", None)
                 if content is None:
-                    # Non-SteeringMessage payload - inject raw content as-is.
                     if msg:
                         notes.append(str(msg))
-                    continue
-                if not content:
-                    continue
-                priority = getattr(getattr(msg, "priority", None), "name", "NORMAL")
-                notes.append(self._format_steering_note(content, priority))
+                elif content:
+                    priority = getattr(getattr(msg, "priority", None), "name", "NORMAL")
+                    notes.append(self._format_steering_note(content, priority))
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(f"Draining steering messages failed: {e}")
         return notes
 
+    @contextmanager
+    def _preflight_steering(self):
+        """Use original queue entries until the model preflight can consume them."""
+        steering = getattr(self, "_message_steering", None)
+        queue = getattr(steering, "_message_queue", None)
+        if isinstance(steering, MessageSteering) and type(queue) is AgentMessageQueue:
+            with queue._reserve_pending() as pending:
+                yield lambda: self._format_drained_steering(pending)
+            return
+
+        raw = []
+        try:
+            yield lambda: self._drain_steering_messages(_raw=raw)
+        except BudgetExceededError:
+            self._requeue_steering_messages(raw)
+            raise
+
     def _requeue_steering_messages(self, raw_messages: List[Any]) -> None:
-        """Restore drained raw steering items when a pre-call gate refuses the turn."""
+        """Restore notes through the interface of a custom steering provider."""
         steering = getattr(self, "_message_steering", None)
         if steering is None or not raw_messages:
             return

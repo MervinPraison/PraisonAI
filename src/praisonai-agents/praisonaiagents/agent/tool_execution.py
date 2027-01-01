@@ -2197,12 +2197,15 @@ class ToolExecutionMixin:
         reusing the existing pool so repeated timeouts can't exhaust process
         resources with an unbounded number of leaked threads.
         """
+        if executor is None:
+            return
         with self._get_tool_executor_lock().sync():
             orphaned = getattr(self, '_tool_executor_orphaned', 0)
             if getattr(self, '_tool_executor', None) is executor and orphaned < _MAX_ORPHANED_TOOL_EXECUTORS:
                 executor.shutdown(wait=False)
                 self._tool_executor = None
-                self._tool_executor_orphaned = orphaned + 1
+                if getattr(executor, '_inflight', 0) > 0:
+                    self._tool_executor_orphaned = orphaned + 1
 
     def _get_turn_tools_lock(self):
         """Return the DualLock guarding the per-turn tool buffer.

@@ -343,14 +343,30 @@ class A2A:
         if not user_input.strip():
             return _jsonrpc_error(request_id, -32602, "Invalid params: the message is empty")
 
+        # Validate configuration before creating a task
+        config = params.get("configuration")
+        if config is None:
+            config = {}
+        elif not isinstance(config, dict):
+            return _jsonrpc_error(request_id, -32602, "Invalid params: 'configuration' must be an object")
+
+        for field_name in ("return_immediately", "returnImmediately", "blocking"):
+            val = config.get(field_name)
+            if val is not None and not isinstance(val, bool):
+                return _jsonrpc_error(
+                    request_id, -32602, f"Invalid params: '{field_name}' must be true or false"
+                )
+
+        return_immediately = config.get("return_immediately")
+        if return_immediately is None:
+            return_immediately = config.get("returnImmediately", False)
+        blocking = config.get("blocking")
+        non_blocking = return_immediately is True or blocking is False
+
         # Create task in store
         task = self.task_store.create_task(message)
         
-        # Check for return_immediately configuration
-        config = params.get("configuration") or {}
-        return_immediately = config.get("return_immediately", config.get("returnImmediately", False))
-        
-        if return_immediately:
+        if non_blocking:
             # Return task immediately in SUBMITTED state and process in background
             async def _background_process(task_id, user_input_text):
                 try:

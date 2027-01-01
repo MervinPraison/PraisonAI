@@ -284,15 +284,17 @@ async def test_before_command_hook_fails_closed_when_stop_lands_at_completion(mo
 @pytest.mark.asyncio
 async def test_after_command_hook_still_runs_when_stop_token_is_already_set():
     """Cleanup/audit ``after_*`` hooks run to completion even after /stop."""
+    import shlex
     import sys
     from praisonaiagents.agent.tool_execution import _active_turn_cancel
     from praisonaiagents.hooks import HookRunner
 
     token = _StopToken(initially_set=True)
     registry = HookRegistry()
+    executable = f'"{sys.executable}"' if sys.platform == "win32" else shlex.quote(sys.executable)
     registry.register_command(
         HookEvent.AFTER_TOOL,
-        f'{sys.executable} -c "import json; print(json.dumps({{\'decision\': \'allow\'}}))"',
+        f'{executable} -c "import json; print(json.dumps({{\'decision\': \'allow\'}}))"',
     )
     runner = HookRunner(registry)
 

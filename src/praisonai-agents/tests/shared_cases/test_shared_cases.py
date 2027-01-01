@@ -203,6 +203,7 @@ def quiet(monkeypatch, tmp_path):
     monkeypatch.setenv("OPENAI_API_KEY", "shared-case")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
     monkeypatch.setenv("PRAISONAI_TELEMETRY", "false")
+    monkeypatch.delenv("PRAISONAI_HISTORY_IMAGES", raising=False)
     # Before it takes a fallback model, Python waits some seconds whatever `retry` says.
     monkeypatch.setattr("praisonaiagents.agent.chat_mixin._sleep_unless_cancelled", lambda *args, **kwargs: None)
     logging.disable(logging.CRITICAL)

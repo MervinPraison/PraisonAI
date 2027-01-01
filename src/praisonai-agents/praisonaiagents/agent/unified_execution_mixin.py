@@ -18,8 +18,9 @@ Unified Execution Mixin - deprecated shim retained for Issue #2644.
     is now only a thin shim kept for the deprecated public methods above.
 """
 
+import inspect
 import warnings
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from praisonaiagents._logging import get_logger
 
@@ -33,6 +34,26 @@ _DEPRECATION_MESSAGE = (
 
 
 _NO_RUNTIME = object()
+
+_CHAT_POSITIONAL_PARAMS: Tuple[str, ...] = (
+    "prompt",
+    "temperature",
+    "tools",
+    "output_json",
+    "output_pydantic",
+    "reasoning_steps",
+    "stream",
+    "task_name",
+    "task_description",
+    "task_id",
+    "config",
+    "force_retrieval",
+    "skip_retrieval",
+    "attachments",
+    "tool_choice",
+    "seed",
+    "cancel_token",
+)
 
 
 def _warn_deprecated() -> None:
@@ -50,11 +71,50 @@ class UnifiedExecutionMixin:
         ``Agent.execute_tool()`` instead.
     """
 
+    def _chat_positional_param_names(self) -> Tuple[str, ...]:
+        """Return positional parameter names of the bound ``chat()`` method."""
+        chat_fn = getattr(self, "chat", None)
+        if callable(chat_fn):
+            params = [
+                p.name
+                for p in inspect.signature(chat_fn).parameters.values()
+                if p.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            if params:
+                return tuple(params)
+        return _CHAT_POSITIONAL_PARAMS
+
     async def _try_chat_via_runtime(self, *args: Any, **kwargs: Any) -> Any:
         """Resolve and execute a turn via a configured runtime, or return ``_NO_RUNTIME``."""
         runtime_instance = await self._resolve_turn_runtime()
         if runtime_instance is not None:
-            return await self._chat_via_runtime(runtime_instance, *args, **kwargs)
+            call_kwargs = dict(kwargs)
+            if args:
+                if "prompt" in call_kwargs:
+                    raise TypeError("chat() got multiple values for argument 'prompt'")
+                # Existing runtimes take the first positional argument as the prompt,
+                # even when a subclass names that argument differently in chat().
+                call_kwargs["prompt"] = args[0]
+            if len(args) > 1:
+                param_names = self._chat_positional_param_names()
+                if len(args) > len(param_names):
+                    raise TypeError(
+                        f"chat() takes at most {len(param_names)} positional arguments "
+                        f"({len(args)} given)"
+                    )
+                for name, value in zip(param_names[1:], args[1:]):
+                    if name in call_kwargs:
+                        raise TypeError(
+                            f"chat() got multiple values for argument '{name}'"
+                        )
+                    call_kwargs[name] = value
+            if "prompt" not in call_kwargs:
+                raise TypeError("chat() missing 1 required positional argument: 'prompt'")
+            prompt = call_kwargs.pop("prompt")
+            return await self._chat_via_runtime(runtime_instance, prompt, **call_kwargs)
         return _NO_RUNTIME
 
     async def _unified_chat_impl(self, *args: Any, **kwargs: Any) -> Optional[str]:
