@@ -206,3 +206,48 @@ def test_null_is_valid_data_and_stays_in_the_history():
     message = {**SEND["message"], "parts": [{"data": None}]}
     task = _call(client, "SendMessage", {"message": message}).json()["result"]["task"]
     assert task["history"][0]["parts"] == [{"data": None}]
+
+
+@pytest.mark.parametrize("method, version, config", [
+    ("SendMessage", "1.0", {}),
+    ("SendMessage", "1.0", {"returnImmediately": True}),
+    ("SendStreamingMessage", "1.0", {}),
+    ("message/send", "0.3", {}),
+    ("message/stream", "0.3", {}),
+])
+@pytest.mark.parametrize("role", ["agent", "ROLE_AGENT"])
+def test_a2a_rejects_agent_role_before_task_creation(method, version, config, role):
+    client, a2a = _app()
+    result = _call(client, method, {**SEND, "message": {**SEND["message"], "role": role}, "configuration": config},
+                   {"A2A-Version": version}).json()
+    assert result["error"]["code"] == -32602
+    assert a2a.task_store.list_tasks() == []
+    a2a.agent.chat.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
+@pytest.mark.parametrize("parts", [[{"text": ""}], [{"text": ""}, {"text": ""}], [{"text": " \t\n"}]])
+def test_a2a_rejects_empty_prompt_before_task_creation(method, parts):
+    client, a2a = _app()
+    message = {**SEND["message"], "parts": parts}
+    result = _call(client, method, {"message": message}).json()
+    assert result["error"]["code"] == -32602
+    assert a2a.task_store.list_tasks() == []
+    a2a.agent.chat.assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["user", "ROLE_USER", None])
+def test_a2a_accepts_user_role_and_default(role):
+    client, a2a = _app()
+    message = {"parts": [{"text": "payload"}], "messageId": "m"}
+    if role is not None:
+        message["role"] = role
+    assert "result" in _call(client, "SendMessage", {"message": message}).json()
+    a2a.agent.chat.assert_called_once_with("payload")
+
+
+def test_a2a_file_reference_is_not_an_empty_prompt():
+    client, a2a = _app()
+    message = {**SEND["message"], "parts": [{"url": "https://example.com/report.pdf"}]}
+    assert "result" in _call(client, "SendMessage", {"message": message}).json()
+    a2a.agent.chat.assert_called_once_with("[file: https://example.com/report.pdf]")

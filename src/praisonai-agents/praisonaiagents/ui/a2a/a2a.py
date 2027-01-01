@@ -342,6 +342,10 @@ class A2A:
         if refusal is not None:
             return refusal
         
+        user_input = extract_user_input([message])
+        if not user_input.strip():
+            return _jsonrpc_error(request_id, -32602, "Invalid params: the message is empty")
+
         # Create task in store
         task = self.task_store.create_task(message)
         
@@ -367,7 +371,6 @@ class A2A:
                     logger.error(f"Background agent error: {e}")
                     self.task_store.update_status(task_id, TaskState.FAILED)
             
-            user_input = extract_user_input([message])
             bg = asyncio.create_task(_background_process(task.id, user_input))
             self._running[task.id] = bg
             bg.add_done_callback(lambda _t, tid=task.id: self._running.pop(tid, None))
@@ -385,9 +388,6 @@ class A2A:
         self.task_store._pinned.add(task.id)
         
         try:
-            # Extract user input text
-            user_input = extract_user_input([message])
-            
             # Run agent or agents (offload sync call to thread pool)
             response, history = await asyncio.to_thread(self._answer, task.context_id, user_input, task.id)
             
@@ -436,11 +436,12 @@ class A2A:
         if refusal is not None:
             return refusal
         
+        user_input = extract_user_input([message])
+        if not user_input.strip():
+            return _jsonrpc_error(request_id, -32602, "Invalid params: the message is empty")
+
         # Create task in store
         task = self.task_store.create_task(message)
-        
-        # Extract user input
-        user_input = extract_user_input([message])
         
         # The agent or team, with the history of this conversation only
         stream_entity = await asyncio.to_thread(self._conversations.get, task.context_id)
@@ -641,6 +642,9 @@ def _parse_message(msg_data: dict):
         Message, TextPart, FilePart, DataPart, Role,
     )
     
+    if msg_data.get("role", "user") not in ("user", "ROLE_USER"):
+        raise ValueError("the message must come from the user")
+
     parts = []
     for part_data in msg_data.get("parts", []):
         if "text" in part_data:
