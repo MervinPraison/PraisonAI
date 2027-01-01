@@ -130,3 +130,65 @@ def test_init_autonomy_wires_observability_and_level_bridge_even_when_tools_not_
     assert agent._observability_hooks is not None
     assert bridged == ["full_auto"]
     assert agent.tools is None
+
+
+def test_team_autonomy_full_auto_wires_auto_approve_backend():
+    from praisonaiagents.approval.backends import AutoApproveBackend
+
+    agent = Agent(name="member", instructions="x", output="silent")
+    assert not isinstance(agent._approval_backend, AutoApproveBackend)
+
+    AgentTeam(
+        agents=[agent],
+        tasks=[Task(description="d", expected_output="o", agent=agent)],
+        autonomy="full_auto",
+        output="silent",
+    )
+
+    assert isinstance(agent._approval_backend, AutoApproveBackend)
+
+
+def test_config_made_team_agent_full_auto_wires_auto_approve_backend():
+    from praisonaiagents.approval.backends import AutoApproveBackend
+
+    team = AgentTeam(
+        agents=[],
+        autonomy="full_auto",
+        output="silent",
+    )
+    created = team._create_agent_from_config({"name": "cfg_agent", "role": "helper"})
+
+    assert created.autonomy_enabled is True
+    assert isinstance(created._approval_backend, AutoApproveBackend)
+
+
+def test_team_autonomy_full_auto_preserves_explicit_approval_backend():
+    from praisonaiagents.approval.backends import AutoApproveBackend, ConsoleBackend
+
+    custom_backend = ConsoleBackend()
+    agent = Agent(name="explicit", instructions="x", approval=custom_backend, output="silent")
+    assert agent._approval_backend is custom_backend
+
+    AgentTeam(
+        agents=[agent],
+        tasks=[Task(description="d", expected_output="o", agent=agent)],
+        autonomy="full_auto",
+        output="silent",
+    )
+
+    assert agent._approval_backend is custom_backend
+    assert not isinstance(agent._approval_backend, AutoApproveBackend)
+
+
+def test_team_autonomy_non_full_auto_does_not_install_auto_approve_backend():
+    from praisonaiagents.approval.backends import AutoApproveBackend
+
+    agent = Agent(name="suggest_member", instructions="x", output="silent")
+    AgentTeam(
+        agents=[agent],
+        tasks=[Task(description="d", expected_output="o", agent=agent)],
+        autonomy="suggest",
+        output="silent",
+    )
+
+    assert not isinstance(agent._approval_backend, AutoApproveBackend)

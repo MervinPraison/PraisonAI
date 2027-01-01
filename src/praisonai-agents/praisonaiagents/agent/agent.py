@@ -116,7 +116,11 @@ class _AgentAnswerModel:
         return self._agent._extract_llm_response_content(response) or ""
 
 
-from .memory_mixin import _ACTIVE_RUN_STEP, _record_active_run_step_messages
+from .memory_mixin import (
+    _ACTIVE_RUN_STEP,
+    _record_active_run_step_messages,
+    _record_active_run_step_replacement,
+)
 
 
 class _RunHistoryStep:
@@ -131,6 +135,9 @@ class _RunHistoryStep:
     def record(self, key: int, messages: Any) -> None:
         self._tracker._add(key, messages, seen_keys=self._seen)
 
+    def record_replacement(self, key: int, old_ids: Any, new_messages: Any) -> None:
+        self._tracker._record_replacement(key, old_ids, new_messages, seen_keys=self._seen)
+
     def saw(self, key: int) -> bool:
         with self._tracker._lock:
             return key in self._seen
@@ -139,9 +146,10 @@ class _RunHistoryStep:
 class _RunHistoryTracker:
     """Per-step recorder yielded by ``_run_histories`` when a caller scopes its own tasks."""
 
-    def __init__(self) -> None:
+    def __init__(self, prior_ids: Optional[Dict[int, set]] = None) -> None:
         self._lock = threading.Lock()
         self._recorded: Dict[int, List[Dict[str, Any]]] = {}
+        self._prior_ids: Dict[int, set] = prior_ids if prior_ids is not None else {}
 
     def _add(
         self,
@@ -150,14 +158,45 @@ class _RunHistoryTracker:
         *,
         seen_keys: Optional[set] = None,
     ) -> None:
-        if not messages:
+        if not messages and seen_keys is None:
             return
         with self._lock:
             if seen_keys is not None:
                 seen_keys.add(key)
+            if not messages:
+                return
             bucket = self._recorded.setdefault(key, [])
             seen = {id(m) for m in bucket}
             for m in messages:
+                mid = id(m)
+                if mid not in seen:
+                    seen.add(mid)
+                    bucket.append(m)
+
+    def _record_replacement(
+        self,
+        key: int,
+        old_ids: Any,
+        new_messages: Any,
+        *,
+        seen_keys: Optional[set] = None,
+    ) -> None:
+        old_set = old_ids if isinstance(old_ids, (set, frozenset)) else set(old_ids)
+        dropped = old_set - {id(m) for m in new_messages}
+        created = [m for m in new_messages if id(m) not in old_set]
+        with self._lock:
+            if seen_keys is not None:
+                seen_keys.add(key)
+            if not dropped or not created:
+                return
+            owned = self._prior_ids.get(key, set()) | {
+                id(m) for m in self._recorded.get(key, ())
+            }
+            if not (dropped <= owned):
+                return
+            bucket = self._recorded.setdefault(key, [])
+            seen = {id(m) for m in bucket}
+            for m in created:
                 mid = id(m)
                 if mid not in seen:
                     seen.add(mid)
@@ -228,7 +267,11 @@ def _run_histories(find_agents, runs, fresh=True, *, per_step=False):
                 state.value = history = [message for message in history if id(message) not in own]
                 added = []
             before[key] = (added, list(history))  # the list keeps these ids in use
-    tracker = _RunHistoryTracker() if per_step else None
+    if per_step:
+        prior_ids = {k: {id(m) for m in added} for k, (added, _) in before.items()}
+        tracker = _RunHistoryTracker(prior_ids=prior_ids)
+    else:
+        tracker = None
     try:
         yield tracker
     finally:
@@ -3220,6 +3263,7 @@ Your Role: {self.role}
                         break
             history[:] = new_history
             self._auto_save_last_index = cursor
+            _record_active_run_step_replacement(self, old.keys(), new_history)
 
     @property
     def _cache_lock(self):
@@ -4395,16 +4439,26 @@ Your Role: {self.role}
         """Bridge autonomy level to per-agent approval backend (G3/G-BRIDGE-1 fix).
         
         Sets a flag so the approval backend setup (later in __init__) can
-        configure per-agent approval based on autonomy level.
+        configure per-agent approval based on autonomy level. When invoked
+        post-construction (e.g. via ``AgentTeam(autonomy="full_auto")`` or
+        ``_create_agent_from_config``), wires ``AutoApproveBackend`` immediately
+        unless an explicit ``approval=`` was configured on the agent.
         Does NOT use global env var — ensures multi-agent isolation.
         
         Args:
             level: Autonomy level string (suggest, auto_edit, full_auto)
         """
         # Store the requested autonomy level for the approval setup to use.
-        # The actual _approval_backend is configured later in __init__
-        # (after _init_autonomy), so we set a flag here.
+        # During __init__, _approval_config is not set yet (assigned later),
+        # so the block below only fires for post-construction _init_autonomy().
         self._autonomy_level_for_approval = level
+        if (
+            level == "full_auto"
+            and hasattr(self, "_approval_config")
+            and (self._approval_config is False or self._approval_config is None)
+        ):
+            from ..approval.backends import AutoApproveBackend
+            self._approval_backend = AutoApproveBackend()
     
     def run_autonomous(
         self,
