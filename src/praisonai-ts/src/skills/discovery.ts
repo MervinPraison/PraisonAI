@@ -39,7 +39,7 @@ const expandUser = (p: string) => (/^~(?:[\\/]|$)/.test(p) ? path.join(os.homedi
  * Python: praisonaiagents/skills/discovery.py:14 `get_default_skill_dirs()`.
  * Returns existing directories in precedence order (high to low):
  * 1. Project: ./.praisonai/skills/ or ./.claude/skills/ (plus ancestors)
- * 2. User: ~/.praisonai/skills/
+ * 2. User: `skills` in the data directory (`getDataDir()`), usually ~/.praisonai/skills/
  * 3. Remote skill cache (`<cache>/remote-skills/<source>/current`)
  * 4. System: /etc/praison/skills/ (admin-managed)
  *

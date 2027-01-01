@@ -26,7 +26,8 @@ export interface RunScope {
   allowedTools?: ReadonlySet<string>;
   /**
    * This run is one branch of the agent's conversation, not a separate one: it
-   * is kept in the saved session and may use the response cache, and only the
+   * may use the response cache, and its messages are saved with the session as a
+   * record, marked so that they are not loaded as the agent's own chat. The
    * agent's own history stays as it was.
    */
   branch?: boolean;

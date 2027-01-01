@@ -16,7 +16,7 @@ import { addToolResults, leavingOutPictures, withPictures } from './features/too
 import { ranOutOfTime, resolveTimeLimit, runTurnUntil } from './features/turn-end';
 import { handoffTools, runToolCalls, toolObjects, type ToolAnswer, type ToolHost, type ToolTurn } from './loop/tool-calls';
 import { roundToolChoice } from './features/step-limit';
-import { completeToolRounds, ConversationWindow, followModel, isBranchMessage, replayedMessages, restoredMessages } from './features/conversation-window';
+import { completeToolRounds, ConversationWindow, followModel, readOwnChat, replayedMessages, restoredMessages } from './features/conversation-window';
 import { flatTools, providerPort, servicePort } from './loop/model-port';
 import { runLoop } from './loop/run-loop';
 import type { LoopMessage, ModelPort } from './loop/types';
@@ -1638,13 +1638,7 @@ export class Agent {
     
     try {
       // Restore previous messages from DB
-      let history = await this.dbAdapter.getMessages(this.sessionId, this.historyLimit);
-      let limited = history.length >= this.historyLimit;
-      if (this.historyLimit > 0 && limited && history.some(isBranchMessage)) {
-        const chat = (await this.dbAdapter.getMessages(this.sessionId)).filter((m) => !isBranchMessage(m));
-        limited = chat.length > this.historyLimit;
-        history = chat.slice(-this.historyLimit);
-      }
+      const { rows: history, limited } = await readOwnChat(this.dbAdapter, this.sessionId, this.historyLimit);
       // dbInitialized: setHistory() was called while the rows were being read.
       if (history.length > 0 && !this.dbInitialized) {
         // Turns taken since a failed read are in memory, and may be saved as well.
@@ -2238,7 +2232,7 @@ export class Agent {
         kept, questionAt, answerAt,
         scope ? undefined : this._savedUnrestored,
         durable && ((at) => durable.rowId(at === kept.length - 1 ? 'answer' : at)),
-        scope?.branch ? { branch: true } : undefined,
+        scope?.branch,
       );
     }
     return response;

@@ -39,10 +39,16 @@ describe('getDataDir / findDataDir (Python paths.py parity)', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  it('uses PRAISONAI_HOME when set to an absolute path', () => {
+  it('uses PRAISONAI_HOME when set to an absolute path, even if ~/.praisonai exists', () => {
+    fs.mkdirSync(path.join(fakeHome, '.praisonai'));
     const custom = path.join(tmp, 'custom-home');
     process.env.PRAISONAI_HOME = custom;
     expect(getDataDir()).toBe(custom);
+  });
+
+  it('resolves a relative PRAISONAI_HOME against the current directory', () => {
+    process.env.PRAISONAI_HOME = 'relative/x';
+    expect(getDataDir()).toBe(path.resolve('relative/x'));
   });
 
   it('expands a leading ~ in PRAISONAI_HOME like Python Path.expanduser()', () => {
