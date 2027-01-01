@@ -2220,13 +2220,16 @@ Respond with ONLY a valid JSON tool call in this format:
             # try is one request, so the two budgets add up instead of multiplying.
             kwargs = {**kwargs, "max_retries": 0}
         should_raise = decision.action == "surface_error" or not can_retry
-        if not should_raise and not self._failover_manager:
-            binding = _next_model.get()
-            if binding is not None and binding[0] is self and binding[1](e):
-                # The Agent has another model for this error. Try once more, soon, then let it switch.
-                should_raise = attempt >= 1
-                retry_delay = min(retry_delay, 1.0)
+        if not should_raise and not self._failover_manager and self._has_next_model(e):
+            # The Agent has another model for this error. Try once more, soon, then let it switch.
+            should_raise = attempt >= 1
+            retry_delay = min(retry_delay, 1.0)
         return should_raise, category, retry_delay, error_str, kwargs, active_profile
+
+    def _has_next_model(self, error) -> bool:
+        """True when the owning Agent has another model ready to take over for ``error``."""
+        binding = _next_model.get()
+        return bool(binding is not None and binding[0] is self and binding[1](error))
 
     def _unreachable_retry_delay(self, error, state: Dict[str, float]) -> Optional[float]:
         """Wait before retrying a request that never reached a server, or None.
@@ -2234,12 +2237,12 @@ Respond with ONLY a valid JSON tool call in this format:
         Such a request ran nowhere, so it gets its own time budget
         (``network_retry_budget``, 2s doubling to 30s gaps) instead of using
         ``max_retries`` (#6636). None means: handle it with the general policy.
-        With auth profiles configured, rotating to another one is preferred.
+        With auth profiles or a fallback model configured, switching is preferred.
         """
         if not self._network_retry_budget or self._failover_manager:
             return None
         from .error_classifier import _is_unreachable
-        if not _is_unreachable(error):
+        if not _is_unreachable(error) or self._has_next_model(error):
             return None
         now = time.monotonic()
         deadline = state.setdefault("deadline", now + self._network_retry_budget)
@@ -6052,6 +6055,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         """The prompt a streamed turn sends; called once, when the stream is first read. A subclass may add to it."""
         return prompt
 
+    def _check_bound_budget(self, messages, max_tokens=None):
+        """Check the owning Agent's pre-request budget estimate before a continuation."""
+        sink = _usage_sink.get()
+        if sink is None or sink[0] is not self:
+            return
+        from ..agent.chat_mixin import _turn_loop_guard
+        slot = _turn_loop_guard.get()
+        agent = slot[0] if slot else None
+        check = getattr(agent, "_check_budget_before_request", None)
+        if check is not None:
+            model = None if self is getattr(agent, "llm_instance", None) else self.model
+            check(messages, model=model, max_tokens=max_tokens)
+
     def _stream_reply(self, stream, formatted_tools, on_text, on_finish, verbose=False, hide_calls=None, typed=False):
         """Yield the text of one streamed reply as it arrives; return ``(text, tool_calls)``.
 
@@ -6074,7 +6090,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             delta, response_text, tool_calls, formatted_tools)
                         if delta.content:
                             waiting += delta.content
-                            ready = (0 if typed else len(waiting) if hide_calls is None
+                            ready = (0 if typed else len(waiting) if hide_calls is None or tool_calls
                                      else hide_calls(waiting))
                             if ready:
                                 on_text()
@@ -6092,7 +6108,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if consecutive_errors >= max_errors:
                         logger.warning(f"Too many consecutive streaming errors ({consecutive_errors}), falling back to non-streaming mode")
                         raise Exception(f"Streaming failed with {consecutive_errors} consecutive errors") from chunk_error
-        except _AgentRequestCancelled:
+        except (BudgetExceededError, _AgentRequestCancelled):
             raise
         except Exception as iterator_error:
             # LiteLLM can fail to parse a chunk while the stream is being read.
@@ -6280,6 +6296,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # Completions stream below, which runs the tool loop.
                     if self._should_use_responses_api(kwargs) and not formatted_tools:
                         while True:
+                            if _continuation.text:
+                                self._check_bound_budget(
+                                    messages,
+                                    max_tokens=kwargs.get("max_tokens", getattr(self, "max_tokens", None)),
+                                )
                             responses_params = self._build_responses_params(
                                 messages=messages,
                                 temperature=temperature,
@@ -6334,6 +6355,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     def _continue_stream(stream_messages):
                         nonlocal _finish_chunk
+                        self._check_bound_budget(
+                            stream_messages,
+                            max_tokens=kwargs.get("max_tokens", getattr(self, "max_tokens", None)),
+                        )
                         try:
                             next_part = _open_stream(stream_messages)
                         except (BudgetExceededError, InterruptedError):
@@ -6341,12 +6366,44 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         except Exception as e:  # the first part has been shown: keep it
                             logger.warning("Could not continue the cut answer: %s", e)
                             return None
+                        prev_finish = _finish_chunk
                         _finish_chunk = None  # each part reports its own end
-                        return next_part
+
+                        def _read_part():
+                            nonlocal _finish_chunk
+                            try:
+                                for chunk in next_part:
+                                    yield chunk
+                            except (BudgetExceededError, InterruptedError):
+                                raise
+                            except Exception as e:  # partial text already shown: keep it
+                                logger.warning("Could not continue the cut answer: %s", e)
+                                _continuation.remaining = 0
+                                if _finish_chunk is None:
+                                    _finish_chunk = prev_finish
+                            finally:
+                                self._close_sync_stream(next_part)
+
+                        return _read_part()
 
                     def _note_finish(chunk):
                         nonlocal _finish_chunk
                         _finish_chunk = chunk
+
+                    from .adapters import _possible_call_at, _text_without_tool_calls
+                    json_answer = output_json or output_pydantic
+
+                    def _make_hide_calls(sent_flag):
+                        if not (formatted_tools and execute_tool_fn):
+                            return None
+
+                        def _hide_calls(text):
+                            # A reply that is JSON as a whole can be a call too, unless JSON was asked for.
+                            if not json_answer and not sent_flag() and text.lstrip()[:1] in ("{", "["):
+                                return 0
+                            return _possible_call_at(text)
+
+                        return _hide_calls
 
                     _typed = bool((output_json or output_pydantic) and formatted_tools and execute_tool_fn)
 
@@ -6359,7 +6416,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _calls_in_text)
 
                     response_text, tool_calls = yield from self._stream_reply(
-                        stream_iterator, formatted_tools, _commit_stream, _note_finish, verbose, typed=_typed)
+                        stream_iterator, formatted_tools, _commit_stream, _note_finish, verbose,
+                        hide_calls=_make_hide_calls(lambda: stream_committed), typed=_typed)
                     if not tool_calls:  # a tool round is not the end of the turn
                         self._record_stream_finish(_finish_chunk)
 
@@ -6574,14 +6632,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # until the model returns plain content -- matching the
                         # sync/async non-streaming loops. Each follow-up is
                         # streamed like the first request, with the same schema.
-                        from .adapters import _possible_call_at, _text_without_tool_calls
-                        json_answer = output_json or output_pydantic
-
-                        def _hide_calls(text):
-                            # A reply that is JSON as a whole can be a call too, unless JSON was asked for.
-                            if not json_answer and not follow_sent and text.lstrip()[:1] in ("{", "["):
-                                return 0
-                            return _possible_call_at(text)
+                        _hide_calls = _make_hide_calls(lambda: bool(follow_sent))
 
                         try:
                             follow_up_iterations = 0
@@ -6659,6 +6710,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     if follow_message is not None and _continuation.take(
                                         messages, follow_content, is_cut(_finish_chunk)
                                     ):
+                                        self._check_bound_budget(
+                                            messages,
+                                            max_tokens=kwargs.get("max_tokens", getattr(self, "max_tokens", None)),
+                                        )
                                         continue
                                     self._record_stream_finish(_finish_chunk)
                                     break
@@ -6982,6 +7037,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if content:
                                 yield content
                                 if _continuation.take(messages, content, is_cut(response)):
+                                    self._check_bound_budget(
+                                        messages,
+                                        max_tokens=kwargs.get("max_tokens", getattr(self, "max_tokens", None)),
+                                    )
                                     continue
                                 self._record_finish_reason(response)
                             elif tool_call_count:
