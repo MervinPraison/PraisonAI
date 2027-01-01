@@ -55,11 +55,13 @@ def test_agents_pin_left_alone_without_agents_version(bump, tmp_path):
 
 
 def test_release_raises_the_core_minimum_in_readmes_too(tmp_path):
-    workflow = yaml.safe_load((SCRIPT.parents[3] / ".github/workflows/pypi-release.yml").read_text())
+    repo_root = SCRIPT.parents[3]
+    workflow = yaml.safe_load((repo_root / ".github/workflows/pypi-release.yml").read_text())
     step = next(
         step for job in workflow["jobs"].values() for step in job["steps"]
         if step.get("name") == "Raise the praisonaiagents minimum of the small packages"
     )
+    assert "_release_lib.py raise-core-min" in step["run"]
     core = tmp_path / "src/praisonai-agents"
     core.mkdir(parents=True)
     (core / "pyproject.toml").write_text('version = "1.10.0"\n')
@@ -71,8 +73,12 @@ def test_release_raises_the_core_minimum_in_readmes_too(tmp_path):
 
     flags = json.dumps({"skip_train": "true"})
     env = {**os.environ, "AGENTS_VERSION": "1.10.0", "FLAGS": flags}
-    subprocess.run([sys.executable, "-"], input=re.search(r"<<'PY'\n(.*?)\nPY", step["run"], re.S)[1],
-                   text=True, cwd=tmp_path, env=env, check=True)
+    release_lib = repo_root / "src/praisonai/scripts/_release_lib.py"
+    subprocess.run(
+        [sys.executable, str(release_lib), "raise-core-min", "--root", str(tmp_path)],
+        env=env,
+        check=True,
+    )
 
     bot, train = tmp_path / "src/praisonai-bot", tmp_path / "src/praisonai-train"
     assert (bot / "pyproject.toml").read_text() == 'dependencies = ["praisonaiagents>=1.10.0"]\n'

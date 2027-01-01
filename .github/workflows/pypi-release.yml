@@ -279,240 +279,8 @@ jobs:
           SKIP_SANDBOX: ${{ steps.flags.outputs.skip_sandbox }}
           SKIP_DEPLOY: ${{ steps.flags.outputs.skip_deploy }}
         run: |
-          python <<'PY'
-          import os
-          import re
-          import sys
-          from pathlib import Path
-
-          SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
-          root = Path(".")
-          bump = os.environ["BUMP"]
-
-          def bump_version(version: str) -> str:
-              parts = version.split(".")
-              if len(parts) != 3:
-                  print(f"Invalid version: {version}", file=sys.stderr)
-                  sys.exit(1)
-              maj, min_, patch = (int(parts[0]), int(parts[1]), int(parts[2]))
-              if bump == "major":
-                  return f"{maj + 1}.0.0"
-              if bump == "minor":
-                  return f"{maj}.{min_ + 1}.0"
-              return f"{maj}.{min_}.{patch + 1}"
-
-          def validate_version(label: str, value: str) -> None:
-              if value and not SEMVER.match(value):
-                  print(f"Invalid {label} override: {value!r} (expected X.Y.Z)", file=sys.stderr)
-                  sys.exit(1)
-
-          agents_override = os.environ.get("AGENTS_OVERRIDE", "").strip()
-          wrapper_override = os.environ.get("WRAPPER_OVERRIDE", "").strip()
-          code_override = os.environ.get("CODE_OVERRIDE", "").strip()
-          bot_override = os.environ.get("BOT_OVERRIDE", "").strip()
-          train_override = os.environ.get("TRAIN_OVERRIDE", "").strip()
-          browser_override = os.environ.get("BROWSER_OVERRIDE", "").strip()
-          mcp_override = os.environ.get("MCP_OVERRIDE", "").strip()
-          sandbox_override = os.environ.get("SANDBOX_OVERRIDE", "").strip()
-          deploy_override = os.environ.get("DEPLOY_OVERRIDE", "").strip()
-          validate_version("agents_version", agents_override)
-          validate_version("wrapper_version", wrapper_override)
-          validate_version("code_version", code_override)
-          validate_version("bot_version", bot_override)
-          validate_version("train_version", train_override)
-          validate_version("browser_version", browser_override)
-          validate_version("mcp_version", mcp_override)
-          validate_version("sandbox_version", sandbox_override)
-          validate_version("deploy_version", deploy_override)
-
-          agents_pyproject = root / "src/praisonai-agents/pyproject.toml"
-          agents_content = agents_pyproject.read_text()
-          agents_match = re.search(r'^version\s*=\s*"([^"]+)"', agents_content, re.MULTILINE)
-          if not agents_match:
-              print("Could not read agents version from pyproject.toml", file=sys.stderr)
-              sys.exit(1)
-          current_agents = agents_match.group(1)
-
-          code_pyproject = root / "src/praisonai-code/pyproject.toml"
-          code_content = code_pyproject.read_text()
-          code_match = re.search(r'^version\s*=\s*"([^"]+)"', code_content, re.MULTILINE)
-          if not code_match:
-              print("Could not read praisonai-code version from pyproject.toml", file=sys.stderr)
-              sys.exit(1)
-          current_code = code_match.group(1)
-
-          bot_pyproject = root / "src/praisonai-bot/pyproject.toml"
-          bot_content = bot_pyproject.read_text()
-          bot_match = re.search(r'^version\s*=\s*"([^"]+)"', bot_content, re.MULTILINE)
-          if not bot_match:
-              print("Could not read praisonai-bot version from pyproject.toml", file=sys.stderr)
-              sys.exit(1)
-          current_bot = bot_match.group(1)
-
-          train_pyproject = root / "src/praisonai-train/pyproject.toml"
-          train_content = train_pyproject.read_text()
-          train_match = re.search(r'^version\s*=\s*"([^"]+)"', train_content, re.MULTILINE)
-          if not train_match:
-              print("Could not read praisonai-train version from pyproject.toml", file=sys.stderr)
-              sys.exit(1)
-          current_train = train_match.group(1)
-
-          browser_pyproject = root / "src/praisonai-browser/pyproject.toml"
-          browser_content = browser_pyproject.read_text()
-          browser_match = re.search(r'^version\s*=\s*"([^"]+)"', browser_content, re.MULTILINE)
-          if not browser_match:
-              print("Could not read praisonai-browser version from pyproject.toml", file=sys.stderr)
-              sys.exit(1)
-          current_browser = browser_match.group(1)
-
-          mcp_pyproject = root / "src/praisonai-mcp/pyproject.toml"
-          mcp_content = mcp_pyproject.read_text()
-          mcp_match = re.search(r'^version\s*=\s*"([^"]+)"', mcp_content, re.MULTILINE)
-          if not mcp_match:
-              print("Could not read praisonai-mcp version from pyproject.toml", file=sys.stderr)
-              sys.exit(1)
-          current_mcp = mcp_match.group(1)
-
-          sandbox_pyproject = root / "src/praisonai-sandbox/pyproject.toml"
-          sandbox_content = sandbox_pyproject.read_text()
-          sandbox_match = re.search(r'^version\s*=\s*"([^"]+)"', sandbox_content, re.MULTILINE)
-          if not sandbox_match:
-              print("Could not read praisonai-sandbox version from pyproject.toml", file=sys.stderr)
-              sys.exit(1)
-          current_sandbox = sandbox_match.group(1)
-
-          deploy_pyproject = root / "src/praisonai-deploy/pyproject.toml"
-          deploy_content = deploy_pyproject.read_text()
-          deploy_match = re.search(r'^version\s*=\s*"([^"]+)"', deploy_content, re.MULTILINE)
-          if not deploy_match:
-              print("Could not read praisonai-deploy version from pyproject.toml", file=sys.stderr)
-              sys.exit(1)
-          current_deploy = deploy_match.group(1)
-
-          wrapper_version_py = root / "src/praisonai/praisonai/version.py"
-          wrapper_content = wrapper_version_py.read_text()
-          wrapper_match = re.search(r'__version__ = "([^"]+)"', wrapper_content)
-          if not wrapper_match:
-              print("Could not read wrapper version from version.py", file=sys.stderr)
-              sys.exit(1)
-          current_wrapper = wrapper_match.group(1)
-
-          for label, value in (
-              ("agents", current_agents),
-              ("code", current_code),
-              ("bot", current_bot),
-              ("train", current_train),
-              ("browser", current_browser),
-              ("mcp", current_mcp),
-              ("sandbox", current_sandbox),
-              ("deploy", current_deploy),
-              ("wrapper", current_wrapper),
-          ):
-              if not SEMVER.match(value):
-                  print(f"Invalid current {label} version: {value}", file=sys.stderr)
-                  sys.exit(1)
-
-          skip_agents = os.environ.get("SKIP_AGENTS", "false").lower() == "true"
-          skip_code = os.environ.get("SKIP_CODE", "false").lower() == "true"
-          skip_bot = os.environ.get("SKIP_BOT", "false").lower() == "true"
-          skip_train = os.environ.get("SKIP_TRAIN", "false").lower() == "true"
-          skip_browser = os.environ.get("SKIP_BROWSER", "false").lower() == "true"
-          skip_mcp = os.environ.get("SKIP_MCP", "false").lower() == "true"
-          skip_sandbox = os.environ.get("SKIP_SANDBOX", "false").lower() == "true"
-          skip_deploy = os.environ.get("SKIP_DEPLOY", "false").lower() == "true"
-
-          if agents_override:
-              agents_version = agents_override
-          elif skip_agents:
-              agents_version = current_agents
-          else:
-              agents_version = bump_version(current_agents)
-
-          if code_override:
-              code_version = code_override
-          elif skip_code:
-              code_version = current_code
-          else:
-              code_version = bump_version(current_code)
-
-          if bot_override:
-              bot_version = bot_override
-          elif skip_bot:
-              bot_version = current_bot
-          else:
-              bot_version = bump_version(current_bot)
-
-          if train_override:
-              train_version = train_override
-          elif skip_train:
-              train_version = current_train
-          else:
-              train_version = bump_version(current_train)
-
-          if browser_override:
-              browser_version = browser_override
-          elif skip_browser:
-              browser_version = current_browser
-          else:
-              browser_version = bump_version(current_browser)
-
-          if mcp_override:
-              mcp_version = mcp_override
-          elif skip_mcp:
-              mcp_version = current_mcp
-          else:
-              mcp_version = bump_version(current_mcp)
-
-          if sandbox_override:
-              sandbox_version = sandbox_override
-          elif skip_sandbox:
-              sandbox_version = current_sandbox
-          else:
-              sandbox_version = bump_version(current_sandbox)
-
-          if deploy_override:
-              deploy_version = deploy_override
-          elif skip_deploy:
-              deploy_version = current_deploy
-          else:
-              deploy_version = bump_version(current_deploy)
-
-          if wrapper_override:
-              wrapper_version = wrapper_override
-          else:
-              wrapper_version = bump_version(current_wrapper)
-
-          github_output = os.environ["GITHUB_OUTPUT"]
-          with open(github_output, "a", encoding="utf-8") as fh:
-              fh.write(f"agents_version={agents_version}\n")
-              fh.write(f"code_version={code_version}\n")
-              fh.write(f"bot_version={bot_version}\n")
-              fh.write(f"train_version={train_version}\n")
-              fh.write(f"browser_version={browser_version}\n")
-              fh.write(f"mcp_version={mcp_version}\n")
-              fh.write(f"sandbox_version={sandbox_version}\n")
-              fh.write(f"deploy_version={deploy_version}\n")
-              fh.write(f"wrapper_version={wrapper_version}\n")
-              fh.write(f"current_agents={current_agents}\n")
-              fh.write(f"current_code={current_code}\n")
-              fh.write(f"current_bot={current_bot}\n")
-              fh.write(f"current_train={current_train}\n")
-              fh.write(f"current_browser={current_browser}\n")
-              fh.write(f"current_mcp={current_mcp}\n")
-              fh.write(f"current_sandbox={current_sandbox}\n")
-              fh.write(f"current_deploy={current_deploy}\n")
-              fh.write(f"current_wrapper={current_wrapper}\n")
-
-          print(f"Agents:  {current_agents} -> {agents_version}")
-          print(f"Code:    {current_code} -> {code_version}")
-          print(f"Bot:     {current_bot} -> {bot_version}")
-          print(f"Train:   {current_train} -> {train_version}")
-          print(f"Browser: {current_browser} -> {browser_version}")
-          print(f"MCP:     {current_mcp} -> {mcp_version}")
-          print(f"Sandbox: {current_sandbox} -> {sandbox_version}")
-          print(f"Deploy:  {current_deploy} -> {deploy_version}")
-          print(f"Wrapper: {current_wrapper} -> {wrapper_version}")
-          PY
+          set -euo pipefail
+          python3 src/praisonai/scripts/_release_lib.py compute-versions
 
       - name: Detect existing PyPI versions
         id: pypi_exists
@@ -538,73 +306,7 @@ jobs:
           INPUT_SKIP_WRAPPER: ${{ steps.flags.outputs.skip_wrapper }}
         run: |
           set -euo pipefail
-          skip_agents="${INPUT_SKIP_AGENTS}"
-          skip_code="${INPUT_SKIP_CODE}"
-          skip_bot="${INPUT_SKIP_BOT}"
-          skip_train="${INPUT_SKIP_TRAIN}"
-          skip_browser="${INPUT_SKIP_BROWSER}"
-          skip_mcp="${INPUT_SKIP_MCP}"
-          skip_sandbox="${INPUT_SKIP_SANDBOX}"
-          skip_deploy="${INPUT_SKIP_DEPLOY}"
-          skip_wrapper="${INPUT_SKIP_WRAPPER}"
-          # Returns 0 if published, 1 if definitively absent (404). Any other
-          # HTTP status (PyPI outage, 5xx, rate limit) FAILS the run: guessing
-          # "not published" would lead to a duplicate-upload failure midway
-          # through the release, which is strictly worse than stopping here
-          # before anything has been published.
-          pypi_published() { # $1=package $2=version
-            local code attempt
-            for attempt in 1 2 3; do
-              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
-                "https://pypi.org/pypi/$1/$2/json" || echo "000")
-              case "$code" in
-                200) return 0 ;;
-                404) return 1 ;;
-                *) echo "PyPI check $1==$2 returned HTTP ${code} (attempt ${attempt}/3)"; sleep 5 ;;
-              esac
-            done
-            echo "❌ Cannot determine PyPI state for $1==$2; refusing to guess." >&2
-            exit 2
-          }
-          if [ "$skip_agents" != "true" ]; then
-            pypi_published praisonaiagents "${AGENTS_VERSION}" && skip_agents=true || true
-          fi
-          if [ "$skip_code" != "true" ]; then
-            pypi_published praisonai-code "${CODE_VERSION}" && skip_code=true || true
-          fi
-          if [ "$skip_bot" != "true" ]; then
-            pypi_published praisonai-bot "${BOT_VERSION}" && skip_bot=true || true
-          fi
-          if [ "$skip_train" != "true" ]; then
-            pypi_published praisonai-train "${TRAIN_VERSION}" && skip_train=true || true
-          fi
-          if [ "$skip_browser" != "true" ]; then
-            pypi_published praisonai-browser "${BROWSER_VERSION}" && skip_browser=true || true
-          fi
-          if [ "$skip_mcp" != "true" ]; then
-            pypi_published praisonai-mcp "${MCP_VERSION}" && skip_mcp=true || true
-          fi
-          if [ "$skip_sandbox" != "true" ]; then
-            pypi_published praisonai-sandbox "${SANDBOX_VERSION}" && skip_sandbox=true || true
-          fi
-          if [ "$skip_deploy" != "true" ]; then
-            pypi_published praisonai-deploy "${DEPLOY_VERSION}" && skip_deploy=true || true
-          fi
-          if [ "$skip_wrapper" != "true" ]; then
-            pypi_published praisonai "${WRAPPER_VERSION}" && skip_wrapper=true || true
-          fi
-          echo "skip_agents=${skip_agents}" >> "$GITHUB_OUTPUT"
-          echo "skip_code=${skip_code}" >> "$GITHUB_OUTPUT"
-          echo "skip_bot=${skip_bot}" >> "$GITHUB_OUTPUT"
-          echo "skip_train=${skip_train}" >> "$GITHUB_OUTPUT"
-          echo "skip_browser=${skip_browser}" >> "$GITHUB_OUTPUT"
-          echo "skip_mcp=${skip_mcp}" >> "$GITHUB_OUTPUT"
-          echo "skip_sandbox=${skip_sandbox}" >> "$GITHUB_OUTPUT"
-          echo "skip_deploy=${skip_deploy}" >> "$GITHUB_OUTPUT"
-          echo "skip_wrapper=${skip_wrapper}" >> "$GITHUB_OUTPUT"
-          if [ "$skip_agents" = "true" ] && [ "$skip_code" = "true" ] && [ "$skip_bot" = "true" ] && [ "$skip_train" = "true" ] && [ "$skip_browser" = "true" ] && [ "$skip_mcp" = "true" ] && [ "$skip_sandbox" = "true" ] && [ "$skip_deploy" = "true" ] && [ "$skip_wrapper" = "true" ]; then
-            echo "All target versions already on PyPI — nothing to publish."
-          fi
+          python3 src/praisonai/scripts/_release_lib.py detect-published
 
       - name: Exit if already published
         if: >-
@@ -672,18 +374,9 @@ jobs:
         working-directory: src/praisonai-agents
         env:
           NEW_VERSION: ${{ steps.versions.outputs.agents_version }}
-          CURRENT: ${{ steps.versions.outputs.current_agents }}
         run: |
           set -euo pipefail
-          python <<'PY'
-          import os
-          from pathlib import Path
-          path = Path("pyproject.toml")
-          content = path.read_text()
-          current = os.environ["CURRENT"]
-          new = os.environ["NEW_VERSION"]
-          path.write_text(content.replace(f'version = "{current}"', f'version = "{new}"', 1))
-          PY
+          python3 "$GITHUB_WORKSPACE/src/praisonai/scripts/_release_lib.py" bump-agents "$NEW_VERSION"
 
           rm -rf dist
           uv lock
@@ -733,37 +426,7 @@ jobs:
           FLAGS: ${{ toJSON(steps.pypi_exists.outputs) }}
         run: |
           set -euo pipefail
-          python <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
-          def version(text):
-              return tuple(int(part) for part in re.findall(r"[0-9]+", text))
-          minimum = os.environ["AGENTS_VERSION"]
-          flags = json.loads(os.environ["FLAGS"])
-          # On a re-run after the core was published, its version is not in this
-          # checkout yet, and `uv lock` takes the core from here.
-          core = Path("src/praisonai-agents/pyproject.toml")
-          content = core.read_text()
-          found = re.search(r'^version = "([^"]+)"', content, re.M)
-          if flags.get("skip_agents") == "true" and version(found[1]) < version(minimum):
-              core.write_text(content.replace(found[0], f'version = "{minimum}"', 1))
-          for name in ("code", "bot", "train", "browser", "mcp", "sandbox", "deploy"):
-              if flags.get(f"skip_{name}") == "true":
-                  continue
-              pyproject = Path(f"src/praisonai-{name}/pyproject.toml")
-              content = pyproject.read_text()
-              found = re.search(r'"praisonaiagents>=([0-9.]+)"', content)
-              if not found:
-                  raise SystemExit(f"No praisonaiagents minimum in {pyproject}")
-              if version(found[1]) < version(minimum):
-                  pyproject.write_text(content.replace(found[0], f'"praisonaiagents>={minimum}"', 1))
-                  # A README that states the minimum is also the package's page on PyPI.
-                  readme = pyproject.with_name("README.md")
-                  text = readme.read_text()
-                  readme.write_text(text.replace(f"`praisonaiagents>={found[1]}`", f"`praisonaiagents>={minimum}`"))
-          PY
+          python3 src/praisonai/scripts/_release_lib.py raise-core-min
 
       - name: Publish praisonai-code
         if: >-
@@ -773,22 +436,9 @@ jobs:
         working-directory: src/praisonai-code
         env:
           NEW_VERSION: ${{ steps.versions.outputs.code_version }}
-          CURRENT: ${{ steps.versions.outputs.current_code }}
         run: |
           set -euo pipefail
-          python <<'PY'
-          import os
-          import re
-          from pathlib import Path
-          new = os.environ["NEW_VERSION"]
-          current = os.environ["CURRENT"]
-          pyproject = Path("pyproject.toml")
-          content = pyproject.read_text()
-          pyproject.write_text(content.replace(f'version = "{current}"', f'version = "{new}"', 1))
-          init_py = Path("praisonai_code/__init__.py")
-          init_content = init_py.read_text()
-          init_py.write_text(re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new}"', init_content, count=1))
-          PY
+          python3 "$GITHUB_WORKSPACE/src/praisonai/scripts/_release_lib.py" bump-small-package code "$NEW_VERSION"
 
           rm -rf dist
           uv lock
@@ -836,22 +486,9 @@ jobs:
         working-directory: src/praisonai-bot
         env:
           NEW_VERSION: ${{ steps.versions.outputs.bot_version }}
-          CURRENT: ${{ steps.versions.outputs.current_bot }}
         run: |
           set -euo pipefail
-          python <<'PY'
-          import os
-          import re
-          from pathlib import Path
-          new = os.environ["NEW_VERSION"]
-          current = os.environ["CURRENT"]
-          pyproject = Path("pyproject.toml")
-          content = pyproject.read_text()
-          pyproject.write_text(content.replace(f'version = "{current}"', f'version = "{new}"', 1))
-          version_py = Path("praisonai_bot/_version.py")
-          version_content = version_py.read_text()
-          version_py.write_text(re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new}"', version_content, count=1))
-          PY
+          python3 "$GITHUB_WORKSPACE/src/praisonai/scripts/_release_lib.py" bump-small-package bot "$NEW_VERSION"
 
           rm -rf dist
           uv lock
@@ -899,22 +536,9 @@ jobs:
         working-directory: src/praisonai-train
         env:
           NEW_VERSION: ${{ steps.versions.outputs.train_version }}
-          CURRENT: ${{ steps.versions.outputs.current_train }}
         run: |
           set -euo pipefail
-          python <<'PY'
-          import os
-          import re
-          from pathlib import Path
-          new = os.environ["NEW_VERSION"]
-          current = os.environ["CURRENT"]
-          pyproject = Path("pyproject.toml")
-          content = pyproject.read_text()
-          pyproject.write_text(content.replace(f'version = "{current}"', f'version = "{new}"', 1))
-          version_py = Path("praisonai_train/_version.py")
-          version_content = version_py.read_text()
-          version_py.write_text(re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new}"', version_content, count=1))
-          PY
+          python3 "$GITHUB_WORKSPACE/src/praisonai/scripts/_release_lib.py" bump-small-package train "$NEW_VERSION"
 
           rm -rf dist
           uv lock
@@ -962,22 +586,9 @@ jobs:
         working-directory: src/praisonai-browser
         env:
           NEW_VERSION: ${{ steps.versions.outputs.browser_version }}
-          CURRENT: ${{ steps.versions.outputs.current_browser }}
         run: |
           set -euo pipefail
-          python <<'PY'
-          import os
-          import re
-          from pathlib import Path
-          new = os.environ["NEW_VERSION"]
-          current = os.environ["CURRENT"]
-          pyproject = Path("pyproject.toml")
-          content = pyproject.read_text()
-          pyproject.write_text(content.replace(f'version = "{current}"', f'version = "{new}"', 1))
-          version_py = Path("praisonai_browser/_version.py")
-          version_content = version_py.read_text()
-          version_py.write_text(re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new}"', version_content, count=1))
-          PY
+          python3 "$GITHUB_WORKSPACE/src/praisonai/scripts/_release_lib.py" bump-small-package browser "$NEW_VERSION"
 
           rm -rf dist
           uv lock
@@ -1025,22 +636,9 @@ jobs:
         working-directory: src/praisonai-mcp
         env:
           NEW_VERSION: ${{ steps.versions.outputs.mcp_version }}
-          CURRENT: ${{ steps.versions.outputs.current_mcp }}
         run: |
           set -euo pipefail
-          python <<'PY'
-          import os
-          import re
-          from pathlib import Path
-          new = os.environ["NEW_VERSION"]
-          current = os.environ["CURRENT"]
-          pyproject = Path("pyproject.toml")
-          content = pyproject.read_text()
-          pyproject.write_text(content.replace(f'version = "{current}"', f'version = "{new}"', 1))
-          version_py = Path("praisonai_mcp/_version.py")
-          version_content = version_py.read_text()
-          version_py.write_text(re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new}"', version_content, count=1))
-          PY
+          python3 "$GITHUB_WORKSPACE/src/praisonai/scripts/_release_lib.py" bump-small-package mcp "$NEW_VERSION"
 
           rm -rf dist
           uv lock
@@ -1088,22 +686,9 @@ jobs:
         working-directory: src/praisonai-sandbox
         env:
           NEW_VERSION: ${{ steps.versions.outputs.sandbox_version }}
-          CURRENT: ${{ steps.versions.outputs.current_sandbox }}
         run: |
           set -euo pipefail
-          python <<'PY'
-          import os
-          import re
-          from pathlib import Path
-          new = os.environ["NEW_VERSION"]
-          current = os.environ["CURRENT"]
-          pyproject = Path("pyproject.toml")
-          content = pyproject.read_text()
-          pyproject.write_text(content.replace(f'version = "{current}"', f'version = "{new}"', 1))
-          version_py = Path("praisonai_sandbox/_version.py")
-          version_content = version_py.read_text()
-          version_py.write_text(re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new}"', version_content, count=1))
-          PY
+          python3 "$GITHUB_WORKSPACE/src/praisonai/scripts/_release_lib.py" bump-small-package sandbox "$NEW_VERSION"
 
           rm -rf dist
           uv lock
@@ -1151,22 +736,9 @@ jobs:
         working-directory: src/praisonai-deploy
         env:
           NEW_VERSION: ${{ steps.versions.outputs.deploy_version }}
-          CURRENT: ${{ steps.versions.outputs.current_deploy }}
         run: |
           set -euo pipefail
-          python <<'PY'
-          import os
-          import re
-          from pathlib import Path
-          new = os.environ["NEW_VERSION"]
-          current = os.environ["CURRENT"]
-          pyproject = Path("pyproject.toml")
-          content = pyproject.read_text()
-          pyproject.write_text(content.replace(f'version = "{current}"', f'version = "{new}"', 1))
-          version_py = Path("praisonai_deploy/_version.py")
-          version_content = version_py.read_text()
-          version_py.write_text(re.sub(r'__version__ = "[^"]+"', f'__version__ = "{new}"', version_content, count=1))
-          PY
+          python3 "$GITHUB_WORKSPACE/src/praisonai/scripts/_release_lib.py" bump-small-package deploy "$NEW_VERSION"
 
           rm -rf dist
           uv lock
