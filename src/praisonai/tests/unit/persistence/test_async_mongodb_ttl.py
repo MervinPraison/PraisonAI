@@ -9,7 +9,8 @@ import pytest
 
 
 class _Result:
-    def __init__(self, modified_count=0, deleted_count=0):
+    def __init__(self, matched_count=0, modified_count=0, deleted_count=0):
+        self.matched_count = matched_count
         self.modified_count = modified_count
         self.deleted_count = deleted_count
 
@@ -34,9 +35,10 @@ class _FakeCollection:
     async def update_one(self, query, update):
         doc = self.docs.get(query["_id"])
         if doc is None:
-            return _Result(modified_count=0)
+            return _Result()
+        before = dict(doc)
         doc.update(update["$set"])
-        return _Result(modified_count=1)
+        return _Result(matched_count=1, modified_count=int(doc != before))
 
     async def delete_one(self, query):
         removed = self.docs.pop(query["_id"], None)
@@ -98,6 +100,18 @@ def test_expire_stores_a_date(store):
     assert store.expire("session:1", 30)
     assert isinstance(store.collection.docs["session:1"]["expires_at"], datetime)
     assert 0 < store.ttl("session:1") <= 30
+    assert not store.expire("missing", 30)
+
+
+def test_expire_same_date_twice_reports_success(store, monkeypatch):
+    from praisonai.persistence.state import async_mongodb
+
+    now = _utcnow()
+    monkeypatch.setattr(async_mongodb, "_utcnow", lambda: now)
+    store.set("session:1", {"user": "alice"})
+
+    assert store.expire("session:1", 30)
+    assert store.expire("session:1", 30)
 
 
 def test_get_drops_expired_date(store):

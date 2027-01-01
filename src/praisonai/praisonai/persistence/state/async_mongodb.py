@@ -257,7 +257,9 @@ class AsyncMongoDBStateStore(StateStore):
             {"_id": key},
             {"$set": {"expires_at": _utcnow() + timedelta(seconds=ttl)}},
         )
-        return result.modified_count > 0
+        # BSON dates keep milliseconds, so a repeated call can leave the
+        # document unchanged; report whether the key exists instead.
+        return result.matched_count > 0
 
     def expire(self, key: str, ttl: int) -> bool:
         """Sync wrapper for expire."""
