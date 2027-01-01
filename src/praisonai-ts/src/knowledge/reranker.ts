@@ -42,8 +42,9 @@ export abstract class BaseReranker {
   ): Promise<RerankResult[]>;
 }
 
-/** Whether `config` asks for no results at all, so no reranker need do any work. */
-const noneWanted = (config?: RerankConfig) => config?.topK !== undefined && config.topK <= 0;
+/** Whether there are no documents to rank or `config` asks for no results, so no reranker need do any work. */
+const nothingToRank = (documents: readonly unknown[], config?: RerankConfig) =>
+  documents.length === 0 || (config?.topK !== undefined && config.topK <= 0);
 
 /** The results for these scores: best first, those below the threshold left out, `topK` at most. */
 function ranked(
@@ -86,7 +87,7 @@ export class CohereReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
-    if (noneWanted(config)) return [];
+    if (nothingToRank(documents, config)) return [];
     if (!this.apiKey) {
       throw new Error('Cohere API key required for reranking');
     }
@@ -135,7 +136,7 @@ export class CrossEncoderReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
-    if (noneWanted(config)) return [];
+    if (nothingToRank(documents, config)) return [];
     if (!this.embedFn) {
       // Fallback to simple keyword matching
       return this.keywordRerank(query, documents, config);
@@ -191,7 +192,7 @@ export class LLMReranker extends BaseReranker {
     documents: Array<{ id: string; content: string; metadata?: Record<string, any> }>,
     config?: RerankConfig
   ): Promise<RerankResult[]> {
-    if (noneWanted(config)) return [];
+    if (nothingToRank(documents, config)) return [];
     const scores: Array<{ index: number; score: number }> = [];
 
     // Score each document
