@@ -370,6 +370,7 @@ class TestCriteriaEvaluator:
                 func=lambda x: "test",
                 scoring_type="binary",
                 num_iterations=len(replies),
+                model="gpt-4o-mini",
             ).run()
 
     @pytest.mark.parametrize("style", [
