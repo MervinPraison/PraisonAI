@@ -24,7 +24,7 @@
 |--------|-------|
 | Python Core Features | 435 |
 | Python Wrapper Features | 21 |
-| TypeScript Features | 2311 |
+| TypeScript Features | 2308 |
 | **Gap Count** | **1** |
 | Stub Exported (parity shim only) | 0 |
 | P0 (Critical) | 0 |
@@ -395,7 +395,7 @@
 | `allow\_model\_requests` → `allowModelRequests` | ✅ | ✅ | low | ✅ exported |
 | `apply\_config\_defaults` | ✅ | ✅ | low | ✅ exported |
 | `async\_display\_callbacks` | ✅ | ✅ | low | ✅ exported |
-| `asystem\_one` | ✅ | ✅ | low | ✅ exported |
+| `asystem\_one` → `asystemOne` | ✅ | ✅ | low | ✅ exported |
 | `choice\_question` → `choiceQuestion` | ✅ | ✅ | low | ✅ exported |
 | `clean\_triple\_backticks` | ✅ | ✅ | low | ✅ exported |
 | `collapse` | ✅ | ✅ | low | ✅ exported |
@@ -482,7 +482,7 @@
 | `tools` | ✅ | ✅ | low | ✅ exported |
 | `trace\_context` | ✅ | ✅ | low | ✅ exported |
 | `track\_workflow` | ✅ | ✅ | low | ✅ exported |
-| `triage\_decision` | ✅ | ✅ | low | ✅ exported |
+| `triage\_decision` → `triageDecision` | ✅ | ✅ | low | ✅ exported |
 | `triaged\_start` → `triagedStart` | ✅ | ✅ | low | ✅ exported |
 | `unregister\_toolset` | ✅ | ✅ | low | ✅ exported |
 | `validate\_config` | ✅ | ✅ | low | ✅ exported |
@@ -858,10 +858,10 @@ import { ApprovalCallbackFn, ApprovalDecision, ApprovalRequest, DisplayCallbackD
 </details>
 
 <details>
-<summary><strong>integrations</strong> (59 exports)</summary>
+<summary><strong>integrations</strong> (58 exports)</summary>
 
 ```typescript
-import { BaseObservabilityProvider, BaseVectorStore, BaseVoiceProvider, ChromaVectorStore, ColumnSchema, ComputerAction, ComputerUseCapabilities, ComputerUseClient, ComputerUseConfig, ComputerUseTools... } from 'praisonai';
+import { BaseObservabilityProvider, BaseVectorStore, BaseVoiceProvider, ChromaVectorStore, ColumnSchema, ComputerAction, ComputerUseClient, ComputerUseConfig, ComputerUseTools, ConsoleObservabilityProvider... } from 'praisonai';
 ```
 
 </details>
@@ -921,7 +921,7 @@ import { AgentApp, AgentAppConfig, AgentAppOptions, AgentAppProtocol, AgentOS, A
 </details>
 
 <details>
-<summary><strong>other</strong> (606 exports)</summary>
+<summary><strong>other</strong> (604 exports)</summary>
 
 ```typescript
 import { A2UI, A2UIAdapter, A2UINotInstalledError, A2UISystemPromptOptions, A2UIToolResultProtocol, A2UI_MIME_TYPE, AGENT_ERROR_KINDS, ARITY, AUTONOMY_PRESETS, ActionRecord... } from 'praisonai';

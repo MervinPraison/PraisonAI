@@ -1,5 +1,5 @@
 import { startModelServer, type ModelScript, type ModelServer } from '../../helpers/http-model-server';
-import { Agent } from '../../../src/index';
+import { Agent, ApprovalManager, tool } from '../../../src/index';
 import { MemoryDbAdapter } from '../../../src/db';
 
 let server: ModelServer;
@@ -233,5 +233,38 @@ describe('planning.tools on a single Agent (JS-17)', () => {
     await server.waitForRequests(2);
     controller.abort();
     await expect(run).rejects.toMatchObject({ code: 'CANCELLED' });
+  });
+
+  it('planning.tools: the planner looks things up before it plans', async () => {
+    const usage = { prompt: 10, completion: 5 };
+    await serve([{ tools: [{ name: 'lookup', args: { q: 'bees' } }], usage }, { text: '1. write', usage }, { text: 'done', usage }]);
+    const asked: string[] = [];
+    const a = agent({ planning: { tools: [function lookup(q: string) { asked.push(q); return 'they fly'; }] } });
+    await expect(a.start('Write about bees')).resolves.toBe('done');
+    expect(asked).toHaveLength(1);
+    expect(server.requests.map((r) => r.toolNames)).toEqual([['lookup'], ['lookup'], []]);
+    expect(a.lastPlan?.steps).toHaveLength(1);
+    expect(a.costSummary.tokensIn + a.costSummary.tokensOut).toBe(45);
+  });
+
+  it('planning.tools: the tools of the planner need the approval that the agent asks for', async () => {
+    await serve([{ tools: [{ name: 'lookup', args: { q: 'bees' } }] }, { text: '1. write' }, { text: 'done' }]);
+    const lookup = jest.fn(async () => 'they fly');
+    const approval = new ApprovalManager();
+    approval.onApprovalRequest(async () => false);
+    const a = agent({
+      planning: { tools: [tool({ name: 'lookup', description: 'd', parameters: { type: 'object', properties: {} }, needsApproval: true, execute: lookup } as any)] },
+      approval,
+    });
+    await expect(a.start('Write')).resolves.toBe('done');
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('planning.tools: stops with the run', async () => {
+    const stop = new AbortController();
+    await serve([{ tools: [{ name: 'lookup', args: { q: 'bees' } }] }, { text: '1. write' }, { text: 'done' }]);
+    const a = agent({ planning: { tools: [function lookup(q: string) { stop.abort(); return q; }] } });
+    await expect(a.start('Write', { signal: stop.signal } as any)).rejects.toThrow();
+    expect(server.requests).toHaveLength(1);
   });
 });

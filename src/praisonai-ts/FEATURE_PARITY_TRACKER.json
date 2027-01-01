@@ -6,7 +6,7 @@
   "summary": {
     "pythonCoreFeatures": 435,
     "pythonWrapperFeatures": 21,
-    "typescriptFeatures": 2311,
+    "typescriptFeatures": 2308,
     "gapCount": 1,
     "stubCount": 0,
     "priorityP0": 0,
@@ -1500,7 +1500,6 @@
       "asyncDisplayCallbacks",
       "async_display_callbacks",
       "asystemOne",
-      "asystem_one",
       "autoEnableDevTools",
       "base64ToUint8Array",
       "bedrockBrowserClick",
@@ -2183,7 +2182,6 @@
       "track_workflow",
       "transcribe",
       "triageDecision",
-      "triage_decision",
       "triagedStart",
       "triggerN8NWebhook",
       "tryCreateToolInstance",
@@ -3032,7 +3030,6 @@
         "ChromaVectorStore",
         "ColumnSchema",
         "ComputerAction",
-        "ComputerUseCapabilities",
         "ComputerUseClient",
         "ComputerUseConfig",
         "ComputerUseTools",
@@ -3927,7 +3924,6 @@
         "asyncDisplayCallbacks",
         "async_display_callbacks",
         "asystemOne",
-        "asystem_one",
         "buildPermissionTarget",
         "choiceQuestion",
         "chunkText",
@@ -4100,7 +4096,6 @@
         "trackWorkflow",
         "track_workflow",
         "triageDecision",
-        "triage_decision",
         "triagedStart",
         "unregisterRuntime",
         "validate_config"
@@ -7612,7 +7607,8 @@
         "priority": "P3",
         "effort": "low",
         "status": "DONE",
-        "category": "other"
+        "category": "other",
+        "tsName": "asystemOne"
       },
       {
         "feature": "choice_question",
@@ -8412,7 +8408,8 @@
         "priority": "P3",
         "effort": "low",
         "status": "DONE",
-        "category": "other"
+        "category": "other",
+        "tsName": "triageDecision"
       },
       {
         "feature": "triaged_start",

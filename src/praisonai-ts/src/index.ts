@@ -911,7 +911,6 @@ export {
   createComputerUseAgent,
   createCLIApprovalPrompt,
   type ComputerUseConfig,
-  type ComputerUseCapabilities,
   type ComputerUseTools,
   type ComputerAction,
   type ScreenshotResult,
@@ -988,7 +987,6 @@ export {
 export {
   KNOWN_DECISION_MODELS,
   asystemOne,
-  asystem_one,
   choiceQuestion,
   getChoice,
   getNoul,
@@ -1001,7 +999,6 @@ export {
   DecisionTriageRouter,
   defaultTicketTriageQuestions,
   triageDecision,
-  triage_decision,
   triagedStart,
 } from './decisions';
 export type { QuestionSpec, SystemOneAnswer, SystemOneOptions, SystemOneResult } from './decisions';
