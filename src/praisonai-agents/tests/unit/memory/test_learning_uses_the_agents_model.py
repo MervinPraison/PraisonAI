@@ -106,3 +106,33 @@ def test_a_function_can_answer_for_the_model(stub):  # noqa: F811
         [{"role": "user", "content": "I like tea"}],
         llm=lambda prompt: asked.append(prompt) or LEARNED, extract_only=True)
     assert result["persona"] == ["likes tea"] and "I like tea" in asked[0]
+
+
+@pytest.mark.parametrize("route", ["openai_client", "litellm_chat"])
+@pytest.mark.parametrize("mode", MODES)
+def test_learning_requests_json_response_format(learner, mode, route):
+    agent = learner(route)
+    assert _turn(agent, mode) == "hello"
+    _turn_req, learning = _chat_requests()
+    fmt = learning.get("response_format") or (learning.get("text") or {}).get("format")
+    assert fmt == {"type": "json_object"}, f"Expected json_object format in learning request, got: {learning}"
+    assert _persona(agent) == ["likes tea"]
+
+
+def test_callable_accepting_response_format_receives_json_object():
+    from praisonaiagents.memory.learn import LearnManager
+
+    seen = []
+
+    def ask(prompt, *, response_format=None):
+        seen.append((prompt, response_format))
+        return LEARNED
+
+    result = LearnManager(user_id="u").process_conversation(
+        [{"role": "user", "content": "I like tea"}],
+        llm=ask,
+        extract_only=True,
+    )
+    assert result["persona"] == ["likes tea"]
+    assert len(seen) == 1
+    assert seen[0][1] == {"type": "json_object"}

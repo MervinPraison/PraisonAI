@@ -557,9 +557,23 @@ Return empty arrays if nothing is found for a category."""
             import json
             
             if callable(llm):  # an agent asks its own model, with its endpoint and key
+                import inspect
                 from ...main import clean_triple_backticks
-                response = clean_triple_backticks(llm(extraction_prompt))
-                # This route cannot ask for JSON, so a model may put words around it.
+                try:
+                    params = inspect.signature(llm).parameters.values()
+                    accepts_format = any(
+                        p.name == "response_format" or p.kind == p.VAR_KEYWORD
+                        for p in params
+                    )
+                except (TypeError, ValueError):
+                    accepts_format = False
+                raw = (
+                    llm(extraction_prompt, response_format={"type": "json_object"})
+                    if accepts_format
+                    else llm(extraction_prompt)
+                )
+                response = clean_triple_backticks(raw)
+                # Some providers or custom callables may still wrap JSON in prose.
                 start, end = response.find("{"), response.rfind("}")
                 if 0 <= start < end:
                     response = response[start:end + 1]
