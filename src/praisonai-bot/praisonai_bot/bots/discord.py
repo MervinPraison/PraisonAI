@@ -211,7 +211,9 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
     @classmethod
     def default_capabilities(cls) -> PlatformCapabilities:
         """Default Discord platform capabilities."""
-        return PlatformCapabilities(
+        from ._chunk import build_platform_capabilities
+
+        return build_platform_capabilities(
             max_message_length=2000,  # Discord's limit for regular messages
             length_unit="codepoints",
             supports_edit=True,  # Discord supports message editing
@@ -223,6 +225,8 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
             max_files_per_message=10,
             max_file_size_mb=8,  # Default Discord limit (varies by boost level)
             supported_file_types=["*"],  # Discord supports most file types
+            supports_media=True,
+            max_split_messages=8,
         )
     
     async def start(self) -> None:
@@ -805,16 +809,18 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
     def _outbound_account(self) -> str:
         return self._token.partition(".")[0]  # the id of the bot, without the secret
 
-    def _reply_senders(self, message: Any) -> Dict[str, Callable[..., Any]]:
+    def _reply_senders(self, message: Any) -> Dict[str, Any]:
         """Streamer senders: the answer points at *message*, its later chunks do not."""
         # The answer is still sent if the question was deleted meanwhile.
         reference = message.to_reference(fail_if_not_exists=False)
         send = self.send_message
+        reply_to = ""
         accepted = inspect.signature(send).parameters.values()
         if any(p.name == "reference" or p.kind is p.VAR_KEYWORD for p in accepted):
             send = partial(send, reference=reference)
+            reply_to = str(getattr(message, "id", "") or "")
         # else: a subclass whose send_message was written before ``reference`` existed
-        return {"send_message": send, "send_follow_on": self.send_message}
+        return {"send_message": send, "send_follow_on": self.send_message, "reply_to": reply_to}
 
     async def _resolve_channel(self, channel_id: str) -> Any:
         """The channel from the cache, or from the API: DM channels are not cached."""
@@ -843,25 +849,80 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         
         # Durable delivery: retry transient failures with backoff and park the
         # reply in the outbound DLQ on permanent failure instead of dropping it.
+        from contextlib import asynccontextmanager
+        from ._chunk import should_upload_as_file
+        from ._resilience import _outbox_managed_send
+
+        @asynccontextmanager
+        async def _noop_stored():
+            async def _noop() -> None:
+                return None
+
+            yield _noop
+
         send_kwargs = {"reference": reference} if reference is not None else {}
         chunks = self._chunk_message(text)
-        for idx, chunk in enumerate(chunks):
-            remainder = "\n".join(chunks[idx:]) if idx > 0 else text
-            try:
-                sent = await self.deliver_outbound(
-                    partial(channel.send, chunk, **send_kwargs),
-                    channel_id=channel_id,
-                    reply_text=remainder,
+        caps = self.platform_capabilities
+        use_file = (
+            reference is None
+            and not reply_to
+            and should_upload_as_file(chunks, caps)
+        )
+        stored_cm = (
+            self.stored_parts(
+                chunks,
+                channel_id=channel_id,
+                thread_id=thread_id or "",
+                reply_to=reply_to or "",
+            )
+            if use_file and not _outbox_managed_send.get()
+            else _noop_stored()
+        )
+        async with stored_cm as settle_part:
+            if use_file:
+                from ._outbound_media import deliver_long_reply_as_file_with_receipt
+
+                uploaded, receipt = await deliver_long_reply_as_file_with_receipt(
+                    self,
+                    channel_id,
+                    text,
+                    chunks_count=len(chunks),
+                    caps=caps,
                     thread_id=thread_id,
-                    reply_to=reply_to if idx == 0 else None,
+                    reply_to=reference,
+                    channel=channel,
                 )
-            except Exception as exc:
-                if idx > 0:
-                    marked = mark_partial_delivery(exc)
-                    if marked is not exc:
-                        raise marked from exc
-                raise
-            send_kwargs = {}
+                if uploaded:
+                    for _ in chunks:
+                        await settle_part()
+                    receipt_id = (
+                        getattr(receipt, "id", None)
+                        or getattr(receipt, "message_id", None)
+                        or ""
+                    )
+                    return BotMessage(
+                        message_id=str(receipt_id) if receipt_id else "",
+                        content=text,
+                        message_type=MessageType.FILE,
+                        channel=BotChannel(channel_id=channel_id),
+                    )
+            for idx, chunk in enumerate(chunks):
+                remainder = "\n".join(chunks[idx:]) if idx > 0 else text
+                try:
+                    sent = await self.deliver_outbound(
+                        partial(channel.send, chunk, **send_kwargs),
+                        channel_id=channel_id,
+                        reply_text=remainder,
+                        thread_id=thread_id,
+                        reply_to=reply_to if idx == 0 else None,
+                    )
+                except Exception as exc:
+                    if idx > 0:
+                        marked = mark_partial_delivery(exc)
+                        if marked is not exc:
+                            raise marked from exc
+                    raise
+                send_kwargs = {}
         
         return BotMessage(
             message_id=str(sent.id),
@@ -944,9 +1005,28 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
 
     async def _send_long_message(self, channel, text: str, reference=None) -> None:
         """Send a long message, splitting with markdown-aware chunking."""
+        from ._chunk import should_upload_as_file
+
         chunks = self._chunk_message(text)
         channel_id = str(channel.id)
-        async with self.stored_parts(chunks, channel_id=channel_id):
+        caps = self.platform_capabilities
+        async with self.stored_parts(chunks, channel_id=channel_id) as settle_part:
+            if reference is None and should_upload_as_file(chunks, caps):
+                from ._outbound_media import deliver_long_reply_as_file_with_receipt
+
+                uploaded, _ = await deliver_long_reply_as_file_with_receipt(
+                    self,
+                    channel_id,
+                    text,
+                    chunks_count=len(chunks),
+                    caps=caps,
+                    reply_to=reference,
+                    channel=channel,
+                )
+                if uploaded:
+                    for _ in chunks:
+                        await settle_part()
+                    return
             for i, chunk in enumerate(chunks):
                 kwargs = {"reference": reference} if i == 0 and reference else {}
                 await self.deliver_outbound(

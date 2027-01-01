@@ -704,7 +704,9 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
     @classmethod
     def default_capabilities(cls) -> PlatformCapabilities:
         """Default Telegram platform capabilities."""
-        return PlatformCapabilities(
+        from ._chunk import build_platform_capabilities
+
+        return build_platform_capabilities(
             max_message_length=4096,
             length_unit="utf16",  # Telegram uses UTF-16 for length calculation
             supports_edit=True,  # Telegram supports message editing
@@ -716,6 +718,8 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             max_files_per_message=1,
             max_file_size_mb=50,  # Telegram supports up to 50MB for bots
             supported_file_types=["image/*", "audio/*", "video/*", "application/*"],
+            supports_media=True,
+            max_split_messages=8,
         )
     
     def _webhook_secret(self) -> str:
@@ -2036,7 +2040,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         message_thread_id: Optional[int] = None,
     ) -> None:
         """Send a long message, splitting with markdown-aware chunking."""
-        from ._chunk import chunk_message, enforce_hard_cap, _calculate_length
+        from ._chunk import chunk_message, enforce_hard_cap, _calculate_length, should_upload_as_file
 
         max_len = self.config.max_message_length
         # Telegram measures message length in UTF-16 code units, not Python
@@ -2075,12 +2079,32 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             # fence would otherwise raise "Message is too long" and drop the
             # entire reply (Issue #4319).
             chunks = enforce_hard_cap(chunks, max_len, length_unit=length_unit)
+            caps = self.platform_capabilities
             async with self.stored_parts(
                 chunks,
                 channel_id=str(chat_id),
                 thread_id=thread_str,
                 reply_to=str(reply_to) if reply_to else "",
-            ):
+            ) as settle_part:
+                if not reply_to and should_upload_as_file(chunks, caps):
+                    from ._outbound_media import deliver_long_reply_as_file_with_receipt
+
+                    uploaded, receipt = await deliver_long_reply_as_file_with_receipt(
+                        self,
+                        str(chat_id),
+                        text,
+                        chunks_count=len(chunks),
+                        caps=caps,
+                        thread_id=thread_str or None,
+                        reply_to=reply_to,
+                    )
+                    if uploaded:
+                        for _ in chunks:
+                            await settle_part()
+                        self._record_sent(
+                            chat_id, getattr(receipt, "message_id", None), text
+                        )
+                        return
                 for i, chunk in enumerate(chunks):
                     kwargs = {"chat_id": chat_id, "text": chunk}
                     if i == 0 and reply_to:

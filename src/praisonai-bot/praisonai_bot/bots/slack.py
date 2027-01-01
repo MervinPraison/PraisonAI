@@ -536,12 +536,16 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
         key carried in the message ``metadata`` (see :meth:`was_delivered`), so
         it opts into effectively-once delivery via ``reconciles_unknown_send``.
         """
-        return PlatformCapabilities(
+        from ._chunk import build_platform_capabilities
+
+        return build_platform_capabilities(
             max_message_length=40000,
             supports_edit=True,
             supports_delete=True,  # Slack supports chat.delete of bot messages
             markdown_dialect="slack",
             reconciles_unknown_send=True,
+            supports_media=True,
+            max_split_messages=8,
         )
 
     async def start(self) -> None:
@@ -1179,7 +1183,7 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
 
         With ``channel_id`` it is stored first, retried and kept if it fails.
         """
-        from ._chunk import chunk_message, enforce_hard_cap
+        from ._chunk import chunk_message, enforce_hard_cap, should_upload_as_file
 
         max_len = min(self.config.max_message_length, 4000)
         
@@ -1200,7 +1204,25 @@ class SlackBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
             for chunk in chunks:
                 await say(text=chunk, thread_ts=thread_ts)
             return
-        async with self.stored_parts(chunks, channel_id=channel_id, thread_id=thread_ts or ""):
+        caps = self.platform_capabilities
+        async with self.stored_parts(
+            chunks, channel_id=channel_id, thread_id=thread_ts or ""
+        ) as settle_part:
+            if should_upload_as_file(chunks, caps):
+                from ._outbound_media import deliver_long_reply_as_file_with_receipt
+
+                uploaded, _ = await deliver_long_reply_as_file_with_receipt(
+                    self,
+                    channel_id,
+                    text,
+                    chunks_count=len(chunks),
+                    caps=caps,
+                    thread_id=thread_ts,
+                )
+                if uploaded:
+                    for _ in chunks:
+                        await settle_part()
+                    return
             for chunk in chunks:
                 await self.deliver_outbound(
                     lambda chunk=chunk: say(text=chunk, thread_ts=thread_ts),

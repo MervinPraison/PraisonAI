@@ -27,11 +27,15 @@ live here in the wrapper alongside the adapters they drive.
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import nullcontext
 import logging
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -395,6 +399,157 @@ def _telegram_chat_id(channel_id: str) -> Any:
     return int(s) if s.lstrip("-").isdigit() else s
 
 
+async def _deliver_media_receipt(
+    adapter: Any,
+    channel_id: str,
+    path: str,
+    *,
+    caption: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    reply_to: Any = None,
+    channel: Any = None,
+) -> Tuple[bool, Any]:
+    """Upload *path* via *adapter* and return ``(accepted, native_receipt)``."""
+    # 1) Adapter-native hook (future adapters / tests can implement this).
+    #    Inspect the signature up front rather than catching a generic
+    #    ``TypeError`` (which could mask a real bug or, worse, retry a partial
+    #    upload). The hook is called exactly once.
+    send_media = getattr(adapter, "send_media", None)
+    if callable(send_media):
+        kwargs: dict = {}
+        if _accepts_caption(send_media):
+            kwargs["caption"] = caption
+        if thread_id is not None and _accepts_kwarg(send_media, "thread_id"):
+            kwargs["thread_id"] = thread_id
+        if reply_to is not None and _accepts_kwarg(send_media, "reply_to"):
+            kwargs["reply_to"] = reply_to
+        res = await send_media(channel_id, path, **kwargs)
+        if (
+            res is False
+            or getattr(res, "ok", True) is False
+            or getattr(res, "status", None) == "failed"
+        ):
+            return False, res
+        return True, res
+
+    platform = (getattr(adapter, "platform", "") or "").lower()
+    filename = os.path.basename(path)
+
+    # 2) Telegram (python-telegram-bot). A forum-topic thread is addressed via
+    #    ``message_thread_id`` and replies via ``reply_to_message_id`` when supported.
+    application = getattr(adapter, "_application", None)
+    if application is not None and getattr(application, "bot", None) is not None:
+        bot = application.bot
+        chat_id = _telegram_chat_id(channel_id)
+        with open(path, "rb") as fh:
+            if _is_image(path) and hasattr(bot, "send_photo"):
+                tg_kwargs = {"chat_id": chat_id, "photo": fh, "caption": caption or None}
+                if thread_id is not None and _accepts_kwarg(
+                    bot.send_photo, "message_thread_id"
+                ):
+                    tg_kwargs["message_thread_id"] = _telegram_chat_id(thread_id)
+                if reply_to is not None and _accepts_kwarg(
+                    bot.send_photo, "reply_to_message_id"
+                ):
+                    tg_kwargs["reply_to_message_id"] = (
+                        _telegram_chat_id(reply_to)
+                        if isinstance(reply_to, str)
+                        else reply_to
+                    )
+                receipt = await bot.send_photo(**tg_kwargs)
+            else:
+                tg_kwargs = {
+                    "chat_id": chat_id,
+                    "document": fh,
+                    "caption": caption or None,
+                }
+                if thread_id is not None and _accepts_kwarg(
+                    bot.send_document, "message_thread_id"
+                ):
+                    tg_kwargs["message_thread_id"] = _telegram_chat_id(thread_id)
+                if reply_to is not None and _accepts_kwarg(
+                    bot.send_document, "reply_to_message_id"
+                ):
+                    tg_kwargs["reply_to_message_id"] = (
+                        _telegram_chat_id(reply_to)
+                        if isinstance(reply_to, str)
+                        else reply_to
+                    )
+                receipt = await bot.send_document(**tg_kwargs)
+        return True, receipt
+
+    # 3) Slack (slack_sdk AsyncWebClient). A thread is addressed via ``thread_ts``.
+    client = getattr(adapter, "_client", None)
+    if client is not None and hasattr(client, "files_upload_v2"):
+        slack_kwargs = {
+            "channel": channel_id,
+            "file": path,
+            "title": filename,
+            "initial_comment": caption or None,
+        }
+        if thread_id is not None and _accepts_kwarg(
+            client.files_upload_v2, "thread_ts"
+        ):
+            slack_kwargs["thread_ts"] = thread_id
+        receipt = await client.files_upload_v2(**slack_kwargs)
+        return True, receipt
+
+    # 4) Discord (discord.py). A thread channel is itself addressable by id, so
+    #    prefer the thread id as the send target when one is named.
+    #
+    #    A transport error from ``channel.send`` (HTTP 5xx, rate limit, reset) is
+    #    allowed to propagate so the caller's ``deliver_with_retry`` wrapper can
+    #    apply the same bounded backoff text and the other media transports get
+    #    (issue #3184). Swallowing it into ``False`` here would silently drop the
+    #    file on the first blip and defeat the retry entirely. Only the missing
+    #    ``discord`` dependency is caught locally — that is a permanent,
+    #    non-retryable condition — and unresolved channels fall through to the
+    #    ``False`` (no-primitive) return below.
+    if channel is not None or (client is not None and hasattr(client, "get_channel")):
+        try:
+            import discord  # type: ignore
+        except Exception:  # pragma: no cover — optional dep missing
+            logger.warning(
+                "Discord media upload unavailable for %s: discord package "
+                "not importable",
+                channel_id,
+            )
+            return False, None
+
+        # Prefer an already-resolved channel (e.g. from ``_resolve_channel`` for
+        # uncached DMs). Otherwise look up cached channel, falling back to
+        # ``_resolve_channel`` when available.
+        resolved_channel = channel
+        if resolved_channel is None and client is not None:
+            resolved_channel = client.get_channel(int(channel_id))
+        if resolved_channel is None:
+            resolve_fn = getattr(adapter, "_resolve_channel", None)
+            if callable(resolve_fn):
+                resolved_channel = await resolve_fn(channel_id)
+        if resolved_channel is not None and thread_id is not None:
+            if str(getattr(resolved_channel, "id", "")) != str(thread_id):
+                get_thread = getattr(resolved_channel, "get_thread", None)
+                thread = get_thread(int(thread_id)) if callable(get_thread) else None
+                if thread is not None:
+                    resolved_channel = thread
+        if resolved_channel is not None:
+            discord_kwargs: dict = {
+                "content": caption or None,
+                "file": discord.File(path),
+            }
+            if reply_to is not None:
+                discord_kwargs["reference"] = reply_to
+            receipt = await resolved_channel.send(**discord_kwargs)
+            return True, receipt
+
+    logger.info(
+        "Adapter for platform %r exposes no media-upload primitive; "
+        "media not attached",
+        platform or "unknown",
+    )
+    return False, None
+
+
 async def deliver_media_to_adapter(
     adapter: Any,
     channel_id: str,
@@ -402,6 +557,8 @@ async def deliver_media_to_adapter(
     *,
     caption: Optional[str] = None,
     thread_id: Optional[str] = None,
+    reply_to: Any = None,
+    channel: Any = None,
 ) -> bool:
     """Upload a validated local ``path`` through a live platform ``adapter``.
 
@@ -424,109 +581,136 @@ async def deliver_media_to_adapter(
     the adapter exposes no way to attach files (caller reports text-only
     delivery rather than misleading the model).
     """
-    # 1) Adapter-native hook (future adapters / tests can implement this).
-    #    Inspect the signature up front rather than catching a generic
-    #    ``TypeError`` (which could mask a real bug or, worse, retry a partial
-    #    upload). The hook is called exactly once.
-    send_media = getattr(adapter, "send_media", None)
-    if callable(send_media):
-        kwargs: dict = {}
-        if _accepts_caption(send_media):
-            kwargs["caption"] = caption
-        if thread_id is not None and _accepts_kwarg(send_media, "thread_id"):
-            kwargs["thread_id"] = thread_id
-        await send_media(channel_id, path, **kwargs)
-        return True
-
-    platform = (getattr(adapter, "platform", "") or "").lower()
-    filename = os.path.basename(path)
-
-    # 2) Telegram (python-telegram-bot). A forum-topic thread is addressed via
-    #    ``message_thread_id`` and only forwarded when the primitive accepts it.
-    application = getattr(adapter, "_application", None)
-    if application is not None and getattr(application, "bot", None) is not None:
-        bot = application.bot
-        chat_id = _telegram_chat_id(channel_id)
-        with open(path, "rb") as fh:
-            if _is_image(path) and hasattr(bot, "send_photo"):
-                tg_kwargs = {"chat_id": chat_id, "photo": fh, "caption": caption or None}
-                if thread_id is not None and _accepts_kwarg(
-                    bot.send_photo, "message_thread_id"
-                ):
-                    tg_kwargs["message_thread_id"] = _telegram_chat_id(thread_id)
-                await bot.send_photo(**tg_kwargs)
-            else:
-                tg_kwargs = {
-                    "chat_id": chat_id,
-                    "document": fh,
-                    "caption": caption or None,
-                }
-                if thread_id is not None and _accepts_kwarg(
-                    bot.send_document, "message_thread_id"
-                ):
-                    tg_kwargs["message_thread_id"] = _telegram_chat_id(thread_id)
-                await bot.send_document(**tg_kwargs)
-        return True
-
-    # 3) Slack (slack_sdk AsyncWebClient). A thread is addressed via ``thread_ts``.
-    client = getattr(adapter, "_client", None)
-    if client is not None and hasattr(client, "files_upload_v2"):
-        slack_kwargs = {
-            "channel": channel_id,
-            "file": path,
-            "title": filename,
-            "initial_comment": caption or None,
-        }
-        if thread_id is not None and _accepts_kwarg(
-            client.files_upload_v2, "thread_ts"
-        ):
-            slack_kwargs["thread_ts"] = thread_id
-        await client.files_upload_v2(**slack_kwargs)
-        return True
-
-    # 4) Discord (discord.py). A thread channel is itself addressable by id, so
-    #    prefer the thread id as the send target when one is named.
-    #
-    #    A transport error from ``channel.send`` (HTTP 5xx, rate limit, reset) is
-    #    allowed to propagate so the caller's ``deliver_with_retry`` wrapper can
-    #    apply the same bounded backoff text and the other media transports get
-    #    (issue #3184). Swallowing it into ``False`` here would silently drop the
-    #    file on the first blip and defeat the retry entirely. Only the missing
-    #    ``discord`` dependency is caught locally — that is a permanent,
-    #    non-retryable condition — and unresolved channels fall through to the
-    #    ``False`` (no-primitive) return below.
-    if client is not None and hasattr(client, "get_channel"):
-        try:
-            import discord  # type: ignore
-        except Exception:  # pragma: no cover — optional dep missing
-            logger.warning(
-                "Discord media upload unavailable for %s: discord package "
-                "not importable",
-                channel_id,
-            )
-            return False
-
-        # Resolve the thread *under* the parent channel (as ``send_message``
-        # does) rather than by global id, so a target's thread segment can
-        # never redirect the upload to an unrelated channel (#6084).
-        channel = client.get_channel(int(channel_id))
-        if channel is not None and thread_id is not None:
-            get_thread = getattr(channel, "get_thread", None)
-            thread = get_thread(int(thread_id)) if callable(get_thread) else None
-            if thread is not None:
-                channel = thread
-        if channel is not None:
-            await channel.send(
-                content=caption or None, file=discord.File(path)
-            )
-            return True
-
-    logger.info(
-        "Adapter for platform %r exposes no media-upload primitive; "
-        "media not attached",
-        platform or "unknown",
+    ok, _ = await _deliver_media_receipt(
+        adapter,
+        channel_id,
+        path,
+        caption=caption,
+        thread_id=thread_id,
+        reply_to=reply_to,
+        channel=channel,
     )
-    return False
+    return ok
+
+
+async def deliver_long_reply_as_file_with_receipt(
+    adapter: Any,
+    channel_id: str,
+    text: str,
+    *,
+    chunks_count: int,
+    caps: Any = None,
+    caption: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    reply_to: Any = None,
+    channel: Any = None,
+    filename: str = "reply.md",
+) -> Tuple[bool, Any]:
+    """Deliver an over-long reply as a single UTF-8 file attachment.
+
+    Writes *text* to *filename* inside a temporary directory off the event loop
+    (cleaned up automatically), wraps the upload in active-send accounting when
+    present, and returns ``(accepted, native_receipt)``. Returns ``(False, None)``
+    (logging a warning on exception) so the caller can fall back to chunked text
+    delivery with zero text loss.
+    """
+    encoded = text.encode("utf-8")
+    max_mb = getattr(caps, "max_file_size_mb", 0) if caps is not None else 0
+    if isinstance(max_mb, (int, float)) and not isinstance(max_mb, bool) and max_mb > 0:
+        if len(encoded) > int(max_mb * 1024 * 1024):
+            logger.debug(
+                "Long reply (%d bytes) exceeds platform max_file_size_mb (%s); "
+                "falling back to %d text chunks",
+                len(encoded),
+                max_mb,
+                chunks_count,
+            )
+            return False, None
+
+    effective_caption = (
+        caption
+        if caption is not None
+        else f"Full reply attached ({chunks_count} parts)."
+    )
+    safe_name = os.path.basename(filename) or "reply.md"
+
+    def _write_temp() -> Tuple[str, str]:
+        d = tempfile.mkdtemp(prefix="praisonai_reply_")
+        p = os.path.join(d, safe_name)
+        with open(p, "wb") as fh:
+            fh.write(encoded)
+        return d, p
+
+    uploaded = False
+    receipt: Any = None
+    tmpdir: Optional[str] = None
+    session = getattr(adapter, "_session", None) or getattr(adapter, "_session_mgr", None)
+    sending = getattr(session, "sending", nullcontext)
+    try:
+        tmpdir, tmp_path = await asyncio.to_thread(_write_temp)
+        with sending():
+            uploaded, receipt = await _deliver_media_receipt(
+                adapter,
+                channel_id,
+                tmp_path,
+                caption=effective_caption,
+                thread_id=thread_id,
+                reply_to=reply_to,
+                channel=channel,
+            )
+    except Exception:
+        logger.warning(
+            "Failed to deliver long reply as file to %s; falling back to %d text chunks",
+            channel_id,
+            chunks_count,
+            exc_info=True,
+        )
+        return False, None
+    finally:
+        if tmpdir is not None:
+            try:
+                await asyncio.to_thread(shutil.rmtree, tmpdir, True)
+            except Exception:
+                logger.warning(
+                    "Temporary file cleanup failed for %s",
+                    channel_id,
+                    exc_info=True,
+                )
+    return bool(uploaded), receipt if uploaded else None
+
+
+async def deliver_long_reply_as_file(
+    adapter: Any,
+    channel_id: str,
+    text: str,
+    *,
+    chunks_count: int,
+    caps: Any = None,
+    caption: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    reply_to: Any = None,
+    channel: Any = None,
+    filename: str = "reply.md",
+) -> bool:
+    """Deliver an over-long reply as a single UTF-8 file attachment.
+
+    Returns ``True`` only when the upload primitive accepts the file; returns
+    ``False`` (logging a warning on exception) so the caller can fall back to
+    chunked text delivery with zero text loss.
+    """
+    uploaded, _ = await deliver_long_reply_as_file_with_receipt(
+        adapter,
+        channel_id,
+        text,
+        chunks_count=chunks_count,
+        caps=caps,
+        caption=caption,
+        thread_id=thread_id,
+        reply_to=reply_to,
+        channel=channel,
+        filename=filename,
+    )
+    return uploaded
 
 
 __all__ = [
@@ -534,4 +718,6 @@ __all__ = [
     "OutboundMediaPolicy",
     "validate_media_delivery_path",
     "deliver_media_to_adapter",
+    "deliver_long_reply_as_file",
+    "deliver_long_reply_as_file_with_receipt",
 ]
