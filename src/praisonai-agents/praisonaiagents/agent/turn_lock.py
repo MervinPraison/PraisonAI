@@ -28,15 +28,16 @@ class AgentTurnDeadlockError(RuntimeError, PraisonAIError):
 
 
 class _Turn:
-    place = None  # the thread or task it runs in now; None once it has ended
-    wants = None  # the lock it waits for
-    lent = False  # whether a worker or task may run as it
+    __slots__ = ("_of", "branches", "place", "wants", "lent", "__weakref__")
 
     whole = property(lambda self: self._of or self)  # the turn that a branch belongs to
 
     def __init__(self, whole=None):
         self._of = whole  # not self: a cycle would leave every ended turn to the collector
-        self.branches = []  # calls that the turn runs side by side; it goes on after the last
+        self.branches = None  # calls that the turn runs side by side; allocated lazily
+        self.place = None  # the thread or task it runs in now; None once it has ended
+        self.wants = None  # the lock it waits for
+        self.lent = False  # whether a worker or task may run as it
 
     @contextmanager
     def here(self):
@@ -50,14 +51,18 @@ class _Turn:
     def branch(self):
         """One of several calls that the turn waits for together: with a place and a wait of its own."""
         branch = _Turn(self.whole)
-        self.whole.branches.append(branch)
+        whole = self.whole
+        branches = whole.branches
+        if branches is None:
+            branches = whole.branches = []
+        branches.append(branch)
         token = _turn.set(branch)
         try:
             with branch.here():
                 yield
         finally:
             _turn.reset(token)
-            self.whole.branches.remove(branch)
+            branches.remove(branch)
 
 
 _turn = contextvars.ContextVar("praisonai_agent_turn", default=None)
@@ -225,8 +230,11 @@ def _stops_a_task(handle):
 
 def _blocked_turn():
     """The enclosing turn if it surely cannot go on until this call returns, else None."""
-    turn, place = _turn.get(), _place()
-    if turn is None or turn.place is not place:
+    turn = _turn.get()
+    if turn is None:
+        return None
+    place = _place()
+    if turn.place is not place:
         return None
     if not isinstance(place, threading.Thread):
         # Not certain if a cancel is on its way (asked for, due now or timed), or if
@@ -261,13 +269,11 @@ def awaited(work, *, batch=False):
     return run()
 
 
-@contextmanager
-def _waiting(agent, lock):
-    """Let the enclosing turn wait for ``lock`` and its turn; raise if that closes a cycle."""
+def _enter_waiting(agent, lock):
+    """Register the enclosing turn as waiting for ``lock``; raise if that closes a cycle."""
     turn = _blocked_turn()
     if turn is None:
-        yield None
-        return
+        return None, None
     before = turn.wants  # not None: a stream is collected, and closed, as this turn starts to wait
     # Declare, then look: no cycle is missed. The guard only keeps two calls from both
     # being refused, so it has a limit: a stream collected inside it may hold it up.
@@ -279,7 +285,12 @@ def _waiting(agent, lock):
             owner = _owners.get(locks.pop())
             if owner is not None and owner not in seen:
                 seen.add(owner)
-                locks += [t.wants for t in (owner, *owner.branches) if t.wants is not None]
+                if owner.wants is not None:
+                    locks.append(owner.wants)
+                if owner.branches:
+                    for t in owner.branches:
+                        if t.wants is not None:
+                            locks.append(t.wants)
         if turn.whole in seen:
             turn.wants = before
             raise AgentTurnDeadlockError(
@@ -289,6 +300,16 @@ def _waiting(agent, lock):
     finally:
         if guarded:
             _graph_guard.release()
+    return turn, before
+
+
+@contextmanager
+def _waiting(agent, lock):
+    """Let the enclosing turn wait for ``lock`` and its turn; raise if that closes a cycle."""
+    turn, before = _enter_waiting(agent, lock)
+    if turn is None:
+        yield None
+        return
     try:
         yield turn
     finally:
@@ -308,10 +329,10 @@ def reports_begin(event, agent):
 
 def _first_turn(agent):
     """The event of ``reports_begin``, for its first turn only: later turns and other agents get None."""
-    try:
-        event, target = _begun.get().pop()
-    except (AttributeError, IndexError):
+    begun = _begun.get()
+    if not begun:
         return None
+    event, target = begun.pop()
     return event if target is agent else None
 
 
@@ -433,19 +454,54 @@ async def holding_aturn(agent):
 def serial_turn(method):
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
+        agent_id = id(self)
         held = _held.get()
-        if held.get(id(self)):
+        if held.get(agent_id):
             _first_turn(self)  # it runs at once
-            with _bind_turn_id(self):
-                return method(self, *args, **kwargs)
-        lock = _thread_lock(self)
-        with _waiting(self, lock) as waiter, _queued(self) as begun, lock, _running(lock, waiter), _bind_turn_id(self):
-            begun()
-            token = _held.set({**held, id(self): True})
+            active = _turn_ids.get()
+            run_id = active.get(agent_id) or uuid4().hex
+            ids_token = _turn_ids.set({**active, agent_id: run_id})
             try:
                 return method(self, *args, **kwargs)
             finally:
-                _held.reset(token)
+                _turn_ids.reset(ids_token)
+                if agent_id not in active:
+                    _forget_events(self, run_id)
+        lock = _thread_lock(self)
+        waiter, prev_wants = _enter_waiting(self, lock)
+        try:
+            event = _first_turn(self)
+            if event is not None:
+                event.clear()
+            with lock:
+                turn = _owners[lock] = _Turn()
+                turn_token = _turn.set(turn)
+                before_place, turn.place = turn.place, _place()
+                try:
+                    active = _turn_ids.get()
+                    run_id = active.get(agent_id) or uuid4().hex
+                    ids_token = _turn_ids.set({**active, agent_id: run_id})
+                    try:
+                        if event is not None:
+                            event.set()
+                        held_token = _held.set({**held, agent_id: True})
+                        try:
+                            return method(self, *args, **kwargs)
+                        finally:
+                            _held.reset(held_token)
+                    finally:
+                        _turn_ids.reset(ids_token)
+                        if agent_id not in active:
+                            _forget_events(self, run_id)
+                finally:
+                    turn.place = before_place
+                    _owners.pop(lock, None)
+                    _turn.reset(turn_token)
+                    if waiter is not None:
+                        waiter.wants = None  # before the lock is free for a turn that may call the waiter
+        finally:
+            if waiter is not None:
+                waiter.wants = prev_wants
 
     return wrapper
 
@@ -453,21 +509,52 @@ def serial_turn(method):
 def serial_aturn(method):
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
+        agent_id = id(self)
         held = _held.get()
-        if held.get(id(self)):
+        if held.get(agent_id):
             _first_turn(self)  # it runs at once
-            with _bind_turn_id(self):
+            active = _turn_ids.get()
+            run_id = active.get(agent_id) or uuid4().hex
+            ids_token = _turn_ids.set({**active, agent_id: run_id})
+            try:
                 return await method(self, *args, **kwargs)
+            finally:
+                _turn_ids.reset(ids_token)
+                if agent_id not in active:
+                    _forget_events(self, run_id)
         lock = _loop_lock(self)
-        with _waiting(self, lock), _queued(self) as begun:
+        waiter, prev_wants = _enter_waiting(self, lock)
+        try:
+            event = _first_turn(self)
+            if event is not None:
+                event.clear()
             async with lock:
-                begun()
-                token = _held.set({**held, id(self): True})
+                if event is not None:
+                    event.set()
+                held_token = _held.set({**held, agent_id: True})
                 try:
-                    with _running(lock), _bind_turn_id(self):
-                        return await method(self, *args, **kwargs)
+                    turn = _owners[lock] = _Turn()
+                    turn_token = _turn.set(turn)
+                    before_place, turn.place = turn.place, _place()
+                    try:
+                        active = _turn_ids.get()
+                        run_id = active.get(agent_id) or uuid4().hex
+                        ids_token = _turn_ids.set({**active, agent_id: run_id})
+                        try:
+                            return await method(self, *args, **kwargs)
+                        finally:
+                            _turn_ids.reset(ids_token)
+                            if agent_id not in active:
+                                _forget_events(self, run_id)
+                    finally:
+                        turn.place = before_place
+                        _owners.pop(lock, None)
+                        _turn.reset(turn_token)
                 finally:
-                    _held.reset(token)
+                    _held.reset(held_token)
+        finally:
+            if waiter is not None:
+                waiter.wants = prev_wants
 
     return wrapper
 

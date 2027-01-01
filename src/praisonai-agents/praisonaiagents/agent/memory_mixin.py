@@ -6,6 +6,7 @@ persistence, auto-memory, and auto-learning. Extracted from agent.py
 for maintainability.
 """
 
+import asyncio
 import os
 import inspect
 import itertools
@@ -1042,8 +1043,9 @@ class MemoryMixin:
         tool_call_id: Optional[str] = None,
     ):
         """Await native async writes and offload synchronous stores to a worker."""
-        import asyncio
-        if self._db is not None and not self._is_ephemeral():
+        if self._is_ephemeral():
+            return False
+        if self._db is not None:
             try:
                 callback, fields = self._async_db_message_hook(role, tool_calls, tool_call_id)
                 if callback is not None:
@@ -1052,6 +1054,8 @@ class MemoryMixin:
             except Exception as exc:
                 logger.warning(f"Failed to persist message to DB: {exc}")
                 return False
+        elif self._session_store is None or self._session_id is None:
+            return False
 
         return await asyncio.to_thread(
             self._persist_message, role, content, tool_calls, tool_call_id

@@ -50,6 +50,24 @@ class _LockAcquireTimeout(TimeoutError, PraisonAIError):
     """The shared mutex was still held when the acquire timed out."""
 
 
+class _DualSyncGuard:
+    """Stateless synchronous context manager for ``DualLock.sync()``."""
+
+    __slots__ = ("_lock", "_timeout")
+
+    def __init__(self, lock: "DualLock", timeout: float | None = None):
+        self._lock = lock
+        self._timeout = timeout
+
+    def __enter__(self):
+        self._lock._acquire_sync(self._timeout)
+        return None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._lock._release_sync()
+        return False
+
+
 class DualLock:
     """
     A dual-lock abstraction that automatically selects threading.Lock or asyncio.Lock
@@ -93,6 +111,7 @@ class DualLock:
         self._owner_thread: Any = None         # Thread id currently holding for sync reentrancy
         self._owner_depth = 0
         self._async_locks = WeakKeyDictionary()  # Per-event-loop async gate
+        self._sync_guard = None
 
     def __deepcopy__(self, memo):
         """Return an unlocked primitive with no event-loop state sharing."""
@@ -104,14 +123,7 @@ class DualLock:
         with self._owner_lock:
             return self._owner_thread == threading.get_ident() and self._owner_depth > 0
 
-    @contextmanager
-    def sync(self, *, timeout: float | None = None):
-        """Acquire lock in synchronous context using the shared mutex.
-
-        Re-entrant for the same thread: a nested ``sync()`` on the thread that
-        already holds the mutex does not re-acquire (and cannot self-deadlock).
-        A timed acquire raises TimeoutError without entering the context.
-        """
+    def _acquire_sync(self, timeout: float | None = None) -> None:
         me = threading.get_ident()
         with self._owner_lock:
             reentrant = self._owner_thread == me and self._owner_depth > 0
@@ -125,16 +137,29 @@ class DualLock:
             with self._owner_lock:
                 self._owner_thread = me
                 self._owner_depth = 1
-        try:
-            yield
-        finally:
-            with self._owner_lock:
-                self._owner_depth -= 1
-                released = self._owner_depth == 0
-                if released:
-                    self._owner_thread = None
+
+    def _release_sync(self) -> None:
+        with self._owner_lock:
+            self._owner_depth -= 1
+            released = self._owner_depth == 0
             if released:
-                self._thread_lock.release()
+                self._owner_thread = None
+        if released:
+            self._thread_lock.release()
+
+    def sync(self, *, timeout: float | None = None):
+        """Acquire lock in synchronous context using the shared mutex.
+
+        Re-entrant for the same thread: a nested ``sync()`` on the thread that
+        already holds the mutex does not re-acquire (and cannot self-deadlock).
+        A timed acquire raises TimeoutError without entering the context.
+        """
+        if timeout is None:
+            guard = self._sync_guard
+            if guard is None:
+                guard = self._sync_guard = _DualSyncGuard(self)
+            return guard
+        return _DualSyncGuard(self, timeout)
             
     def _get_async_lock(self):
         """Get or create an asyncio.Lock for the current event loop."""
@@ -272,11 +297,9 @@ class AsyncSafeState:
         result._copying = False
         return result
         
-    @contextmanager 
     def lock(self):
         """Acquire lock in sync context."""
-        with self._lock.sync():
-            yield self.value
+        return self
             
     @asynccontextmanager
     async def async_lock(self):
@@ -317,26 +340,13 @@ class AsyncSafeState:
             
     def __enter__(self):
         """Support for synchronous context manager protocol (backward compatibility)."""
-        guard = self._lock.sync()
-        guard.__enter__()
-        # Per-thread guard stack: a single shared slot would let a concurrent
-        # thread overwrite our guard, so our __exit__ would close theirs.
-        self._sync_guards().append(guard)
+        self._lock._acquire_sync()
         return self.value
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Support for synchronous context manager protocol (backward compatibility)."""
-        return self._sync_guards().pop().__exit__(exc_type, exc_val, exc_tb)
-
-    def _sync_guards(self) -> list:
-        """Return this thread's stack of active ``with state:`` guards."""
-        tls = self.__dict__.get("_tls")
-        if tls is None:
-            tls = self.__dict__.setdefault("_tls", threading.local())
-        stack = getattr(tls, "stack", None)
-        if stack is None:
-            stack = tls.stack = []
-        return stack
+        self._lock._release_sync()
+        return False
         
     async def __aenter__(self):
         """Support for asynchronous context manager protocol."""

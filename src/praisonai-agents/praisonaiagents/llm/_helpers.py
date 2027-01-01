@@ -4,12 +4,13 @@ Each had its own copy (G-30); this keeps one. Stdlib only, so importing it is fr
 """
 
 from asyncio import CancelledError
-from contextlib import contextmanager
 from contextvars import ContextVar
 import json
 import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional
+
+from ._fast_views import FastView
 
 logger = logging.getLogger(__name__)
 
@@ -30,15 +31,24 @@ class _CapturedToolTurns(list):
         self.steering = {}  # an agent's drain -> the notes its tool loop took from the queue
 
 
-@contextmanager
-def _capture_tool_turns(enabled=True, replayed=None):
+class _capture_tool_turns:
     """Collect tool turns for one completion without modifying the response."""
-    captured = _CapturedToolTurns(replayed)
-    token = _captured_tool_turns.set(captured if enabled else None)
-    try:
-        yield captured
-    finally:
-        _captured_tool_turns.reset(token)
+
+    __slots__ = ("_enabled", "_replayed", "_token")
+
+    def __init__(self, enabled=True, replayed=None):
+        self._enabled = enabled
+        self._replayed = replayed
+        self._token = None
+
+    def __enter__(self):
+        captured = _CapturedToolTurns(self._replayed)
+        self._token = _captured_tool_turns.set(captured if self._enabled else None)
+        return captured
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        _captured_tool_turns.reset(self._token)
+        return False
 
 
 def _tool_turns_for_response(captured, response):
@@ -287,8 +297,16 @@ def notify_tool_call(tool_name, tool_input, tool_result, elapsed_time=None, succ
 
 def usage_value(usage: Any, *names: str) -> int:
     """First non-None token count under any of *names*, from a dict or an object."""
+    if isinstance(usage, FastView):
+        usage = usage._raw
+    if isinstance(usage, dict):
+        for name in names:
+            value = usage.get(name)
+            if value is not None:
+                return int(value or 0)
+        return 0
     for name in names:
-        value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+        value = getattr(usage, name, None)
         if value is not None:
             return int(value or 0)
     return 0
@@ -296,9 +314,14 @@ def usage_value(usage: Any, *names: str) -> int:
 
 def usage_detail(usage: Any, detail_names: tuple, name: str) -> int:
     """*name* inside the first present ``*_tokens_details`` block, from a dict or an object."""
+    if isinstance(usage, FastView):
+        usage = usage._raw
+    is_dict = isinstance(usage, dict)
     for detail_name in detail_names:
-        details = usage.get(detail_name) if isinstance(usage, dict) else getattr(usage, detail_name, None)
+        details = usage.get(detail_name) if is_dict else getattr(usage, detail_name, None)
         if details:
+            if isinstance(details, FastView):
+                details = details._raw
             value = details.get(name) if isinstance(details, dict) else getattr(details, name, None)
             if value is not None:
                 return int(value or 0)
