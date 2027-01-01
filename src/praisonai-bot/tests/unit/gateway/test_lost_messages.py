@@ -11,6 +11,7 @@ import pytest
 from praisonaiagents.bots import BotConfig
 
 from praisonai_bot.bots import _ingress
+from praisonai_bot.bots._debounce import InboundDebouncer, join_burst
 from praisonai_bot.bots._dlq import OutboundDLQ
 from praisonai_bot.bots._ingress import InboundJournal
 from praisonai_bot.bots._session import build_session_manager
@@ -489,3 +490,158 @@ def test_legacy_parked_restart_notice_settles_without_sending_twice(home, connec
     assert bot._session._ingress_journal.lost() == []
     assert bot._outbound_dlq.size() == 1
 
+
+def test_token_bot_journal_entry_keeps_default_account_when_stamped():
+    """CodeRabbit #79: Token-authenticated bots must not replace 'default' with
+    self._account in _journal_entry(), keeping journal identity stable across restarts."""
+    bot = Bot(token="token-1")
+    bot.platform = "telegram"
+    WebSocketGateway._stamp_channel_account(bot, "telegram/prod")
+
+    entry = bot._session._journal_entry("u1", "chat-1", "default", "m-1")
+    assert entry["account"] == f"default:{bot._session._bot_key}"
+
+    # An explicit non-default account argument is still preserved.
+    explicit = bot._session._journal_entry("u1", "chat-1", "custom", "m-2")
+    assert explicit["account"] == f"custom:{bot._session._bot_key}"
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_token_bot_reuses_legacy_named_account_on_redelivery(home, completed):
+    bot = Bot(token="token-1")
+    bot.platform = "telegram"
+    WebSocketGateway._stamp_channel_account(bot, "telegram/prod")
+    session = bot._session
+    journal = session._ingress_journal
+    key = journal.receive("telegram", f"prod:{session._bot_key}", "chat-1", "m-legacy")
+    if completed:
+        journal.complete(key)
+
+    entry = session._journal_entry("u1", "chat-1", "default", "m-legacy")
+    assert journal.receive(**entry) == (None if completed else key)
+
+    explicit = session._journal_entry("u1", "chat-1", "custom", "m-legacy")
+    assert explicit["account"] == f"custom:{session._bot_key}"
+    assert journal.receive(**explicit) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_burst_settles_each_members_persisted_journal_identity():
+    bot = Bot(token="token-1")
+    bot.platform = "telegram"
+    WebSocketGateway._stamp_channel_account(bot, "telegram/prod")
+    session = bot._session
+    journal = session._ingress_journal
+    legacy_account = f"prod:{session._bot_key}"
+    current_account = f"default:{session._bot_key}"
+    assert journal.receive("telegram", legacy_account, "chat-1", "m-old") is not None
+
+    debouncer = InboundDebouncer(debounce_ms=1000)
+    debouncer._max_buffered = 2
+    first, last = await asyncio.gather(
+        join_burst(
+            debouncer, session, ("u1", "chat-1"), "old", "first",
+            user_id="u1", chat_id="chat-1", message_id="m-old",
+        ),
+        join_burst(
+            debouncer, session, ("u1", "chat-1"), "new", "second",
+            user_id="u1", chat_id="chat-1", message_id="m-new",
+        ),
+    )
+    assert first is None
+    assert last.final == "old\nnew"
+    assert last.items == ("first", "second")
+
+    final_key = journal.receive("telegram", current_account, "chat-1", "m-new")
+    assert final_key is not None
+    session._complete_journal(final_key)
+
+    assert journal.is_handled("telegram", legacy_account, "chat-1", "m-old")
+    assert not journal.is_handled("telegram", current_account, "chat-1", "m-old")
+    assert journal.is_handled("telegram", current_account, "chat-1", "m-new")
+
+
+def test_tokenless_bot_with_platform_named_account_matches_lost_messages():
+    """CodeRabbit #80: A tokenless bot whose account equals its platform name
+    normalizes effective_account to 'default' so writer and lost_messages() match."""
+    class TokenlessBot:
+        platform = "signal"
+
+        def __init__(self, metadata=None):
+            self._session = build_session_manager(
+                BotConfig(token="", metadata=metadata or {}), "signal"
+            )
+            self.sent = []
+
+        async def send_message(self, channel_id, content, reply_to=None, thread_id=None):
+            self.sent.append((channel_id, content, reply_to, thread_id))
+
+    bot = TokenlessBot(metadata={"account": "Signal"})
+    entry = bot._session._journal_entry("u1", "chat-1", "default", "m-sig")
+    assert entry["account"] == "default"
+    # Direct platform-named account arg also normalizes to "default" when bot_key is empty.
+    assert bot._session._journal_entry("u1", "chat-1", "signal", "m-sig-2")["account"] == "default"
+
+    key = bot._session._ingress_journal.receive(**entry, payload={"user_id": "u1", "thread_id": ""})
+    bot._session._ingress_journal._claim_entry(key)
+    previous = f"{_ingress.socket.gethostname()}|{os.getpid()}|earlier"
+    with sqlite3.connect(bot._session._ingress_journal.path) as db:
+        db.execute("UPDATE ingress_journal SET owner = ? WHERE message_id = ?", (previous, "m-sig"))
+
+    restarted = TokenlessBot(metadata={"account": "Signal"})
+    assert len(restarted._session.lost_messages()) == 1
+    assert start_gateway_with(restarted) == 1
+    assert restarted.sent[0][0] == "chat-1"
+
+
+def test_reclaim_during_has_parked_await_suppresses_false_lost_notice(home, monkeypatch):
+    """CodeRabbit #88: Entries reclaimed while awaiting has_parked() must not
+    trigger a false LOST_MESSAGE_NOTICE."""
+    bot = Bot()
+    reclaimed = _lost_claim(bot, "17")
+    journal = bot._session._ingress_journal
+    bot._outbound_dlq = OutboundDLQ(home / "outbound.sqlite")
+
+    def has_parked_during_which_reclaim(*args, **kwargs):
+        journal._claim_entry(reclaimed)
+        return False
+
+    monkeypatch.setattr(bot._outbound_dlq, "_has_parked", has_parked_during_which_reclaim)
+
+    assert asyncio.run(WebSocketGateway._report_lost_messages(bot)) == 0
+    assert bot.sent == []
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT status FROM ingress_journal").fetchall() == [("claimed",)]
+
+
+def test_recheck_replacement_target_for_parked_lost_notice(home, monkeypatch):
+    from praisonai_bot.bots._dlq import LOST_MESSAGE_NOTICE
+
+    bot = Bot()
+    _lost_claim(bot, "16")
+    reclaimed = _lost_claim(bot, "17")
+    journal = bot._session._ingress_journal
+    bot._outbound_dlq = OutboundDLQ(home / "outbound.sqlite")
+    asyncio.run(bot._outbound_dlq.enqueue_outbound(
+        platform="telegram",
+        channel_id="42",
+        thread_id="3",
+        reply_to="16",
+        reply_text=LOST_MESSAGE_NOTICE,
+        error="send failed",
+    ))
+    original_has_parked = bot._outbound_dlq._has_parked
+    probes = []
+
+    def has_parked(platform, chat_id, notice, thread_id, message_id):
+        probes.append(message_id)
+        if message_id == "17":
+            journal._claim_entry(reclaimed)
+        return original_has_parked(platform, chat_id, notice, thread_id, message_id)
+
+    monkeypatch.setattr(bot._outbound_dlq, "_has_parked", has_parked)
+
+    assert asyncio.run(WebSocketGateway._report_lost_messages(bot)) == 1
+    assert probes == ["17", "16"]
+    assert bot.sent == []
+    assert journal.lost() == []

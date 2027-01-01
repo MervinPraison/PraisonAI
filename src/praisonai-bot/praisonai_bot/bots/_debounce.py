@@ -233,8 +233,8 @@ async def join_burst(
 
     A burst runs under the id of its last message. If that one was answered
     before, the session's journal would reject the turn and lose the new texts
-    beside it, so such a message is dropped here (``None``). The ids of the
-    others are noted, and the journal records them when the turn completes.
+    beside it, so such a message is dropped here (``None``). Each remaining
+    member keeps its journal identity for settlement when the turn completes.
     """
     from ._ingress import InboundJournal
 
@@ -250,10 +250,10 @@ async def join_burst(
             return None
     except Exception as e:
         logger.warning("Could not look up message %s in the journal: %s", message_id, e)
-    batch = await debouncer.debounce(key, text, (item, message_id))
+    batch = await debouncer.debounce(key, text, (item, entry))
     if batch is None:
         return None
-    session._note_burst(entry, [other for _, other in batch.items if other != message_id])
+    session._note_burst(entry, [other for _, other in batch.items if other != entry])
     return DebouncedBatch(final=batch.final, items=tuple(own for own, _ in batch.items))
 
 

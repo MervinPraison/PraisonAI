@@ -39,7 +39,7 @@ def _resolve_default_app() -> Path:
         return DEFAULT_APP
     from praisonai_bot._paths import resolve_home_path
 
-    return resolve_home_path("claw", "app.py")
+    return resolve_home_path("claw", "app.py", migrate_legacy=True)
 
 
 # First line of every copy we write: the sha256 of the rest of the file, so an
