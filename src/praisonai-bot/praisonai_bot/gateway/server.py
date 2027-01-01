@@ -12841,20 +12841,24 @@ class WebSocketGateway:
             last = entries[-1]
             already_parked = False
             if callable(has_parked):
-                try:
-                    already_parked = bool(await asyncio.to_thread(
-                        has_parked, last.platform, chat_id, notice, thread_id, last.message_id,
-                    ))
-                except Exception as probe_error:  # noqa: BLE001 — fall back to sending
-                    logger.warning("Could not check for a parked notice to %s: %s", chat_id, probe_error)
-                # Entries may have been reclaimed while awaiting has_parked().
-                if callable(still_lost):
-                    entries = still_lost(entries)
-                    if not entries:
-                        continue
-                    if entries[-1].message_id != last.message_id:
-                        last = entries[-1]
+                for last in reversed(entries):
+                    try:
+                        already_parked = bool(await asyncio.to_thread(
+                            has_parked, last.platform, chat_id, notice, thread_id, last.message_id,
+                        ))
+                    except Exception as probe_error:  # noqa: BLE001 — fall back to sending
+                        logger.warning("Could not check for a parked notice to %s: %s", chat_id, probe_error)
                         already_parked = False
+                    if not callable(still_lost):
+                        break
+                    # Try the next target if a redelivery took this one during the probe.
+                    # Check it alone first to avoid scanning the whole group repeatedly.
+                    if still_lost([last]):
+                        entries = still_lost(entries)
+                        if entries and entries[-1].id == last.id:
+                            break
+                else:
+                    continue
             if not already_parked:
                 try:
                     sent = await send_message(chat_id, notice, reply_to=last.message_id, thread_id=thread_id or None)

@@ -577,3 +577,34 @@ def test_reclaim_during_has_parked_await_suppresses_false_lost_notice(home, monk
         assert db.execute("SELECT status FROM ingress_journal").fetchall() == [("claimed",)]
 
 
+def test_recheck_replacement_target_for_parked_lost_notice(home, monkeypatch):
+    from praisonai_bot.bots._dlq import LOST_MESSAGE_NOTICE
+
+    bot = Bot()
+    _lost_claim(bot, "16")
+    reclaimed = _lost_claim(bot, "17")
+    journal = bot._session._ingress_journal
+    bot._outbound_dlq = OutboundDLQ(home / "outbound.sqlite")
+    asyncio.run(bot._outbound_dlq.enqueue_outbound(
+        platform="telegram",
+        channel_id="42",
+        thread_id="3",
+        reply_to="16",
+        reply_text=LOST_MESSAGE_NOTICE,
+        error="send failed",
+    ))
+    original_has_parked = bot._outbound_dlq._has_parked
+    probes = []
+
+    def has_parked(platform, chat_id, notice, thread_id, message_id):
+        probes.append(message_id)
+        if message_id == "17":
+            journal._claim_entry(reclaimed)
+        return original_has_parked(platform, chat_id, notice, thread_id, message_id)
+
+    monkeypatch.setattr(bot._outbound_dlq, "_has_parked", has_parked)
+
+    assert asyncio.run(WebSocketGateway._report_lost_messages(bot)) == 1
+    assert probes == ["17", "16"]
+    assert bot.sent == []
+    assert journal.lost() == []
