@@ -107,7 +107,6 @@ export async function systemOne(
 }
 
 export const asystemOne = systemOne;
-export const asystem_one = systemOne;
 
 const field = <K extends 'choice' | 'noul' | 'score'>(r: SystemOneResult, n: string, k: K): SystemOneAnswer[K] =>
   r.answers[n]?.type === k ? r.answers[n][k] : undefined;

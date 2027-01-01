@@ -347,7 +347,6 @@ export class PlanningAgent {
   private config: PlanningAgentConfig;
   private agent: any = null;
   private currentPlan: Plan | null = null;
-  private _sharedBudget: any = undefined;
 
   constructor(config: PlanningAgentConfig = {}) {
     const { instructions, name, llm, tools, verbose = true, maxSteps = 10, fetch } = config;
@@ -362,7 +361,6 @@ export class PlanningAgent {
     if (!this.agent) {
       const { name, instructions, llm, tools, apiKey, baseURL, fetch, verbose } = this.config;
       this.agent = await makeAgent({ name, instructions, llm, tools, apiKey, baseURL, fetch, rules: false, verbose, stream: false });
-      if (this._sharedBudget) { this.agent._budget = this._sharedBudget; this.agent.configureModel?.(this.agent.llm); }
     }
     return this.agent;
   }
@@ -375,12 +373,10 @@ export class PlanningAgent {
     callOptions?: { temperature?: number; seed?: number },
   ): Promise<Plan> {
     const planPrompt = `Create a step-by-step plan for: ${task}\n\nReturn ONLY a numbered list of steps, one per line. Example:\n1. First step\n2. Second step\n3. Third step`;
-    const safeCall: { temperature?: number; seed?: number } = {};
-    if (callOptions?.temperature !== undefined) safeCall.temperature = callOptions.temperature;
-    if (callOptions?.seed !== undefined) safeCall.seed = callOptions.seed;
+    const { temperature, seed } = callOptions ?? {};
     const response: string = ask
       ? await ask([{ role: 'system', content: this.config.instructions! }, { role: 'user', content: planPrompt }])
-      : await (await this.getAgent()).chat(planPrompt, undefined, signal, Object.keys(safeCall).length ? safeCall : undefined);
+      : await (await this.getAgent()).chat(planPrompt, undefined, signal, temperature !== undefined || seed !== undefined ? { temperature, seed } : undefined);
     const plan = new Plan({ name: task });
     for (const line of response.split('\n')) {
       const m = line.trim().match(/^\d+[.)]\s*(.+)/);

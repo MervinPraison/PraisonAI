@@ -39,14 +39,12 @@ describe('systemOne', () => {
     expect(getChoice(result, 'team')).toBe('billing');
   });
 
-  it('exports asystemOne / asystem_one, triageDecision / triage_decision, and DecisionTriageRouter (JS-18)', async () => {
+  it('exports asystemOne, triageDecision, and DecisionTriageRouter (JS-18)', async () => {
     const root = await import('../../../src/index') as Record<string, any>;
     const mod = await import('../../../src/decisions') as Record<string, any>;
 
     expect(root.asystemOne).toBe(mod.systemOne);
-    expect(root.asystem_one).toBe(mod.systemOne);
     expect(root.triageDecision).toBe(mod.triageDecision);
-    expect(root.triage_decision).toBe(mod.triageDecision);
     expect(root.DecisionTriageRouter).toBe(mod.DecisionTriageRouter);
 
     const fetchImpl = jest.fn(async () => ({
@@ -63,8 +61,8 @@ describe('systemOne', () => {
 
     const questions = { team: choiceQuestion('Team?', { billing: 'pay', technical: 'bugs' }) };
 
-    // triageDecision / triage_decision with extraState
-    const decided = await mod.triage_decision('Refund please', {
+    // triageDecision with extraState (both 2-arg options and 3-arg plan + extraState)
+    const decided = await mod.triageDecision('Refund please', {
       questions,
       apiBase: 'http://127.0.0.1:11434',
       extraState: { tier: 'pro' },
@@ -74,6 +72,15 @@ describe('systemOne', () => {
     const [, firstInit] = (fetchImpl as jest.Mock).mock.calls[0] as [string, RequestInit];
     const firstBody = JSON.parse(String(firstInit.body));
     expect(firstBody.state).toEqual({ tier: 'pro', message: 'Refund please' });
+
+    const decided3 = await mod.triageDecision('Refund please', {
+      questions,
+      apiBase: 'http://127.0.0.1:11434',
+      fetchImpl,
+    }, { customer: 'c1' });
+    expect(getChoice(decided3, 'team')).toBe('billing');
+    const [, secondInit] = (fetchImpl as jest.Mock).mock.calls[1] as [string, RequestInit];
+    expect(JSON.parse(String(secondInit.body)).state).toEqual({ customer: 'c1', message: 'Refund please' });
 
     // DecisionTriageRouter: plan, decide(), start()
     const billingStart = jest.fn(async (p: string) => `billing:${p}`);

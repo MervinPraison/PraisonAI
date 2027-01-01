@@ -45,6 +45,48 @@ from .model_providers import DEFAULT_MODEL
 
 logger = get_logger(__name__)
 
+_DEFAULT_EXECUTE_SYNC_CALLBACK = _main.execute_sync_callback
+_JSON_PRIMITIVES = (str, int, float, bool, type(None))
+_AWAITED_FN = None
+_COPY_CTX_FN = None
+
+
+def _has_sync_callback(display_type: str) -> bool:
+    """Return True if a sync callback is registered for *display_type* (or patched)."""
+    if _main.execute_sync_callback is not _DEFAULT_EXECUTE_SYNC_CALLBACK:
+        return True
+    return display_type in _main.sync_display_callbacks
+
+
+def _is_ready_openai_schema(obj: Any, depth: int = 0) -> bool:
+    """Return True if *obj* is pure JSON-serializable data needing no array schema fixes."""
+    if depth > 32:
+        return False
+    t = type(obj)
+    if t in _JSON_PRIMITIVES:
+        return True
+    if t is dict:
+        if obj.get("type") == "array" and "items" not in obj:
+            return False
+        next_depth = depth + 1
+        for k, v in obj.items():
+            if type(k) is not str:
+                return False
+            if type(v) in _JSON_PRIMITIVES:
+                continue
+            if not _is_ready_openai_schema(v, next_depth):
+                return False
+        return True
+    if t is list:
+        next_depth = depth + 1
+        for item in obj:
+            if type(item) in _JSON_PRIMITIVES:
+                continue
+            if not _is_ready_openai_schema(item, next_depth):
+                return False
+        return True
+    return False
+
 # pydantic loads on first use: a plain text task never needs it, and it is a
 # large share of that task's first answer.
 if TYPE_CHECKING:
@@ -1022,12 +1064,19 @@ async def _arun_tool_call(execute_tool_fn: Callable, name: str, args: Any, tcid:
         if asyncio.iscoroutinefunction(execute_tool_fn):
             _res = await execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
         else:
-            # Run sync function in executor (preserve ContextVars e.g. SessionContext)
-            from ..agent.turn_lock import awaited
-            from ..trace.context_events import copy_context_to_callable
+            # Run sync function in executor (preserve ContextVars e.g. SessionContext).
+            # Keep worker-thread isolation even on dedicated sync-turn event loops so
+            # sync tools that call asyncio.run(), block on I/O, or mutate ContextVars
+            # remain safe with cancellation, timeouts, and turn_lock.
+            global _AWAITED_FN, _COPY_CTX_FN
+            if _AWAITED_FN is None:
+                from ..agent.turn_lock import awaited as _awaited
+                from ..trace.context_events import copy_context_to_callable as _copy_ctx
+                _AWAITED_FN = _awaited
+                _COPY_CTX_FN = _copy_ctx
             _res = await asyncio.get_running_loop().run_in_executor(
                 None,
-                copy_context_to_callable(awaited(
+                _COPY_CTX_FN(_AWAITED_FN(
                     lambda: execute_tool_fn(name, args, tool_call_id=tcid, **_kw)
                 )),
             )
@@ -1786,6 +1835,25 @@ class OpenAIClient:
         """
         if not tools:
             return None
+
+        # Fast path: when tools is already a list of valid, array-normalized
+        # OpenAI function dicts (the common case when Agent._format_tools_for_completion
+        # hands pre-formatted schemas to OpenAIClient), return shallow copies directly
+        # without json.dumps(sort_keys=True) + sha1 cache-key hashing.
+        if isinstance(tools, list):
+            all_ready = True
+            for tool in tools:
+                if (
+                    type(tool) is not dict
+                    or tool.get("type") != "function"
+                    or type(fn := tool.get("function")) is not dict
+                    or "name" not in fn
+                    or not _is_ready_openai_schema(tool)
+                ):
+                    all_ready = False
+                    break
+            if all_ready:
+                return [tool.copy() for tool in tools]
         
         from ..tools.schema import _has_dynamic_tool_schema
 
@@ -3640,7 +3708,8 @@ class OpenAIClient:
             # Trigger LLM callback for status/trace output (mirrors the sync
             # tool-loop at chat_completion_with_tools so async runs emit the same
             # llm_start/llm_end lifecycle events consumed by trace/status output).
-            _main.execute_sync_callback('llm_start', model=model, agent_name=agent_name)
+            if _has_sync_callback('llm_start'):
+                _main.execute_sync_callback('llm_start', model=model, agent_name=agent_name)
             # Per-iteration start so latency_ms measures THIS model request, not
             # the cumulative time since the method began (each tool-loop step is
             # a separate billed call).
@@ -3737,14 +3806,15 @@ class OpenAIClient:
                 # Pair the llm_start emitted above with an llm_end even on the
                 # failure path so traces/status telemetry never carry an
                 # unmatched lifecycle event when a provider returns nothing.
-                _main.execute_sync_callback(
-                    'llm_end',
-                    model=model,
-                    tokens_in=0,
-                    tokens_out=0,
-                    cost=None,
-                    latency_ms=(time.time() - iteration_start_time) * 1000
-                )
+                if _has_sync_callback('llm_end'):
+                    _main.execute_sync_callback(
+                        'llm_end',
+                        model=model,
+                        tokens_in=0,
+                        tokens_out=0,
+                        cost=None,
+                        latency_ms=(time.time() - iteration_start_time) * 1000
+                    )
                 return None
 
             # Record usage for THIS billed completion. Every tool-loop iteration
@@ -3757,25 +3827,26 @@ class OpenAIClient:
             # Trigger llm_end callback with cost/latency metrics — mirrors the
             # sync tool-loop so async agents also emit LLM spans and cost figures
             # for --trace/status output (otherwise async cost tracking goes dark).
-            llm_latency_ms = (time.time() - iteration_start_time) * 1000
-            usage = getattr(final_response, 'usage', None)
-            tokens_in = getattr(usage, 'prompt_tokens', 0) if usage else 0
-            tokens_out = getattr(usage, 'completion_tokens', 0) if usage else 0
-            cost = None
-            try:
-                cost = _cost.calculate_cost(final_response, model=model)
-            except Exception as e:
-                # Cost calculation is optional - log for debugging
-                logger.debug(f"Cost calculation failed: {e}")
-            _main.execute_sync_callback(
-                'llm_end',
-                model=model,
-                tokens_in=tokens_in,
-                tokens_out=tokens_out,
-                cost=cost,
-                latency_ms=llm_latency_ms,
-                usage=usage,
-            )
+            if _has_sync_callback('llm_end'):
+                llm_latency_ms = (time.time() - iteration_start_time) * 1000
+                usage = getattr(final_response, 'usage', None)
+                tokens_in = getattr(usage, 'prompt_tokens', 0) if usage else 0
+                tokens_out = getattr(usage, 'completion_tokens', 0) if usage else 0
+                cost = None
+                try:
+                    cost = _cost.calculate_cost(final_response, model=model)
+                except Exception as e:
+                    # Cost calculation is optional - log for debugging
+                    logger.debug(f"Cost calculation failed: {e}")
+                _main.execute_sync_callback(
+                    'llm_end',
+                    model=model,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost=cost,
+                    latency_ms=llm_latency_ms,
+                    usage=usage,
+                )
 
             # Check for tool calls
             if not final_response.choices or final_response.choices[0].message is None:
@@ -3785,7 +3856,7 @@ class OpenAIClient:
             # Emit llm_content for intermediate narrative display
             # (gpt-4.1+ models produce text alongside tool calls)
             response_content = getattr(final_response.choices[0].message, 'content', None)
-            if response_content and response_content.strip() and tool_calls:
+            if response_content and response_content.strip() and tool_calls and _has_sync_callback('llm_content'):
                 try:
                     _main.execute_sync_callback(
                         'llm_content',
