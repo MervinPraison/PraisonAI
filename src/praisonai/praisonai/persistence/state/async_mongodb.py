@@ -9,6 +9,7 @@ import asyncio
 import logging
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from .base import StateStore
@@ -19,6 +20,20 @@ from .base import StateStore
 from ..._async_bridge import run_sync_or_offload as run_sync
 
 logger = logging.getLogger(__name__)
+
+
+def _utcnow() -> datetime:
+    """Naive UTC now, matching the naive UTC datetimes pymongo returns."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _remaining_seconds(expires_at: Any) -> float:
+    """Seconds until ``expires_at``; also accepts legacy float timestamps."""
+    if isinstance(expires_at, datetime):
+        if expires_at.tzinfo is not None:
+            expires_at = expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+        return (expires_at - _utcnow()).total_seconds()
+    return float(expires_at) - time.time()
 
 
 class AsyncMongoDBStateStore(StateStore):
@@ -88,7 +103,7 @@ class AsyncMongoDBStateStore(StateStore):
         if doc:
             # Check TTL manually (in case index hasn't cleaned up yet)
             if "expires_at" in doc and doc["expires_at"]:
-                if time.time() > doc["expires_at"]:
+                if _remaining_seconds(doc["expires_at"]) < 0:
                     await self.async_delete(key)
                     return None
             
@@ -115,7 +130,8 @@ class AsyncMongoDBStateStore(StateStore):
         }
         
         if ttl:
-            doc["expires_at"] = time.time() + ttl
+            # The TTL index only removes documents whose field is a BSON date.
+            doc["expires_at"] = _utcnow() + timedelta(seconds=ttl)
         
         try:
             await self._collection.replace_one(
@@ -223,7 +239,7 @@ class AsyncMongoDBStateStore(StateStore):
         if not doc or not doc.get("expires_at"):
             return None
 
-        remaining = doc["expires_at"] - time.time()
+        remaining = _remaining_seconds(doc["expires_at"])
         if remaining <= 0:
             return None
         return int(remaining)
@@ -239,9 +255,11 @@ class AsyncMongoDBStateStore(StateStore):
 
         result = await self._collection.update_one(
             {"_id": key},
-            {"$set": {"expires_at": time.time() + ttl}},
+            {"$set": {"expires_at": _utcnow() + timedelta(seconds=ttl)}},
         )
-        return result.modified_count > 0
+        # BSON dates keep milliseconds, so a repeated call can leave the
+        # document unchanged; report whether the key exists instead.
+        return result.matched_count > 0
 
     def expire(self, key: str, ttl: int) -> bool:
         """Sync wrapper for expire."""
