@@ -129,11 +129,14 @@ def resolve_llm_provider(
     return factory(model_id, config)
 
 
-def _reset_provider_registry() -> None:
-    """Clear all registrations (for test isolation)."""
+def clear_llm_providers() -> None:
+    """Clear all registered LLM providers and aliases."""
     with _lock:
         _providers.clear()
         _aliases.clear()
+
+
+_reset_provider_registry = clear_llm_providers
 
 
 def _extract_response_text(response: Any) -> str:

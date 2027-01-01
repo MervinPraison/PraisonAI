@@ -261,6 +261,10 @@ def __getattr__(name):
             from .provider_registry import resolve_llm_provider
             _lazy_cache[name] = resolve_llm_provider
             return resolve_llm_provider
+        elif name == "clear_llm_providers":
+            from .provider_registry import clear_llm_providers
+            _lazy_cache[name] = clear_llm_providers
+            return clear_llm_providers
 
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -332,4 +336,5 @@ __all__ = [
     "has_llm_provider",
     "list_llm_providers",
     "resolve_llm_provider",
+    "clear_llm_providers",
 ]

@@ -414,3 +414,24 @@ def test_default_registry_gateways_do_not_hijack_core_registry():
     assert not has_llm_provider("litellm-proxy")
     assert not has_llm_provider("openai")
 
+
+def test_lazy_gateway_init_does_not_wipe_user_tier1_provider():
+    """Registering 'openrouter' in Tier 1 before first get_default_llm_registry() must survive lazy gateway init."""
+    from praisonai.llm import get_default_llm_registry
+    from praisonaiagents.llm.provider_registry import (
+        get_llm_provider,
+        register_llm_provider as core_register,
+    )
+
+    class UserOpenRouterProvider:
+        def __init__(self, model_id, config=None):
+            self.model_id = model_id
+
+        def get_response(self, prompt="", **kwargs):
+            return f"user-or:{self.model_id}:{prompt}"
+
+    core_register("openrouter", UserOpenRouterProvider, override=True)
+    # First access triggers lazy gateway auto-registration with override=True.
+    get_default_llm_registry()
+    assert get_llm_provider("openrouter") is UserOpenRouterProvider
+

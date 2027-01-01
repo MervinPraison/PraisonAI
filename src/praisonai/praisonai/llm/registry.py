@@ -195,7 +195,10 @@ class LLMProviderRegistry(PluginRegistry[ProviderType]):
     def unregister(self, name: str) -> bool:
         """Unregister a provider (and mirror default-registry removal to core)."""
         removed = super().unregister(name)
-        if self is LLMProviderRegistry.__dict__.get("_default_instance"):
+        if (
+            self is LLMProviderRegistry.__dict__.get("_default_instance")
+            and not getattr(_gateway_registration_local, "active", False)
+        ):
             from praisonaiagents.llm.provider_registry import (
                 unregister_llm_provider as _core_unregister,
             )
@@ -573,5 +576,5 @@ def _reset_default_registry() -> None:
     # Reset the run-once guard so gateways re-register on next registry access.
     global _gateways_registered
     _gateways_registered = False
-    from praisonaiagents.llm.provider_registry import _reset_provider_registry
-    _reset_provider_registry()
+    from praisonaiagents.llm.provider_registry import clear_llm_providers
+    clear_llm_providers()
