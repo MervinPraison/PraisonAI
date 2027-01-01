@@ -46,7 +46,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 
 ### `Agent.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:764`
+- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:785`
 - TypeScript: `src/praisonai-ts/src/agent/options.ts:39` (ctor `src/praisonai-ts/src/agent/simple.ts:709`)
 - Counts: 42 python params: 30 exact, 8 camelCase, 2 alias, 2 flattened, 0 missing; 7 mismatches; 7 waived; 20 TS-only of 69
 
@@ -281,7 +281,7 @@ TS-only members: `condition`?, `output`?, `contextPolicy`?, `maxContextTokens`?,
 
 ### `LLM.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:1111`
+- Python: `src/praisonai-agents/praisonaiagents/llm/llm.py:1184`
 - TypeScript: `src/praisonai-ts/src/llm/index.ts:200` (ctor `src/praisonai-ts/src/llm/index.ts:392`)
 - Counts: 26 python params: 8 exact, 16 camelCase, 1 alias, 0 flattened, 1 missing; 1 mismatches; 2 waived; 3 TS-only of 28
 
