@@ -11,7 +11,9 @@ from typing import AsyncIterator, List, Optional, Tuple
 
 from ._errors import called_process_error_message
 from ._process import communicate
-from ._sessions import ToolSessions, json_objects, reported_error, with_option
+from ._sessions import ToolSessions, is_stale_session_error, json_objects, reported_error, with_option
+
+_UNSET = object()
 
 try:
     from praisonaiagents import (
@@ -51,7 +53,7 @@ class GrokBackend:
                 in the next release too, where the default arguments no longer have it
         """
         self.config = copy.deepcopy(config if config is not None else DEFAULT_CONFIG)
-        self._sessions = ToolSessions()
+        self._sessions = ToolSessions("grok")
         self._approve_all = unsafe and os.getenv("PRAISONAI_GROK_BYPASS_PERMISSIONS") == "1"
 
     def capabilities(self):
@@ -73,11 +75,13 @@ class GrokBackend:
         system_prompt: Optional[str] = None,
         **kwargs,
     ) -> CliBackendResult:
+        resumed_id = self._sessions.to_resume(session)
         cmd = self._build_command(
             prompt,
             session=session,
             images=images,
             system_prompt=system_prompt,
+            _resume_id=resumed_id,
             **kwargs,
         )
         try:
@@ -88,9 +92,12 @@ class GrokBackend:
                 metadata={"command": cmd},
             )
         except subprocess.CalledProcessError as exc:
+            error_msg = called_process_error_message(exc)
+            if resumed_id and is_stale_session_error(error_msg, tool_id=resumed_id):
+                self._sessions.forget(session)
             return CliBackendResult(
                 content="",
-                error=f"Grok CLI failed: {called_process_error_message(exc)}",
+                error=f"Grok CLI failed: {error_msg}",
                 metadata={"command": cmd, "return_code": getattr(exc, "returncode", -1)},
             )
         except TimeoutError as exc:
@@ -114,6 +121,7 @@ class GrokBackend:
         session: Optional[CliSessionBinding] = None,
         images: Optional[List[str]] = None,
         system_prompt: Optional[str] = None,
+        _resume_id: object = _UNSET,
         **kwargs,
     ) -> List[str]:
         if not self._approve_all and self.config.args == DEFAULT_CONFIG.args:
@@ -129,9 +137,9 @@ class GrokBackend:
         if model:
             cmd.extend(["--model", str(model)])
 
-        tool_id = self._sessions.to_resume(session)
+        tool_id = self._sessions.to_resume(session) if _resume_id is _UNSET else _resume_id
         if tool_id:
-            cmd.extend(["--resume", tool_id])
+            cmd.extend(["--resume", str(tool_id)])
 
         if system_prompt:
             cmd.extend(["--system-prompt-override", system_prompt])

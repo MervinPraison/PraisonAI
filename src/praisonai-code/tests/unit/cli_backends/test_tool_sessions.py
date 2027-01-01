@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import subprocess
 import sys
 
 import pytest
@@ -12,6 +13,13 @@ from praisonai_code.cli_backends.gemini import GeminiBackend
 from praisonai_code.cli_backends.grok import GrokBackend
 from praisonaiagents import Agent
 from praisonaiagents.cli_backend.protocols import CliBackendConfig, CliSessionBinding
+
+
+@pytest.fixture(autouse=True)
+def _isolate_praisonai_home(monkeypatch, tmp_path):
+    """Keep CLI backend session persistence strictly inside each test's tmp_path."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai_home"))
+    monkeypatch.delenv("PRAISONAI_DATA_DIR", raising=False)
 
 # Stands in for the real programs: it knows only ids that it gave out itself.
 FAKE_TOOL = '''
@@ -133,3 +141,127 @@ def test_to_resume_does_not_warn_for_new_or_known_sessions(caplog):
         assert sessions.to_resume(CliSessionBinding("known-session", is_resume=True)) == "tool-123"
 
     assert caplog.records == []
+
+
+def test_tool_sessions_persists_across_restart_and_respects_data_dir(tmp_path, monkeypatch):
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    first = ToolSessions("codex")
+    first.remember(CliSessionBinding("sess-1"), ("ok", "codex-thread-1"))
+
+    # A new instance (simulating process restart) recovers the persisted ID.
+    restarted = ToolSessions("codex")
+    assert restarted.to_resume(CliSessionBinding("sess-1", is_resume=True)) == "codex-thread-1"
+
+    # Backends do not collide on the same agent session_id.
+    other_backend = ToolSessions("gemini")
+    assert other_backend.to_resume(CliSessionBinding("sess-1", is_resume=True)) is None
+
+    # PRAISONAI_DATA_DIR override is also respected independently.
+    custom_dir = tmp_path / "custom_data"
+    monkeypatch.setenv("PRAISONAI_DATA_DIR", str(custom_dir))
+    assert ToolSessions("codex").to_resume(CliSessionBinding("sess-1", is_resume=True)) is None
+    ToolSessions("codex").remember(CliSessionBinding("sess-2"), ("ok", "codex-thread-2"))
+    assert ToolSessions("codex").to_resume(CliSessionBinding("sess-2", is_resume=True)) == "codex-thread-2"
+    assert (custom_dir / "cli_backend_sessions.json").exists()
+
+
+def test_tool_sessions_forget_removes_from_memory_and_disk():
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    sessions = ToolSessions("grok")
+    sessions.remember(CliSessionBinding("s1"), ("ok", "grok-1"))
+    sessions.remember(CliSessionBinding("s2"), ("ok", "grok-2"))
+
+    sessions.forget(CliSessionBinding("s1", is_resume=True))
+
+    assert sessions.to_resume(CliSessionBinding("s1", is_resume=True)) is None
+    assert sessions.to_resume(CliSessionBinding("s2", is_resume=True)) == "grok-2"
+
+    # A brand-new instance also sees s1 removed from disk while s2 remains.
+    restarted = ToolSessions("grok")
+    assert restarted.to_resume(CliSessionBinding("s1", is_resume=True)) is None
+    assert restarted.to_resume(CliSessionBinding("s2", is_resume=True)) == "grok-2"
+
+
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_second_turn_survives_backend_restart(tool, backend_of):
+    first_backend = backend_of(tool)
+    r1 = asyncio.run(
+        first_backend.execute("one", session=CliSessionBinding("restart-sess", is_resume=False))
+    )
+    assert (r1.error, r1.content) == (None, "one")
+
+    # Simulate process restart with a brand-new backend instance.
+    restarted_backend = backend_of(tool)
+    r2 = asyncio.run(
+        restarted_backend.execute("two", session=CliSessionBinding("restart-sess", is_resume=True))
+    )
+    assert (r2.error, r2.content) == (None, "one | two")
+
+
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_dead_session_id_is_evicted_on_failed_resume(tool, backend_of):
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    backend = backend_of(tool)
+    binding = CliSessionBinding("stale-sess", is_resume=True)
+    backend._sessions.remember(binding, ("", "gone"))
+
+    # First attempt fails because "gone" does not exist in the CLI tool.
+    failed = asyncio.run(backend.execute("first", session=binding))
+    assert failed.error is not None
+    assert "no session gone" in failed.error
+
+    # The stale backend ID must be evicted from both memory and disk.
+    assert backend._sessions.to_resume(binding) is None
+    assert ToolSessions(tool).to_resume(binding) is None
+
+    # Next attempt starts a fresh backend conversation cleanly instead of looping on "gone".
+    recovered = asyncio.run(backend.execute("fresh", session=binding))
+    assert (recovered.error, recovered.content) == (None, "fresh")
+    assert ToolSessions(tool).to_resume(binding) is not None
+
+
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_transient_error_does_not_evict_session(tool, backend_of, monkeypatch):
+    backend = backend_of(tool)
+    binding = CliSessionBinding("transient-sess", is_resume=True)
+    backend._sessions.remember(binding, ("", "valid-id-1"))
+
+    async def _rate_limited(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, ["cli"], stderr="429 Too Many Requests")
+
+    monkeypatch.setattr(backend, "_execute_subprocess", _rate_limited)
+    failed = asyncio.run(backend.execute("hi", session=binding))
+    assert failed.error is not None
+    assert "429" in failed.error
+    # Valid session mapping must survive transient provider errors.
+    assert backend._sessions.to_resume(binding) == "valid-id-1"
+
+
+def test_tool_sessions_fails_safely_on_corrupt_or_unwritable_store(tmp_path, monkeypatch, caplog):
+    from praisonai_code.cli_backends._sessions import ToolSessions
+
+    home = tmp_path / "corrupt_home"
+    home.mkdir()
+    store_file = home / "cli_backend_sessions.json"
+    store_file.write_text("{not-valid-json", encoding="utf-8")
+    monkeypatch.setenv("PRAISONAI_HOME", str(home))
+
+    with caplog.at_level(logging.WARNING, logger="praisonai_code.cli_backends._sessions"):
+        assert ToolSessions("codex").to_resume(CliSessionBinding("s1", is_resume=True)) is None
+    assert any("cli_backend_sessions.json" in rec.message or "load" in rec.message.lower() for rec in caplog.records)
+
+    # Point PRAISONAI_HOME at a regular file so directory/file writes fail with OSError.
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("PRAISONAI_HOME", str(blocker))
+    caplog.clear()
+
+    sessions = ToolSessions("codex")
+    with caplog.at_level(logging.WARNING, logger="praisonai_code.cli_backends._sessions"):
+        assert sessions.remember(CliSessionBinding("s1"), ("hello", "t1")) == "hello"
+    assert any("persist" in rec.message.lower() or "write" in rec.message.lower() or "save" in rec.message.lower() for rec in caplog.records)
+    # In-memory cache still works even when disk persistence fails.
+    assert sessions.to_resume(CliSessionBinding("s1", is_resume=True)) == "t1"
