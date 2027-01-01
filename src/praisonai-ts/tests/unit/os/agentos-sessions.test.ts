@@ -283,131 +283,50 @@ describe('AgentOS sessions', () => {
     expect((await chat('x', 42)).body.session_id).toBe(42);
   });
 
+  describe('a class with #private members', () => {
+    class Greeter extends Agent {
+      #greeting = 'Hello';
+      #turns = 0;
+      async chat(prompt: any, ...rest: any[]): Promise<any> {
+        return `${this.#greeting} ${++this.#turns}: ${await (super.chat as any)(prompt, ...rest)}`;
+      }
+    }
+    const make = () => new Greeter({ name: 'greeter', instructions: 'Help.', llm: 'gpt-6-luna', apiKey: 'dummy', baseURL, stream: false, verbose: false } as any);
+
+    it('is made by a function for each conversation', async () => {
+      const chat = await serve([make]);
+      expect((await chat('alice one', 'alice')).body).toEqual({ response: 'Hello 1: re: alice one', agent_name: 'greeter', session_id: 'alice' });
+      expect((await chat('bob one', 'bob')).body.response).toBe('Hello 1: re: bob one');
+      expect((await chat('alice two', 'alice')).body.response).toBe('Hello 2: re: alice two');
+      expect(texts(calls[2])[0]).toBe('alice one');
+      expect(texts(calls[1])).toEqual(['bob one']);
+      expect((await chat('alone')).body.response).toBe('Hello 1: re: alone');
+      expect(texts(calls[3])).toEqual(['alone']);
+    });
+
+    it('says what to do when it is given as an object', async () => {
+      const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+      const reply = await (await serve([make()]))('hi', 's').finally(() => errors.mockRestore());
+      expect(reply.status).toBe(500);
+      expect(reply.body.error).toContain('#private members of the class Greeter');
+      expect(reply.body.error).toContain('agents: [() => new Greeter()]');
+    });
+  });
+
+  it('a function may make any object with chat(), one for each conversation', async () => {
+    const make = () => { let turns = 0; return { name: 'counter', chat: async () => `turn ${++turns}` }; };
+    const chat = await serve([make]);
+    await chat('x', 'alice');
+    expect((await chat('x', 'alice')).body.response).toBe('turn 2');
+    expect((await chat('x', 'bob')).body.response).toBe('turn 1');
+  });
+
+  it('refuses a function that makes no agent', () => {
+    expect(() => new AgentOS({ agents: [async () => newAgent()] })).toThrow('must return an agent');
+  });
+
   it('serves an object that only has chat() as it is', async () => {
     const chat = await serve([{ name: 'plain', chat: async (m: string) => `plain ${m}` }]);
     expect((await chat('hi', 's')).body.response).toBe('plain hi');
-  });
-
-  it('serves an Agent subclass with #private members without losing private slots (JS-15)', async () => {
-    class PrivateAgent extends Agent {
-      #secret = 'ok';
-      override async chat(prompt: any): Promise<any> {
-        return `${this.#secret}:${prompt}`;
-      }
-    }
-    const agent = new PrivateAgent({ name: 'priv', instructions: 'Help.', llm: 'gpt-4o-mini', apiKey: 'dummy', baseURL, stream: false, verbose: false });
-    const chat = await serve([agent]);
-    expect((await chat('hello', 's1')).body).toEqual({ response: 'ok:hello', agent_name: 'priv', session_id: 's1' });
-    expect((await chat('one-off')).body).toEqual({ response: 'ok:one-off', agent_name: 'priv' });
-  });
-
-  it('isolates per-session history and concurrent turns on an Agent subclass with #private members', async () => {
-    class PrivateSuperAgent extends Agent {
-      #tag = 'priv';
-      override async chat(prompt: any, ...rest: any[]): Promise<any> {
-        const reply = await super.chat(prompt, ...rest);
-        return `${this.#tag}:${reply}`;
-      }
-    }
-    answer = (call) => ({ content: `re: ${lastText(call)}`, delayMs: lastText(call) === 'a1' ? 40 : 0 });
-    const agent = new PrivateSuperAgent({ name: 'priv-super', instructions: 'Help.', llm: 'gpt-4o-mini', apiKey: 'dummy', baseURL, stream: false, verbose: false });
-    const chat = await serve([agent]);
-
-    const replies = await Promise.all([chat('a1', 'a'), chat('b1', 'b'), chat('a2', 'a')]);
-    expect(replies.map((r) => r.body.response)).toEqual(['priv:re: a1', 'priv:re: b1', 'priv:re: a2']);
-    const byLast = (text: string) => texts(calls.find((c) => lastText(c) === text)!);
-    expect(byLast('b1')).toEqual(['b1']);
-    expect(byLast('a2')).toEqual(['a1', 're: a1', 'a2']);
-    // Template history stays untouched.
-    expect(agent.getHistory()).toEqual([]);
-  });
-
-  it('uses an opt-in clone() hook on an Agent subclass when present', async () => {
-    let clones = 0;
-    class CloneableAgent extends Agent {
-      #secret: string;
-      constructor(secret: string) {
-        super({ name: 'cloneable', instructions: 'Help.', llm: 'gpt-4o-mini', apiKey: 'dummy', baseURL, stream: false, verbose: false });
-        this.#secret = secret;
-      }
-      clone(): CloneableAgent {
-        clones++;
-        return new CloneableAgent(this.#secret);
-      }
-      override async chat(prompt: any): Promise<any> {
-        return `${this.#secret}:${prompt}`;
-      }
-    }
-    const agent = new CloneableAgent('cloned');
-    const chat = await serve([agent]);
-    expect((await chat('hi', 's1')).body.response).toBe('cloned:hi');
-    expect(clones).toBe(1);
-  });
-
-  it('guards self-returning clone(), isolates accessors/lastPlan/getResult/mid-turn throws, validates setHistory, and locks custom async methods', async () => {
-    class RichPrivateAgent extends Agent {
-      #secret = 'sec';
-      clone() { return this; }
-      async askWithSecret(prompt: string): Promise<string> {
-        const reply = await this.chat(prompt);
-        return `${this.#secret}:${reply}`;
-      }
-    }
-
-    const template = new RichPrivateAgent({
-      name: 'rich', instructions: 'Help.', llm: 'gpt-4o-mini', apiKey: 'dummy', baseURL, stream: false, verbose: false, memory: true,
-    });
-    const f1 = forkAgent(template, 'sess-1');
-    const f2 = forkAgent(template, 'sess-2');
-
-    // Per-session accessors
-    expect(f1.getSessionId()).toBe('sess-1');
-    expect(f2.getSessionId()).toBe('sess-2');
-    expect(f1.getRunId()).not.toBe(f2.getRunId());
-    expect(f1.getMemory()).not.toBe(template.getMemory());
-
-    // Invalid setHistory throws immediately without deadlocking
-    expect(() => f1.setHistory('not-an-array' as any)).toThrow(/expected an array/);
-    expect(() => f1.setHistory([{ role: 'bogus', content: 'x' }] as any)).toThrow(/unknown role/);
-
-    // getHistory deep-copies tool_calls
-    const toolHistory = [
-      { role: 'user', content: 'go' },
-      { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'f', arguments: '{"a":1}' } }] },
-      { role: 'tool', tool_call_id: 'tc1', name: 'f', content: 'ok' },
-    ];
-    f1.setHistory(toolHistory);
-    const snap = f1.getHistory();
-    snap[1].tool_calls[0].function.arguments = 'MUTATED';
-    expect(f1.getHistory()[1].tool_calls[0].function.arguments).toBe('{"a":1}');
-    await f1.clearHistory(false);
-    expect(f1.getHistory()).toEqual([]);
-
-    // Custom async method stays locked & session-isolated, and persists getResult / lastPlan per session
-    const r1 = await f1.askWithSecret('alpha');
-    expect(r1).toBe('sec:re: alpha');
-    expect(f1.getResult()).toBe('re: alpha');
-    expect(f2.getResult()).toBeNull();
-    expect(template.getResult()).toBeNull();
-    f1.lastPlan = { name: 'plan-1' };
-    expect(f1.lastPlan).toEqual({ name: 'plan-1' });
-    expect(f2.lastPlan).toBeNull();
-    expect(template.lastPlan).toBeNull();
-
-    // Mid-turn throw does not deadlock or corrupt template / other sessions
-    class FlakyPrivateAgent extends Agent {
-      #secret = 'ok';
-      override async chat(prompt: any, ...rest: any[]): Promise<any> {
-        if (prompt === 'boom') throw new Error(`boom:${this.#secret}`);
-        return `${this.#secret}:${await super.chat(prompt, ...rest)}`;
-      }
-    }
-    const flaky = new FlakyPrivateAgent({ name: 'flaky', instructions: 'Help.', llm: 'gpt-4o-mini', apiKey: 'dummy', baseURL, stream: false, verbose: false });
-    const fa = forkAgent(flaky, 'a');
-    const fb = forkAgent(flaky, 'b');
-    await expect(fa.chat('boom')).rejects.toThrow('boom:ok');
-    await expect(fb.chat('still-works')).resolves.toBe('ok:re: still-works');
-    expect(fa.getHistory()).toEqual([]);
-    expect(flaky.getHistory()).toEqual([]);
   });
 });
