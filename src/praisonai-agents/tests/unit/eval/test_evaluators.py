@@ -357,6 +357,73 @@ class TestCriteriaEvaluator:
             assert score.score == 10.0
             assert score.passed is True
     
+    @staticmethod
+    def _binary_result(*replies):
+        """Run one binary evaluation per judge reply."""
+        with patch('praisonaiagents.llm.openai_client.get_openai_client') as mock_get_client:
+            mock_get_client.return_value.create_completion.side_effect = [
+                MagicMock(choices=[MagicMock(message=MagicMock(content=reply))])
+                for reply in replies
+            ]
+            return CriteriaEvaluator(
+                criteria="Be helpful",
+                func=lambda x: "test",
+                scoring_type="binary",
+                num_iterations=len(replies),
+                model="gpt-4o-mini",
+            ).run()
+
+    @pytest.mark.parametrize("style", [
+        "RESULT: {}",
+        "**RESULT:** {}",
+        "**RESULT**: {}",
+        "**RESULT: {}**",
+        "**RESULT:** **{}**",
+        "- RESULT: {}",
+        "  Result: {}",
+        "## Result: {}",
+        "RESULT: [{}]",
+        "RESULT: {}.",
+        "RESULT: `{}`",
+        "RESULT: {}ED",
+    ])
+    @pytest.mark.parametrize("word,passed,score", [("PASS", True, 10.0), ("FAIL", False, 0.0)])
+    def test_binary_verdict_is_read_however_it_is_written(self, style, word, passed, score):
+        result = self._binary_result(f"{style.format(word)}\n**REASONING:** Says why")
+        evaluation = result.evaluations[0]
+        assert (evaluation.passed, evaluation.score) == (passed, score)
+        assert evaluation.reasoning == "Says why"
+
+    @pytest.mark.parametrize("reply", [
+        "RESULT: NOT PASS",
+        "RESULT: PASS or FAIL",
+        "**RESULT:** PASS/FAIL",
+        "RESULT: unclear",
+        "RESULT:",
+        "The output would PASS",
+        "",
+    ])
+    def test_binary_reply_without_a_clear_verdict_does_not_pass(self, reply):
+        assert self._binary_result(reply).evaluations[0].passed is False
+
+    def test_binary_verdict_stands_when_the_reasoning_mentions_a_result(self):
+        result = self._binary_result(
+            "RESULT: PASS\nREASONING: Complete\nResult: the total is right"
+        )
+        assert result.evaluations[0].passed is True
+
+    def test_binary_verdict_is_read_in_lower_case(self):
+        assert self._binary_result("Result: Pass").evaluations[0].passed is True
+
+    def test_binary_last_verdict_wins(self):
+        assert self._binary_result("RESULT: PASS\nRESULT: FAIL").evaluations[0].passed is False
+
+    def test_binary_pass_rate_counts_bold_verdicts(self):
+        bold = "**RESULT:** PASS\n**REASONING:** Good"
+        result = self._binary_result("RESULT: PASS\nREASONING: Good", bold, bold, bold)
+        assert result.pass_rate == 1.0
+        assert result.passed is True
+
     def test_on_fail_callback(self):
         """Test on_fail callback is called."""
         with patch('praisonaiagents.llm.openai_client.get_openai_client') as mock_get_client:
