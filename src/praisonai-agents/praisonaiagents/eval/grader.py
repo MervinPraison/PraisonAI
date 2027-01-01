@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from ..llm.model_providers import DEFAULT_MODEL, is_direct_openai_model
+from ..llm.model_providers import DEFAULT_MODEL, is_direct_openai_model, resolve_provider
 
 logger = get_logger(__name__)
 
@@ -56,9 +56,15 @@ def _use_direct_openai_eval(model: Optional[str], base_url: Optional[str]) -> bo
     """True when eval/judge calls should go directly through ``OpenAIClient``."""
     if is_direct_openai_model(model):
         return True
-    if base_url and isinstance(model, str) and model:
-        return "/" not in model or model.startswith("openai/")
-    return False
+    if not base_url or not isinstance(model, str) or not model:
+        return False
+    if "/" in model:
+        return model.startswith("openai/")
+    provider = resolve_provider(model)
+    # A native provider can also use an explicitly configured endpoint.
+    return provider != "anthropic" and not (
+        provider == "google" and model.lower().startswith("gemini")
+    )
 
 
 def _complete_eval(

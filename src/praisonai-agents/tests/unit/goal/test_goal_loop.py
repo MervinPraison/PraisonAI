@@ -577,3 +577,25 @@ class TestGoalJudgeWithoutLiteLLMAndCircuitBreaker:
         assert result.completion_reason == "budget_paused"
         assert result.iterations == 3
 
+
+
+@pytest.mark.parametrize("model", ["claude-3-5-sonnet", "gemini-2.0-flash"])
+def test_eval_keeps_native_provider_with_explicit_endpoint(model):
+    from praisonaiagents.eval.grader import _use_direct_openai_eval
+
+    assert not _use_direct_openai_eval(model, "https://provider.invalid/v1")
+    assert _use_direct_openai_eval(f"openai/{model}", "https://provider.invalid/v1")
+    assert _use_direct_openai_eval("local-qwen", "https://provider.invalid/v1")
+
+
+def test_goal_judge_uses_current_model_after_switch(tmp_path, monkeypatch):
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    endpoint = "http://127.0.0.1:9999/v1"
+    agent = Agent(instructions="work", llm="openai/local-first", base_url=endpoint, output="silent")
+    agent.switch_model("openai/local-second")
+
+    model, _, base_url = agent._goal_judge_options()
+    assert (model, base_url) == ("openai/local-second", endpoint)

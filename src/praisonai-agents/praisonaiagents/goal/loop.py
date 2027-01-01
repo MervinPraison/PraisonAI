@@ -329,11 +329,9 @@ class GoalLoopMixin:
 
         init_params = getattr(self, "_llm_init_params", None) or {}
         llm_inst = getattr(self, "_llm_instance", None)
-        primary = (
-            init_params.get("model")
-            or (getattr(llm_inst, "model", None) if llm_inst is not None else None)
-            or getattr(self, "llm", None)
-        )
+        primary = getattr(self, "llm", None)
+        if not isinstance(primary, str) or not primary:
+            primary = getattr(llm_inst, "model", None) or init_params.get("model")
         if not isinstance(primary, str):
             primary = None
 
