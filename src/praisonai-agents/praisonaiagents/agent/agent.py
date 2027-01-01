@@ -116,9 +116,24 @@ class _AgentAnswerModel:
         return self._agent._extract_llm_response_content(response) or ""
 
 
-_ACTIVE_RUN_STEP: ContextVar[Optional[Dict[int, List[Dict[str, Any]]]]] = ContextVar(
-    "praisonai_active_run_step", default=None
-)
+from .memory_mixin import _ACTIVE_RUN_STEP, _record_active_run_step_messages
+
+
+class _RunHistoryStep:
+    """Thread-safe per-step handle stored in ``_ACTIVE_RUN_STEP``."""
+
+    __slots__ = ("_tracker", "_seen")
+
+    def __init__(self, tracker: "_RunHistoryTracker") -> None:
+        self._tracker = tracker
+        self._seen: set = set()
+
+    def record(self, key: int, messages: Any) -> None:
+        self._tracker._add(key, messages, seen_keys=self._seen)
+
+    def saw(self, key: int) -> bool:
+        with self._tracker._lock:
+            return key in self._seen
 
 
 class _RunHistoryTracker:
@@ -128,10 +143,18 @@ class _RunHistoryTracker:
         self._lock = threading.Lock()
         self._recorded: Dict[int, List[Dict[str, Any]]] = {}
 
-    def _add(self, key: int, messages: List[Dict[str, Any]]) -> None:
+    def _add(
+        self,
+        key: int,
+        messages: Any,
+        *,
+        seen_keys: Optional[set] = None,
+    ) -> None:
         if not messages:
             return
         with self._lock:
+            if seen_keys is not None:
+                seen_keys.add(key)
             bucket = self._recorded.setdefault(key, [])
             seen = {id(m) for m in bucket}
             for m in messages:
@@ -153,15 +176,13 @@ class _RunHistoryTracker:
                 known = list(agent.chat_history)
         else:
             known = []
-        step_owned: Dict[int, List[Dict[str, Any]]] = {}
-        token = _ACTIVE_RUN_STEP.set(step_owned)
+        step_handle = _RunHistoryStep(self)
+        token = _ACTIVE_RUN_STEP.set(step_handle)
         try:
             yield
         finally:
             _ACTIVE_RUN_STEP.reset(token)
-            for key, msgs in step_owned.items():
-                self._add(key, msgs)
-            if is_agent:
+            if is_agent and not step_handle.saw(id(agent)):
                 with agent._history_lock.lock():
                     history = list(agent.chat_history)
                 known_ids = {id(m) for m in known}
@@ -223,7 +244,8 @@ def _run_histories(find_agents, runs, fresh=True, *, per_step=False):
                     if key in before:
                         runs[key] = (agent, [])
                     continue
-                live_ids = {id(m) for m in agent.chat_history}
+                with agent._history_lock.lock():
+                    live_ids = {id(m) for m in agent.chat_history}
                 combined = []
                 seen = set()
                 for m in (*added, *recorded):
@@ -239,7 +261,9 @@ def _run_histories(find_agents, runs, fresh=True, *, per_step=False):
                 added, known = [], []
             else:  # given to a task during the run: what it already had stays
                 continue
-            history, known_ids = agent.chat_history, {id(message) for message in known}
+            with agent._history_lock.lock():
+                history = list(agent.chat_history)
+            known_ids = {id(message) for message in known}
             # What compaction wrote in place of older messages stands before the last
             # of them that is still there. Only what follows that one is the run's own.
             start = max((i + 1 for i, m in enumerate(history) if id(m) in known_ids), default=0)
@@ -3159,9 +3183,7 @@ Your Role: {self.role}
             owned = _active_turn_owned.get()
             if owned is not None:
                 owned.extend(messages)
-            step_owned = _ACTIVE_RUN_STEP.get()
-            if step_owned is not None:
-                step_owned.setdefault(id(self), []).extend(messages)
+            _record_active_run_step_messages(self, messages)
     
     def _replace_chat_history(
         self, new_history: List[Dict[str, Any]], *, previous_history=None, require_current_prefix=False
@@ -4052,6 +4074,16 @@ Your Role: {self.role}
             except Exception as e:
                 logger.debug(f"FileSnapshot init failed (git may not be available): {e}")
 
+        # Wire ObservabilityHooks when observe=True (G-UNUSED-2 fix)
+        if config.observe:
+            from ..escalation.observability import ObservabilityHooks
+            self._observability_hooks = ObservabilityHooks()
+        else:
+            self._observability_hooks = None
+        
+        # Wire level → approval bridge (G3 fix)
+        self._bridge_autonomy_level(config.level)
+
         # Apply default tools when autonomy is enabled post-construction
         # (e.g. AgentTeam propagation or _create_agent_from_config).
         if hasattr(self, "tools"):
@@ -4092,16 +4124,6 @@ Your Role: {self.role}
                     self.tools.extend(get_ast_grep_tools())
                 except ImportError:
                     pass  # No default tools available
-        
-        # Wire ObservabilityHooks when observe=True (G-UNUSED-2 fix)
-        if config.observe:
-            from ..escalation.observability import ObservabilityHooks
-            self._observability_hooks = ObservabilityHooks()
-        else:
-            self._observability_hooks = None
-        
-        # Wire level → approval bridge (G3 fix)
-        self._bridge_autonomy_level(config.level)
     
     # ================================================================
     # Filesystem tracking convenience methods (powered by FileSnapshot)

@@ -280,3 +280,58 @@ def test_real_scripted_direct_chat_between_team_tasks_survives_next_fresh_run(mo
     assert "RUN_ONE_SECRET" not in run2_t1_messages
     assert "reply-t1-run1" not in run2_t1_messages
     assert "reply-t2-run1" not in run2_t1_messages
+
+
+def test_delegated_agent_user_and_assistant_turns_are_removed_on_next_fresh_run(monkeypatch):
+    """When agent_a delegates to team member agent_b during a task, BOTH agent_b's
+    user prompt (via _add_to_chat_history_if_not_duplicate) and assistant reply
+    are attributed to the run and cleaned on the next fresh run, while an unrelated
+    direct agent_b.chat() outside the task survives."""
+    from praisonaiagents import AgentTeam
+    from praisonaiagents.model_harness import ScriptedModel
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    model_b = ScriptedModel([
+        "direct-b-reply",
+        "delegated-b-reply-run1",
+        "delegated-b-reply-run2",
+    ])
+    agent_a = Agent(name="lead", instructions="x", output="silent")
+    agent_b = Agent(name="specialist", instructions="x", llm=model_b, output="silent")
+
+    # Direct chat on agent_b before the team runs must survive fresh team runs.
+    agent_b.chat("DIRECT_B_KEEP_ME")
+
+    call_no = 0
+
+    def fake_lead_chat(prompt, **kwargs):
+        nonlocal call_no
+        call_no += 1
+        sub_reply = agent_b.chat(f"DELEGATED_SECRET_RUN_{call_no}")
+        agent_a._append_to_chat_history({"role": "user", "content": prompt})
+        return f"lead:{sub_reply}"
+
+    monkeypatch.setattr(agent_a, "chat", fake_lead_chat)
+
+    t1 = Task(name="t1", description="lead task", expected_output="out", agent=agent_a)
+    team = AgentTeam(agents=[agent_a, agent_b], tasks=[t1], output="silent")
+
+    team.start("run-1")
+    team.start("run-2")
+
+    # Request index 2 on model_b is run 2's delegated call: it must see the
+    # pre-existing direct chat on agent_b, and must NOT see either the user
+    # prompt or assistant reply from run 1's delegated call.
+    run2_b_messages = " | ".join(
+        m["content"] for m in model_b.requests[2].messages if m["role"] != "system"
+    )
+    assert "DIRECT_B_KEEP_ME" in run2_b_messages
+    assert "direct-b-reply" in run2_b_messages
+    assert "DELEGATED_SECRET_RUN_1" not in run2_b_messages
+    assert "delegated-b-reply-run1" not in run2_b_messages
+
+    # Also verify agent_b.chat_history itself has no orphaned run-1 user prompt.
+    b_contents = [m["content"] for m in agent_b.chat_history]
+    assert "DIRECT_B_KEEP_ME" in b_contents
+    assert "DELEGATED_SECRET_RUN_1" not in b_contents
+    assert "delegated-b-reply-run1" not in b_contents

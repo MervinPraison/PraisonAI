@@ -100,3 +100,33 @@ def test_config_made_team_agent_receives_autonomy_profile():
     created = team._create_agent_from_config({"name": "cfg_agent", "role": "helper"})
     assert created.autonomy_enabled is True
     assert len(created.tools) > 0
+
+
+def test_apply_autonomy_default_tools_is_idempotent_and_preserves_observability_hooks():
+    agent = Agent(
+        name="obs",
+        instructions="x",
+        autonomy=AutonomyConfig(observe=True, default_tools=[_custom_tool]),
+        output="silent",
+    )
+    original_hooks = agent._observability_hooks
+    assert original_hooks is not None
+
+    agent._apply_autonomy_default_tools()
+    agent._apply_autonomy_default_tools()
+
+    assert agent._observability_hooks is original_hooks
+    assert agent.tools.count(_custom_tool) == 1
+
+
+def test_init_autonomy_wires_observability_and_level_bridge_even_when_tools_not_a_list(monkeypatch):
+    agent = Agent(name="nonlist", instructions="x", output="silent")
+    agent.tools = None
+    bridged = []
+    monkeypatch.setattr(agent, "_bridge_autonomy_level", lambda level: bridged.append(level))
+
+    agent._init_autonomy(AutonomyConfig(observe=True, level="full_auto", default_tools=[_custom_tool]))
+
+    assert agent._observability_hooks is not None
+    assert bridged == ["full_auto"]
+    assert agent.tools is None
