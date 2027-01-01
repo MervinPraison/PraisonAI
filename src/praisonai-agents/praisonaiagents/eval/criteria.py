@@ -5,6 +5,7 @@ Evaluates agent outputs against custom criteria using LLM-as-judge.
 """
 
 import os
+import re
 from praisonaiagents._logging import get_logger
 from typing import Callable, Literal, Optional, Union, TYPE_CHECKING
 
@@ -18,6 +19,14 @@ if TYPE_CHECKING:
     from ..agents.agents import AgentManager
 
 logger = get_logger(__name__)
+
+# Labels as models write them: bold (**RESULT:**), bulleted, in any case. Same
+# tolerance as the SCORE matcher in grader.py.
+_BINARY_FIELD_RE = re.compile(
+    r"^[\s>*_#`-]*(result|reasoning)\s*\**\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+_VERDICTS = {"PASS": True, "PASSED": True, "FAIL": False, "FAILED": False}
 
 class CriteriaEvaluator(BaseEvaluator):
     """
@@ -144,14 +153,20 @@ REASONING: [brief explanation]"""
             passed = False
             reasoning = "Unable to parse response"
             
-            lines = response_text.strip().split('\n')
-            for line in lines:
-                if line.startswith('RESULT:'):
-                    result_str = line.replace('RESULT:', '').strip().upper()
-                    passed = result_str == 'PASS'
+            verdict = None
+            for line in response_text.splitlines():
+                field = _BINARY_FIELD_RE.match(line)
+                if not field:
+                    continue
+                value = field.group(2)
+                if field.group(1).lower() == 'result':
+                    # Only a clear PASS or FAIL is a verdict. Anything else does
+                    # not pass, and does not overrule a verdict already read.
+                    verdict = _VERDICTS.get(value.strip(' \t*_`[]().').upper(), verdict)
+                    passed = bool(verdict)
                     score = 10.0 if passed else 0.0
-                elif line.startswith('REASONING:'):
-                    reasoning = line.replace('REASONING:', '').strip()
+                else:
+                    reasoning = value.strip(' \t*_`')
         else:
             # DRY: Use common parsing function from grader module
             score, reasoning = parse_score_reasoning(response_text)
