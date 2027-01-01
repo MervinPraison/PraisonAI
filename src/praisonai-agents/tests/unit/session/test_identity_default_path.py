@@ -103,3 +103,17 @@ def test_existing_destination_is_not_replaced(isolated_home, tmp_path):
     )
 
     assert FileIdentityResolver().resolve("telegram", "12345") == "bob"
+
+
+def test_unknown_os_home_does_not_break_praisonai_home(isolated_home, monkeypatch):
+    from pathlib import Path
+
+    from praisonaiagents.session.identity import FileIdentityResolver
+
+    def no_home(cls=None):
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", classmethod(no_home))
+    FileIdentityResolver().link("telegram", "12345", "alice")
+
+    assert (isolated_home / "identity.json").is_file()

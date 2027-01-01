@@ -131,7 +131,8 @@ def _default_identity_path() -> Path:
     env_path = os.environ.get("PRAISONAI_IDENTITY_PATH", "").strip()
     if env_path:
         return Path(env_path).expanduser()
-    legacy = Path.home() / ".praisonai" / "identity.json"
+    # expanduser, not Path.home(): it never raises when no home is known.
+    legacy = Path(os.path.expanduser("~/.praisonai/identity.json"))
     home = os.environ.get("PRAISONAI_HOME", "").strip()
     if not home:
         return legacy
