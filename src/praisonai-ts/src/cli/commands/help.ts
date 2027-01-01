@@ -3,8 +3,8 @@
  */
 
 import { COMMANDS, GLOBAL_FLAGS, CLI_SPEC_VERSION, EXIT_CODES, getCommandSpec } from '../spec/cli-spec';
-import { outputJson, formatError, formatSuccess } from '../output/json';
-import { ERROR_CODES } from '../output/errors';
+import { outputJson, formatSuccess } from '../output/json';
+import { ERROR_CODES, exitWithError } from '../output/errors';
 import * as pretty from '../output/pretty';
 
 export interface HelpOptions {
@@ -83,13 +83,11 @@ async function showCommandHelp(command: string, outputFormat: string): Promise<v
   const spec = getCommandSpec(command);
 
   if (!spec) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.INVALID_ARGS, `Unknown command: ${command}`));
-    } else {
-      await pretty.error(`Unknown command: ${command}`);
-      await pretty.info('Run "praisonai-ts help" to see available commands');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitWithError(outputFormat, `Unknown command: ${command}`, {
+      code: ERROR_CODES.INVALID_ARGS,
+      exitCode: EXIT_CODES.INVALID_ARGUMENTS,
+      hint: 'Run "praisonai-ts help" to see available commands',
+    });
   }
 
   const args = spec.args || [];

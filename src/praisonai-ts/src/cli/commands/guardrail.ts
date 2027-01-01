@@ -4,10 +4,10 @@
 
 import { createLLMGuardrail } from '../../guardrails/llm-guardrail';
 import { resolveConfig } from '../config/resolve';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 
 export interface GuardrailOptions {
@@ -42,12 +42,7 @@ export async function execute(args: string[], options: GuardrailOptions): Promis
 async function checkContent(args: string[], options: GuardrailOptions, config: any, outputFormat: string): Promise<void> {
   const content = args.join(' ');
   if (!content) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide content to check'));
-    } else {
-      await pretty.error('Please provide content to check');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide content to check');
   }
 
   const startTime = Date.now();

@@ -3,6 +3,8 @@
  * Matches mastra's MastraVector pattern
  */
 
+import { cosineSimilaritySafe, euclideanDistance as baseEuclideanDistance } from '../../embeddings';
+
 export interface VectorDocument {
   id: string;
   vector: number[];
@@ -270,25 +272,14 @@ export class MemoryVectorStore extends BaseVectorStore {
 
     switch (metric) {
       case 'cosine':
-        return this.cosineSimilarity(a, b);
+        return cosineSimilaritySafe(a, b);
       case 'euclidean':
-        return 1 / (1 + this.euclideanDistance(a, b));
+        return 1 / (1 + baseEuclideanDistance(a, b));
       case 'dotProduct':
         return this.dotProduct(a, b);
       default:
-        return this.cosineSimilarity(a, b);
+        return cosineSimilaritySafe(a, b);
     }
-  }
-
-  private cosineSimilarity(a: number[], b: number[]): number {
-    const dot = this.dotProduct(a, b);
-    const normA = Math.sqrt(a.reduce((sum, x) => sum + x * x, 0));
-    const normB = Math.sqrt(b.reduce((sum, x) => sum + x * x, 0));
-    return dot === 0 ? 0 : dot / (normA * normB);
-  }
-
-  private euclideanDistance(a: number[], b: number[]): number {
-    return Math.sqrt(a.reduce((sum, x, i) => sum + Math.pow(x - b[i], 2), 0));
   }
 
   private dotProduct(a: number[], b: number[]): number {

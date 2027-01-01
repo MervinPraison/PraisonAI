@@ -5,9 +5,9 @@
  */
 
 import type { OAuthClientProvider as SDKOAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
-import { connectTimeout, createTransport, defaultConnectTimeout, type OAuthClientProvider } from '../mcp/connect';
+import { openMCPClient, type OAuthClientProvider } from '../mcp/connect';
 import type { MCPOAuthOptions } from '../mcp/oauth';
-import { connectWithin, createToolDiscoveryClient, markMcpTool, moreTimeOnProgress } from '../utils/mcp-pagination';
+import { markMcpTool, moreTimeOnProgress } from '../utils/mcp-pagination';
 
 export interface MCPConfig {
   /** Transport configuration */
@@ -157,19 +157,12 @@ export async function createMCP(config: MCPConfig): Promise<MCPClient> {
  * thrown rather than being turned into an empty tool set.
  */
 async function createNativeMCPClient(config: MCPConfig): Promise<MCPClient> {
-  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-  const transport = await createTransport(config.transport);
-
-  const client = createToolDiscoveryClient(Client, {
-    name: config.name ?? 'praisonai-ts-mcp',
-    version: config.version ?? '1.0.0',
-  });
-
-  if (config.onUncaughtError) client.onerror = config.onUncaughtError;
-
   // No try/catch: a failure to connect is a real failure and must surface.
-  const command = config.transport.type === 'stdio' ? config.transport.command : undefined;
-  await connectWithin(client, transport, connectTimeout(transport, defaultConnectTimeout(command)));
+  const { client } = await openMCPClient(config.transport, {
+    name: config.name,
+    version: config.version,
+    onUncaughtError: config.onUncaughtError,
+  });
 
   const wrapTool = (tool: any): MCPTool => markMcpTool({
     name: tool.name,

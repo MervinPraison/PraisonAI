@@ -2,9 +2,7 @@
  * The MCP servers saved with `mcp add`, and their tools.
  */
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { MCPTool } from '../../tools/mcpSse';
-import { buildChildEnv } from '../../utils/child-env';
 import { setHidden, withoutKeys } from '../../utils/hidden';
 import { cliPath, readJson, updateJson } from './local-store';
 
@@ -83,37 +81,25 @@ export function mcpServers(names: string): SavedMcpServer[] {
 /** Connect to the server, starting it when it is a program. */
 export async function connectMcp(server: SavedMcpServer, transportName = 'auto'): Promise<{ client: Client; close(): Promise<void> }> {
   if (!['auto', 'stdio', 'sse', 'http-streaming'].includes(transportName)) throw new Error(`Unknown transport: ${transportName}. Use auto, stdio, sse or http-streaming.`);
-  const [{ Client }, { createToolDiscoveryClient }] = await Promise.all([
-    import('@modelcontextprotocol/sdk/client/index.js'),
-    import('../../utils/mcp-pagination'),
-  ]);
-  const client = createToolDiscoveryClient(Client, { name: 'praisonai-ts', version: '1.0.0' });
+  const { openMCPClient } = await import('../../mcp/connect');
+  const target = !isRemote(server)
+    ? { type: 'stdio' as const, command: server.command, args: server.args ?? [] }
+    : {
+      type: (transportName === 'sse' || (transportName !== 'http-streaming' && new URL(server.command).pathname.endsWith('/sse')) ? 'sse' : 'http') as 'sse' | 'http',
+      url: server.command,
+      headers: server.headers,
+      oauth: false as const,
+    };
   try {
-    await client.connect(await transportTo(server, transportName));
+    const { client } = await openMCPClient(target, { name: 'praisonai-ts', version: '1.0.0' });
+    return { client, close: () => client.close() };
   } catch (error) {
-    await client.close().catch(() => undefined);
     throw connectionError(server, error);
   }
-  return { client, close: () => client.close() };
 }
 
 const connectionError = ({ name, headers = {} }: SavedMcpServer, error: unknown) =>
   new Error(`MCP server ${name}: ${withoutKeys((error as Error).message, headers)}`);
-
-async function transportTo({ command, args = [], headers = {} }: SavedMcpServer, name: string): Promise<Transport> {
-  if (!isRemote({ command })) {
-    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
-    // API keys of this shell stay here, except the names in PRAISONAI_SHELL_ENV_ALLOWLIST.
-    return new StdioClientTransport({ command, args, env: buildChildEnv(), stderr: 'inherit' });
-  }
-  const url = new URL(command);
-  if (name === 'sse' || (name !== 'http-streaming' && url.pathname.endsWith('/sse'))) {
-    const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
-    return new SSEClientTransport(url, { requestInit: { headers } });
-  }
-  const { HTTPStreamingTransport } = await import('../../tools/mcpHttpStreaming');
-  return new HTTPStreamingTransport(url, headers);
-}
 
 /** Connect to the server and load its tools. */
 export async function openMcpTools(server: SavedMcpServer, transportName?: string): Promise<{ tools: MCPTool[]; close(): Promise<void> }> {

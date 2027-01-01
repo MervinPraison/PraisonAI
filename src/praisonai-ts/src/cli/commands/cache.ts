@@ -6,10 +6,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { getDataDir } from '../../utils/data-dir';
 import { cacheFileName, plainCacheKey } from '../../cache/file-key';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 
 export interface CacheOptions {
@@ -85,12 +84,7 @@ async function setCache(args: string[], options: CacheOptions, outputFormat: str
   const value = args.slice(1).join(' ');
 
   if (!key || !value) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Usage: cache set <key> <value>'));
-    } else {
-      await pretty.error('Usage: cache set <key> <value>');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Usage: cache set <key> <value>');
   }
 
   ensureCacheDir();
@@ -117,12 +111,7 @@ async function getCache(args: string[], outputFormat: string): Promise<void> {
   const key = args[0];
 
   if (!key) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Usage: cache get <key>'));
-    } else {
-      await pretty.error('Usage: cache get <key>');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Usage: cache get <key>');
   }
 
   const cachePath = getCachePath(key);
@@ -161,12 +150,7 @@ async function deleteCache(args: string[], outputFormat: string): Promise<void> 
   const key = args[0];
 
   if (!key) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Usage: cache delete <key>'));
-    } else {
-      await pretty.error('Usage: cache delete <key>');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Usage: cache delete <key>');
   }
 
   const cachePath = getCachePath(key);

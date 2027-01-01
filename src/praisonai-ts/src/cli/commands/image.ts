@@ -5,10 +5,9 @@
 import { createImageAgent } from '../../agent/image';
 import { readImageBytes, saveFile } from '../../agent/features/media-input';
 import { resolveConfig } from '../config/resolve';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 
 export interface ImageOptions {
@@ -49,12 +48,7 @@ export async function execute(args: string[], options: ImageOptions): Promise<vo
 async function generateImage(args: string[], options: ImageOptions, config: any, outputFormat: string): Promise<void> {
   const prompt = args.join(' ');
   if (!prompt) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a prompt for image generation'));
-    } else {
-      await pretty.error('Please provide a prompt for image generation');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a prompt for image generation');
   }
 
   const startTime = Date.now();
@@ -105,12 +99,7 @@ async function analyzeImage(args: string[], options: ImageOptions, config: any, 
   const prompt = args.slice(1).join(' ') || 'Describe this image';
 
   if (!imageUrl) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide an image URL'));
-    } else {
-      await pretty.error('Please provide an image URL');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide an image URL');
   }
 
   const startTime = Date.now();

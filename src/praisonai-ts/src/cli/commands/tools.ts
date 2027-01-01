@@ -14,12 +14,12 @@ import { getRegistry } from '../../tools/decorator';
 import { getToolsRegistry } from '../../tools/registry/registry';
 import { getAllBuiltinMetadata } from '../../tools/builtins';
 import { missingEnv as missingEnvOf, type ToolMetadata, type ToolParameterSchema } from '../../tools/registry/types';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { nodeRequire } from '../../utils/node-require';
 import { isMissingPackage } from '../../utils/optional-import';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, exitMissingArg } from '../output/errors';
+import { ERROR_CODES, exitMissingArg, exitWithError } from '../output/errors';
 import { addTool, builtinTools, isPath, loadTools, registryId, savedTools, serviceOf, toolNotFound } from '../runtime/tools';
 
 export interface ToolsOptions {
@@ -62,13 +62,11 @@ export async function execute(args: string[], options: ToolsOptions): Promise<vo
       await toolTest(args.slice(1), options, outputFormat);
       break;
     default:
-      if (outputFormat === 'json') {
-        outputJson(formatError(ERROR_CODES.INVALID_ARGS, `Unknown subcommand: ${subcommand}`));
-      } else {
-        await pretty.error(`Unknown subcommand: ${subcommand}`);
-        await pretty.plain('Available subcommands: list, info, doctor, example, add, test');
-      }
-      process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+      return exitWithError(outputFormat, `Unknown subcommand: ${subcommand}`, {
+        code: ERROR_CODES.INVALID_ARGS,
+        exitCode: EXIT_CODES.INVALID_ARGUMENTS,
+        hint: 'Available subcommands: list, info, doctor, example, add, test',
+      });
   }
 }
 
@@ -157,13 +155,10 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
   const registeredTool = decoratorRegistry.get(toolId) ?? saved;
 
   if (!metadata && !registeredTool) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.TOOL_NOT_FOUND, `Tool not found: ${toolId}`));
-    } else {
-      await pretty.error(`Tool not found: ${toolId}`);
-      await pretty.dim('Use "praisonai-ts tools list" to see available tools');
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    return exitWithError(outputFormat, `Tool not found: ${toolId}`, {
+      code: ERROR_CODES.TOOL_NOT_FOUND,
+      hint: 'Use "praisonai-ts tools list" to see available tools',
+    });
   }
 
   if (outputFormat === 'json') {
@@ -392,13 +387,10 @@ console.log(await agent.start('What is Apple stock price trend?'));
   const example = examples[toolId];
   
   if (!example) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.TOOL_NOT_FOUND, `No example for tool: ${toolId}`));
-    } else {
-      await pretty.error(`No example available for: ${toolId}`);
-      await pretty.dim(`Available examples: ${Object.keys(examples).join(', ')}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    return exitWithError(outputFormat, `No example for tool: ${toolId}`, {
+      code: ERROR_CODES.TOOL_NOT_FOUND,
+      hint: `Available examples: ${Object.keys(examples).join(', ')}`,
+    });
   }
 
   if (outputFormat === 'json') {
@@ -413,14 +405,10 @@ async function toolAdd(args: string[], options: ToolsOptions, outputFormat: stri
   const packageOrPath = args[0];
   
   if (!packageOrPath) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a package name or path'));
-    } else {
-      await pretty.error('Please provide a package name or path');
-      await pretty.dim('Usage: praisonai-ts tools add <package-name>');
-      await pretty.dim('       praisonai-ts tools add ./path/to/tool.js');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a package name or path', [
+      'Usage: praisonai-ts tools add <package-name>',
+      '       praisonai-ts tools add ./path/to/tool.js',
+    ]);
   }
 
   try {
@@ -441,12 +429,7 @@ async function toolAdd(args: string[], options: ToolsOptions, outputFormat: stri
       await pretty.dim(`Use it with: praisonai-ts run --tools ${tool.name} "<task>"`);
     }
   } catch (error) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.RUNTIME_ERROR, `Failed to register tool: ${error}`));
-    } else {
-      await pretty.error(`Failed to register tool: ${error}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await exitWithError(outputFormat, `Failed to register tool: ${error}`, { code: ERROR_CODES.RUNTIME_ERROR });
   }
 }
 
@@ -489,13 +472,7 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
   const metadata = registry.getMetadata(toolId);
 
   if (!metadata) {
-    const problem = await toolNotFound(toolId);
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.TOOL_NOT_FOUND, problem));
-    } else {
-      await pretty.error(problem);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    return exitWithError(outputFormat, await toolNotFound(toolId), { code: ERROR_CODES.TOOL_NOT_FOUND });
   }
 
   // Check dependencies
@@ -527,12 +504,7 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
 
   if (options.live) {
     if (missingEnv.length > 0) {
-      if (outputFormat === 'json') {
-        outputJson(formatError(ERROR_CODES.MISSING_ARG, `Missing required env vars: ${missingEnv.join(', ')}`));
-      } else {
-        await pretty.error(`Cannot run live test. Missing env vars: ${missingEnv.join(', ')}`);
-      }
-      process.exit(EXIT_CODES.RUNTIME_ERROR);
+      return exitWithError(outputFormat, `Missing required env vars: ${missingEnv.join(', ')}`, { code: ERROR_CODES.MISSING_ARG });
     }
 
     try {
@@ -554,12 +526,7 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
         await pretty.plain(`Result: ${JSON.stringify(result, null, 2)}`);
       }
     } catch (error) {
-      if (outputFormat === 'json') {
-        outputJson(formatError(ERROR_CODES.RUNTIME_ERROR, `Test failed: ${error}`));
-      } else {
-        await pretty.error(`Test failed: ${error}`);
-      }
-      process.exit(EXIT_CODES.RUNTIME_ERROR);
+      await exitWithError(outputFormat, `Test failed: ${error}`, { code: ERROR_CODES.RUNTIME_ERROR });
     }
   } else {
     if (outputFormat === 'json') {

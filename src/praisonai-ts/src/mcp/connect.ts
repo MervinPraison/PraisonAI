@@ -3,12 +3,14 @@
  * and `createMCP()` all use it, so each of them reaches the same servers with
  * the same options. The official SDK does the protocol and is loaded here.
  */
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { OAuthClientProvider as SDKOAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import type { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { HTTPStreamingTransport } from '../tools/mcpHttpStreaming';
 import { buildChildEnv } from '../utils/child-env';
 import { setHidden } from '../utils/hidden';
+import { connectWithin, createToolDiscoveryClient } from '../utils/mcp-pagination';
 import { MissingPackageError, optionalImport } from '../utils/optional-import';
 import type { MCPOAuthOptions } from './oauth';
 import { shareRefresh } from './share-refresh';
@@ -140,6 +142,40 @@ async function loadWs(): Promise<any> {
       throw error;
     }
   }
+}
+
+export interface OpenMCPClientOptions {
+  name?: string;
+  version?: string;
+  timeout?: number;
+  signal?: AbortSignal;
+  onUncaughtError?: (error: unknown) => void;
+}
+
+/**
+ * Open a connected MCP SDK Client for `target` with paginated tool discovery
+ * and transport-aware connect timeout.
+ */
+export async function openMCPClient(
+  target: MCPTarget,
+  options: OpenMCPClientOptions = {},
+): Promise<{ client: Client; transport: Transport }> {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const transport = await createTransport(target);
+  const client = createToolDiscoveryClient(Client, {
+    name: options.name ?? 'praisonai-ts-mcp',
+    version: options.version ?? '1.0.0',
+  });
+  if (options.onUncaughtError) client.onerror = options.onUncaughtError;
+  const command = target.type === 'stdio' ? target.command : undefined;
+  const timeout = connectTimeout(transport, options.timeout ?? defaultConnectTimeout(command));
+  try {
+    await connectWithin(client, transport, timeout, options.signal);
+  } catch (error) {
+    await client.close().catch(() => {});
+    throw error;
+  }
+  return { client, transport };
 }
 
 /** Build a transport of the MCP SDK. */

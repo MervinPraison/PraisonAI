@@ -4,10 +4,10 @@
 
 import { createPlan, TodoItem } from '../../planning';
 import { cliPath, readJson, updateJson } from '../runtime/local-store';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 
 export interface PlanningOptions {
@@ -52,12 +52,7 @@ export async function execute(args: string[], options: PlanningOptions): Promise
 async function createNewPlan(args: string[], outputFormat: string): Promise<void> {
   const name = args.join(' ');
   if (!name) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a name for the plan'));
-    } else {
-      await pretty.error('Please provide a name for the plan');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a name for the plan');
   }
 
   const plan = createPlan({
@@ -99,12 +94,7 @@ async function manageTodo(args: string[], outputFormat: string): Promise<void> {
     case 'add':
       const content = todoArgs.join(' ');
       if (!content) {
-        if (outputFormat === 'json') {
-          outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide todo content'));
-        } else {
-          await pretty.error('Please provide todo content');
-        }
-        process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+        return exitMissingArg(outputFormat, 'Please provide todo content');
       }
       const newItem = new TodoItem({ content });
       await updateJson(file(), nothing(), ({ todos }) => {

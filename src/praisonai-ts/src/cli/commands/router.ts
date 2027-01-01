@@ -2,10 +2,9 @@
  * Router command - Route requests to appropriate agents
  */
 
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 
 export interface RouterOptions {
@@ -39,12 +38,7 @@ export async function execute(args: string[], options: RouterOptions): Promise<v
 async function analyzeInput(args: string[], outputFormat: string): Promise<void> {
   const input = args.join(' ');
   if (!input) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide input to analyze'));
-    } else {
-      await pretty.error('Please provide input to analyze');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide input to analyze');
   }
 
   const startTime = Date.now();

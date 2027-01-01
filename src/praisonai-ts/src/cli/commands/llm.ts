@@ -8,9 +8,10 @@
  * - run: Run a prompt with a specific model
  */
 
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { ERROR_CODES } from '../output/errors';
+import { EXIT_CODES } from '../spec/cli-spec';
+import { ERROR_CODES, exitMissingArg, exitWithError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
 import { nameAModel, OWN_SERVER, OWN_SERVER_ADDRESS, serverAddress, whyNoChat } from '../runtime/provider-check';
@@ -31,17 +32,6 @@ export interface LLMOptions {
   schema?: string;
   tool?: string;
 }
-
-// Exit codes specific to LLM commands
-const LLM_EXIT_CODES = {
-  SUCCESS: 0,
-  GENERAL_ERROR: 1,
-  INVALID_ARGS: 2,
-  AUTH_ERROR: 3,
-  PROVIDER_NOT_FOUND: 4,
-  NETWORK_ERROR: 5,
-  TIMEOUT: 6,
-} as const;
 
 /** Common models per provider (not exhaustive) */
 const COMMON_MODELS: Record<string, string[]> = {
@@ -91,13 +81,11 @@ export async function execute(args: string[], options: LLMOptions): Promise<void
       await helpCommand(outputFormat);
       break;
     default:
-      if (outputFormat === 'json') {
-        outputJson(formatError(ERROR_CODES.INVALID_ARGS, `Unknown subcommand: ${subcommand}`));
-      } else {
-        await pretty.error(`Unknown subcommand: ${subcommand}`);
-        await pretty.info('Available subcommands: providers, test, validate, run, models, config, trace, tools, json');
-      }
-      process.exit(LLM_EXIT_CODES.INVALID_ARGS);
+      return exitWithError(outputFormat, `Unknown subcommand: ${subcommand}`, {
+        code: ERROR_CODES.INVALID_ARGS,
+        exitCode: EXIT_CODES.INVALID_ARGUMENTS,
+        hint: 'Available subcommands: providers, test, validate, run, models, config, trace, tools, json',
+      });
   }
 }
 
@@ -176,14 +164,10 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
   const providerId = args[0] || options.provider;
 
   if (!providerId) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Provider ID required'));
-    } else {
-      await pretty.error('Provider ID required. Usage: llm test <provider>');
-      await pretty.dim('  Example: praisonai-ts llm test openai');
-    }
-    process.exit(LLM_EXIT_CODES.INVALID_ARGS);
-    return;
+    return exitMissingArg(outputFormat, 'Provider ID required', [
+      'Usage: llm test <provider>',
+      '  Example: praisonai-ts llm test openai',
+    ]);
   }
 
   try {
@@ -197,34 +181,24 @@ async function testCommand(args: string[], options: LLMOptions, outputFormat: st
 
     // Check if provider is supported
     if (!isProviderSupported(providerId)) {
-      if (outputFormat === 'json') {
-        outputJson(formatError('PROVIDER_NOT_FOUND', `Provider '${providerId}' is not supported`));
-      } else {
-        await pretty.error(`Provider '${providerId}' is not supported`);
-      }
-      process.exit(LLM_EXIT_CODES.PROVIDER_NOT_FOUND);
-      return;
+      return exitWithError(outputFormat, `Provider '${providerId}' is not supported`, {
+        code: 'PROVIDER_NOT_FOUND',
+        exitCode: EXIT_CODES.INVALID_ARGUMENTS,
+      });
     }
 
-    const refuse = async (code: string, message: string): Promise<never> => {
-      if (outputFormat === 'json') outputJson(formatError(code, message));
-      else await pretty.error(message);
-      return process.exit(LLM_EXIT_CODES.INVALID_ARGS);
-    };
+    const refuse = (code: string, message: string): Promise<never> =>
+      exitWithError(outputFormat, message, { code, exitCode: EXIT_CODES.INVALID_ARGUMENTS });
     const provider = resolveProviderAlias(providerId.toLowerCase());
     const noChat = whyNoChat(provider);
     if (noChat) return refuse(ERROR_CODES.INVALID_ARGS, noChat);
 
     // Check API key
     if (!validateProviderApiKey(providerId)) {
-      const msg = getMissingApiKeyMessage(providerId);
-      if (outputFormat === 'json') {
-        outputJson(formatError('AUTH_ERROR', msg));
-      } else {
-        await pretty.error(msg);
-      }
-      process.exit(LLM_EXIT_CODES.AUTH_ERROR);
-      return;
+      return exitWithError(outputFormat, getMissingApiKeyMessage(providerId), {
+        code: 'AUTH_ERROR',
+        exitCode: EXIT_CODES.AUTH_ERROR,
+      });
     }
 
     // Determine test model based on provider
@@ -292,13 +266,7 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
   const providerId = args[0] || options.provider;
 
   if (!providerId) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Provider ID required'));
-    } else {
-      await pretty.error('Provider ID required. Usage: llm validate --provider <id>');
-    }
-    process.exit(LLM_EXIT_CODES.INVALID_ARGS);
-    return;
+    return exitMissingArg(outputFormat, 'Provider ID required', 'Usage: llm validate --provider <id>');
   }
 
   try {
@@ -385,7 +353,7 @@ async function validateCommand(args: string[], options: LLMOptions, outputFormat
         await pretty.warn('Some checks failed. Fix the issues above.');
       }
     }
-    if (!allPassed) process.exitCode = LLM_EXIT_CODES.GENERAL_ERROR;
+    if (!allPassed) process.exitCode = EXIT_CODES.RUNTIME_ERROR;
   } catch (error) {
     await handleError(error, outputFormat, `Failed to validate provider '${providerId}'`);
   }
@@ -398,14 +366,10 @@ async function runCommand(args: string[], options: LLMOptions, outputFormat: str
   const prompt = args.join(' ');
 
   if (!prompt) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Prompt required'));
-    } else {
-      await pretty.error('Prompt required. Usage: llm run "<prompt>" --model <provider/model>');
-      await pretty.dim('  Example: praisonai-ts llm run "Hello!" --model openai/gpt-6-luna');
-    }
-    process.exit(LLM_EXIT_CODES.INVALID_ARGS);
-    return;
+    return exitMissingArg(outputFormat, 'Prompt required', [
+      'Usage: llm run "<prompt>" --model <provider/model>',
+      '  Example: praisonai-ts llm run "Hello!" --model openai/gpt-6-luna',
+    ]);
   }
 
   const modelString = resolveConfig(options).model;
@@ -825,7 +789,7 @@ async function helpCommand(outputFormat: string): Promise<void> {
 async function handleError(error: unknown, outputFormat: string, context: string): Promise<never> {
   const { AISDKError } = await import('../../llm/providers/ai-sdk');
 
-  let exitCode: number = LLM_EXIT_CODES.GENERAL_ERROR;
+  let exitCode: number = EXIT_CODES.RUNTIME_ERROR;
   let errorCode = 'UNKNOWN_ERROR';
   let message = context;
 
@@ -835,31 +799,23 @@ async function handleError(error: unknown, outputFormat: string, context: string
 
     switch (error.code) {
       case 'AUTHENTICATION':
-        exitCode = 3; // AUTH_ERROR
+        exitCode = EXIT_CODES.AUTH_ERROR;
         break;
       case 'PROVIDER_NOT_FOUND':
       case 'MODEL_NOT_FOUND':
-        exitCode = 4; // PROVIDER_NOT_FOUND
+        exitCode = EXIT_CODES.CONFIG_ERROR;
         break;
       case 'NETWORK':
-        exitCode = 5; // NETWORK_ERROR
-        break;
       case 'TIMEOUT':
-        exitCode = 6; // TIMEOUT
+        exitCode = EXIT_CODES.NETWORK_ERROR;
         break;
       case 'INVALID_REQUEST':
-        exitCode = 2; // INVALID_ARGS
+        exitCode = EXIT_CODES.INVALID_ARGUMENTS;
         break;
     }
   } else if (error instanceof Error) {
     message = `${context}: ${error.message}`;
   }
 
-  if (outputFormat === 'json') {
-    outputJson(formatError(errorCode, message));
-  } else {
-    await pretty.error(message);
-  }
-
-  process.exit(exitCode);
+  return exitWithError(outputFormat, message, { code: errorCode, exitCode });
 }

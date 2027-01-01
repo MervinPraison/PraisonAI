@@ -4,10 +4,9 @@
 
 import { createDeepResearchAgent } from '../../agent/research';
 import { resolveConfig } from '../config/resolve';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, handleCommandError } from '../output/errors';
 
 export interface ResearchOptions {
   model?: string;
@@ -24,13 +23,7 @@ export async function execute(args: string[], options: ResearchOptions): Promise
   const config = resolveConfig(options);
 
   if (!query) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a research query'));
-    } else {
-      await pretty.error('Please provide a research query');
-      await pretty.dim('Usage: praisonai-ts research "What are the latest AI trends?"');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a research query', 'Usage: praisonai-ts research "What are the latest AI trends?"');
   }
 
   const startTime = Date.now();

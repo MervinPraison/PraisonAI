@@ -9,8 +9,9 @@
  * - Embedding throughput
  */
 
-import { outputJson, formatError } from '../output/json';
+import { outputJson } from '../output/json';
 import * as pretty from '../output/pretty';
+import { EXIT_CODES } from '../spec/cli-spec';
 import { ERROR_CODES, exitWithError } from '../output/errors';
 import { FALLBACK_DEFAULT_MODEL } from '../../llm/default-model';
 import type { LLMProvider } from '../../llm/providers/types';
@@ -47,12 +48,6 @@ interface BenchmarkReport {
   }[];
 }
 
-const EXIT_CODES = {
-  SUCCESS: 0,
-  GENERAL_ERROR: 1,
-  INVALID_ARGS: 2,
-} as const;
-
 function formatBenchmarkSuccess(data: any, meta?: any): { success: true; data: any; meta?: any } {
   return {
     success: true as const,
@@ -85,7 +80,7 @@ export async function execute(args: string[], options: BenchmarkOptions): Promis
   const { backend } = options;
   if (backend !== undefined && !['ai-sdk', 'native', 'both'].includes(backend)) {
     await exitWithError(outputFormat, `Unknown backend: ${backend}. Use ai-sdk, native or both.`, {
-      code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGS,
+      code: ERROR_CODES.INVALID_ARGS, exitCode: EXIT_CODES.INVALID_ARGUMENTS,
     });
   }
   if (backend !== undefined && ['import', 'memory'].includes(subcommand)) {
@@ -112,13 +107,11 @@ export async function execute(args: string[], options: BenchmarkOptions): Promis
       await embeddingBenchmark(args.slice(1), options, outputFormat);
       break;
     default:
-      if (outputFormat === 'json') {
-        outputJson(formatError(ERROR_CODES.INVALID_ARGS, `Unknown subcommand: ${subcommand}`));
-      } else {
-        await pretty.error(`Unknown subcommand: ${subcommand}`);
-        await pretty.info('Available subcommands: run, import, memory, latency, streaming, embedding');
-      }
-      process.exit(EXIT_CODES.INVALID_ARGS);
+      return exitWithError(outputFormat, `Unknown subcommand: ${subcommand}`, {
+        code: ERROR_CODES.INVALID_ARGS,
+        exitCode: EXIT_CODES.INVALID_ARGUMENTS,
+        hint: 'Available subcommands: run, import, memory, latency, streaming, embedding',
+      });
   }
 }
 

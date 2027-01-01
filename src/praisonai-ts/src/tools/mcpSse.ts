@@ -94,12 +94,25 @@ export class MCPTool extends BaseTool<any, any> {
 
 export class MCP implements Iterable<MCPTool> {
   tools: MCPTool[] = [];
-  private client: Client | null = null;
+  protected client!: Client | null;
 
-  constructor(private url: string, private debug = false) {
+  constructor(protected url: string, protected debug = false) {
+    setHidden(this, { client: null });
     if (debug) {
-      console.log(`MCP client initialized for URL: ${url}`);
+      console.log(`${this.clientLabel} client initialized for URL: ${url}`);
     }
+  }
+
+  protected get transportKind(): 'sse' | 'http' {
+    return 'sse';
+  }
+
+  protected get clientLabel(): string {
+    return 'MCP';
+  }
+
+  protected getConnectionOptions(): Record<string, unknown> {
+    return {};
   }
 
   private readonly setConnected = createMcpLifecycle(signal => this.openClient(signal), () => this.closeClient());
@@ -111,24 +124,28 @@ export class MCP implements Iterable<MCPTool> {
   private async openClient(signal: AbortSignal): Promise<void> {
     try {
       const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-      const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
       this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
-      const transport = new SSEClientTransport(new URL(this.url));
-      const { tools } = await discoverMcpTools(this.client, transport, signal);
+      const { connectTimeout, createTransport } = await import('../mcp/connect');
+      const transport = await createTransport({
+        type: this.transportKind,
+        url: this.url,
+        ...this.getConnectionOptions(),
+      });
+      const { tools } = await discoverMcpTools(this.client, transport, signal, connectTimeout(transport));
       this.tools = tools.map((t: any) => new MCPTool({
         name: t.name,
         description: t.description,
         inputSchema: t.inputSchema,
         annotations: t.annotations
       }, this.client as Client));
-      
-      if (this.debug) console.log(`Initialized MCP with ${this.tools.length} tools`);
+
+      if (this.debug) console.log(`Initialized ${this.clientLabel} with ${this.tools.length} tools`);
     } catch (error) {
       if (this.client) {
         await this.client.close().catch(() => {});
         this.client = null;
       }
-      throw connectFailed('Failed to initialize MCP client', error);
+      throw connectFailed(`Failed to initialize ${this.clientLabel} client`, error);
     }
   }
 
@@ -153,7 +170,7 @@ export class MCP implements Iterable<MCPTool> {
         await client.close();
       } catch (error) {
         if (this.debug) {
-          console.warn('Error closing MCP client:', error);
+          console.warn(`Error closing ${this.clientLabel} client:`, error);
         }
       }
     }

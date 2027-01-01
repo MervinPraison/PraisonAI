@@ -3,10 +3,9 @@
  */
 
 import * as fs from 'fs';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 import { chatAudioBytes, chatAudioRequest, defaultSpeechModel, speechModelName, usesChatAudio } from '../../ai/chat-audio';
 
@@ -55,12 +54,7 @@ async function speakText(args: string[], options: VoiceOptions, outputFormat: st
   const text = args.join(' ');
 
   if (!text) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Usage: voice speak <text>'));
-    } else {
-      await pretty.error('Usage: voice speak <text>');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Usage: voice speak <text>');
   }
 
   const voice = options.voice || 'alloy';
@@ -106,21 +100,11 @@ async function transcribeAudio(args: string[], options: VoiceOptions, outputForm
   const audioFile = args[0];
 
   if (!audioFile) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Usage: voice transcribe <audio-file>'));
-    } else {
-      await pretty.error('Usage: voice transcribe <audio-file>');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Usage: voice transcribe <audio-file>');
   }
 
   if (!fs.existsSync(audioFile)) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, `File not found: ${audioFile}`));
-    } else {
-      await pretty.error(`File not found: ${audioFile}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    return exitWithError(outputFormat, `File not found: ${audioFile}`);
   }
 
   if (outputFormat !== 'json') {
