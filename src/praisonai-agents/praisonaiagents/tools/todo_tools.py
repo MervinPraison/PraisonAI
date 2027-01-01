@@ -34,7 +34,8 @@ class TodoTools:
         if self._workspace:
             self._todo_file = str(self._workspace.root / "todos.json")
         else:
-            self._todo_file = os.path.expanduser("~/.praisonai/todos.json")
+            from ..paths import get_data_dir
+            self._todo_file = str(get_data_dir() / "todos.json")
         
         # Ensure directory exists
         os.makedirs(os.path.dirname(self._todo_file), exist_ok=True)
