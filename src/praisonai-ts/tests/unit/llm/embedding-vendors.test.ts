@@ -1,6 +1,7 @@
 /** Mistral and Voyage embeddings: their own address, key and field names. */
 import '../../helpers/http-model-server';
-import { embed, embedMany } from '../../../src/llm/embeddings';
+import { embed, embedMany, type EmbeddingOptions } from '../../../src/llm/embeddings';
+import * as importAi from '../../../src/llm/providers/ai-sdk/import-ai';
 import { embed as rootEmbed, setEmbeddingConfig } from '../../../src/embeddings';
 import { Agent, aiEmbed, aiEmbedMany, EmbeddingAgent } from '../../../src';
 import { Knowledge } from '../../../src/knowledge/knowledge';
@@ -203,5 +204,60 @@ describe('the vendor of a name', () => {
     const agent = new Agent({ instructions: 'x', llm: 'gpt-4o-mini', verbose: false, knowledge: { sources: ['Refunds take 5 days.'], embedder } });
     expect((await agent.retrieve('refunds')).citations).toHaveLength(1);
     expect(new Set(asked().map(String))).toEqual(new Set(['http://127.0.0.1:11434/v1/embeddings,Bearer ollama,nomic-embed-text,']));
+  });
+});
+
+describe('backend selection and fallback in embed() and embedMany()', () => {
+  const callers: Array<[string, (options: EmbeddingOptions) => Promise<{ backend?: string }>]> = [
+    ['embed', (options) => embed('a', options)],
+    ['embedMany', (options) => embedMany(['a', 'b'], options)],
+  ];
+
+  describe.each(callers)('%s', (_name, run) => {
+    it('falls back to the built-in client when the AI SDK fails', async () => {
+      process.env.OPENAI_BASE_URL = 'http://gateway/v1';
+      process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'google-key';
+      const boom = jest.fn().mockRejectedValue(new Error('ai-sdk unavailable'));
+      jest.spyOn(importAi, 'importAISDK').mockResolvedValue({ embed: boom, embedMany: boom } as any);
+
+      const result = await run({ model: 'google/gemini-embedding-2' });
+      expect(result.backend).toBe('native');
+      expect(sent.map(({ url }) => url)).toEqual(['http://gateway/v1/embeddings']);
+    });
+
+    it('throws the AI SDK error when backend is forced to ai-sdk', async () => {
+      const boom = jest.fn().mockRejectedValue(new Error('forced ai-sdk failed'));
+      jest.spyOn(importAi, 'importAISDK').mockResolvedValue({ embed: boom, embedMany: boom } as any);
+
+      await expect(run({ model: 'text-embedding-3-small', backend: 'ai-sdk' })).rejects.toThrow('forced ai-sdk failed');
+      expect(sent).toEqual([]);
+    });
+
+    it('does not fall back to the built-in client when the caller aborts', async () => {
+      process.env.OPENAI_BASE_URL = 'http://gateway/v1';
+      process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'google-key';
+      const controller = new AbortController();
+      const abort = jest.fn().mockImplementation(async () => {
+        controller.abort();
+        throw new Error('caller aborted');
+      });
+      jest.spyOn(importAi, 'importAISDK').mockResolvedValue({ embed: abort, embedMany: abort } as any);
+
+      await expect(run({ model: 'google/gemini-embedding-2', abortSignal: controller.signal })).rejects.toThrow('caller aborted');
+      expect(sent).toEqual([]);
+    });
+
+    it('does not swallow the AI SDK error when the built-in client refuses the model', async () => {
+      const boom = jest.fn().mockRejectedValue(new Error('google sdk error'));
+      jest.spyOn(importAi, 'importAISDK').mockResolvedValue({ embed: boom, embedMany: boom } as any);
+
+      await expect(run({ model: 'google/gemini-embedding-2', apiKey: 'google-key' })).rejects.toThrow('google sdk error');
+      expect(sent).toEqual([]);
+    });
+  });
+
+  it('embedMany([]) answers an empty list even with an unknown model', async () => {
+    expect(await embedMany([], { model: 'nonsense/x' })).toEqual({ embeddings: [] });
+    expect(sent).toEqual([]);
   });
 });

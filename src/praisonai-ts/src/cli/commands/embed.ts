@@ -7,10 +7,10 @@
  * - query: Find similar texts using embeddings
  */
 
-import { outputJson } from '../output/json';
+import { outputJson, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitMissingArg, exitWithError } from '../output/errors';
 import type { EmbeddingBatchResult } from '../../llm/embeddings';
 
 // Simple success formatter for embed command
@@ -20,6 +20,16 @@ function formatEmbedSuccess(data: any, meta?: any): { success: true; data: any; 
     data,
     meta,
   };
+}
+
+async function failEmbedCommand(outputFormat: string, label: string, error: any): Promise<never> {
+  if (outputFormat === 'json') outputJson(formatError(ERROR_CODES.UNKNOWN, error.message));
+  else await pretty.error(`${label}: ${error.message}`);
+  process.exit(EXIT_CODES.RUNTIME_ERROR);
+}
+
+async function printEmbedMeta(lines: Array<string | false | undefined>): Promise<void> {
+  for (const line of lines) if (line) await pretty.info(line);
 }
 import * as fs from 'fs';
 import * as path from 'path';
@@ -61,7 +71,7 @@ export async function execute(args: string[], options: EmbedOptions): Promise<vo
         return exitWithError(outputFormat, `Unknown subcommand: ${subcommand}`, {
           code: ERROR_CODES.INVALID_ARGS,
           exitCode: EXIT_CODES.INVALID_ARGUMENTS,
-          hint: 'Available subcommands: text, file, query, models',
+          hint: () => pretty.info('Available subcommands: text, file, query, models'),
         });
       }
   }
@@ -74,7 +84,8 @@ async function textCommand(args: string[], options: EmbedOptions, outputFormat: 
   const texts = args.filter(a => !a.startsWith('-'));
   
   if (texts.length === 0) {
-    return exitMissingArg(outputFormat, 'Please provide text to embed', 'Usage: praisonai-ts embed text "Hello world"');
+    return exitMissingArg(outputFormat, 'Please provide text to embed',
+      () => pretty.info('Usage: praisonai-ts embed text "Hello world"'));
   }
 
   try {
@@ -121,16 +132,12 @@ async function textCommand(args: string[], options: EmbedOptions, outputFormat: 
       }));
     } else {
       await pretty.success(`Embedded ${texts.length} text(s)`);
-      await pretty.info(`Model: ${model}`);
-      await pretty.info(`Backend: ${backend === 'ai-sdk' ? 'AI SDK' : 'Native'}`);
-      await pretty.info(`Dimensions: ${result.embeddings[0]?.length || 0}`);
-      await pretty.info(`Duration: ${duration}ms`);
-      if (result.usage?.tokens) {
-        await pretty.info(`Tokens: ${result.usage.tokens}`);
-      }
-      if (options.save) {
-        await pretty.info(`Saved to: ${options.save}`);
-      }
+      await printEmbedMeta([
+        `Model: ${model}`, `Backend: ${backend === 'ai-sdk' ? 'AI SDK' : 'Native'}`,
+        `Dimensions: ${result.embeddings[0]?.length || 0}`, `Duration: ${duration}ms`,
+        result.usage?.tokens ? `Tokens: ${result.usage.tokens}` : false,
+        options.save && `Saved to: ${options.save}`,
+      ]);
       if (options.verbose) {
         console.log('\nEmbeddings (first 5 values each):');
         result.embeddings.forEach((emb, i) => {
@@ -139,7 +146,7 @@ async function textCommand(args: string[], options: EmbedOptions, outputFormat: 
       }
     }
   } catch (error: any) {
-    await handleCommandError(outputFormat, error);
+    return failEmbedCommand(outputFormat, 'Embedding failed', error);
   }
 }
 
@@ -150,7 +157,8 @@ async function fileCommand(args: string[], options: EmbedOptions, outputFormat: 
   const filePath = args[0];
   
   if (!filePath) {
-    return exitMissingArg(outputFormat, 'Please provide a file path', 'Usage: praisonai-ts embed file ./document.txt');
+    return exitMissingArg(outputFormat, 'Please provide a file path',
+      () => pretty.info('Usage: praisonai-ts embed file ./document.txt'));
   }
 
   try {
@@ -199,17 +207,14 @@ async function fileCommand(args: string[], options: EmbedOptions, outputFormat: 
       }));
     } else {
       await pretty.success(`Embedded file: ${filePath}`);
-      await pretty.info(`Model: ${model}`);
-      await pretty.info(`Backend: ${backend === 'ai-sdk' ? 'AI SDK' : 'Native'}`);
-      await pretty.info(`Dimensions: ${result.embedding.length}`);
-      await pretty.info(`Content length: ${content.length} chars`);
-      await pretty.info(`Duration: ${duration}ms`);
-      if (options.save) {
-        await pretty.info(`Saved to: ${options.save}`);
-      }
+      await printEmbedMeta([
+        `Model: ${model}`, `Backend: ${backend === 'ai-sdk' ? 'AI SDK' : 'Native'}`,
+        `Dimensions: ${result.embedding.length}`, `Content length: ${content.length} chars`,
+        `Duration: ${duration}ms`, options.save && `Saved to: ${options.save}`,
+      ]);
     }
   } catch (error: any) {
-    await handleCommandError(outputFormat, error);
+    return failEmbedCommand(outputFormat, 'Embedding failed', error);
   }
 }
 
@@ -221,7 +226,8 @@ async function queryCommand(args: string[], options: EmbedOptions, outputFormat:
   const dataFile = options.file;
   
   if (!query) {
-    return exitMissingArg(outputFormat, 'Please provide a query', 'Usage: praisonai-ts embed query "search text" --file embeddings.json');
+    return exitMissingArg(outputFormat, 'Please provide a query',
+      () => pretty.info('Usage: praisonai-ts embed query "search text" --file embeddings.json'));
   }
   
   if (!dataFile) {
@@ -273,7 +279,7 @@ async function queryCommand(args: string[], options: EmbedOptions, outputFormat:
       });
     }
   } catch (error: any) {
-    await handleCommandError(outputFormat, error);
+    return failEmbedCommand(outputFormat, 'Query failed', error);
   }
 }
 

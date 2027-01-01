@@ -14,7 +14,7 @@ import { getRegistry } from '../../tools/decorator';
 import { getToolsRegistry } from '../../tools/registry/registry';
 import { getAllBuiltinMetadata } from '../../tools/builtins';
 import { missingEnv as missingEnvOf, type ToolMetadata, type ToolParameterSchema } from '../../tools/registry/types';
-import { outputJson, formatSuccess } from '../output/json';
+import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { nodeRequire } from '../../utils/node-require';
 import { isMissingPackage } from '../../utils/optional-import';
@@ -65,7 +65,7 @@ export async function execute(args: string[], options: ToolsOptions): Promise<vo
       return exitWithError(outputFormat, `Unknown subcommand: ${subcommand}`, {
         code: ERROR_CODES.INVALID_ARGS,
         exitCode: EXIT_CODES.INVALID_ARGUMENTS,
-        hint: 'Available subcommands: list, info, doctor, example, add, test',
+        hint: () => pretty.plain('Available subcommands: list, info, doctor, example, add, test'),
       });
   }
 }
@@ -157,7 +157,7 @@ async function toolInfo(args: string[], options: ToolsOptions, outputFormat: str
   if (!metadata && !registeredTool) {
     return exitWithError(outputFormat, `Tool not found: ${toolId}`, {
       code: ERROR_CODES.TOOL_NOT_FOUND,
-      hint: 'Use "praisonai-ts tools list" to see available tools',
+      hint: () => pretty.dim('Use "praisonai-ts tools list" to see available tools'),
     });
   }
 
@@ -387,10 +387,13 @@ console.log(await agent.start('What is Apple stock price trend?'));
   const example = examples[toolId];
   
   if (!example) {
-    return exitWithError(outputFormat, `No example for tool: ${toolId}`, {
-      code: ERROR_CODES.TOOL_NOT_FOUND,
-      hint: `Available examples: ${Object.keys(examples).join(', ')}`,
-    });
+    if (outputFormat === 'json') {
+      outputJson(formatError(ERROR_CODES.TOOL_NOT_FOUND, `No example for tool: ${toolId}`));
+    } else {
+      await pretty.error(`No example available for: ${toolId}`);
+      await pretty.dim(`Available examples: ${Object.keys(examples).join(', ')}`);
+    }
+    process.exit(EXIT_CODES.RUNTIME_ERROR);
   }
 
   if (outputFormat === 'json') {
@@ -405,10 +408,10 @@ async function toolAdd(args: string[], options: ToolsOptions, outputFormat: stri
   const packageOrPath = args[0];
   
   if (!packageOrPath) {
-    return exitMissingArg(outputFormat, 'Please provide a package name or path', [
-      'Usage: praisonai-ts tools add <package-name>',
-      '       praisonai-ts tools add ./path/to/tool.js',
-    ]);
+    return exitMissingArg(outputFormat, 'Please provide a package name or path', async () => {
+      await pretty.dim('Usage: praisonai-ts tools add <package-name>');
+      await pretty.dim('       praisonai-ts tools add ./path/to/tool.js');
+    });
   }
 
   try {
@@ -429,7 +432,7 @@ async function toolAdd(args: string[], options: ToolsOptions, outputFormat: stri
       await pretty.dim(`Use it with: praisonai-ts run --tools ${tool.name} "<task>"`);
     }
   } catch (error) {
-    await exitWithError(outputFormat, `Failed to register tool: ${error}`, { code: ERROR_CODES.RUNTIME_ERROR });
+    return exitWithError(outputFormat, `Failed to register tool: ${error}`, { code: ERROR_CODES.RUNTIME_ERROR });
   }
 }
 
@@ -504,7 +507,12 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
 
   if (options.live) {
     if (missingEnv.length > 0) {
-      return exitWithError(outputFormat, `Missing required env vars: ${missingEnv.join(', ')}`, { code: ERROR_CODES.MISSING_ARG });
+      if (outputFormat === 'json') {
+        outputJson(formatError(ERROR_CODES.MISSING_ARG, `Missing required env vars: ${missingEnv.join(', ')}`));
+      } else {
+        await pretty.error(`Cannot run live test. Missing env vars: ${missingEnv.join(', ')}`);
+      }
+      process.exit(EXIT_CODES.RUNTIME_ERROR);
     }
 
     try {
@@ -526,7 +534,7 @@ async function toolTest(args: string[], options: ToolsOptions, outputFormat: str
         await pretty.plain(`Result: ${JSON.stringify(result, null, 2)}`);
       }
     } catch (error) {
-      await exitWithError(outputFormat, `Test failed: ${error}`, { code: ERROR_CODES.RUNTIME_ERROR });
+      return exitWithError(outputFormat, `Test failed: ${error}`, { code: ERROR_CODES.RUNTIME_ERROR });
     }
   } else {
     if (outputFormat === 'json') {

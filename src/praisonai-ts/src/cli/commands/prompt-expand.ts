@@ -22,7 +22,8 @@ export async function execute(args: string[], options: PromptExpandOptions): Pro
   const config = resolveConfig(options);
 
   if (!prompt) {
-    return exitMissingArg(outputFormat, 'Please provide a prompt to expand', 'Usage: praisonai-ts prompt-expand "your prompt"');
+    return exitMissingArg(outputFormat, 'Please provide a prompt to expand',
+      () => pretty.dim('Usage: praisonai-ts prompt-expand "your prompt"'));
   }
 
   const startTime = Date.now();
