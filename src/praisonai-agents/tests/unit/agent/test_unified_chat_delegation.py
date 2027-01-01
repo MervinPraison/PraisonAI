@@ -368,3 +368,26 @@ def test_runtime_unified_chat_keeps_positional_prompt_on_a_subclass(registered_t
         with pytest.warns(DeprecationWarning):
             assert agent.unified_chat("hello") == "runtime reply"
     assert delegated.await_args.args[1] == "hello"
+
+
+@pytest.mark.parametrize("method_name", ["unified_chat", "unified_achat"])
+def test_runtime_unified_chat_binds_arguments_with_a_renamed_receiver(
+    method_name, registered_turn_runtime
+):
+    class CustomAgent(Agent):
+        def chat(agent, prompt, temperature=None, **kwargs):
+            raise AssertionError("the configured runtime owns this turn")
+
+    agent = CustomAgent(instructions="t", llm="gpt-4o-mini", runtime=True, output="silent")
+    agent._provider_runtime_configs = {
+        "openai": AgentRuntimeConfig(runtime=registered_turn_runtime),
+    }
+    with patch.object(agent, "_chat_via_runtime", return_value="runtime reply") as delegated:
+        with pytest.warns(DeprecationWarning):
+            result = getattr(agent, method_name)("hello", 0.25)
+            if asyncio.iscoroutine(result):
+                result = asyncio.run(result)
+
+    assert result == "runtime reply"
+    assert delegated.await_args.args[1] == "hello"
+    assert delegated.await_args.kwargs == {"temperature": 0.25}

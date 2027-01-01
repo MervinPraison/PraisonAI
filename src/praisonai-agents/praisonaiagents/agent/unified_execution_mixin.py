@@ -71,10 +71,9 @@ class UnifiedExecutionMixin:
         ``Agent.execute_tool()`` instead.
     """
 
-    @classmethod
-    def _chat_positional_param_names(cls) -> Tuple[str, ...]:
-        """Return positional parameter names of ``chat()`` excluding ``self``."""
-        chat_fn = getattr(cls, "chat", None)
+    def _chat_positional_param_names(self) -> Tuple[str, ...]:
+        """Return positional parameter names of the bound ``chat()`` method."""
+        chat_fn = getattr(self, "chat", None)
         if callable(chat_fn):
             params = [
                 p.name
@@ -84,8 +83,6 @@ class UnifiedExecutionMixin:
                     inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 )
             ]
-            if params and params[0] == "self":
-                params = params[1:]
             if params:
                 return tuple(params)
         return _CHAT_POSITIONAL_PARAMS

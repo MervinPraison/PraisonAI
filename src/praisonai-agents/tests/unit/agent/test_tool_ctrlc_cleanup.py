@@ -1,6 +1,7 @@
 """Tests for KeyboardInterrupt (Ctrl+C) cleanup during timed tool execution."""
 
 import threading
+from concurrent.futures import Future
 
 import pytest
 
@@ -134,12 +135,21 @@ def test_retire_tool_executor_does_not_leak_orphan_count_when_idle(tmp_path, mon
         return "ok"
 
     agent = _make_agent(tmp_path, monkeypatch, [quick_tool])
-    future, executor, _ = agent._submit_to_tool_pool(quick_tool)
+    accounting_done = threading.Event()
+    add_done_callback = Future.add_done_callback
+
+    def signal_after_accounting(future, callback):
+        def counted(completed):
+            callback(completed)
+            accounting_done.set()
+
+        add_done_callback(future, counted)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Future, "add_done_callback", signal_after_accounting)
+        future, executor, _ = agent._submit_to_tool_pool(quick_tool)
     assert future.result(timeout=5) == "ok"
-    # Wait for done callback to decrement _inflight to 0.
-    done_seen = threading.Event()
-    future.add_done_callback(lambda _f: done_seen.set())
-    assert done_seen.wait(5)
+    assert accounting_done.wait(5)
     assert getattr(executor, "_inflight", 0) == 0
 
     agent._retire_tool_executor(executor)

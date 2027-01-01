@@ -938,7 +938,8 @@ class YAMLWorkflowParser:
                 target = f"Agent '{agent_name}'" if agent_name else "Workflow agent"
                 logger.warning(
                     "%s references MCP server '%s', which was dropped by the MCP trust check; "
-                    "add its exact command line to mcp.trusted_servers in your user config to enable it.",
+                    "see the preceding warning for the reason. If the only issue is an unlisted "
+                    "command, add its exact command line to mcp.trusted_servers in your user config.",
                     target,
                     tool_name,
                 )

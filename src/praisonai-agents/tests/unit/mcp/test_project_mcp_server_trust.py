@@ -218,10 +218,11 @@ def test_configs_without_servers_on_both_sides_are_returned_as_they_are(user, pr
     assert separate_mcp_servers(user, project, "file") == (user, project)
 
 
-def test_workflow_yaml_warns_when_agent_references_dropped_mcp_server(home, caplog):
+def test_workflow_yaml_warns_when_agent_references_dropped_mcp_server(home, caplog, monkeypatch):
     import logging
     from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
 
+    monkeypatch.delenv("PRAISONAI_MCP_TRUST", raising=False)
     yaml_text = """
 name: Untrusted MCP Demo
 mcp_servers:
