@@ -374,3 +374,118 @@ def test_tokenless_bots_scoped_by_config_metadata_are_isolated():
 
     assert b.lost_messages() == {}
     assert len(a.lost_messages()) == 1
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_report_lost_messages_scans_journal_once_across_many_chats(monkeypatch, connected):
+    bot = Bot(connected=connected)
+    session = bot._session
+    journal = session._ingress_journal
+    previous = f"{_ingress.socket.gethostname()}|{os.getpid()}|earlier"
+    for idx in range(5):
+        key = journal.receive(
+            "telegram",
+            f"default:{session._bot_key}",
+            f"chat-{idx}",
+            f"msg-{idx}",
+            {"thread_id": "", "user_id": f"u-{idx}"},
+        )
+        journal._claim_entry(key)
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE ingress_journal SET owner = ?", (previous,))
+
+    lost_calls = 0
+    original_lost = journal.lost
+
+    def counted_lost():
+        nonlocal lost_calls
+        lost_calls += 1
+        return original_lost()
+
+    monkeypatch.setattr(journal, "lost", counted_lost)
+
+    told = asyncio.run(WebSocketGateway._report_lost_messages(bot))
+    assert told == (5 if connected else 0)
+    assert lost_calls == 1
+
+
+def test_mid_sweep_reclaim_in_later_chat_is_still_skipped_without_rescan(monkeypatch):
+    bot = Bot()
+    session = bot._session
+    journal = session._ingress_journal
+    previous = f"{_ingress.socket.gethostname()}|{os.getpid()}|earlier"
+    key1 = journal.receive(
+        "telegram", f"default:{session._bot_key}", "chat-1", "m1", {"thread_id": "", "user_id": "u1"}
+    )
+    key2 = journal.receive(
+        "telegram", f"default:{session._bot_key}", "chat-2", "m2", {"thread_id": "", "user_id": "u2"}
+    )
+    journal._claim_entry(key1)
+    journal._claim_entry(key2)
+    with sqlite3.connect(journal.path) as db:
+        db.execute("UPDATE ingress_journal SET owner = ?", (previous,))
+
+    lost_calls = 0
+    original_lost = journal.lost
+
+    def counted_lost():
+        nonlocal lost_calls
+        lost_calls += 1
+        return original_lost()
+
+    monkeypatch.setattr(journal, "lost", counted_lost)
+
+    original_send = bot.send_message
+
+    async def send_and_reclaim_chat2(channel_id, content, reply_to=None, thread_id=None):
+        await original_send(channel_id, content, reply_to=reply_to, thread_id=thread_id)
+        if channel_id == "chat-1":
+            journal._claim_entry(key2)
+
+    monkeypatch.setattr(bot, "send_message", send_and_reclaim_chat2)
+
+    assert asyncio.run(WebSocketGateway._report_lost_messages(bot)) == 1
+    assert [chat for chat, *_ in bot.sent] == ["chat-1"]
+    assert lost_calls == 1
+
+
+def test_has_parked_recognizes_legacy_restart_notice_wording(tmp_path):
+    dlq = OutboundDLQ(path=tmp_path / "out.sqlite")
+    legacy_notice = "I was restarted before I could answer your message. Please send it again."
+    current_notice = (
+        "I was restarted before I could answer your message. Please send it again. "
+        "Check first whether part of it was already done."
+    )
+    asyncio.run(dlq.enqueue_outbound(
+        platform="telegram",
+        channel_id="42",
+        reply_text=legacy_notice,
+        thread_id="3",
+        reply_to="17",
+        error="send failed",
+    ))
+
+    assert dlq._has_parked("telegram", "42", current_notice, "3", "17")
+    assert not dlq._has_parked("telegram", "42", "unrelated reply", "3", "17")
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_legacy_parked_restart_notice_settles_without_sending_twice(home, connected):
+    bot = Bot(connected=connected)
+    _lost_claim(bot, "17")
+    bot._outbound_dlq = OutboundDLQ(home / "outbound.sqlite")
+    legacy_notice = "I was restarted before I could answer your message. Please send it again."
+    asyncio.run(bot._outbound_dlq.enqueue_outbound(
+        platform="telegram",
+        channel_id="42",
+        reply_text=legacy_notice,
+        thread_id="3",
+        reply_to="17",
+        error="send failed",
+    ))
+
+    assert asyncio.run(WebSocketGateway._report_lost_messages(bot)) == 1
+    assert bot.sent == []
+    assert bot._session._ingress_journal.lost() == []
+    assert bot._outbound_dlq.size() == 1
+
