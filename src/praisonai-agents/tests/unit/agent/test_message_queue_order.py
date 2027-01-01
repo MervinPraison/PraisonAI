@@ -49,11 +49,13 @@ def test_steering_preflight_releases_capacity_after_consumption():
     assert queue.get_all() == ["next"]
 
 
-def test_reserved_outside_notes_count_towards_the_outside_quota():
+def test_reserved_outside_notes_count_towards_the_outside_quota(tmp_path, monkeypatch):
     from praisonaiagents import Agent
     from praisonaiagents.agent.message_steering import MessageSteering
 
-    agent = Agent(instructions="x", message_steering=True)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(instructions="x", model="gpt-4o-mini", message_steering=True, output="silent")
     agent._message_steering = MessageSteering(max_messages=4)
     assert agent.steer("one", source="ci")
     assert agent.steer("two", source="ci")

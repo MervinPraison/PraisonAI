@@ -434,8 +434,9 @@ class SteeringMixin:
     def _preflight_steering(self):
         """Use original queue entries until the model preflight can consume them."""
         steering = getattr(self, "_message_steering", None)
-        if type(steering) is MessageSteering:
-            with steering._message_queue._reserve_pending() as pending:
+        queue = getattr(steering, "_message_queue", None)
+        if isinstance(steering, MessageSteering) and type(queue) is AgentMessageQueue:
+            with queue._reserve_pending() as pending:
                 yield lambda: self._format_drained_steering(pending)
             return
 

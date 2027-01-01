@@ -191,12 +191,17 @@ def test_a_stream_refused_by_the_estimate_keeps_the_note_and_stores_nothing(serv
     assert (REQUESTS, stored, len(agent._message_steering.get_pending_messages())) == ([], [], 1)
 
 
-def test_preflight_reserves_steering_capacity_and_preserves_priority(server, monkeypatch):
+@pytest.mark.parametrize("use_subclass", [False, True], ids=["builtin", "subclass"])
+def test_preflight_reserves_steering_capacity_and_preserves_priority(server, monkeypatch, use_subclass):
     from praisonaiagents.agent.message_steering import MessageSteering
+
+    class CustomSteering(MessageSteering):
+        pass
 
     agent = _agent("native_chat", server, monkeypatch, message_steering=True,
                    execution=ExecutionConfig(max_budget=0.005))
-    agent._message_steering = MessageSteering(max_messages=2)
+    steering_type = CustomSteering if use_subclass else MessageSteering
+    agent._message_steering = steering_type(max_messages=2)
     assert agent.steer("earlier and higher", priority=19)
     monkeypatch.setattr(agent, "_estimate_min_call_cost", lambda *args: 0.01)
     before_llm_gate = agent._before_llm_gate
