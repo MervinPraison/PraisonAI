@@ -43,3 +43,30 @@ def test_doom_loop_tracker_does_not_trip_hidden_300s_timeout(monkeypatch):
 
     assert tracker.is_doom_loop() is False
     assert tracker._delegate.config.max_total_time == float("inf")
+
+
+
+def test_autonomous_run_reaches_promise_after_repeated_report_headers(tmp_path, monkeypatch):
+    from praisonaiagents import Agent
+    from praisonaiagents.model_harness import ScriptedModel
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    header = " ".join(f"column{i}" for i in range(80))
+    replies = [f"{header}\nCompleted milestone {i}." for i in range(1, 17)]
+    replies[-1] += " <promise>SHIPPED</promise>"
+    model = ScriptedModel(replies)
+    agent = Agent(
+        name="worker", instructions="Migrate files", model=model, output="silent",
+        autonomy={"level": "full_auto", "mode": "iterative", "max_iterations": 16},
+    )
+    result = agent.run_autonomous("Migrate one at a time", completion_promise="SHIPPED")
+    assert result.completion_reason == "promise"
+    assert result.success and model.request_count == 16
+
+
+def test_autonomous_tracker_still_detects_repetition_inside_a_response():
+    tracker = DoomLoopTracker()
+    chunk = "x" * tracker._delegate.config.content_chunk_size
+    tracker.record_response(chunk * tracker._delegate.config.max_repeated_chunks)
+    assert tracker.is_doom_loop()

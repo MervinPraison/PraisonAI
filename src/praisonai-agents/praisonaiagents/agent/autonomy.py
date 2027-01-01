@@ -521,7 +521,7 @@ class DoomLoopTracker:
         Args:
             text: The model's response text
         """
-        self._delegate.record_response(text)
+        self._delegate.record_response(text, new_response=True)
     
     def reset(self) -> None:
         """Reset the tracker completely."""

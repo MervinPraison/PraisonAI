@@ -638,7 +638,7 @@ class TestContentStreamingDetection:
         tracker = DoomLoopTracker(threshold=3)
         with patch.object(tracker._delegate, 'record_response') as mock_rec:
             tracker.record_response("some response text")
-        mock_rec.assert_called_once_with("some response text")
+        mock_rec.assert_called_once_with("some response text", new_response=True)
 
 
 # ============================================================

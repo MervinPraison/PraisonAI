@@ -167,7 +167,7 @@ class DoomLoopDetector:
         if self.is_doom_loop():
             self._handle_loop_detection()
     
-    def record_response(self, text: str):
+    def record_response(self, text: str, *, new_response: bool = False):
         """
         Record model response text for content streaming loop detection.
         
@@ -176,7 +176,10 @@ class DoomLoopDetector:
         
         Args:
             text: The model's response text
+            new_response: Start tracking a separate response instead of appending chunks.
         """
+        if new_response:
+            self._content_chunk_counts.clear()
         if not text or len(text) < self.config.content_chunk_size:
             return
         
