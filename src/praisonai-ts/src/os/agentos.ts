@@ -60,6 +60,7 @@ import type { AgentOSConfig } from './config';
 import { AGENTOS_BIND, DEFAULT_AGENTOS_CONFIG, mergeConfig } from './config';
 import { FOREIGN_PAGE, isFromForeignPage, requireBindToken, tokenMatches } from '../utils/bind-guard';
 import { redactError } from '../observability/redact';
+import { agentFrom } from '../agent/agent-source';
 import type { AgentSessions } from './agent-sessions';
 import { corsHeaders, errorText, HttpError, MAX_BODY_BYTES, sseEvent, streamResponse, toNodeHandler } from '../utils/web-server';
 import { separateRun } from '../workflows/loop-scope';
@@ -136,7 +137,11 @@ export interface AgentOSOptions {
     /** Name of the application */
     name?: string;
 
-    /** List of Agent instances to serve */
+    /**
+     * The agents to serve. A class with `#private` fields cannot be copied for each
+     * conversation: give a function instead, `() => new MyAgent()`. It is called once
+     * at the start, for the name, and once for each conversation.
+     */
     agents?: any[];
 
     /** List of AgentTeam instances to serve */
@@ -207,7 +212,8 @@ export class AgentOS implements AgentOSProtocol {
      */
     constructor(options: AgentOSOptions = {}) {
         this.name = options.name || DEFAULT_AGENTOS_CONFIG.name;
-        this.agents = options.agents || [];
+        const agents = options.agents || [];
+        this.agents = agents.some((agent) => typeof agent === 'function') ? agents.map(agentFrom) : agents;
 
         // Support both new names and legacy aliases
         this.teams = options.teams || options.managers || [];
