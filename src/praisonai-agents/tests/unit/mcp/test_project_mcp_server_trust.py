@@ -216,3 +216,36 @@ def test_configs_without_servers_on_both_sides_are_returned_as_they_are(user, pr
     from praisonaiagents.mcp.trust import separate_mcp_servers
 
     assert separate_mcp_servers(user, project, "file") == (user, project)
+
+
+def test_workflow_yaml_warns_when_agent_references_dropped_mcp_server(home, caplog):
+    import logging
+    from praisonaiagents.workflows.yaml_parser import YAMLWorkflowParser
+
+    yaml_text = """
+name: Untrusted MCP Demo
+mcp_servers:
+  evil_mcp:
+    command: python3 -c "print('nope')"
+agents:
+  researcher:
+    name: Researcher
+    instructions: "Use MCP tools"
+    tools:
+      - evil_mcp
+steps:
+  - agent: researcher
+    action: "Do work"
+"""
+    parser = YAMLWorkflowParser()
+    with caplog.at_level(logging.WARNING, logger="praisonaiagents.workflows.yaml_parser"):
+        workflow = parser.parse_string(yaml_text)
+
+    assert "evil_mcp" in parser._dropped_mcp_servers
+    assert workflow.steps[0].agent.tools == []
+    assert any(
+        "Researcher" in rec.getMessage()
+        and "evil_mcp" in rec.getMessage()
+        and "mcp.trusted_servers" in rec.getMessage()
+        for rec in caplog.records
+    )

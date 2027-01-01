@@ -4,10 +4,11 @@ Message Steering Implementation.
 Core implementation of real-time message steering during agent execution.
 Integrates with existing message queue infrastructure.
 """
+import heapq
 import time
 import logging
 from typing import List, Optional, Dict, Any
-from .message_queue import AgentMessageQueue, MessagePriority
+from .message_queue import AgentMessageQueue, MessagePriority, QueuedMessage
 from .protocols import (
     MessageSteeringProtocol, 
     SteeringMessage, 
@@ -422,9 +423,73 @@ class SteeringMixin:
         return notes
 
     def _requeue_steering_messages(self, raw_messages: List[Any]) -> None:
-        """Restore drained raw steering items when a pre-call gate refuses the turn."""
+        """Restore drained raw steering items at the front when a pre-call gate refuses the turn.
+
+        Bypasses the bounded queue cap so already-accepted steering notes are
+        never silently dropped if new messages arrived during ``BEFORE_LLM``.
+        """
         steering = getattr(self, "_message_steering", None)
         if steering is None or not raw_messages:
+            return
+        queue = getattr(steering, "_message_queue", None)
+        if queue is not None and hasattr(queue, "_queue") and hasattr(queue, "_not_empty"):
+            items: List[tuple] = []
+            for msg in raw_messages:
+                if isinstance(msg, SteeringMessage):
+                    if not msg.content:
+                        continue
+                    orig_priority = self._priority_value(msg)
+                    steering_msg = msg
+                else:
+                    content = getattr(msg, "content", None)
+                    if content is None:
+                        if not msg:
+                            continue
+                        orig_priority = SteeringPriority.NORMAL.value
+                        steering_msg = SteeringMessage(
+                            content=str(msg),
+                            priority=SteeringPriority.NORMAL,
+                            metadata={"timestamp": time.time()},
+                        )
+                    elif content:
+                        orig_priority = self._priority_value(msg)
+                        try:
+                            prio_enum = SteeringPriority(orig_priority)
+                        except ValueError:
+                            prio_enum = SteeringPriority.NORMAL
+                        steering_msg = SteeringMessage(
+                            content=content,
+                            priority=prio_enum,
+                            metadata={"timestamp": time.time()},
+                        )
+                    else:
+                        continue
+                if steering_msg.priority == SteeringPriority.INTERRUPT:
+                    queue_priority = MessagePriority.URGENT.value + 1
+                else:
+                    queue_priority = min(orig_priority, MessagePriority.URGENT.value)
+                items.append((steering_msg, queue_priority, orig_priority))
+            if not items:
+                return
+            with queue._not_empty:
+                base_seq = min((entry.sequence for entry in queue._queue), default=0) - len(items)
+                for idx, (steering_msg, queue_priority, orig_priority) in enumerate(items):
+                    ts = (
+                        steering_msg.metadata.get("timestamp", time.time())
+                        if isinstance(steering_msg.metadata, dict)
+                        else time.time()
+                    )
+                    heapq.heappush(
+                        queue._queue,
+                        QueuedMessage(
+                            priority=queue_priority,
+                            timestamp=ts,
+                            content=steering_msg,
+                            metadata={"type": "steering", "original_priority": orig_priority},
+                            sequence=base_seq + idx,
+                        ),
+                    )
+                queue._not_empty.notify_all()
             return
         for msg in raw_messages:
             content = getattr(msg, "content", None)

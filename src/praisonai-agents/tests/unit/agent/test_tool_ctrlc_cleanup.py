@@ -1,7 +1,6 @@
 """Tests for KeyboardInterrupt (Ctrl+C) cleanup during timed tool execution."""
 
 import threading
-import time
 
 import pytest
 
@@ -19,6 +18,7 @@ def _make_agent(tmp_path, monkeypatch, tools):
 def test_ctrlc_during_timed_tool_stops_worker_and_retires_pool(tmp_path, monkeypatch):
     started = threading.Event()
     release = threading.Event()
+    done = threading.Event()
     worker_stops = []
     progress_events = []
     cancel_called = []
@@ -29,6 +29,7 @@ def test_ctrlc_during_timed_tool_stops_worker_and_retires_pool(tmp_path, monkeyp
         started.set()
         release.wait(5)
         emit_tool_progress("late-after-ctrlc")
+        done.set()
         return "done"
 
     agent = _make_agent(tmp_path, monkeypatch, [slow_tool])
@@ -70,8 +71,8 @@ def test_ctrlc_during_timed_tool_stops_worker_and_retires_pool(tmp_path, monkeyp
     finally:
         release.set()
 
-    # Let the worker finish and attempt to emit late progress; sink must be muted.
-    time.sleep(0.05)
+    # Wait for the worker to finish emitting late progress; sink must be muted.
+    assert done.wait(5), "worker did not finish after release"
     assert progress_events == []
 
 
@@ -108,7 +109,7 @@ def test_ctrlc_while_waiting_for_worker_start_cancels_and_retires(tmp_path, monk
     interrupted = []
 
     def interrupt_started_wait(self, timeout=None):
-        if timeout == 5.0 and not interrupted:
+        if self is not release and timeout == 5.0 and not interrupted:
             interrupted.append(True)
             raise KeyboardInterrupt()
         return orig_wait(self, timeout=timeout)
@@ -124,3 +125,23 @@ def test_ctrlc_while_waiting_for_worker_start_cancels_and_retires(tmp_path, monk
     finally:
         monkeypatch.setattr(threading.Event, "wait", orig_wait)
         release.set()
+
+
+def test_retire_tool_executor_does_not_leak_orphan_count_when_idle(tmp_path, monkeypatch):
+    """Retiring an executor with _inflight == 0 must not increment _tool_executor_orphaned."""
+    def quick_tool() -> str:
+        """Return immediately."""
+        return "ok"
+
+    agent = _make_agent(tmp_path, monkeypatch, [quick_tool])
+    future, executor, _ = agent._submit_to_tool_pool(quick_tool)
+    assert future.result(timeout=5) == "ok"
+    # Wait for done callback to decrement _inflight to 0.
+    done_seen = threading.Event()
+    future.add_done_callback(lambda _f: done_seen.set())
+    assert done_seen.wait(5)
+    assert getattr(executor, "_inflight", 0) == 0
+
+    agent._retire_tool_executor(executor)
+    assert agent._tool_executor is None
+    assert getattr(agent, "_tool_executor_orphaned", 0) == 0

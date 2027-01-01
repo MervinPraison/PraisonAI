@@ -15,8 +15,12 @@ HINT_RE = re.escape(HINT)
 class _RaisingChonkieBlocker:
     """Meta-path finder that rejects any ``chonkie`` lookup with ModuleNotFoundError."""
 
+    def __init__(self):
+        self.attempted = []
+
     def find_spec(self, fullname, path=None, target=None):
         if fullname == "chonkie" or fullname.startswith("chonkie."):
+            self.attempted.append(fullname)
             raise ModuleNotFoundError(f"No module named '{fullname}'")
         return None
 
@@ -27,15 +31,18 @@ def _block_chonkie(monkeypatch, mode: str):
             monkeypatch.delitem(sys.modules, mod, raising=False)
     if mode == "sys_modules_none":
         monkeypatch.setitem(sys.modules, "chonkie", None)
+        return None
     elif mode == "meta_path_error":
-        monkeypatch.setattr(sys, "meta_path", [_RaisingChonkieBlocker(), *sys.meta_path])
+        blocker = _RaisingChonkieBlocker()
+        monkeypatch.setattr(sys, "meta_path", [blocker, *sys.meta_path])
+        return blocker
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
 
 def test_knowledge_and_chunking_init_do_not_import_chonkie(monkeypatch, tmp_path):
     """Constructing Knowledge and Chunking must stay lazy and never import chonkie."""
-    _block_chonkie(monkeypatch, "meta_path_error")
+    blocker = _block_chonkie(monkeypatch, "meta_path_error")
 
     assert normalize_chunker_type("paragraph") == "recursive"
     chunking = Chunking(chunker_type="recursive", chunk_size=128, chunk_overlap=16)
@@ -53,6 +60,7 @@ def test_knowledge_and_chunking_init_do_not_import_chonkie(monkeypatch, tmp_path
     )
     assert kb.chunker.chunker_type == "token"
     assert kb.chunker.chunk_size == 256
+    assert blocker.attempted == []
     assert "chonkie" not in sys.modules
 
 
@@ -72,7 +80,7 @@ def test_offline_fallback_chunker_indexes_files_without_chonkie(monkeypatch, tmp
     """With the test fallback chunker active, Knowledge indexes files cleanly without chonkie."""
     from .conftest import _WordWindowChunker
 
-    _block_chonkie(monkeypatch, "meta_path_error")
+    blocker = _block_chonkie(monkeypatch, "meta_path_error")
     fallback_map = {name: _WordWindowChunker for name in Chunking.CHUNKER_PARAMS}
     monkeypatch.setattr(Chunking, "SUPPORTED_CHUNKERS", fallback_map)
 
@@ -95,3 +103,4 @@ def test_offline_fallback_chunker_indexes_files_without_chonkie(monkeypatch, tmp
     assert len(stored) == 3
     assert any("Token0" in text for text in stored)
     assert any("Token119" in text for text in stored)
+    assert blocker.attempted == []

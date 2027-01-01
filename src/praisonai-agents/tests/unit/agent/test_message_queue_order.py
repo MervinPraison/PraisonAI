@@ -34,3 +34,38 @@ def test_priorities_can_be_given_by_name():
     queue.enqueue("normal", MessagePriority.NORMAL)
     queue.enqueue("urgent", MessagePriority.URGENT)
     assert queue.dequeue() == "urgent"
+
+
+def test_requeue_steering_messages_preserves_notes_when_queue_refilled(tmp_path, monkeypatch):
+    """Drained steering notes are restored at the front even if the bounded queue refilled."""
+    from praisonaiagents import Agent
+    from praisonaiagents.agent.message_steering import MessageSteering
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    agent = Agent(instructions="x", message_steering=True)
+    agent._message_steering = MessageSteering(max_messages=2)
+
+    assert agent.steer("first-accepted")
+    assert agent.steer("second-accepted")
+
+    raw = []
+    drained = agent._drain_steering_messages(_raw=raw)
+    assert len(drained) == 2
+
+    # Queue refills to its cap while BEFORE_LLM is running.
+    assert agent.steer("newer-1")
+    assert agent.steer("newer-2")
+    assert agent._message_steering._message_queue.size() == 2
+
+    # Gate refuses turn and requeues the already-accepted messages.
+    agent._requeue_steering_messages(raw)
+
+    # All 4 messages must survive, with the restored messages ahead of newer equal-priority notes.
+    all_notes = agent._drain_steering_messages()
+    assert len(all_notes) == 4
+    extracted = [
+        next(tok for tok in ("first-accepted", "second-accepted", "newer-1", "newer-2") if tok in note)
+        for note in all_notes
+    ]
+    assert extracted == ["first-accepted", "second-accepted", "newer-1", "newer-2"]

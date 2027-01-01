@@ -78,6 +78,7 @@ class YAMLWorkflowParser:
         self._agents: Dict[str, Agent] = {}
         self._callbacks: Dict[str, Callable] = {}
         self._mcp_server_specs: Dict[str, Dict[str, Any]] = {}
+        self._dropped_mcp_servers: set = set()
         self._mcp_clients: Dict[str, Any] = {}
         self._source_path: Optional[str] = None
     
@@ -608,7 +609,7 @@ class YAMLWorkflowParser:
         
         # Tools
         tools_config = config.get('tools', [])
-        tools = self._resolve_tools(tools_config)
+        tools = self._resolve_tools(tools_config, agent_name=name)
         
         # Advanced parameters (feature parity with agents.yaml)
         planning = config.get('planning', False)
@@ -876,6 +877,7 @@ class YAMLWorkflowParser:
     
     def _parse_mcp_servers(self, data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         """Parse top-level ``mcp_servers:`` (or ``mcp:`` alias) using the shared loader."""
+        self._dropped_mcp_servers = set()
         raw = data.get("mcp_servers") if data.get("mcp_servers") is not None else data.get("mcp")
         if not raw:
             return {}
@@ -883,7 +885,10 @@ class YAMLWorkflowParser:
         from ..mcp.trust import drop_untrusted_mcp_servers
 
         source = self._source_path or "workflow YAML"
-        return drop_untrusted_mcp_servers(parse_mcp_servers(raw), source)
+        parsed = parse_mcp_servers(raw)
+        kept = drop_untrusted_mcp_servers(parsed, source)
+        self._dropped_mcp_servers = set(parsed) - set(kept)
+        return kept
 
     def _get_mcp_server(self, name: str) -> Any:
         """Build (and cache per parse) the MCP client for a declared server name."""
@@ -906,12 +911,13 @@ class YAMLWorkflowParser:
         self._mcp_clients[name] = client
         return client
 
-    def _resolve_tools(self, tools_config: Any) -> List[Callable]:
+    def _resolve_tools(self, tools_config: Any, agent_name: Optional[str] = None) -> List[Callable]:
         """
         Resolve tool names to callable functions.
         
         Args:
             tools_config: List of tool names (or single tool name / callable)
+            agent_name: Optional owning agent name for diagnostic messages
             
         Returns:
             List of callable tool functions
@@ -928,6 +934,14 @@ class YAMLWorkflowParser:
                 mcp_client = self._get_mcp_server(tool_name)
                 if mcp_client is not None:
                     tools.append(mcp_client)
+            elif isinstance(tool_name, str) and tool_name in self._dropped_mcp_servers:
+                target = f"Agent '{agent_name}'" if agent_name else "Workflow agent"
+                logger.warning(
+                    "%s references MCP server '%s', which was dropped by the MCP trust check; "
+                    "add its exact command line to mcp.trusted_servers in your user config to enable it.",
+                    target,
+                    tool_name,
+                )
             elif isinstance(tool_name, str):
                 # Fallback: try built-in tools and the shared resolver
                 tool_func = None

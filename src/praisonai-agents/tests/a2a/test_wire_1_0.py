@@ -251,3 +251,92 @@ def test_a2a_file_reference_is_not_an_empty_prompt():
     message = {**SEND["message"], "parts": [{"url": "https://example.com/report.pdf"}]}
     assert "result" in _call(client, "SendMessage", {"message": message}).json()
     a2a.agent.chat.assert_called_once_with("[file: https://example.com/report.pdf]")
+
+
+@pytest.mark.parametrize("method, version, submitted, completed, config", [
+    ("SendMessage", "1.0", "TASK_STATE_SUBMITTED", "TASK_STATE_COMPLETED", {"blocking": False}),
+    ("SendMessage", "1.0", "TASK_STATE_SUBMITTED", "TASK_STATE_COMPLETED", {"returnImmediately": True}),
+    ("message/send", "0.3", "submitted", "completed", {"blocking": False}),
+    ("message/send", "0.3", "submitted", "completed", {"return_immediately": True}),
+])
+def test_send_message_non_blocking_returns_submitted_and_completes_in_background(
+    method, version, submitted, completed, config
+):
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_answer(_prompt):
+        started.set()
+        release.wait(5)
+        return "Done later"
+
+    client, a2a = _app()
+    a2a.agent.chat = MagicMock(side_effect=slow_answer)
+
+    payload = (
+        SEND
+        if version == "1.0"
+        else {"message": {"role": "user", "parts": [{"kind": "text", "text": "Hi"}], "messageId": "m"}}
+    )
+    with client:
+        resp = _call(client, method, {**payload, "configuration": config}, {"A2A-Version": version}).json()
+        result = resp["result"]
+        task = result["task"] if version == "1.0" else result
+        assert task["status"]["state"] == submitted
+
+        try:
+            release.set()
+            get_method = "GetTask" if version == "1.0" else "tasks/get"
+            deadline = time.monotonic() + 5
+            state = task["status"]["state"]
+            while state != completed and time.monotonic() < deadline:
+                fetched = _call(client, get_method, {"id": task["id"]}, {"A2A-Version": version}).json()["result"]
+                state = fetched["status"]["state"]
+                if state != completed:
+                    time.sleep(0.01)
+            assert state == completed
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("method, version, completed", [
+    ("SendMessage", "1.0", "TASK_STATE_COMPLETED"),
+    ("message/send", "0.3", "completed"),
+])
+def test_send_message_blocking_true_waits_for_completion(method, version, completed):
+    client, _ = _app("Immediate answer")
+    payload = (
+        SEND
+        if version == "1.0"
+        else {"message": {"role": "user", "parts": [{"kind": "text", "text": "Hi"}], "messageId": "m"}}
+    )
+    resp = _call(client, method, {**payload, "configuration": {"blocking": True}}, {"A2A-Version": version}).json()
+    task = resp["result"]["task"] if version == "1.0" else resp["result"]
+    assert task["status"]["state"] == completed
+
+
+@pytest.mark.parametrize("method, version", [
+    ("SendMessage", "1.0"),
+    ("message/send", "0.3"),
+])
+@pytest.mark.parametrize("config", [
+    {"blocking": "false"},
+    {"blocking": 0},
+    {"returnImmediately": "true"},
+    {"return_immediately": 1},
+    [1],
+])
+def test_send_message_rejects_non_bool_blocking_flags_before_task_creation(method, version, config):
+    client, a2a = _app()
+    payload = (
+        SEND
+        if version == "1.0"
+        else {"message": {"role": "user", "parts": [{"kind": "text", "text": "Hi"}], "messageId": "m"}}
+    )
+    resp = _call(client, method, {**payload, "configuration": config}, {"A2A-Version": version}).json()
+    assert resp["error"]["code"] == -32602
+    assert a2a.task_store.list_tasks() == []
+    a2a.agent.chat.assert_not_called()
