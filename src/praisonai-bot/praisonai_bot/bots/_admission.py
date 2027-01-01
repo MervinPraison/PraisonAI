@@ -474,11 +474,13 @@ class AdmissionGate:
             shed_event = asyncio.Event()
             self._waiters[ticket] = shed_event
 
+        from ._debounce import acquire_with_turn_handoff
+
         try:
             if shed_event is not None:
                 # Race the slot acquisition against an eviction signal. Whichever
                 # resolves first wins; the loser is cancelled cleanly.
-                acquire_task = asyncio.ensure_future(sem.acquire())
+                acquire_task = asyncio.ensure_future(acquire_with_turn_handoff(sem))
                 shed_task = asyncio.ensure_future(shed_event.wait())
                 try:
                     done, pending = await asyncio.wait(
@@ -500,16 +502,26 @@ class AdmissionGate:
                 # NOT run, even in the race where the slot also became available
                 # in the same wakeup. Release any acquired slot and reject.
                 if shed_event.is_set():
-                    if acquire_task in done and not acquire_task.cancelled():
+                    if acquire_task in pending:
+                        results = await asyncio.gather(
+                            acquire_task, return_exceptions=True
+                        )
+                        if results[0] is True:
+                            self._release(sem)
+                    elif (
+                        not acquire_task.cancelled()
+                        and acquire_task.exception() is None
+                        and acquire_task.result() is True
+                    ):
                         self._release(sem)
                     self.shed += 1
                     raise AdmissionRejected()
                 # Not evicted: ensure we hold a slot (consume the settled task or
                 # acquire if it was still pending when shed lost the race).
                 if acquire_task in pending:
-                    await sem.acquire()
+                    await acquire_with_turn_handoff(sem)
             else:
-                await sem.acquire()
+                await acquire_with_turn_handoff(sem)
         finally:
             if ticket is not None:
                 self._waiters.pop(ticket, None)
