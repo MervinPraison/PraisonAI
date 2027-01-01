@@ -781,6 +781,8 @@ def classify_error(error: Exception) -> ErrorCategory:
     typed = _classify_by_type_and_code(error)
     if typed is not None:
         return typed
+    if _is_unreachable(error):
+        return ErrorCategory.TRANSIENT
 
     # 2. Fall back to message/regex matching for plain/unknown exceptions.
     # Structured SDK errors append run and agent IDs to their display string.

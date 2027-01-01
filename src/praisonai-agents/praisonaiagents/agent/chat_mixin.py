@@ -8713,7 +8713,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         nonlocal _finish, _last
                         _finish = _last = None  # each part reports its own end
 
-                    def _continue_with(sent_args, record_usage):
+                    def _continue_with(sent_args, record_usage, on_budget_error=None):
                         """Return the function that asks for the rest of a cut answer."""
                         def send(stream_messages):
                             if record_usage() is False:  # billed on its own; False: over budget
@@ -8723,6 +8723,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 stream_messages, sent_args.get('temperature'))
                             if blocked is not None:
                                 return None
+                            try:
+                                _cont_max_tokens = sent_args.get('max_tokens')
+                                if _cont_max_tokens is None:
+                                    _cont_max_tokens = sent_args.get('max_completion_tokens')
+                                self._check_budget_before_request(
+                                    more_messages, max_tokens=_cont_max_tokens)
+                            except BudgetExceededError as exc:
+                                if on_budget_error is not None:
+                                    on_budget_error(exc)
+                                    return None
+                                raise
                             more_args = dict(sent_args, messages=more_messages)
                             if _model_middleware is not None:
                                 more_args = _model_middleware.prepare(more_args)
@@ -8822,9 +8833,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             _part_budget_error = exc  # raised after the end events
                             return False
 
+                    def _set_part_budget_error(exc):
+                        nonlocal _part_budget_error
+                        _part_budget_error = exc
+
                     provider_stream = continue_cut_stream(
                         provider_stream, completion_args["messages"], _continuation,
-                        _continue_with(completion_args, _record_part), _close_quietly)
+                        _continue_with(completion_args, _record_part, _set_part_budget_error), _close_quietly)
                     # A typed answer is the text of the last round only: hold each round's
                     # text until it is known that no tool call follows it.
                     _hold_text = bool(schema_model and completion_args.get("tools"))
@@ -9300,9 +9315,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     _followup_part_budget_error = exc  # raised after the end events
                                     return False
 
+                            def _set_followup_budget_error(exc):
+                                nonlocal _followup_part_budget_error
+                                _followup_part_budget_error = exc
+
                             provider_stream = continue_cut_stream(
                                 provider_stream, _unprepared["messages"], _continuation,
-                                _continue_with(_unprepared, _record_followup_part), _close_quietly)
+                                _continue_with(_unprepared, _record_followup_part, _set_followup_budget_error),
+                                _close_quietly)
                             for followup_chunk in provider_stream:
                                 _last = followup_chunk
                                 if getattr(followup_chunk, "usage", None):
