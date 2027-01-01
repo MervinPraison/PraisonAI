@@ -240,13 +240,22 @@ def _is_waiting_here(mark) -> bool:
     return isinstance(place, threading.Thread)
 
 
+def _active_waiting_marks() -> List[set]:
+    """Return waiting marks owned by the current task/thread (captured before spawning a child)."""
+    return [mark for mark in _handoff_waiting_var.get().values() if _is_waiting_here(mark)]
+
+
 @contextmanager
-def _inherit_waiting():
-    """Mark the current task/thread as awaited by any active enclosing handoffs."""
+def _inherit_waiting(marks: Optional[List[set]] = None):
+    """Mark the current child task/thread as awaited by the caller's active handoffs."""
+    targets = _active_waiting_marks() if marks is None else marks
+    if not targets:
+        yield
+        return
     from .turn_lock import _place
     place = _place()
     added = []
-    for mark in _handoff_waiting_var.get().values():
+    for mark in targets:
         if mark and place not in mark:
             mark.add(place)
             added.append(mark)
@@ -600,9 +609,10 @@ async def _wait_for_handoff(run, timeout: float) -> Any:
     # Here it runs in a task: hand back the context variables it sets, such as answers to approvals.
     from ..hooks.middleware import _keep_changes
     before, after = contextvars.copy_context(), []
+    caller_marks = _active_waiting_marks()
 
     async def keep_context():
-        with _inherit_waiting():
+        with _inherit_waiting(caller_marks):
             try:
                 return await run
             finally:
@@ -1998,6 +2008,7 @@ async def parallel_handoffs(
     
     # Create semaphore for concurrency control (0 or negative = unlimited)
     semaphore = asyncio.Semaphore(effective_max_concurrent) if effective_max_concurrent > 0 else None
+    caller_marks = _active_waiting_marks()
     
     async def _run_one(agent, prompt):
         # Each gathered task shares a copied context, but a copied ContextVar
@@ -2025,10 +2036,10 @@ async def parallel_handoffs(
         
         if semaphore:
             async with semaphore:
-                with _inherit_waiting():
+                with _inherit_waiting(caller_marks):
                     return await _do_handoff()
         else:
-            with _inherit_waiting():
+            with _inherit_waiting(caller_marks):
                 return await _do_handoff()
     
     # Execute all handoffs concurrently

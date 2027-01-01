@@ -294,3 +294,38 @@ def test_awaited_parallel_handoff_back_to_waiting_agent_is_still_refused(model_s
     assert result.response == "alpha:refused"
     assert time.monotonic() - began < TIMEOUT
 
+
+def test_background_task_not_refused_on_pre_312_wait_task_path(model_server, monkeypatch):
+    """Detached background tasks must not inherit waiting marks through _wait_for_handoff task wrapping."""
+    import praisonaiagents.agent.handoff as handoff_mod
+
+    monkeypatch.setattr(handoff_mod.sys, "version_info", (3, 11, 18, "final", 0))
+    front, alpha = _agent("front"), _agent("alpha")
+    bg_tasks = []
+    bg_entered = asyncio.Event()
+    calls = []
+
+    async def alpha_turn(self, prompt, **kwargs):
+        calls.append(prompt)
+        if len(calls) == 1:
+            async def bg_handoff():
+                bg_entered.set()
+                return await front.handoff_to_async(alpha, "from-bg-311", config=_config())
+
+            bg_tasks.append(asyncio.create_task(bg_handoff()))
+            await bg_entered.wait()
+            await asyncio.sleep(0.05)
+        return f"answered:{prompt}"
+
+    alpha.achat = serial_aturn(alpha_turn).__get__(alpha)
+
+    async def run():
+        first = await front.handoff_to_async(alpha, "first", config=_config())
+        second = await bg_tasks[0]
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert first.success and "first" in first.response
+    assert second.success and "from-bg-311" in second.response
+    assert len(calls) == 2
+
