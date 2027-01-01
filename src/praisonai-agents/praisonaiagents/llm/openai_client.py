@@ -1090,6 +1090,234 @@ def response_failed(response: Any) -> bool:
     return not answers or any(_field(item, "status") in ("in_progress", "incomplete") for item in answers)
 
 
+def _is_responses_stream(obj: Any, *, is_async: bool = False) -> bool:
+    """True when ``obj`` is an event stream from ``responses.create(stream=True)``.
+
+    Distinguishes real streams (SDK ``Stream``/``AsyncStream``, ``FastStream``/
+    ``AsyncFastStream``, generators, event lists) from plain non-streaming
+    Response objects (dicts, Pydantic ``Response`` models which define
+    ``__iter__``, ``ResponseView``, ``SimpleNamespace``, or ``MagicMock`` stubs).
+    """
+    if obj is None or isinstance(obj, (dict, str, bytes, bytearray)):
+        return False
+    if hasattr(obj, "output") or hasattr(obj, "status"):
+        return False
+    return hasattr(obj, "__aiter__") if is_async else hasattr(obj, "__iter__")
+
+
+class _ResponsesStreamAccumulator:
+    """Shared SSE event accumulator for sync and async Responses API streaming."""
+
+    def __init__(self) -> None:
+        self.full_response_text: str = ""
+        self.reasoning_content: str = ""
+        self.refusal_text: str = ""
+        self.pending_tool_calls: Dict[int, Dict[str, str]] = {}
+        self.completed_response: Any = None
+        self.failed_response: Any = None
+        self.first_token_emitted: bool = False
+        self.last_content_time: Optional[float] = None
+        self.ttft_logged: bool = False
+        self.event_count: int = 0
+
+    def apply_event(
+        self,
+        event: Any,
+        *,
+        request_start_perf: float,
+        event_cls: Optional[Tuple[Any, Any]] = None,
+    ) -> Tuple[List[Any], Optional[str]]:
+        """Process one Responses SSE event; return ``(stream_events, live_kind)``."""
+        evt_type = _field(event, "type") or ""
+        self.event_count += 1
+        emitted: List[Any] = []
+        live_kind: Optional[str] = None
+
+        if evt_type == "response.failed":
+            self.failed_response = _field(event, "response") or {
+                "status": "failed",
+                "error": _field(event, "error"),
+                "output": None,
+            }
+            return emitted, None
+
+        if evt_type == "error":
+            err = _field(event, "error") or event
+            self.failed_response = {"status": "failed", "error": err, "output": None}
+            return emitted, None
+
+        if evt_type in ("response.completed", "response.incomplete"):
+            self.completed_response = _field(event, "response")
+            return emitted, None
+
+        if evt_type == "response.output_text.delta":
+            delta = _field(event, "delta") or ""
+            if delta:
+                self.full_response_text += delta
+                now = time.perf_counter()
+                self.last_content_time = now
+                if not self.ttft_logged:
+                    logger.debug(f"TTFT (Time To First Token): {(now - request_start_perf) * 1000:.0f}ms")
+                    self.ttft_logged = True
+                if event_cls is not None:
+                    StreamEvent, StreamEventType = event_cls
+                    if not self.first_token_emitted:
+                        emitted.append(StreamEvent(
+                            type=StreamEventType.FIRST_TOKEN,
+                            timestamp=now,
+                            content=delta,
+                        ))
+                        self.first_token_emitted = True
+                    else:
+                        emitted.append(StreamEvent(
+                            type=StreamEventType.DELTA_TEXT,
+                            timestamp=now,
+                            content=delta,
+                        ))
+                else:
+                    self.first_token_emitted = True
+                live_kind = "text"
+            return emitted, live_kind
+
+        if evt_type == "response.reasoning_summary_text.delta":
+            rc = _field(event, "delta") or ""
+            if rc:
+                self.reasoning_content += rc
+                if event_cls is not None:
+                    StreamEvent, StreamEventType = event_cls
+                    emitted.append(StreamEvent(
+                        type=StreamEventType.DELTA_TEXT,
+                        timestamp=time.perf_counter(),
+                        content=rc,
+                        is_reasoning=True,
+                    ))
+                live_kind = "reasoning"
+            return emitted, live_kind
+
+        if evt_type == "response.refusal.delta":
+            ref = _field(event, "delta") or ""
+            if ref:
+                self.refusal_text += ref
+            return emitted, None
+
+        if evt_type == "response.output_item.added":
+            item = _field(event, "item")
+            if _field(item, "type") == "function_call":
+                idx = _field(event, "output_index")
+                idx = 0 if idx is None else idx
+                call_id = _field(item, "call_id") or _field(item, "id") or f"tool_{idx}"
+                fn_name = _field(item, "name") or ""
+                fn_args = _field(item, "arguments") or ""
+                self.pending_tool_calls[idx] = {
+                    "id": call_id,
+                    "name": fn_name,
+                    "arguments": fn_args,
+                }
+                if event_cls is not None:
+                    StreamEvent, StreamEventType = event_cls
+                    emitted.append(StreamEvent(
+                        type=StreamEventType.DELTA_TOOL_CALL,
+                        timestamp=time.perf_counter(),
+                        tool_call={
+                            "index": idx,
+                            "id": call_id,
+                            "name": fn_name or None,
+                            "arguments": fn_args or None,
+                        },
+                    ))
+            return emitted, None
+
+        if evt_type == "response.function_call_arguments.delta":
+            idx = _field(event, "output_index")
+            idx = 0 if idx is None else idx
+            delta_args = _field(event, "delta") or ""
+            entry = self.pending_tool_calls.setdefault(
+                idx,
+                {"id": _field(event, "item_id") or f"tool_{idx}", "name": "", "arguments": ""},
+            )
+            entry["arguments"] += delta_args
+            if event_cls is not None:
+                StreamEvent, StreamEventType = event_cls
+                emitted.append(StreamEvent(
+                    type=StreamEventType.DELTA_TOOL_CALL,
+                    timestamp=time.perf_counter(),
+                    tool_call={
+                        "index": idx,
+                        "id": entry["id"],
+                        "name": entry["name"] or None,
+                        "arguments": delta_args,
+                    },
+                ))
+            return emitted, None
+
+        if evt_type == "response.output_item.done":
+            item = _field(event, "item")
+            if _field(item, "type") == "function_call":
+                idx = _field(event, "output_index")
+                idx = 0 if idx is None else idx
+                call_id = _field(item, "call_id") or _field(item, "id") or f"tool_{idx}"
+                fn_name = _field(item, "name") or ""
+                fn_args = _field(item, "arguments") or ""
+                entry = self.pending_tool_calls.get(idx)
+                if entry is not None:
+                    entry["id"] = call_id
+                    entry["name"] = fn_name
+                    if not entry["arguments"]:
+                        entry["arguments"] = fn_args
+                else:
+                    self.pending_tool_calls[idx] = {
+                        "id": call_id,
+                        "name": fn_name,
+                        "arguments": fn_args,
+                    }
+            return emitted, None
+
+        return emitted, None
+
+    def build_completion(self, client: "OpenAIClient", model: str) -> "ChatCompletion":
+        """Build the final ``ChatCompletion`` from the accumulated stream state."""
+        from .llm import LLMResponseError
+
+        if self.failed_response is not None:
+            return client._responses_to_chat_completion(self.failed_response)
+        if self.completed_response is not None:
+            final = client._responses_to_chat_completion(self.completed_response)
+        else:
+            if self.event_count == 0:
+                raise LLMResponseError(
+                    "The model server sent no stream events; it may have sent an error or web page instead."
+                )
+            output_items: List[Dict[str, Any]] = []
+            if self.full_response_text or self.refusal_text:
+                content_blocks: List[Dict[str, Any]] = []
+                if self.full_response_text:
+                    content_blocks.append({"type": "output_text", "text": self.full_response_text})
+                if self.refusal_text:
+                    content_blocks.append({"type": "refusal", "refusal": self.refusal_text})
+                output_items.append({"type": "message", "role": "assistant", "content": content_blocks})
+            for idx in sorted(self.pending_tool_calls):
+                tc = self.pending_tool_calls[idx]
+                output_items.append({
+                    "type": "function_call",
+                    "call_id": tc["id"],
+                    "name": tc["name"],
+                    "arguments": tc["arguments"] or "{}",
+                })
+            if not output_items:
+                raise LLMResponseError("The model stream was cut before it finished; the answer is incomplete.")
+            final = client._responses_to_chat_completion({
+                "id": "resp_stream",
+                "model": model,
+                "status": "completed",
+                "output": output_items,
+            })
+
+        if self.reasoning_content and final.choices and final.choices[0].message is not None:
+            if not final.choices[0].message.reasoning_content:
+                final.choices[0].message.reasoning_content = self.reasoning_content
+        return final
+
+
 def process_stream_chunks(chunks):
     """Process streaming chunks into combined response"""
     if not chunks:
@@ -2266,11 +2494,103 @@ class OpenAIClient:
             
             # ── Responses API path ───────────────────────────────────────
             if self._use_responses_api(model):
+                responses_streamed_text = False
                 try:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
+                    resp_params["stream"] = True
                     raw = self._stream_or_fallback(self.sync_client.responses.create, resp_params, model, wrap=False)
+                    if _is_responses_stream(raw, is_async=False):
+                        if _emit:
+                            stream_callback(StreamEvent(
+                                type=StreamEventType.HEADERS_RECEIVED,
+                                timestamp=time.perf_counter(),
+                            ))
+                        acc = _ResponsesStreamAccumulator()
+                        stream_obj = raw
+                        event_cls = (StreamEvent, StreamEventType) if _emit else None
+
+                        def _consume_sync(live=None):
+                            nonlocal raw, responses_streamed_text
+                            for evt in stream_obj:
+                                emitted, live_kind = acc.apply_event(
+                                    evt,
+                                    request_start_perf=request_start_perf,
+                                    event_cls=event_cls,
+                                )
+                                if acc.first_token_emitted:
+                                    responses_streamed_text = True
+                                for sev in emitted:
+                                    stream_callback(sev)
+                                if live is not None and live_kind:
+                                    if live_kind == "text":
+                                        _live_update(live, display_fn, acc.full_response_text, start_time)
+                                    elif live_kind == "reasoning" and reasoning_steps:
+                                        _live_update(
+                                            live,
+                                            display_fn,
+                                            f"{acc.full_response_text}\n[Reasoning: {acc.reasoning_content}]",
+                                            start_time,
+                                        )
+                                if acc.failed_response is not None:
+                                    raw = acc.failed_response
+                                    break
+
+                        try:
+                            if display_fn:
+                                Live = _get_rich_live()
+                                with Live(
+                                    display_fn("", start_time),
+                                    console=console,
+                                    refresh_per_second=10,
+                                    transient=True,
+                                    vertical_overflow="ellipsis",
+                                    auto_refresh=True,
+                                ) as live:
+                                    _consume_sync(live)
+                                console.print()
+                            else:
+                                _consume_sync()
+                        finally:
+                            close_fn = getattr(stream_obj, "close", None)
+                            if callable(close_fn):
+                                close_fn()
+
+                        if acc.failed_response is not None:
+                            raw = acc.failed_response
+                        elif acc.completed_response is not None:
+                            raw = acc.completed_response
+                        else:
+                            raw = {"status": "failed", "output": None}
+                        final_response = acc.build_completion(self, model)
+                        if not final_response.choices or final_response.choices[0].message is None:
+                            raise ValueError("LLM returned empty or filtered response")
+                        response_text = final_response.choices[0].message.content or ""
+                        if display_fn and not acc.full_response_text and response_text:
+                            from rich.markdown import Markdown
+                            console.print(Markdown(response_text))
+                        if _emit:
+                            now = time.perf_counter()
+                            if not acc.first_token_emitted and response_text:
+                                stream_callback(StreamEvent(
+                                    type=StreamEventType.FIRST_TOKEN,
+                                    timestamp=now,
+                                    content=response_text,
+                                ))
+                                acc.last_content_time = now
+                            if acc.last_content_time is not None:
+                                stream_callback(StreamEvent(
+                                    type=StreamEventType.LAST_TOKEN,
+                                    timestamp=acc.last_content_time,
+                                ))
+                            stream_callback(StreamEvent(
+                                type=StreamEventType.STREAM_END,
+                                timestamp=time.perf_counter(),
+                                metadata={"responses_api": True, "event_count": acc.event_count},
+                            ))
+                        return final_response
+
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -2302,7 +2622,7 @@ class OpenAIClient:
                 except (FileNotFoundError, ValueError):
                     raise
                 except Exception as e:
-                    if response_failed(raw) or not _responses_error_should_fallback(e):
+                    if responses_streamed_text or response_failed(raw) or not _responses_error_should_fallback(e):
                         raise
                     self.logger.warning(f"Responses API streaming failed, falling back: {redact_outbound(str(e))}")
                     # Fall through to Chat Completions streaming
@@ -2560,10 +2880,12 @@ class OpenAIClient:
             
             # ── Responses API path ───────────────────────────────────────
             if self._use_responses_api(model):
+                responses_streamed_text = False
                 try:
                     resp_params = self._build_responses_input(
                         messages, model, temperature, tools, **kwargs
                     )
+                    resp_params["stream"] = True
                     create_fn = _create_once(self.async_client, True, once=single_try)
                     if in_turn is not None:
                         create_fn = in_turn(create_fn)
@@ -2574,6 +2896,105 @@ class OpenAIClient:
                         wrap=False,
                         before_request=before_request,
                     )
+
+                    async def _emit_event(evt):
+                        if asyncio.iscoroutinefunction(stream_callback):
+                            await stream_callback(evt)
+                        else:
+                            stream_callback(evt)
+
+                    if _is_responses_stream(raw, is_async=True):
+                        if _emit:
+                            await _emit_event(StreamEvent(
+                                type=StreamEventType.HEADERS_RECEIVED,
+                                timestamp=time.perf_counter(),
+                            ))
+                        acc = _ResponsesStreamAccumulator()
+                        stream_obj = raw
+                        event_cls = (StreamEvent, StreamEventType) if _emit else None
+
+                        async def _consume_async(live=None):
+                            nonlocal raw, responses_streamed_text
+                            async for evt in stream_obj:
+                                emitted, live_kind = acc.apply_event(
+                                    evt,
+                                    request_start_perf=request_start_perf,
+                                    event_cls=event_cls,
+                                )
+                                if acc.first_token_emitted:
+                                    responses_streamed_text = True
+                                for sev in emitted:
+                                    await _emit_event(sev)
+                                if live is not None and live_kind:
+                                    if live_kind == "text":
+                                        _live_update(live, display_fn, acc.full_response_text, start_time)
+                                    elif live_kind == "reasoning" and reasoning_steps:
+                                        _live_update(
+                                            live,
+                                            display_fn,
+                                            f"{acc.full_response_text}\n[Reasoning: {acc.reasoning_content}]",
+                                            start_time,
+                                        )
+                                if acc.failed_response is not None:
+                                    raw = acc.failed_response
+                                    break
+
+                        try:
+                            if display_fn:
+                                Live = _get_rich_live()
+                                with Live(
+                                    display_fn("", start_time),
+                                    console=console,
+                                    refresh_per_second=10,
+                                    transient=True,
+                                    vertical_overflow="ellipsis",
+                                    auto_refresh=True,
+                                ) as live:
+                                    await _consume_async(live)
+                                console.print()
+                            else:
+                                await _consume_async()
+                        finally:
+                            close_fn = getattr(stream_obj, "close", None)
+                            if callable(close_fn):
+                                closed = close_fn()
+                                if inspect.isawaitable(closed):
+                                    await closed
+
+                        if acc.failed_response is not None:
+                            raw = acc.failed_response
+                        elif acc.completed_response is not None:
+                            raw = acc.completed_response
+                        else:
+                            raw = {"status": "failed", "output": None}
+                        final_response = acc.build_completion(self, model)
+                        if not final_response.choices or final_response.choices[0].message is None:
+                            raise ValueError("LLM returned empty or filtered response")
+                        response_text = final_response.choices[0].message.content or ""
+                        if display_fn and not acc.full_response_text and response_text:
+                            from rich.markdown import Markdown
+                            console.print(Markdown(response_text))
+                        if _emit:
+                            now = time.perf_counter()
+                            if not acc.first_token_emitted and response_text:
+                                await _emit_event(StreamEvent(
+                                    type=StreamEventType.FIRST_TOKEN,
+                                    timestamp=now,
+                                    content=response_text,
+                                ))
+                                acc.last_content_time = now
+                            if acc.last_content_time is not None:
+                                await _emit_event(StreamEvent(
+                                    type=StreamEventType.LAST_TOKEN,
+                                    timestamp=acc.last_content_time,
+                                ))
+                            await _emit_event(StreamEvent(
+                                type=StreamEventType.STREAM_END,
+                                timestamp=time.perf_counter(),
+                                metadata={"responses_api": True, "event_count": acc.event_count},
+                            ))
+                        return final_response
+
                     final_response = self._responses_to_chat_completion(raw)
                     
                     # Display the response text if display_fn provided
@@ -2587,11 +3008,6 @@ class OpenAIClient:
                     # Emit stream events for compatibility
                     if _emit:
                         now = time.perf_counter()
-                        async def _emit_event(evt):
-                            if asyncio.iscoroutinefunction(stream_callback):
-                                await stream_callback(evt)
-                            else:
-                                stream_callback(evt)
                         if response_text:
                             await _emit_event(StreamEvent(
                                 type=StreamEventType.FIRST_TOKEN,
@@ -2610,7 +3026,7 @@ class OpenAIClient:
                 except (FileNotFoundError, InterruptedError, ValueError):
                     raise
                 except Exception as e:
-                    if response_failed(raw) or not _responses_error_should_fallback(e):
+                    if responses_streamed_text or response_failed(raw) or not _responses_error_should_fallback(e):
                         raise
                     self.logger.warning(f"Responses API async streaming failed, falling back: {redact_outbound(str(e))}")
                     responses_failure = resp_params and (e, resp_params)

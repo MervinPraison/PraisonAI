@@ -192,7 +192,7 @@ class TestOpenAIClientStreamFallback:
         assert before_request.await_count == 2
         assert order == [
             ("before_request", None),
-            ("create", None),
+            ("create", True),
             ("before_request", None),
             ("create", False),
         ]
