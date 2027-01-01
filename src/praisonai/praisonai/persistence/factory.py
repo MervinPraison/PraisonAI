@@ -53,19 +53,21 @@ def create_conversation_store(
     # Validate mode parameter
     if mode not in ("sync", "async", "auto"):
         raise ValueError(f"Invalid conversation mode: {mode}. Expected sync|async|auto")
-    
-    # Handle sync/async mode routing
-    if mode == "sync" and backend in ("sqlite", "postgres", "mysql"):
-        backend_name = f"sync_{backend}"
+
+    registry = registry or get_default_registry("conversation")
+
+    # Handle sync/async mode routing.
+    # mode="auto" routes to the safe sync_{backend} store when registered
+    # (never silently returning an async-only store under a running event loop,
+    # which would break sync callers under FastAPI / pytest-asyncio).
+    if mode in ("sync", "auto") and backend in ("sqlite", "postgres", "mysql"):
+        candidate = f"sync_{backend}"
+        backend_name = candidate if registry.has(candidate) else backend
     elif mode == "async" and backend in ("sqlite", "postgres", "mysql"):
         backend_name = f"async_{backend}"
-    elif mode == "auto":
-        # Legacy behavior - use existing backend as-is
-        backend_name = backend
     else:
         backend_name = backend
-    
-    registry = registry or get_default_registry("conversation")
+
     return registry.create(backend_name, url=url, **options)
 
 
@@ -152,12 +154,17 @@ def create_stores_from_config(config: PersistenceConfig) -> Dict[str, Any]:
         mode = conversation_options.pop("mode", "auto")
         
         # Forward an explicit opt-out of DDL to backends that accept it.
-        # sqlite/postgres/mysql in sync/async mode route to other stores, of which
-        # only async_postgres accepts it (routing in create_conversation_store is
-        # case-sensitive; registry is not).
+        # sqlite/postgres/mysql in sync/auto/async mode route to other stores, of
+        # which only async_postgres and plain postgres/mysql accept it.
         backend = config.conversation_store
-        routed = mode in ("sync", "async") and backend in ("sqlite", "postgres", "mysql")
-        target = f"{mode}_{backend}" if routed else backend.lower()
+        if mode in ("sync", "auto") and backend in ("sqlite", "postgres", "mysql"):
+            conv_registry = get_default_registry("conversation")
+            candidate = f"sync_{backend}"
+            target = candidate if conv_registry.has(candidate) else backend.lower()
+        elif mode == "async" and backend in ("sqlite", "postgres", "mysql"):
+            target = f"async_{backend}"
+        else:
+            target = backend.lower()
         if not config.auto_create_tables and target in _AUTO_CREATE_TABLES_BACKENDS:
             conversation_options.setdefault("auto_create_tables", False)
         

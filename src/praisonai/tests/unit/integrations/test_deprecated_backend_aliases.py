@@ -74,8 +74,13 @@ def test_live_names_do_not_warn(name):
 def test_wildcard_import_preserves_existing_aliases():
     import praisonai
 
-    # Importing every top-level export also requires the optional deployment package.
-    assert _SANDBOXED.issubset(praisonai.__all__)
+    # Legacy deprecated aliases stay lazily importable via __getattr__ on the
+    # top-level package while __all__ advertises only canonical names.
+    assert _SANDBOXED.isdisjoint(praisonai.__all__)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        for name in _SANDBOXED:
+            assert getattr(praisonai, name) is not None
     namespace = {}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)

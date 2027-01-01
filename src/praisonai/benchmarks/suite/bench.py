@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -101,14 +102,55 @@ def log(msg: str) -> None:
     print(f"[{dt.datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
+_CREDENTIAL_PROXY_VARS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "ftp_proxy",
+)
+
+
+def _redact_proxy_credentials(text: str, env: dict[str, str] | None = None) -> str:
+    """Redact ``user:pass@`` from configured proxy URL values across ``text``.
+
+    Operates on the full text before any truncation slice so credentials
+    straddling a slice boundary cannot survive. Intentionally ignores
+    ``NO_PROXY`` / ``no_proxy``.
+    """
+    if not text:
+        return text
+    src = os.environ if env is None else env
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for var in _CREDENTIAL_PROXY_VARS:
+        raw = (src.get(var) or "").strip()
+        if not raw or "@" not in raw:
+            continue
+        parsed = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
+        if not parsed.netloc or "@" not in parsed.netloc:
+            continue
+        userinfo, _, _ = parsed.netloc.rpartition("@")
+        if not userinfo:
+            continue
+        for candidate in (f"{userinfo}@", f"{urllib.parse.unquote(userinfo)}@"):
+            if candidate != "@" and candidate not in seen:
+                seen.add(candidate)
+                tokens.append(candidate)
+    if not tokens:
+        return text
+    # Longest first so a shorter substring never leaves a partial credential behind.
+    for token in sorted(tokens, key=len, reverse=True):
+        text = text.replace(token, "[REDACTED]@")
+    return text
+
+
 def run(cmd, *, env=None, timeout=1800, cwd=None, check=True, capture=True) -> subprocess.CompletedProcess:
     r = subprocess.run([str(c) for c in cmd], env=env, timeout=timeout, cwd=cwd, text=True,
                        stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE if capture else None,
                        stderr=subprocess.PIPE if capture else None)
     if check and r.returncode != 0:
+        safe_stderr = _redact_proxy_credentials(r.stderr or "", env)[-3000:]
         raise RuntimeError(f"command failed ({r.returncode}): {' '.join(map(str, cmd))}\n"
-                           f"{(r.stderr or '')[-3000:]}")
+                           f"{safe_stderr}")
     return r
 
 
@@ -122,8 +164,9 @@ def run_worker(cmd, *, env, timeout, cwd, out: Path, who: str = "worker") -> dic
         return {"status": "error", "error": f"{who} timed out after {timeout} s"}
     wall = time.perf_counter() - t
     if not out.exists():
+        safe_stderr = _redact_proxy_credentials(r.stderr or "", env)[-1500:]
         return {"status": "error", "error": f"{who} exited {r.returncode} without output",
-                "stderr": (r.stderr or "")[-1500:]}
+                "stderr": safe_stderr}
     try:
         res = json.loads(out.read_text())
     except (OSError, ValueError) as e:  # e.g. a crash while writing

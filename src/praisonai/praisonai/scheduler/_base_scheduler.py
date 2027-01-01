@@ -825,3 +825,123 @@ class _BaseAgentScheduler:
                     continue
         except Exception as e:
             logger.debug("Failed to load persisted last_run_at: %s", e)
+
+    # ------------------------------------------------------------------
+    # Shared factory constructors & YAML start helper
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _recipe_executor_cls(cls) -> Type:
+        """Return the recipe executor-agent wrapper class for this scheduler."""
+        raise NotImplementedError(
+            f"{cls.__name__} must implement _recipe_executor_cls()"
+        )
+
+    @classmethod
+    def _blueprint_agent_cls(cls) -> Type:
+        """Return the blueprint agent wrapper class for this scheduler."""
+        raise NotImplementedError(
+            f"{cls.__name__} must implement _blueprint_agent_cls()"
+        )
+
+    @classmethod
+    def from_yaml(
+        cls,
+        yaml_path: str = "agents.yaml",
+        interval_override: Optional[str] = None,
+        max_retries_override: Optional[int] = None,
+        timeout_override: Optional[int] = None,
+        max_cost_override: Optional[float] = None,
+        on_success: Optional[Callable] = None,
+        on_failure: Optional[Callable] = None,
+    ):
+        """Create a scheduler instance from an agents.yaml file."""
+        return build_from_yaml(
+            cls,
+            yaml_path=yaml_path,
+            interval_override=interval_override,
+            max_retries_override=max_retries_override,
+            timeout_override=timeout_override,
+            max_cost_override=max_cost_override,
+            on_success=on_success,
+            on_failure=on_failure,
+        )
+
+    def start_from_yaml_config(self):
+        """Start scheduler using configuration from ``from_yaml()`` / ``from_recipe()`` / ``from_blueprint()``."""
+        if not hasattr(self, '_yaml_schedule_config'):
+            raise ValueError("No YAML configuration found. Use from_yaml() first.")
+
+        schedule_config = self._yaml_schedule_config
+        interval = schedule_config.get('interval', 'hourly')
+        max_retries = schedule_config.get('max_retries', 3)
+        run_immediately = schedule_config.get('run_immediately', False)
+
+        return self.start(
+            interval,
+            max_retries,
+            run_immediately,
+            timezone=schedule_config.get('tz'),
+        )
+
+    @classmethod
+    def from_recipe(
+        cls,
+        recipe_name: str,
+        *,
+        input_data: Any = None,
+        config: Optional[Dict[str, Any]] = None,
+        interval_override: Optional[str] = None,
+        max_retries_override: Optional[int] = None,
+        timeout_override: Optional[int] = None,
+        max_cost_override: Optional[float] = None,
+        deliver: str = "",
+        on_success: Optional[Callable] = None,
+        on_failure: Optional[Callable] = None,
+    ):
+        """Create a scheduler instance from a recipe name."""
+        return build_from_recipe(
+            cls,
+            cls._recipe_executor_cls(),
+            recipe_name,
+            input_data=input_data,
+            config=config,
+            interval_override=interval_override,
+            max_retries_override=max_retries_override,
+            timeout_override=timeout_override,
+            max_cost_override=max_cost_override,
+            deliver=deliver,
+            on_success=on_success,
+            on_failure=on_failure,
+        )
+
+    @classmethod
+    def from_blueprint(
+        cls,
+        blueprint_name: str,
+        *,
+        slots: Optional[Dict[str, Any]] = None,
+        deliver: str = "",
+        agent_id: str = "",
+        interval_override: Optional[str] = None,
+        max_retries_override: Optional[int] = None,
+        timeout_override: Optional[int] = None,
+        max_cost_override: Optional[float] = None,
+        on_success: Optional[Callable] = None,
+        on_failure: Optional[Callable] = None,
+    ):
+        """Create a scheduler instance from a blueprint template."""
+        return build_from_blueprint(
+            cls,
+            cls._blueprint_agent_cls(),
+            blueprint_name,
+            slots=slots,
+            deliver=deliver,
+            agent_id=agent_id,
+            interval_override=interval_override,
+            max_retries_override=max_retries_override,
+            timeout_override=timeout_override,
+            max_cost_override=max_cost_override,
+            on_success=on_success,
+            on_failure=on_failure,
+        )

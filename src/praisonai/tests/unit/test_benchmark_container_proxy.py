@@ -161,3 +161,63 @@ def test_container_build_failure_does_not_leak_proxy_credentials(tmp_path, monke
     assert "--build-arg HTTPS_PROXY" in err
     assert token not in err
     assert user not in err
+
+
+def test_run_redacts_proxy_credentials_across_full_stderr_before_slicing(monkeypatch):
+    import pytest
+
+    bench = _load_bench()
+    _clear_proxies(monkeypatch)
+    user = "corpuser"
+    token = "s3cr3t-proxy-pass"
+    monkeypatch.setenv("HTTPS_PROXY", _proxy_url(user, token, "proxy.corp:8080"))
+    monkeypatch.setenv("NO_PROXY", "localhost,internal.corp")
+
+    # Place a credentialed proxy URL straddling the -3000 boundary AND another near the tail.
+    url = _proxy_url(user, token, "proxy.corp:8080")
+    stderr = ("A" * 500) + url + ("B" * 2990) + f" failed via {url} (NO_PROXY=localhost,internal.corp)"
+
+    monkeypatch.setattr(
+        bench.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=stderr),
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        bench.run(["docker", "build", "."])
+
+    msg = str(exc_info.value)
+    assert token not in msg
+    assert user not in msg
+    assert "[REDACTED]@proxy.corp:8080" in msg
+    assert "NO_PROXY=localhost,internal.corp" in msg
+
+
+def test_run_redacts_credential_split_at_3000_boundary(monkeypatch):
+    import pytest
+
+    bench = _load_bench()
+    _clear_proxies(monkeypatch)
+    user = "splituser"
+    token = "split-secret-token"
+    url = _proxy_url(user, token, "proxy.corp:8080")
+    monkeypatch.setenv("http_proxy", url)
+
+    # Put `http://splituser:` before the -3000 cut so `split-secret-token@proxy.corp:8080`
+    # would otherwise survive if slicing happened before redaction.
+    tail = "X" * (3000 - len(f"{token}@proxy.corp:8080"))
+    stderr = f"prefix {url}{tail}"
+
+    monkeypatch.setattr(
+        bench.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=stderr),
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        bench.run(["docker", "build", "."])
+
+    msg = str(exc_info.value)
+    assert token not in msg
+    assert user not in msg
+    assert "[REDACTED]@proxy.corp:8080" in msg

@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 
 
 def _anthropic_loader() -> Type:
-    from .managed_agents import AnthropicManagedAgent
-    return AnthropicManagedAgent
+    from .hosted_agent import HostedAgent
+    return HostedAgent
 
 
 def _openai_hosted_loader() -> Type:

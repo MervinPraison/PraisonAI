@@ -107,6 +107,45 @@ def test_call_server_dotenv_respects_disabled_and_existing_env(tmp_path, monkeyp
     assert os.environ.get("PRAISONAI_TEST_DOTENV_SENTINEL") == "from_shell"
 
 
+def test_call_server_dotenv_interpolation_prefers_existing_shell_env(tmp_path, monkeypatch, call_mod):
+    pytest.importorskip("dotenv")
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.setenv("PRAISONAI_TEST_INTERP_BASE", "from_shell")
+    monkeypatch.delenv("PRAISONAI_TEST_INTERP_DERIVED", raising=False)
+    (tmp_path / ".env").write_text(
+        "PRAISONAI_TEST_INTERP_BASE=from_file\n"
+        "PRAISONAI_TEST_INTERP_DERIVED=prefix-${PRAISONAI_TEST_INTERP_BASE}\n"
+    )
+    monkeypatch.chdir(tmp_path)
+
+    try:
+        call_mod._load_dotenv()
+        assert os.environ.get("PRAISONAI_TEST_INTERP_BASE") == "from_shell"
+        assert os.environ.get("PRAISONAI_TEST_INTERP_DERIVED") == "prefix-from_shell"
+    finally:
+        os.environ.pop("PRAISONAI_TEST_INTERP_DERIVED", None)
+
+
+def test_call_server_dotenv_applies_newly_added_loglevel(tmp_path, monkeypatch, call_mod):
+    import logging
+
+    pytest.importorskip("dotenv")
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.delenv("LOGLEVEL", raising=False)
+    prev_level = call_mod.logger.level
+    call_mod.logger.setLevel(logging.WARNING)
+    (tmp_path / ".env").write_text("LOGLEVEL=DEBUG\n")
+    monkeypatch.chdir(tmp_path)
+
+    try:
+        call_mod._load_dotenv()
+        assert os.environ.get("LOGLEVEL") == "DEBUG"
+        assert call_mod.logger.level == logging.DEBUG
+    finally:
+        os.environ.pop("LOGLEVEL", None)
+        call_mod.logger.setLevel(prev_level)
+
+
 def test_legacy_constants_read_live(monkeypatch, call_mod):
     monkeypatch.setenv("CALL_SERVER_TOKEN", "first")
     monkeypatch.setenv("MAX_REQUESTS_PER_WINDOW", "7")
