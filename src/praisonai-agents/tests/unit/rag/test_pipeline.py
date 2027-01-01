@@ -727,3 +727,35 @@ def test_anonymous_labels_follow_retained_passages_in_context_and_answer():
     assert [pack.context[a:b] for a, b in pack.metadata["chunk_spans"]] == [
         "Refund within 30 days", "Keep the receipt",
     ]
+
+
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_retrieval_identifiers_reach_public_citations(as_dict):
+    from praisonaiagents.knowledge.retrieval import RetrievalResult
+    from praisonaiagents.rag.pipeline import RAG
+
+    hit = RetrievalResult(text="Payment terms", score=0.9, doc_id="contract", chunk_index=0)
+    store = MagicMock()
+    store.search.return_value = [hit.to_dict() if as_dict else hit]
+    pack = RAG(knowledge=store).retrieve("terms")
+    citation, = pack.citations
+    assert (citation.doc_id, citation.chunk_id) == ("contract", "0")
+    assert citation.id == "1"
+    assert hit.metadata == {}
+
+
+def test_citation_id_precedence_and_zero_values():
+    from praisonaiagents.rag.pipeline import DefaultCitationFormatter
+
+    hits = [
+        {"text": "A", "id": "store", "doc_id": "document", "chunk_index": 3,
+         "metadata": {"doc_id": "old", "chunk_id": "part"}},
+        {"text": "B", "id": 0, "metadata": {"doc_id": "fallback", "chunk_id": 0}},
+        {"text": "C", "metadata": {"doc_id": "meta"}, "doc_id": "top", "chunk_id": "top-part"},
+        {"text": "D"},
+    ]
+    citations = DefaultCitationFormatter().format(hits, start_id=7)
+    assert [(c.doc_id, c.chunk_id) for c in citations] == [
+        ("store", "part"), ("0", "0"), ("meta", "top-part"), (None, None),
+    ]
+    assert [c.id for c in citations] == ["7", "8", "9", "10"]
