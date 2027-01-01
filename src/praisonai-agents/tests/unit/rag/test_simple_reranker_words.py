@@ -8,7 +8,25 @@ passages that reach the model.
 import pytest
 
 from praisonaiagents import Agent, KnowledgeConfig
+from praisonaiagents.knowledge.chunking import Chunking
 from praisonaiagents.rag.retriever import SimpleReranker
+
+
+class _OfflineChunk:
+    def __init__(self, text: str):
+        self.text = text
+
+
+class _OfflineChunker:
+    """Deterministic local chunker so this unit test never touches huggingface.co."""
+
+    def __init__(self, **kwargs):
+        pass
+
+    def __call__(self, text):
+        if isinstance(text, list):
+            return [[_OfflineChunk(item)] for item in text]
+        return [_OfflineChunk(text)]
 
 
 def _overlap(query, text):
@@ -54,6 +72,11 @@ def test_a_query_of_only_common_words_still_compares_them():
 def test_rerank_keeps_the_passage_that_answers_the_question(tmp_path, monkeypatch):
     monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        Chunking,
+        "SUPPORTED_CHUNKERS",
+        {name: _OfflineChunker for name in Chunking.CHUNKER_PARAMS},
+    )
     docs = tmp_path / "docs"
     docs.mkdir()
     passages = {

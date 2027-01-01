@@ -46,3 +46,37 @@ def test_config_examples_construct():
         args = [_value(a, placeholders) for a in node.args]
         kwargs = {k.arg: _value(k.value, placeholders) for k in node.keywords}
         cls(*args, **kwargs)
+
+
+def test_required_middleware_hook_examples_return_value():
+    """@before_tool / @before_model / @after_model examples must return their input.
+
+    hooks/middleware.py:_require() raises TypeError when any of these hooks
+    returns None, so print-only examples in AGENTS.md fail if copied verbatim.
+    """
+    required_hooks = {"before_tool", "before_model", "after_model"}
+    checked = 0
+    for block in re.findall(r"```python\n(.*?)```", _read("AGENTS.md"), re.S):
+        if not any(f"@{name}" in block for name in required_hooks):
+            continue
+        tree = ast.parse(block)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            decorators = {
+                dec.id for dec in node.decorator_list if isinstance(dec, ast.Name)
+            }
+            if not (decorators & required_hooks):
+                continue
+            checked += 1
+            returns = [
+                sub for sub in ast.walk(node)
+                if isinstance(sub, ast.Return)
+                and sub.value is not None
+                and not (isinstance(sub.value, ast.Constant) and sub.value.value is None)
+            ]
+            assert returns, (
+                f"Hook example {node.name!r} decorated with {sorted(decorators & required_hooks)} "
+                "must return its event/request/response instead of None"
+            )
+    assert checked >= 1
