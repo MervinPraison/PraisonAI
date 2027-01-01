@@ -4,10 +4,9 @@
 
 import { createQueryRewriterAgent } from '../../agent/query-rewriter';
 import { resolveConfig } from '../config/resolve';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, handleCommandError } from '../output/errors';
 
 export interface QueryRewriteOptions {
   model?: string;
@@ -24,13 +23,7 @@ export async function execute(args: string[], options: QueryRewriteOptions): Pro
   const config = resolveConfig(options);
 
   if (!query) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a query to rewrite'));
-    } else {
-      await pretty.error('Please provide a query to rewrite');
-      await pretty.dim('Usage: praisonai-ts query-rewrite "your search query"');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a query to rewrite', 'Usage: praisonai-ts query-rewrite "your search query"');
   }
 
   const startTime = Date.now();

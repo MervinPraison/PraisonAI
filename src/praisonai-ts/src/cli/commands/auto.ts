@@ -4,10 +4,10 @@
 
 import { AutoAgents, createAutoAgents } from '../../auto';
 import { resolveConfig } from '../config/resolve';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
 import { COMMANDS, EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
 
 export interface AutoOptions {
   model?: string;
@@ -24,13 +24,7 @@ export async function execute(args: string[], options: AutoOptions): Promise<voi
   const config = resolveConfig(options);
 
   if (!topic) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a topic for auto-generation'));
-    } else {
-      await pretty.error('Please provide a topic for auto-generation');
-      await pretty.dim('Usage: praisonai-ts auto "Create a research team"');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a topic for auto-generation', 'Usage: praisonai-ts auto "Create a research team"');
   }
 
   const patterns = COMMANDS.auto.flags?.find(({ name }) => name === 'pattern')?.enum ?? [];

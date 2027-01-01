@@ -2,10 +2,9 @@
  * DB command - Database adapter management with full operations
  */
 
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, exitWithError, handleCommandError } from '../output/errors';
+import { exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 import { randomUUID } from '../../utils/uuid';
 import { redactText } from '../../observability/redact';
@@ -49,16 +48,12 @@ async function connectDb(args: string[], options: DbOptions, outputFormat: strin
   const dbUrl = args[0];
 
   if (!dbUrl) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Usage: db connect <url> (e.g., sqlite:./data.db)'));
-    } else {
-      await pretty.error('Usage: db connect <url>');
-      await pretty.dim('Examples:');
-      await pretty.dim('  db connect sqlite:./data.db');
-      await pretty.dim('  db connect postgres://user:pass@host:5432/db');
-      await pretty.dim('  db connect redis://localhost:6379');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Usage: db connect <url> (e.g., sqlite:./data.db)', [
+      'Examples:',
+      '  db connect sqlite:./data.db',
+      '  db connect postgres://user:pass@host:5432/db',
+      '  db connect redis://localhost:6379',
+    ]);
   }
 
   if (outputFormat !== 'json') {
@@ -147,12 +142,7 @@ async function testDb(args: string[], options: DbOptions, outputFormat: string):
       await pretty.plain('  ✓ Delete session');
     }
   } catch (error: any) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.UNKNOWN, `Test failed: ${error.message}`));
-    } else {
-      await pretty.error(`Test failed: ${error.message}`);
-    }
-    process.exit(EXIT_CODES.RUNTIME_ERROR);
+    await exitWithError(outputFormat, `Test failed: ${error.message}`);
   }
 }
 

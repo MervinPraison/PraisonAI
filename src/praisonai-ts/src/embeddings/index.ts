@@ -149,6 +149,23 @@ export function settingsOf(own?: EmbeddingOptions): EmbeddingConfig {
 }
 
 /**
+ * Shared embedding settings for an agent that named no model of its own:
+ * `setEmbeddingConfig()`, then `PRAISONAI_EMBEDDING_MODEL`, `OPENAI_EMBEDDING_MODEL`,
+ * and `fallback`. When the agent has its own connection (`apiKey`/`baseUrl`),
+ * global connection credentials are omitted so they are not mixed.
+ * @internal
+ */
+export function sharedEmbeddingSettings(
+  ownConnection: boolean,
+  fallback: string = DEFAULT_EMBEDDING_MODELS.openai,
+): EmbeddingOptions {
+  const { apiKey, baseUrl, headers, ...shared } = _globalConfig;
+  const model = shared.model || (shared.provider ? undefined
+    : getEnv('PRAISONAI_EMBEDDING_MODEL') || getEnv('OPENAI_EMBEDDING_MODEL') || fallback);
+  return { ...shared, model, ...(ownConnection ? {} : { apiKey, baseUrl, headers }) };
+}
+
+/**
  * The settings of `agent.embed()`. A key or an address of `setEmbeddingConfig()` comes first. Else those
  * of the agent serve the models of its own provider, and an address of its own in OpenAI's format also
  * the names that say nothing. A Claude key is not for Voyage.
@@ -300,24 +317,33 @@ export const embeddings = aembeddings;
 // ============================================================================
 
 /**
+ * Cosine similarity between two vectors; returns 0 on length mismatch or zero-norm vectors.
+ * @internal
+ */
+export function cosineSimilaritySafe(a: number[], b: number[]): number {
+  if (a.length !== b.length) return 0;
+
+  let dotProduct = 0;
+  let normA = 0;
+  let normB = 0;
+
+  for (let i = 0; i < a.length; i++) {
+    dotProduct += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+
+  return normA === 0 || normB === 0 ? 0 : dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+/**
  * Calculate cosine similarity between two embeddings.
  */
 export function cosineSimilarity(a: number[], b: number[]): number {
   if (a.length !== b.length) {
     throw new Error('Embeddings must have same dimensions');
   }
-  
-  let dotProduct = 0;
-  let normA = 0;
-  let normB = 0;
-  
-  for (let i = 0; i < a.length; i++) {
-    dotProduct += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-  
-  return normA === 0 || normB === 0 ? 0 : dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+  return cosineSimilaritySafe(a, b);
 }
 
 /**

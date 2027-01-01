@@ -61,13 +61,15 @@ const TIMEOUT_MS = 30_000;
 
 /** The keyless way: the `web_search` tool of Parallel's public MCP server. */
 async function searchWithoutKey(objective: string, query: string, signal?: AbortSignal): Promise<unknown> {
-  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-  const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
-  const client = new Client({ name: 'praisonai', version: '1.0.0' });
+  const { openMCPClient } = await import('../../mcp/connect');
   const link = linkAbortSignal(signal);
   const options = { signal: link.signal, timeout: TIMEOUT_MS };
+  let client: Awaited<ReturnType<typeof openMCPClient>>['client'] | undefined;
   try {
-    await client.connect(new StreamableHTTPClientTransport(new URL(PARALLEL_MCP_URL)), options);
+    ({ client } = await openMCPClient(
+      { type: 'http', url: PARALLEL_MCP_URL, oauth: false },
+      { name: 'praisonai', version: '1.0.0', timeout: TIMEOUT_MS, signal: link.signal },
+    ));
     const answer = await client.callTool({ name: 'web_search', arguments: { objective, search_queries: [query] } }, undefined, options);
     const text = (answer.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? '').join('');
     if (answer.isError) throw new Error(`Parallel search failed: ${text.slice(0, 300)}`);
@@ -78,7 +80,7 @@ async function searchWithoutKey(objective: string, query: string, signal?: Abort
     }
   } finally {
     link.unlink();
-    await client.close().catch(() => {});
+    await client?.close().catch(() => {});
   }
 }
 

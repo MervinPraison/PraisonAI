@@ -53,19 +53,38 @@ export function createToolDiscoveryClient(
 }
 
 /** Connect within `timeout` ms. The SDK limits only the first request, not the wait for the connection before it. */
-export async function connectWithin(client: Client, transport: Parameters<Client['connect']>[0], timeout = 60_000): Promise<void> {
+export async function connectWithin(
+  client: Client,
+  transport: Parameters<Client['connect']>[0],
+  timeout = 60_000,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      // As the SDK reports a request that timed out.
-      reject(Object.assign(new Error(`MCP error -32001: Request timed out. The server did not answer within ${timeout} ms.`), { code: -32001 }));
-      transport.close().catch(() => {});
-    }, timerDelay(timeout));
-  });
+  let onAbort: (() => void) | undefined;
+  const guards: Array<Promise<never>> = [
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        // As the SDK reports a request that timed out.
+        reject(Object.assign(new Error(`MCP error -32001: Request timed out. The server did not answer within ${timeout} ms.`), { code: -32001 }));
+        transport.close().catch(() => {});
+      }, timerDelay(timeout));
+    }),
+  ];
+  if (signal) {
+    guards.push(new Promise<never>((_, reject) => {
+      onAbort = () => {
+        reject(signal.reason);
+        transport.close().catch(() => {});
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }));
+  }
   try {
-    await Promise.race([client.connect(transport, { timeout }), late]);
+    await Promise.race([client.connect(transport, signal ? { timeout, signal } : { timeout }), ...guards]);
   } finally {
     clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
 }
 

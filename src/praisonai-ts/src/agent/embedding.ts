@@ -5,8 +5,8 @@
  * Generates embeddings for text using embedding models.
  */
 
-import { cosineSimilarity, getEmbeddingConfig, mergeSettings } from '../embeddings';
-import { connectionOf, getEnv } from '../llm/openaiClientOptions';
+import { DEFAULT_EMBEDDING_MODELS, cosineSimilarity, mergeSettings, sharedEmbeddingSettings } from '../embeddings';
+import { connectionOf } from '../llm/openaiClientOptions';
 import type { EmbeddingOptions } from '../llm/embeddings';
 import { setHidden } from '../utils/hidden';
 
@@ -114,7 +114,7 @@ export interface EmbeddingAgentConfig {
  * ```
  */
 export class EmbeddingAgent {
-  static readonly DEFAULT_MODEL = 'text-embedding-3-small';
+  static readonly DEFAULT_MODEL = DEFAULT_EMBEDDING_MODELS.openai;
 
   readonly name: string;
   private readonly model?: string;
@@ -148,22 +148,9 @@ export class EmbeddingAgent {
     const signals = [own.abortSignal, timeout ? AbortSignal.timeout(timeout * 1000) : undefined].filter((each) => each !== undefined);
     const named = mergeSettings({ model: this.model, provider, dimensions, apiKey: apiKey || undefined, baseUrl: apiBase || undefined }, own);
     return {
-      ...(named.model ? named : mergeSettings(this.sharedSettings(Boolean(named.apiKey || named.baseUrl)), named)),
+      ...(named.model ? named : mergeSettings(sharedEmbeddingSettings(Boolean(named.apiKey || named.baseUrl), EmbeddingAgent.DEFAULT_MODEL), named)),
       ...(signals.length > 0 ? { abortSignal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] } : {}),
     };
-  }
-
-  /**
-   * The model of `setEmbeddingConfig()`, for an agent that names none, so that its vectors
-   * match those of `embed()`. A key and an address belong together: with one of its own, the
-   * agent does not get the other from there.
-   */
-  private sharedSettings(ownConnection: boolean): EmbeddingOptions {
-    const { apiKey, baseUrl, headers, ...shared } = getEmbeddingConfig();
-    // A provider without a model has a default of its own.
-    const model = shared.model || (shared.provider ? undefined
-      : getEnv('PRAISONAI_EMBEDDING_MODEL') || getEnv('OPENAI_EMBEDDING_MODEL') || EmbeddingAgent.DEFAULT_MODEL);
-    return { ...shared, model, ...(ownConnection ? {} : { apiKey, baseUrl, headers }) };
   }
 
   private log(message: string): void {

@@ -57,17 +57,21 @@ export interface EmbedManyResult {
 const LOADERS: Record<string, () => Promise<any>> = { openai: loadOpenAIProvider, google: loadGoogleProvider };
 
 /**
- * The AI SDK's model, for OpenAI and Google with the keys of the environment. Every other
- * vendor, and one with a key, an address or a size of its own, is for `embed()` of the package.
+ * The AI SDK's model and resolved settings, for OpenAI and Google with the keys of the environment.
+ * Every other vendor, and one with a key, an address or a size of its own, is for `embed()` of the package.
  */
-async function resolveEmbeddingModel(options: EmbedOptions | EmbedManyOptions): Promise<any> {
+async function resolveAISDKEmbedding(
+  options: EmbedOptions | EmbedManyOptions,
+  caller: 'aiEmbed' | 'aiEmbedMany',
+): Promise<{ sdk: any; model: any; maxRetries?: number } | undefined> {
   const settings = settingsOf({ ...options, headers: undefined });
   const provider = vendorOf(settings) ?? 'openai';
   if (!settings.model || !LOADERS[provider] || settings.apiKey || settings.baseUrl || settings.dimensions || settings.headers || settings.fetch || settings.backend === 'native') return undefined;
   checkModelRequest(settings.model);
   try {
-    await requireAISDK('aiEmbed');
-    return (await LOADERS[provider]()).embedding(settings.model.replace(/^[^/]*\//, ''));
+    const sdk = await requireAISDK(caller);
+    const model = (await LOADERS[provider]()).embedding(settings.model.replace(/^[^/]*\//, ''));
+    return { sdk, model, maxRetries: settings.maxRetries };
   } catch (error: any) {
     // The package's own client has OpenAI's models, and says what to install for the others.
     if (error instanceof MissingDependencyError || isMissingPackage(error, `@ai-sdk/${provider}`)) return undefined;
@@ -88,19 +92,17 @@ async function resolveEmbeddingModel(options: EmbedOptions | EmbedManyOptions): 
  * ```
  */
 export async function embed(options: EmbedOptions): Promise<EmbedResult> {
-  const model = await resolveEmbeddingModel(options);
-  if (!model) {
+  const resolved = await resolveAISDKEmbedding(options, 'aiEmbed');
+  if (!resolved) {
     const { value, ...rest } = options;
     const { embedding, usage } = await embedWithSettings(value, rest);
     return { embedding, usage: { tokens: usage?.tokens ?? 0 } };
   }
 
-  const sdk = await requireAISDK('aiEmbed');
-
-  const result = await sdk.embed({
-    model,
+  const result = await resolved.sdk.embed({
+    model: resolved.model,
     value: options.value,
-    maxRetries: settingsOf({ maxRetries: options.maxRetries }).maxRetries,
+    maxRetries: resolved.maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
   });
@@ -124,19 +126,17 @@ export async function embed(options: EmbedOptions): Promise<EmbedResult> {
  * ```
  */
 export async function embedMany(options: EmbedManyOptions): Promise<EmbedManyResult> {
-  const model = await resolveEmbeddingModel(options);
-  if (!model) {
+  const resolved = await resolveAISDKEmbedding(options, 'aiEmbedMany');
+  if (!resolved) {
     const { values, ...rest } = options;
     const { embeddings, usage } = await embedManyWithSettings(values, rest);
     return { embeddings, usage: usage ?? { tokens: 0 } };
   }
 
-  const sdk = await requireAISDK('aiEmbedMany');
-
-  const result = await sdk.embedMany({
-    model,
+  const result = await resolved.sdk.embedMany({
+    model: resolved.model,
     values: options.values,
-    maxRetries: settingsOf({ maxRetries: options.maxRetries }).maxRetries,
+    maxRetries: resolved.maxRetries,
     abortSignal: options.abortSignal,
     headers: options.headers,
   });

@@ -1,20 +1,11 @@
 // Types only: the SDK (and the zod/ajv it pulls in) is loaded when a client connects.
-import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import type { StreamableHTTPClientTransport, StreamableHTTPClientTransportOptions } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport, TransportSendOptions } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import { MCPTool, MCPToolInfo } from './mcpSse';
-import { connectFailed, createMcpLifecycle, createToolDiscoveryClient, discoverMcpTools } from '../utils/mcp-pagination';
+import { MCP as MCPSse } from './mcpSse';
 import { setHidden } from '../utils/hidden';
 import type { MCPOAuthOptions, MCPOAuthProvider } from '../mcp/oauth';
-
-interface ToolDefinition {
-  name: string;
-  description?: string;
-  inputSchema?: Record<string, any>;
-  annotations?: Record<string, any>;
-}
 
 /** Connection options for a remote MCP server. */
 export interface MCPConnectionOptions {
@@ -162,75 +153,23 @@ export class HTTPStreamingTransport implements Transport {
   }
 }
 
-export class MCPHttpStreaming implements Iterable<MCPTool> {
-  tools: MCPTool[] = [];
-  private client!: Client | null;
+export class MCPHttpStreaming extends MCPSse {
+  private options!: MCPConnectionOptions;
 
-  constructor(private url: string, private debug = false, private options: MCPConnectionOptions = {}) {
-    setHidden(this, { client: null, options });
-    if (debug) {
-      console.log(`MCP HTTP-Streaming client initialized for URL: ${url}`);
-    }
+  constructor(url: string, debug = false, options: MCPConnectionOptions = {}) {
+    super(url, debug);
+    setHidden(this, { options });
   }
 
-  private readonly setConnected = createMcpLifecycle(signal => this.openClient(signal), () => this.closeClient());
-
-  initialize(): Promise<void> {
-    return this.setConnected(true);
+  protected override get transportKind(): 'http' {
+    return 'http';
   }
 
-  private async openClient(signal: AbortSignal): Promise<void> {
-    try {
-      const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-      this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
-      const { connectTimeout, createTransport } = await import('../mcp/connect');
-      const transport = await createTransport({ type: 'http', url: this.url, ...this.options });
-      const { tools } = await discoverMcpTools(this.client, transport, signal, connectTimeout(transport));
-      this.tools = tools.map((t: ToolDefinition) => new MCPTool({
-        name: t.name,
-        description: t.description,
-        inputSchema: t.inputSchema,
-        annotations: t.annotations
-      }, this.client as Client));
-      
-      if (this.debug) console.log(`Initialized MCP HTTP-Streaming with ${this.tools.length} tools`);
-    } catch (error) {
-      if (this.client) {
-        await this.client.close().catch(() => {});
-        this.client = null;
-      }
-      throw connectFailed('Failed to initialize MCP HTTP-Streaming client', error);
-    }
+  protected override get clientLabel(): string {
+    return 'MCP HTTP-Streaming';
   }
 
-  [Symbol.iterator](): Iterator<MCPTool> {
-    return this.tools[Symbol.iterator]();
-  }
-
-  toOpenAITools() {
-    return this.tools.map(t => t.toOpenAITool());
-  }
-
-  close(): Promise<void> {
-    return this.setConnected(false);
-  }
-
-  private async closeClient(): Promise<void> {
-    const client = this.client;
-    this.client = null;
-    this.tools = [];
-    if (client) {
-      try {
-        await client.close();
-      } catch (error) {
-        if (this.debug) {
-          console.warn('Error closing MCP HTTP-Streaming client:', error);
-        }
-      }
-    }
-  }
-
-  get isConnected(): boolean {
-    return this.client !== null;
+  protected override getConnectionOptions(): Record<string, unknown> {
+    return this.options as Record<string, unknown>;
   }
 }

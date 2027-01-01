@@ -2,6 +2,7 @@
  * How memory and knowledge look something up: by meaning when there is an
  * embedder, by keywords when there is none.
  */
+import { cosineSimilaritySafe } from '../embeddings';
 import { embedOnce } from '../memory/memory';
 import { createKeywordSearch, type KeywordHit, type KeywordSearch, type SearchEntry } from './keyword';
 
@@ -10,19 +11,7 @@ export interface EmbeddedEntry extends SearchEntry {
 }
 
 /** Cosine similarity; 0 when the vectors do not fit together (another embedding model) or are empty. */
-export function cosineSimilarity(a: number[], b: number[]): number {
-  if (a.length !== b.length) return 0;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-  const size = Math.sqrt(normA) * Math.sqrt(normB);
-  return size === 0 ? 0 : dot / size;
-}
+export const cosineSimilarity = cosineSimilaritySafe;
 
 /** The search of one store. */
 export class EntrySearch<T extends EmbeddedEntry> {

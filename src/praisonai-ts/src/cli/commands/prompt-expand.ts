@@ -4,10 +4,9 @@
 
 import { createPromptExpanderAgent } from '../../agent/prompt-expander';
 import { resolveConfig } from '../config/resolve';
-import { outputJson, formatSuccess, formatError } from '../output/json';
+import { outputJson, formatSuccess } from '../output/json';
 import * as pretty from '../output/pretty';
-import { EXIT_CODES } from '../spec/cli-spec';
-import { ERROR_CODES, handleCommandError } from '../output/errors';
+import { exitMissingArg, handleCommandError } from '../output/errors';
 
 export interface PromptExpandOptions {
   model?: string;
@@ -23,13 +22,7 @@ export async function execute(args: string[], options: PromptExpandOptions): Pro
   const config = resolveConfig(options);
 
   if (!prompt) {
-    if (outputFormat === 'json') {
-      outputJson(formatError(ERROR_CODES.MISSING_ARG, 'Please provide a prompt to expand'));
-    } else {
-      await pretty.error('Please provide a prompt to expand');
-      await pretty.dim('Usage: praisonai-ts prompt-expand "your prompt"');
-    }
-    process.exit(EXIT_CODES.INVALID_ARGUMENTS);
+    return exitMissingArg(outputFormat, 'Please provide a prompt to expand', 'Usage: praisonai-ts prompt-expand "your prompt"');
   }
 
   const startTime = Date.now();
