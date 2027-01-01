@@ -20,7 +20,13 @@ from dataclasses import dataclass
 
 # Shared lazy display helpers (cached, thread-safe; avoid circular imports)
 from ._lazy_display import _get_console, _get_live, _get_display_functions
-from .tool_execution import _RETRY_ON_KINDS, _answer_scope, _AskedRetryError, approver_edits_scope
+from .tool_execution import (
+    ToolExecutionMixin, _RETRY_ON_KINDS, _answer_scope, _AskedRetryError, approver_edits_scope,
+)
+_DEFAULT_CHECK_POLICY = ToolExecutionMixin._check_tool_policy_and_guardrails
+_DEFAULT_CHECK_PER_TOOL_INPUT = ToolExecutionMixin._check_per_tool_input_guardrails
+_DEFAULT_APPLY_RESULT_GUARDRAILS = ToolExecutionMixin._apply_tool_result_guardrails
+_DEFAULT_APPLY_PER_TOOL_OUTPUT = ToolExecutionMixin._apply_per_tool_output_guardrails
 from .turn_lock import _bind_turn_id, _loop_lock, serial_aturn, serial_stream_turn
 from ..utils.turn_limit import acall as arun_limited, call as run_limited, tool_limit, wait_for
 from ..llm.model_providers import DEFAULT_MODEL, resolve_provider
@@ -2534,7 +2540,7 @@ Write the complete compiled report:"""
         from ..errors import ToolExecutionError
         from ..hooks.middleware import work_clock_paused
         from .tool_execution import (
-            ToolExecutionMixin, _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments,
+            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments,
             _class_tool_method, _get_base_tool_cls, _goes_by_another_name, _offered_first,
             _raised_error, _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
         )
@@ -2580,9 +2586,9 @@ Write the complete compiled report:"""
             if check is not None:
                 _needs_policy_thread = True
                 if (
-                    getattr(check, "__func__", None) is ToolExecutionMixin._check_tool_policy_and_guardrails
+                    getattr(check, "__func__", None) is _DEFAULT_CHECK_POLICY
                     and getattr(getattr(self, "_check_per_tool_input_guardrails", None), "__func__", None)
-                    is ToolExecutionMixin._check_per_tool_input_guardrails
+                    is _DEFAULT_CHECK_PER_TOOL_INPUT
                     and getattr(self, "_policy", None) is None
                     and not getattr(self, "_tool_call_guardrails", None)
                 ):
@@ -3082,9 +3088,9 @@ Write the complete compiled report:"""
                     _needs_result_guardrail_thread = True
                     if (
                         getattr(apply_result_guardrails, "__func__", None)
-                        is ToolExecutionMixin._apply_tool_result_guardrails
+                        is _DEFAULT_APPLY_RESULT_GUARDRAILS
                         and getattr(getattr(self, "_apply_per_tool_output_guardrails", None), "__func__", None)
-                        is ToolExecutionMixin._apply_per_tool_output_guardrails
+                        is _DEFAULT_APPLY_PER_TOOL_OUTPUT
                         and not getattr(self, "_tool_result_guardrails", None)
                     ):
                         _find_run_tool = getattr(self, "_find_run_tool", None)

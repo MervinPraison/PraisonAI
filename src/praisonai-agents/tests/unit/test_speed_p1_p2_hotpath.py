@@ -96,6 +96,97 @@ class TestContextPolicyAndBudgetHotPath:
         res_c = policy.compute_context_budget(messages=msgs, model="custom-speed-model")
         assert res_c.details["model_limit"] == 40960
 
+    def test_get_default_policy_covers_all_dataclass_fields(self):
+        import dataclasses
+        from praisonaiagents.context.adapters import (
+            ContextCompactionPolicyAdapter,
+            get_default_policy_impl,
+        )
+
+        expected_fields = {
+            "trigger_at",
+            "strategy",
+            "preserve_last_n_turns",
+            "max_compaction_attempts",
+            "target_utilization",
+            "aggressive_tool_truncation",
+            "model_overrides",
+        }
+        actual_fields = {f.name for f in dataclasses.fields(ContextCompactionPolicyAdapter)}
+        assert actual_fields == expected_fields
+        inst = get_default_policy_impl()
+        assert set(vars(inst).keys()) == actual_fields
+
+    def test_compute_context_budget_invalidates_on_inplace_litellm_mutation(self, monkeypatch):
+        import sys
+        from praisonaiagents.context import adapters
+        from praisonaiagents.context.policy import get_default_policy
+
+        adapters._MODEL_BUDGET_CACHE.clear()
+        policy = get_default_policy()
+        msgs = [{"role": "user", "content": "hi"}]
+
+        shared_cost = {
+            "inplace-model": {"max_input_tokens": 16000, "max_output_tokens": 2000}
+        }
+        monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(model_cost=shared_cost))
+
+        r1 = policy.compute_context_budget(messages=msgs, model="inplace-model")
+        assert r1.details["model_limit"] == 16000
+        assert r1.available_tokens == 14000
+
+        # Mutate the existing entry in-place (same dict id and len).
+        shared_cost["inplace-model"]["max_input_tokens"] = 64000
+        shared_cost["inplace-model"]["max_output_tokens"] = 4000
+        r2 = policy.compute_context_budget(messages=msgs, model="inplace-model")
+        assert r2.details["model_limit"] == 64000
+        assert r2.available_tokens == 60000
+
+        # Provider-prefixed model name resolves via base key and observes in-place updates too.
+        r3 = policy.compute_context_budget(messages=msgs, model="openai/inplace-model")
+        assert r3.details["model_limit"] == 64000
+        shared_cost["inplace-model"]["max_input_tokens"] = 32000
+        r4 = policy.compute_context_budget(messages=msgs, model="openai/inplace-model")
+        assert r4.details["model_limit"] == 32000
+
+    def test_compute_context_budget_bypasses_cache_when_bundled_cost_patched_or_non_str_model(self, monkeypatch):
+        import sys
+        from praisonaiagents.context import adapters, budgeter
+        from praisonaiagents.context.policy import get_default_policy
+
+        adapters._MODEL_BUDGET_CACHE.clear()
+        policy = get_default_policy()
+        msgs = [{"role": "user", "content": "hi"}]
+
+        # Populate cache first for a model with no live litellm module.
+        monkeypatch.delitem(sys.modules, "litellm", raising=False)
+        r_before = policy.compute_context_budget(messages=msgs, model="patched-bundled-model")
+        assert r_before.details["model_limit"] == budgeter.MODEL_LIMITS["default"]
+
+        # Patching _bundled_model_cost must bypass the cached entry.
+        monkeypatch.setattr(
+            budgeter,
+            "_bundled_model_cost",
+            lambda: {"patched-bundled-model": {"max_input_tokens": 50000, "max_output_tokens": 5000}},
+        )
+        r_after = policy.compute_context_budget(messages=msgs, model="patched-bundled-model")
+        assert r_after.details["model_limit"] == 50000
+        assert r_after.available_tokens == 45000
+
+        # Non-string models (None and unhashable dict) must not crash.
+        for bad_model in (None, {"model": "gpt-4o"}):
+            r_bad = policy.compute_context_budget(messages=msgs, model=bad_model)
+            assert r_bad.details["model_limit"] == budgeter.MODEL_LIMITS["default"]
+            assert r_bad.available_tokens > 0
+
+        # Local probe error must be logged/ignored rather than crashing budget lookup.
+        from praisonaiagents.local import embed
+
+        monkeypatch.setitem(embed._MODEL_FACTS, "broken-local", {"context_length": 4096})
+        monkeypatch.setattr(embed, "context_length_for", lambda _m: (_ for _ in ()).throw(RuntimeError("boom")))
+        r_err = policy.compute_context_budget(messages=msgs, model="gpt-4o-mini")
+        assert r_err.available_tokens > 0
+
 
 # ── 2. estimate_tool_schema_tokens fast path (context/tokens.py) ────────────
 
@@ -269,6 +360,25 @@ class TestAsyncToolGuardrailFastPath:
         result = asyncio.run(agent.execute_tool_async("unavailable_tool", {}))
         assert isinstance(result, dict)
         assert "not available" in result.get("error", "")
+
+    def test_async_tool_respects_direct_patch_on_tool_execution_mixin(self, monkeypatch):
+        from praisonaiagents import Agent
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        async def add(a: int, b: int) -> int:
+            return a + b
+
+        agent = Agent(name="patch-mixin-async", instructions="test", tools=[add], output="silent")
+        seen = []
+
+        def fake_check(self, fn_name, args, tools=None):
+            seen.append(fn_name)
+            return {"error": "blocked by mixin patch", "policy_denied": True}
+
+        monkeypatch.setattr(ToolExecutionMixin, "_check_tool_policy_and_guardrails", fake_check)
+        res = asyncio.run(agent.execute_tool_async("add", {"a": 1, "b": 2}))
+        assert seen == ["add"]
+        assert isinstance(res, dict) and res.get("policy_denied") is True
 
 
 # ── 4. _offered_first fast path (agent/tool_execution.py) ───────────────────

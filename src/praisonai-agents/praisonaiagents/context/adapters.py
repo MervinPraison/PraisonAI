@@ -10,6 +10,7 @@ import sys
 from typing import Dict, List, Any, Optional, Tuple, Union
 from copy import deepcopy
 
+from .._logging import get_logger
 from . import budgeter as _budgeter_mod
 from . import tokens as _tokens_mod
 from .protocols import (
@@ -20,42 +21,81 @@ from .protocols import (
 )
 from ..llm.model_providers import DEFAULT_MODEL
 
+logger = get_logger(__name__)
+
 _DEFAULT_GET_MODEL_LIMIT = _budgeter_mod.get_model_limit
 _DEFAULT_CONTEXT_BUDGETER = _budgeter_mod.ContextBudgeter
-_MODEL_BUDGET_CACHE: Dict[Tuple[str, Tuple[int, int], Optional[int]], Tuple[int, int]] = {}
+_DEFAULT_RESOLVED_MODEL_LIMIT = _budgeter_mod.resolved_model_limit
+_DEFAULT_LITELLM_MODEL_INFO = _budgeter_mod._litellm_model_info
+_DEFAULT_BUNDLED_MODEL_COST = _budgeter_mod._bundled_model_cost
+_SCALAR_LIMIT_TYPES = (int, float, str, type(None))
+_MODEL_BUDGET_CACHE: Dict[Tuple[Any, ...], Tuple[int, int]] = {}
 _MAX_MODEL_BUDGET_CACHE = 256
 
 
 def _get_model_budget(model: str) -> Tuple[int, int]:
     """Return ``(model_limit, usable_tokens)`` for ``model`` with bounded caching.
 
-    Bypasses the cache if ``budgeter.get_model_limit`` or
-    ``budgeter.ContextBudgeter`` has been patched (e.g. in tests), and keys on
-    the active ``litellm.model_cost`` identity/size and probed local context
-    length so dynamic updates are always observed.
+    Bypasses the cache if ``model`` is not a string or any ``budgeter`` lookup
+    helper has been patched (e.g. in tests), and keys on the resolved
+    ``litellm.model_cost`` entry values and probed local context length so
+    in-place updates are always observed.
     """
     if (
-        _budgeter_mod.get_model_limit is not _DEFAULT_GET_MODEL_LIMIT
+        not isinstance(model, str)
+        or _budgeter_mod.get_model_limit is not _DEFAULT_GET_MODEL_LIMIT
         or _budgeter_mod.ContextBudgeter is not _DEFAULT_CONTEXT_BUDGETER
+        or _budgeter_mod.resolved_model_limit is not _DEFAULT_RESOLVED_MODEL_LIMIT
+        or _budgeter_mod._litellm_model_info is not _DEFAULT_LITELLM_MODEL_INFO
+        or _budgeter_mod._bundled_model_cost is not _DEFAULT_BUNDLED_MODEL_COST
     ):
         model_limit = _budgeter_mod.get_model_limit(model)
+        budgeter_model = (
+            model
+            if isinstance(model, str) or _budgeter_mod.ContextBudgeter is not _DEFAULT_CONTEXT_BUDGETER
+            else "default"
+        )
         return model_limit, _budgeter_mod.ContextBudgeter(
-            model=model, model_limit=model_limit
+            model=budgeter_model, model_limit=model_limit
         ).usable
 
     litellm_mod = sys.modules.get("litellm")
-    if litellm_mod is not None:
-        mc = getattr(litellm_mod, "model_cost", None)
-        litellm_sig = (id(mc), len(mc)) if isinstance(mc, dict) else (id(mc), -1)
+    mc = getattr(litellm_mod, "model_cost", None) if litellm_mod is not None else None
+    if isinstance(mc, dict):
+        model_lower = model.lower()
+        entry = mc.get(model_lower)
+        if entry is None and "/" in model_lower:
+            entry = mc.get(model_lower.rsplit("/", 1)[-1])
+        if isinstance(entry, dict):
+            limits = (
+                entry.get("max_input_tokens"),
+                entry.get("max_tokens"),
+                entry.get("max_output_tokens"),
+            )
+            if not all(isinstance(v, _SCALAR_LIMIT_TYPES) for v in limits):
+                model_limit = _DEFAULT_GET_MODEL_LIMIT(model)
+                return model_limit, _DEFAULT_CONTEXT_BUDGETER(
+                    model=model, model_limit=model_limit
+                ).usable
+            litellm_sig: Any = (True, limits)
+        else:
+            litellm_sig = (True, None)
+    elif mc is not None:
+        # Non-dict custom mapping: bypass cache so dynamic lookups stay exact.
+        model_limit = _DEFAULT_GET_MODEL_LIMIT(model)
+        return model_limit, _DEFAULT_CONTEXT_BUDGETER(
+            model=model, model_limit=model_limit
+        ).usable
     else:
-        litellm_sig = (0, -1)
+        litellm_sig = (False, None)
 
     embed_mod = sys.modules.get("praisonaiagents.local.embed")
-    probed = (
-        embed_mod.context_length_for(model)
-        if embed_mod is not None and getattr(embed_mod, "_MODEL_FACTS", None)
-        else None
-    )
+    probed = None
+    if embed_mod is not None and getattr(embed_mod, "_MODEL_FACTS", None):
+        try:
+            probed = embed_mod.context_length_for(model)
+        except Exception:  # noqa: BLE001 -- budgeting must never fail on a lookup
+            logger.debug("Local context-window lookup failed for %s", model, exc_info=True)
 
     cache_key = (model, litellm_sig, probed)
     cached = _MODEL_BUDGET_CACHE.get(cache_key)
