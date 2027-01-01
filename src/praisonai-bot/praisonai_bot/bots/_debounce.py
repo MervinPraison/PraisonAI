@@ -297,7 +297,9 @@ def release_turn_handoff() -> None:
         handoff()
 
 
-async def acquire_with_turn_handoff(lock: asyncio.Lock) -> bool:
+async def acquire_with_turn_handoff(
+    lock: asyncio.Lock | asyncio.Semaphore,
+) -> bool:
     """Acquire *lock*, releasing any active turn handoff if acquisition waits.
 
     When *lock* is uncontended, ``lock.acquire()`` finishes on the current

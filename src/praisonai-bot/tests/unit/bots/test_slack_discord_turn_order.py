@@ -795,3 +795,337 @@ async def test_contended_redis_turn_lock_releases_arrival_order(monkeypatch, tmp
 
     await asyncio.wait_for(asyncio.gather(t1, t2, t3), 3)
     assert seen_prompts == ["first", "second", "third"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory", [_slack, _discord], ids=["slack", "discord"])
+async def test_saturated_admission_gate_releases_arrival_order_for_interrupt_and_fifo(
+    factory, monkeypatch, tmp_path
+):
+    """When AdmissionGate(max_concurrent_runs=1) is saturated and message 2
+    blocks in the admission queue before reaching user_lock, message 3 must NOT
+    stall behind ArrivalOrders: it must reach chat() immediately to persist to
+    the ingress journal and trigger busy_mode='interrupt' while preserving FIFO
+    order when not shed."""
+    from praisonai_bot.bots._admission import build_admission_gate
+    from praisonai_bot.bots._ingress import InboundJournal
+    from praisonai_bot.bots._session import BotSessionManager
+
+    turn1_entered = threading.Event()
+    release_turn1 = threading.Event()
+    seen_prompts = []
+    interrupted_seen = []
+
+    class _BlockingAgent:
+        def __init__(self):
+            self.chat_history = []
+            self.interrupt_controller = None
+            self.active_cancel = None
+
+        def chat(self, prompt, cancel_token=None, **_):
+            seen_prompts.append(prompt)
+            if prompt == "first":
+                self.active_cancel = cancel_token
+                turn1_entered.set()
+                release_turn1.wait(timeout=3.0)
+                if cancel_token is not None and cancel_token.is_set():
+                    interrupted_seen.append(prompt)
+                    raise InterruptedError("superseded")
+            return f"reply:{prompt}"
+
+    bot, message = factory(monkeypatch, {})
+    agent = _BlockingAgent()
+    bot._agent = agent
+    journal = InboundJournal(tmp_path / "ingress.db")
+    gate = build_admission_gate(
+        max_concurrent_runs=1, queue_depth=2, overflow_policy="reject"
+    )
+    session = BotSessionManager(
+        platform="test",
+        ingress_journal=journal,
+        admission_gate=gate,
+        timestamps=False,
+    )
+    session._busy_mode = "interrupt"
+    bot._session = session
+    await bot.start()
+    bot._ack = SimpleNamespace(enabled=False)
+    bot._streaming_config = None
+    bot._maybe_send_voice_reply = AsyncMock()
+
+    loop = asyncio.get_running_loop()
+
+    # Turn 1 saturates the single admission slot.
+    t1 = asyncio.create_task(message("first"))
+    assert await loop.run_in_executor(None, turn1_entered.wait, 2.0)
+    assert gate.in_flight == 1
+
+    # Message 2 ("yes", an approval keyword that leaves turn 1 running) persists
+    # to the journal and blocks in the admission queue before reaching user_lock.
+    t2 = asyncio.create_task(message("yes"))
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline and (journal.size() < 2 or gate.queued < 1):
+        await asyncio.sleep(0.01)
+    assert journal.size() == 2
+    assert gate.queued == 1
+    assert agent.active_cancel is not None and not agent.active_cancel.is_set()
+
+    # Message 3 arrives while turn 1 runs and message 2 waits in the admission queue.
+    t3 = asyncio.create_task(message("third"))
+
+    deadline = loop.time() + 1.5
+    while loop.time() < deadline:
+        if agent.active_cancel.is_set() and journal.size() == 3 and gate.queued == 2:
+            break
+        await asyncio.sleep(0.01)
+
+    try:
+        assert agent.active_cancel.is_set(), (
+            "Message 3 stalled behind ArrivalOrders while message 2 waited in AdmissionGate"
+        )
+        assert journal.size() == 3, (
+            f"Expected all 3 messages persisted while turn 1 ran, got {journal.size()}"
+        )
+        assert gate.queued == 2
+    finally:
+        release_turn1.set()
+
+    await asyncio.wait_for(asyncio.gather(t1, t2, t3, return_exceptions=True), 3)
+    assert seen_prompts == ["first", "yes", "third"]
+    assert interrupted_seen == ["first"]
+    assert gate.in_flight == 0
+    assert gate.queued == 0
+    assert gate._ensure_sem()._value == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory", [_slack, _discord], ids=["slack", "discord"])
+async def test_saturated_admission_gate_shed_oldest_evicts_queued_same_user_message(
+    factory, monkeypatch, tmp_path
+):
+    """Under overflow_policy='shed_oldest', when message 2 waits in a saturated
+    AdmissionGate queue, message 3 from the same user must immediately enter
+    chat(), persist to the journal, and evict message 2 while turn 1 is still
+    running, leaving no leaked semaphore permit."""
+    from praisonai_bot.bots._admission import build_admission_gate
+    from praisonai_bot.bots._ingress import InboundJournal
+    from praisonai_bot.bots._session import BotSessionManager
+
+    turn1_entered = threading.Event()
+    release_turn1 = threading.Event()
+    seen_prompts = []
+
+    class _RecordingAgent:
+        def __init__(self):
+            self.chat_history = []
+
+        def chat(self, prompt, **_):
+            seen_prompts.append(prompt)
+            if prompt == "first":
+                turn1_entered.set()
+                release_turn1.wait(timeout=3.0)
+            return f"reply:{prompt}"
+
+    bot, message = factory(monkeypatch, {})
+    bot._agent = _RecordingAgent()
+    journal = InboundJournal(tmp_path / "ingress.db")
+    gate = build_admission_gate(
+        max_concurrent_runs=1, queue_depth=1, overflow_policy="shed_oldest"
+    )
+    bot._session = BotSessionManager(
+        platform="test",
+        ingress_journal=journal,
+        admission_gate=gate,
+        timestamps=False,
+    )
+    await bot.start()
+    bot._ack = SimpleNamespace(enabled=False)
+    bot._streaming_config = None
+    bot._maybe_send_voice_reply = AsyncMock()
+
+    loop = asyncio.get_running_loop()
+
+    t1 = asyncio.create_task(message("first"))
+    assert await loop.run_in_executor(None, turn1_entered.wait, 2.0)
+
+    t2 = asyncio.create_task(message("second"))
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline and (journal.size() < 2 or gate.queued < 1):
+        await asyncio.sleep(0.01)
+    assert journal.size() == 2
+    assert gate.queued == 1
+
+    # Message 3 must reach chat() immediately and evict message 2 via shed_oldest.
+    t3 = asyncio.create_task(message("third"))
+    deadline = loop.time() + 1.5
+    while loop.time() < deadline:
+        if gate.stats()["shed"] == 1 and t2.done() and journal.size() == 3:
+            break
+        await asyncio.sleep(0.01)
+
+    try:
+        assert journal.size() == 3, (
+            f"Message 3 did not reach chat() while turn 1 ran (journal={journal.size()})"
+        )
+        assert gate.stats()["shed"] == 1, (
+            f"Expected message 2 to be shed by message 3 while turn 1 ran, got {gate.stats()}"
+        )
+        assert t2.done(), "Expected evicted message 2 task to finish immediately"
+        assert gate.queued == 1
+    finally:
+        release_turn1.set()
+
+    await asyncio.wait_for(asyncio.gather(t1, t2, t3), 3)
+    assert seen_prompts == ["first", "third"]
+    assert gate.in_flight == 0
+    assert gate.queued == 0
+    assert gate._ensure_sem()._value == 1
+
+
+@pytest.mark.asyncio
+async def test_uncontended_admission_gate_holds_arrival_order_until_active_run_registered(
+    monkeypatch, tmp_path
+):
+    """When AdmissionGate has free capacity (not waited), turn 1 must keep
+    holding ArrivalOrders across admission and history load until _active_runs
+    is registered."""
+    from praisonai_bot.bots._admission import build_admission_gate
+    from praisonai_bot.bots._ingress import InboundJournal
+    from praisonai_bot.bots._session import BotSessionManager
+
+    load_entered = threading.Event()
+    release_load = threading.Event()
+    turn1_entered = threading.Event()
+    release_turn1 = threading.Event()
+    interrupted = []
+
+    class _BlockingAgent:
+        def __init__(self):
+            self.chat_history = []
+            self.interrupt_controller = None
+            self.active_cancel = None
+
+        def chat(self, prompt, cancel_token=None, **_):
+            if prompt == "first":
+                self.active_cancel = cancel_token
+                turn1_entered.set()
+                release_turn1.wait(timeout=3.0)
+                if cancel_token is not None and cancel_token.is_set():
+                    interrupted.append(prompt)
+                    raise InterruptedError("superseded")
+            return f"reply:{prompt}"
+
+    bot, message = _discord(monkeypatch, {})
+    agent = _BlockingAgent()
+    bot._agent = agent
+    journal = InboundJournal(tmp_path / "ingress.db")
+    gate = build_admission_gate(
+        max_concurrent_runs=2, queue_depth=2, overflow_policy="reject"
+    )
+    session = BotSessionManager(
+        platform="test",
+        ingress_journal=journal,
+        admission_gate=gate,
+        timestamps=False,
+    )
+    session._busy_mode = "interrupt"
+    orig_load = session._load_history
+
+    def slow_load(*args, **kwargs):
+        if not load_entered.is_set():
+            load_entered.set()
+            release_load.wait(timeout=3.0)
+        return orig_load(*args, **kwargs)
+
+    session._load_history = slow_load
+    bot._session = session
+    await bot.start()
+    bot._ack = SimpleNamespace(enabled=False)
+    bot._streaming_config = None
+    bot._maybe_send_voice_reply = AsyncMock()
+
+    loop = asyncio.get_running_loop()
+    t1 = asyncio.create_task(message("first"))
+    assert await loop.run_in_executor(None, load_entered.wait, 2.0)
+
+    # Message 2 arrives while uncontended turn 1 is still loading history.
+    t2 = asyncio.create_task(message("second"))
+    for _ in range(25):
+        await asyncio.sleep(0)
+    assert journal.size() == 1
+
+    release_load.set()
+    assert await loop.run_in_executor(None, turn1_entered.wait, 2.0)
+
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline:
+        if agent.active_cancel is not None and agent.active_cancel.is_set():
+            break
+        await asyncio.sleep(0.01)
+    try:
+        assert agent.active_cancel is not None and agent.active_cancel.is_set()
+    finally:
+        release_turn1.set()
+
+    await asyncio.wait_for(asyncio.gather(t1, t2, return_exceptions=True), 3)
+    assert interrupted == ["first"]
+    assert gate.in_flight == 0
+    assert gate._ensure_sem()._value == 2
+
+
+@pytest.mark.asyncio
+async def test_saturated_admission_gate_cancelled_waiter_leaves_no_leaked_permit():
+    """Cancelling a queued AdmissionGate waiter that handed off ArrivalOrders
+    must leave no leaked semaphore permit and preserve FIFO for the next waiter."""
+    from praisonai_bot.bots._admission import build_admission_gate
+    from praisonai_bot.bots._debounce import ArrivalOrders
+
+    gate = build_admission_gate(
+        max_concurrent_runs=1, queue_depth=2, overflow_policy="reject"
+    )
+    orders = ArrivalOrders()
+    release_holder = asyncio.Event()
+    holder_entered = asyncio.Event()
+    order_ran = []
+
+    async def holder():
+        async with gate.admit(session_id="u"):
+            holder_entered.set()
+            order_ran.append("holder")
+            await release_holder.wait()
+
+    async def queued_turn(label):
+        with orders.join("u") as place:
+            await place.reached()
+            with place.handoff():
+                async with gate.admit(session_id="u"):
+                    order_ran.append(label)
+
+    t1 = asyncio.create_task(holder())
+    await asyncio.wait_for(holder_entered.wait(), 2)
+
+    t2 = asyncio.create_task(queued_turn("second"))
+    while gate.queued < 1:
+        await asyncio.sleep(0)
+
+    t3 = asyncio.create_task(queued_turn("third"))
+    # Waiter 3 must reach the admission queue immediately because waiter 2
+    # handed off ArrivalOrders once queued on the semaphore.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 1.5
+    while loop.time() < deadline and gate.queued < 2:
+        await asyncio.sleep(0.01)
+    assert gate.queued == 2
+
+    # Cancel waiter 2 while queued.
+    t2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t2
+    assert gate.queued == 1
+
+    release_holder.set()
+    await asyncio.wait_for(asyncio.gather(t1, t3), 2)
+    assert order_ran == ["holder", "third"]
+    assert gate.in_flight == 0
+    assert gate.queued == 0
+    assert gate._ensure_sem()._value == 1
