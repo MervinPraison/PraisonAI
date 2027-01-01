@@ -358,3 +358,166 @@ def test_removing_a_file_keeps_a_chunk_that_another_file_shares(knowledge, docs)
     knowledge.index("docs", user_id="alice")
     assert texts(knowledge) == BOTH
 
+
+def test_a_merging_store_refills_a_file_when_all_its_entries_are_lost(knowledge, docs):
+    (docs / "a.md").write_text("Refunds take 14 days.\nExchanges take 7 days.\n")
+    knowledge.memory.__dict__["merges_entries"] = True
+    knowledge.index("docs", user_id="alice")
+    state = states(docs)[0]
+    records = json.loads(state.read_text())
+    a_ids = list(records["a.md"]["memory_ids"])
+    assert len(a_ids) == 2
+
+    # Dropping one of a.md's chunks is expected on a merging store -> no spurious re-index.
+    knowledge.delete(a_ids[0])
+    assert knowledge.index("docs", user_id="alice").files_skipped == 2
+
+    # Dropping ALL of a.md's chunks while b.md remains must refill a.md.
+    knowledge.delete(a_ids[1])
+    res = knowledge.index("docs", user_id="alice")
+    assert (res.files_indexed, res.files_skipped) == (1, 1)
+    assert texts(knowledge) == ["Exchanges take 7 days.", "Refunds take 14 days.", "Shipping takes 3 days."]
+
+
+def test_removing_a_file_in_one_folder_keeps_a_chunk_shared_with_another_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    folder_a = tmp_path / "folder_a"
+    folder_b = tmp_path / "folder_b"
+    folder_a.mkdir()
+    folder_b.mkdir()
+    (folder_a / "a.md").write_text("Shared policy.\n")
+    (folder_b / "b.md").write_text("Other policy.\n")
+
+    knowledge = open_store(tmp_path / "shared.db")
+    knowledge.memory.__dict__["merges_entries"] = True
+    knowledge.index(str(folder_a), user_id="alice")
+    knowledge.index(str(folder_b), user_id="alice")
+
+    # Simulate the merging store having given both folders' files the same chunk ID.
+    state_a = states(folder_a)[0]
+    state_b = states(folder_b)[0]
+    records_a = json.loads(state_a.read_text())
+    records_b = json.loads(state_b.read_text())
+    shared_id = records_a["a.md"]["memory_ids"][0]
+    records_b["b.md"]["memory_ids"].append(shared_id)
+    state_b.write_text(json.dumps(records_b))
+
+    # Deleting folder_a/a.md must NOT delete shared_id while folder_b still references it.
+    (folder_a / "a.md").unlink()
+    knowledge.index(str(folder_a), user_id="alice")
+    assert "Shared policy." in texts(knowledge)
+
+    # Once folder_b/b.md is also removed, shared_id is unshared and gets deleted.
+    (folder_b / "b.md").unlink()
+    knowledge.index(str(folder_b), user_id="alice")
+    assert texts(knowledge) == []
+
+
+def test_a_failed_rename_keeps_the_old_chunks_until_the_next_good_run(knowledge, docs, monkeypatch):
+    knowledge.index("docs", user_id="alice")
+    (docs / "a.md").rename(docs / "a_renamed.md")
+    (docs / "b.md").unlink()  # genuine deletion should still clean up immediately
+
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge.memory, "add", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+        failed = knowledge.index("docs", user_id="alice")
+    assert not failed.success
+    assert texts(knowledge) == ["Refunds take 14 days."]
+
+    recovered = knowledge.index("docs", user_id="alice")
+    assert recovered.success
+    assert texts(knowledge) == ["Refunds take 14 days."]
+    records = json.loads(states(docs)[0].read_text())
+    assert list(records) == ["a_renamed.md"]
+
+
+def test_index_source_failed_rename_keeps_old_entries_until_next_good_run(tmp_path, monkeypatch):
+    from praisonaiagents.knowledge.indexing import index_source, stored_entries
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Refunds take 14 days.\n")
+    (folder / "b.txt").write_text("Shipping takes 3 days.\n")
+
+    knowledge = open_store(tmp_path / "src.db")
+    scope = {"user_id": "alice"}
+    index_source(knowledge, str(folder), scope, stored_entries(knowledge, scope))
+    assert texts(knowledge) == BOTH
+
+    (folder / "a.txt").rename(folder / "a_renamed.txt")
+    (folder / "b.txt").unlink()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge.memory, "add", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+        index_source(knowledge, str(folder), scope, stored_entries(knowledge, scope))
+    # Renamed file's old chunks stay readable; genuinely deleted file is removed.
+    assert texts(knowledge) == ["Refunds take 14 days."]
+
+    index_source(knowledge, str(folder), scope, stored_entries(knowledge, scope))
+    assert texts(knowledge) == ["Refunds take 14 days."]
+    assert list(stored_entries(knowledge, scope)) == [str((folder / "a_renamed.txt").resolve())]
+
+
+@pytest.mark.parametrize("merge_event", ["NONE", "UPDATE"])
+def test_renaming_a_file_on_a_merging_store_keeps_merged_entry(tmp_path, monkeypatch, merge_event):
+    """Mem0 can deduplicate a renamed file into its old entry via NONE/UPDATE without returning ADD."""
+    from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.md").write_text("Refunds take 14 days.\n")
+
+    class MergingMemory:
+        def __init__(self):
+            self.rows = {}
+            self.next_id = 0
+
+        def add(self, messages, **kwargs):
+            text = messages[0]["content"]
+            for existing_id, existing_text in self.rows.items():
+                if existing_text == text:
+                    return {"results": [{"id": existing_id, "event": merge_event}]}
+            self.next_id += 1
+            entry_id = f"m-{self.next_id}"
+            self.rows[entry_id] = text
+            return {"results": [{"id": entry_id, "event": "ADD"}]}
+
+        def delete(self, item_id):
+            self.rows.pop(item_id, None)
+
+        def get_all(self, **kwargs):
+            return {"results": [{"id": k, "memory": v, "metadata": {}} for k, v in self.rows.items()]}
+
+    knowledge = open_store(tmp_path / "mem0.db")
+    adapter = Mem0Adapter()
+    adapter._memory = mem = MergingMemory()
+    knowledge.__dict__["memory"] = adapter
+
+    assert knowledge.index(str(folder), user_id="alice").success
+    assert list(mem.rows.values()) == ["Refunds take 14 days."]
+    orig_id = next(iter(mem.rows))
+
+    # Rename the file; indexing fails first -> old entry stays intact.
+    (folder / "a.md").rename(folder / "a_renamed.md")
+    with monkeypatch.context() as patch:
+        patch.setattr(mem, "add", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("mem0 down")))
+        assert not knowledge.index(str(folder), user_id="alice").success
+    assert mem.rows == {orig_id: "Refunds take 14 days."}
+
+    # Next good run: Mem0 returns NONE/UPDATE (no ADD) -> entry must NOT be deleted and ownership transfers.
+    assert knowledge.index(str(folder), user_id="alice").success
+    assert mem.rows == {orig_id: "Refunds take 14 days."}
+    records = json.loads(states(folder)[0].read_text())
+    assert list(records) == ["a_renamed.md"]
+    assert records["a_renamed.md"]["memory_ids"] == [orig_id]
+
+    # Deleting the renamed file later still cleans up the transferred entry.
+    (folder / "a_renamed.md").unlink()
+    assert knowledge.index(str(folder), user_id="alice").success
+    assert mem.rows == {}
+
+
+

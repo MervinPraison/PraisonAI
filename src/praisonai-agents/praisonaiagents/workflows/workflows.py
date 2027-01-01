@@ -254,30 +254,49 @@ def _step_agents(
     return [a for child in children or [] for a in _step_agents(child, seen, include_composed=include_composed)]
 
 
-class _LoopTurns:
-    """The turns that loop items add to the agents of a Session.
+def _current_branch_agent(agent: Any) -> Optional[Any]:
+    """Return this branch's existing clone of ``agent``, ``agent`` if uncloned, or None if not forked yet."""
+    clones = _BRANCH_AGENTS.get()
+    if not clones or id(agent) not in clones:
+        return agent
+    return clones[id(agent)]
 
-    Each item of a loop runs on a private history, so that it is not sent the
-    other items' text. A Session saves its agents' history, so theirs is put
-    back afterwards, in item order.
+
+class _LoopTurns:
+    """The turns that loop items or parallel branches add to the agents of a Session.
+
+    Each item of a loop or parallel branch runs on a private history, so that
+    it is not sent the other items' or branches' text. A Session saves its
+    agents' history, so theirs is put back afterwards, in deterministic order.
     """
 
     def __init__(self, agents):
         self.agents = list({id(a): a for a in agents
                             if getattr(a, "_owner_session_id", None) is not None}.values())
-        # The enclosing branch's clone, when this loop runs inside one.
-        self._known = {id(a): {id(m) for m in _branch_agent(a).chat_history} for a in self.agents}
+        # The enclosing branch's clone (if already forked), or the agent itself.
+        self._known = {
+            id(a): {id(m) for m in (_current_branch_agent(a) or a).chat_history}
+            for a in self.agents
+        }
 
     def of_item(self) -> list:
         """The current item's new messages; call this before its private history is left."""
-        return [(a, [m for m in _branch_agent(a).chat_history if id(m) not in self._known[id(a)]])
-                for a in self.agents]
+        turns = []
+        for a in self.agents:
+            target = _current_branch_agent(a)
+            if target is None:
+                continue
+            messages = [m for m in target.chat_history if id(m) not in self._known[id(a)]]
+            if messages:
+                turns.append((a, messages))
+        return turns
 
     @staticmethod
     def keep(items) -> None:
         for turns in items:
             for agent, messages in turns:
-                _branch_agent(agent)._append_to_chat_history(*messages)
+                if messages:
+                    _branch_agent(agent)._append_to_chat_history(*messages)
 
 
 def _enter_branch(shared_agents) -> "contextvars.Token":
@@ -4689,6 +4708,8 @@ CONCISE SUMMARY:"""
         per_branch = [{id(a): a for a in _step_agents(s)} for s in parallel_step.steps]
         uses = collections.Counter(k for b in per_branch for k in b)
         shared_agents = [a for b in per_branch for k, a in b.items() if uses[k] > 1]
+        branch_turns = _LoopTurns(shared_agents)
+        collected_turns: List[Optional[list]] = [None] * len(parallel_step.steps)
 
         failed_before = self._has_failed(all_variables)
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers)
@@ -4719,6 +4740,7 @@ CONCISE SUMMARY:"""
                             position=_branch_prompt_position(step, 1 if _has_value(opt_prev) else 0),
                         )
                     finally:
+                        collected_turns[idx] = branch_turns.of_item()
                         _BRANCH_AGENTS.reset(token)
                         emitter.clear_branch()
 
@@ -4845,6 +4867,11 @@ CONCISE SUMMARY:"""
                 abandoned.set()
             abandon_scope.__exit__(None, None, None)
             executor.shutdown(wait=False)
+            branch_turns.keep(
+                collected_turns[idx]
+                for idx in range(len(parallel_step.steps))
+                if (idx in succeeded or idx in failed) and collected_turns[idx]
+            )
 
         # Rebuild results/outputs/branch_deltas in declaration order so
         # parallel_outputs[idx] alignment and fail_all ordering are preserved

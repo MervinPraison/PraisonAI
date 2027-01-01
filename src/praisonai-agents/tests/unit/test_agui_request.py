@@ -253,3 +253,77 @@ def test_concurrent_requests_on_same_thread_do_not_race_history():
 
     assert seen_histories[0] == ("TURN-1", ["HIST-1", "ANS-1"], ["HIST-1", "ANS-1"])
     assert seen_histories[1] == ("TURN-2", ["HIST-2", "ANS-2"], ["HIST-2", "ANS-2"])
+
+
+def test_client_history_is_persisted_on_db_backed_agent_without_auto_save(server):
+    from types import SimpleNamespace
+    from praisonaiagents import MemoryConfig
+
+    class RecordingDb:
+        def __init__(self):
+            self.rows = {}
+
+        def on_agent_start(self, *, session_id, **_kwargs):
+            return list(self.rows.get(session_id, []))
+
+        def on_user_message(self, session_id, content, **_kwargs):
+            self.rows.setdefault(session_id, []).append(
+                SimpleNamespace(role="user", content=content, tool_calls=None, tool_call_id=None)
+            )
+
+        def on_agent_message(self, session_id, content, **_kwargs):
+            self.rows.setdefault(session_id, []).append(
+                SimpleNamespace(role="assistant", content=content, tool_calls=None, tool_call_id=None)
+            )
+
+    db = RecordingDb()
+
+    def start():
+        return serve(AGUI(agent=make(memory=MemoryConfig(db=db))))
+
+    turn1 = [user("CLIENT-FIRST"), {"id": "2", "role": "assistant", "content": "CLIENT-REPLY"}, user("SECOND")]
+    with start() as client:
+        post(client, turn1)
+        # Re-sending the same prefix plus a new turn must not duplicate persisted DB rows.
+        turn2 = turn1 + [{"id": "4", "role": "assistant", "content": "ok"}, user("THIRD")]
+        post(client, turn2)
+
+    assert len(db.rows) == 1
+    persisted = next(iter(db.rows.values()))
+    persisted_contents = [(m.role, m.content) for m in persisted]
+    assert persisted_contents.count(("user", "CLIENT-FIRST")) == 1
+    assert persisted_contents.count(("assistant", "CLIENT-REPLY")) == 1
+    assert persisted_contents.count(("user", "SECOND")) == 1
+    assert persisted_contents.count(("user", "THIRD")) == 1
+
+    server.bodies.clear()
+    # A fresh server instance restores the persisted client history on a minimal follow-up request.
+    with start() as client:
+        post(client, [user("AFTER-RESTART")])
+    assert len(server.bodies) == 1
+    body = server.bodies[0]
+    assert body.count("CLIENT-FIRST") == 1
+    assert body.count("CLIENT-REPLY") == 1
+    assert body.index("CLIENT-FIRST") < body.index("CLIENT-REPLY") < body.index("AFTER-RESTART")
+
+
+def test_client_history_is_persisted_on_session_store_without_auto_save(server):
+    from praisonaiagents import MemoryConfig
+
+    def start():
+        return serve(AGUI(agent=make(memory=MemoryConfig(session_id="shop-no-autosave"))))
+
+    turn1 = [user("CLIENT-FIRST"), {"id": "2", "role": "assistant", "content": "CLIENT-REPLY"}, user("SECOND")]
+    with start() as client:
+        post(client, turn1)
+        turn2 = turn1 + [{"id": "4", "role": "assistant", "content": "ok"}, user("THIRD")]
+        post(client, turn2)
+    server.bodies.clear()
+    with start() as client:
+        post(client, [user("AFTER-RESTART")])
+    assert len(server.bodies) == 1
+    body = server.bodies[0]
+    assert body.count("CLIENT-FIRST") == 1
+    assert body.count("CLIENT-REPLY") == 1
+    assert body.index("CLIENT-FIRST") < body.index("CLIENT-REPLY") < body.index("AFTER-RESTART")
+
