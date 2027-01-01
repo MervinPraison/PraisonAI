@@ -189,6 +189,16 @@ class LiteLLMAdapter:
         return chunk
 
 
+_OPENAI_EXCLUDED_KWARGS = frozenset({
+    'max_tokens', 'execute_tool_fn', 'console', 'display_fn',
+    'reasoning_steps', 'verbose', 'max_iterations',
+    # Application metadata that must never reach OpenAI API
+    'markdown', 'agent_name', 'agent_role', 'agent_tools',
+    'task_name', 'task_description', 'task_id',
+    'stream_callback', 'emit_events',
+})
+
+
 class OpenAIAdapter:
     """
     Adapter for direct OpenAI client interactions.
@@ -238,14 +248,7 @@ class OpenAIAdapter:
             stream_callback=kwargs.get('stream_callback'),
             emit_events=kwargs.get('emit_events', False),
             **({'raise_when_cancelled': True} if kwargs.get('cancel_token') is not None else {}),
-            **{k: v for k, v in kwargs.items() if k not in {
-                'max_tokens', 'execute_tool_fn', 'console', 'display_fn',
-                'reasoning_steps', 'verbose', 'max_iterations',
-                # Application metadata that must never reach OpenAI API
-                'markdown', 'agent_name', 'agent_role', 'agent_tools',
-                'task_name', 'task_description', 'task_id',
-                'stream_callback', 'emit_events'
-            }}
+            **{k: v for k, v in kwargs.items() if k not in _OPENAI_EXCLUDED_KWARGS}
         )
     
     def chat_completion(

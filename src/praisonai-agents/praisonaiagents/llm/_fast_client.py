@@ -350,8 +350,46 @@ def _env_reason(transport):
 
 
 def _wire(value):
-    """``value`` as plain JSON (views become their JSON); raise ``_Ineligible`` otherwise."""
-    if value is None or isinstance(value, (str, bool, int)):
+    """``value`` as plain JSON (views become their JSON); raise ``_Ineligible`` otherwise.
+
+    Copy-on-write: plain ``dict``/``list`` trees are validated in place and returned
+    unchanged unless a nested ``FastView`` or ``tuple`` requires replacement.
+    """
+    t = type(value)
+    if value is None or t is str or t is int or t is bool:
+        return value
+    if t is dict:
+        out = None
+        for k, v in value.items():
+            if type(k) is not str and not isinstance(k, str):
+                raise _Ineligible("dict")
+            v2 = _wire(v)
+            if out is not None:
+                out[k] = v2
+            elif v2 is not v:
+                out = dict(value)
+                out[k] = v2
+        return value if out is None else out
+    if t is list:
+        out = None
+        for i, v in enumerate(value):
+            v2 = _wire(v)
+            if out is not None:
+                out[i] = v2
+            elif v2 is not v:
+                out = list(value)
+                out[i] = v2
+        return value if out is None else out
+    if t is float:
+        if math.isfinite(value):
+            return value
+        raise _Ineligible("float")
+    if t is tuple:
+        return [_wire(v) for v in value]
+    if isinstance(value, FastView):
+        value._flush()  # in-place list edits (e.g. tool_calls.clear()) must be sent
+        return _wire(value._raw)
+    if isinstance(value, (str, bool, int)):
         return value
     if isinstance(value, float):
         if math.isfinite(value):
@@ -361,9 +399,6 @@ def _wire(value):
             return {k: _wire(v) for k, v in value.items()}
     elif isinstance(value, (list, tuple)):
         return [_wire(v) for v in value]
-    elif isinstance(value, FastView):
-        value._flush()  # in-place list edits (e.g. tool_calls.clear()) must be sent
-        return _wire(value._raw)
     raise _Ineligible(type(value).__name__)
 
 
