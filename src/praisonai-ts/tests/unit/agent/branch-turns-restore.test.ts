@@ -3,6 +3,7 @@
  * not part of the agent's own chat, before a restart or after it.
  */
 import { Agent, AgentFlow, parallel } from '../../../src/index';
+import { BRANCH_ROW, readOwnChat } from '../../../src/agent/features/conversation-window';
 import { createDbAdapter } from '../../../src/db';
 import type { DbAdapter } from '../../../src/db/types';
 
@@ -65,5 +66,18 @@ describe('the turns of parallel branches', () => {
     const again = agentOn(db, { historyLimit: 2 });
     await again.chat('again');
     expect(texts(again)).toEqual(['two', 're: two', 'again', 're: again']);
+  });
+
+  it('freezes BRANCH_ROW and caps expanded readOwnChat results at limit', async () => {
+    expect(Object.isFrozen(BRANCH_ROW)).toBe(true);
+    const rows = [
+      { id: '1', sessionId: 's1', role: 'user' as const, content: 'a', createdAt: 1 },
+      { id: '2', sessionId: 's1', role: 'assistant' as const, content: 'b', createdAt: 2 },
+      { id: '3', sessionId: 's1', role: 'user' as const, content: 'c', createdAt: 3 },
+      { id: '4', sessionId: 's1', role: 'assistant' as const, content: 'd', createdAt: 4 },
+    ];
+    // A store that ignores `limit` and returns every row.
+    const result = await readOwnChat({ getMessages: async () => rows }, 's1', 2);
+    expect(result).toEqual({ rows: rows.slice(2), limited: true });
   });
 });

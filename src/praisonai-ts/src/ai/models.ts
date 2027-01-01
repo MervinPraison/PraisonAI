@@ -10,6 +10,11 @@ import { getEnv, resolveOpenAIApiKey } from '../llm/openaiClientOptions';
 import { checkModelObject, checkModelRequest } from '../model-harness/guard';
 import { googleKeyForAISDK, loadGoogleProvider, loadOpenAIProvider } from './load-ai-sdk';
 
+const SONNET = 'anthropic/claude-sonnet-5-6';
+const OPUS = 'anthropic/claude-opus-5-6';
+const DEEPSEEK = 'deepseek/deepseek-flash';
+const GROQ_BIG = 'groq/openai/gpt-oss-120b';
+
 /**
  * Short names of models that their provider switched off, with the model that
  * takes their place. `getModel()` and `createModel()` say so once for each name.
@@ -17,64 +22,40 @@ import { googleKeyForAISDK, loadGoogleProvider, loadOpenAIProvider } from './loa
  * the server as written, because your own server may still have that model.
  */
 const REPLACED_ALIASES: Record<string, string> = {
-  'claude-4': 'anthropic/claude-sonnet-5-6',
-  'claude-4-opus': 'anthropic/claude-opus-5-6',
-  'claude-4-sonnet': 'anthropic/claude-sonnet-5-6',
-  'claude-3.7-sonnet': 'anthropic/claude-sonnet-5-6',
-  'claude-3.5-sonnet': 'anthropic/claude-sonnet-5-6',
-  'claude-3-sonnet': 'anthropic/claude-sonnet-5-6',
-  'claude-3-opus': 'anthropic/claude-opus-5-6',
+  'claude-4': SONNET,
+  'claude-4-opus': OPUS,
+  'claude-4-sonnet': SONNET,
+  'claude-3.7-sonnet': SONNET,
+  'claude-3.5-sonnet': SONNET,
+  'claude-3-sonnet': SONNET,
+  'claude-3-opus': OPUS,
   'claude-3-haiku': 'anthropic/claude-haiku-5-5',
   'gemini-3': 'google/gemini-3.1-pro-preview',
-  'deepseek-r1': 'deepseek/deepseek-flash',
-  'deepseek-v3': 'deepseek/deepseek-flash',
-  'deepseek-v3.2': 'deepseek/deepseek-flash',
-  'llama-3.1': 'groq/openai/gpt-oss-120b',
+  'deepseek-r1': DEEPSEEK,
+  'deepseek-v3': DEEPSEEK,
+  'deepseek-v3.2': DEEPSEEK,
+  'llama-3.1': GROQ_BIG,
   'llama-3.1-8b': 'groq/openai/gpt-oss-20b',
-  'llama-3.1-70b': 'groq/openai/gpt-oss-120b',
-  'llama-3.1-405b': 'groq/openai/gpt-oss-120b',
+  'llama-3.1-70b': GROQ_BIG,
+  'llama-3.1-405b': GROQ_BIG,
   'imagen-3': 'google/gemini-nano-banana-3',
 };
+
+const own = (provider: string, names: readonly string[]): Record<string, string> =>
+  Object.fromEntries(names.map((n) => [n, `${provider}/${n}`]));
 
 /**
  * Model aliases for common models across providers.
  * Maps friendly names to provider/model format.
  */
-export const MODEL_ALIASES: Record<string, string> = {
-  // OpenAI
-  'gpt-4o': 'openai/gpt-4o',
-  'gpt-4o-mini': 'openai/gpt-4o-mini',
-  'gpt-4-turbo': 'openai/gpt-4-turbo',
-  'gpt-4': 'openai/gpt-4',
-  'gpt-3.5-turbo': 'openai/gpt-3.5-turbo',
-  'gpt-5': 'openai/gpt-5',
-  'gpt-6-luna': 'openai/gpt-6-luna',
-  'o1': 'openai/o1',
-  'o1-mini': 'openai/o1-mini',
-  'o1-preview': 'openai/o1-preview',
-  'o3': 'openai/o3',
-  'o3-mini': 'openai/o3-mini',
-
-  // Google
-  'gemini-2.5-pro': 'google/gemini-2.5-pro',
-  'gemini-2.5-flash': 'google/gemini-2.5-flash',
-  'gemini-2.0-flash': 'google/gemini-2.0-flash',
-  'gemini-1.5-pro': 'google/gemini-1.5-pro',
-  'gemini-1.5-flash': 'google/gemini-1.5-flash',
-
-  // Embedding models
-  'text-embedding-3-small': 'openai/text-embedding-3-small',
-  'text-embedding-3-large': 'openai/text-embedding-3-large',
-  'text-embedding-004': 'google/text-embedding-004',
-  'gemini-embedding-001': 'google/gemini-embedding-001',
-  'gemini-embedding-2': 'google/gemini-embedding-2',
-
-  // Image models
-  'dall-e-3': 'openai/dall-e-3',
-  'dall-e-2': 'openai/dall-e-2',
-
-  ...REPLACED_ALIASES,
-};
+export const MODEL_ALIASES: Record<string, string> = /* @__PURE__ */ Object.assign(
+  /* @__PURE__ */ own('openai', ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-4', 'gpt-3.5-turbo', 'gpt-5', 'gpt-6-luna', 'o1', 'o1-mini', 'o1-preview', 'o3', 'o3-mini']),
+  /* @__PURE__ */ own('google', ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash']),
+  /* @__PURE__ */ own('openai', ['text-embedding-3-small', 'text-embedding-3-large']),
+  /* @__PURE__ */ own('google', ['text-embedding-004', 'gemini-embedding-001', 'gemini-embedding-2']),
+  /* @__PURE__ */ own('openai', ['dall-e-3', 'dall-e-2']),
+  REPLACED_ALIASES,
+);
 
 const hasOwn = (map: Record<string, string>, key: string) => Object.prototype.hasOwnProperty.call(map, key);
 
@@ -120,7 +101,7 @@ export function parseModel(model: ModelId): ModelConfig {
   };
 }
 
-const warnedAliases = new Set<string>();
+const warnedAliases = /* @__PURE__ */ new Set<string>();
 
 /** {@link parseModel} for a model that is about to be used: says once when a short name now means another model. */
 function parseModelForUse(model: ModelId): ModelConfig {

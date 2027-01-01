@@ -100,7 +100,7 @@ function wholeRuns(rows: readonly DbMessage[]): readonly DbMessage[] {
  * `metadata` of the rows of a turn that ran in a branch or an item of a workflow.
  * They are kept as a record: the agent's own chat never had them.
  */
-export const BRANCH_ROW = { branch: true };
+export const BRANCH_ROW = /* @__PURE__ */ Object.freeze({ branch: true });
 
 /**
  * The last `limit` rows of the agent's own chat; what 0 means is up to the store. A store counts
@@ -112,7 +112,7 @@ export async function readOwnChat(
   for (let asked = limit; ; asked *= 2) {
     const all = await db.getMessages(sessionId, asked);
     const own = all.filter((row) => row.metadata?.branch !== true);
-    if (own.length === all.length || !(limit > 0)) return { rows: own, limited: limit > 0 && all.length >= asked };
+    if (!(limit > 0)) return { rows: own, limited: false };
     if (own.length >= limit) return { rows: own.slice(own.length - limit), limited: true };
     if (all.length < asked) return { rows: own, limited: false };
   }
