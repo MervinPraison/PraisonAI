@@ -528,3 +528,96 @@ async def test_windows_timeout_bounds_communicate_and_closes_pipes():
     assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
     assert result.stdout == "win\n"
     assert result.error == "Execution timed out after 1s"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX process groups")
+@pytest.mark.asyncio
+async def test_timeout_invalid_utf8_preserves_output_and_sigkills_grandchild(tmp_path):
+    sandbox, _ = await _started()
+    pid_file = tmp_path / "utf8_grandchild.pid"
+    grandchild_code = (
+        "import os, signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+        "time.sleep(30)"
+    )
+    code = (
+        "import os, subprocess, sys, time\n"
+        "child = subprocess.Popen(\n"
+        f"    [sys.executable, '-c', {grandchild_code!r}],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        f"while not os.path.exists({str(pid_file)!r}) or not open({str(pid_file)!r}).read().strip():\n"
+        "    time.sleep(0.01)\n"
+        "sys.stdout.buffer.write(b'hi\\xff')\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(30)\n"
+    )
+    try:
+        result = await sandbox.execute(
+            code, "python", limits=ResourceLimits(timeout_seconds=1)
+        )
+        assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
+        assert result.stdout == "hi\ufffd"
+        assert result.error == "Execution timed out after 1s"
+
+        grandchild_pid = int(pid_file.read_text().strip())
+        assert _wait_pid_dead(grandchild_pid), (
+            f"SIGTERM-ignoring closed-pipe grandchild {grandchild_pid} escaped SIGKILL"
+        )
+    finally:
+        if pid_file.exists():
+            raw_pid = pid_file.read_text().strip()
+            if raw_pid:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(raw_pid), signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_keyboard_interrupt_kills_process_group_and_closes_pipes():
+    sandbox, _ = await _started(timeout=10)
+    fake_proc = MagicMock()
+    fake_proc.pid = 515151
+    fake_proc.stdout = MagicMock()
+    fake_proc.stderr = MagicMock()
+    fake_proc.communicate.side_effect = KeyboardInterrupt()
+
+    sent_signals = []
+
+    def fake_killpg(pid, sig):
+        sent_signals.append((pid, sig))
+
+    with patch("subprocess.Popen", return_value=fake_proc) as popen, \
+         patch("os.name", "posix"), \
+         patch("os.killpg", side_effect=fake_killpg, create=True):
+        with pytest.raises(KeyboardInterrupt):
+            await sandbox.execute("pass", limits=ResourceLimits(timeout_seconds=1))
+
+    assert popen.call_args.kwargs["encoding"] == "utf-8"
+    assert popen.call_args.kwargs["errors"] == "replace"
+    assert sent_signals == [(515151, signal.SIGKILL)]
+    fake_proc.stdout.close.assert_called_once()
+    fake_proc.stderr.close.assert_called_once()
+    fake_proc.poll.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_windows_keyboard_interrupt_kills_process_and_closes_pipes():
+    sandbox, _ = await _started(timeout=10)
+    fake_proc = MagicMock()
+    fake_proc.pid = 616161
+    fake_proc.stdout = MagicMock()
+    fake_proc.stderr = MagicMock()
+    fake_proc.communicate.side_effect = KeyboardInterrupt()
+
+    with patch("subprocess.Popen", return_value=fake_proc), \
+         patch("os.name", "nt"):
+        with pytest.raises(KeyboardInterrupt):
+            await sandbox.execute("pass", limits=ResourceLimits(timeout_seconds=1))
+
+    fake_proc.kill.assert_called_once()
+    fake_proc.stdout.close.assert_called_once()
+    fake_proc.stderr.close.assert_called_once()
+    fake_proc.poll.assert_called_once()
