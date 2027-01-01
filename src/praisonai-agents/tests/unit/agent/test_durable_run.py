@@ -358,6 +358,38 @@ def test_inflight_effectful_tool_is_not_replayed_on_resume():
     journal.close()
 
 
+def test_inflight_effectful_tool_with_reworded_arguments_fails_closed_on_resume():
+    from praisonaiagents import Agent, tool
+
+    calls = {"n": 0}
+
+    @tool(restart_safe=False)
+    def send_invoice(amount: int) -> str:
+        calls["n"] += 1
+        return "charged"
+
+    agent = Agent(name="agent", instructions="test", tools=[send_invoice])
+
+    journal = RunJournal(":memory:")
+    journal.open_run("run-1", task="task")
+    original = DurableRunContext(journal, "run-1", replaying=False)
+    with pytest.raises(KeyboardInterrupt):
+        original.wrap_sync(MagicMock(side_effect=KeyboardInterrupt))(
+            "send_invoice", {"amount": 10}, tool_call_id="call-1"
+        )
+
+    resumed = DurableRunContext(journal, "run-1", replaying=True)
+    # Same (call_id, function_name) with different/reworded arguments must still fail closed.
+    result = resumed.wrap_sync(agent.execute_tool)(
+        "send_invoice", {"amount": 99}, tool_call_id="call-1"
+    )
+
+    assert calls["n"] == 0
+    assert result["not_safely_resumable"] is True
+    assert result["error_type"] == "NotSafelyResumable"
+    journal.close()
+
+
 def test_inflight_restart_safe_tool_is_replayed_on_resume():
     from praisonaiagents import Agent, tool
 

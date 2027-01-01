@@ -10,7 +10,9 @@ import pytest
 from pydantic import BaseModel
 
 from praisonaiagents.config.feature_configs import ExecutionConfig
+from praisonaiagents.errors import LLMError
 from praisonaiagents.llm._continuation import CONTINUE_PROMPT, OutputContinuation, continue_cut_stream
+from praisonaiagents.llm.llm import LLMResponseError
 from tests.unit.contract import test_chat_path_contract as server
 from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixture)
     MODES, REQUESTS, ROUTES, STATE, USAGE_IN, USAGE_OUT, _agent, _turn, stub,
@@ -196,7 +198,7 @@ def test_a_continuation_without_an_end_is_not_reported_as_cut(stub, parts, monke
     agent = _agent("litellm_chat", stub)
     try:
         _turn(agent, "stream")
-    except Exception:  # an incomplete stream may be raised
+    except (LLMResponseError, LLMError, RuntimeError):  # an incomplete stream may be raised
         pass
     assert agent.last_stop_reason != "length_truncated"
 
@@ -220,7 +222,7 @@ def test_a_native_continuation_without_an_end_is_reported_as_a_lost_stream(stub,
     agent = _agent("openai_client", stub, **({"tools": [lookup]} if with_tool else {}))
     try:
         _turn(agent, "stream")
-    except Exception:  # an incomplete stream may be raised
+    except (LLMResponseError, LLMError, RuntimeError):  # an incomplete stream may be raised
         pass
     assert len(REQUESTS) == last_request
     assert agent.last_stop_reason != "length_truncated"
@@ -289,5 +291,5 @@ def test_a_responses_continuation_lost_midway_is_raised(stub, parts, monkeypatch
 
     monkeypatch.setattr(LLM, "_stream_responses_api_events", lost_after_the_first)
     agent = _agent("litellm_responses", stub)
-    with pytest.raises(Exception, match="connection lost"):
+    with pytest.raises(RuntimeError, match="connection lost"):
         _turn(agent, "stream")

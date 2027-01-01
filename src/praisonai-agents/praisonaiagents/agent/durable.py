@@ -362,6 +362,8 @@ class DurableRunContext:
         if not self.replaying:
             return False
         call_id = str(tool_call_id) if tool_call_id is not None else None
+        # Match by (call_id, function_name) intentionally without arguments:
+        # fail closed if a resumed model rewords arguments on an interrupted call id.
         if call_id and self._inflight_names_by_call_id.get(call_id) == function_name:
             return True
         return self._fingerprint(function_name, arguments) in (

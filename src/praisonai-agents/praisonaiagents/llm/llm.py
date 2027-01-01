@@ -487,6 +487,7 @@ class _ChatStreamEvents:
         """``callback`` is None when nobody listens; every method is a no-op then."""
         self._callback, self._model = callback, model
         self.answer_sent = False
+        self.tool_call_sent = False
 
     def _send(self, kind, **fields):
         if self._callback is not None:
@@ -516,11 +517,12 @@ class _ChatStreamEvents:
             self._send("DELTA_TOOL_CALL", tool_call={
                 "index": call.index, "id": call.id,
                 "name": call.function.name, "arguments": call.function.arguments})
+            self.tool_call_sent = True
 
     @property
     def answer_heard(self) -> bool:
-        """True when answer text reached a real stream listener (not a metrics-only emitter)."""
-        return self.answer_sent and getattr(
+        """True when answer text or tool-call deltas reached a real stream listener (not a metrics-only emitter)."""
+        return (self.answer_sent or self.tool_call_sent) and getattr(
             getattr(self._callback, "__self__", None), "has_callbacks", True
         )
 
@@ -703,6 +705,10 @@ _usage_sink = contextvars.ContextVar("praisonai_llm_usage_sink", default=None)
 _stop_reason_sink = contextvars.ContextVar("praisonai_llm_stop_reason_sink", default=None)
 _outer_stop_reason_sink = contextvars.ContextVar("praisonai_llm_outer_stop_reason_sink", default=None)
 _agent_request_limiter = contextvars.ContextVar("praisonai_llm_agent_request_limiter", default=None)
+# The LLM instance answering for an Agent that will display the approved reply
+# itself, and the LLM currently rendering a display_interaction call.
+_agent_display_llm = contextvars.ContextVar("praisonai_llm_agent_display_llm", default=None)
+_active_display_llm = contextvars.ContextVar("praisonai_llm_active_display_llm", default=None)
 _deferred_history_sink = contextvars.ContextVar("praisonai_llm_deferred_history_sink", default=None)
 # ``(llm, takes_over)`` bound by the owning Agent for one request. ``takes_over(error)`` is true
 # while the Agent would hand the request to its next fallback model for this error.
@@ -757,12 +763,32 @@ def _bind_agent_request_limiter(llm, limiter, cancel_token=None):
         _agent_request_limiter.reset(token)
 
 
+@contextmanager
+def _bind_agent_display_llm(llm):
+    """Mark ``llm`` as answering for an Agent that will display the approved reply itself."""
+    token = _agent_display_llm.set(llm)
+    try:
+        yield
+    finally:
+        _agent_display_llm.reset(token)
+
+
+@contextmanager
+def _bind_active_display_llm(llm):
+    """Record which LLM instance is currently executing a response method."""
+    token = _active_display_llm.set(llm)
+    try:
+        yield
+    finally:
+        _active_display_llm.reset(token)
+
+
 def _display_interaction(message, response, *, console=None, **options):
     """Show a question and its answer, unless an agent asked: it shows both itself, once the answer is approved."""
     from ..main import display_interaction
-    asked_by = _agent_request_limiter.get()
+    asked_by = _agent_display_llm.get()
     # A tool can use an LLM object of its own inside the agent's request. That one still shows its answers.
-    by_agent = asked_by is not None and getattr(asked_by[0], "console", None) is console
+    by_agent = asked_by is not None and _active_display_llm.get() is asked_by
     display_interaction(message, response, console=console, _answer_follows=by_agent, **options)
 
 
@@ -805,12 +831,12 @@ def _obey_passed_token(method):
     elif inspect.iscoroutinefunction(method):
         @wraps(method)
         async def call(self, *args, **kwargs):
-            with binding(self, kwargs.get("cancel_token"))():
+            with binding(self, kwargs.get("cancel_token"))(), _bind_active_display_llm(self):
                 return await method(self, *args, **kwargs)
     else:
         @wraps(method)
         def call(self, *args, **kwargs):
-            with binding(self, kwargs.get("cancel_token"))():
+            with binding(self, kwargs.get("cancel_token"))(), _bind_active_display_llm(self):
                 return method(self, *args, **kwargs)
     return call
 
@@ -7873,7 +7899,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             raise
                         except Exception as streaming_error:
                             # As get_response(): ask once more without streaming when a chunk
-                            # cannot be read. Not after a listener got text, it would come twice.
+                            # cannot be read. Not after a listener got text or tool-call deltas,
+                            # they would come twice or conflict with the retried call.
                             if events.answer_heard or not self._is_streaming_error_recoverable(streaming_error):
                                 raise
                             logger.warning(f"The stream broke, asking again without streaming: {streaming_error}")
@@ -10557,19 +10584,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 response_text = response.choices[0].message.content.strip() if response.choices[0].message.content else ""
 
             if verbose:
-                _get_display_functions()['display_interaction'](
-                    prompt if isinstance(prompt, str) else prompt[0].get("text", ""),
-                    response_text,
-                    markdown=markdown,
-                    generation_time=time.time() - start_time,
-                    console=console or self.console,
-                    agent_name=agent_name,
-                    agent_role=agent_role,
-                    agent_tools=agent_tools,
-                    task_name=task_name,
-                    task_description=task_description,
-                    task_id=task_id
-                )
+                with _bind_active_display_llm(self):
+                    _get_display_functions()['display_interaction'](
+                        prompt if isinstance(prompt, str) else prompt[0].get("text", ""),
+                        response_text,
+                        markdown=markdown,
+                        generation_time=time.time() - start_time,
+                        console=console or self.console,
+                        agent_name=agent_name,
+                        agent_role=agent_role,
+                        agent_tools=agent_tools,
+                        task_name=task_name,
+                        task_description=task_description,
+                        task_id=task_id
+                    )
             
             return response_text.strip() if response_text else ""
 
@@ -10653,19 +10681,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 response_text = response.choices[0].message.content.strip() if response.choices[0].message.content else ""
 
             if verbose:
-                _get_display_functions()['display_interaction'](
-                    prompt if isinstance(prompt, str) else prompt[0].get("text", ""),
-                    response_text,
-                    markdown=markdown,
-                    generation_time=time.time() - start_time,
-                    console=console or self.console,
-                    agent_name=agent_name,
-                    agent_role=agent_role,
-                    agent_tools=agent_tools,
-                    task_name=task_name,
-                    task_description=task_description,
-                    task_id=task_id
-                )
+                with _bind_active_display_llm(self):
+                    _get_display_functions()['display_interaction'](
+                        prompt if isinstance(prompt, str) else prompt[0].get("text", ""),
+                        response_text,
+                        markdown=markdown,
+                        generation_time=time.time() - start_time,
+                        console=console or self.console,
+                        agent_name=agent_name,
+                        agent_role=agent_role,
+                        agent_tools=agent_tools,
+                        task_name=task_name,
+                        task_description=task_description,
+                        task_id=task_id
+                    )
             
             return response_text.strip() if response_text else ""
 
