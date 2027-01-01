@@ -2308,12 +2308,15 @@ Write the complete compiled report:"""
         async def _show(shown):
             nonlocal _end_event
             if _stream_active:
+                _a2ui = (_model_facing_holder.get() or {}).get("a2ui")
                 result_event = self._tool_stream_event(
                     StreamEventType.TOOL_CALL_RESULT, function_name, arguments, tool_call_id, shown, _duration_ms,
+                    a2ui=_a2ui,
                 )
                 # Build the end event before the hook's note can mutate the result.
                 _end_event = self._tool_stream_event(
                     StreamEventType.TOOL_CALL_END, function_name, arguments, tool_call_id, shown, _duration_ms,
+                    a2ui=_a2ui,
                 )
                 await _stream_emitter.emit_async(result_event)
 
@@ -3067,7 +3070,9 @@ Write the complete compiled report:"""
                 # truncation. Zero-cost for trusted tools. Multimodal results
                 # pass through untouched (their text parts are fenced when the
                 # tool message is built).
-                from .tool_execution import _normalize_multimodal_result, _with_loop_guard_notice
+                from .tool_execution import (
+                    _extract_a2ui_payload, _normalize_multimodal_result, _with_loop_guard_notice,
+                )
                 _is_multimodal_result = _normalize_multimodal_result(result) is not None
                 _resolve_view = getattr(self, "_resolve_model_facing_result", None)
                 if not _is_multimodal_result and _resolve_view is not None:
@@ -3096,6 +3101,7 @@ Write the complete compiled report:"""
                 # the loop guard). Multimodal results pass through untouched.
                 truncate_result = getattr(self, "_truncate_tool_result", None)
                 if truncate_result is not None and result and not _is_multimodal_result:
+                    _pre_trunc = result
                     if isinstance(result, dict) or getattr(self, "_artifact_store", None) is not None:
                         # Spilling to the artifact store / tool-output store
                         # (large dict fields) is file I/O; keep it off the loop.
@@ -3104,6 +3110,10 @@ Write the complete compiled report:"""
                         )
                     else:
                         result = truncate_result(function_name, result, tool_call_id)
+                    if result is not _pre_trunc and _holder is not None:
+                        _a2ui_payload = _extract_a2ui_payload(_pre_trunc)
+                        if _a2ui_payload is not None:
+                            _holder["a2ui"] = _a2ui_payload
                 if raw_error_type is not None and isinstance(result, dict):
                     result["_praison_error_type"] = raw_error_type
 

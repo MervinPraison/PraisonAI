@@ -1040,6 +1040,58 @@ def _with_text(result: Any, text: str, classify_error: typing.Callable) -> Any:
     return _TruncatedToolError(flags, text or "Tool failed", classify_error(result, None))
 
 
+def _extract_a2ui_payload(result: Any) -> Optional[Dict[str, Any]]:
+    """Return the intact A2UI surface dict from a tool result, or None."""
+    if isinstance(result, dict) and result.get("mime_type"):
+        from ..ui.protocols import is_a2ui_mime_type
+        if is_a2ui_mime_type(result["mime_type"]):  # a surface is of no use cut short
+            payload = {key: result[key] for key in ("surface_id", "surfaceId") if key in result}
+            payload.update(mime_type=result["mime_type"], messages=result.get("messages", []))
+            return payload
+    return None
+
+
+def _serialized_char_len(text: str) -> int:
+    """Upper bound on *text*'s length inside a printed dict or JSON string."""
+    rep = repr(text)
+    rep_len = len(rep) - 2 + (text.count("'") if rep[0] == '"' else 0)
+    json_len = len(json.dumps(text, ensure_ascii=False)) - 2
+    return max(rep_len, json_len)
+
+
+def _fit_serialized_prefix(text: str, budget: int, *, from_end: bool = False) -> str:
+    """Return the longest prefix (or suffix) of *text* whose serialized length fits *budget*."""
+    if budget <= 0 or not text:
+        return ""
+    candidate = text[-budget:] if from_end else text[:budget]
+    if _serialized_char_len(candidate) <= budget:
+        return candidate
+    lo, hi = 0, len(candidate)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        piece = text[-mid:] if from_end else text[:mid]
+        if _serialized_char_len(piece) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (text[-lo:] if from_end else text[:lo]) if lo else ""
+
+
+def _slice_serialized_budget(text: str, budget: int, direction: str) -> tuple:
+    """Split *text* into (head, tail) fitting *budget* in serialized dict/JSON form."""
+    if budget <= 0:
+        return "", ""
+    if direction == "head":
+        return _fit_serialized_prefix(text, budget), ""
+    if direction == "tail":
+        return "", _fit_serialized_prefix(text, budget, from_end=True)
+    tail_budget = min(budget // 5, 2000)
+    return (
+        _fit_serialized_prefix(text, budget - tail_budget),
+        _fit_serialized_prefix(text, tail_budget, from_end=True),
+    )
+
+
 def _coerce_parts(raw_parts: List[Any]) -> List[Dict[str, Any]]:
     """Normalize assorted part shapes (incl. MCP) into the canonical schema."""
     parts: List[Dict[str, Any]] = []
@@ -1299,19 +1351,16 @@ class ToolExecutionMixin:
         return None
 
     def _tool_stream_event(self, event_type, function_name, arguments,
-                           tool_call_id, result=None, duration_ms=None, *, error=None):
+                           tool_call_id, result=None, duration_ms=None, *, error=None, a2ui=None):
         """Build the same tool lifecycle event for sync and async consumers."""
         from ..streaming.events import StreamEvent, StreamEventType
         tool_call = {"name": function_name, "arguments": arguments, "id": tool_call_id}
         if event_type is not StreamEventType.TOOL_CALL_START:
             # Truncate result for stream event (keep it reasonable for UI display)
             tool_call["result"] = str(result)[:500] if result is not None else None
-            if isinstance(result, dict) and result.get("mime_type"):
-                from ..ui.protocols import is_a2ui_mime_type
-                if is_a2ui_mime_type(result["mime_type"]):  # a surface is of no use cut short
-                    tool_call["a2ui"] = {key: result[key] for key in ("surface_id", "surfaceId") if key in result}
-                    tool_call["a2ui"].update(mime_type=result["mime_type"],
-                                             messages=result.get("messages", []))
+            surface = a2ui if a2ui is not None else _extract_a2ui_payload(result)
+            if surface is not None:
+                tool_call["a2ui"] = surface
         return StreamEvent(
             type=event_type,
             tool_call=tool_call,
@@ -2266,8 +2315,24 @@ class ToolExecutionMixin:
             limit = getattr(self, 'tool_output_limit', DEFAULT_TOOL_OUTPUT_LIMIT)
             # A long error with only a few flags beside it: cut the text of the
             # error, not the printed dict around it. Other fields keep their own limits.
-            if isinstance(error, str) and len(error) > limit and len(result_str) - len(error) < 500:
+            error_unwrapped = (
+                isinstance(error, str)
+                and len(result_str) > limit
+                and len(result_str) - len(error) < 500
+            )
+            wrapper_overhead = 0
+            if error_unwrapped:
                 result_str = error
+                error_flags = {
+                    k: v for k, v in result.items()
+                    if v is None or isinstance(v, (bool, int, float))
+                }
+                wrapper_dict = {**error_flags, "error": ""}
+                wrapper_overhead = len(str(wrapper_dict))
+                if all(isinstance(k, str) for k in wrapper_dict):
+                    wrapper_overhead = max(
+                        wrapper_overhead, len(json.dumps(wrapper_dict, ensure_ascii=False))
+                    )
             
             # Initialize artifact reference before limit check so downstream
             # `if artifact_ref:` guards remain valid on short-result paths.
@@ -2293,8 +2358,12 @@ class ToolExecutionMixin:
                     marker = f"...[{len(lines):,} lines total, showing {max_lines:,}]..."
                     capped_str = "\n".join(kept_head + [marker] + kept_tail)
 
+            wrapped_len = (
+                wrapper_overhead + _serialized_char_len(capped_str)
+                if error_unwrapped else len(capped_str)
+            )
             # Check if we need to spill to artifact store
-            if len(capped_str) > limit or capped_str is not result_str:
+            if wrapped_len > limit or capped_str is not result_str or error_unwrapped:
                 # Try to use artifact store if available
                 if hasattr(self, '_artifact_store') and self._artifact_store is not None:
                     try:
@@ -2319,21 +2388,33 @@ class ToolExecutionMixin:
                     except Exception as e:
                         logger.debug(f"Failed to store artifact: {e}")
                 
-                if len(capped_str) <= limit:
-                    # Only the line cap applied
+                if wrapped_len <= limit:
+                    # Only the line cap (or dropping non-scalar fields around an error) applied
                     truncated = capped_str
                 else:
-                    # Generate truncated preview
-                    if direction == "head":
-                        head, tail = capped_str[:limit], ""
-                    elif direction == "tail":
-                        head, tail = "", capped_str[-limit:]
-                    else:
-                        tail_size = min(limit // 5, 2000)
-                        head = capped_str[:limit - tail_size]
-                        tail = capped_str[-tail_size:] if tail_size > 0 else ""
                     total = "chars total" if artifact_ref else "chars"
-                    truncated = f"{head}\n...[{len(result_str):,} {total}, showing first/last portions]...\n{tail}"
+                    marker = f"\n...[{len(result_str):,} {total}, showing first/last portions]...\n"
+                    if error_unwrapped:
+                        budget = limit - wrapper_overhead - _serialized_char_len(marker)
+                        if budget > 0:
+                            head, tail = _slice_serialized_budget(capped_str, budget, direction)
+                            truncated = f"{head}{marker}{tail}"
+                        else:
+                            head, tail = _slice_serialized_budget(
+                                capped_str, max(0, limit - wrapper_overhead), direction
+                            )
+                            truncated = f"{head}{tail}"
+                    else:
+                        # Generate truncated preview
+                        if direction == "head":
+                            head, tail = capped_str[:limit], ""
+                        elif direction == "tail":
+                            head, tail = "", capped_str[-limit:]
+                        else:
+                            tail_size = min(limit // 5, 2000)
+                            head = capped_str[:limit - tail_size]
+                            tail = capped_str[-tail_size:] if tail_size > 0 else ""
+                        truncated = f"{head}{marker}{tail}"
 
                 # If we stored an artifact, include reference in the output
                 if artifact_ref:
@@ -2358,7 +2439,7 @@ class ToolExecutionMixin:
             # Line counts and token counts can fall even if marker text makes
             # the resulting preview as long as the original.
             line_capped = capped_str is not result_str
-            if line_capped or context_capped or len(truncated) < len(result_str):
+            if line_capped or context_capped or error_unwrapped or len(truncated) < len(result_str):
                 logger.debug(f"Truncated {function_name} output from {len(result_str)} to {len(truncated)} chars")
                 if isinstance(result, dict) and direction == "both" and not line_capped:
                     manager = self.context_manager
@@ -2459,7 +2540,7 @@ class ToolExecutionMixin:
                     str(_failure) if _failure else None,
                 )
 
-        def _end_stream(_result):
+        def _end_stream(_result, *, a2ui=None):
             nonlocal _stream_closed
             _stream_closed = True
             # A time limit or an open breaker ends the call as an error, for progress consumers too.
@@ -2469,7 +2550,7 @@ class ToolExecutionMixin:
                 for _event_type in (StreamEventType.TOOL_CALL_RESULT, StreamEventType.TOOL_CALL_END):
                     _stream_emitter.emit(self._tool_stream_event(
                         _event_type, function_name, arguments, tool_call_id, _result, _duration_ms,
-                        error=_error,
+                        error=_error, a2ui=a2ui,
                     ))
 
         blocked_result = None
@@ -2917,9 +2998,14 @@ class ToolExecutionMixin:
                     logger.debug("Could not fence the model-facing view of %r", function_name, exc_info=True)
             
             # Apply tool output truncation to prevent context overflow
-            # Uses context manager budget if enabled, otherwise applies default limit
+            # Uses context manager budget if enabled, otherwise applies default limit.
+            # Preserve any intact A2UI surface before truncation cuts oversized dicts.
+            _a2ui_payload = None
             if result and not _is_multimodal_result:
+                _pre_trunc = result
                 result = self._truncate_tool_result(ran_name, result, tool_call_id)
+                if result is not _pre_trunc:
+                    _a2ui_payload = _extract_a2ui_payload(_pre_trunc)
             
             _end_trace(result)
 
@@ -2974,7 +3060,8 @@ class ToolExecutionMixin:
                 if getattr(after_tool_input, "tool_output", result) is not result:
                     result = after_tool_input.tool_output
                     _model_facing_override = None  # made from the output the hook replaced
-                _end_stream(result)
+                    _a2ui_payload = None
+                _end_stream(result, a2ui=_a2ui_payload)
 
                 # Surface any additional_context returned by AFTER_TOOL hooks
                 # back to the model by appending it to the tool result (mirrors
@@ -2987,7 +3074,7 @@ class ToolExecutionMixin:
                     # it survives the context-economy swap at the end.
                     _model_facing_annotations.append(extra_context)
             else:
-                _end_stream(result)
+                _end_stream(result, a2ui=_a2ui_payload)
             
             # Back-fill the result hash so the result-aware detector can tell a
             # genuine stall (identical output) from legitimate polling (changing

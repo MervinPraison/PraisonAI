@@ -276,3 +276,66 @@ def test_a_capped_error_keeps_the_reference_to_its_full_output(monkeypatch, tmp_
     assert len(preview) > len("invalid input")
     assert "showing first/last portions" in result["error"] or "Full output" in result["error"], result
     assert agent._classify_error_type(result, None) == "unknown"
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        {"error": "E" * 995, "code": 500},
+        {"error": "E" * 990},
+        {"error": "E" * 950, "details": "D" * 200, "code": 500},
+        {"error": "a\n" * 450, "code": 500},
+    ],
+)
+def test_error_dict_pushed_over_limit_by_wrapper_respects_limit(monkeypatch, original):
+    from praisonaiagents.tools.result_encoding import serialize_tool_result
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    agent = Agent(name="e", instructions="x", model="gpt-4o-mini", output="silent", context=False)
+    agent.tool_output_limit = 1000
+
+    assert len(original["error"]) <= 1000
+    assert len(str(original)) > 1000
+
+    out = agent._truncate_tool_result("load", original)
+    assert isinstance(out, dict)
+    assert out["error"]
+    assert not out["error"].startswith("{'error'")
+    assert len(str(out)) <= 1000
+    assert len(serialize_tool_result(out)) <= 1000
+    if "code" in original:
+        assert out["code"] == 500
+
+
+def test_error_dict_within_limit_keeps_structured_keys(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    agent = Agent(name="e", instructions="x", model="gpt-4o-mini", output="silent", context=False)
+    agent.tool_output_limit = 1000
+    original = {"error": "E" * 500, "code": 500, "details": "keep me"}
+
+    out = agent._truncate_tool_result("load", original)
+    assert out == original
+    assert out["details"] == "keep me"
+    assert out["code"] == 500
+
+
+def test_error_dict_over_limit_via_wrapper_spills_full_output_and_keeps_error_type(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-local-fake")
+    agent = Agent(name="e", instructions="x", model="gpt-4o-mini", output="silent", context=False)
+    agent.tool_output_limit = 1000
+    stored = []
+
+    class _Store:
+        def store(self, text, metadata):
+            stored.append(text)
+            raise RuntimeError("capture only")
+
+    agent._artifact_store = _Store()
+    original = {"error": "rate limit " + "E" * 940, "cursor": "page-42", "details": "D" * 150, "code": 429}
+
+    out = agent._truncate_tool_result("load", original)
+    assert stored and "page-42" in stored[0] and "DDDD" in stored[0]
+    assert out["code"] == 429
+    assert not out["error"].startswith("{'error'")
+    assert len(str(out)) <= 1000
+    assert agent._classify_error_type(out, None) == "rate_limit"
