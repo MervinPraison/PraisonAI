@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 from enum import Enum
 from praisonaiagents._logging import get_logger
+from praisonaiagents.utils._cjk import CJK_RUN_RE, cjk_terms
 import math
 from ._factory_registry import FactoryRegistry
 
@@ -276,12 +277,23 @@ class KeywordIndex:
         )
     
     def _tokenize(self, text: str) -> List[str]:
-        """Simple tokenization."""
+        """Lowercase words of two or more characters; Han, kana and Hangul runs become bigrams.
+
+        Chinese and Japanese use no spaces and Korean attaches particles to words,
+        so a query word is usually only part of a written word.
+        """
         import re
         # Lowercase and split on non-alphanumeric
-        tokens = re.findall(r'\b\w+\b', text.lower())
+        words = re.findall(r'\b\w+\b', text.lower())
         # Remove very short tokens
-        return [t for t in tokens if len(t) > 1]
+        if not CJK_RUN_RE.search(text):
+            return [w for w in words if len(w) > 1]
+        tokens = []
+        for word in words:
+            tokens.extend(part for part in CJK_RUN_RE.split(word) if len(part) > 1)
+            for run in CJK_RUN_RE.findall(word):
+                tokens.extend(cjk_terms(run))
+        return tokens
     
     def _bm25_score(self, query_terms: List[str], doc: Dict[str, Any]) -> float:
         """Calculate BM25 score."""
