@@ -41,7 +41,7 @@ def test_local_agent_holds_implementation_and_local_managed_is_deprecated_subcla
     assert isinstance(legacy, LocalAgent)
 
 
-def test_top_level_all_removes_legacy_names_while_keeping_lazy_imports():
+def test_top_level_all_preserves_legacy_names_during_deprecation():
     import praisonai
 
     canonical = {"HostedAgent", "HostedAgentConfig", "LocalAgent", "LocalAgentConfig"}
@@ -56,7 +56,7 @@ def test_top_level_all_removes_legacy_names_while_keeping_lazy_imports():
     }
 
     assert canonical.issubset(set(praisonai.__all__))
-    assert legacy.isdisjoint(set(praisonai.__all__))
+    assert legacy.issubset(set(praisonai.__all__))
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)

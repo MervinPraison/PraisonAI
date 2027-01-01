@@ -7,15 +7,14 @@ import pytest
 
 from praisonai.persistence.conversation.base import ConversationMessage, ConversationSession
 from praisonai.persistence.conversation.sqlite import SQLiteConversationStore
-from praisonai.persistence.conversation.sync_sqlite import SyncSQLiteConversationStore
 from praisonai.persistence.factory import create_conversation_store
 
 
-def test_mode_auto_routes_sqlite_to_sync_sqlite(tmp_path):
+def test_mode_auto_accepts_legacy_sqlite_constructor_options(tmp_path):
     db_path = str(tmp_path / "auto.db")
-    store = create_conversation_store("sqlite", path=db_path)
+    store = create_conversation_store("sqlite", path=db_path, auto_create_tables=False, check_same_thread=False)
     try:
-        assert isinstance(store, SyncSQLiteConversationStore)
+        assert not (tmp_path / "auto.db").exists()
     finally:
         store.close()
 
@@ -27,7 +26,7 @@ def test_mode_auto_under_running_event_loop_returns_sync_store(tmp_path):
     async def inside_loop():
         store = create_conversation_store("sqlite", path=db_path, mode="auto")
         try:
-            assert isinstance(store, SyncSQLiteConversationStore)
+            assert isinstance(store, SQLiteConversationStore)
             store.create_session(ConversationSession(session_id="s1"))
             store.add_message(
                 "s1",
@@ -43,7 +42,7 @@ def test_mode_auto_under_running_event_loop_returns_sync_store(tmp_path):
 
 def test_sqlite_conversation_store_uses_rlock_and_wal_for_files(tmp_path):
     db_path = str(tmp_path / "hardened.db")
-    store = SQLiteConversationStore(path=db_path)
+    store = create_conversation_store("sqlite", path=db_path)
     try:
         # Must use a real re-entrant lock (not nullcontext) for file-backed DBs
         assert hasattr(store._turn, "acquire") and hasattr(store._turn, "release")

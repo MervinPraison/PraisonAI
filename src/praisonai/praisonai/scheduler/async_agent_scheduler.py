@@ -580,6 +580,10 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             logger.error(f"One-time async execution failed: {e}")
             raise
 
+    async def start_from_yaml_config(self) -> bool:
+        """Start the scheduler using the previously loaded YAML configuration."""
+        return await super().start_from_yaml_config()
+
     @classmethod
     def _recipe_executor_cls(cls):
         return AsyncRecipeExecutorAgent

@@ -57,10 +57,9 @@ def create_conversation_store(
     registry = registry or get_default_registry("conversation")
 
     # Handle sync/async mode routing.
-    # mode="auto" routes to the safe sync_{backend} store when registered
-    # (never silently returning an async-only store under a running event loop,
-    # which would break sync callers under FastAPI / pytest-asyncio).
-    if mode in ("sync", "auto") and backend in ("sqlite", "postgres", "mysql"):
+    # The default SQLite implementation is synchronous and keeps the legacy
+    # constructor options. Its connection operations are serialized.
+    if mode == "sync" and backend in ("sqlite", "postgres", "mysql"):
         candidate = f"sync_{backend}"
         backend_name = candidate if registry.has(candidate) else backend
     elif mode == "async" and backend in ("sqlite", "postgres", "mysql"):
@@ -154,10 +153,9 @@ def create_stores_from_config(config: PersistenceConfig) -> Dict[str, Any]:
         mode = conversation_options.pop("mode", "auto")
         
         # Forward an explicit opt-out of DDL to backends that accept it.
-        # sqlite/postgres/mysql in sync/auto/async mode route to other stores, of
-        # which only async_postgres and plain postgres/mysql accept it.
+        # Explicit sync/async routing may select a different constructor.
         backend = config.conversation_store
-        if mode in ("sync", "auto") and backend in ("sqlite", "postgres", "mysql"):
+        if mode == "sync" and backend in ("sqlite", "postgres", "mysql"):
             conv_registry = get_default_registry("conversation")
             candidate = f"sync_{backend}"
             target = candidate if conv_registry.has(candidate) else backend.lower()

@@ -24,8 +24,15 @@ __all__ = [
     'embed',
     'embedding',
     'DB',  # Deprecated alias for PraisonAIDB — prefer `from praisonaiagents import db`
-    # Canonical agent backends (legacy ManagedAgent/AnthropicManagedAgent/
-    # LocalManagedAgent/SandboxedAgent names remain lazily importable via __getattr__)
+    'ManagedAgent',
+    'ManagedConfig',
+    'AnthropicManagedAgent',
+    'LocalManagedAgent',          # backward compat alias
+    'LocalManagedConfig',         # backward compat alias
+    # Keep wildcard imports compatible throughout the deprecation period.
+    'SandboxedAgent',
+    'SandboxedAgentConfig',
+    # New canonical agent backends
     'HostedAgent',
     'HostedAgentConfig', 
     'LocalAgent',
