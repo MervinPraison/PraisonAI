@@ -4045,7 +4045,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:674",
+        "location": "src/praisonai-agents/praisonaiagents/agent/handoff.py:684",
         "resolved_class": "Handoff"
       },
       "ts_only": [
