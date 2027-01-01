@@ -116,6 +116,7 @@ def test_failed_startup_releases_both_locks(tmp_path, monkeypatch):
     from praisonai_bot.gateway import server as srv
 
     monkeypatch.setenv("HOME", str(tmp_path))  # isolate both lock files
+    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
     gw = srv.WebSocketGateway.__new__(srv.WebSocketGateway)
     gw._is_running, gw._host, gw._port = False, "127.0.0.1", 0
     gw._pid_lock = gw._state_lock = None
@@ -137,6 +138,7 @@ def test_start_failure_keeps_state_lock_owned_by_start_with_config(tmp_path, mon
     from praisonai_bot.gateway import server as srv
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
     gw = srv.WebSocketGateway.__new__(srv.WebSocketGateway)
     gw._is_running, gw._host, gw._port = False, "127.0.0.1", 0
     gw._pid_lock = gw._state_lock = None
@@ -173,3 +175,45 @@ def test_lock_of_a_killed_gateway_with_our_pid_is_replaced(tmp_path):
     info = lock.get_lock_info()
     assert info["is_running"] is True and info["port"] == 9000
     assert lock.acquire_lock("127.0.0.1", 9000)  # the same process may claim again
+
+
+def test_custom_praisonai_home_discovers_live_legacy_pid_lock_and_ignores_stale(tmp_path, monkeypatch):
+    """CodeRabbit #34: On read/stop/discovery paths under a custom PRAISONAI_HOME,
+    fall back to a live PID lock in legacy ~/.praisonai when none exists in PRAISONAI_HOME."""
+    from praisonai_bot.gateway.port_utils import GatewayPIDLock
+
+    fake_home = tmp_path / "home"
+    legacy_dir = fake_home / ".praisonai"
+    legacy_dir.mkdir(parents=True)
+    custom_home = tmp_path / "custom_praisonai"
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("PRAISONAI_HOME", str(custom_home))
+
+    # 1. Live PID lock in legacy ~/.praisonai is discovered
+    legacy_lock_file = legacy_dir / "gateway-127_0_0_1-8765.pid"
+    legacy_lock_file.write_text(f"{os.getppid()}\n127.0.0.1\n8765\n0\n\n")
+
+    lock = GatewayPIDLock(host="127.0.0.1", port=8765)
+    info = lock.get_lock_info()
+    assert info is not None
+    assert info["pid"] == os.getppid()
+    assert info["is_running"] is True
+
+    # Releasing after stopping cleans up the discovered legacy PID file
+    lock.release_lock()
+    assert not legacy_lock_file.exists()
+
+    # 2. Stale (dead) PID lock in legacy ~/.praisonai is NOT reported as running
+    legacy_lock_file.write_text("999999\n127.0.0.1\n8765\n0\n\n")
+    lock2 = GatewayPIDLock(host="127.0.0.1", port=8765)
+    monkeypatch.setattr(lock2, "_is_process_running", lambda pid: False)
+    assert lock2.get_lock_info() is None
+    assert legacy_lock_file.exists()
+
+    # 3. Explicit lock_dir never falls back to legacy
+    legacy_lock_file.write_text(f"{os.getppid()}\n127.0.0.1\n8765\n0\n\n")
+    explicit = GatewayPIDLock(lock_dir=tmp_path / "explicit", host="127.0.0.1", port=8765)
+    assert explicit.get_lock_info() is None
+

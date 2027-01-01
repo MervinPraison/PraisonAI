@@ -67,3 +67,26 @@ def test_ensure_default_app_uses_the_bundled_dashboard(monkeypatch, tmp_path):
     assert claw_mod._ensure_default_app() == target
     bundled = claw_mod.Path(claw_mod.__file__).parent.parent.parent / "claw" / "default_app.py"
     assert target.read_text(encoding="utf-8").partition("\n")[2] == bundled.read_text(encoding="utf-8")
+
+
+def test_resolve_default_app_migrates_legacy_edited_app_on_custom_home(monkeypatch, tmp_path):
+    """CodeRabbit #31: Custom PRAISONAI_HOME must migrate legacy ~/.praisonai/claw/app.py
+    before syncing the bundled default so user edits are preserved."""
+    fake_home = tmp_path / "home"
+    legacy_app = fake_home / ".praisonai" / "claw" / "app.py"
+    legacy_app.parent.mkdir(parents=True)
+    custom_content = '"""My custom dashboard."""\nMY_CUSTOM_FLAG = True\n'
+    legacy_app.write_text(custom_content, encoding="utf-8")
+
+    custom_home = tmp_path / "custom_praisonai"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("PRAISONAI_HOME", str(custom_home))
+    # Reset module defaults to legacy sentinel so _resolve_default_app takes the PRAISONAI_HOME path
+    monkeypatch.setattr(claw_mod, "DEFAULT_APP", claw_mod._LEGACY_DEFAULT_APP)
+
+    resolved = claw_mod._ensure_default_app()
+    assert resolved == custom_home / "claw" / "app.py"
+    assert resolved.read_text(encoding="utf-8") == custom_content
+    assert legacy_app.read_text(encoding="utf-8") == custom_content
+

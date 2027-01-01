@@ -12847,6 +12847,14 @@ class WebSocketGateway:
                     ))
                 except Exception as probe_error:  # noqa: BLE001 — fall back to sending
                     logger.warning("Could not check for a parked notice to %s: %s", chat_id, probe_error)
+                # Entries may have been reclaimed while awaiting has_parked().
+                if callable(still_lost):
+                    entries = still_lost(entries)
+                    if not entries:
+                        continue
+                    if entries[-1].message_id != last.message_id:
+                        last = entries[-1]
+                        already_parked = False
             if not already_parked:
                 try:
                     sent = await send_message(chat_id, notice, reply_to=last.message_id, thread_id=thread_id or None)

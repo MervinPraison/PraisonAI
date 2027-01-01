@@ -3725,10 +3725,16 @@ class BotSessionManager:
         self, user_id: str, chat_id: str, account: str, message_id: str
     ) -> Dict[str, str]:
         """What the ingress journal knows a message by."""
-        effective_account = (
-            account if account and account != "default" else (self._account or "default")
-        )
+        if account and account != "default":
+            effective_account = account
+        elif not self._bot_key:
+            effective_account = self._account or "default"
+        else:
+            effective_account = "default"
         bot_key = self._effective_bot_key()
+        platform = (self._platform or "").strip().lower()
+        if not bot_key and platform and effective_account.strip().lower() == platform:
+            effective_account = "default"
         return {
             "platform": self._platform or "unknown",
             "account": ":".join(filter(None, (effective_account, bot_key))),

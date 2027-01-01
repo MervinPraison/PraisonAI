@@ -151,11 +151,13 @@ class GatewayPIDLock:
             port: Gateway port
             lock_name: Override the lock file name (used by the state lock)
         """
+        self._explicit_lock_dir = lock_dir is not None
         self.lock_dir = Path(lock_dir) if lock_dir is not None else resolve_state_dir()
         self.ssl_cert = ""  # certificate file; set before ``acquire_lock`` to serve HTTPS
         # Make lock file specific to host and port to allow multiple instances
         safe_host = host.replace(":", "_").replace(".", "_")
         self.lock_file = self.lock_dir / (lock_name or f"gateway-{safe_host}-{port}.pid")
+        self._resolved_legacy_lock_file: Optional[Path] = None
         self.lock_dir.mkdir(parents=True, exist_ok=True)
     
     def acquire_lock(self, host: str, port: int) -> bool:
@@ -285,31 +287,31 @@ class GatewayPIDLock:
     
     def release_lock(self) -> None:
         """Release the PID lock."""
+        target = self.lock_file
+        if not target.exists() and self._resolved_legacy_lock_file is not None:
+            target = self._resolved_legacy_lock_file
+        self._resolved_legacy_lock_file = None
         try:
-            if self.lock_file.exists():
-                self.lock_file.unlink()
+            if target.exists():
+                target.unlink()
         except OSError:
             pass
         self._release_kernel_lock()  # last, so the next owner's file is not removed
-    
-    def get_lock_info(self) -> Optional[dict]:
-        """Get information about the current lock.
-        
-        Returns:
-            Dict with lock info or None if no valid lock
-        """
-        if not self.lock_file.exists():
+
+    def _read_lock_file(self, lock_file: Path) -> Optional[dict]:
+        """Parse a PID lock file and check whether its recorded process is live."""
+        if not lock_file.exists():
             return None
-        
+
         try:
-            lock_content = self.lock_file.read_text().strip()
+            lock_content = lock_file.read_text().strip()
             if not lock_content:
                 return None
-            
+
             lines = lock_content.split('\n')
             if len(lines) < 4:
                 return None
-            
+
             pid = int(lines[0])
             host = lines[1]
             port = int(lines[2])
@@ -320,7 +322,7 @@ class GatewayPIDLock:
                     create_time = float(lines[4])
                 except ValueError:
                     create_time = None
-            
+
             return {
                 'pid': pid,
                 'host': host,
@@ -335,6 +337,35 @@ class GatewayPIDLock:
             }
         except (ValueError, OSError):
             return None
+
+    def get_lock_info(self) -> Optional[dict]:
+        """Get information about the current lock.
+        
+        When ``PRAISONAI_HOME`` points to a custom directory and no PID lock
+        exists there yet, read/stop/discovery callers (those not passing an
+        explicit ``lock_dir``) fall back to checking ``~/.praisonai`` for a
+        *live* PID lock so an upgraded CLI can still discover and stop a
+        pre-upgrade gateway.
+
+        Returns:
+            Dict with lock info or None if no valid lock
+        """
+        if self.lock_file.exists():
+            self._resolved_legacy_lock_file = None
+            return self._read_lock_file(self.lock_file)
+
+        if not self._explicit_lock_dir:
+            from .._paths import is_custom_praisonai_home, legacy_praisonai_home
+
+            if is_custom_praisonai_home():
+                legacy_file = legacy_praisonai_home() / self.lock_file.name
+                legacy_info = self._read_lock_file(legacy_file)
+                if legacy_info and legacy_info.get("is_running"):
+                    self._resolved_legacy_lock_file = legacy_file
+                    return legacy_info
+
+        self._resolved_legacy_lock_file = None
+        return None
     
     def _create_time_matches(self, pid: int, expected_create_time: Optional[float]) -> bool:
         """Return True if pid's start time matches the recorded fingerprint.
@@ -391,7 +422,7 @@ def state_lock(state_dir: Optional[Path] = None, host: str = "127.0.0.1",
     Two gateways sharing one state root would poll the same bot tokens and write
     the same SQLite stores concurrently (split-brain), so only one may own it.
     """
-    return GatewayPIDLock(lock_dir=state_dir or resolve_state_dir(), host=host,
+    return GatewayPIDLock(lock_dir=state_dir, host=host,
                           port=port, lock_name="gateway.state.pid")
 
 
@@ -472,12 +503,27 @@ def local_endpoint(host: str, port: int) -> tuple:
     context trusts that one certificate, whatever host name it was issued for, so a
     local request also works with a self-signed one.
     """
+    from .._paths import is_custom_praisonai_home, legacy_praisonai_home
+
     cert = ""
-    if resolve_state_dir().is_dir():
-        for lock in (GatewayPIDLock(host=host, port=port), state_lock()):
-            info = lock.get_lock_info() or {}
-            if info.get("is_running") and info.get("port") == port:
-                cert = cert or info.get("ssl_cert", "")
+    state_dir = resolve_state_dir()
+    if state_dir.is_dir():
+        locks: Tuple[GatewayPIDLock, ...] = (
+            GatewayPIDLock(host=host, port=port),
+            state_lock(),
+        )
+    elif is_custom_praisonai_home() and legacy_praisonai_home().is_dir():
+        legacy_dir = legacy_praisonai_home()
+        locks = (
+            GatewayPIDLock(lock_dir=legacy_dir, host=host, port=port),
+            state_lock(legacy_dir),
+        )
+    else:
+        locks = ()
+    for lock in locks:
+        info = lock.get_lock_info() or {}
+        if info.get("is_running") and info.get("port") == port:
+            cert = cert or info.get("ssl_cert", "")
     if not cert or not _on_this_machine(host):
         return "http", {}
     import ssl
