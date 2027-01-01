@@ -146,3 +146,24 @@ def test_a_slash_route_adds_no_empty_word():
 def test_empty_query_or_document_scores_zero():
     assert _score("", "Deductible: $500.") == 0
     assert _score("What is the deductible?", "") == 0
+
+
+@pytest.mark.parametrize(
+    "query, texts",
+    [
+        ("退款需要多久？", ["营业时间为九点至五点。", "商品通过海运寄送。", "收到退货后，退款需要五天。"]),
+        ("返金の方法は？", ["営業時間は九時からです。", "商品は船で送ります。", "七日以内なら返金できます。"]),
+        ("환불", ["영업 시간은 아홉 시부터입니다.", "상품은 배로 보냅니다.", "칠일 안에 환불을 신청하세요."]),
+        ("E42", ["Opening hours", "Shipping by sea", "错误E42表示墨水不足。"]),
+        ("支持C++吗？", ["支持C#。", "支持Java。", "也支持C++和Rust。"]),
+    ],
+)
+def test_a_word_inside_a_chinese_japanese_or_korean_sentence_counts(query, texts):
+    results = SimpleReranker().rerank(query, texts)
+
+    assert results[0].original_index == 2
+    assert results[0].score > results[1].score
+
+
+def test_another_chinese_word_does_not_count():
+    assert _score("退款", "付款方式") == 0

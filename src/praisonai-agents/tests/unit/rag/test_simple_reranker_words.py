@@ -44,7 +44,7 @@ def _overlap(query, text):
         ("Is it open at 10:30?", "Doors: 10:30, sharp."),
         ("Do you support C++?", "Languages: C++, Rust."),
         ("Do you support node.js?", "Runtimes (Node.js)."),
-        ("保険料は？", "保険料は、月額です。"),
+        ("料金？", "料金：月額です。"),
         ("कटौती क्या है?", "कटौती: ५००।"),
     ],
 )
@@ -67,6 +67,16 @@ def test_other_words_and_question_words_do_not_count(query, text):
 
 def test_a_query_of_only_common_words_still_compares_them():
     assert _overlap("Who is it?", "It is Alice, who called.") == 3
+
+
+def test_a_word_inside_a_chinese_sentence_lifts_its_passage():
+    results = [
+        {"text": "营业时间为九点至五点。", "score": 0.52},
+        {"text": "商品通过海运寄送。", "score": 0.51},
+        {"text": "七天内可以申请退款。", "score": 0.5},
+    ]
+
+    assert SimpleReranker().rerank("退款", results, top_k=1)[0]["text"] == "七天内可以申请退款。"
 
 
 def test_rerank_keeps_the_passage_that_answers_the_question(tmp_path, monkeypatch):
