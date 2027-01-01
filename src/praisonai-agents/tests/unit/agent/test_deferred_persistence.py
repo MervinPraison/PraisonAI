@@ -569,3 +569,179 @@ def test_async_deferred_session_io_recovers_after_base_exception(tmp_path, caplo
 
     assert completed == ["call_queued", "call_fresh"]
     assert any("worker interrupted" in r.message for r in caplog.records)
+
+
+def test_mixed_sync_and_async_deferred_session_io_preserves_strict_fifo(tmp_path):
+    """A sync caller arriving while async items are queued must not overtake them."""
+    import asyncio
+    import threading
+    import time
+
+    order = []
+    first_started = threading.Event()
+    allow_first = threading.Event()
+    sync_started = threading.Event()
+    sync_done = threading.Event()
+    sync_errors = []
+
+    agent = Agent(name="mixed-fifo-agent", instructions="test", output="silent")
+
+    def work_1():
+        first_started.set()
+        allow_first.wait(timeout=2.0)
+        order.append("async_1")
+
+    def work_2():
+        order.append("async_2")
+
+    def work_sync():
+        order.append("sync_3")
+
+    def run_sync_caller():
+        try:
+            sync_started.set()
+            agent._run_deferred_session_io(work_sync)
+        except BaseException as exc:  # pragma: no cover
+            sync_errors.append(exc)
+        finally:
+            sync_done.set()
+
+    async def scenario():
+        agent._run_deferred_session_io(work_1)
+        agent._run_deferred_session_io(work_2)
+
+        deadline = time.monotonic() + 2.0
+        while not first_started.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert first_started.is_set()
+
+        t = threading.Thread(target=run_sync_caller)
+        t.start()
+        assert sync_started.wait(timeout=2.0)
+        # Give the sync thread time to enqueue work_sync and block on exec_lock.
+        await asyncio.sleep(0.05)
+        assert order == [], f"Sync caller overtook running/queued async writes: {order}"
+
+        allow_first.set()
+        t.join(timeout=2.0)
+        assert sync_done.is_set()
+        assert not sync_errors
+
+        pending = list(getattr(agent, "_deferred_io_futures", ()))
+        if pending:
+            await asyncio.gather(*pending)
+
+    asyncio.run(scenario())
+    assert order == ["async_1", "async_2", "sync_3"]
+
+
+def test_closed_loop_base_exception_flushes_stranded_items_on_next_sync_call(tmp_path):
+    """Items stranded by a BaseException when the event loop closes must flush on a subsequent sync call."""
+    import asyncio
+    import threading
+    import time
+
+    class _SimulatedBaseError(BaseException):
+        pass
+
+    order = []
+    fatal_started = threading.Event()
+    allow_fatal = threading.Event()
+    worker_finished = threading.Event()
+
+    agent = Agent(name="closed-loop-flush-agent", instructions="test", output="silent")
+
+    def work_fatal():
+        fatal_started.set()
+        allow_fatal.wait(timeout=2.0)
+        try:
+            raise _SimulatedBaseError("loop closed mid-write")
+        finally:
+            worker_finished.set()
+
+    def work_stranded():
+        order.append("stranded")
+
+    def work_sync():
+        order.append("sync_followup")
+
+    loop = asyncio.new_event_loop()
+    try:
+        async def enqueue():
+            agent._run_deferred_session_io(work_fatal)
+            agent._run_deferred_session_io(work_stranded)
+            deadline = time.monotonic() + 2.0
+            while not fatal_started.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert fatal_started.is_set()
+
+        loop.run_until_complete(enqueue())
+    finally:
+        # Close the loop while work_fatal is still blocked on the worker thread.
+        loop.close()
+
+    # Release work_fatal -> raises BaseException -> call_soon_threadsafe sees closed loop.
+    allow_fatal.set()
+    assert worker_finished.wait(timeout=2.0)
+    # Give _drain's finally block a brief moment to release exec_lock & clear owner.
+    time.sleep(0.05)
+
+    # Next sync call must flush work_stranded BEFORE work_sync in FIFO order.
+    agent._run_deferred_session_io(work_sync)
+    assert order == ["stranded", "sync_followup"]
+
+
+def test_shallow_copy_agent_shares_coherent_deferred_io_state(tmp_path):
+    """copy.copy(agent) must keep deferred I/O lock, queue, and owner bundled coherently."""
+    import asyncio
+    import copy
+    import threading
+    import time
+
+    order = []
+    first_started = threading.Event()
+    allow_first = threading.Event()
+
+    agent = Agent(name="copy-io-agent", instructions="test", output="silent")
+
+    def work_1():
+        first_started.set()
+        allow_first.wait(timeout=2.0)
+        order.append("orig_1")
+
+    def work_2():
+        order.append("clone_2")
+
+    def work_3():
+        order.append("clone_3_after_empty")
+
+    async def scenario():
+        agent._run_deferred_session_io(work_1)
+        clone = copy.copy(agent)
+        assert clone.__dict__["_deferred_io_state"] is agent.__dict__["_deferred_io_state"]
+
+        deadline = time.monotonic() + 2.0
+        while not first_started.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert first_started.is_set()
+
+        # Enqueue via clone while agent's drain owns the queue -> must not spawn concurrent drain.
+        clone._run_deferred_session_io(work_2)
+        await asyncio.sleep(0.05)
+        assert order == [], f"Clone spawned concurrent drain ahead of orig_1: {order}"
+
+        allow_first.set()
+        pending = list(getattr(agent, "_deferred_io_futures", ()))
+        if pending:
+            await asyncio.gather(*pending)
+        assert order == ["orig_1", "clone_2"]
+
+        # After orig's drain finishes and clears owner, clone must NOT see stale owner.
+        clone._run_deferred_session_io(work_3)
+        pending = list(getattr(clone, "_deferred_io_futures", ()))
+        if pending:
+            await asyncio.gather(*pending)
+
+    asyncio.run(scenario())
+    assert order == ["orig_1", "clone_2", "clone_3_after_empty"]
+

@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from glob import escape, glob
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -966,47 +966,77 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
     failed_hashes: Set[str] = set()
     preserved_hashes: Set[str] = set()
     added_ids: Set[str] = set()
+    touched_ids: Set[str] = set()
     merges = getattr(getattr(knowledge, "memory", None), "merges_entries", False)
+    root_prefix = os.path.join(root, "")
+    all_gone_ids: Set[str] = set()
+    gone_ids_by_hash: Dict[str, List[str]] = {}
+    if merges:
+        for sid, gone_list in list(stored.items()):
+            if not sid.startswith(root_prefix) or os.path.exists(sid):
+                continue
+            for entry in (gone_list or ()):
+                eid = getattr(entry, "id", None)
+                if not eid:
+                    continue
+                all_gone_ids.add(eid)
+                ehash = (getattr(entry, "metadata", None) or {}).get("source_hash")
+                if ehash:
+                    gone_ids_by_hash.setdefault(ehash, []).append(eid)
     for path in paths:
         try:
-            ok, path_added = _index_one(knowledge, path, scope, stored)
+            ok, path_added, path_touched = _index_one(
+                knowledge, path, scope, stored,
+                gone_ids=all_gone_ids if (merges and state is not None) else None,
+                gone_ids_by_hash=gone_ids_by_hash if (merges and state is not None) else None,
+            )
         except EmptySourceError as e:
             logger.warning("Failed to process file %s: %s", path, e)
             continue
         except Exception as e:
             logger.warning("Failed to process file %s: %s", path, e)
-            ok, path_added = False, []
+            ok, path_added, path_touched = False, [], []
         added_ids.update(path_added)
+        touched_ids.update(path_touched)
         if not ok:
             try:
                 failed_hashes.add(_source_hash(knowledge, path, True, _source_id(path)))
             except OSError as hash_err:
                 logger.debug("Could not hash failed file %s: %s", path, hash_err)
-        elif merges and not path_added:
-            # A merging store (e.g. mem0) may deduplicate a renamed file into its
+        elif merges and not path_added and state is None:
+            # A listable merging store (e.g. mem0) may deduplicate a renamed file into its
             # existing entry via UPDATE/NONE without returning a new ADD id.
             try:
                 preserved_hashes.add(_source_hash(knowledge, path, True, _source_id(path)))
             except OSError as hash_err:
                 logger.debug("Could not hash merged file %s: %s", path, hash_err)
+    keep_ids = added_ids | touched_ids
     skip_hashes = failed_hashes | preserved_hashes
-    for source_id in [s for s in list(stored) if s.startswith(os.path.join(root, "")) and not os.path.exists(s)]:
+    for source_id in [s for s in list(stored) if s.startswith(root_prefix) and not os.path.exists(s)]:
         gone_entries = list(stored.get(source_id) or [])
         if skip_hashes and any(
             (getattr(e, "metadata", None) or {}).get("source_hash") in skip_hashes
             for e in gone_entries
         ):
             continue
-        to_delete = [e for e in (stored.pop(source_id) or []) if getattr(e, "id", None) not in added_ids]
+        to_delete = [e for e in (stored.pop(source_id) or []) if getattr(e, "id", None) not in keep_ids]
         if state is not None:
-            seen = {e.id for e in to_delete} | added_ids
+            seen = {e.id for e in to_delete} | keep_ids
             to_delete.extend(e for e in state.stale_entries(source_id) if e.id not in seen)
         kept = _delete_kept(knowledge, to_delete)
         if state is not None:
             state.set_record(source_id, entries=kept, stale_ids=[])
 
 
-def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> tuple:
+def _index_one(
+    knowledge: Any,
+    source: str,
+    scope: Dict[str, Any],
+    stored: Dict[str, Optional[list]],
+    *,
+    gone_ids: Optional[Set[str]] = None,
+    gone_ids_by_hash: Optional[Dict[str, List[str]]] = None,
+) -> Tuple[bool, List[str], List[str]]:
     from .cloud import is_cloud_source
     from .knowledge import EmptySourceError
     from .models import SearchResultItem
@@ -1014,7 +1044,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
     source_id = _source_id(source)
     entries = stored.get(source_id, [])
     if entries is None:
-        return True, []
+        return True, [], []
     state = stored if isinstance(stored, _PartitionState) else None
     if state is not None:
         pending_stale = state.stale_entries(source_id)
@@ -1026,7 +1056,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
     if entries and not is_cloud \
             and all(e.metadata.get("source_hash") == source_hash for e in entries) \
             and len(entries) >= entries[0].metadata.get("chunks", 1):
-        return True, [e.id for e in entries if getattr(e, "id", None)]
+        return True, [e.id for e in entries if getattr(e, "id", None)], []
     stored[source_id] = None
     # Old entries stay readable until the new ones are stored. mem0 may instead
     # merge new text into an old entry, so there they have to go first. So does what
@@ -1061,19 +1091,32 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
         raise RuntimeError(f"Knowledge indexing backend crashed on {source}") from e
     failed = result.get("failed_chunks") if isinstance(result, dict) else not getattr(result, "success", True)
     failed = failed or getattr(store, "unembedded", 0) != unembedded
-    new_ids = _result_ids(result)
+    new_ids, touched_ids, deleted_ids = _extract_result_ids(result)
     if result and not failed:
-        to_delete = [e for e in entries if e.id not in set(new_ids)] if new_ids else entries
+        carried: List[str] = []
+        if merges and state is not None and gone_ids:
+            if touched_ids:
+                carried.extend(i for i in touched_ids if i in gone_ids)
+            if not new_ids and gone_ids_by_hash:
+                carried.extend(
+                    i for i in gone_ids_by_hash.get(source_hash, ())
+                    if i not in deleted_ids
+                )
+            if carried:
+                carried = list(dict.fromkeys(carried))
+        recorded_ids = list(dict.fromkeys(new_ids + carried)) if carried else new_ids
+        keep_set = set(recorded_ids) | set(touched_ids)
+        to_delete = [e for e in entries if e.id not in keep_set] if keep_set else entries
         kept_later = _delete_kept(knowledge, to_delete)
         if state is not None:
-            if new_ids:
-                meta = {"knowledge_source": source_id, "source_hash": source_hash, "chunks": len(new_ids)}
-                new_entries = [SearchResultItem(id=i, metadata=dict(meta)) for i in new_ids]
-                stale = [i for i in state.stale_ids(source_id) + [e.id for e in kept_later] if i not in set(new_ids)]
+            if recorded_ids:
+                meta = {"knowledge_source": source_id, "source_hash": source_hash, "chunks": len(recorded_ids)}
+                new_entries = [SearchResultItem(id=i, metadata=dict(meta)) for i in recorded_ids]
+                stale = [i for i in state.stale_ids(source_id) + [e.id for e in kept_later] if i not in keep_set]
                 state.set_record(source_id, entries=new_entries, stale_ids=stale)
             else:
                 state.warn_untracked(source_id, kept_later)
-        return True, new_ids
+        return True, recorded_ids, touched_ids
     else:
         if state is not None and new_ids:
             existing = {e.id for e in entries}
@@ -1083,40 +1126,56 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
                 state.set_record(source_id, entries=list(entries) + partial)
         if entries:
             logger.warning("Could not update %s in the knowledge store; keeping its old entries", source_id)
-        return False, new_ids
+        return False, new_ids, touched_ids
 
 
-def _result_ids(result: Any) -> List[str]:
-    """Extract newly added entry IDs from a ``Knowledge.add`` or ``Knowledge.store`` result."""
+def _extract_result_ids(result: Any) -> Tuple[List[str], List[str], Set[str]]:
+    """Extract ``(added_ids, touched_ids, deleted_ids)`` from a ``Knowledge.add`` or ``Knowledge.store`` result.
+
+    ``touched_ids`` collects ``UPDATE`` and ``NONE`` events (never ``DELETE``).
+    """
     from .models import AddResult
-    ids: List[str] = []
+    added: List[str] = []
+    touched: List[str] = []
+    deleted: Set[str] = set()
 
     def collect(item: Any) -> None:
         if isinstance(item, str) and item:
-            ids.append(item)
+            added.append(item)
         elif isinstance(item, AddResult) and item.success:
             raw = (item.metadata or {}).get("raw_result")
             raw = raw.get("results") if isinstance(raw, dict) else raw
             if isinstance(raw, list) and raw:
                 collect(raw)
             elif item.id:
-                ids.append(str(item.id))
+                added.append(str(item.id))
         elif isinstance(item, dict):
             if isinstance(item.get("results"), list):
                 collect(item["results"])
-            elif item.get("id") is not None and item.get("event", "ADD") == "ADD":
-                ids.append(str(item["id"]))
+            elif item.get("id") is not None:
+                event = str(item.get("event") or "ADD").upper()
+                if event == "ADD":
+                    added.append(str(item["id"]))
+                elif event in ("UPDATE", "NONE"):
+                    touched.append(str(item["id"]))
+                elif event == "DELETE":
+                    deleted.add(str(item["id"]))
         elif isinstance(item, (list, tuple)):
             for entry in item:
                 collect(entry)
         elif isinstance(getattr(item, "results", None), (list, tuple)):
             collect(item.results)
         elif getattr(item, "id", None) is not None:
-            ids.append(str(item.id))
+            added.append(str(item.id))
 
     if result:
         collect(result)
-    return list(dict.fromkeys(ids))
+    return list(dict.fromkeys(added)), list(dict.fromkeys(touched)), deleted
+
+
+def _result_ids(result: Any) -> List[str]:
+    """Extract newly added entry IDs from a ``Knowledge.add`` or ``Knowledge.store`` result."""
+    return _extract_result_ids(result)[0]
 
 
 def _delete_kept(knowledge: Any, entries: Optional[list]) -> list:
