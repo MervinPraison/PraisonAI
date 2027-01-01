@@ -110,6 +110,7 @@ def test_mcp_todo_add_is_visible_to_the_runtime_and_shares_the_schema(tmp_path, 
     by its integer-id updates.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
     from praisonaiagents.tools.todo_tools import TodoTools
@@ -132,6 +133,7 @@ def test_runtime_todo_is_visible_to_mcp_and_mcp_can_complete_it(tmp_path, monkey
     """A todo the runtime writes must be listed, completed, and deleted through
     the MCP handlers using the runtime's integer id."""
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
     from praisonaiagents.tools.todo_tools import TodoTools
@@ -166,6 +168,7 @@ def test_runtime_todo_is_visible_to_mcp_and_mcp_can_complete_it(tmp_path, monkey
 def test_mcp_todo_tools_resolve_the_same_store_the_runtime_writes(tmp_path, monkeypatch):
     """The resolver must point at the runtime store, never the old wrong path."""
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / ".praisonai"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
     from praisonaiagents.tools.todo_tools import TodoTools

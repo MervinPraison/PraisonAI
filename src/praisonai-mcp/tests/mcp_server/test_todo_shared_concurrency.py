@@ -16,6 +16,7 @@ def test_registered_mcp_mutation_preserves_concurrent_runtime_add(
     tmp_path, monkeypatch, operation
 ):
     monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('PRAISONAI_HOME', str(tmp_path / '.praisonai'))
     monkeypatch.setenv('USERPROFILE', str(tmp_path))
     monkeypatch.setattr('praisonaiagents.approval.is_env_auto_approve', lambda: True)
     owner = TodoTools()
@@ -92,6 +93,7 @@ def test_registered_mcp_mutation_preserves_concurrent_runtime_add(
 
 def test_missing_id_and_storage_errors_are_reported(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('PRAISONAI_HOME', str(tmp_path / '.praisonai'))
     monkeypatch.setenv('USERPROFILE', str(tmp_path))
     register_cli_tools()
     registry = get_tool_registry()
