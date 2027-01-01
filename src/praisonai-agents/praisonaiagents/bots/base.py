@@ -876,12 +876,26 @@ class BasePlatformAdapter(ABC):
                 and supports_media
                 and len(chunks) > max_split
                 and callable(send_media)
-                # The media primitive has no guaranteed reply-to contract.
-                and reply_to is None
             ):
-                encoded = content.encode("utf-8")
+                import inspect
+
+                media_params: Optional[Dict[str, Any]] = None
+                try:
+                    media_params = dict(inspect.signature(send_media).parameters)
+                except (TypeError, ValueError):
+                    media_params = None
+
+                # Preserve explicit reply_to references: only upload as file when
+                # no reply_to is set or send_media explicitly declares reply_to.
+                can_preserve_reply_to = (
+                    reply_to is None
+                    or (media_params is not None and "reply_to" in media_params)
+                )
+                encoded = content.encode("utf-8") if can_preserve_reply_to else b""
                 max_mb = getattr(caps, "max_file_size_mb", 0) or 0
-                if (
+                if not can_preserve_reply_to:
+                    pass
+                elif (
                     isinstance(max_mb, (int, float))
                     and not isinstance(max_mb, bool)
                     and max_mb > 0
@@ -896,8 +910,8 @@ class BasePlatformAdapter(ABC):
                         len(chunks),
                     )
                 else:
-                    import inspect
                     import os
+                    import shutil
                     import tempfile
 
                     caption = f"Full reply attached ({len(chunks)} parts)."
@@ -908,56 +922,64 @@ class BasePlatformAdapter(ABC):
                     )
                     uploaded = False
                     media_result: Any = None
+                    tmpdir: Optional[str] = None
+
+                    def _write_temp_reply() -> tuple:
+                        d = tempfile.mkdtemp(prefix="praisonai_reply_")
+                        p = os.path.join(d, "reply.md")
+                        with open(p, "wb") as fh:
+                            fh.write(encoded)
+                        return d, p
+
                     try:
-                        with tempfile.TemporaryDirectory(
-                            prefix="praisonai_reply_",
-                            ignore_cleanup_errors=True,
-                        ) as tmpdir:
-                            tmp_path = os.path.join(tmpdir, "reply.md")
-                            with open(tmp_path, "wb") as fh:
-                                fh.write(encoded)
-                            media_kwargs: Dict[str, Any] = {}
-                            try:
-                                params = inspect.signature(send_media).parameters
-                                has_var_kw = any(
-                                    p.kind == inspect.Parameter.VAR_KEYWORD
-                                    for p in params.values()
-                                )
-                                if "caption" in params or has_var_kw:
-                                    media_kwargs["caption"] = caption
-                                if thread_id is not None and (
-                                    "thread_id" in params or has_var_kw
-                                ):
-                                    media_kwargs["thread_id"] = thread_id
-                            except (TypeError, ValueError):
+                        tmpdir, tmp_path = await asyncio.to_thread(_write_temp_reply)
+                        media_kwargs: Dict[str, Any] = {}
+                        if media_params is not None:
+                            has_var_kw = any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in media_params.values()
+                            )
+                            if "caption" in media_params or has_var_kw:
                                 media_kwargs["caption"] = caption
-                            media_result = await send_media(
-                                chat_id, tmp_path, **media_kwargs
-                            )
-                            if isinstance(media_result, SendResult):
-                                uploaded = media_result.status != "failed"
-                            else:
-                                uploaded = (
-                                    media_result is not False
-                                    and getattr(media_result, "ok", True) is not False
-                                    and getattr(media_result, "status", None) != "failed"
-                                )
-                    except Exception:
-                        if uploaded:
-                            logger.warning(
-                                "Long reply uploaded for chat %s, but temporary "
-                                "file cleanup failed",
-                                chat_id,
-                                exc_info=True,
-                            )
+                            if thread_id is not None and (
+                                "thread_id" in media_params or has_var_kw
+                            ):
+                                media_kwargs["thread_id"] = thread_id
+                            if reply_to is not None and "reply_to" in media_params:
+                                media_kwargs["reply_to"] = reply_to
                         else:
-                            logger.warning(
-                                "Long reply file upload failed for chat %s; "
-                                "falling back to %d text chunks",
-                                chat_id,
-                                len(chunks),
-                                exc_info=True,
+                            media_kwargs["caption"] = caption
+                        media_result = await send_media(
+                            chat_id, tmp_path, **media_kwargs
+                        )
+                        if isinstance(media_result, SendResult):
+                            uploaded = media_result.status != "failed"
+                        else:
+                            uploaded = (
+                                media_result is not False
+                                and getattr(media_result, "ok", True) is not False
+                                and getattr(media_result, "status", None) != "failed"
                             )
+                    except Exception:
+                        logger.warning(
+                            "Long reply file upload failed for chat %s; "
+                            "falling back to %d text chunks",
+                            chat_id,
+                            len(chunks),
+                            exc_info=True,
+                        )
+                    finally:
+                        if tmpdir is not None:
+                            try:
+                                await asyncio.to_thread(
+                                    shutil.rmtree, tmpdir, True
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "Temporary file cleanup failed for chat %s",
+                                    chat_id,
+                                    exc_info=True,
+                                )
                     if uploaded:
                         details = {"delivered_as": "file", "chunks": len(chunks)}
                         msg_id = getattr(media_result, "message_id", None)

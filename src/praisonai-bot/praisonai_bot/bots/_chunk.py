@@ -408,3 +408,17 @@ def should_upload_as_file(
     if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
         return False
     return len(chunks) > cap
+
+
+def build_platform_capabilities(**kwargs: Any) -> Any:
+    """Construct ``PlatformCapabilities`` safely across core versions.
+
+    Filters optional newer fields (such as ``max_split_messages``) when an
+    older installed ``praisonaiagents`` core does not declare them yet.
+    """
+    from praisonaiagents.bots import PlatformCapabilities
+
+    fields = getattr(PlatformCapabilities, "__dataclass_fields__", None)
+    if fields is not None:
+        kwargs = {k: v for k, v in kwargs.items() if k in fields}
+    return PlatformCapabilities(**kwargs)

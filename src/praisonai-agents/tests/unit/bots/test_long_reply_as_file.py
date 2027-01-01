@@ -323,23 +323,59 @@ class TestBasePlatformAdapterDeliverAsFile:
         assert len(adapter.sent_chunks) == 4
 
     @pytest.mark.asyncio
+    async def test_reply_to_forwarded_when_send_media_accepts_it(self):
+        class _ReplyAwareFileAdapter(_FileCapableAdapter):
+            async def send_media(
+                self,
+                chat_id: Any,
+                path: str,
+                *,
+                caption: Optional[str] = None,
+                thread_id: Optional[str] = None,
+                reply_to: Optional[str] = None,
+            ) -> Any:
+                with open(path, "r", encoding="utf-8") as fh:
+                    body = fh.read()
+                self.uploaded_files.append(
+                    {
+                        "chat_id": chat_id,
+                        "path": path,
+                        "body": body,
+                        "caption": caption,
+                        "thread_id": thread_id,
+                        "reply_to": reply_to,
+                    }
+                )
+                return SendResult(ok=True, message_id="file-reply-1", chat_id=chat_id)
+
+        caps = PlatformCapabilities(
+            max_message_length=10,
+            supports_typing=False,
+            supports_media=True,
+            max_split_messages=2,
+        )
+        adapter = _ReplyAwareFileAdapter(caps)
+        reply = "\n\n".join(f"chunk {i:02d}" for i in range(4))
+
+        result = await adapter.deliver("c1", reply, reply_to="origin", typing=False)
+
+        assert result.ok is True
+        assert result.message_id == "file-reply-1"
+        assert result.metadata["delivered_as"] == "file"
+        assert adapter.sent_chunks == []
+        assert len(adapter.uploaded_files) == 1
+        assert adapter.uploaded_files[0]["reply_to"] == "origin"
+
+    @pytest.mark.asyncio
     async def test_post_upload_tempdir_cleanup_error_does_not_duplicate_chunks(
-        self, monkeypatch, tmp_path, caplog
+        self, monkeypatch, caplog
     ):
-        import tempfile
+        import shutil
 
-        class _CleanupFailingTempDir:
-            def __init__(self, *args, **kwargs):
-                self._dir = tmp_path / "locked_reply"
-                self._dir.mkdir(exist_ok=True)
+        def _failing_rmtree(path, ignore_errors=False, *args, **kwargs):
+            raise PermissionError("Windows handle still locked")
 
-            def __enter__(self):
-                return str(self._dir)
-
-            def __exit__(self, exc_type, exc, tb):
-                raise PermissionError("Windows handle still locked")
-
-        monkeypatch.setattr(tempfile, "TemporaryDirectory", _CleanupFailingTempDir)
+        monkeypatch.setattr(shutil, "rmtree", _failing_rmtree)
         caps = PlatformCapabilities(
             max_message_length=10,
             supports_typing=False,

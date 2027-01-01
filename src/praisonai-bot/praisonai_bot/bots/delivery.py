@@ -909,21 +909,25 @@ class DeliveryRouter:
             sent = payload.get("chunks_sent", 0)
             if sent == 0:
                 from ._chunk import should_upload_as_file
-                from ._outbound_media import deliver_long_reply_as_file
+                from ._outbound_media import deliver_long_reply_as_file_with_receipt
 
                 media_target = getattr(bot, "adapter", None) or bot
                 caps = getattr(media_target, "platform_capabilities", None) or getattr(
                     bot, "platform_capabilities", None
                 )
                 if should_upload_as_file(chunks, caps):
-                    if await deliver_long_reply_as_file(
+                    uploaded, receipt = await deliver_long_reply_as_file_with_receipt(
                         media_target,
                         channel_id,
                         text,
                         chunks_count=len(chunks),
                         caps=caps,
                         thread_id=kwargs.get("thread_id"),
-                    ):
+                    )
+                    if uploaded:
+                        record_receipt = getattr(send, "_record_receipt", None)
+                        if callable(record_receipt) and receipt is not None:
+                            await record_receipt(channel_id, receipt)
                         payload["chunks_sent"] = len(chunks)
                         await checkpoint(payload)
                         return True

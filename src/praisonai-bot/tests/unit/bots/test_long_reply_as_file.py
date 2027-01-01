@@ -183,22 +183,14 @@ class TestDeliverLongReplyAsFile:
 
     @pytest.mark.asyncio
     async def test_post_upload_tempdir_cleanup_error_returns_true_without_fallback(
-        self, monkeypatch, tmp_path, caplog
+        self, monkeypatch, caplog
     ):
-        import tempfile
+        import shutil
 
-        class _CleanupFailingTempDir:
-            def __init__(self, *args, **kwargs):
-                self._dir = tmp_path / "locked_bot_reply"
-                self._dir.mkdir(exist_ok=True)
+        def _failing_rmtree(path, ignore_errors=False, *args, **kwargs):
+            raise PermissionError("file handle locked")
 
-            def __enter__(self):
-                return str(self._dir)
-
-            def __exit__(self, exc_type, exc, tb):
-                raise PermissionError("file handle locked")
-
-        monkeypatch.setattr(tempfile, "TemporaryDirectory", _CleanupFailingTempDir)
+        monkeypatch.setattr(shutil, "rmtree", _failing_rmtree)
         uploads = []
 
         class _Adapter:
@@ -372,13 +364,20 @@ class TestBuiltInAdaptersLongReplyFileFallback:
         send_message = AsyncMock(return_value=SimpleNamespace(message_id=1))
         uploaded = []
 
-        async def send_document(**kwargs):
+        async def send_document(
+            chat_id=None,
+            document=None,
+            caption=None,
+            message_thread_id=None,
+            reply_to_message_id=None,
+        ):
             uploaded.append(
                 {
-                    "chat_id": kwargs["chat_id"],
-                    "body": kwargs["document"].read().decode("utf-8"),
-                    "caption": kwargs.get("caption"),
-                    "thread_id": kwargs.get("message_thread_id"),
+                    "chat_id": chat_id,
+                    "body": document.read().decode("utf-8"),
+                    "caption": caption,
+                    "thread_id": message_thread_id,
+                    "reply_to": reply_to_message_id,
                 }
             )
             return SimpleNamespace(message_id=99)
@@ -412,6 +411,7 @@ class TestBuiltInAdaptersLongReplyFileFallback:
         assert uploaded[0]["chat_id"] == 42
         assert uploaded[0]["body"] == text
         assert uploaded[0]["thread_id"] == 88
+        assert uploaded[0]["reply_to"] is None
         assert "Full reply attached" in uploaded[0]["caption"]
         send_message.assert_not_awaited()
 
@@ -602,3 +602,233 @@ class TestBuiltInAdaptersLongReplyFileFallback:
         assert uploaded[0][3] == "TH1"
         assert payload["chunks_sent"] == len(payload["chunks"])
         send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_delivery_router_records_provenance_for_uploaded_document(self):
+        from praisonai_bot.bots._provenance import delivery_sender
+        from praisonai_bot.bots.delivery import DeliveryRouter
+
+        recorded = []
+
+        class _ProvenanceBot:
+            platform_capabilities = PlatformCapabilities(
+                max_message_length=20,
+                supports_media=True,
+                max_split_messages=3,
+            )
+
+            async def send_message(self, channel_id, text, **kwargs):
+                return SimpleNamespace(message_id="txt-1")
+
+            async def send_media(self, channel_id, path, *, caption=None, thread_id=None):
+                return SimpleNamespace(message_id="doc-42")
+
+            async def _record_delivery_source(self, channel_id, message_id, source):
+                recorded.append((channel_id, message_id, source))
+
+        bot = _ProvenanceBot()
+        router = DeliveryRouter(SimpleNamespace(get_bot=lambda *a, **k: bot, list_bots=lambda: []))
+        payload = {}
+
+        async def checkpoint(p):
+            return None
+
+        send = delivery_sender(bot, "scheduled")
+        text = "\n\n".join(f"Part {i:02d} content here" for i in range(6))
+
+        ok = await router._send_outbox(bot, send, None, (payload, checkpoint), "C99", text)
+
+        assert ok is True
+        assert recorded == [("C99", "doc-42", "scheduled")]
+
+    @pytest.mark.asyncio
+    async def test_discord_send_message_uncached_channel_uploads_and_returns_receipt_id(
+        self, monkeypatch
+    ):
+        import sys
+        import types
+        from praisonai_bot.bots.discord import DiscordBot
+
+        fake_discord = types.SimpleNamespace(File=lambda path: ("file", path))
+        monkeypatch.setitem(sys.modules, "discord", fake_discord)
+
+        bot = DiscordBot.__new__(DiscordBot)
+        bot.config = BotConfig(token="x", max_message_length=20)
+        bot._outbound_resilience_ready = True
+        bot._outbound_backoff = None
+        bot._outbound_dlq = None
+
+        sent_calls = []
+
+        async def channel_send(*args, **kwargs):
+            sent_calls.append((args, kwargs))
+            return SimpleNamespace(id=987654321)
+
+        uncached_channel = SimpleNamespace(
+            id=555,
+            send=channel_send,
+            get_thread=lambda _tid: None,
+        )
+        # Cache lookup returns None (uncached DM); _resolve_channel returns the channel.
+        bot._client = SimpleNamespace(get_channel=lambda _cid: None)
+        bot._resolve_channel = AsyncMock(return_value=uncached_channel)
+
+        text = "\n\n".join(f"Paragraph {i:02d} text" for i in range(12))
+        msg = await bot.send_message("555", text)
+
+        assert msg.message_id == "987654321"
+        assert len(sent_calls) == 1
+        assert sent_calls[0][1]["file"][0] == "file"
+
+    @pytest.mark.asyncio
+    async def test_cancelled_file_upload_retains_durable_parts_and_tracks_active_send(self):
+        import asyncio
+        from contextlib import contextmanager
+        from praisonai_bot.bots.telegram import TelegramBot
+
+        class _FakeDLQ:
+            def __init__(self):
+                self.begun = []
+                self.finished = []
+                self.released = []
+
+            async def begin_outbound(self, **kwargs):
+                row_id = len(self.begun) + 1
+                self.begun.append((row_id, kwargs))
+                return row_id
+
+            async def finish_outbound(self, row_id):
+                self.finished.append(row_id)
+
+            async def release_outbound(self, row_id, reason):
+                self.released.append((row_id, reason))
+
+        active_events = []
+
+        @contextmanager
+        def _sending():
+            active_events.append("enter")
+            try:
+                yield
+            finally:
+                active_events.append("exit")
+
+        dlq = _FakeDLQ()
+        bot = TelegramBot.__new__(TelegramBot)
+        bot.config = BotConfig(token="123:synthetic", max_message_length=20)
+        bot._outbound_backoff = None
+        bot._outbound_dlq = dlq
+        bot._outbound_platform = "telegram"
+        bot._session = SimpleNamespace(sending=_sending)
+
+        async def cancelled_send_document(**kwargs):
+            raise asyncio.CancelledError()
+
+        bot._application = SimpleNamespace(
+            bot=SimpleNamespace(
+                send_message=AsyncMock(),
+                send_document=cancelled_send_document,
+            )
+        )
+        text = "\n\n".join(f"Section {i:02d} text here" for i in range(10))
+
+        with pytest.raises(asyncio.CancelledError):
+            await bot._send_long_message(chat_id=42, text=text)
+
+        assert active_events == ["enter", "exit"]
+        assert len(dlq.begun) >= 9
+        assert dlq.finished == []
+        assert len(dlq.released) == len(dlq.begun)
+
+    @pytest.mark.asyncio
+    async def test_streaming_cancelled_upload_retains_durable_parts_and_respects_dwell(self):
+        import asyncio
+        from praisonai_bot.bots._outbound_resilience import OutboundResilienceMixin
+
+        class _FakeDLQ:
+            def __init__(self):
+                self.begun = []
+                self.finished = []
+                self.released = []
+
+            async def begin_outbound(self, **kwargs):
+                row_id = len(self.begun) + 1
+                self.begun.append(row_id)
+                return row_id
+
+            async def finish_outbound(self, row_id):
+                self.finished.append(row_id)
+
+            async def release_outbound(self, row_id, reason):
+                self.released.append((row_id, reason))
+
+        class _DurableStreamingAdapter(OutboundResilienceMixin):
+            def __init__(self, dlq, send_media_mock):
+                self.capabilities = {"live_edit": True, "text_limit": 20}
+                self.platform_capabilities = PlatformCapabilities(
+                    max_message_length=20,
+                    supports_edit=True,
+                    supports_delete=True,
+                    supports_media=True,
+                    max_split_messages=3,
+                )
+                self._outbound_dlq = dlq
+                self._outbound_backoff = None
+                self._outbound_platform = "telegram"
+                self._outbound_resilience_ready = True
+                self.send_message = AsyncMock(return_value={"message_id": "draft-1"})
+                self.edit_message = AsyncMock()
+                self.delete_message = AsyncMock(return_value=True)
+                self.send_media = send_media_mock
+
+        dlq = _FakeDLQ()
+        adapter = _DurableStreamingAdapter(
+            dlq, AsyncMock(side_effect=asyncio.CancelledError())
+        )
+
+        streamer = DraftStreamer(
+            adapter=adapter,
+            channel_id="C1",
+            config=StreamingConfig(mode=StreamingMode.DRAFT),
+            platform="telegram",
+        )
+        await streamer.start()
+        long_reply = "\n\n".join(f"Paragraph {i} content" for i in range(6))
+
+        with pytest.raises(asyncio.CancelledError):
+            await streamer.finalize(long_reply)
+
+        assert len(dlq.begun) >= 5
+        assert dlq.finished == []
+        assert len(dlq.released) == len(dlq.begun)
+
+        # Now confirm successful upload settles all durable rows AND honors dwell.
+        dlq2 = _FakeDLQ()
+        slept = []
+
+        async def fake_sleep(secs):
+            slept.append(secs)
+
+        adapter2 = _DurableStreamingAdapter(dlq2, AsyncMock(return_value=True))
+        streamer2 = DraftStreamer(
+            adapter=adapter2,
+            channel_id="C2",
+            config=StreamingConfig(
+                mode=StreamingMode.DRAFT, stream_min_preview_dwell_ms=5000
+            ),
+            platform="telegram",
+        )
+        await streamer2.start()
+        import praisonai_bot.bots._streaming as streaming_mod
+
+        orig_sleep = streaming_mod.asyncio.sleep
+        streaming_mod.asyncio.sleep = fake_sleep
+        try:
+            ok = await streamer2.finalize(long_reply)
+        finally:
+            streaming_mod.asyncio.sleep = orig_sleep
+
+        assert ok is True
+        assert len(dlq2.finished) == len(dlq2.begun) >= 5
+        assert dlq2.released == []
+        assert len(slept) == 1 and slept[0] > 0
