@@ -141,6 +141,11 @@ def test_call_server_dotenv_applies_newly_added_loglevel(tmp_path, monkeypatch, 
         call_mod._load_dotenv()
         assert os.environ.get("LOGLEVEL") == "DEBUG"
         assert call_mod.logger.level == logging.DEBUG
+
+        # Non-int / bool attributes on logging must fall back to INFO.
+        monkeypatch.setattr(logging, "BOOL_SENTINEL", True, raising=False)
+        assert call_mod._apply_log_level("BOOL_SENTINEL") == logging.INFO
+        assert call_mod.logger.level == logging.INFO
     finally:
         os.environ.pop("LOGLEVEL", None)
         call_mod.logger.setLevel(prev_level)

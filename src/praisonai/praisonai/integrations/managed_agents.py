@@ -10,7 +10,7 @@ is kept here as a thin deprecated subclass of :class:`HostedAgent`, and
 import logging
 import os
 import warnings
-from typing import Any, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ._tool_aliases import TOOL_ALIAS_MAP
 from .hosted_agent import (
@@ -41,6 +41,7 @@ class AnthropicManagedAgent(HostedAgent):
         provider: str = "anthropic",
         api_key: Optional[str] = None,
         config: Optional[Any] = None,
+        *args,
         **kwargs,
     ):
         warnings.warn(
@@ -49,6 +50,26 @@ class AnthropicManagedAgent(HostedAgent):
             stacklevel=2,
         )
         return super().__new__(cls, provider=provider, config=config, api_key=api_key, **kwargs)
+
+    def __init__(
+        self,
+        provider: str = "anthropic",
+        api_key: Optional[str] = None,
+        config: Optional[Any] = None,
+        timeout: int = 600,
+        instructions: str = "You are a helpful coding assistant.",
+        on_tool_confirmation: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        on_custom_tool: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
+    ):
+        self._init_hosted_agent(
+            provider=provider,
+            api_key=api_key,
+            config=config,
+            timeout=timeout,
+            instructions=instructions,
+            on_tool_confirmation=on_tool_confirmation,
+            on_custom_tool=on_custom_tool,
+        )
 
 
 def map_managed_tools(managed_tools: List[str]) -> List[str]:

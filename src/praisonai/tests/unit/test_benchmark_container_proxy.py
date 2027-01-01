@@ -221,3 +221,64 @@ def test_run_redacts_credential_split_at_3000_boundary(monkeypatch):
     assert token not in msg
     assert user not in msg
     assert "[REDACTED]@proxy.corp:8080" in msg
+
+
+def test_run_redacts_proxy_passwords_with_special_chars_and_percent_encoding(monkeypatch):
+    import pytest
+
+    bench = _load_bench()
+    _clear_proxies(monkeypatch)
+    # Unencoded '#', '?', '/', and '@' in proxy password break naive urlsplit().
+    monkeypatch.setenv("HTTPS_PROXY", "http://alice:p#ss?q/r@proxy.corp:8080")
+    monkeypatch.setenv("HTTP_PROXY", "http://bob:sec@ret@proxy2.corp:3128")
+    monkeypatch.setenv("NO_PROXY", "localhost,.internal.corp")
+
+    stderr = (
+        "connect failed http://alice:p#ss?q/r@proxy.corp:8080 "
+        "and encoded http://bob:sec%40ret@proxy2.corp:3128 "
+        "and pip.conf socks5h://carol:from-config-pass@socks.corp:1080 "
+        "NO_PROXY=localhost,.internal.corp"
+    )
+    monkeypatch.setattr(
+        bench.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=stderr),
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        bench.run(["docker", "build", "."])
+
+    msg = str(exc_info.value)
+    for leaked in ("p#ss", "q/r", "sec%40ret", "sec@ret", "from-config-pass", "alice", "bob", "carol"):
+        assert leaked not in msg
+    assert "http://[REDACTED]@proxy.corp:8080" in msg
+    assert "http://[REDACTED]@proxy2.corp:3128" in msg
+    assert "socks5h://[REDACTED]@socks.corp:1080" in msg
+    assert "NO_PROXY=localhost,.internal.corp" in msg
+
+
+def test_vulnerabilities_redacts_pip_audit_stderr_before_slicing(tmp_path, monkeypatch):
+    bench = _load_bench()
+    _clear_proxies(monkeypatch)
+    secret = "audit-proxy-pass#1?2/3"
+    url = f"http://audituser:{secret}@proxy.corp:8080"
+    monkeypatch.setenv("HTTPS_PROXY", url)
+
+    # Put credential straddling the -500 boundary so slicing before redacting would leak it.
+    tail = "Z" * (500 - len(f"{secret}@proxy.corp:8080"))
+    raw_stderr = f"pip-audit error via {url}{tail}"
+
+    monkeypatch.setattr(
+        bench,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="not-json", stderr=raw_stderr),
+    )
+
+    target = _target(bench, tmp_path)
+    bench.vulnerabilities(target, Path("/usr/bin/python3"))
+
+    assert len(target.result["errors"]) == 1
+    err = target.result["errors"][0]["error"]
+    assert secret not in err
+    assert "audituser" not in err
+    assert "[REDACTED]@proxy.corp:8080" in err

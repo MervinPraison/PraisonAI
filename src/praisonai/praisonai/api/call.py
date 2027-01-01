@@ -37,7 +37,7 @@ def _apply_log_level(level_name: Optional[str] = None) -> int:
     global log_level
     raw = (level_name if level_name is not None else os.getenv("LOGLEVEL", "INFO")).strip().upper()
     level = getattr(logging, raw, None)
-    if not isinstance(level, int):
+    if not (isinstance(level, int) and not isinstance(level, bool)):
         level = logging.INFO
     log_level = raw
     logger.setLevel(level)

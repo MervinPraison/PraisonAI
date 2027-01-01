@@ -27,6 +27,7 @@ import gzip
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import statistics
@@ -106,10 +107,25 @@ _CREDENTIAL_PROXY_VARS = (
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "ftp_proxy",
 )
+_URL_CRED_RE = re.compile(
+    r"(\b(?:https?|ftp|socks4a?|socks5h?)://)([^/\s\"'<>,]+@)",
+    re.IGNORECASE,
+)
+
+
+def _extract_proxy_userinfo(raw: str) -> str:
+    """Extract userinfo before ``@`` from a proxy URL even if password contains ``#``, ``?``, or ``/``."""
+    remainder = raw.split("://", 1)[1] if "://" in raw else raw
+    if "@" not in remainder:
+        return ""
+    userinfo, _, after_at = remainder.rpartition("@")
+    if not userinfo or not after_at:
+        return ""
+    return userinfo
 
 
 def _redact_proxy_credentials(text: str, env: dict[str, str] | None = None) -> str:
-    """Redact ``user:pass@`` from configured proxy URL values across ``text``.
+    """Redact ``user:pass@`` from configured proxy URLs and scheme-prefixed URLs across ``text``.
 
     Operates on the full text before any truncation slice so credentials
     straddling a slice boundary cannot survive. Intentionally ignores
@@ -120,26 +136,36 @@ def _redact_proxy_credentials(text: str, env: dict[str, str] | None = None) -> s
     src = os.environ if env is None else env
     tokens: list[str] = []
     seen: set[str] = set()
+
+    def _add(candidate: str) -> None:
+        if candidate and candidate != "@" and candidate not in seen:
+            seen.add(candidate)
+            tokens.append(candidate)
+
     for var in _CREDENTIAL_PROXY_VARS:
         raw = (src.get(var) or "").strip()
         if not raw or "@" not in raw:
             continue
-        parsed = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
-        if not parsed.netloc or "@" not in parsed.netloc:
-            continue
-        userinfo, _, _ = parsed.netloc.rpartition("@")
+        userinfo = _extract_proxy_userinfo(raw)
         if not userinfo:
             continue
-        for candidate in (f"{userinfo}@", f"{urllib.parse.unquote(userinfo)}@"):
-            if candidate != "@" and candidate not in seen:
-                seen.add(candidate)
-                tokens.append(candidate)
-    if not tokens:
-        return text
+        unquoted = urllib.parse.unquote(userinfo)
+        _add(f"{userinfo}@")
+        _add(f"{unquoted}@")
+        _add(f"{urllib.parse.quote(userinfo, safe='')}@")
+        _add(f"{urllib.parse.quote(unquoted, safe='')}@")
+        for form in (userinfo, unquoted):
+            if ":" in form:
+                user, _, pw = form.partition(":")
+                _add(f"{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(pw, safe='')}@")
+
     # Longest first so a shorter substring never leaves a partial credential behind.
     for token in sorted(tokens, key=len, reverse=True):
         text = text.replace(token, "[REDACTED]@")
-    return text
+
+    # Generic scheme-prefixed URL credential scrub (e.g. different encoding or
+    # credentials sourced from .docker/config.json / pip.conf). Never touches NO_PROXY.
+    return _URL_CRED_RE.sub(r"\1[REDACTED]@", text)
 
 
 def run(cmd, *, env=None, timeout=1800, cwd=None, check=True, capture=True) -> subprocess.CompletedProcess:
@@ -1419,7 +1445,7 @@ def vulnerabilities(t: PythonTarget, tools_py: Path) -> None:
     try:
         data = json.loads(r.stdout)
     except Exception:
-        t.err("pip-audit", Exception((r.stderr or "")[-500:]))
+        t.err("pip-audit", Exception(_redact_proxy_credentials(r.stderr or "")[-500:]))
         return
     findings, by_sev = [], {}
     for dep in data.get("dependencies", []):

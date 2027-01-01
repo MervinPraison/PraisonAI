@@ -564,13 +564,34 @@ class HostedAgent(ManagedBackendBase):
     def __init__(
         self,
         provider: str = "anthropic",
+        config: Optional[Any] = None,
+        *,
+        api_key: Optional[str] = None,
+        timeout: int = 600,
+        instructions: str = "You are a helpful coding assistant.",
+        on_tool_confirmation: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        on_custom_tool: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
+    ):
+        self._init_hosted_agent(
+            provider=provider,
+            api_key=api_key,
+            config=config,
+            timeout=timeout,
+            instructions=instructions,
+            on_tool_confirmation=on_tool_confirmation,
+            on_custom_tool=on_custom_tool,
+        )
+
+    def _init_hosted_agent(
+        self,
+        provider: str = "anthropic",
         api_key: Optional[str] = None,
         config: Optional[Any] = None,
         timeout: int = 600,
         instructions: str = "You are a helpful coding assistant.",
         on_tool_confirmation: Optional[Callable[[Dict[str, Any]], bool]] = None,
         on_custom_tool: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
-    ):
+    ) -> None:
         self.provider = provider
         self.api_key = (
             api_key
