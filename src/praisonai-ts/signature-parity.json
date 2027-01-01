@@ -1892,7 +1892,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:6092",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:6179",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
@@ -1949,7 +1949,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:2858",
+        "location": "src/praisonai-ts/src/agent/simple.ts:2853",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
@@ -2238,7 +2238,7 @@
       ],
       "ts_only_required": [],
       "typescript": {
-        "location": "src/praisonai-ts/src/agent/simple.ts:1856",
+        "location": "src/praisonai-ts/src/agent/simple.ts:1851",
         "options_interfaces": [
           "options: AgentChatOptions"
         ],
