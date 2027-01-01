@@ -11,7 +11,7 @@ the connection-acquisition strategy.
 import logging
 import sqlite3
 import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Iterator
 
@@ -57,7 +57,7 @@ class SQLiteConversationStore(_SQLiteConversationStoreBase):
         # share one there and take turns.
         in_memory = path == ":memory:"
         self._local = SimpleNamespace() if in_memory else threading.local()
-        self._turn = threading.RLock() if in_memory else nullcontext()
+        self._turn = threading.RLock()
         # Track every thread-local connection so close() can drain them all.
         # threading.local() is per-thread by definition, so without this the
         # caller thread's close() would leak every other worker's connection
@@ -66,7 +66,8 @@ class SQLiteConversationStore(_SQLiteConversationStoreBase):
         self._conns: list[sqlite3.Connection] = []
         
         if auto_create_tables:
-            self._create_tables(self._get_conn())
+            with self._turn:
+                self._create_tables(self._get_conn())
     
     def _get_conn(self) -> sqlite3.Connection:
         """Get this thread's connection (in memory: the one all threads share)."""
@@ -76,6 +77,9 @@ class SQLiteConversationStore(_SQLiteConversationStoreBase):
                 check_same_thread=self._check_same_thread
             )
             conn.execute("PRAGMA foreign_keys = ON")
+            if self.path != ":memory:":
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA busy_timeout = 5000")
             conn.row_factory = sqlite3.Row
             self._local.conn = conn
             with self._conns_lock:

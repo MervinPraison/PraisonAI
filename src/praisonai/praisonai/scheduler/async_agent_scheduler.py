@@ -17,9 +17,6 @@ from .shared import (  # noqa: F401 - backoff_delay stays importable here
 from ._base_scheduler import (
     _BaseAgentScheduler,
     _BlueprintCost,
-    build_from_blueprint,
-    build_from_recipe,
-    build_from_yaml,
 )
 from ._dispatch import adispatch_agent
 
@@ -583,185 +580,17 @@ class AsyncAgentScheduler(_BaseAgentScheduler):
             logger.error(f"One-time async execution failed: {e}")
             raise
 
-    @classmethod
-    def from_yaml(
-        cls,
-        yaml_path: str = "agents.yaml",
-        interval_override: Optional[str] = None,
-        max_retries_override: Optional[int] = None,
-        timeout_override: Optional[int] = None,
-        max_cost_override: Optional[float] = None,
-        on_success: Optional[Callable] = None,
-        on_failure: Optional[Callable] = None
-    ) -> 'AsyncAgentScheduler':
-        """
-        Create AsyncAgentScheduler from agents.yaml file.
-        
-        Args:
-            yaml_path: Path to agents.yaml file
-            interval_override: Override schedule interval from YAML
-            max_retries_override: Override max_retries from YAML
-            timeout_override: Override timeout from YAML
-            max_cost_override: Override max_cost from YAML
-            on_success: Callback function on successful execution
-            on_failure: Callback function on failed execution
-            
-        Returns:
-            Configured AsyncAgentScheduler instance
-            
-        Example:
-            scheduler = AsyncAgentScheduler.from_yaml("agents.yaml")
-            await scheduler.start("hourly")
-        """
-        return build_from_yaml(
-            cls,
-            yaml_path=yaml_path,
-            interval_override=interval_override,
-            max_retries_override=max_retries_override,
-            timeout_override=timeout_override,
-            max_cost_override=max_cost_override,
-            on_success=on_success,
-            on_failure=on_failure,
-        )
-
     async def start_from_yaml_config(self) -> bool:
-        """
-        Start scheduler using configuration from YAML file.
-        
-        Must be called after from_yaml() class method.
-        
-        Returns:
-            True if started successfully
-        """
-        if not hasattr(self, '_yaml_schedule_config'):
-            raise ValueError("No YAML configuration found. Use from_yaml() first.")
-        
-        schedule_config = self._yaml_schedule_config
-        interval = schedule_config.get('interval', 'hourly')
-        max_retries = schedule_config.get('max_retries', 3)
-        run_immediately = schedule_config.get('run_immediately', False)
-        
-        return await self.start(
-            interval,
-            max_retries,
-            run_immediately,
-            timezone=schedule_config.get('tz'),
-        )
+        """Start the scheduler using the previously loaded YAML configuration."""
+        return await super().start_from_yaml_config()
 
     @classmethod
-    def from_recipe(
-        cls,
-        recipe_name: str,
-        *,
-        input_data: Any = None,
-        config: Optional[Dict[str, Any]] = None,
-        interval_override: Optional[str] = None,
-        max_retries_override: Optional[int] = None,
-        timeout_override: Optional[int] = None,
-        max_cost_override: Optional[float] = None,
-        deliver: str = "",
-        on_success: Optional[Callable] = None,
-        on_failure: Optional[Callable] = None
-    ) -> 'AsyncAgentScheduler':
-        """
-        Create AsyncAgentScheduler from a recipe name.
-        
-        Args:
-            recipe_name: Name of the recipe to schedule
-            input_data: Input data for the recipe
-            config: Configuration overrides for the recipe
-            interval_override: Override schedule interval from recipe runtime config
-            max_retries_override: Override max_retries from recipe runtime config
-            timeout_override: Override timeout from recipe runtime config
-            max_cost_override: Override max_cost from recipe runtime config
-            on_success: Callback function on successful execution
-            on_failure: Callback function on failed execution
-            
-        Returns:
-            Configured AsyncAgentScheduler instance
-            
-        Example:
-            scheduler = AsyncAgentScheduler.from_recipe("news-monitor")
-            await scheduler.start("hourly")
-        """
-        return build_from_recipe(
-            cls,
-            AsyncRecipeExecutorAgent,
-            recipe_name,
-            input_data=input_data,
-            config=config,
-            interval_override=interval_override,
-            max_retries_override=max_retries_override,
-            timeout_override=timeout_override,
-            max_cost_override=max_cost_override,
-            deliver=deliver,
-            on_success=on_success,
-            on_failure=on_failure,
-        )
+    def _recipe_executor_cls(cls):
+        return AsyncRecipeExecutorAgent
 
     @classmethod
-    def from_blueprint(
-        cls,
-        blueprint_name: str,
-        *,
-        slots: Optional[Dict[str, Any]] = None,
-        deliver: str = "",
-        agent_id: str = "",
-        interval_override: Optional[str] = None,
-        max_retries_override: Optional[int] = None,
-        timeout_override: Optional[int] = None,
-        max_cost_override: Optional[float] = None,
-        on_success: Optional[Callable] = None,
-        on_failure: Optional[Callable] = None,
-    ) -> 'AsyncAgentScheduler':
-        """
-        Create AsyncAgentScheduler from a blueprint template.
-
-        Async twin of :meth:`AgentScheduler.from_blueprint`, giving the async
-        surface the same blueprint parity. The blueprint prompt is dispatched
-        via ``astart``, so scheduled runs never block the event loop.
-
-        Args:
-            blueprint_name: Name of the blueprint
-                (``"morning-brief"``, ``"important-mail"``, ``"weekly-review"``,
-                or a custom blueprint).
-            slots: Parameter values to fill blueprint slots.
-            deliver: Delivery target token (overrides blueprint default).
-            agent_id: Agent ID to execute the job.
-            interval_override: Override the resolved schedule expression.
-            max_retries_override: Override max retries.
-            timeout_override: Override timeout in seconds.
-            max_cost_override: Override max cost in USD.
-            on_success: Callback for successful execution.
-            on_failure: Callback for failed execution.
-
-        Returns:
-            Configured :class:`AsyncAgentScheduler` instance.
-
-        Raises:
-            ValueError: If the blueprint is not found or required slots
-                        are missing.
-
-        Example:
-            scheduler = AsyncAgentScheduler.from_blueprint(
-                "morning-brief", slots={"topic": "AI"}
-            )
-            await scheduler.start_from_yaml_config()
-        """
-        return build_from_blueprint(
-            cls,
-            AsyncBlueprintAgent,
-            blueprint_name,
-            slots=slots,
-            deliver=deliver,
-            agent_id=agent_id,
-            interval_override=interval_override,
-            max_retries_override=max_retries_override,
-            timeout_override=timeout_override,
-            max_cost_override=max_cost_override,
-            on_success=on_success,
-            on_failure=on_failure,
-        )
+    def _blueprint_agent_cls(cls):
+        return AsyncBlueprintAgent
 
 
 def create_async_agent_scheduler(

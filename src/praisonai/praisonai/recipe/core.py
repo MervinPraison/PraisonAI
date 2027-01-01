@@ -879,6 +879,28 @@ def validate(name: str, offline: bool = False) -> ValidationResult:
         )
 
 
+def _get_recipe_discovery():
+    """Return a TemplateDiscovery configured with recipe search directories."""
+    from praisonai.templates import TemplateDiscovery
+
+    custom_dirs: List[str] = []
+    seen = set()
+    env_path = os.environ.get("PRAISONAI_RECIPE_PATH")
+    if env_path:
+        for p in env_path.split(os.pathsep):
+            if p:
+                expanded = str(Path(p).expanduser())
+                if expanded not in seen:
+                    seen.add(expanded)
+                    custom_dirs.append(expanded)
+    for candidate in (Path.cwd() / "recipes", Path.home() / ".praison" / "recipes"):
+        resolved = str(candidate)
+        if resolved not in seen:
+            seen.add(resolved)
+            custom_dirs.append(resolved)
+    return TemplateDiscovery(custom_dirs=custom_dirs)
+
+
 def list_recipes(
     source_filter: Optional[str] = None,
     tags: Optional[List[str]] = None,
@@ -901,9 +923,7 @@ def list_recipes(
         ...     print(f"{r.name}: {r.description}")
     """
     try:
-        from praisonai.templates import TemplateDiscovery
-        
-        discovery = TemplateDiscovery()
+        discovery = _get_recipe_discovery()
         templates = discovery.list_templates(source_filter=source_filter)
         
         recipes = []
@@ -988,7 +1008,7 @@ def _load_recipe(name: str, offline: bool = False) -> Optional[RecipeConfig]:
                     raw=template.raw,
                 )
         
-        discovery = TemplateDiscovery()
+        discovery = _get_recipe_discovery()
         discovered = discovery.find_template(name)
         
         if discovered:
