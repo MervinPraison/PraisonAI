@@ -1638,7 +1638,7 @@ export class Agent {
     
     try {
       // Restore previous messages from DB
-      const { readOwnChat, restoredMessages } = await import('./features/conversation-window');
+      const { readOwnChat, restoredMessages } = await import('./loop/saved-turn');
       const { rows: history, limited } = await readOwnChat(this.dbAdapter, this.sessionId, this.historyLimit);
       // dbInitialized: setHistory() was called while the rows were being read.
       if (history.length > 0 && !this.dbInitialized) {

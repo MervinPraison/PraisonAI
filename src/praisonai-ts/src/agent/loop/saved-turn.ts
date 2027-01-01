@@ -8,6 +8,7 @@ import { Logger } from '../../utils/logger';
 import { randomUUID } from '../../utils/uuid';
 import type { AgentEvent } from '../simple';
 import { BRANCH_ROW } from '../features/conversation-window';
+export { readOwnChat, restoredMessages } from '../features/conversation-window';
 
 export async function openSavedTurn(db: DbAdapter, run: RecordedRun) {
   const recorder = typeof db.createRun === 'function'
