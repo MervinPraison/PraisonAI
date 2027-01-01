@@ -63,6 +63,31 @@ def _build_list_recipes_parser(cli):
     return parser
 
 
+def test_recipe_cli_parse_args_handles_help_errors_and_valid_args():
+    """`_parse_args` returns (Namespace, None) on valid input, EXIT_SUCCESS on
+    --help, and EXIT_ERROR on invalid flags."""
+    import argparse
+
+    from praisonai_mcp.mcp_server.recipe_cli import RecipeMCPCLI
+
+    cli = RecipeMCPCLI()
+    parser = argparse.ArgumentParser(prog="praisonai mcp test")
+    parser.add_argument("--name", default="default")
+
+    parsed, exit_code = cli._parse_args(parser, ["--name", "demo"])
+    assert exit_code is None
+    assert isinstance(parsed, argparse.Namespace)
+    assert parsed.name == "demo"
+
+    parsed, exit_code = cli._parse_args(parser, ["--help"])
+    assert parsed is None
+    assert exit_code == cli.EXIT_SUCCESS
+
+    parsed, exit_code = cli._parse_args(parser, ["--unknown-flag"])
+    assert parsed is None
+    assert exit_code == cli.EXIT_ERROR
+
+
 def _todo_handlers():
     """Register the CLI tools and return the four todo handlers by name."""
     from praisonai_mcp.mcp_server.adapters.cli_tools import register_cli_tools
