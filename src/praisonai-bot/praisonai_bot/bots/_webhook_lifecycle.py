@@ -70,14 +70,11 @@ async def cancel_tasks(
         return
     for task in pending:
         task.cancel()
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(*pending, return_exceptions=True),
-            timeout=timeout,
-        )
-    except asyncio.TimeoutError:
-        pass
-    tasks.difference_update(t for t in pending if t.done())
+    done, _ = await asyncio.wait(pending, timeout=timeout)
+    for task in done:
+        if not task.cancelled():
+            task.exception()
+    tasks.difference_update(done)
 
 
 async def drain_tasks(

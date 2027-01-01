@@ -58,6 +58,7 @@ from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._debounce import InboundDebouncer, join_burst, should_debounce_inbound
 from ._outbound_resilience import OutboundResilienceMixin
+from ._resilience import mark_partial_delivery
 from ._channel_access import (
     split_ids, user_key, warn_if_nobody_matches, whatsapp_filter, with_numbers,
 )
@@ -425,6 +426,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
         async def _on_web_message(event: Any) -> None:
             """Bridge neonize message events to bot message handling."""
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._background_tasks.add(current_task)
             try:
                 # Extract message info from neonize event
                 info = getattr(event, 'Info', None) or getattr(event, 'info', None)
@@ -624,6 +628,9 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
             except Exception as e:
                 logger.error(f"Web mode message processing error: {e}")
+            finally:
+                if current_task is not None:
+                    self._background_tasks.discard(current_task)
 
         async def _on_connected() -> None:
             logger.info("WhatsApp Web: connected and ready")
@@ -1151,7 +1158,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
         sent_msg = None
         if getattr(self, "_mode", "cloud") == "web":
-            for chunk in chunks:
+            for idx, chunk in enumerate(chunks):
                 await self._rate_limiter.acquire(to)
 
                 async def _send_chunk(chunk_text: str = chunk) -> str:
@@ -1161,9 +1168,16 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         raise RuntimeError("WhatsApp Web did not send the message (see the log)")
                     return sent_id
 
-                msg_id = await self.deliver_outbound(
-                    _send_chunk, channel_id=to, reply_text=chunk, reply_to=reply_to,
-                )
+                try:
+                    msg_id = await self.deliver_outbound(
+                        _send_chunk, channel_id=to, reply_text=chunk, reply_to=reply_to,
+                    )
+                except Exception as exc:
+                    if idx > 0:
+                        marked = mark_partial_delivery(exc)
+                        if marked is not exc:
+                            raise marked from exc
+                    raise
                 sent_msg = BotMessage(
                     message_id=msg_id, content=chunk, message_type=MessageType.TEXT,
                     sender=self._bot_user, channel=BotChannel(channel_id=to, channel_type="dm"),
@@ -1175,7 +1189,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         except ImportError:
             raise ImportError("aiohttp is required for WhatsApp bot")
 
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks):
             url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
             headers = {
                 "Authorization": f"Bearer {self._token}",
@@ -1214,12 +1228,19 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             # exception is allowed to propagate (parity with Telegram/Slack/
             # Discord) so callers never treat an undelivered or partially
             # delivered reply as successfully sent.
-            result = await self.deliver_outbound(
-                _post_chunk,
-                channel_id=to,
-                reply_text=chunk,
-                reply_to=reply_to,
-            )
+            try:
+                result = await self.deliver_outbound(
+                    _post_chunk,
+                    channel_id=to,
+                    reply_text=chunk,
+                    reply_to=reply_to,
+                )
+            except Exception as exc:
+                if idx > 0:
+                    marked = mark_partial_delivery(exc)
+                    if marked is not exc:
+                        raise marked from exc
+                raise
             msg_id = result.get("messages", [{}])[0].get("id", "")
             self._record_sent(to.lstrip("+"), msg_id, chunk)
             sent_msg = BotMessage(

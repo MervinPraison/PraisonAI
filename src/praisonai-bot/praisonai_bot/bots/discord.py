@@ -63,6 +63,7 @@ from ._ack import AckReactor
 from ._unknown_user import BotContext, UnknownUserHandler, is_sender_allowed
 from ._pairing_ui import PairingUIBuilder, PairingCallbackHandler
 from ._outbound_resilience import OutboundResilienceMixin
+from ._resilience import mark_partial_delivery
 from ..gateway.pairing import PairingStore
 
 logger = logging.getLogger(__name__)
@@ -843,14 +844,23 @@ class DiscordBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Me
         # Durable delivery: retry transient failures with backoff and park the
         # reply in the outbound DLQ on permanent failure instead of dropping it.
         send_kwargs = {"reference": reference} if reference is not None else {}
-        for chunk in self._chunk_message(text):
-            sent = await self.deliver_outbound(
-                partial(channel.send, chunk, **send_kwargs),
-                channel_id=channel_id,
-                reply_text=text,  # a resend starts from the first part
-                thread_id=thread_id,
-                reply_to=reply_to,
-            )
+        chunks = self._chunk_message(text)
+        for idx, chunk in enumerate(chunks):
+            remainder = "\n".join(chunks[idx:]) if idx > 0 else text
+            try:
+                sent = await self.deliver_outbound(
+                    partial(channel.send, chunk, **send_kwargs),
+                    channel_id=channel_id,
+                    reply_text=remainder,
+                    thread_id=thread_id,
+                    reply_to=reply_to if idx == 0 else None,
+                )
+            except Exception as exc:
+                if idx > 0:
+                    marked = mark_partial_delivery(exc)
+                    if marked is not exc:
+                        raise marked from exc
+                raise
             send_kwargs = {}
         
         return BotMessage(

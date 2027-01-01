@@ -488,3 +488,80 @@ async def test_an_event_during_a_restart_is_sent_again_by_the_sender(monkeypatch
 
     response = await bot._handle_webhook(_FakeRequest(json.dumps(_event()["payload"]).encode(), {}))
     assert response.status == 500
+
+
+@pytest.mark.asyncio
+async def test_cancel_tasks_does_not_hang_on_cancelled_error_suppressing_task():
+    """cancel_tasks() must bound waiting with asyncio.wait() so a task that
+    suppresses CancelledError cannot hang drain()/stop()."""
+    import asyncio
+    import time
+    from praisonai_bot.bots._webhook_lifecycle import cancel_tasks
+
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def stubborn() -> None:
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass
+
+    task = asyncio.create_task(stubborn())
+    tasks = {task}
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        t0 = time.monotonic()
+        await asyncio.wait_for(cancel_tasks(tasks, timeout=0.1), timeout=0.5)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.4
+        # Stubborn task is still not done, so it remains tracked.
+        assert task in tasks
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_webhook_stop_clears_site_and_runner_only_after_stop_completes():
+    """If stop() is cancelled while stop_aiohttp_server() is blocked, self._site
+    and self._runner must remain intact so a retry stop() completes cleanup."""
+    import asyncio
+
+    never = asyncio.Event()
+    site_calls = 0
+    runner_cleaned = []
+
+    class _FlakySite:
+        async def stop(self) -> None:
+            nonlocal site_calls
+            site_calls += 1
+            if site_calls == 1:
+                await never.wait()
+
+    class _FakeRunner:
+        async def cleanup(self) -> None:
+            runner_cleaned.append(True)
+
+    bot = WebhookBot(agent=object())
+    bot._is_running = True
+    bot._site = _FlakySite()
+    bot._runner = _FakeRunner()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(bot.stop(), timeout=0.1)
+
+    # Site and runner must still be present after an interrupted stop().
+    assert bot._site is not None
+    assert bot._runner is not None
+
+    # Retrying stop() must run site.stop() and runner.cleanup() and then clear them.
+    await asyncio.wait_for(bot.stop(), timeout=2.0)
+    assert site_calls == 2
+    assert runner_cleaned == [True]
+    assert bot._site is None
+    assert bot._runner is None
+    assert bot._is_running is False
+

@@ -19,9 +19,11 @@ from ._rate_limit import RateLimiter
 from ._resilience import (
     BackoffPolicy,
     DeliveryOutcome,
+    PartialDeliveryError,
     classify_send_outcome,
     compute_backoff,
     is_recoverable_error,
+    mark_partial_delivery,
     server_retry_after,
     sleep_with_abort,
 )
@@ -168,12 +170,19 @@ class UnifiedDelivery:
         
         # Send each chunk
         messages = []
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks):
             # Apply rate limiting per chunk
             if caps.needs_rate_limit:
                 await self._acquire_rate_limit(channel_id)
             
-            msg = await self.bot.send_message(channel_id, chunk, **kwargs)
+            try:
+                msg = await self.bot.send_message(channel_id, chunk, **kwargs)
+            except Exception as exc:
+                if idx > 0:
+                    marked = mark_partial_delivery(exc)
+                    if marked is not exc:
+                        raise marked from exc
+                raise
             messages.append(msg)
         
         return messages
@@ -478,7 +487,14 @@ async def deliver_chunked(
         if i > 0 and 'reply_to' in chunk_kwargs:
             chunk_kwargs.pop('reply_to')
         
-        await adapter.send_message(channel_id, chunk, **chunk_kwargs)
+        try:
+            await adapter.send_message(channel_id, chunk, **chunk_kwargs)
+        except Exception as exc:
+            if i > 0:
+                marked = mark_partial_delivery(exc)
+                if marked is not exc:
+                    raise marked from exc
+            raise
     
     return len(chunks)
 
@@ -833,6 +849,7 @@ __all__ = [
     "deliver_with_retry", 
     "deliver_chunked",
     "DurableDelivery",
+    "PartialDeliveryError",
     "PERMANENT_ERROR_PREFIX",
     "UNCERTAIN_ERROR_PREFIX",
 ]
