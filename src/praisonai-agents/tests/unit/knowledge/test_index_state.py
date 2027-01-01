@@ -460,3 +460,64 @@ def test_index_source_failed_rename_keeps_old_entries_until_next_good_run(tmp_pa
     assert list(stored_entries(knowledge, scope)) == [str((folder / "a_renamed.txt").resolve())]
 
 
+@pytest.mark.parametrize("merge_event", ["NONE", "UPDATE"])
+def test_renaming_a_file_on_a_merging_store_keeps_merged_entry(tmp_path, monkeypatch, merge_event):
+    """Mem0 can deduplicate a renamed file into its old entry via NONE/UPDATE without returning ADD."""
+    from praisonaiagents.knowledge.adapters.mem0_adapter import Mem0Adapter
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.md").write_text("Refunds take 14 days.\n")
+
+    class MergingMemory:
+        def __init__(self):
+            self.rows = {}
+            self.next_id = 0
+
+        def add(self, messages, **kwargs):
+            text = messages[0]["content"]
+            for existing_id, existing_text in self.rows.items():
+                if existing_text == text:
+                    return {"results": [{"id": existing_id, "event": merge_event}]}
+            self.next_id += 1
+            entry_id = f"m-{self.next_id}"
+            self.rows[entry_id] = text
+            return {"results": [{"id": entry_id, "event": "ADD"}]}
+
+        def delete(self, item_id):
+            self.rows.pop(item_id, None)
+
+        def get_all(self, **kwargs):
+            return {"results": [{"id": k, "memory": v, "metadata": {}} for k, v in self.rows.items()]}
+
+    knowledge = open_store(tmp_path / "mem0.db")
+    adapter = Mem0Adapter()
+    adapter._memory = mem = MergingMemory()
+    knowledge.__dict__["memory"] = adapter
+
+    assert knowledge.index(str(folder), user_id="alice").success
+    assert list(mem.rows.values()) == ["Refunds take 14 days."]
+    orig_id = next(iter(mem.rows))
+
+    # Rename the file; indexing fails first -> old entry stays intact.
+    (folder / "a.md").rename(folder / "a_renamed.md")
+    with monkeypatch.context() as patch:
+        patch.setattr(mem, "add", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("mem0 down")))
+        assert not knowledge.index(str(folder), user_id="alice").success
+    assert mem.rows == {orig_id: "Refunds take 14 days."}
+
+    # Next good run: Mem0 returns NONE/UPDATE (no ADD) -> entry must NOT be deleted and ownership transfers.
+    assert knowledge.index(str(folder), user_id="alice").success
+    assert mem.rows == {orig_id: "Refunds take 14 days."}
+    records = json.loads(states(folder)[0].read_text())
+    assert list(records) == ["a_renamed.md"]
+    assert records["a_renamed.md"]["memory_ids"] == [orig_id]
+
+    # Deleting the renamed file later still cleans up the transferred entry.
+    (folder / "a_renamed.md").unlink()
+    assert knowledge.index(str(folder), user_id="alice").success
+    assert mem.rows == {}
+
+
+

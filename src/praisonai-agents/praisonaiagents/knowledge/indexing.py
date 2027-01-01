@@ -403,12 +403,7 @@ class FileTracker:
     Persists state to a JSON file for cross-session tracking.
     """
     
-    def __init__(
-        self,
-        state_file: Optional[str] = None,
-        root: Optional[str] = None,
-        registry_file: Optional[str] = None,
-    ):
+    def __init__(self, state_file: Optional[str] = None, root: Optional[str] = None):
         """
         Initialize tracker.
         
@@ -417,13 +412,12 @@ class FileTracker:
             root: Folder that the records name their files from, so that they
                 still count after a move or when the path is written differently.
                 Without it a file is known by its path as given.
-            registry_file: Optional per-(store, scope) folder-state registry path
-                used to guard chunks shared across sibling folders.
         """
         self._state_file = state_file
         self._root = root
-        self._registry_file = registry_file
+        self._registry_file: Optional[str] = None
         self._registered = False
+        self._sibling_ids_cache: Optional[Set[str]] = None
         self._tracked: Dict[str, Dict[str, Any]] = {}
     
     def _key(self, filepath: str) -> str:
@@ -496,7 +490,7 @@ class FileTracker:
             return []
         return list(tracked.get(key, []))
     
-    def get_file_hash(self, filepath: str) -> Optional[str]:
+    def _get_file_hash(self, filepath: str) -> Optional[str]:
         """Return the last recorded content hash for a tracked file, if any."""
         tracked = self._tracked.get(self._key(filepath))
         if not tracked:
@@ -511,7 +505,9 @@ class FileTracker:
             if key != own for i in record.get("memory_ids") or ()
         }
         if self._registry_file and self._state_file:
-            shared.update(_sibling_memory_ids(self._registry_file, self._state_file))
+            if self._sibling_ids_cache is None:
+                self._sibling_ids_cache = _sibling_memory_ids(self._registry_file, self._state_file)
+            shared.update(self._sibling_ids_cache)
         return shared
 
     def has_changed(self, filepath: str) -> bool:
@@ -555,6 +551,7 @@ class FileTracker:
             if self._registry_file and not self._registered:
                 _register_folder_state(self._registry_file, self._state_file)
                 self._registered = True
+            self._sibling_ids_cache = None
         except (OSError, IOError) as e:
             logger.warning("Failed to save index state %s: %s", self._state_file, e)
     
@@ -577,6 +574,8 @@ class FileTracker:
     def clear(self) -> None:
         """Clear all tracked files."""
         self._tracked = {}
+        self._registered = False
+        self._sibling_ids_cache = None
         if self._state_file and os.path.exists(self._state_file):
             try:
                 os.remove(self._state_file)
@@ -782,11 +781,8 @@ def load_file_tracker(knowledge: Any, state_dir: str, scope: Dict[str, Any]) -> 
     root = os.path.dirname(os.path.abspath(state_dir))
     of_scope = os.path.join(state_dir, f".index_state-{_digest(scope)}")
     registry_file = _folder_registry_file(knowledge, scope)
-    tracker = FileTracker(
-        f"{of_scope}-{_digest(_store_identity(knowledge))}.json",
-        root,
-        registry_file=registry_file,
-    )
+    tracker = FileTracker(f"{of_scope}-{_digest(_store_identity(knowledge))}.json", root)
+    tracker._registry_file = registry_file
     if os.path.exists(tracker._state_file):
         tracker.load()
         _register_folder_state(registry_file, tracker._state_file)
@@ -968,37 +964,49 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
         logger.warning("No supported files found in directory: %s%s", root,
                        f" (its ignore files name all {len(left_out)})" if left_out else "")
     failed_hashes: Set[str] = set()
+    preserved_hashes: Set[str] = set()
+    added_ids: Set[str] = set()
+    merges = getattr(getattr(knowledge, "memory", None), "merges_entries", False)
     for path in paths:
         try:
-            ok = _index_one(knowledge, path, scope, stored)
+            ok, path_added = _index_one(knowledge, path, scope, stored)
         except EmptySourceError as e:
             logger.warning("Failed to process file %s: %s", path, e)
             continue
         except Exception as e:
             logger.warning("Failed to process file %s: %s", path, e)
-            ok = False
+            ok, path_added = False, []
+        added_ids.update(path_added)
         if not ok:
             try:
                 failed_hashes.add(_source_hash(knowledge, path, True, _source_id(path)))
             except OSError as hash_err:
                 logger.debug("Could not hash failed file %s: %s", path, hash_err)
+        elif merges and not path_added:
+            # A merging store (e.g. mem0) may deduplicate a renamed file into its
+            # existing entry via UPDATE/NONE without returning a new ADD id.
+            try:
+                preserved_hashes.add(_source_hash(knowledge, path, True, _source_id(path)))
+            except OSError as hash_err:
+                logger.debug("Could not hash merged file %s: %s", path, hash_err)
+    skip_hashes = failed_hashes | preserved_hashes
     for source_id in [s for s in list(stored) if s.startswith(os.path.join(root, "")) and not os.path.exists(s)]:
         gone_entries = list(stored.get(source_id) or [])
-        if failed_hashes and any(
-            (getattr(e, "metadata", None) or {}).get("source_hash") in failed_hashes
+        if skip_hashes and any(
+            (getattr(e, "metadata", None) or {}).get("source_hash") in skip_hashes
             for e in gone_entries
         ):
             continue
-        to_delete = list(stored.pop(source_id) or [])
+        to_delete = [e for e in (stored.pop(source_id) or []) if getattr(e, "id", None) not in added_ids]
         if state is not None:
-            seen = {e.id for e in to_delete}
+            seen = {e.id for e in to_delete} | added_ids
             to_delete.extend(e for e in state.stale_entries(source_id) if e.id not in seen)
         kept = _delete_kept(knowledge, to_delete)
         if state is not None:
             state.set_record(source_id, entries=kept, stale_ids=[])
 
 
-def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> bool:
+def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> tuple:
     from .cloud import is_cloud_source
     from .knowledge import EmptySourceError
     from .models import SearchResultItem
@@ -1006,7 +1014,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
     source_id = _source_id(source)
     entries = stored.get(source_id, [])
     if entries is None:
-        return True
+        return True, []
     state = stored if isinstance(stored, _PartitionState) else None
     if state is not None:
         pending_stale = state.stale_entries(source_id)
@@ -1018,7 +1026,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
     if entries and not is_cloud \
             and all(e.metadata.get("source_hash") == source_hash for e in entries) \
             and len(entries) >= entries[0].metadata.get("chunks", 1):
-        return True
+        return True, [e.id for e in entries if getattr(e, "id", None)]
     stored[source_id] = None
     # Old entries stay readable until the new ones are stored. mem0 may instead
     # merge new text into an old entry, so there they have to go first. So does what
@@ -1053,7 +1061,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
         raise RuntimeError(f"Knowledge indexing backend crashed on {source}") from e
     failed = result.get("failed_chunks") if isinstance(result, dict) else not getattr(result, "success", True)
     failed = failed or getattr(store, "unembedded", 0) != unembedded
-    new_ids = _result_ids(result) if state is not None else []
+    new_ids = _result_ids(result)
     if result and not failed:
         to_delete = [e for e in entries if e.id not in set(new_ids)] if new_ids else entries
         kept_later = _delete_kept(knowledge, to_delete)
@@ -1065,7 +1073,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
                 state.set_record(source_id, entries=new_entries, stale_ids=stale)
             else:
                 state.warn_untracked(source_id, kept_later)
-        return True
+        return True, new_ids
     else:
         if state is not None and new_ids:
             existing = {e.id for e in entries}
@@ -1075,7 +1083,7 @@ def _index_one(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[
                 state.set_record(source_id, entries=list(entries) + partial)
         if entries:
             logger.warning("Could not update %s in the knowledge store; keeping its old entries", source_id)
-        return False
+        return False, new_ids
 
 
 def _result_ids(result: Any) -> List[str]:

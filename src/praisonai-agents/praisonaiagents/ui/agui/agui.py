@@ -101,7 +101,7 @@ async def _sync_client_history(entity: Any, history: List[Dict[str, Any]]) -> No
                         tool_calls=msg.get("tool_calls"),
                         tool_call_id=msg.get("tool_call_id"),
                     )
-            elif has_session_store and hasattr(entity, "_persist_messages"):
+            elif not has_auto_save and has_session_store and hasattr(entity, "_persist_messages"):
                 await asyncio.to_thread(entity._persist_messages, new_messages)
 
 class AGUI:
