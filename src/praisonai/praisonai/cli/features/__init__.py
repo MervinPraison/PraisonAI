@@ -1,16 +1,24 @@
 """
-CLI Features Module for PraisonAI (compatibility shim).
+CLI Features Module for PraisonAI (wrapper features & compatibility layer).
 
-The agentic feature modules were extracted to ``praisonai_code.cli.features``
-as part of the incremental C0–C6 migration (issue #2512). This package now acts
-as a **compatibility shim**:
+Agentic feature modules were extracted to ``praisonai_code.cli.features``
+(and bot/deploy features to ``praisonai_bot`` / ``praisonai_deploy``), while
+wrapper-owned features remain here. This package preserves the historical
+``praisonai.cli.features`` namespace:
 
-- Five bot-channel features remain here as real modules:
-  ``gateway``, ``bots_cli``, ``onboard``, ``approval``, ``serve``.
-- Every other feature submodule (``mcp``, ``workflow``, ``doctor``, ``tui`` …)
-  is resolved from ``praisonai_code.cli.features`` by extending ``__path__`` to
-  include that package's directory.
-- Attribute access (lazy handler loaders such as ``MCPHandler``) is delegated to
+- The local directory stays first on ``__path__``, so files physically present
+  here take precedence:
+  - Wrapper-resident implementations (e.g. ``serve``, ``recipe``,
+    ``templates``, ``workflow``, ``tools``, ``endpoints``, ``eval``, plus the
+    hybrid ``tui/`` package).
+  - Compatibility shims for extracted packages (``gateway``, ``bots_cli``,
+    ``onboard``, ``approval`` -> ``praisonai_bot``; ``deploy`` ->
+    ``praisonai_deploy``; ``agent_tools``, ``autonomy_mode`` ->
+    ``praisonai_code``).
+- Feature submodules absent locally (e.g. ``mcp``, ``doctor``) resolve from
+  ``praisonai_code.cli.features`` via the extended ``__path__``.
+- Attribute access via ``__getattr__`` resolves ``_WRAPPER_LOCAL_HANDLERS``
+  (``ToolsHandler``, ``WorkflowHandler``) locally first, then delegates to
   ``praisonai_code.cli.features``.
 
 This preserves every public import such as
@@ -20,10 +28,10 @@ This preserves every public import such as
 
 import os as _os
 
-# Extend the package search path so that feature submodules living in
-# ``praisonai_code.cli.features`` are importable under the historical
-# ``praisonai.cli.features`` namespace. The local directory stays first, so the
-# five bot-channel modules that remain here take precedence.
+# Extend the package search path so that feature submodules absent locally
+# resolve from ``praisonai_code.cli.features`` under the historical
+# ``praisonai.cli.features`` namespace. The local directory stays first, so
+# wrapper-resident modules and local compatibility shims take precedence.
 try:  # pragma: no cover - defensive
     import praisonai_code.cli.features as _code_features
 
