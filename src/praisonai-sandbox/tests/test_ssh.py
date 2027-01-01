@@ -519,3 +519,31 @@ async def test_list_files_returns_all_files_beyond_100(local_ssh, tmp_path):
     files = await local_ssh.list_files(str(tmp_path))
 
     assert len(files) == 120
+
+
+@pytest.mark.asyncio
+async def test_caller_cancel_during_timeout_cleanup_is_not_converted_to_timeout(local_ssh):
+    """Caller CancelledError arriving while awaiting a cancelled child task must propagate."""
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    async def slow_cancel_run(_cmd):
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            raise
+
+    local_ssh._connection = SimpleNamespace(run=slow_cancel_run)
+    limits = ResourceLimits(timeout_seconds=0.05)
+
+    outer = asyncio.create_task(local_ssh.run_command("sleep 5", limits=limits))
+    await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+
+    release_cleanup.set()
+    await asyncio.sleep(0)

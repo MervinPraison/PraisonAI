@@ -605,8 +605,9 @@ class SSHSandbox:
                 raise
             if pending:
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+                await asyncio.wait({task})
+                if not task.cancelled():
+                    task.exception()
                 raise _CommandTimeoutError(f"Command timed out after {timeout}s")
             result = task.result()
             # The remote ``timeout`` program can be first. Its code is 124.

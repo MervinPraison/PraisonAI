@@ -22,14 +22,19 @@ from ._sync_base import (
 )
 from ._upload import SMALL_PIECE, shell_path, upload_commands
 import asyncio
+import contextvars
 import logging
 import math
 import os
 import time
 import uuid
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
+
+_attempt_started_var: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar(
+    "_flyio_attempt_started", default=None
+)
 
 FLY_API_BASE = "https://api.machines.dev/v1"
 
@@ -106,6 +111,9 @@ class FlyioCompute(SyncComputeProvider):
         patience = aiohttp.ClientTimeout(total=_MAX_EXEC_S + 30)
         async with aiohttp.ClientSession(timeout=patience) as session:
             for wait in (1, 2, 4, 8, None):
+                tracker = _attempt_started_var.get()
+                if tracker is not None:
+                    tracker[0] = time.monotonic()
                 async with session.request(method, url, json=json_data, headers=headers) as resp:
                     # 429 means too fast: the API did nothing, so ask again.
                     if resp.status != 429 or wait is None:
@@ -234,22 +242,25 @@ class FlyioCompute(SyncComputeProvider):
                 "[flyio_compute] Fly.io ends a command after %ds, not %ds", _MAX_EXEC_S, limit)
             limit = _MAX_EXEC_S
         api_timeout = min(limit + LIMIT_GRACE_S, _MAX_EXEC_S) if limit else _MAX_EXEC_S
-        effective_limit = min(timeout, limit) if limit else None
         started = time.monotonic()
+        attempt_tracker = [started]
+        token = _attempt_started_var.set(attempt_tracker)
         try:
             result = await self._api_request("POST", f"/machines/{machine_id}/exec", {
                 "command": limit_argv(command, limit),
                 "timeout": api_timeout,
             })
         except asyncio.TimeoutError:
-            if effective_limit and time.monotonic() - started >= effective_limit:
+            if limit and time.monotonic() - attempt_tracker[0] >= limit:
                 return timed_out()
             return {"stdout": "", "stderr": "Fly.io exec request timed out", "exit_code": -1}
+        finally:
+            _attempt_started_var.reset(token)
 
-        elapsed = time.monotonic() - started
+        elapsed = time.monotonic() - attempt_tracker[0]
         if "error" in result:
             error_text = str(result["error"]).lower()
-            if effective_limit and elapsed >= effective_limit and (
+            if limit and elapsed >= limit and (
                 result.get("status") in (408, 504)
                 or "timeout" in error_text
                 or "deadline" in error_text
@@ -262,7 +273,7 @@ class FlyioCompute(SyncComputeProvider):
             exit_code = 128 + result["exit_signal"]
         stdout = result.get("stdout") or ""
         stderr = result.get("stderr") or ""
-        if is_timeout_exit(exit_code, elapsed, effective_limit):
+        if is_timeout_exit(exit_code, elapsed, limit):
             return timed_out(stdout, stderr)
         return {
             "stdout": stdout,

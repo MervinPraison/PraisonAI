@@ -4,6 +4,7 @@ MCP command group for PraisonAI CLI.
 Provides MCP (Model Context Protocol) server management.
 """
 
+import math
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -308,6 +309,7 @@ def mcp_import(
 
     loader = get_config_loader()
     existing = set(loader.load().mcp.servers.keys())
+    to_store: List[tuple[str, Dict[str, Any]]] = []
     imported, skipped = [], []
     for name, entry in servers.items():
         if name in existing and not overwrite:
@@ -316,21 +318,33 @@ def mcp_import(
         stored: Dict[str, Any] = {**entry, "enabled": entry.get("enabled", True), "type": "remote" if "url" in entry else "local"}
         if "timeout" in stored and _timeout_from_sec(raw_entries.get(name)):
             raw_timeout = stored["timeout"]
+            val: Optional[Any] = None
             if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
-                stored["timeout"] = int(round(raw_timeout * 1000))
+                val = raw_timeout
             elif isinstance(raw_timeout, str):
                 try:
-                    parsed_timeout = float(raw_timeout)
+                    val = float(raw_timeout)
                 except ValueError:
-                    parsed_timeout = None
-                if parsed_timeout is not None:
-                    stored["timeout"] = int(round(parsed_timeout * 1000))
+                    val = None
+            if val is not None:
+                try:
+                    scaled = val * 1000
+                    is_finite = math.isfinite(val) and math.isfinite(scaled)
+                except OverflowError:
+                    is_finite = False
+                if not is_finite:
+                    output.print_error(f"Invalid non-finite timeout for MCP server '{name}': {raw_timeout!r}")
+                    raise typer.Exit(1)
+                stored["timeout"] = int(round(scaled))
         if stored["type"] == "local":
             stored.setdefault("args", [])
             stored.setdefault("env", {})
-        if not dry_run:
-            loader.set(f"mcp.servers.{name}", stored)
+        to_store.append((name, stored))
         imported.append(name)
+
+    if not dry_run:
+        for name, stored in to_store:
+            loader.set(f"mcp.servers.{name}", stored)
 
     if output.is_json_mode:
         output.print_json({"source": str(path), "dry_run": dry_run, "project_level": project_level, "imported": imported, "skipped": skipped, "blocked": blocked})

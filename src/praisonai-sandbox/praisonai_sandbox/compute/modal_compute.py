@@ -219,7 +219,7 @@ class ModalCompute(SyncComputeProvider):
             # command can return. In-container ``timeout`` returns 124/137/143
             # (and terminates grandchildren too); Modal's own kill can return 137/143.
             code = proc.returncode
-            if limit and (code == -1 or is_timeout_exit(code, time.monotonic() - started, timeout)):
+            if limit and (code == -1 or is_timeout_exit(code, time.monotonic() - started, limit)):
                 return timed_out(stdout or "", stderr or "")
             return {
                 "stdout": stdout or "",

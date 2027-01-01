@@ -295,3 +295,116 @@ def test_flyio_api_timeout_error_reports_timed_out(monkeypatch):
         "stderr": "Timeout",
         "exit_code": -1,
     }
+
+
+def test_flyio_429_retry_backoff_excluded_from_timeout_elapsed(monkeypatch):
+    """429 retry backoff must not inflate attempt elapsed time into a false timeout."""
+    now = [100.0]
+
+    def fake_monotonic():
+        return now[0]
+
+    async def fake_sleep(seconds):
+        now[0] += seconds
+
+    class _FakeResp:
+        def __init__(self, status, payload=None):
+            self.status = status
+            self._payload = payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return self._payload
+
+        async def text(self):
+            return ""
+
+    attempts = [0]
+
+    class _FakeSession:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def request(self, method, url, json=None, headers=None):
+            attempts[0] += 1
+            if attempts[0] <= 2:
+                return _FakeResp(429)
+            # Final attempt takes only 0.1s and exits 143 on its own (limit is 2s)
+            now[0] += 0.1
+            return _FakeResp(200, {"exit_code": 143, "stdout": "done\n", "stderr": ""})
+
+    fake_aiohttp = SimpleNamespace(
+        ClientTimeout=lambda total=None: total,
+        ClientSession=_FakeSession,
+    )
+    monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
+    monkeypatch.setattr(
+        flyio_mod, "time", SimpleNamespace(time=time.time, monotonic=fake_monotonic),
+    )
+    monkeypatch.setattr(flyio_mod.asyncio, "sleep", fake_sleep)
+
+    compute = FlyioCompute(api_token="t", app_name="a")
+    compute._machines["box"] = {"machine_id": "m"}
+    result = asyncio.run(compute.execute("box", "exit 143", timeout=2))
+    assert attempts[0] == 3
+    assert result == {"stdout": "done\n", "stderr": "", "exit_code": 143}
+
+
+@pytest.mark.parametrize("elapsed, exit_code", [(0.75, 143), (1.0, -1)])
+def test_flyio_uses_rounded_limit_for_timeout_exit(monkeypatch, elapsed, exit_code):
+    clock = iter([100.0, 100.0 + elapsed])
+    monkeypatch.setattr(
+        flyio_mod, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(clock)),
+    )
+    compute = FlyioCompute(api_token="t", app_name="a")
+    compute._machines["box"] = {"machine_id": "m"}
+
+    async def api_request(method, path, json_data=None):
+        assert json_data["command"][-2] == "1"
+        return {"stdout": "partial\n", "stderr": "", "exit_code": 143}
+
+    monkeypatch.setattr(compute, "_api_request", api_request)
+    assert asyncio.run(compute.execute("box", "exit 143", timeout=0.5)) == {
+        "stdout": "partial\n",
+        "stderr": "Timeout" if exit_code == -1 else "",
+        "exit_code": exit_code,
+    }
+
+
+def test_modal_uses_rounded_limit_for_timeout_exit(monkeypatch):
+    """Fractional timeout=0.5 rounds to limit=1; exit 137 at 0.7s is not a timeout."""
+    from praisonai_sandbox.compute import modal_compute as modal_mod
+
+    clock = iter([100.0, 100.7])
+    monkeypatch.setattr(
+        modal_mod, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(clock)),
+    )
+    box = _ModalBox(137)
+    compute = ModalCompute()
+    compute._sandboxes["box"] = {"sandbox": box}
+    assert asyncio.run(compute.execute("box", "exit 137", timeout=0.5)) == {
+        "stdout": "partial\n",
+        "stderr": "",
+        "exit_code": 137,
+    }
+
+    clock2 = iter([200.0, 201.0])
+    monkeypatch.setattr(
+        modal_mod, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(clock2)),
+    )
+    assert asyncio.run(compute.execute("box", "sleep 5", timeout=0.5)) == {
+        "stdout": "partial\n",
+        "stderr": "Timeout",
+        "exit_code": -1,
+    }
