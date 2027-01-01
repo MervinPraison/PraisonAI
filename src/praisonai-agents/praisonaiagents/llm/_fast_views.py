@@ -32,13 +32,14 @@ _FIELDS = {
     "DeltaToolCall": ("index", "id", "function", "type"),
     "DeltaFunction": ("arguments", "name"),
 }
+_FIELDS_SET = {k: frozenset(v) for k, v in _FIELDS.items()}
 # Fields only newer SDKs declare: a missing one is read from the SDK object (None or AttributeError).
 _LATER = {
-    "ChatCompletion": ("metadata", "moderation"),
-    "CompletionTokensDetails": ("text_tokens",),
-    "PromptTokensDetails": ("cache_write_tokens", "image_tokens", "text_tokens"),
-    "ChatCompletionChunk": ("moderation", "obfuscation"),
-    "Delta": ("audio",),
+    "ChatCompletion": frozenset(("metadata", "moderation")),
+    "CompletionTokensDetails": frozenset(("text_tokens",)),
+    "PromptTokensDetails": frozenset(("cache_write_tokens", "image_tokens", "text_tokens")),
+    "ChatCompletionChunk": frozenset(("moderation", "obfuscation")),
+    "Delta": frozenset(("audio",)),
 }
 _CHILD = {
     ("ChatCompletion", "choices"): "Choice", ("ChatCompletion", "usage"): "Usage",
@@ -61,6 +62,11 @@ _CHILD = {
 _LISTS = frozenset((("ChatCompletion", "choices"), ("Message", "tool_calls"),
                     ("Response", "output"), ("OutputItem", "content"),
                     ("ChatCompletionChunk", "choices"), ("Delta", "tool_calls")))
+# Precomputed child table per kind: ((field_name, child_kind, is_list), ...).
+_CHILDREN_BY_KIND = {}
+for (_parent, _name), _child in _CHILD.items():
+    _CHILDREN_BY_KIND.setdefault(_parent, []).append((_name, _child, (_parent, _name) in _LISTS))
+_CHILDREN_BY_KIND = {k: tuple(v) for k, v in _CHILDREN_BY_KIND.items()}
 # Declared fields whose SDK type has no view here: a response with a value in one is
 # returned as the SDK object.
 _SDK_ONLY = {"ChatCompletion": ("moderation",), "Choice": ("logprobs",), "Message": ("annotations", "audio"),
@@ -68,22 +74,23 @@ _SDK_ONLY = {"ChatCompletion": ("moderation",), "Choice": ("logprobs",), "Messag
 # Response fields read from the JSON, whose value there is what the SDK object holds. Any other
 # field (tools, reasoning, annotations, created_at, output_text, ...) is read from the SDK object.
 _RESPONSE_FIELDS = {
-    "Response": ("id", "error", "incomplete_details", "model", "object", "output", "status", "usage"),
-    "ResponseError": ("code", "message"),
-    "IncompleteDetails": ("reason",),
-    "ResponseUsage": ("input_tokens", "output_tokens", "total_tokens",
-                      "input_tokens_details", "output_tokens_details"),
-    "InputTokensDetails": ("cached_tokens",),
-    "OutputTokensDetails": ("reasoning_tokens",),
-    "OutputItem": ("type", "id", "status", "role", "content", "call_id", "name", "arguments"),
-    "OutputPart": ("type", "text", "refusal"),
-    "ResponseStreamEvent": ("type", "sequence_number", "response", "item", "part",
-                            "item_id", "output_index", "content_index", "summary_index",
-                            "delta", "text", "arguments", "name", "refusal",
-                            "code", "message", "param", "status", "input"),
+    "Response": frozenset(("id", "error", "incomplete_details", "model", "object", "output", "status", "usage")),
+    "ResponseError": frozenset(("code", "message")),
+    "IncompleteDetails": frozenset(("reason",)),
+    "ResponseUsage": frozenset(("input_tokens", "output_tokens", "total_tokens",
+                                "input_tokens_details", "output_tokens_details")),
+    "InputTokensDetails": frozenset(("cached_tokens",)),
+    "OutputTokensDetails": frozenset(("reasoning_tokens",)),
+    "OutputItem": frozenset(("type", "id", "status", "role", "content", "call_id", "name", "arguments")),
+    "OutputPart": frozenset(("type", "text", "refusal")),
+    "ResponseStreamEvent": frozenset(("type", "sequence_number", "response", "item", "part",
+                                      "item_id", "output_index", "content_index", "summary_index",
+                                      "delta", "text", "arguments", "name", "refusal",
+                                      "code", "message", "param", "status", "input")),
 }
 # Which ResponseStreamEvent "type" tags carry each nested model field in every supported openai SDK
 # (1.68.2 .. 3.x); newer event types fall through to _sdk_object() so older SDKs stay consistent.
+# Kept as tuples (not sets) so unusual JSON with an unhashable "type" (e.g. a list) never raises TypeError.
 _EVENT_CHILD_TYPES = {
     "response": ("response.created", "response.in_progress", "response.completed",
                  "response.failed", "response.incomplete"),
@@ -91,32 +98,42 @@ _EVENT_CHILD_TYPES = {
     "part": ("response.content_part.added", "response.content_part.done"),
 }
 _BY_TYPE = frozenset(("OutputItem", "OutputPart", "ResponseStreamEvent"))  # unions: which fields exist depends on "type"
-_DELEGATED = ("to_dict", "to_json")
+_DELEGATED = frozenset(("to_dict", "to_json"))
 # Kinds whose declared fields are the same in every supported SDK, all the way down, so a
 # plain model_dump() can be built from the JSON without importing openai (the tool loop calls it).
 _NATIVE_DUMP = frozenset(("Choice", "Message", "ToolCall", "Function"))
 _JSON_SCALARS = (str, int, float, bool, type(None))
+_SCALAR_TYPES = frozenset(_JSON_SCALARS)
+_MISSING = object()
+_EMPTY_SET = frozenset()
 
 
 def _viewable(node, kind):
     """True when every model-typed value under ``node`` has a view (else use the SDK object)."""
     if not isinstance(node, dict):
         return False
-    if any(node.get(name) not in (None, []) for name in _SDK_ONLY.get(kind, ())):
-        return False
+    sdk_only = _SDK_ONLY.get(kind)
+    if sdk_only is not None:
+        for name in sdk_only:
+            if node.get(name) not in (None, []):
+                return False
     if kind == "ToolCall" and node.get("type") != "function":
         return False  # openai 2+ builds another class for other tool call types
-    for (parent, name), child in _CHILD.items():
-        if parent != kind:
-            continue
+    children = _CHILDREN_BY_KIND.get(kind)
+    if children is None:
+        return True
+    for name, child, is_list in children:
         if kind == "ResponseStreamEvent" and node.get("type") not in _EVENT_CHILD_TYPES[name]:
             continue
         value = node.get(name)
         if value is None:
             continue
-        if (parent, name) in _LISTS:
-            if not isinstance(value, list) or not all(_viewable(v, child) for v in value):
+        if is_list:
+            if not isinstance(value, list):
                 return False
+            for v in value:
+                if not _viewable(v, child):
+                    return False
         elif not _viewable(value, child):
             return False
     return True
@@ -226,8 +243,12 @@ class FastView:
     __hash__ = None  # unhashable, like the SDK's models
 
     def __init__(self, raw, kind="ChatCompletion", origin=None):
-        for name, value in (("_raw", raw), ("_kind", kind), ("_origin", origin), ("_kids", {}), ("_lists", None)):
-            object.__setattr__(self, name, value)
+        _set = object.__setattr__
+        _set(self, "_raw", raw)
+        _set(self, "_kind", kind)
+        _set(self, "_origin", origin)
+        _set(self, "_kids", {})
+        _set(self, "_lists", None)
 
     def _wrap(self, name, value):
         kind = _CHILD.get((self._kind, name))
@@ -271,14 +292,19 @@ class FastView:
         if name.startswith("model_") or name in _DELEGATED:
             return getattr(self._sdk_object(), name)
         kids = self._kids
-        if name in kids:
-            return kids[name]
-        if name in self._raw:
-            value = kids[name] = self._wrap(name, self._raw[name])
-            return value
-        if name in _FIELDS.get(self._kind, ()):
+        cached = kids.get(name, _MISSING)
+        if cached is not _MISSING:
+            return cached
+        val = self._raw.get(name, _MISSING)
+        if val is not _MISSING:
+            if type(val) not in _SCALAR_TYPES:
+                val = self._wrap(name, val)
+            kids[name] = val
+            return val
+        if name in _FIELDS_SET.get(self._kind, _EMPTY_SET):
+            kids[name] = None
             return None
-        if name in _LATER.get(self._kind, ()):
+        if name in _LATER.get(self._kind, _EMPTY_SET):
             return getattr(self._sdk_object(), name)
         raise AttributeError(f"{type(self).__name__!s} object has no attribute {name!r}")
 

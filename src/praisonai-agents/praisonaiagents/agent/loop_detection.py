@@ -88,21 +88,56 @@ class ToolCallRecord(TypedDict, total=False):
 # Hashing helpers
 # ---------------------------------------------------------------------------
 
-def _stable_json(value: Any) -> str:
-    """Deterministic JSON serialization (sorted keys, str fallback)."""
+def _safe_str(obj: Any) -> str:
+    try:
+        return str(obj)
+    except Exception:
+        return "<unserializable>"
+
+
+def _stable_json_fallback(value: Any) -> str:
+    """Recursive fallback for values ``json.dumps`` cannot sort/encode directly."""
     if value is None or isinstance(value, (bool, int, float, str)):
         return json.dumps(value)
     if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_stable_json(v) for v in value) + "]"
+        return "[" + ",".join(_stable_json_fallback(v) for v in value) + "]"
     if isinstance(value, dict):
-        keys = sorted(value.keys())
-        parts = [json.dumps(k) + ":" + _stable_json(value[k]) for k in keys]
+        try:
+            keys = sorted(value.keys())
+        except TypeError:
+            keys = sorted(value.keys(), key=lambda k: (type(k).__qualname__, _safe_str(k)))
+        parts = []
+        for k in keys:
+            try:
+                key_json = json.dumps(k)
+            except TypeError:
+                key_json = json.dumps(_safe_str(k))
+            parts.append(key_json + ":" + _stable_json_fallback(value[k]))
         return "{" + ",".join(parts) + "}"
-    # Fallback for non-serializable objects
+    return json.dumps(_safe_str(value))
+
+
+def _has_only_string_keys(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or not _has_only_string_keys(item):
+                return False
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if not _has_only_string_keys(item):
+                return False
+    return True
+
+
+def _stable_json(value: Any) -> str:
+    """Deterministic JSON serialization (sorted keys, str fallback)."""
+    # The JSON encoder coerces numeric keys to strings, losing their identity.
+    if not _has_only_string_keys(value):
+        return _stable_json_fallback(value)
     try:
-        return json.dumps(str(value))
-    except Exception:
-        return '"<unserializable>"'
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), default=_safe_str)
+    except TypeError:
+        return _stable_json_fallback(value)
 
 def _sha256_hex(text: str, prefix_len: int = 16) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:prefix_len]

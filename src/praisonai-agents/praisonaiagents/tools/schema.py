@@ -475,15 +475,22 @@ def _refused_by_openai(function: Any) -> Optional[str]:
     return None
 
 
+_BASE_TOOL_CLS = None
+
+
 def _offered_name(tool: Any) -> Optional[str]:
     """The name under which *tool*, of any supported kind, is offered to the model."""
-    from .base import BaseTool
+    global _BASE_TOOL_CLS
 
     if isinstance(tool, dict):
         function = tool.get("function")
         return (function if isinstance(function, dict) else tool).get("name")
+    base_tool = _BASE_TOOL_CLS
+    if base_tool is None:
+        from .base import BaseTool
+        base_tool = _BASE_TOOL_CLS = BaseTool
     name = getattr(tool, "name", None)
-    if isinstance(tool, BaseTool):
+    if isinstance(tool, base_tool):
         return name
     if isinstance(getattr(tool, "__original_name__", None), str):
         name = getattr(tool, "__name__", name)  # an MCP tool goes by the name with its server's prefix
