@@ -420,8 +420,10 @@ class WebhookBot:
         """Stop accepting new webhook connections and let in-flight turns finish."""
         self._draining = True
         if self._site is not None:
-            site, self._site = self._site, None
+            site = self._site
             await site.stop()
+            if self._site is site:
+                self._site = None
         return await drain_tasks(
             self._active_tasks, session_mgr=self._session_mgr, timeout=timeout
         )
@@ -441,9 +443,17 @@ class WebhookBot:
         ):
             return
         self._draining = True
-        site, self._site = self._site, None
-        runner, self._runner = self._runner, None
-        await stop_aiohttp_server(site, runner, tasks=self._active_tasks)
+        site = self._site
+        runner = self._runner
+        def clear_stopped_site() -> None:
+            if self._site is site:
+                self._site = None
+
+        await stop_aiohttp_server(
+            site, runner, tasks=self._active_tasks, on_site_stopped=clear_stopped_site,
+        )
+        if self._runner is runner:
+            self._runner = None
         self._is_running = False
         self._started_at = None
         logger.info("Webhook channel stopped")

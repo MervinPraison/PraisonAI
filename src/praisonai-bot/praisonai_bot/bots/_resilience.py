@@ -169,7 +169,7 @@ def server_retry_after(err: BaseException) -> Optional[float]:
     Returns:
         The mandated wait in seconds, or None when no hint is present.
     """
-    if err is None or getattr(err, "_no_retry", False):
+    if err is None or getattr(err, "_no_retry", False) or _is_partial_delivery(err):
         return None
 
     # 1) Telegram-style: parameters.retry_after (python-telegram-bot exposes
@@ -236,7 +236,7 @@ def is_recoverable_error(err: BaseException, platform: str = "") -> bool:
     Returns:
         True if the error is likely transient
     """
-    if getattr(err, "_no_retry", False):
+    if getattr(err, "_no_retry", False) or _is_partial_delivery(err):
         return False
 
     msg = str(err).lower()
@@ -464,6 +464,39 @@ def is_conflict_error(err: BaseException) -> bool:
     return False
 
 
+class PartialDeliveryError(RuntimeError):
+    """Raised when a multi-part send fails after at least one part was already sent."""
+
+    _partial_delivery = True
+
+
+def _is_partial_delivery(err: BaseException) -> bool:
+    """Whether ``err`` (or its cause chain) represents a partial multi-chunk delivery."""
+    seen: Set[int] = set()
+    cause: Optional[BaseException] = err
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, PartialDeliveryError) or getattr(cause, "_partial_delivery", False):
+            return True
+        cause = cause.__cause__
+    return False
+
+
+def mark_partial_delivery(err: BaseException) -> BaseException:
+    """Mark ``err`` as a partial delivery failure so callers never replay sent chunks.
+
+    Sets ``_partial_delivery = True`` in place when possible to preserve the
+    original exception type; falls back to wrapping in :class:`PartialDeliveryError`.
+    """
+    try:
+        setattr(err, "_partial_delivery", True)
+        return err
+    except (AttributeError, TypeError):
+        wrapped = PartialDeliveryError(str(err))
+        wrapped.__cause__ = err
+        return wrapped
+
+
 class DeliveryOutcome(Enum):
     """Three-way classification of an outbound send failure."""
 
@@ -542,6 +575,9 @@ def classify_send_outcome(err: BaseException, platform: str = "") -> DeliveryOut
     the request never left the client (DNS, connection refused, 429 throttling)
     remain safe to retry, and confirmed permanent errors fail immediately.
     """
+    if _is_partial_delivery(err):
+        return DeliveryOutcome.UNCERTAIN
+
     if is_credential_error(err, platform) or is_permanent_target_failure(err, platform):
         return DeliveryOutcome.FAILED
 

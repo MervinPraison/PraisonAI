@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import logging
 import time
-from typing import Any, Optional, Set
+from typing import Any, Callable, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -70,14 +70,11 @@ async def cancel_tasks(
         return
     for task in pending:
         task.cancel()
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(*pending, return_exceptions=True),
-            timeout=timeout,
-        )
-    except asyncio.TimeoutError:
-        pass
-    tasks.difference_update(t for t in pending if t.done())
+    done, _ = await asyncio.wait(pending, timeout=timeout)
+    for task in done:
+        if not task.cancelled():
+            task.exception()
+    tasks.difference_update(done)
 
 
 async def drain_tasks(
@@ -113,11 +110,14 @@ async def stop_aiohttp_server(
     *,
     tasks: Optional[Set[asyncio.Task[Any]]] = None,
     cleanup_timeout: float = WEBHOOK_SHUTDOWN_TIMEOUT + 1.0,
+    on_site_stopped: Optional[Callable[[], None]] = None,
 ) -> None:
     """Stop listening, cancel in-flight tasks, then run bounded runner cleanup."""
     try:
         if site is not None:
             await site.stop()
+            if on_site_stopped is not None:
+                on_site_stopped()
     finally:
         if tasks:
             await cancel_tasks(tasks)

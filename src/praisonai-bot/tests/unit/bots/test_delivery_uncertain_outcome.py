@@ -316,3 +316,65 @@ async def test_durable_never_sent_remains_retryable_in_drain(tmp_path):
     assert await delivery.drain_pending() == (1, 0)
     assert adapter.calls == 2
     assert outbox.status_for("retryable-429") == "sent"
+
+
+def test_partial_delivery_marker_classified_as_uncertain():
+    """PartialDeliveryError and _partial_delivery=True must classify as UNCERTAIN
+    even when the underlying error would otherwise be NEVER_SENT (e.g. 429) or FAILED."""
+    from praisonai_bot.bots._resilience import PartialDeliveryError
+
+    assert classify_send_outcome(PartialDeliveryError("chunk 2 failed"), "whatsapp") is DeliveryOutcome.UNCERTAIN
+
+    rate_limited = _HttpError(429, "Too Many Requests")
+    rate_limited._partial_delivery = True
+    assert classify_send_outcome(rate_limited, "discord") is DeliveryOutcome.UNCERTAIN
+
+    conn_refused = ConnectionRefusedError("connection refused")
+    conn_refused._partial_delivery = True
+    assert classify_send_outcome(conn_refused, "whatsapp") is DeliveryOutcome.UNCERTAIN
+
+
+@pytest.mark.asyncio
+async def test_durable_delivery_never_replays_after_partial_delivery_failure(tmp_path):
+    """When a multi-chunk send fails on a later chunk (even with 429), DurableDelivery
+    must treat it as UNCERTAIN so chunk 0 is never replayed."""
+    from praisonai_bot.bots._resilience import PartialDeliveryError
+
+    outbox = OutboundQueue(
+        tmp_path / "outbox.sqlite",
+        backoff=BackoffPolicy(initial_ms=0, jitter=0.0),
+    )
+
+    err = _HttpError(429, "Too Many Requests")
+    err._partial_delivery = True
+    adapter = _Adapter(err)
+    delivery = DurableDelivery(
+        outbox,
+        adapter,
+        platform="whatsapp",
+        backoff=BackoffPolicy(initial_ms=0, jitter=0.0),
+        max_attempts=3,
+    )
+
+    ok = await delivery.send("15550100", "abcdefg", idempotency_key="partial-1")
+
+    assert ok is False
+    assert adapter.calls == 1
+    assert outbox.status_for("partial-1") == "permanent_failure"
+    assert outbox.pending_count() == 0
+    assert await delivery.drain_pending() == (0, 0)
+    assert adapter.calls == 1
+
+    # Also verify PartialDeliveryError directly
+    adapter2 = _Adapter(PartialDeliveryError("second part failed"))
+    delivery2 = DurableDelivery(
+        outbox,
+        adapter2,
+        platform="whatsapp",
+        backoff=BackoffPolicy(initial_ms=0, jitter=0.0),
+        max_attempts=3,
+    )
+    assert await delivery2.send("15550100", "abcdefg", idempotency_key="partial-2") is False
+    assert adapter2.calls == 1
+    assert outbox.status_for("partial-2") == "permanent_failure"
+

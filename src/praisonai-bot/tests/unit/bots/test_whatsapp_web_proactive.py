@@ -93,3 +93,167 @@ def test_a_name_is_not_sent_to_as_a_number(name):
     adapter._client, adapter._is_connected = SimpleNamespace(send_message=AsyncMock()), True
     assert asyncio.run(adapter.send_message(name, "report")) is None
     adapter._client.send_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_web_later_chunk_failure_marks_partial_delivery(tmp_path):
+    """When chunk k > 0 fails in WhatsApp Web mode, the raised error is marked as partial delivery."""
+    from praisonai_bot.bots._resilience import DeliveryOutcome, classify_send_outcome
+
+    bot = _web_bot(side_effect=["id-1", ConnectionRefusedError("connection refused")])
+    bot.config.max_message_length = 4
+    bot._ensure_outbound_resilience()
+    bot._outbound_backoff.max_attempts = 1
+    bot._outbound_dlq = OutboundDLQ(path=tmp_path / "dlq.sqlite")
+
+    with pytest.raises(ConnectionRefusedError) as exc_info:
+        await bot.send_message("15550100", "abcdefg")
+
+    assert getattr(exc_info.value, "_partial_delivery", False) is True
+    assert classify_send_outcome(exc_info.value, "whatsapp") is DeliveryOutcome.UNCERTAIN
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_cloud_later_chunk_failure_marks_partial_delivery(tmp_path):
+    """When chunk k > 0 fails in WhatsApp Cloud mode, the raised error is marked as partial delivery."""
+    from praisonai_bot.bots._resilience import DeliveryOutcome, classify_send_outcome
+
+    bot = WhatsAppBot(token="tok", phone_number_id="pid", mode="cloud")
+    bot.config.max_message_length = 4
+    bot._rate_limiter = SimpleNamespace(acquire=AsyncMock())
+    bot._ensure_outbound_resilience()
+    bot._outbound_backoff.max_attempts = 1
+    bot._outbound_dlq = OutboundDLQ(path=tmp_path / "dlq.sqlite")
+
+    calls = 0
+
+    class _FakeResp:
+        def __init__(self, data):
+            self._data = data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return self._data
+
+    def fake_post(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeResp({"messages": [{"id": "m1"}]})
+        raise ConnectionRefusedError("connection refused")
+
+    bot._http_session = SimpleNamespace(post=fake_post)
+
+    with pytest.raises(ConnectionRefusedError) as exc_info:
+        await bot.send_message("15550100", "abcdefg")
+
+    assert getattr(exc_info.value, "_partial_delivery", False) is True
+    assert classify_send_outcome(exc_info.value, "whatsapp") is DeliveryOutcome.UNCERTAIN
+
+    # First chunk failing must NOT be marked partial delivery.
+    calls = 0
+
+    def fail_first(url, **kwargs):
+        raise ConnectionRefusedError("connection refused")
+
+    bot._http_session = SimpleNamespace(post=fail_first)
+    with pytest.raises(ConnectionRefusedError) as first_exc:
+        await bot.send_message("15550100", "abcdefg")
+    assert getattr(first_exc.value, "_partial_delivery", False) is False
+    assert classify_send_outcome(first_exc.value, "whatsapp") is DeliveryOutcome.NEVER_SENT
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_web_on_message_tracked_in_background_tasks_for_drain(monkeypatch, tmp_path):
+    """_on_web_message must track its task in _background_tasks so drain() waits
+    for the handler (including _web_send) before stop() disconnects _web_adapter."""
+    import praisonai_bot.bots._whatsapp_web_adapter as wa_mod
+
+    captured_on_message = {}
+    hook_entered = asyncio.Event()
+    release_hook = asyncio.Event()
+    sent_messages = []
+
+    class _FakeWebAdapter:
+        def __init__(self, **kwargs):
+            captured_on_message["cb"] = kwargs["on_message"]
+            self.is_connected = True
+            self.connected_at = 1.0
+
+        def has_saved_session(self):
+            return True
+
+        async def connect(self):
+            return None
+
+        async def disconnect(self):
+            self.is_connected = False
+
+        async def send_message(self, to, text):
+            sent_messages.append((to, text))
+            return "sent-1"
+
+    monkeypatch.setattr(wa_mod, "WhatsAppWebAdapter", _FakeWebAdapter)
+
+    bot = WhatsAppBot(mode="web", agent=object(), respond_to_all=True)
+    bot._session_mgr = SimpleNamespace(
+        chat=AsyncMock(return_value="agent reply"),
+        running_turns=lambda: 0,
+    )
+
+    async def slow_sending_hook(channel_id, text):
+        hook_entered.set()
+        await release_hook.wait()
+        return {"cancel": False, "content": text}
+
+    bot.afire_message_sending = slow_sending_hook
+
+    start_task = asyncio.create_task(bot._start_web_mode())
+    # Wait until adapter is created
+    for _ in range(50):
+        if "cb" in captured_on_message:
+            break
+        await asyncio.sleep(0.01)
+    assert "cb" in captured_on_message
+
+    event = SimpleNamespace(
+        Info=SimpleNamespace(
+            MessageSource=SimpleNamespace(
+                Sender="15550100@s.whatsapp.net",
+                Chat="15550100@s.whatsapp.net",
+                IsFromMe=True,
+                IsGroup=False,
+            ),
+            ID="msg-1",
+            Timestamp=100.0,
+        ),
+        Message=SimpleNamespace(conversation="hello"),
+    )
+
+    msg_task = asyncio.create_task(captured_on_message["cb"](event))
+    try:
+        await asyncio.wait_for(hook_entered.wait(), timeout=2.0)
+        # Task must be tracked in _background_tasks even when running_turns() == 0
+        assert msg_task in bot._background_tasks
+
+        drain_task = asyncio.create_task(bot.drain(2.0))
+        await asyncio.sleep(0.1)
+        assert not drain_task.done()
+
+        release_hook.set()
+        abandoned = await asyncio.wait_for(drain_task, timeout=2.0)
+        assert abandoned == 0
+        await asyncio.wait_for(msg_task, timeout=2.0)
+        assert msg_task not in bot._background_tasks
+        assert sent_messages == [("15550100@s.whatsapp.net", "agent reply")]
+    finally:
+        release_hook.set()
+        bot._is_running = False
+        start_task.cancel()
+        await asyncio.gather(msg_task, start_task, return_exceptions=True)
+
