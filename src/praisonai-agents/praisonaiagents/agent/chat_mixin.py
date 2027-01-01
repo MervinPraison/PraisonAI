@@ -4336,10 +4336,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         """Preserve model identity for accounting extensions and charge the agent once."""
         self._record_llm_usage(prompt_tokens, completion_tokens, cost_usd)
 
-    def _undo_turn_over_budget(self, chat_history_length):
-        """End a turn that ``max_budget`` stopped as any failed turn: no unanswered prompt stays behind."""
+    def _undo_turn_over_budget(self, *, rollback=True, stream_stored=False):
+        """End a turn stopped by ``max_budget``: mark ``"error"`` and roll back any unanswered prompt."""
         self._last_stop_reason = "error"
-        self._rollback_chat_history_to(chat_history_length)
+        if rollback:
+            self._rollback_unanswered_prompt(stream_stored=stream_stored)
 
     def _budget_cost(self):
         with self._cost_lock:
@@ -4401,7 +4402,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 agent_id=self.name
             )
         from ..llm.llm import (
-            LLM, _bind_deferred_tool_history, _retry_hook_sink, _stop_reason_sink, _usage_sink,
+            LLM, _bind_agent_display_llm, _bind_deferred_tool_history,
+            _retry_hook_sink, _stop_reason_sink, _usage_sink,
         )
         from ..utils.cost_utils import _lookup_model_pricing
 
@@ -4437,7 +4439,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                                                 self._policy_backoff if self._explicit_retries() else None))
             stops = _stop_reason_sink.set((llm, partial(setattr, self, "_last_stop_reason")))
             try:
-                with bind_middleware(llm, middleware), _bind_deferred_tool_history(llm, self._deferred_result_sink()):
+                with (
+                    bind_middleware(llm, middleware),
+                    _bind_deferred_tool_history(llm, self._deferred_result_sink()),
+                    _bind_agent_display_llm(llm),
+                ):
                     yield
             finally:
                 _stop_reason_sink.reset(stops)
@@ -4479,12 +4485,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             state["provider_usage"] = usage
 
     def _track_recovery_stream(self, stream_callback, state):
-        """Wrap ``stream_callback`` to remember whether answer text escaped.
+        """Wrap ``stream_callback`` to remember whether answer text or tool-call deltas escaped.
 
-        Recovery must never replay a turn after a partial answer reached a
-        consumer.  ``FIRST_TOKEN``/``DELTA_TEXT`` without the reasoning flag are
-        the only events that count; status events (RETRY, MODEL_FALLBACK,
-        REQUEST_START) do not.
+        Recovery must never replay a turn after a partial answer or tool-call
+        delta reached a consumer.  ``FIRST_TOKEN``/``DELTA_TEXT`` without the
+        reasoning flag and ``DELTA_TOOL_CALL`` are the events that count;
+        status events (RETRY, MODEL_FALLBACK, REQUEST_START) do not.
         """
         if state is None:
             return stream_callback
@@ -4498,9 +4504,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         def _record(event):
             try:
                 if (
-                    event.type in (StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT)
-                    and not getattr(event, "is_reasoning", False)
-                    and event.content
+                    (
+                        event.type in (StreamEventType.FIRST_TOKEN, StreamEventType.DELTA_TEXT)
+                        and not getattr(event, "is_reasoning", False)
+                        and event.content
+                    )
+                    or event.type == StreamEventType.DELTA_TOOL_CALL
                 ):
                     state["answer_streamed"] = True
             except Exception:  # observability must never break the stream
@@ -5420,6 +5429,57 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             return {}
         return {'reasoning_effort': native['reasoning_effort']}
 
+    def _run_deferred_session_io(self, work):
+        """Run deferred session-file I/O; offload off a running asyncio loop in FIFO order."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            work()
+            return
+        from collections import deque
+
+        lock = self.__dict__.setdefault("_deferred_io_lock", threading.Lock())
+        queue = self.__dict__.setdefault("_deferred_io_queue", deque())
+        with lock:
+            queue.append(work)
+            if self.__dict__.get("_deferred_io_active", False):
+                return
+            self.__dict__["_deferred_io_active"] = True
+
+        def _drain():
+            while True:
+                with lock:
+                    if not queue:
+                        self.__dict__["_deferred_io_active"] = False
+                        return
+                    item = queue.popleft()
+                try:
+                    item()
+                except Exception as exc:  # noqa: BLE001 — keep draining remaining deferred writes
+                    logger.warning("Failed to save a deferred tool result: %s", exc)
+
+        try:
+            future = loop.run_in_executor(None, _drain)
+        except RuntimeError as exc:
+            logger.debug("Event loop unavailable for deferred session I/O, running inline: %s", exc)
+            _drain()
+            return
+
+        pending = self.__dict__.setdefault("_deferred_io_futures", set())
+        pending.add(future)
+
+        def _on_done(fut):
+            pending.discard(fut)
+            if fut.cancelled():
+                with lock:
+                    self.__dict__["_deferred_io_active"] = False
+                return
+            exc = fut.exception()
+            if exc is not None:
+                logger.warning("Background deferred session I/O failed: %s", exc)
+
+        future.add_done_callback(_on_done)
+
     def _append_deferred_tool_message(self, message, note, call=None):
         """Put the result in the place of the ``note`` that answered its call, where a model API expects it.
 
@@ -5450,7 +5510,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             ):
                 self._persist_messages([call, message])
         elif not auto_saved:
-            self._store_messages([call, message])  # no later turn saves them
+            if self._session_store is not None and self._session_id is not None:
+                deferred_msgs = [dict(call), dict(message)]
+                self._run_deferred_session_io(lambda: self._store_messages(deferred_msgs))
+            else:
+                self._store_messages([call, message])  # no later turn saves them
 
     def _store_deferred_result(self, message, note):
         """Give a saved session or DB the result where it holds the note. A store without this keeps the note."""
@@ -5482,11 +5546,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 message.get("tool_call_id"),
             )
             return
-        for session_id in session_ids:
-            try:
-                replace(session_id, message, note)
-            except Exception as e:  # noqa: BLE001 — the history holds the result
-                logger.warning("Failed to save a deferred tool result: %s", e)
+        msg_copy = dict(message)
+
+        def _write():
+            for session_id in session_ids:
+                try:
+                    replace(session_id, msg_copy, note)
+                except Exception as e:  # noqa: BLE001 — the history holds the result
+                    logger.warning("Failed to save a deferred tool result: %s", e)
+
+        self._run_deferred_session_io(_write)
 
     def _execute_unified_chat_completion(
         self, 
@@ -6650,11 +6719,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     return self._none_after_failed_turn(e)
             except (ToolExecutionError, BudgetExceededError) as e:
                 stopped_turns = _take_tool_turns(e)
-                if isinstance(e, BudgetExceededError):
-                    self._last_stop_reason = "error"
                 if stopped_turns:
                     commit_reply(_STOPPED_TURN, tool_turns=stopped_turns)
-                self._rollback_unanswered_prompt(stream_stored=prompt_stored)
+                if isinstance(e, BudgetExceededError):
+                    self._undo_turn_over_budget(stream_stored=prompt_stored)
+                else:
+                    self._rollback_unanswered_prompt(stream_stored=prompt_stored)
                 raise
             except Exception as e:
                 self._last_stop_reason = "error"
@@ -6947,13 +7017,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 raise
             except (ToolExecutionError, BudgetExceededError) as e:
                 stopped_turns = _take_tool_turns(e)
-                if isinstance(e, BudgetExceededError):
-                    self._last_stop_reason = "error"
                 if stopped_turns:
                     commit_reply(_STOPPED_TURN, tool_turns=stopped_turns, deferred=_deferred)
                 # Parity with the custom-LLM and async paths: a budget stop must
                 # reach the caller, not turn into a ``None`` reply.
-                self._rollback_unanswered_prompt(stream_stored=prompt_stored)
+                if isinstance(e, BudgetExceededError):
+                    self._undo_turn_over_budget(stream_stored=prompt_stored)
+                else:
+                    self._rollback_unanswered_prompt(stream_stored=prompt_stored)
                 raise
             except Exception as e:
                 self._last_stop_reason = "error"
@@ -8021,11 +8092,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         except BudgetExceededError as exc:
             # Raised on every route, as chat() does.
             stopped_turns = _take_tool_turns(exc)
-            self._last_stop_reason = "error"
             if stopped_turns:
                 await commit_reply(_STOPPED_TURN, tool_turns=stopped_turns)
-            if chat_history_length is not None:
-                self._rollback_unanswered_prompt()
+            self._undo_turn_over_budget(rollback=chat_history_length is not None)
             raise
         except Exception as e:
             self._last_stop_reason = "error"

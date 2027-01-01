@@ -81,3 +81,33 @@ def test_callbacks_still_run(capsys):
         if before is not None:
             sync_display_callbacks["interaction"] = before
     assert seen == ["the answer"] and capsys.readouterr().out == ""
+
+
+def test_standalone_llm_with_cancel_token_shows_its_own_answer(capsys):
+    from praisonaiagents.agent.interrupt import InterruptController
+
+    assert (
+        ScriptedModel(["alone"]).get_response(
+            "hi", stream=False, cancel_token=InterruptController()
+        )
+        == "alone"
+    )
+    out = capsys.readouterr().out
+    assert "hi" in out and "alone" in out
+
+
+def test_helper_llm_sharing_console_with_agent_still_shows_its_own_answer(capsys):
+    main_model = ScriptedModel([ScriptedModel.tool_call("ask"), "the answer"])
+    helper = ScriptedModel(["from the helper"])
+    # Share the exact same console instance as the agent's LLM.
+    helper._console = main_model.console
+
+    def ask():
+        """Ask the helper."""
+        return helper.get_response("a side question", stream=False)
+
+    _agent(main_model, tools=[ask]).chat("the question")
+    out = capsys.readouterr().out
+    assert out.count("a side question") == 1
+    assert out.count("from the helper") == 2  # once in helper's own display, once in tool return
+    assert out.count("the answer") == 1

@@ -644,3 +644,103 @@ def test_litellm_chat_stream_emits_tracked_delta_events(monkeypatch):
         e.type == StreamEventType.FIRST_TOKEN and e.content == "hello"
         for e in events
     )
+
+
+def test_partial_tool_call_delta_blocks_recovery():
+    """Outer agent recovery must not replay after a DELTA_TOOL_CALL reached a listener."""
+    agent = _agent(_fast_config(max_retries=0))
+    calls = {"n": 0}
+    streamed = []
+
+    def fails_after_tool_delta(*args, **kwargs):
+        calls["n"] += 1
+        callback = kwargs.get("stream_callback")
+        callback(StreamEvent(
+            type=StreamEventType.DELTA_TOOL_CALL,
+            tool_call={"index": 0, "id": "call_1", "name": "lookup", "arguments": '{"q":'},
+        ))
+        raise _transient()
+
+    agent._execute_unified_chat_completion = fails_after_tool_delta
+
+    with pytest.raises(LLMError):
+        agent._chat_completion_with_retry(
+            [{"role": "user", "content": "hi"}], stream_callback=streamed.append
+        )
+
+    assert calls["n"] == 1
+    assert streamed[0].type == StreamEventType.DELTA_TOOL_CALL
+
+
+def test_litellm_async_stream_does_not_retry_after_tool_call_delta_reaches_real_listener(monkeypatch):
+    """Once DELTA_TOOL_CALL reached a real listener, async LiteLLM must not retry non-streaming."""
+    from praisonaiagents.llm.llm import LLM
+    from praisonaiagents.streaming.events import StreamEventEmitter
+
+    fake_litellm = types.SimpleNamespace(set_verbose=False)
+    monkeypatch.setitem(sys.modules, "litellm", fake_litellm)
+    monkeypatch.setattr("praisonaiagents.context.budgeter._bundled_model_cost", dict)
+    monkeypatch.setattr(LLM, "_litellm_module", fake_litellm)
+    monkeypatch.setattr(LLM, "_litellm_configured", True)
+    monkeypatch.setattr(LLM, "_logging_configured", True)
+
+    llm = LLM(model="gpt-4o-mini")
+    llm._supports_responses_api = lambda: False
+    llm._is_streaming_error_recoverable = lambda _err: True
+
+    def make_tool_delta_chunk():
+        tc = types.SimpleNamespace(
+            index=0,
+            id="call_1",
+            function=types.SimpleNamespace(name="lookup", arguments='{"q":'),
+        )
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(
+                delta=types.SimpleNamespace(content=None, tool_calls=[tc], reasoning_content=None),
+                finish_reason=None,
+            )],
+            usage=None,
+        )
+
+    async def broken_stream():
+        yield make_tool_delta_chunk()
+        raise RuntimeError("mid-stream disconnect")
+
+    fallback_reply = types.SimpleNamespace(
+        choices=[types.SimpleNamespace(
+            message=types.SimpleNamespace(content="fallback answer", tool_calls=None),
+            finish_reason="stop",
+        )],
+        usage=None,
+    )
+
+    calls = []
+
+    async def fake_acompletion(**params):
+        calls.append(params.get("stream"))
+        if params.get("stream"):
+            return broken_stream()
+        return fallback_reply
+
+    llm._acompletion_with_retry = fake_acompletion
+
+    # 1. Real listener attached: must NOT retry non-streaming after DELTA_TOOL_CALL was emitted.
+    seen = []
+    with pytest.raises(RuntimeError, match="mid-stream disconnect"):
+        asyncio.run(llm.get_response_async(
+            prompt="hi", stream=True, verbose=False,
+            stream_callback=seen.append, emit_events=True,
+        ))
+    assert calls == [True]
+    assert any(e.type == StreamEventType.DELTA_TOOL_CALL for e in seen)
+
+    # 2. Metrics-only emitter (has_callbacks=False): retry/fallback still works.
+    calls.clear()
+    metrics_only = StreamEventEmitter()
+    assert not metrics_only.has_callbacks
+    result = asyncio.run(llm.get_response_async(
+        prompt="hi", stream=True, verbose=False,
+        stream_callback=metrics_only.emit, emit_events=True,
+    ))
+    assert result == "fallback answer"
+    assert calls == [True, False]
