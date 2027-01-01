@@ -631,10 +631,13 @@ class TestIterStreamHotPathAndPersistence:
         assert out == "done"
         assert closed == ["round1", "round2"]
 
-    def test_existing_stream_emitter_finds_plain_attr_on_tool_execution_mixin_subclass(self):
+    def test_existing_stream_emitter_finds_plain_attr_on_tool_execution_mixin_subclass(self, monkeypatch, tmp_path):
+        from praisonaiagents import Agent
         from praisonaiagents.agent.chat_mixin import _existing_stream_emitter
         from praisonaiagents.agent.tool_execution import ToolExecutionMixin
 
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         fake = SimpleNamespace(emit=lambda e: None, has_callbacks=True)
 
         class _InstanceAttrSubclass(ToolExecutionMixin):
@@ -644,12 +647,9 @@ class TestIterStreamHotPathAndPersistence:
         class _ClassAttrSubclass(ToolExecutionMixin):
             stream_emitter = fake
 
-        class _PropertySubclass(ToolExecutionMixin):
-            created = False
-
+        class _CustomPropertyDouble:
             @property
             def stream_emitter(self):
-                type(self).created = True
                 return fake
 
         class _MangledSubclass(ToolExecutionMixin):
@@ -660,34 +660,115 @@ class TestIterStreamHotPathAndPersistence:
             def _get_existing_stream_emitter(self):
                 return fake
 
+        class _SlottedStreamEmitter:
+            __slots__ = ("stream_emitter",)
+
+        class _SlottedPrivateEmitter:
+            __slots__ = ("_stream_emitter",)
+
+        class _SlottedMixinMangled(ToolExecutionMixin):
+            __slots__ = ("__stream_emitter",)
+
+            def __init__(self, emitter=None):
+                if emitter is not None:
+                    self.__stream_emitter = emitter
+
+        class _SlottedMixinPrivate(ToolExecutionMixin):
+            __slots__ = ("_stream_emitter",)
+
+            def __init__(self, emitter=None):
+                if emitter is not None:
+                    self._stream_emitter = emitter
+
+        class _AgentSub(Agent):
+            pass
+
         assert _existing_stream_emitter(_InstanceAttrSubclass()) is fake
         assert _existing_stream_emitter(_ClassAttrSubclass()) is fake
-        assert _existing_stream_emitter(_MangledSubclass()) is fake
+        mangled_obj = _MangledSubclass()
+        assert mangled_obj._get_existing_stream_emitter() is fake
+        assert _existing_stream_emitter(mangled_obj) is fake
         assert _existing_stream_emitter(_CustomGetterSubclass()) is fake
-        prop_obj = _PropertySubclass()
-        assert _existing_stream_emitter(prop_obj) is None
-        assert _PropertySubclass.created is False
+        assert _existing_stream_emitter(_CustomPropertyDouble()) is fake
 
-    def test_existing_stream_emitter_is_o1_on_agent_without_mro_scan(self, monkeypatch, tmp_path):
+        # Slotted classes must return actual slot values (or None if unset), never raw member_descriptors.
+        unset_slotted = _SlottedStreamEmitter()
+        assert _existing_stream_emitter(unset_slotted) is None
+        set_slotted = _SlottedStreamEmitter()
+        set_slotted.stream_emitter = fake
+        assert _existing_stream_emitter(set_slotted) is fake
+
+        unset_priv = _SlottedPrivateEmitter()
+        assert _existing_stream_emitter(unset_priv) is None
+        set_priv = _SlottedPrivateEmitter()
+        set_priv._stream_emitter = fake
+        assert _existing_stream_emitter(set_priv) is fake
+
+        assert _SlottedMixinMangled()._get_existing_stream_emitter() is None
+        assert _SlottedMixinMangled(fake)._get_existing_stream_emitter() is fake
+        assert _existing_stream_emitter(_SlottedMixinMangled(fake)) is fake
+        assert _SlottedMixinPrivate()._get_existing_stream_emitter() is None
+        assert _SlottedMixinPrivate(fake)._get_existing_stream_emitter() is fake
+        assert _existing_stream_emitter(_SlottedMixinPrivate(fake)) is fake
+
+        # Agent subclass inheriting Agent.stream_emitter must not trigger lazy emitter allocation.
+        sub = _AgentSub(instructions="x", llm="gpt-4o-mini", output="silent")
+        assert _existing_stream_emitter(sub) is None
+        assert sub._Agent__stream_emitter is None
+        em = sub.stream_emitter
+        assert _existing_stream_emitter(sub) is em
+
+    def test_existing_stream_emitter_o1_and_monkeypatch_safe_on_agent(self, monkeypatch, tmp_path):
         from praisonaiagents import Agent
+        from praisonaiagents.agent import chat_mixin, tool_execution
         from praisonaiagents.agent.chat_mixin import _existing_stream_emitter
         from praisonaiagents.agent.tool_execution import ToolExecutionMixin
 
         monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent")
+        fake_a = SimpleNamespace(emit=lambda e: None, has_callbacks=True)
+        fake_b = SimpleNamespace(emit=lambda e: None, has_callbacks=True)
+        fake_c = SimpleNamespace(emit=lambda e: None, has_callbacks=True)
 
-        # Populate class cache first, then prove ToolExecutionMixin._get_existing_stream_emitter is bypassed.
+        # Standard Agent hot path is O(1) without scanning MRO / caching Agent in mangled-keys cache.
+        tool_execution._MANGLED_STREAM_EMITTER_KEYS_CACHE.pop(Agent, None)
+        assert agent._get_existing_stream_emitter() is None
         assert _existing_stream_emitter(agent) is None
-        monkeypatch.setattr(
-            ToolExecutionMixin,
-            "_get_existing_stream_emitter",
-            lambda _self: (_ for _ in ()).throw(AssertionError("should not run MRO scan on Agent")),
-        )
+        assert Agent not in tool_execution._MANGLED_STREAM_EMITTER_KEYS_CACHE
+        assert agent._Agent__stream_emitter is None
+
+        # Monkeypatching ToolExecutionMixin._get_existing_stream_emitter is respected live.
+        with monkeypatch.context() as mp:
+            mp.setattr(ToolExecutionMixin, "_get_existing_stream_emitter", lambda _self: fake_a)
+            assert _existing_stream_emitter(agent) is fake_a
+
+        # Monkeypatching Agent._get_existing_stream_emitter is respected live.
+        with monkeypatch.context() as mp:
+            mp.setattr(Agent, "_get_existing_stream_emitter", lambda _self: fake_b)
+            assert _existing_stream_emitter(agent) is fake_b
+
+        # Monkeypatching Agent.stream_emitter (plain attr or custom property) is respected live,
+        # even if patched before _AGENT_STREAM_EMITTER_PROP has been bound.
+        with monkeypatch.context() as mp:
+            mp.setattr(chat_mixin, "_AGENT_CLS", None)
+            mp.setattr(chat_mixin, "_AGENT_STREAM_EMITTER_PROP", None)
+            mp.setattr(Agent, "stream_emitter", fake_c)
+            assert _existing_stream_emitter(agent) is fake_c
+            assert chat_mixin._AGENT_STREAM_EMITTER_PROP is None
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Agent, "stream_emitter", fake_c)
+            assert _existing_stream_emitter(agent) is fake_c
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Agent, "stream_emitter", property(lambda _self: fake_a))
+            assert _existing_stream_emitter(agent) is fake_a
+
+        # Restored Agent still resolves initialized emitter and respects instance overrides.
         assert _existing_stream_emitter(agent) is None
         em = agent.stream_emitter
         assert _existing_stream_emitter(agent) is em
-        # Instance-level override still respected.
         agent._get_existing_stream_emitter = lambda: None
         assert _existing_stream_emitter(agent) is None
 

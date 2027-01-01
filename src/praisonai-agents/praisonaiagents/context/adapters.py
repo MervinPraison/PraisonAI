@@ -28,6 +28,9 @@ _DEFAULT_CONTEXT_BUDGETER = _budgeter_mod.ContextBudgeter
 _DEFAULT_RESOLVED_MODEL_LIMIT = _budgeter_mod.resolved_model_limit
 _DEFAULT_LITELLM_MODEL_INFO = _budgeter_mod._litellm_model_info
 _DEFAULT_BUNDLED_MODEL_COST = _budgeter_mod._bundled_model_cost
+_DEFAULT_RAW_OUTPUT_RESERVE = _budgeter_mod._raw_output_reserve
+_DEFAULT_FIT_RESERVE_TO_WINDOW = _budgeter_mod._fit_reserve_to_window
+_DEFAULT_EMBED_CONTEXT_LENGTH_FOR = None
 _SCALAR_LIMIT_TYPES = (int, float, str, type(None))
 _MODEL_BUDGET_CACHE: Dict[Tuple[Any, ...], Tuple[int, int]] = {}
 _MAX_MODEL_BUDGET_CACHE = 256
@@ -36,11 +39,12 @@ _MAX_MODEL_BUDGET_CACHE = 256
 def _get_model_budget(model: str) -> Tuple[int, int]:
     """Return ``(model_limit, usable_tokens)`` for ``model`` with bounded caching.
 
-    Bypasses the cache if ``model`` is not a string or any ``budgeter`` lookup
-    helper has been patched (e.g. in tests), and keys on the resolved
-    ``litellm.model_cost`` entry values and probed local context length so
-    in-place updates are always observed.
+    Bypasses the cache if ``model`` is not a string or any ``budgeter`` /
+    ``local.embed`` lookup helper has been patched (e.g. in tests), and keys
+    on the resolved ``litellm.model_cost`` entry values and probed local
+    context length so in-place updates are always observed.
     """
+    global _DEFAULT_EMBED_CONTEXT_LENGTH_FOR
     if (
         not isinstance(model, str)
         or _budgeter_mod.get_model_limit is not _DEFAULT_GET_MODEL_LIMIT
@@ -48,6 +52,8 @@ def _get_model_budget(model: str) -> Tuple[int, int]:
         or _budgeter_mod.resolved_model_limit is not _DEFAULT_RESOLVED_MODEL_LIMIT
         or _budgeter_mod._litellm_model_info is not _DEFAULT_LITELLM_MODEL_INFO
         or _budgeter_mod._bundled_model_cost is not _DEFAULT_BUNDLED_MODEL_COST
+        or _budgeter_mod._raw_output_reserve is not _DEFAULT_RAW_OUTPUT_RESERVE
+        or _budgeter_mod._fit_reserve_to_window is not _DEFAULT_FIT_RESERVE_TO_WINDOW
     ):
         model_limit = _budgeter_mod.get_model_limit(model)
         budgeter_model = (
@@ -91,11 +97,31 @@ def _get_model_budget(model: str) -> Tuple[int, int]:
 
     embed_mod = sys.modules.get("praisonaiagents.local.embed")
     probed = None
-    if embed_mod is not None and getattr(embed_mod, "_MODEL_FACTS", None):
-        try:
-            probed = embed_mod.context_length_for(model)
-        except Exception:  # noqa: BLE001 -- budgeting must never fail on a lookup
-            logger.debug("Local context-window lookup failed for %s", model, exc_info=True)
+    if embed_mod is not None:
+        embed_fn = getattr(embed_mod, "context_length_for", None)
+        default_embed_fn = _DEFAULT_EMBED_CONTEXT_LENGTH_FOR
+        if embed_fn is not default_embed_fn:
+            if (
+                default_embed_fn is None
+                and getattr(embed_fn, "__module__", None) == "praisonaiagents.local.embed"
+                and getattr(embed_fn, "__qualname__", None) == "context_length_for"
+            ):
+                _DEFAULT_EMBED_CONTEXT_LENGTH_FOR = embed_fn
+            else:
+                model_limit = _DEFAULT_GET_MODEL_LIMIT(model)
+                return model_limit, _DEFAULT_CONTEXT_BUDGETER(
+                    model=model, model_limit=model_limit
+                ).usable
+        if getattr(embed_mod, "_MODEL_FACTS", None):
+            try:
+                probed = embed_fn(model)
+            except Exception:  # noqa: BLE001 -- budgeting must never fail on a lookup
+                logger.debug("Local context-window lookup failed for %s", model, exc_info=True)
+            if not isinstance(probed, _SCALAR_LIMIT_TYPES):
+                model_limit = _DEFAULT_GET_MODEL_LIMIT(model)
+                return model_limit, _DEFAULT_CONTEXT_BUDGETER(
+                    model=model, model_limit=model_limit
+                ).usable
 
     cache_key = (model, litellm_sig, probed)
     cached = _MODEL_BUDGET_CACHE.get(cache_key)
@@ -103,8 +129,8 @@ def _get_model_budget(model: str) -> Tuple[int, int]:
         return cached
 
     model_limit = _DEFAULT_GET_MODEL_LIMIT(model)
-    output_reserve = _budgeter_mod._fit_reserve_to_window(
-        model_limit, _budgeter_mod._raw_output_reserve(model)
+    output_reserve = _DEFAULT_FIT_RESERVE_TO_WINDOW(
+        model_limit, _DEFAULT_RAW_OUTPUT_RESERVE(model)
     )
     result = (model_limit, model_limit - output_reserve)
     if len(_MODEL_BUDGET_CACHE) >= _MAX_MODEL_BUDGET_CACHE:

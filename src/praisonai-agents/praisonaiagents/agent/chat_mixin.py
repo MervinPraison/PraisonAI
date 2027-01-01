@@ -307,79 +307,73 @@ class _ContextVarCM:
         return False
 
 
-_STREAM_EMITTER_CLS_CACHE = {}
-_DEFAULT_EMITTER_GETTER = None  # lazily bound to ToolExecutionMixin._get_existing_stream_emitter
+_MISSING = object()
+_AGENT_CLS = None
+_AGENT_STREAM_EMITTER_PROP = None
 
 
-def _stream_emitter_class_info(cls):
-    global _DEFAULT_EMITTER_GETTER
-    if _DEFAULT_EMITTER_GETTER is None:
-        from .tool_execution import ToolExecutionMixin
-        _DEFAULT_EMITTER_GETTER = ToolExecutionMixin._get_existing_stream_emitter
-    cls_getter = getattr(cls, "_get_existing_stream_emitter", None)
-    has_custom_getter = cls_getter is not None and cls_getter is not _DEFAULT_EMITTER_GETTER
-    class_emitter = None
-    for c in cls.__mro__:
-        c_dict = c.__dict__
-        if "stream_emitter" in c_dict:
-            val = c_dict["stream_emitter"]
-            if not isinstance(val, property):
-                class_emitter = val
-            break
-    if cls.__name__ == "Agent" and cls.__module__ == "praisonaiagents.agent.agent":
-        single_mangled = "_Agent__stream_emitter"
-        mangled_keys = ()
-    else:
-        keys = tuple(
-            f"_{stripped}__stream_emitter" if stripped else "__stream_emitter"
-            for c in cls.__mro__
-            if c is not object and (c.__name__ == "Agent" or not c.__module__.startswith("praisonaiagents.agent."))
-            for stripped in (c.__name__.lstrip("_"),)
-        )
-        if len(keys) == 1:
-            single_mangled, mangled_keys = keys[0], ()
-        else:
-            single_mangled, mangled_keys = None, keys
-    info = (has_custom_getter, single_mangled, mangled_keys, class_emitter)
-    if len(_STREAM_EMITTER_CLS_CACHE) >= 256:
-        _STREAM_EMITTER_CLS_CACHE.clear()
-    _STREAM_EMITTER_CLS_CACHE[cls] = info
-    return info
+def _get_agent_stream_emitter_info():
+    """Return ``(Agent, Agent.stream_emitter)`` once ``agent.py`` is loaded."""
+    global _AGENT_CLS, _AGENT_STREAM_EMITTER_PROP
+    agent_cls = _AGENT_CLS
+    if agent_cls is None:
+        agent_mod = sys.modules.get("praisonaiagents.agent.agent")
+        if agent_mod is not None:
+            agent_cls = getattr(agent_mod, "Agent", None)
+            _AGENT_CLS = agent_cls
+    agent_prop = _AGENT_STREAM_EMITTER_PROP
+    if agent_prop is None and agent_cls is not None:
+        prop = agent_cls.__dict__.get("stream_emitter")
+        if (
+            isinstance(prop, property)
+            and getattr(prop.fget, "__module__", None) == "praisonaiagents.agent.agent"
+            and getattr(prop.fget, "__qualname__", None) == "Agent.stream_emitter"
+        ):
+            agent_prop = prop
+            _AGENT_STREAM_EMITTER_PROP = prop
+    return agent_cls, agent_prop
 
 
 def _existing_stream_emitter(agent):
     """Return an already-initialized stream emitter without triggering lazy creation."""
+    getter = getattr(agent, "_get_existing_stream_emitter", None)
+    if callable(getter):
+        emitter = getter()
+        if emitter is not None:
+            return emitter
+    else:
+        emitter = getattr(agent, "_stream_emitter", None)
+        if emitter is not None:
+            return emitter
     inst_dict = getattr(agent, "__dict__", None)
     if inst_dict is not None:
-        inst_getter = inst_dict.get("_get_existing_stream_emitter")
-        if inst_getter is not None:
-            return inst_getter()
-    cls = type(agent)
-    info = _STREAM_EMITTER_CLS_CACHE.get(cls)
-    if info is None:
-        info = _stream_emitter_class_info(cls)
-    has_custom_getter, single_mangled, mangled_keys, class_emitter = info
-    if has_custom_getter:
-        emitter = agent._get_existing_stream_emitter()
-        if emitter is not None:
-            return emitter
-    if inst_dict is not None:
-        emitter = inst_dict.get("_stream_emitter")
-        if emitter is not None:
-            return emitter
-        if single_mangled is not None:
-            emitter = inst_dict.get(single_mangled)
-            if emitter is not None:
-                return emitter
-        elif mangled_keys:
-            for key in mangled_keys:
-                emitter = inst_dict.get(key)
-                if emitter is not None:
-                    return emitter
         emitter = inst_dict.get("stream_emitter")
         if emitter is not None:
             return emitter
-    return class_emitter
+
+    cls = type(agent)
+    agent_cls = _AGENT_CLS
+    agent_prop = _AGENT_STREAM_EMITTER_PROP
+    if agent_prop is None:
+        agent_cls, agent_prop = _get_agent_stream_emitter_info()
+    if (
+        cls is agent_cls
+        and agent_prop is not None
+        and cls.__dict__.get("stream_emitter") is agent_prop
+    ):
+        return None
+
+    desc = _MISSING
+    for c in cls.__mro__:
+        c_dict = c.__dict__
+        if "stream_emitter" in c_dict:
+            desc = c_dict["stream_emitter"]
+            break
+    if desc is _MISSING or (agent_prop is not None and desc is agent_prop):
+        return None
+    if hasattr(type(desc), "__get__"):
+        return getattr(agent, "stream_emitter", None)
+    return desc
 
 
 def _emitter_is_active(emitter) -> bool:

@@ -187,6 +187,49 @@ class TestContextPolicyAndBudgetHotPath:
         r_err = policy.compute_context_budget(messages=msgs, model="gpt-4o-mini")
         assert r_err.available_tokens > 0
 
+    def test_compute_context_budget_embed_patch_never_reads_stale_or_poisons_cache(self, monkeypatch):
+        import sys
+        from praisonaiagents.context import adapters, budgeter
+        from praisonaiagents.context.policy import get_default_policy
+        from praisonaiagents.local import embed
+
+        adapters._MODEL_BUDGET_CACHE.clear()
+        monkeypatch.delitem(sys.modules, "litellm", raising=False)
+        monkeypatch.setattr(embed, "_MODEL_FACTS", {})
+        policy = get_default_policy()
+        msgs = [{"role": "user", "content": "hi"}]
+
+        # 1. Cold cache + patched context_length_for (even before _DEFAULT_EMBED_CONTEXT_LENGTH_FOR is bound)
+        #    must return patched limit AND must NOT poison _MODEL_BUDGET_CACHE for subsequent unpatched calls.
+        with monkeypatch.context() as mp:
+            mp.setattr(adapters, "_DEFAULT_EMBED_CONTEXT_LENGTH_FOR", None)
+            mp.setattr(embed, "context_length_for", lambda _m: 40960)
+            r_patched = policy.compute_context_budget(messages=msgs, model="poison-check-model")
+            assert r_patched.details["model_limit"] == 40960
+            assert adapters._DEFAULT_EMBED_CONTEXT_LENGTH_FOR is None
+            assert not any(k[0] == "poison-check-model" for k in adapters._MODEL_BUDGET_CACHE)
+
+        # After unpatching, uncached default must be observed cleanly.
+        r_unpatched = policy.compute_context_budget(messages=msgs, model="poison-check-model")
+        assert r_unpatched.details["model_limit"] == budgeter.MODEL_LIMITS["default"]
+
+        # 2. Warm cache + patched context_length_for with empty _MODEL_FACTS must bypass stale cache.
+        with monkeypatch.context() as mp:
+            mp.setattr(embed, "context_length_for", lambda _m: 24576)
+            r_after_warm = policy.compute_context_budget(messages=msgs, model="poison-check-model")
+            assert r_after_warm.details["model_limit"] == 24576
+
+        # 3. Patching _raw_output_reserve or _fit_reserve_to_window bypasses warmed cache too.
+        with monkeypatch.context() as mp:
+            mp.setattr(budgeter, "_raw_output_reserve", lambda _m: 1000)
+            r_raw = policy.compute_context_budget(messages=msgs, model="poison-check-model")
+            assert r_raw.available_tokens == budgeter.MODEL_LIMITS["default"] - 1000
+
+        with monkeypatch.context() as mp:
+            mp.setattr(budgeter, "_fit_reserve_to_window", lambda _lim, _res: 2500)
+            r_fit = policy.compute_context_budget(messages=msgs, model="poison-check-model")
+            assert r_fit.available_tokens == budgeter.MODEL_LIMITS["default"] - 2500
+
 
 # ── 2. estimate_tool_schema_tokens fast path (context/tokens.py) ────────────
 
