@@ -105,6 +105,25 @@ def _body_required(schema: Any) -> List[str]:
     return out
 
 
+def _json_media(content: Any) -> Dict[str, Any]:
+    """The ``application/json`` entry of a request body's ``content`` map.
+
+    Media type keys may carry parameters (``application/json; charset=utf-8``)
+    and are case-insensitive, so an exact-key lookup missed such a body and
+    the operation lost every body argument.
+    """
+    if not isinstance(content, dict):
+        return {}
+    exact = content.get("application/json")
+    if isinstance(exact, dict):
+        return exact
+    for media_type, media in content.items():
+        if (isinstance(media, dict)
+                and str(media_type).split(";")[0].strip().lower() == "application/json"):
+            return media
+    return {}
+
+
 def _resolve_ref(schema: Any, root: Dict[str, Any], _seen: Optional[set] = None) -> Any:
     """Expand local ``$ref`` pointers against the document.
 
@@ -475,8 +494,9 @@ class OpenAPIToolset:
         ``(body_schema, body_param_name)`` where ``body_param_name`` is set
         only for the Swagger 2 form.
         """
-        body = operation.get("requestBody") or {}
-        content = (body.get("content") or {}).get("application/json") or {}
+        # A shared body lives under components/requestBodies behind a $ref.
+        body = _resolve_ref(operation.get("requestBody") or {}, self.spec)
+        content = _json_media(body.get("content"))
         if content:
             schema = _resolve_ref(content.get("schema") or {}, self.spec)
             return (schema if isinstance(schema, dict) else None), None
