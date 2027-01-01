@@ -101,3 +101,182 @@ def test_git_root_instructions_and_rules_folder_can_share_a_name(tmp_path, monke
     monkeypatch.chdir(tmp_path / "nested")
     rules = RulesManager(workspace_path=str(tmp_path / "nested"))._rules
     assert {"from the file", "from the folder"} <= {rule.content.strip() for rule in rules.values()}
+
+
+def test_direct_agent_chat_between_team_tasks_survives_next_fresh_run(monkeypatch):
+    from praisonaiagents import AgentTeam
+
+    agent = Agent(name="worker", instructions="x", output="silent")
+
+    def fake_chat(prompt, **kwargs):
+        label = kwargs.get("task_name") or prompt
+        agent._append_to_chat_history({"role": "user", "content": label})
+        return f"done:{label}"
+
+    monkeypatch.setattr(agent, "chat", fake_chat)
+
+    ran_side_chat = False
+
+    def on_task_complete(task, output):
+        nonlocal ran_side_chat
+        if task.name == "t1" and not ran_side_chat:
+            ran_side_chat = True
+            agent.chat("direct-between-tasks")
+
+    t1 = Task(name="t1", description="first", expected_output="out", agent=agent)
+    t2 = Task(name="t2", description="second", expected_output="out", agent=agent)
+    team = AgentTeam(
+        agents=[agent],
+        tasks=[t1, t2],
+        output="silent",
+    )
+    team.on_task_complete = on_task_complete
+
+    team.start()
+    assert _texts(agent) == ["t1", "direct-between-tasks", "t2"]
+
+    # Second fresh run must drop t1 and t2 from run 1, while keeping the
+    # interleaved direct agent.chat() turn intact.
+    team.start()
+    assert _texts(agent) == ["direct-between-tasks", "t1", "t2"]
+
+
+def test_direct_agent_achat_between_async_team_tasks_survives_next_fresh_run(monkeypatch):
+    import asyncio
+    from praisonaiagents import AgentTeam
+
+    agent = Agent(name="worker", instructions="x", output="silent")
+
+    async def fake_achat(prompt, **kwargs):
+        label = kwargs.get("task_name") or prompt
+        agent._append_to_chat_history({"role": "user", "content": label})
+        return f"done:{label}"
+
+    monkeypatch.setattr(agent, "achat", fake_achat)
+
+    ran_side_chat = False
+
+    async def on_task_complete(task, output):
+        nonlocal ran_side_chat
+        if task.name == "t1" and not ran_side_chat:
+            ran_side_chat = True
+            await agent.achat("direct-async-between")
+
+    t1 = Task(name="t1", description="first", expected_output="out", agent=agent, async_execution=True)
+    t2 = Task(name="t2", description="second", expected_output="out", agent=agent, context=[t1], async_execution=True)
+    team = AgentTeam(
+        agents=[agent],
+        tasks=[t1, t2],
+        output="silent",
+    )
+    team.on_task_complete = on_task_complete
+
+    asyncio.run(team.astart())
+    assert _texts(agent) == ["t1", "direct-async-between", "t2"]
+
+    asyncio.run(team.astart())
+    assert _texts(agent) == ["direct-async-between", "t1", "t2"]
+
+
+def test_parallel_async_batch_fork_turns_are_cleaned_while_direct_chat_survives(monkeypatch):
+    import asyncio
+    from praisonaiagents import AgentTeam
+
+    agent = Agent(name="worker", instructions="x", output="silent")
+    _say(agent, "before")
+
+    async def fake_achat(self, prompt, **kwargs):
+        label = kwargs.get("task_name") or prompt
+        self._append_to_chat_history({"role": "user", "content": label})
+        return f"done:{label}"
+
+    monkeypatch.setattr(Agent, "achat", fake_achat)
+
+    t1 = Task(name="p1", description="first parallel", expected_output="out", agent=agent, async_execution=True)
+    t2 = Task(name="p2", description="second parallel", expected_output="out", agent=agent, async_execution=True)
+    team = AgentTeam(agents=[agent], tasks=[t1, t2], output="silent")
+
+    asyncio.run(team.astart())
+    assert _texts(agent) == ["before", "p1", "p2"]
+
+    # Direct chat after run 1 must survive run 2, while p1 & p2 are removed.
+    asyncio.run(agent.achat("direct-after"))
+    asyncio.run(team.astart())
+    assert _texts(agent) == ["before", "direct-after", "p1", "p2"]
+
+
+def test_direct_chat_history_append_between_team_tasks_survives_next_fresh_run(monkeypatch):
+    """Fallback diff path works even when chat() appends directly to chat_history."""
+    from praisonaiagents import AgentTeam
+
+    agent = Agent(name="worker", instructions="x", output="silent")
+
+    def fake_chat(prompt, **kwargs):
+        label = kwargs.get("task_name") or prompt
+        agent.chat_history.append({"role": "user", "content": label})
+        return f"done:{label}"
+
+    monkeypatch.setattr(agent, "chat", fake_chat)
+
+    ran_side_chat = False
+
+    def on_task_complete(task, output):
+        nonlocal ran_side_chat
+        if task.name == "t1" and not ran_side_chat:
+            ran_side_chat = True
+            agent.chat("direct-append-between")
+
+    t1 = Task(name="t1", description="first", expected_output="out", agent=agent)
+    t2 = Task(name="t2", description="second", expected_output="out", agent=agent)
+    team = AgentTeam(agents=[agent], tasks=[t1, t2], output="silent")
+    team.on_task_complete = on_task_complete
+
+    team.start()
+    assert _texts(agent) == ["t1", "direct-append-between", "t2"]
+
+    team.start()
+    assert _texts(agent) == ["direct-append-between", "t1", "t2"]
+
+
+def test_real_scripted_direct_chat_between_team_tasks_survives_next_fresh_run(monkeypatch):
+    """End-to-end with real Agent.chat() (ScriptedModel): user+assistant turns of team tasks
+    are dropped on next fresh run while an interleaved direct agent.chat() survives."""
+    from praisonaiagents import AgentTeam
+    from praisonaiagents.model_harness import ScriptedModel
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    model = ScriptedModel([
+        "reply-t1-run1",
+        "reply-direct-side-chat",
+        "reply-t2-run1",
+        "reply-t1-run2",
+        "reply-t2-run2",
+    ])
+    agent = Agent(name="worker", instructions="x", llm=model, output="silent")
+
+    ran_side_chat = False
+
+    def on_task_complete(task, output):
+        nonlocal ran_side_chat
+        if task.name == "t1" and not ran_side_chat:
+            ran_side_chat = True
+            agent.chat("SIDE_QUESTION_KEEP_ME")
+
+    t1 = Task(name="t1", description="FIRST_TASK_PROMPT", expected_output="out", agent=agent)
+    t2 = Task(name="t2", description="SECOND_TASK_PROMPT", expected_output="out", agent=agent)
+    team = AgentTeam(agents=[agent], tasks=[t1, t2], output="silent")
+    team.on_task_complete = on_task_complete
+
+    team.start("RUN_ONE_SECRET")
+    team.start("RUN_TWO_INPUT")
+
+    # Request index 3 is t1 of run 2: it must see the direct chat from between
+    # run 1's tasks, and must NOT see RUN_ONE_SECRET or reply-t1-run1 / reply-t2-run1.
+    run2_t1_messages = " | ".join(
+        m["content"] for m in model.requests[3].messages if m["role"] != "system"
+    )
+    assert "SIDE_QUESTION_KEEP_ME" in run2_t1_messages
+    assert "reply-direct-side-chat" in run2_t1_messages
+    assert "RUN_ONE_SECRET" not in run2_t1_messages
+    assert "reply-t1-run1" not in run2_t1_messages
+    assert "reply-t2-run1" not in run2_t1_messages

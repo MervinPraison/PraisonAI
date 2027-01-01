@@ -159,3 +159,24 @@ def test_settings_with_their_own_route_keep_fallback_and_switch_names(key, value
     assert agent.fallback_models == ["claude-haiku-4-5"]
     agent.switch_model("claude-sonnet-4-5")
     assert agent.llm == "claude-sonnet-4-5"
+
+
+def test_qualify_model_for_route_helper():
+    from praisonaiagents.llm.model_providers import qualify_model_for_route
+
+    assert qualify_model_for_route("claude-sonnet-4-5") == "anthropic/claude-sonnet-4-5"
+    assert qualify_model_for_route("gemini-3.8-flash") == "gemini/gemini-3.8-flash"
+    assert qualify_model_for_route("claude-sonnet-4-5", base_url="http://127.0.0.1:9/v1") == "claude-sonnet-4-5"
+    assert qualify_model_for_route("claude-sonnet-4-5", auth="anthropic-oauth") == "claude-sonnet-4-5"
+    assert qualify_model_for_route("claude-sonnet-4-5", settings={"provider": "openai"}) == "claude-sonnet-4-5"
+    assert qualify_model_for_route("claude-sonnet-4-5", settings={"temperature": 0.2}) == "anthropic/claude-sonnet-4-5"
+    assert qualify_model_for_route("gemma-2-9b") == "gemma-2-9b"
+    assert qualify_model_for_route(None) is None
+
+
+def test_own_provider_model_name_delegates_to_resolve_provider(monkeypatch):
+    from praisonaiagents.llm import model_providers
+
+    assert not hasattr(model_providers, "_OWN_PROVIDER_PREFIXES")
+    monkeypatch.setattr(model_providers, "resolve_provider", lambda m: "custom_gateway")
+    assert model_providers.own_provider_model_name("claude-sonnet-4-5") == "claude-sonnet-4-5"

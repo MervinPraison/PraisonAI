@@ -43,7 +43,15 @@ def store_reranks(knowledge: Any) -> bool:
         return False
     if getattr(knowledge, "reranks", None) is False:
         return False
-    return getattr(getattr(knowledge, "memory", None), "reranks", True) is not False
+    memory = getattr(knowledge, "memory", None)
+    if getattr(memory, "reranks", True) is False:
+        return False
+    if not hasattr(knowledge, "reranks") and not hasattr(memory, "reranks"):
+        logger.debug(
+            "Trusting store %s to apply configured reranker (no 'reranks' attribute)",
+            type(knowledge).__name__,
+        )
+    return True
 
 
 def _accepted(function, options):

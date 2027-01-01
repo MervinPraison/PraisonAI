@@ -1,6 +1,7 @@
 """rerank_model must not switch reranking off for a store that ignores it."""
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -123,3 +124,32 @@ def test_direct_store_with_reranks_false_is_respected():
     assert store_reranks(DirectStoreImplicitRerank()) is True
     pack = RAG(DirectStoreNoRerank(), config=RAGConfig(top_k=1)).retrieve("refund")
     assert pack.metadata["reranked"] is False
+
+
+def test_store_reranks_logs_debug_when_trusting_store_without_reranks_attr(caplog):
+    class ImplicitStore:
+        config = {"reranker": RERANKER}
+
+    class ExplicitStore:
+        config = {"reranker": RERANKER}
+        reranks = True
+
+    class MemoryExplicitStore:
+        config = {"reranker": RERANKER}
+        memory = SimpleNamespace(reranks=True)
+
+    with caplog.at_level(logging.DEBUG, logger="praisonaiagents.rag.pipeline"):
+        assert store_reranks(ImplicitStore()) is True
+
+    assert any(
+        r.levelno == logging.DEBUG
+        and "Trusting store ImplicitStore to apply configured reranker (no 'reranks' attribute)" in r.getMessage()
+        for r in caplog.records
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="praisonaiagents.rag.pipeline"):
+        assert store_reranks(ExplicitStore()) is True
+        assert store_reranks(MemoryExplicitStore()) is True
+
+    assert not any("no 'reranks' attribute" in r.getMessage() for r in caplog.records)
