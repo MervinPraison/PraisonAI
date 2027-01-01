@@ -4153,14 +4153,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         if getattr(self, "_message_steering", None) is not None:
             kwargs["steering_drain"] = self._drain_steering_messages
 
-        manager = self._get_model_middleware_manager()
-        if manager is not None:
-            def unused(response):
-                self._openai_client._track_token_usage(response, model, *usage_agent)
-                reply_counter(response)
-            model_middleware = self._model_middleware(model=model, unused=unused, _manager=manager)
-            if model_middleware is not None:
-                kwargs["_model_middleware"] = model_middleware
+        def unused(response):
+            self._openai_client._track_token_usage(response, model, *usage_agent)
+            reply_counter(response)
+
+        # Planning can bind a middleware factory on a research agent without its own manager.
+        model_middleware = self._model_middleware(model=model, unused=unused)
+        if model_middleware is not None:
+            kwargs["_model_middleware"] = model_middleware
         # The native loop accounts for each OpenAI request, including fallbacks.
         rate_limiter = getattr(self, "_rate_limiter", None)
         if rate_limiter is not None:
@@ -10243,9 +10243,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         funcs = [getattr(hook, 'func', None) for hook in registry.get_hooks(_he.BEFORE_LLM)]
         return [func.every_request for func in funcs if hasattr(func, 'every_request')]
 
-    def _model_middleware(self, *, _manager=None, **options):
+    def _model_middleware(self, **options):
         """This turn's model hooks for the request loops, or ``None`` without any."""
-        manager = _manager if _manager is not None else self._get_model_middleware_manager()
+        manager = self._get_model_middleware_manager()
         if manager is None:
             return None
         from ..llm._model_middleware import ModelMiddleware
