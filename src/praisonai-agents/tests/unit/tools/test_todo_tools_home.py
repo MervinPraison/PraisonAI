@@ -29,3 +29,17 @@ def test_default_todo_file_follows_praisonai_home(isolated_home, tmp_path):
     assert tools._get_todo_file() == str(isolated_home / "todos.json")
     assert (isolated_home / "todos.json").is_file()
     assert not (tmp_path / "user" / ".praisonai" / "todos.json").exists()
+
+
+def test_relative_praisonai_home_resolves_against_cwd(
+    isolated_home, tmp_path, monkeypatch
+):
+    from praisonaiagents.tools.todo_tools import TodoTools
+
+    monkeypatch.setenv("PRAISONAI_HOME", ".")
+    tools = TodoTools()
+    result = json.loads(tools.todo_add("write report"))
+
+    assert result["success"] is True
+    assert tools._get_todo_file() == str(tmp_path / "todos.json")
+    assert (tmp_path / "todos.json").is_file()

@@ -35,7 +35,7 @@ class TodoTools:
             self._todo_file = str(self._workspace.root / "todos.json")
         else:
             from ..paths import get_data_dir
-            self._todo_file = str(get_data_dir() / "todos.json")
+            self._todo_file = os.path.abspath(get_data_dir() / "todos.json")
         
         # Ensure directory exists
         os.makedirs(os.path.dirname(self._todo_file), exist_ok=True)
