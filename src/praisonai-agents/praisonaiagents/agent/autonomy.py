@@ -450,6 +450,7 @@ class DoomLoopTracker:
             max_identical_actions=threshold,
             max_consecutive_failures=threshold,
             max_similar_actions=threshold + 2,
+            max_total_time=float("inf"),
         ))
         self._delegate.start_session()
         self._recovery_attempts: int = 0
@@ -520,7 +521,7 @@ class DoomLoopTracker:
         Args:
             text: The model's response text
         """
-        self._delegate.record_response(text)
+        self._delegate.record_response(text, new_response=True)
     
     def reset(self) -> None:
         """Reset the tracker completely."""

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from ..llm.model_providers import DEFAULT_MODEL, is_direct_openai_model
+from ..llm.model_providers import DEFAULT_MODEL, is_direct_openai_model, resolve_provider
 
 logger = get_logger(__name__)
 
@@ -52,6 +52,21 @@ def _import_litellm(
         raise ImportError(message)
 
 
+def _use_direct_openai_eval(model: Optional[str], base_url: Optional[str]) -> bool:
+    """True when eval/judge calls should go directly through ``OpenAIClient``."""
+    if is_direct_openai_model(model):
+        return True
+    if not base_url or not isinstance(model, str) or not model:
+        return False
+    if "/" in model:
+        return model.startswith("openai/")
+    provider = resolve_provider(model)
+    # A native provider can also use an explicitly configured endpoint.
+    return provider != "anthropic" and not (
+        provider == "google" and model.lower().startswith("gemini")
+    )
+
+
 def _complete_eval(
     params: Dict[str, Any],
     *,
@@ -59,8 +74,8 @@ def _complete_eval(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Any:
-    """Run a sync scoring completion via OpenAIClient for bare OpenAI models, else LiteLLM."""
-    if is_direct_openai_model(params.get("model")):
+    """Run a sync scoring completion via OpenAIClient for bare/compatible OpenAI models, else LiteLLM."""
+    if _use_direct_openai_eval(params.get("model"), base_url):
         from ..llm.openai_client import OpenAIClient, get_openai_client
 
         private = bool(api_key or base_url)
@@ -68,6 +83,8 @@ def _complete_eval(
         call_params = dict(params)
         messages = call_params.pop("messages")
         model_name = call_params.pop("model")
+        if isinstance(model_name, str) and model_name.startswith("openai/"):
+            model_name = model_name[len("openai/"):]
         temperature = call_params.pop("temperature", None)
         try:
             return client.create_completion(
@@ -81,7 +98,12 @@ def _complete_eval(
             if private:
                 client.close()
     litellm = get_litellm() if get_litellm is not None else _import_litellm()
-    return litellm.completion(**_normalize_litellm_params(dict(params)))
+    litellm_params = _normalize_litellm_params(dict(params))
+    if api_key is not None:
+        litellm_params.setdefault("api_key", api_key)
+    if base_url is not None:
+        litellm_params.setdefault("api_base", base_url)
+    return litellm.completion(**litellm_params)
 
 
 async def _acomplete_eval(
@@ -91,8 +113,8 @@ async def _acomplete_eval(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
 ) -> Any:
-    """Run an async scoring completion via OpenAIClient for bare OpenAI models, else LiteLLM."""
-    if is_direct_openai_model(params.get("model")):
+    """Run an async scoring completion via OpenAIClient for bare/compatible OpenAI models, else LiteLLM."""
+    if _use_direct_openai_eval(params.get("model"), base_url):
         from ..llm.openai_client import OpenAIClient, get_openai_client
 
         private = bool(api_key or base_url)
@@ -100,6 +122,8 @@ async def _acomplete_eval(
         call_params = dict(params)
         messages = call_params.pop("messages")
         model_name = call_params.pop("model")
+        if isinstance(model_name, str) and model_name.startswith("openai/"):
+            model_name = model_name[len("openai/"):]
         temperature = call_params.pop("temperature", None)
         try:
             return await client.acreate_completion(
@@ -113,7 +137,12 @@ async def _acomplete_eval(
             if private:
                 await client.aclose()
     litellm = get_litellm() if get_litellm is not None else _import_litellm()
-    return await litellm.acompletion(**_normalize_litellm_params(dict(params)))
+    litellm_params = _normalize_litellm_params(dict(params))
+    if api_key is not None:
+        litellm_params.setdefault("api_key", api_key)
+    if base_url is not None:
+        litellm_params.setdefault("api_base", base_url)
+    return await litellm.acompletion(**litellm_params)
 
 # Tolerant matcher for judge field labels. Handles markdown bolding (**SCORE:**),
 # leading bullets/whitespace, and case variations - the default output style of

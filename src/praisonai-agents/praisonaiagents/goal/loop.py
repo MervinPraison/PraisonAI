@@ -261,20 +261,29 @@ class GoalLoopMixin:
 
         from .judge import judge_goal, _tail  # lazy: goal loop is opt-in
 
+        judge_model, judge_api_key, judge_base_url = self._goal_judge_options()
+        judge_kwargs: Dict[str, Any] = {
+            "judge_model": judge_model,
+            "verification_block": verification_block,
+            "on_reply": self._count_goal_judge_reply,
+            "before_request": self._check_goal_judge_budget,
+        }
+        if judge_api_key is not None:
+            judge_kwargs["api_key"] = judge_api_key
+        if judge_base_url is not None:
+            judge_kwargs["base_url"] = judge_base_url
+
         state.turns_used += 1
         with self._bind_model_middleware() as model_hooks:
             verdict, reason = judge_goal(
                 state,
                 _tail(response),
-                judge_model=getattr(self, "_goal_judge_model", None),
-                verification_block=verification_block,
-                on_reply=self._count_goal_judge_reply,
-                before_request=self._check_goal_judge_budget,
+                **judge_kwargs,
             )
         state.last_verdict, state.last_reason = verdict, reason
 
-        # Track consecutive judge parse failures; auto-pause a wedged judge.
-        if reason == "judge response unparseable":
+        # Track consecutive judge parse/availability failures; auto-pause a wedged judge.
+        if reason in ("judge response unparseable", "judge unavailable"):
             state.consecutive_parse_failures += 1
         else:
             state.consecutive_parse_failures = 0
@@ -292,7 +301,12 @@ class GoalLoopMixin:
         if state.consecutive_parse_failures >= _MAX_CONSECUTIVE_PARSE_FAILURES:
             state.status = "paused"
             self._persist_goal_state()
-            return "budget_paused", "judge repeatedly unparseable"
+            pause_reason = (
+                "judge repeatedly unavailable"
+                if reason == "judge unavailable"
+                else "judge repeatedly unparseable"
+            )
+            return "budget_paused", pause_reason
 
         if state.turns_used >= state.max_turns:
             state.status = "paused"
@@ -301,6 +315,59 @@ class GoalLoopMixin:
 
         self._persist_goal_state()
         return "continue", reason
+
+    def _goal_judge_options(self) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Resolve ``(judge_model, api_key, base_url)`` for the goal judge.
+
+        Defaults ``judge_model`` to the agent's own model when a custom
+        ``base_url`` is configured and no explicit ``judge_model`` was given,
+        and forwards ``api_key``/``base_url`` only when the judge targets the
+        same provider (matching ``_planning_model_options``).
+        """
+        from ..llm.model_providers import resolve_provider
+        from .judge import _default_judge_model
+
+        init_params = getattr(self, "_llm_init_params", None) or {}
+        llm_inst = getattr(self, "_llm_instance", None)
+        primary = getattr(self, "llm", None)
+        if not isinstance(primary, str) or not primary:
+            primary = getattr(llm_inst, "model", None) or init_params.get("model")
+        if not isinstance(primary, str):
+            primary = None
+
+        agent_base_url = (
+            init_params.get("base_url")
+            or init_params.get("api_base")
+            or getattr(self, "base_url", None)
+            or (getattr(llm_inst, "base_url", None) if llm_inst is not None else None)
+        )
+        agent_api_key = (
+            init_params.get("api_key")
+            or getattr(self, "api_key", None)
+            or (getattr(llm_inst, "api_key", None) if llm_inst is not None else None)
+        )
+
+        explicit_judge = getattr(self, "_goal_judge_model", None)
+        if explicit_judge:
+            judge_model = explicit_judge
+        elif agent_base_url and primary:
+            judge_model = primary
+        else:
+            judge_model = None
+
+        if not (agent_api_key or agent_base_url):
+            return judge_model, None, None
+
+        effective_judge = judge_model or _default_judge_model()
+        if effective_judge != primary:
+            primary_provider = resolve_provider(primary) if primary else None
+            judge_provider = resolve_provider(effective_judge)
+            if judge_provider != primary_provider or (
+                primary_provider is None and not agent_base_url
+            ):
+                return judge_model, None, None
+
+        return judge_model, agent_api_key, agent_base_url
 
     def _check_goal_judge_budget(self) -> None:
         """Refuse a paid goal-judge request once ``max_budget`` is spent."""

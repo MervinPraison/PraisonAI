@@ -167,7 +167,7 @@ class DoomLoopDetector:
         if self.is_doom_loop():
             self._handle_loop_detection()
     
-    def record_response(self, text: str):
+    def record_response(self, text: str, *, new_response: bool = False):
         """
         Record model response text for content streaming loop detection.
         
@@ -176,7 +176,10 @@ class DoomLoopDetector:
         
         Args:
             text: The model's response text
+            new_response: Start tracking a separate response instead of appending chunks.
         """
+        if new_response:
+            self._content_chunk_counts.clear()
         if not text or len(text) < self.config.content_chunk_size:
             return
         
@@ -353,18 +356,20 @@ class DoomLoopDetector:
         return all(a.action_hash == first_hash for a in recent)
     
     def _check_repeated_similar(self) -> bool:
-        """Check for repeated similar actions."""
+        """Check for repeated similar actions producing the exact same outcome."""
         if len(self._actions) < self.config.max_similar_actions:
             return False
         
         recent = self._actions[-self.config.max_similar_actions:]
         action_types = [a.action_type for a in recent]
         
-        # Check if same action type repeated
-        if len(set(action_types)) == 1:
-            return True
+        # Same action type alone (e.g. "chat" across normal multi-turn progress)
+        # is not a loop unless the actions keep producing the identical outcome.
+        if len(set(action_types)) != 1:
+            return False
         
-        return False
+        outcomes = {(a.result_hash, a.success) for a in recent}
+        return len(outcomes) == 1
     
     def _check_consecutive_failures(self) -> bool:
         """Check for consecutive failures."""

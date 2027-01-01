@@ -4588,10 +4588,11 @@ Your Role: {self.role}
                 # Derive a REAL success signal instead of the old hard-coded True
                 # (which made the failure-streak detector impossible to fire).
                 iteration_success = not self._response_indicates_failure(response_str)
+                response_hash = hash(response_str)
                 self._record_action(
                     "chat",
-                    {"response_hash": hash(response_str[:500])},
-                    response_str[:200],
+                    {"response_hash": response_hash},
+                    str(response_hash),
                     iteration_success,
                 )
                 

@@ -236,12 +236,11 @@ def test_eval_and_goal_litellm_calls_normalize_gpt6_luna(monkeypatch):
     AccuracyEvaluator(func=lambda x: "out", expected_output="out", model="openai/gpt-6-luna")._judge_output("out")
     MediaEvaluator(criteria="good", model="openai/gpt-6-luna")._evaluate_text("hello")
     MediaEvaluator(criteria="good", model="openai/gpt-6-luna")._evaluate_image("https://example.com/img.png")
-    judge_goal(GoalState(goal="finish"), "done")
+    judge_goal(GoalState(goal="finish"), "done", judge_model="openai/gpt-6-luna")
 
     assert len(calls) == 7
     for idx, kwargs in enumerate(calls):
-        expected_model = "gpt-6-luna" if idx == 6 else "openai/gpt-6-luna"
-        assert kwargs["model"] == expected_model
+        assert kwargs["model"] == "openai/gpt-6-luna"
         assert "max_tokens" not in kwargs
         assert "max_completion_tokens" in kwargs
         if idx != 5:  # _evaluate_image does not pass temperature

@@ -392,3 +392,210 @@ class TestAsyncGoalGate:
         assert agent._llm_call_count == 1
         assert outcome == "continue"
 
+
+class TestGoalJudgeWithoutLiteLLMAndCircuitBreaker:
+    """Regression tests for Issue #9099 P0 Bug 2."""
+
+    def test_judge_goal_works_without_litellm_for_openai_model(self, monkeypatch):
+        """Bare OpenAI judge model must route through OpenAIClient without LiteLLM."""
+        import json
+        import sys
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from praisonaiagents.goal.judge import judge_goal
+
+        seen_headers = []
+        seen_bodies = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                length = int(self.headers.get("content-length", 0))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_headers.append(dict(self.headers))
+                seen_bodies.append(body)
+                reply = {
+                    "id": "chatcmpl-judge-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": body.get("model", "gpt-4o-mini"),
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"verdict": "done", "reason": "all checks pass"}',
+                        },
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+                raw = json.dumps(reply).encode("utf-8")
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}/v1"
+
+        # Block litellm imports completely.
+        for mod in list(sys.modules):
+            if mod == "litellm" or mod.startswith("litellm."):
+                monkeypatch.delitem(sys.modules, mod, raising=False)
+        monkeypatch.setitem(sys.modules, "litellm", None)
+
+        try:
+            verdict, reason = judge_goal(
+                GoalState(goal="ship it"),
+                "tests pass",
+                judge_model="gpt-4o-mini",
+                api_key="sk-judge-direct",
+                base_url=base,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        assert verdict == "done"
+        assert reason == "all checks pass"
+        assert len(seen_bodies) == 1
+        assert seen_bodies[0]["model"] == "gpt-4o-mini"
+        assert seen_headers[0].get("Authorization") == "Bearer sk-judge-direct"
+
+    def test_run_goal_custom_base_url_forwards_creds_and_defaults_model_without_litellm(
+        self, monkeypatch, tmp_path
+    ):
+        """With custom base_url and no judge_model, default to agent model and forward creds."""
+        import json
+        import sys
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from praisonaiagents import Agent
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+
+        seen_requests = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                length = int(self.headers.get("content-length", 0))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_requests.append((dict(self.headers), body))
+                reply = {
+                    "id": "chatcmpl-local-judge",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": body.get("model", "local-qwen"),
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"verdict": "done", "reason": "verified locally"}',
+                        },
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+                }
+                raw = json.dumps(reply).encode("utf-8")
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}/v1"
+
+        for mod in list(sys.modules):
+            if mod == "litellm" or mod.startswith("litellm."):
+                monkeypatch.delitem(sys.modules, mod, raising=False)
+        monkeypatch.setitem(sys.modules, "litellm", None)
+
+        agent = Agent(
+            name="local-goal-agent",
+            instructions="work",
+            llm="local-qwen",
+            base_url=base,
+            api_key="sk-local-secret",
+            output="silent",
+        )
+        try:
+            with patch.object(agent, "achat", side_effect=_unique_chat()):
+                result = agent.run_goal("do task", goal="finish locally", max_turns=5)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        assert result.success is True
+        assert result.completion_reason == "goal_met"
+        assert len(seen_requests) == 1
+        headers, body = seen_requests[0]
+        assert body["model"] == "local-qwen"
+        assert headers.get("Authorization") == "Bearer sk-local-secret"
+
+    def test_goal_judge_does_not_leak_credentials_across_providers(self, monkeypatch, tmp_path):
+        """Agent credentials must not be forwarded when judge_model targets another provider."""
+        from praisonaiagents import Agent
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        agent = Agent(
+            name="cross-provider",
+            instructions="work",
+            llm="openai/gpt-4o-mini",
+            base_url="http://127.0.0.1:9999/v1",
+            api_key="sk-openai-only",
+            output="silent",
+        )
+        agent._goal_judge_model = "anthropic/claude-sonnet-4-6"
+        judge_model, api_key, base_url = agent._goal_judge_options()
+        assert judge_model == "anthropic/claude-sonnet-4-6"
+        assert api_key is None
+        assert base_url is None
+
+    def test_consecutive_judge_unavailable_trips_circuit_breaker(self):
+        """3 consecutive 'judge unavailable' verdicts must auto-pause before max_turns."""
+        agent = _make_agent()
+        with patch.object(agent, "achat", side_effect=_unique_chat()), \
+             patch("praisonaiagents.goal.judge.judge_goal",
+                   return_value=("continue", "judge unavailable")):
+            result = agent.run_goal("task", goal="g", max_turns=20)
+        assert result.success is False
+        assert result.completion_reason == "budget_paused"
+        assert result.iterations == 3
+
+
+
+@pytest.mark.parametrize("model", ["claude-3-5-sonnet", "gemini-2.0-flash"])
+def test_eval_keeps_native_provider_with_explicit_endpoint(model):
+    from praisonaiagents.eval.grader import _use_direct_openai_eval
+
+    assert not _use_direct_openai_eval(model, "https://provider.invalid/v1")
+    assert _use_direct_openai_eval(f"openai/{model}", "https://provider.invalid/v1")
+    assert _use_direct_openai_eval("local-qwen", "https://provider.invalid/v1")
+
+
+def test_goal_judge_uses_current_model_after_switch(tmp_path, monkeypatch):
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    endpoint = "http://127.0.0.1:9999/v1"
+    agent = Agent(instructions="work", llm="openai/local-first", base_url=endpoint, output="silent")
+    agent.switch_model("openai/local-second")
+
+    model, _, base_url = agent._goal_judge_options()
+    assert (model, base_url) == ("openai/local-second", endpoint)
