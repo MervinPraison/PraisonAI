@@ -993,7 +993,7 @@ def _make_before_request(rate_limiter: Any, use_sync_rate_limiter: bool, client:
     return _before_request
 
 
-def _make_wrap_followup(client: Any, followup_backoff: Any, cancel_token: Any, in_turn: Optional[Callable], rate_limiter: Any, before_request: Optional[Callable]) -> Callable:
+def _make_wrap_followup(client, followup_backoff, cancel_token, in_turn, before_request, continuation, messages):
     def _wrap_followup(create, responses=None):
         # Only retry opening the request. Never replay tools or a partial stream.
         # ``responses``: the error and parameters of a Responses request that failed
@@ -1002,9 +1002,16 @@ def _make_wrap_followup(client: Any, followup_backoff: Any, cancel_token: Any, i
             attempt, request, stream, on_responses = 0, create, params.get("stream"), False
             while True:
                 try:
-                    result = await (in_turn(request) if in_turn is not None else request)(**params)
+                    req = continuation.prepare(params, messages)
+                    result = await (in_turn(request) if in_turn is not None else request)(**req)
                     break
                 except Exception as exc:
+                    if continuation.retry_with_prompt(exc, params, messages):
+                        if before_request is not None:
+                            await before_request()
+                        continue
+                    if not followup_backoff:
+                        raise
                     from .error_classifier import _refuses_to_stream
                     if _refuses_to_stream(exc, params):
                         raise  # do not wait after a 501: the caller asks again without streaming
@@ -1017,7 +1024,7 @@ def _make_wrap_followup(client: Any, followup_backoff: Any, cancel_token: Any, i
                         raise error if attempt else exc
                     if error is not exc:
                         on_responses, params = True, {k: v for k, v in responses[1].items() if k != "stream"}
-                    if rate_limiter is not None:
+                    if before_request is not None:
                         await before_request()
                     # The SDK made its quick retries on the first try. Each later try is
                     # one request, so the two budgets add up instead of multiplying.
@@ -1565,6 +1572,7 @@ class OpenAIClient:
         # Use provided values or fall back to environment variables
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
         self.base_url = base_url or _env_base_url()
+        self._prefill_base_url = os.getenv("PRAISONAI_PREFILL_BASE_URL", "").strip().rstrip("/")
 
         # Resolve retry configuration: explicit arg wins, else OPENAI_MAX_RETRIES env var.
         if max_retries is None:
@@ -3681,6 +3689,7 @@ class OpenAIClient:
         _answer_only = False
         # Schema-enforced output cannot be continued as a text suffix.
         _continuation = _OutputContinuation(False if _is_structured(kwargs.get("response_format")) else output_continuation)
+        _continuation.client = self
         # Ensure a defined return value even if cancellation breaks the loop
         # before any model call is made.
         final_response = None
@@ -3735,8 +3744,8 @@ class OpenAIClient:
                     reasoning_steps=reasoning_steps,
                     stream_callback=stream_callback,
                     emit_events=emit_events,
-                    **({"_raise_errors": True} if followup_backoff else {}),
-                    **kwargs
+                    **({"_raise_errors": True} if followup_backoff or _continuation.prefix else {}),
+                    **kwargs,
                 )
             else:
                 # Process as regular non-streaming response
@@ -3875,6 +3884,7 @@ class OpenAIClient:
                     if raise_when_cancelled:
                         _raise_if_token_cancelled(self, cancel_token, on_stop_reason)
                     break
+                _continuation.finish_tool_turn(messages, final_response.choices[0].message)
                 # Convert ToolCall dataclass objects to dict for JSON serialization
                 serializable_tool_calls = []
                 for tc in tool_calls:
@@ -4023,7 +4033,7 @@ class OpenAIClient:
                 if followup_backoff:
                     if wrap_followup is None:
                         wrap_followup = _make_wrap_followup(
-                            self, followup_backoff, cancel_token, in_turn, rate_limiter, before_request
+                            self, followup_backoff, cancel_token, in_turn, before_request, _continuation, messages
                         )
                     kwargs["_wrap_create"] = wrap_followup
                 stop_reason = _record_stop_reason(self, stop_reason, on_stop_reason)  # not that of a turn a tool ran meanwhile
@@ -4040,12 +4050,14 @@ class OpenAIClient:
                 # the answer off, in which case ask the model to continue (bounded).
                 _choice = final_response.choices[0]
                 _truncated = _classify_finish_reason(getattr(_choice, "finish_reason", None)) == "length_truncated"
-                if _continuation.take(messages, _choice.message.content, _truncated):
+                prefill = _truncated and _choice.finish_reason == "length" and not tool_calls
+                prefill = prefill and not self._use_responses_api(model)
+                if _continuation.take(messages, _choice.message.content, _truncated, prefill=prefill):
                     kwargs.pop("_single_try", None)
-                    if followup_backoff:  # as after a tool: the agent cannot start the turn again
+                    if followup_backoff or _continuation.prefix:
                         if wrap_followup is None:
                             wrap_followup = _make_wrap_followup(
-                                self, followup_backoff, cancel_token, in_turn, rate_limiter, before_request
+                                self, followup_backoff, cancel_token, in_turn, before_request, _continuation, messages
                             )
                         kwargs["_wrap_create"] = wrap_followup
                     continue

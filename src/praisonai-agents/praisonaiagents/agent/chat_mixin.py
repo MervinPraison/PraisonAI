@@ -9035,6 +9035,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         False if kwargs.get('output_json') or kwargs.get('output_pydantic')
                         or is_structured(completion_args.get('response_format'))
                         else getattr(getattr(self, "execution", None), "output_continuation", True))
+                    _continuation.client = self._openai_client
 
                     def _close_quietly(stream):
                         try:
@@ -9072,10 +9073,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 more_args = _model_middleware.prepare(more_args)
                             _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
                             client = self._openai_client.sync_client
+                            more_args = _normalize_chat_params(more_args)
+                            call = partial(_send_natively, client, client.chat.completions.create, _stream_cancel_token)
                             try:
-                                more = _send_natively(
-                                    client, client.chat.completions.create, _stream_cancel_token,
-                                    _normalize_chat_params(more_args))
+                                try:
+                                    more = call(_continuation.prepare(more_args, stream_messages))
+                                except Exception as exc:
+                                    _check_chat_cancelled(_stream_cancel_token)
+                                    if not _continuation.retry_with_prompt(exc, more_args, stream_messages):
+                                        raise
+                                    _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
+                                    more = call(more_args)
                             except Exception as error:  # noqa: BLE001
                                 _check_chat_cancelled(_stream_cancel_token)
                                 # What was shown stays, reported as cut at the length limit.
@@ -9377,6 +9385,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             active_stream["text"] = ""
                             active_stream["parts"] = None
                             # Add assistant message with tool calls to the round
+                            _continuation.finish_tool_turn()
                             assistant_message = {"role": "assistant", "content": response_text}
                             if response_reasoning:
                                 assistant_message["reasoning_content"] = "".join(response_reasoning)
