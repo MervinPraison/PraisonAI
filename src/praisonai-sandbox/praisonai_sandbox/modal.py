@@ -232,10 +232,27 @@ class ModalSandbox:
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         env=execution_env,
                         cwd=cwd or None,
                         start_new_session=(os.name != "nt"),
                     )
+
+                    def kill_group(sig):
+                        try:
+                            os.killpg(proc.pid, sig)
+                        except OSError as kill_err:
+                            execute_logger.debug("Failed to send %s to pgid %s: %s", sig.name, proc.pid, kill_err)
+
+                    def close_pipes():
+                        for pipe in (proc.stdout, proc.stderr):
+                            if pipe is not None:
+                                try:
+                                    pipe.close()
+                                except OSError as close_err:
+                                    execute_logger.debug("Failed to close pipe: %s", close_err)
+
                     try:
                         stdout, stderr = proc.communicate(timeout=effective_timeout)
                     except subprocess.TimeoutExpired as e:
@@ -244,12 +261,6 @@ class ModalSandbox:
                             if isinstance(output, bytes):
                                 return output.decode("utf-8", "replace")
                             return output or ""
-
-                        def kill_group(sig):
-                            try:
-                                os.killpg(proc.pid, sig)
-                            except OSError as kill_err:
-                                execute_logger.debug("Failed to send %s to pgid %s: %s", sig.name, proc.pid, kill_err)
 
                         def wait_pgrp_gone(deadline):
                             while True:
@@ -269,12 +280,7 @@ class ModalSandbox:
                             try:
                                 return proc.communicate(timeout=drain_timeout)
                             except subprocess.TimeoutExpired as drain_exc:
-                                for pipe in (proc.stdout, proc.stderr):
-                                    if pipe is not None:
-                                        try:
-                                            pipe.close()
-                                        except OSError as close_err:
-                                            execute_logger.debug("Failed to close pipe: %s", close_err)
+                                close_pipes()
                                 proc.poll()
                                 return drain_exc.stdout, drain_exc.stderr
 
@@ -308,6 +314,17 @@ class ModalSandbox:
                             "stderr": as_text(final_err or err),
                             "error": f"Execution timed out after {e.timeout}s",
                         }
+                    except BaseException:
+                        if os.name != "nt":
+                            kill_group(signal.SIGKILL)
+                        else:
+                            try:
+                                proc.kill()
+                            except OSError as kill_err:
+                                execute_logger.debug("Failed to kill process %s: %s", proc.pid, kill_err)
+                        close_pipes()
+                        proc.poll()
+                        raise
 
                     return {
                         "exit_code": proc.returncode,
