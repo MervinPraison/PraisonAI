@@ -11,7 +11,9 @@ from typing import AsyncIterator, List, Optional, Tuple
 
 from ._errors import called_process_error_message
 from ._process import communicate
-from ._sessions import ToolSessions, json_objects, reported_error
+from ._sessions import ToolSessions, is_stale_session_error, json_objects, reported_error
+
+_UNSET = object()
 
 try:
     from praisonaiagents import (
@@ -45,7 +47,7 @@ class CodexBackend:
 
     def __init__(self, config: Optional[CliBackendConfig] = None):
         self.config = copy.deepcopy(config if config is not None else DEFAULT_CONFIG)
-        self._sessions = ToolSessions()
+        self._sessions = ToolSessions("codex")
 
     def capabilities(self):
         from praisonaiagents.runtime.capabilities import RuntimeCapabilityMatrix
@@ -66,11 +68,13 @@ class CodexBackend:
         system_prompt: Optional[str] = None,
         **kwargs,
     ) -> CliBackendResult:
+        resumed_id = self._sessions.to_resume(session)
         cmd = self._build_command(
             prompt,
             session=session,
             images=images,
             system_prompt=system_prompt,
+            _resume_id=resumed_id,
             **kwargs,
         )
         try:
@@ -81,9 +85,12 @@ class CodexBackend:
                 metadata={"command": cmd},
             )
         except subprocess.CalledProcessError as exc:
+            error_msg = called_process_error_message(exc)
+            if resumed_id and is_stale_session_error(error_msg, tool_id=resumed_id):
+                self._sessions.forget(session, expected_id=resumed_id)
             return CliBackendResult(
                 content="",
-                error=f"Codex CLI failed: {called_process_error_message(exc)}",
+                error=f"Codex CLI failed: {error_msg}",
                 metadata={"command": cmd, "return_code": getattr(exc, "returncode", -1)},
             )
         except TimeoutError as exc:
@@ -107,6 +114,7 @@ class CodexBackend:
         session: Optional[CliSessionBinding] = None,
         images: Optional[List[str]] = None,
         system_prompt: Optional[str] = None,
+        _resume_id: object = _UNSET,
         **kwargs,
     ) -> List[str]:
         cmd = [self.config.command, *self.config.args]
@@ -116,9 +124,9 @@ class CodexBackend:
 
         # ``resume`` is a subcommand of ``exec``. Codex wants exec's own flags,
         # such as ``-C`` and ``--sandbox``, before it.
-        thread_id = self._sessions.to_resume(session)
+        thread_id = self._sessions.to_resume(session) if _resume_id is _UNSET else _resume_id
         if thread_id:
-            cmd.extend(["resume", thread_id])
+            cmd.extend(["resume", str(thread_id)])
 
         model = kwargs.get("model")
         if model:

@@ -3154,9 +3154,18 @@ def _run_from_file(
         with _legacy_argv():
             result = praison.run()
         
-        _record_session_usage(
-            session_id or auto_save_name, model, output, agent_saves_totals=False
-        )
+        if no_save:
+            _record_session_usage(
+                session_id or auto_save_name,
+                model,
+                output,
+                agent_saves_totals=False,
+                persist=False,
+            )
+        else:
+            _record_session_usage(
+                session_id or auto_save_name, model, output, agent_saves_totals=False
+            )
         if not _run_succeeded(result):
             _report_run_failure(output)
         output.emit_result(
@@ -3543,6 +3552,7 @@ def _run_prompt(
                 output,
                 suppress_info=_json_stdout,
                 agent_saves_totals=not no_save,
+                persist=not no_save,
             )
 
             # `--output json` is a scripting surface, so *every* terminal outcome
@@ -3689,6 +3699,8 @@ def _run_prompt(
             model,
             output,
             suppress_info=_json_stdout or getattr(output, "is_quiet", False),
+            agent_saves_totals=not no_save,
+            persist=not no_save,
         )
         succeeded = _run_succeeded(result)
         if not succeeded:
@@ -3811,7 +3823,13 @@ def _end_manifest_run(handle) -> None:
 
 
 def _record_session_usage(
-    session_id, model, output, *, suppress_info: bool = False, agent_saves_totals: bool = True
+    session_id,
+    model,
+    output,
+    *,
+    suppress_info: bool = False,
+    agent_saves_totals: bool = True,
+    persist: bool = True,
 ) -> None:
     """Accumulate this run's token/cost usage into the active session and show
     a compact running total footer (Issue #2421).
@@ -3821,7 +3839,10 @@ def _record_session_usage(
     extends that to ``run --output json``, where the per-command selector is the
     scripting contract but the controller is a human-facing one, so its
     ``is_json_mode`` alone would not catch the footer. ``agent_saves_totals``
-    is described on ``accumulate_session_usage``.
+    and ``persist`` are described on ``accumulate_session_usage``; when
+    ``persist`` is False (``--no-save``), the on-disk session store is left
+    untouched and auto-titling is skipped while the in-memory usage footer can
+    still be displayed.
     """
     if not session_id:
         return
@@ -3833,17 +3854,21 @@ def _record_session_usage(
         )
 
         usage = accumulate_session_usage(
-            session_id, model=model, agent_saves_totals=agent_saves_totals
+            session_id,
+            model=model,
+            agent_saves_totals=agent_saves_totals and persist,
+            persist=persist,
         )
     except Exception:
         return
 
     # Auto-title the session from its first exchange when unnamed so
     # `session list`/resume show meaningful names (Issue #5141). Best-effort.
-    try:
-        maybe_auto_title_session(session_id, background=True)
-    except Exception:
-        pass
+    if persist:
+        try:
+            maybe_auto_title_session(session_id, background=True)
+        except Exception:
+            pass
 
     if not usage or not usage.get("total_tokens"):
         return
@@ -4000,7 +4025,11 @@ def _run_from_file_profiled(
             _os_guard.environ[_IN_MODERN_RUN_ENV] = _prev_in_run
     
     _record_session_usage(
-        session_id or auto_save_name, model, None, agent_saves_totals=False
+        session_id or auto_save_name,
+        model,
+        None,
+        agent_saves_totals=False,
+        persist=not no_save,
     )
     
     profiler.stop()
@@ -4479,9 +4508,14 @@ def _run_custom_agent(
             bridge.emit_run_result(
                 result, ok=succeeded and not truncated and not block_reason
             )
-        # With --no-save the agent keeps nothing in the session, totals included.
+        # With --no-save the agent keeps nothing in the session; compute in-memory
+        # usage for the footer without mutating the on-disk session store.
         _record_session_usage(
-            session_id or auto_save_name, model, output, agent_saves_totals=not no_save
+            session_id or auto_save_name,
+            model,
+            output,
+            agent_saves_totals=not no_save,
+            persist=not no_save,
         )
         # A provider block/refusal/truncation wins over a generic empty-result
         # failure so the specific, actionable reason is not masked.
@@ -4642,7 +4676,11 @@ def _run_prompt_profiled(
     profiler.mark_exec_end()
     
     _record_session_usage(
-        session_id or auto_save_name, model, None, agent_saves_totals=not no_save
+        session_id or auto_save_name,
+        model,
+        None,
+        agent_saves_totals=not no_save,
+        persist=not no_save,
     )
     
     profiler.stop()

@@ -22,9 +22,11 @@ class _RecordingOutput:
 
     def __init__(self):
         self.is_json_mode = False
+        self.info_messages = []
 
     def print_info(self, *a, **k):
-        pass
+        if a:
+            self.info_messages.append(a[0])
 
     def print_warning(self, *a, **k):
         pass
@@ -150,22 +152,235 @@ def test_yaml_usage_is_added_to_earlier_totals(monkeypatch, profiled):
 
 
 @pytest.mark.parametrize("no_save", [False, True])
-def test_custom_agent_usage_respects_no_save(monkeypatch, no_save):
-    """An agent that saves nothing leaves the session's earlier totals real."""
+def test_custom_agent_usage_respects_no_save(monkeypatch, tmp_path, no_save):
+    """Under --no-save, custom agent runs leave the on-disk session store untouched."""
+    from types import SimpleNamespace
     import praisonaiagents
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonaiagents.telemetry.token_collector import TokenMetrics, get_token_collector
+    from praisonai_code.cli.state import project_sessions
+
+    store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    store.add_message("s1", "user", "earlier question")
+    store.add_message("s1", "assistant", "earlier answer")
+    initial_usage = {
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "cached_tokens": 0,
+        "total_tokens": 150,
+        "cost": 0.01,
+        "requests": 1,
+    }
+    store.update_session_metadata(
+        "s1",
+        usage=dict(initial_usage),
+        total_tokens=150,
+        cost=0.01,
+    )
+
+    monkeypatch.setattr(project_sessions, "get_project_session_store", lambda *a, **k: store)
+    monkeypatch.setattr(project_sessions, "_resolve_usage_store", lambda *a, **k: store)
+    monkeypatch.setattr(project_sessions, "session_exists_anywhere", lambda sid: sid == "s1")
+
+    metadata_writes = []
+    real_update = store.update_session_metadata
+
+    def _spy_update(sid, **kwargs):
+        metadata_writes.append((sid, kwargs))
+        return real_update(sid, **kwargs)
+
+    monkeypatch.setattr(store, "update_session_metadata", _spy_update)
+
+    auto_titles = []
+    monkeypatch.setattr(
+        project_sessions,
+        "maybe_auto_title_session",
+        lambda sid, *a, **k: auto_titles.append(sid),
+    )
+
+    output = _RecordingOutput()
+    monkeypatch.setattr(run_cmd, "get_output_controller", lambda: output)
+
+    collector = get_token_collector()
+    collector.reset()
+    project_sessions.reset_tool_stats()
 
     class _Agent:
         def __init__(self, **config):
-            pass
+            self.chat_history = []
+            self.name = config.get("name", "assistant")
+            self.llm = config.get("llm", "gpt-4o-mini")
 
         def start(self, prompt):
+            collector.track_tokens(
+                "gpt-4o-mini",
+                self.name,
+                TokenMetrics(input_tokens=40, output_tokens=20),
+            )
+            project_sessions._on_after_tool(
+                SimpleNamespace(tool_name="read_file", execution_time_ms=12.0, tool_error=None)
+            )
             return "done"
 
-    seen = []
     monkeypatch.setattr(praisonaiagents, "Agent", _Agent)
-    monkeypatch.setattr(run_cmd, "_record_session_usage", lambda *a, **k: seen.append(k))
-    run_cmd._run_custom_agent({"name": "assistant"}, "hi", no_save=no_save)
-    assert seen == [{"agent_saves_totals": not no_save}]
+    try:
+        run_cmd._run_custom_agent(
+            {"name": "assistant"},
+            "hi",
+            model="gpt-4o-mini",
+            session="s1",
+            no_save=no_save,
+        )
+        # Verify accumulate_session_usage itself drained the collector (not our finally).
+        assert collector.get_session_summary()["total_metrics"]["total_tokens"] == 0
+    finally:
+        collector.reset()
+        project_sessions.reset_tool_stats()
+
+    persisted = store.get_session("s1").metadata
+    if no_save:
+        assert metadata_writes == []
+        assert auto_titles == []
+        assert persisted["usage"] == initial_usage
+        assert persisted["total_tokens"] == 150
+        assert persisted["cost"] == 0.01
+        assert "tool_stats" not in persisted
+        # In-memory usage footer is still displayed cleanly with exact running totals.
+        assert any("140 in / 70 out" in msg for msg in output.info_messages)
+    else:
+        assert metadata_writes
+        assert auto_titles == ["s1"]
+        assert persisted["usage"]["input_tokens"] == 140
+        assert persisted["usage"]["output_tokens"] == 70
+        assert persisted["total_tokens"] == 210
+        assert persisted["tool_stats"]["read_file"]["calls"] == 1
+
+
+@pytest.mark.parametrize(
+    "route", ["prompt", "prompt_wrapper", "prompt_profiled", "yaml", "yaml_profiled"]
+)
+def test_no_save_never_mutates_existing_session_usage_or_title(monkeypatch, tmp_path, route):
+    """Every `run` execution route honours --no-save without writing usage or auto-title."""
+    from types import SimpleNamespace
+    import praisonaiagents
+    from praisonaiagents.session.store import DefaultSessionStore
+    from praisonaiagents.telemetry.token_collector import TokenMetrics, get_token_collector
+    from praisonai_code.cli.state import project_sessions
+
+    store = DefaultSessionStore(session_dir=str(tmp_path / "sessions"))
+    store.add_message("s1", "user", "earlier")
+    store.add_message("s1", "assistant", "reply")
+    initial_usage = {
+        "input_tokens": 50,
+        "output_tokens": 25,
+        "cached_tokens": 0,
+        "total_tokens": 75,
+        "cost": 0.005,
+        "requests": 1,
+    }
+    store.update_session_metadata(
+        "s1", usage=dict(initial_usage), total_tokens=75, cost=0.005
+    )
+
+    monkeypatch.setattr(project_sessions, "get_project_session_store", lambda *a, **k: store)
+    monkeypatch.setattr(project_sessions, "_resolve_usage_store", lambda *a, **k: store)
+    monkeypatch.setattr(project_sessions, "session_exists_anywhere", lambda sid: sid == "s1")
+
+    metadata_writes = []
+    real_update = store.update_session_metadata
+    monkeypatch.setattr(
+        store,
+        "update_session_metadata",
+        lambda sid, **kw: metadata_writes.append((sid, kw)) or real_update(sid, **kw),
+    )
+
+    auto_titles = []
+    monkeypatch.setattr(
+        project_sessions,
+        "maybe_auto_title_session",
+        lambda sid, *a, **k: auto_titles.append(sid),
+    )
+
+    collector = get_token_collector()
+    collector.reset()
+    project_sessions.reset_tool_stats()
+
+    def _emit_usage():
+        collector.track_tokens(
+            "gpt-4o-mini",
+            "agent",
+            TokenMetrics(input_tokens=30, output_tokens=15),
+        )
+        project_sessions._on_after_tool(
+            SimpleNamespace(tool_name="grep", execution_time_ms=5.0, tool_error=None)
+        )
+
+    class _Agent:
+        def __init__(self, **config):
+            self.chat_history = []
+            self.name = config.get("name", "RunAgent")
+            self.llm = config.get("llm", "gpt-4o-mini")
+
+        def start(self, prompt):
+            _emit_usage()
+            return "done"
+
+    class _UsageFakePraisonAI(_FakePraisonAI):
+        def __init__(self, agent_file=None, framework=None, _lazy_config_list=False):
+            super().__init__(agent_file=agent_file, framework=framework)
+
+        def run(self):
+            _emit_usage()
+            return "workflow result"
+
+        def handle_direct_prompt(self, prompt):
+            _emit_usage()
+            return "prompt result"
+
+    monkeypatch.setattr(praisonaiagents, "Agent", _Agent)
+    monkeypatch.setattr("praisonai_code.cli.main.PraisonAI", _UsageFakePraisonAI, raising=False)
+    monkeypatch.setattr(run_cmd, "_try_attach_runtime", lambda *a, **k: False)
+    monkeypatch.setattr(run_cmd, "_maybe_autostart_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(run_cmd, "_begin_manifest_run", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "praisonai_code._wrapper_bridge.wrapper_available",
+        lambda: route == "prompt_wrapper",
+    )
+
+    class _Profiler:
+        def __init__(self, config):
+            pass
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    profiler_module = ModuleType("praisonai_code.cli.features.cli_profiler")
+    profiler_module.CLIProfileConfig = lambda **kwargs: kwargs
+    profiler_module.CLIProfiler = _Profiler
+    monkeypatch.setitem(
+        sys.modules, "praisonai_code.cli.features.cli_profiler", profiler_module
+    )
+
+    try:
+        if route in ("prompt", "prompt_wrapper"):
+            run_cmd._run_prompt("hi", model="gpt-4o-mini", session="s1", no_save=True)
+        elif route == "prompt_profiled":
+            run_cmd._run_prompt_profiled("hi", model="gpt-4o-mini", session="s1", no_save=True)
+        elif route == "yaml":
+            run_cmd._run_from_file("workflow.yaml", model="gpt-4o-mini", session="s1", no_save=True)
+        elif route == "yaml_profiled":
+            run_cmd._run_from_file_profiled("workflow.yaml", model="gpt-4o-mini", session="s1", no_save=True)
+    finally:
+        collector.reset()
+        project_sessions.reset_tool_stats()
+
+    persisted = store.get_session("s1").metadata
+    assert metadata_writes == []
+    assert auto_titles == []
+    assert persisted["usage"] == initial_usage
+    assert persisted["total_tokens"] == 75
+    assert persisted["cost"] == 0.005
+    assert "tool_stats" not in persisted
 
 
 @pytest.mark.parametrize("profile_flag", ["--profile", "--profile-deep"])
