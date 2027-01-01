@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Protocol, Set, runtime_checkable
 from praisonaiagents._logging import get_logger
+from praisonaiagents.utils._cjk import CJK_RUN_RE, cjk_terms
 from ._factory_registry import SingletonFactoryRegistry
 
 logger = get_logger(__name__)
@@ -105,8 +106,19 @@ _WORD_BREAK_RE = re.compile(
 
 
 def _words(text: str) -> Set[str]:
-    """The lowercase words of ``text`` without the punctuation around them."""
-    return {word for word in _WORD_BREAK_RE.split(text.lower().replace("’", "'")) if word}
+    """The lowercase words of ``text`` without the punctuation around them.
+
+    Han, kana and Hangul runs become bigrams: Chinese and Japanese use no spaces
+    and Korean attaches particles to words.
+    """
+    words: Set[str] = set()
+    text = CJK_RUN_RE.sub(r" \g<0> ", text.lower().replace("’", "'"))
+    for word in _WORD_BREAK_RE.split(text):
+        if CJK_RUN_RE.match(word):
+            words.update(cjk_terms(word))
+        elif word:
+            words.add(word)
+    return words
 
 
 def _versioned_names(words: Set[str]) -> Set[str]:
