@@ -2,7 +2,10 @@
 Unit tests for Modal Sandbox implementation.
 """
 
+import contextlib
+import os
 import pytest
+import signal
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -373,7 +376,64 @@ async def test_exit_code_124_of_a_script_is_not_a_timeout():
     (None, 100), (ResourceLimits(timeout_seconds=7), 7), (ResourceLimits(timeout_seconds=900), 100)])
 async def test_the_smaller_limit_counts(limits, expected):
     sandbox, _ = await _started(timeout=100)
-    done = subprocess.CompletedProcess([], 0, "", "")
-    with patch("subprocess.run", return_value=done) as run:
+    fake_proc = MagicMock()
+    fake_proc.returncode = 0
+    fake_proc.communicate.return_value = ("", "")
+    with patch("subprocess.Popen", return_value=fake_proc):
         await sandbox.execute("pass", limits=limits)
-    assert run.call_args.kwargs["timeout"] == expected
+    assert fake_proc.communicate.call_args.kwargs["timeout"] == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX process groups")
+@pytest.mark.asyncio
+async def test_timeout_kills_grandchild_processes(tmp_path):
+    sandbox, _ = await _started()
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        f"sleep 30 >/dev/null 2>&1 &\n"
+        f"echo $! > {pid_file}\n"
+        "echo started\n"
+        "wait\n"
+    )
+    result = await sandbox.run_command(
+        script, limits=ResourceLimits(timeout_seconds=1)
+    )
+    assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
+    assert result.stdout == "started\n"
+    assert result.error == "Execution timed out after 1s"
+
+    grandchild_pid = int(pid_file.read_text().strip())
+    try:
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(grandchild_pid, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_timeout_escalates_sigterm_to_sigkill_on_process_group():
+    sandbox, _ = await _started(timeout=10)
+    fake_proc = MagicMock()
+    fake_proc.pid = 424242
+    fake_proc.returncode = -9
+    fake_proc.communicate.side_effect = [
+        subprocess.TimeoutExpired(["bash", "x.sh"], 1, output=b"partial\n", stderr=b"err\n"),
+        subprocess.TimeoutExpired(["bash", "x.sh"], 2, output=b"partial\n", stderr=b"err\n"),
+        ("partial\n", "err\n"),
+    ]
+
+    with patch("subprocess.Popen", return_value=fake_proc) as popen, \
+         patch("os.name", "posix"), \
+         patch("os.killpg", create=True) as killpg:
+        result = await sandbox.execute("pass", limits=ResourceLimits(timeout_seconds=1))
+
+    assert popen.call_args.kwargs["start_new_session"] is True
+    assert killpg.call_args_list == [
+        ((424242, signal.SIGTERM),),
+        ((424242, signal.SIGKILL),),
+    ]
+    assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
+    assert result.stdout == "partial\n"
+    assert result.stderr == "err\n"
+    assert result.error == "Execution timed out after 1s"
