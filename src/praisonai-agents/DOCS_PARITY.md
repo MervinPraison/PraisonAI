@@ -18,14 +18,14 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 5 | 1187 |
-| ✅ Agent | 22 | 67 | 21707 |
+| ✅ Agent | 22 | 67 | 21709 |
 | ✅ Agent-to-Agent (A2A) | 1 | 9 | 4037 |
-| ✅ Agent-to-User (A2U) | 1 | 3 | 820 |
+| ✅ Agent-to-User (A2U) | 1 | 3 | 834 |
 | ✅ Approval | 1 | 10 | 5698 |
 | ✅ Audio | 2 | 12 | 1076 |
 | ✅ Auto Generation | 5 | 12 | 4187 |
 | ✅ Autonomy | 3 | 7 | 3178 |
-| ✅ Bots | 7 | 44 | 18539 |
+| ✅ Bots | 7 | 44 | 18546 |
 | ✅ Budget | 1 | 1 | 287 |
 | ✅ CLI | 5 | 129 | 40988 |
 | ✅ Chunking | 2 | 1 | 295 |
@@ -46,17 +46,17 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Gateway | 7 | 119 | 46569 |
 | ✅ Guardrails | 5 | 5 | 2895 |
 | ✅ Handoffs | 11 | 6 | 2889 |
-| ✅ Hooks | 2 | 9 | 5604 |
+| ✅ Hooks | 2 | 9 | 5633 |
 | ✅ Image | 1 | 12 | 1955 |
 | ✅ Knowledge | 4 | 18 | 5874 |
-| ✅ LLM | 3 | 19 | 8036 |
+| ✅ LLM | 3 | 19 | 8050 |
 | ✅ Loops | 4 | 5 | 1705 |
 | ✅ MCP | 1 | 72 | 19734 |
 | ✅ Memory | 6 | 18 | 7105 |
 | ✅ OCR | 2 | 1 | 291 |
 | ✅ Observability | 2 | 24 | 3085 |
 | ✅ Optimizer | 1 | 2 | 821 |
-| ✅ Output | 3 | 6 | 1780 |
+| ✅ Output | 3 | 6 | 1794 |
 | ✅ Parallel Execution | 3 | 2 | 547 |
 | ✅ Planning | 6 | 7 | 2149 |
 | ✅ Plugins | 8 | 10 | 5758 |
@@ -70,12 +70,12 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Routing | 1 | 2 | 434 |
 | ✅ Sandbox | 5 | 7 | 4151 |
 | ✅ Security | 1 | 3 | 3620 |
-| ✅ Sessions | 4 | 20 | 9061 |
+| ✅ Sessions | 4 | 20 | 9072 |
 | ✅ Skills | 6 | 15 | 5979 |
 | ✅ Tasks | 2 | 10 | 3421 |
 | ✅ Telemetry | 1 | 2 | 644 |
 | ✅ Templates | 1 | 8 | 1806 |
-| ✅ Tools | 13 | 138 | 45991 |
+| ✅ Tools | 13 | 138 | 45994 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1313 |
 | ✅ Video | 2 | 13 | 2132 |
