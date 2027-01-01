@@ -328,6 +328,7 @@ def _get_agent_stream_emitter_info():
             isinstance(prop, property)
             and getattr(prop.fget, "__module__", None) == "praisonaiagents.agent.agent"
             and getattr(prop.fget, "__qualname__", None) == "Agent.stream_emitter"
+            and not hasattr(prop.fget, "__wrapped__")
         ):
             agent_prop = prop
             _AGENT_STREAM_EMITTER_PROP = prop
@@ -346,10 +347,12 @@ def _existing_stream_emitter(agent):
         if emitter is not None:
             return emitter
     inst_dict = getattr(agent, "__dict__", None)
-    if inst_dict is not None:
-        emitter = inst_dict.get("stream_emitter")
+    has_inst_emitter = False
+    if inst_dict is not None and "stream_emitter" in inst_dict:
+        emitter = inst_dict["stream_emitter"]
         if emitter is not None:
             return emitter
+        has_inst_emitter = True
 
     cls = type(agent)
     agent_cls = _AGENT_CLS
@@ -371,8 +374,15 @@ def _existing_stream_emitter(agent):
             break
     if desc is _MISSING or (agent_prop is not None and desc is agent_prop):
         return None
-    if hasattr(type(desc), "__get__"):
+    desc_type = type(desc)
+    if hasattr(desc_type, "__get__"):
+        if has_inst_emitter and not (
+            hasattr(desc_type, "__set__") or hasattr(desc_type, "__delete__")
+        ):
+            return None
         return getattr(agent, "stream_emitter", None)
+    if has_inst_emitter:
+        return None
     return desc
 
 

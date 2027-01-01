@@ -718,6 +718,27 @@ class TestIterStreamHotPathAndPersistence:
         em = sub.stream_emitter
         assert _existing_stream_emitter(sub) is em
 
+        # Instance stream_emitter=None must shadow plain class attr, while data descriptor (@property) wins.
+        shadowed = _ClassAttrSubclass()
+        shadowed.stream_emitter = None
+        assert _existing_stream_emitter(shadowed) is None
+
+        prop_double = _CustomPropertyDouble()
+        prop_double.__dict__["stream_emitter"] = None
+        assert _existing_stream_emitter(prop_double) is fake
+
+        # Unhashable metaclass must not crash _get_existing_stream_emitter cache lookup.
+        class _UnhashableMeta(type):
+            __hash__ = None
+
+        class _UnhashableMixin(ToolExecutionMixin, metaclass=_UnhashableMeta):
+            def __init__(self):
+                self.__stream_emitter = fake
+
+        unhashable_obj = _UnhashableMixin()
+        assert unhashable_obj._get_existing_stream_emitter() is fake
+        assert _existing_stream_emitter(unhashable_obj) is fake
+
     def test_existing_stream_emitter_o1_and_monkeypatch_safe_on_agent(self, monkeypatch, tmp_path):
         from praisonaiagents import Agent
         from praisonaiagents.agent import chat_mixin, tool_execution

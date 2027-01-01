@@ -46,7 +46,12 @@ _MANGLED_STREAM_EMITTER_KEYS_LOCK = threading.Lock()
 
 def _mangled_stream_emitter_keys(cls: type) -> tuple:
     """Return cached private-mangled ``__stream_emitter`` attribute names for ``cls``."""
-    keys = _MANGLED_STREAM_EMITTER_KEYS_CACHE.get(cls)
+    with _MANGLED_STREAM_EMITTER_KEYS_LOCK:
+        try:
+            keys = _MANGLED_STREAM_EMITTER_KEYS_CACHE.get(cls)
+        except TypeError:
+            logger.debug("Cannot look up mangled stream emitter keys for %r", cls)
+            keys = None
     if keys is not None:
         return keys
     keys = tuple(

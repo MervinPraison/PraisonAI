@@ -105,6 +105,7 @@ def _get_model_budget(model: str) -> Tuple[int, int]:
                 default_embed_fn is None
                 and getattr(embed_fn, "__module__", None) == "praisonaiagents.local.embed"
                 and getattr(embed_fn, "__qualname__", None) == "context_length_for"
+                and not hasattr(embed_fn, "__wrapped__")
             ):
                 _DEFAULT_EMBED_CONTEXT_LENGTH_FOR = embed_fn
             else:

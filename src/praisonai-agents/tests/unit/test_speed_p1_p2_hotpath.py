@@ -230,6 +230,23 @@ class TestContextPolicyAndBudgetHotPath:
             r_fit = policy.compute_context_budget(messages=msgs, model="poison-check-model")
             assert r_fit.available_tokens == budgeter.MODEL_LIMITS["default"] - 2500
 
+        # 4. Cold-start @functools.wraps patch on embed.context_length_for must not bind as default.
+        import functools
+
+        real_embed_fn = embed.context_length_for
+
+        @functools.wraps(real_embed_fn)
+        def wrapped_embed_fn(_m):
+            return 32768
+
+        with monkeypatch.context() as mp:
+            mp.setattr(adapters, "_DEFAULT_EMBED_CONTEXT_LENGTH_FOR", None)
+            mp.setattr(embed, "context_length_for", wrapped_embed_fn)
+            r_wrapped = policy.compute_context_budget(messages=msgs, model="wrapped-embed-model")
+            assert r_wrapped.details["model_limit"] == 32768
+            assert adapters._DEFAULT_EMBED_CONTEXT_LENGTH_FOR is None
+            assert not any(k[0] == "wrapped-embed-model" for k in adapters._MODEL_BUDGET_CACHE)
+
 
 # ── 2. estimate_tool_schema_tokens fast path (context/tokens.py) ────────────
 
