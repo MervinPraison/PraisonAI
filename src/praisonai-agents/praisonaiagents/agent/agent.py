@@ -6788,6 +6788,14 @@ Your Role: {self.role}
 
         See ``_apply_guardrail_with_retry`` for the ``messages`` contract.
         """
+        if not self._guardrail_fn and self.max_guardrail_retries >= 0:
+            validate = self._validate_with_guardrail
+            if getattr(validate, "__func__", None) is Agent._validate_with_guardrail:
+                success, result, _ = validate(response_text)
+                if success:
+                    logger.info(f"Agent {self.name}: Guardrail validation passed")
+                    return result
+
         from ..llm._helpers import _capture_tool_turns, _tool_turns_for_response
         from .retry_utils import interruptible_sleep
         from .tool_execution import _active_turn_cancel
