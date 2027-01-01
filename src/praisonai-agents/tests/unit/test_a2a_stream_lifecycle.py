@@ -110,6 +110,25 @@ def test_stream_cancel_via_running_handle():
     assert running == {}
 
 
+def test_cancel_after_call_finishes_before_stream_resumes():
+    store = TaskStore()
+    task = _new_task(store)
+
+    def cancel(future):
+        store.cancel_task(task.id)
+        future.cancel()
+
+    class CancelOnDone(dict):
+        def __setitem__(self, task_id, future):
+            super().__setitem__(task_id, future)
+            future.add_done_callback(cancel)
+
+    events = asyncio.run(_consume(stream_agent_response(
+        _Team(), "x", task.id, task_store=store, running=CancelOnDone())))
+    assert any('"cancelled"' in event for event in events)
+    assert not any('"completed"' in event or "task.artifact" in event for event in events)
+
+
 class _Counting:
     calls = 0
 

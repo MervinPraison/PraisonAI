@@ -96,6 +96,11 @@ class TaskStore:
         """
         return self._tasks.get(task_id)
     
+    def _is_working(self, task_id: str) -> bool:
+        """Whether the task may still run. A cancelled task may already be evicted."""
+        task = self.get_task(task_id)
+        return task is not None and task.status.state == TaskState.WORKING
+
     def update_status(
         self, 
         task_id: str, 

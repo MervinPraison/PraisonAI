@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -78,6 +79,97 @@ def test_store_evicts_when_tasks_finish(monkeypatch):
     assert len(store.list_tasks()) == 2
     # The task that just finished is kept for the caller's response.
     assert store.get_task(live[-1].id) is not None
+
+
+async def _send(a2a, mode, prompt):
+    params = {
+        "message": {"messageId": prompt, "contextId": "same", "role": "user", "parts": [{"text": prompt}]},
+        "configuration": {"returnImmediately": mode == "background"},
+    }
+    if mode == "stream":
+        response = await a2a._handle_message_stream(prompt, params)
+        return "".join([event async for event in response.body_iterator])
+    return (await a2a._handle_message_send(prompt, params)).body.decode()
+
+
+@asynccontextmanager
+async def _queued_turn(mode):
+    from praisonaiagents.ui.a2a import A2A
+
+    lock = threading.Lock()
+    waiting, finished = threading.Event(), threading.Event()
+
+    class WatchedLock:
+        def __enter__(self):
+            waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+            finished.set()
+
+    class Recorder:
+        def __init__(self):
+            self._turn_lock = WatchedLock()
+            self.calls = []
+
+        def chat(self, prompt):
+            self.calls.append(prompt)
+            return prompt
+
+    a2a = A2A(agent=Recorder())
+    with lock:
+        request = asyncio.create_task(_send(a2a, mode, "queued"))
+        assert await asyncio.to_thread(waiting.wait, 5)
+        (task,) = a2a.task_store.list_tasks()
+        assert task.status.state == TaskState.WORKING
+        yield a2a, task, request
+    assert await asyncio.to_thread(finished.wait, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["send", "background", "stream"])
+async def test_cancel_queued_turn_skips_chat(mode):
+    import json
+
+    async with _queued_turn(mode) as (a2a, task, request):
+        reply = a2a._handle_tasks_cancel("cancel", {"id": task.id})
+        assert json.loads(reply.body)["result"]["status"]["state"] == "cancelled"
+
+    response = await request
+    if mode != "background":
+        assert '"cancelled"' in response and '"completed"' not in response
+    assert a2a.agent.calls == []
+    cancelled = a2a.task_store.get_task(task.id)
+    assert cancelled.status.state == TaskState.CANCELLED
+    assert not cancelled.artifacts and len(cancelled.history) == 1
+    assert '"completed"' in await _send(a2a, "send", "next")
+    assert a2a.agent.calls == ["next"]
+
+
+@pytest.mark.asyncio
+async def test_queued_turn_runs_when_not_cancelled():
+    async with _queued_turn("send") as (a2a, task, request):
+        assert a2a.agent.calls == []
+
+    assert '"completed"' in await request
+    assert a2a.task_store.get_task(task.id).status.state == TaskState.COMPLETED
+    assert a2a.agent.calls == ["queued"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["background", "stream"])
+async def test_evicted_cancelled_turn_skips_chat(mode, monkeypatch):
+    from praisonaiagents.ui.a2a import task_store
+
+    monkeypatch.setattr(task_store, "_MAX_TASKS", 1)
+    async with _queued_turn(mode) as (a2a, task, request):
+        a2a._handle_tasks_cancel("cancel", {"id": task.id})
+        await request
+        a2a.task_store.create_task(_msg())
+        assert a2a.task_store.get_task(task.id) is None
+
+    assert a2a.agent.calls == []
 
 
 @pytest.mark.asyncio

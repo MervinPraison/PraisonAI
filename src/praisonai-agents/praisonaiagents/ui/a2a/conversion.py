@@ -6,7 +6,7 @@ Convert between A2A protocol messages and PraisonAI internal format.
 
 import json
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from praisonaiagents.ui.a2a.types import (
     Message,
@@ -133,18 +133,23 @@ def find_a2ui_tool_result(
     return None
 
 
-def chat_in_turn(agent: Any, user_input: str) -> Tuple[Any, List[Dict[str, Any]]]:
+def chat_in_turn(
+    agent: Any, user_input: str, *, wanted: Optional[Callable[[], bool]] = None,
+) -> Tuple[Any, List[Dict[str, Any]]]:
     """Return the agent's reply and its history as it was when that turn ended.
 
     Read later, the history can already hold the turn of another request. It is
     empty when the turn left none, such as when a guardrail refused the input.
-    A turn cut by its time limit or a cancel raises on every model route.
+    A turn no longer wanted after the wait returns (None, []) without calling
+    the agent. A turn cut while running raises on every model route.
     """
     from praisonaiagents.agent.chat_mixin import _chat_or_raise_if_cut
     from praisonaiagents.agent.turn_lock import serial_turn
 
     @serial_turn
     def turn(agent):
+        if wanted is not None and not wanted():
+            return None, []
         before = (getattr(agent, "chat_history", None) or [None])[-1]
         response = _chat_or_raise_if_cut(agent, user_input)
         history = list(getattr(agent, "chat_history", None) or [])

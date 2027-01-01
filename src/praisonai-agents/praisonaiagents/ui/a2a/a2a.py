@@ -305,16 +305,13 @@ class A2A:
         """Run the agent or team on ``context_id``'s own history. Returns the reply and that history."""
         from praisonaiagents.ui.a2a.conversion import chat_in_turn
 
+        def wanted():
+            return self.task_store._is_working(task_id)
+
         entity = self._conversations.get(context_id)
         if self.agent:
-            return chat_in_turn(entity, user_input)
-        return entity.start(user_input, wanted=lambda: not self._is_cancelled(task_id)), None
-
-    def _is_cancelled(self, task_id: str) -> bool:
-        from praisonaiagents.ui.a2a.types import TaskState
-
-        task = self.task_store.get_task(task_id)
-        return task is not None and task.status.state == TaskState.CANCELLED
+            return chat_in_turn(entity, user_input, wanted=wanted)
+        return entity.start(user_input, wanted=wanted), None
 
     async def _handle_message_send(self, request_id, params: dict, v1: bool = False):
         """Handle message/send — create task, run agent, return result."""
