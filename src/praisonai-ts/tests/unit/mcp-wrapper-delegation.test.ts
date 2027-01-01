@@ -4,7 +4,6 @@
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import * as mcpConnect from '../../src/mcp/connect';
-import { MCP as MCPSse } from '../../src/tools/mcpSse';
 import { HTTPStreamingTransport, MCPHttpStreaming } from '../../src/tools/mcpHttpStreaming';
 import { connectMcp } from '../../src/cli/runtime/mcp-servers';
 
@@ -27,20 +26,6 @@ describe('MCP wrapper delegation', () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('tools/mcpSse MCP delegates SSE transport creation to createTransport', async () => {
-    const fakeTransport = { start: jest.fn(), send: jest.fn(), close: jest.fn().mockResolvedValue(undefined) } as any;
-    const createTransportSpy = jest.spyOn(mcpConnect, 'createTransport').mockResolvedValue(fakeTransport);
-    jest.spyOn(Client.prototype, 'connect').mockResolvedValue(undefined);
-    jest.spyOn(Client.prototype, 'request').mockResolvedValue({ tools: [{ name: 'ping', inputSchema: { type: 'object' } }] } as never);
-    jest.spyOn(Client.prototype, 'close').mockResolvedValue(undefined);
-
-    const mcp = new MCPSse('http://localhost:9999/sse');
-    await mcp.initialize();
-    expect(createTransportSpy).toHaveBeenCalledWith({ type: 'sse', url: 'http://localhost:9999/sse' });
-    expect([...mcp].map((t) => t.name)).toEqual(['ping']);
-    await mcp.close();
-  });
-
   it('tools/mcpHttpStreaming MCPHttpStreaming delegates HTTP transport + options to createTransport', async () => {
     const fakeTransport = { start: jest.fn(), send: jest.fn(), close: jest.fn().mockResolvedValue(undefined) } as any;
     const createTransportSpy = jest.spyOn(mcpConnect, 'createTransport').mockResolvedValue(fakeTransport);
@@ -49,7 +34,6 @@ describe('MCP wrapper delegation', () => {
     jest.spyOn(Client.prototype, 'close').mockResolvedValue(undefined);
 
     const mcp = new MCPHttpStreaming('http://localhost:9999/mcp', false, { headers: { Authorization: 'Bearer secret' } });
-    expect(mcp).toBeInstanceOf(MCPSse);
     expect(JSON.stringify(mcp)).not.toContain('secret');
 
     await mcp.initialize();

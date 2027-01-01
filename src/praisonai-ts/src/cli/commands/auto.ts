@@ -24,7 +24,8 @@ export async function execute(args: string[], options: AutoOptions): Promise<voi
   const config = resolveConfig(options);
 
   if (!topic) {
-    return exitMissingArg(outputFormat, 'Please provide a topic for auto-generation', 'Usage: praisonai-ts auto "Create a research team"');
+    return exitMissingArg(outputFormat, 'Please provide a topic for auto-generation',
+      () => pretty.dim('Usage: praisonai-ts auto "Create a research team"'));
   }
 
   const patterns = COMMANDS.auto.flags?.find(({ name }) => name === 'pattern')?.enum ?? [];

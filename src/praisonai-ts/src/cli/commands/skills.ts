@@ -5,10 +5,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { SkillManager, createSkillManager, Skill } from '../../skills';
-import { outputJson, formatSuccess } from '../output/json';
+import { outputJson, formatSuccess, formatError } from '../output/json';
 import * as pretty from '../output/pretty';
 import { EXIT_CODES } from '../spec/cli-spec';
-import { exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
+import { ERROR_CODES, exitMissingArg, exitWithError, handleCommandError } from '../output/errors';
 import { printCommandHelp } from '../output/help';
 
 export interface SkillsOptions {
@@ -150,7 +150,12 @@ async function validateSkill(manager: SkillManager, args: string[], outputFormat
       }
     }
   } catch (error) {
-    await handleCommandError(outputFormat, error);
+    if (outputFormat === 'json') {
+      outputJson(formatError(ERROR_CODES.UNKNOWN, error instanceof Error ? error.message : String(error)));
+    } else {
+      await pretty.error(`Validation error: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    process.exit(EXIT_CODES.RUNTIME_ERROR);
   }
 }
 

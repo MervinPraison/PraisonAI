@@ -17,11 +17,14 @@
  * Tools, hooks, knowledge, learnings, budget, approval and the model client
  * stay shared with the template. So does a memory file or a custom memory
  * store, because sharing it between conversations is what it is for.
- * `Agent` subclasses (including `#private` fields) are isolated by `forkAgent()`.
  * An object that is not an SDK Agent (a test double, a custom `chat()` object)
  * cannot be copied safely and is used as it is, as in Python.
+ *
+ * An agent that came from a function (`agents: [() => new MyAgent()]`) is not
+ * copied: the function makes one for each conversation.
  */
 import { Logger } from '../utils/logger';
+import { explainCopyError, makerOf } from '../agent/agent-source';
 import { forkAgent, isSdkAgent, prepareAgent, sharesMemory } from '../agent/fork';
 import { servedEvents, type Answerer, type ServedEvent } from '../agent/served-events';
 import type { Agent, AgentStreamOptions } from '../agent/simple';
@@ -75,6 +78,8 @@ export class AgentSessions {
         const turn = await this.open(template, sessionId);
         try {
             return await use(turn.agent);
+        } catch (error) {
+            throw explainCopyError(error, template, this.server);
         } finally {
             turn.close();
         }
@@ -91,6 +96,8 @@ export class AgentSessions {
         try {
             if (history && isSdkAgent(turn.agent)) (turn.agent as any).setHistory(history);
             yield* servedEvents(turn.agent, message, turnOptions);
+        } catch (error) {
+            throw explainCopyError(error, template, this.server);
         } finally {
             turn.close();
         }
@@ -108,13 +115,16 @@ export class AgentSessions {
 
     /** The agent for one turn, once the earlier turns of its session are over. */
     private async open<T extends Answerer>(template: T, sessionId?: string): Promise<{ agent: T; close(): void }> {
-        if (!isSdkAgent(template)) return { agent: template, close: () => {} };
-        await this.prepare(template);
+        const agent = template as unknown as Agent;
+        const made = makerOf(template) !== undefined;
+        if (!isSdkAgent(template) && !made) return { agent: template, close: () => {} };
+        // An agent of its own prepares itself on its first turn.
+        if (!made) await this.prepare(agent);
         if (sessionId === undefined) return { agent: forkAgent(template), close: () => {} };
 
         const key = this.key(template, sessionId);
         const entry = this.sessions.get(key)
-            ?? { agent: forkAgent(template, savedSessionId(template, sessionId)), tail: Promise.resolve(), pending: 0 };
+            ?? { agent: forkAgent(template, savedSessionId(agent, sessionId)), tail: Promise.resolve(), pending: 0 };
         this.sessions.delete(key);
         this.sessions.set(key, entry);
         entry.pending++;
