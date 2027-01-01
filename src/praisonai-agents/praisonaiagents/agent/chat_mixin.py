@@ -307,6 +307,91 @@ class _ContextVarCM:
         return False
 
 
+_STREAM_EMITTER_CLS_CACHE = {}
+_DEFAULT_EMITTER_GETTER = None  # lazily bound to ToolExecutionMixin._get_existing_stream_emitter
+
+
+def _stream_emitter_class_info(cls):
+    global _DEFAULT_EMITTER_GETTER
+    if _DEFAULT_EMITTER_GETTER is None:
+        from .tool_execution import ToolExecutionMixin
+        _DEFAULT_EMITTER_GETTER = ToolExecutionMixin._get_existing_stream_emitter
+    cls_getter = getattr(cls, "_get_existing_stream_emitter", None)
+    has_custom_getter = cls_getter is not None and cls_getter is not _DEFAULT_EMITTER_GETTER
+    class_emitter = None
+    for c in cls.__mro__:
+        c_dict = c.__dict__
+        if "stream_emitter" in c_dict:
+            val = c_dict["stream_emitter"]
+            if not isinstance(val, property):
+                class_emitter = val
+            break
+    if cls.__name__ == "Agent" and cls.__module__ == "praisonaiagents.agent.agent":
+        single_mangled = "_Agent__stream_emitter"
+        mangled_keys = ()
+    else:
+        keys = tuple(
+            f"_{stripped}__stream_emitter" if stripped else "__stream_emitter"
+            for c in cls.__mro__
+            if c is not object and (c.__name__ == "Agent" or not c.__module__.startswith("praisonaiagents.agent."))
+            for stripped in (c.__name__.lstrip("_"),)
+        )
+        if len(keys) == 1:
+            single_mangled, mangled_keys = keys[0], ()
+        else:
+            single_mangled, mangled_keys = None, keys
+    info = (has_custom_getter, single_mangled, mangled_keys, class_emitter)
+    if len(_STREAM_EMITTER_CLS_CACHE) >= 256:
+        _STREAM_EMITTER_CLS_CACHE.clear()
+    _STREAM_EMITTER_CLS_CACHE[cls] = info
+    return info
+
+
+def _existing_stream_emitter(agent):
+    """Return an already-initialized stream emitter without triggering lazy creation."""
+    inst_dict = getattr(agent, "__dict__", None)
+    if inst_dict is not None:
+        inst_getter = inst_dict.get("_get_existing_stream_emitter")
+        if inst_getter is not None:
+            return inst_getter()
+    cls = type(agent)
+    info = _STREAM_EMITTER_CLS_CACHE.get(cls)
+    if info is None:
+        info = _stream_emitter_class_info(cls)
+    has_custom_getter, single_mangled, mangled_keys, class_emitter = info
+    if has_custom_getter:
+        emitter = agent._get_existing_stream_emitter()
+        if emitter is not None:
+            return emitter
+    if inst_dict is not None:
+        emitter = inst_dict.get("_stream_emitter")
+        if emitter is not None:
+            return emitter
+        if single_mangled is not None:
+            emitter = inst_dict.get(single_mangled)
+            if emitter is not None:
+                return emitter
+        elif mangled_keys:
+            for key in mangled_keys:
+                emitter = inst_dict.get(key)
+                if emitter is not None:
+                    return emitter
+        emitter = inst_dict.get("stream_emitter")
+        if emitter is not None:
+            return emitter
+    return class_emitter
+
+
+def _emitter_is_active(emitter) -> bool:
+    """True when ``emitter`` actually needs StreamEvent objects built and delivered."""
+    if emitter is None:
+        return False
+    has_cb = getattr(emitter, "has_callbacks", None)
+    if has_cb is None:
+        return callable(getattr(emitter, "emit", None))
+    return bool(has_cb or getattr(emitter, "_collect_metrics", False))
+
+
 class _ReplyCounter:
     __slots__ = ("_agent", "_model")
 
@@ -643,24 +728,14 @@ def _turn_results(agent):
     return slot[3] if slot is not None and slot[0] is agent else None
 
 
-@contextlib.contextmanager
 def _bind_turn_loop_guard(slot):
     """Bind ``slot`` to ``_turn_loop_guard`` for one step, restoring the prior slot on exit."""
-    token = _turn_loop_guard.set(slot)
-    try:
-        yield
-    finally:
-        _turn_loop_guard.reset(token)
+    return _ContextVarCM(_turn_loop_guard, slot)
 
 
-@contextlib.contextmanager
 def _loop_window_scope(agent, window):
     """Let every turn of ``agent`` started in this block share the loop detector ``window``."""
-    token = _run_loop_window.set((agent, window))
-    try:
-        yield
-    finally:
-        _run_loop_window.reset(token)
+    return _ContextVarCM(_run_loop_window, (agent, window))
 
 
 def _redacted(exc):
@@ -2274,13 +2349,16 @@ class ChatMixin:
         
         # Use openai_client's build_messages method if available
         if self._openai_client is not None:
+            session_history = self._load_session_history()
+            in_mem_history = self._history_with_images(self.chat_history) if self.chat_history else []
+            combined_history = (session_history + in_mem_history) if session_history else in_mem_history
             messages, original_prompt = self._openai_client.build_messages(
                 prompt=prompt,
                 system_prompt=self._build_system_prompt(
                     tools=tools,
                     memory_prefetch_context=memory_prefetch_context,
                 ),
-                chat_history=self._load_session_history() + self._history_with_images(self.chat_history or []),
+                chat_history=combined_history,
                 output_json=None if use_native_format else output_json,
                 output_pydantic=None if use_native_format else output_pydantic
             )
@@ -3451,7 +3529,8 @@ class ChatMixin:
 
     def _history_with_images(self, history):
         """``history`` for a request, with the images that were sent in earlier turns."""
-        history = list(history)
+        if not isinstance(history, list):
+            history = list(history)
         if all(type(message) is dict for message in history):
             return history
         from .attachments import resolve_attachment_model_name, with_history_images
@@ -3749,7 +3828,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         from ..llm.llm import _bind_agent_request_limiter
 
         llm, index, current = self.llm_instance, 0, self.llm
-        stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
+        _em = _existing_stream_emitter(self)
+        stream_cb = _em.emit if _em is not None else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
         internal = llm_kwargs.pop("internal", False)
         if internal and self._reflection_config and self._reflection_config.llm:
@@ -3786,10 +3866,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         from ..llm.llm import _bind_agent_request_limiter
 
         llm, index, current = self.llm_instance, 0, self.llm
-        stream_cb = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
+        emitter = _existing_stream_emitter(self)
+        stream_cb = emitter.emit if emitter is not None else None
         llm_kwargs, tools_ran = self._track_tool_runs(llm_kwargs)
         heard = {"answer_streamed": False}
-        emitter = getattr(self, 'stream_emitter', None)
         if llm_kwargs.get("stream") and emitter is not None and (
                 emitter.has_callbacks or emitter.get_metrics() is not None):
             cb = llm_kwargs.get("stream_callback")
@@ -4407,10 +4487,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         from ..streaming.events import StreamEventType
 
         base = stream_callback
-        if base is None and hasattr(self, "stream_emitter"):
-            base = getattr(self.stream_emitter, "emit", None)
         if base is None:
-            return stream_callback
+            _em = _existing_stream_emitter(self)
+            base = getattr(_em, "emit", None) if _em is not None else None
 
         def _record(event):
             try:
@@ -4422,6 +4501,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     state["answer_streamed"] = True
             except Exception:  # observability must never break the stream
                 logger.debug("Failed to track streamed answer text", exc_info=True)
+
+        if base is None:
+            return _record
 
         import inspect
 
@@ -4686,7 +4768,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 system_prompt=None  # Already included in messages from _build_messages()
             )
             # Update messages in-place so callers see the changes
-            messages[:] = compacted_messages
+            if compacted_messages is not messages:
+                messages[:] = compacted_messages
         except Exception as _ce:
             # Fallback to original messages if proactive handling fails
             if getattr(self, '_strict_hooks', False):
@@ -4753,7 +4836,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # surface as chat(stream=True) -> None (#5737).
             try:
                 # First attempt: try with streaming enabled for better user experience
-                stream_callback = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
+                stream_emitter = _existing_stream_emitter(self)
+                stream_callback = stream_emitter.emit if stream_emitter is not None else None
                 streaming_response = run_completion(
                     cancel_token=cancel_token,
                     messages=messages,
@@ -4804,7 +4888,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # NEW: Unified protocol dispatch path (Issue #1304, #1362)
             # UNIFIED: Single protocol-driven dispatch path (fixes DRY violation)
             # All LLM providers now go through unified dispatcher for consistency and maintainability
-            stream_callback = self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
+            stream_emitter = _existing_stream_emitter(self)
+            stream_callback = stream_emitter.emit if stream_emitter is not None else None
             _raise_failed_stream_request(self)
             if request_error is not None:
                 raise request_error
@@ -4982,9 +5067,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     # Forward the active stream callback so streaming consumers
                     # receive the MODEL_FALLBACK event when this follows a
                     # streaming request.
-                    _sync_stream_callback = (
-                        self.stream_emitter.emit if hasattr(self, 'stream_emitter') else None
-                    )
+                    _em = _existing_stream_emitter(self)
+                    _sync_stream_callback = _em.emit if _em is not None else None
                     self._emit_model_fallback(
                         from_model=current_model,
                         to_model=next_model,
@@ -5457,8 +5541,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # first; sync adapters raise "Streaming is not supported", which must fall back.
             try:
                 # First attempt: try with streaming enabled for better user experience
-                if stream_callback is None and hasattr(self, 'stream_emitter'):
-                    stream_callback = getattr(self.stream_emitter, 'emit', None)
+                if stream_callback is None:
+                    _em = _existing_stream_emitter(self)
+                    stream_callback = getattr(_em, 'emit', None) if _em is not None else None
                 final_response = self._unified_dispatcher.chat_completion(
                     **adapter_kwargs,
                     **self._loop_usage_kwargs(),
@@ -5511,8 +5596,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # Execute unified dispatch with all necessary parameters
         # Includes all parameters from both legacy paths to ensure full compatibility
         try:
-            if stream_callback is None and hasattr(self, 'stream_emitter'):
-                stream_callback = getattr(self.stream_emitter, 'emit', None)
+            if stream_callback is None:
+                _em = _existing_stream_emitter(self)
+                stream_callback = getattr(_em, 'emit', None) if _em is not None else None
             final_response = self._unified_dispatcher.chat_completion(
                 **adapter_kwargs,
                 **self._loop_usage_kwargs(),
@@ -5656,9 +5742,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # Includes all parameters from both legacy paths to ensure full compatibility
         heard = {"answer_streamed": False}
         try:
-            if stream_callback is None and hasattr(self, 'stream_emitter'):
-                stream_callback = getattr(self.stream_emitter, 'emit', None)
-            if stream and getattr(getattr(self, "stream_emitter", None), "has_callbacks", False):
+            _em = _existing_stream_emitter(self)
+            if stream_callback is None and _em is not None:
+                stream_callback = getattr(_em, 'emit', None)
+            if stream and _em is not None and getattr(_em, "has_callbacks", False):
                 stream_callback = self._track_recovery_stream(stream_callback, heard)
             adapter = getattr(dispatcher, "adapter", None)
             dispatched_llm = adapter.llm if isinstance(adapter, LiteLLMAdapter) else None
@@ -7476,7 +7563,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     tools=tools,
                     system_prompt=None  # Already included in messages from _build_messages()
                 )
-                messages[:] = compacted_messages
+                if compacted_messages is not messages:
+                    messages[:] = compacted_messages
             except Exception as _ce2:
                 if getattr(self, '_strict_hooks', False):
                     raise
@@ -8852,17 +8940,37 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if reason and getattr(self, "_last_stop_reason", "completed") == "completed":
                             self._last_stop_reason = reason
                     
-                    # Import StreamEvent types for event emission
-                    from ..streaming.events import StreamEvent, StreamEventType
+                    # Resolve stream emitter once before the loop so silent streams
+                    # avoid allocating StreamEventEmitter or per-chunk StreamEvent objects.
                     import time as time_module
-                    
+                    from ..llm._fast_views import FastView as _FastView
+                    _stream_emitter = _existing_stream_emitter(self)
+                    _emit_stream = _emitter_is_active(_stream_emitter)
+                    StreamEvent = StreamEventType = None
+                    if _emit_stream:
+                        from ..streaming.events import StreamEvent, StreamEventType
+                    from .memory_mixin import MemoryMixin as _MemoryMixin
+                    _persist_fn = getattr(self, "_persist_assistant_delta", None)
+                    _persist_overridden = (
+                        _persist_fn is not None
+                        and getattr(_persist_fn, "__func__", None) is not _MemoryMixin._persist_assistant_delta
+                    )
+                    _store = getattr(self, "_session_store", None)
+                    _can_persist_delta = _persist_overridden or (
+                        _store is not None
+                        and getattr(self, "_session_id", None) is not None
+                        and getattr(_store, "upsert_partial_assistant_message", None) is not None
+                        and not self._is_ephemeral()
+                    )
+
                     # Emit REQUEST_START event
                     request_start_perf = time_module.perf_counter()
-                    self.stream_emitter.emit(StreamEvent(
-                        type=StreamEventType.REQUEST_START,
-                        timestamp=request_start_perf,
-                        metadata={"model": self.llm, "message_count": len(messages)}
-                    ))
+                    if _emit_stream:
+                        _stream_emitter.emit(StreamEvent(
+                            type=StreamEventType.REQUEST_START,
+                            timestamp=request_start_perf,
+                            metadata={"model": self.llm, "message_count": len(messages)}
+                        ))
                     
                     # Trace parity with the non-streaming path (F-11): one
                     # llm_request / llm_response pair per streamed model call.
@@ -8886,24 +8994,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         provider_stream = _model_middleware.tee(provider_stream)
                     
                     # Emit HEADERS_RECEIVED event
-                    self.stream_emitter.emit(StreamEvent(
-                        type=StreamEventType.HEADERS_RECEIVED,
-                        timestamp=time_module.perf_counter()
-                    ))
+                    if _emit_stream:
+                        _stream_emitter.emit(StreamEvent(
+                            type=StreamEventType.HEADERS_RECEIVED,
+                            timestamp=time_module.perf_counter()
+                        ))
                     
                     # Stream the response chunks without display
-                    response_text = ""
+                    response_parts = []
                     response_reasoning = []
                     stream_tool_calls = _StreamToolCalls()
                     first_token_emitted = False
                     last_content_time = None
                     # Track the text of the phase currently streaming so a
                     # GeneratorExit (consumer Ctrl-C) recovers *that* phase's
-                    # answer. Before tools this is response_text; after tools it
+                    # answer. Before tools this is response_parts; after tools it
                     # becomes the post-tool follow-up answer. Without this the
                     # interrupt handler would force a stale (usually empty)
                     # pre-tool response_text over the real answer (Issue #5407).
-                    active_stream = {"text": "", "after_tools": False}
+                    active_stream = {"parts": response_parts, "text": "", "after_tools": False}
                     
                     _stream_usage = None
                     # Only what check_stream_end needs: keeping every chunk of a long
@@ -8929,71 +9038,89 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         nonlocal _part_budget_error
                         _part_budget_error = exc
 
-                    provider_stream = continue_cut_stream(
-                        provider_stream, completion_args["messages"], _continuation,
-                        _continue_with(completion_args, _record_part, _set_part_budget_error), _close_quietly)
+                    _wrapped_continuation = _continuation.remaining > 0
+                    if _wrapped_continuation:
+                        provider_stream = continue_cut_stream(
+                            provider_stream, completion_args["messages"], _continuation,
+                            _continue_with(completion_args, _record_part, _set_part_budget_error), _close_quietly)
                     # A typed answer is the text of the last round only: hold each round's
                     # text until it is known that no tool call follows it.
                     _hold_text = bool(schema_model and completion_args.get("tools"))
-                    for chunk in provider_stream:
-                        _last = chunk
-                        if getattr(chunk, "usage", None):
-                            _stream_usage = chunk
-                        # Azure opens with a content-filter chunk and usage
-                        # chunks carry no choices; skip them, as the follow-up
-                        # loop below does (F-10).
-                        if not chunk.choices:
-                            continue
-                        if getattr(chunk.choices[0], "finish_reason", None):
-                            _finish = chunk
-                        delta = chunk.choices[0].delta
-                        reasoning = getattr(delta, "reasoning_content", None)
-                        if isinstance(reasoning, str) and reasoning:
-                            response_reasoning.append(reasoning)
-                            if self.stream_emitter is not None:
-                                self.stream_emitter.emit(StreamEvent(
-                                    type=StreamEventType.DELTA_TEXT,
-                                    timestamp=time_module.perf_counter(),
-                                    content=reasoning,
-                                    is_reasoning=True,
-                                ))
-                        
-                        # Ignore empty opening deltas when tracking emitted text.
-                        if delta.content:
+                    try:
+                        for chunk in provider_stream:
+                            _last = chunk
+                            if getattr(chunk, "usage", None):
+                                _stream_usage = chunk
+                            # Azure opens with a content-filter chunk and usage
+                            # chunks carry no choices; skip them, as the follow-up
+                            # loop below does (F-10).
+                            choices = chunk.choices
+                            if not choices:
+                                continue
+                            choice0 = choices[0]
+                            if getattr(choice0, "finish_reason", None):
+                                _finish = chunk
+                            delta = choice0.delta
+                            reasoning = (
+                                delta._raw.get("reasoning_content")
+                                if isinstance(delta, _FastView)
+                                else getattr(delta, "reasoning_content", None)
+                            )
+                            if isinstance(reasoning, str) and reasoning:
+                                response_reasoning.append(reasoning)
+                                if _emit_stream:
+                                    _stream_emitter.emit(StreamEvent(
+                                        type=StreamEventType.DELTA_TEXT,
+                                        timestamp=time_module.perf_counter(),
+                                        content=reasoning,
+                                        is_reasoning=True,
+                                    ))
+                            
+                            # Ignore empty opening deltas when tracking emitted text.
                             chunk_content = delta.content
-                            response_text += chunk_content
-                            last_content_time = time_module.perf_counter()
+                            if chunk_content:
+                                response_parts.append(chunk_content)
+                                if _emit_stream:
+                                    last_content_time = time_module.perf_counter()
+                                    # Emit FIRST_TOKEN on first content
+                                    if not first_token_emitted:
+                                        _stream_emitter.emit(StreamEvent(
+                                            type=StreamEventType.FIRST_TOKEN,
+                                            timestamp=last_content_time,
+                                            content=chunk_content
+                                        ))
+                                        first_token_emitted = True
+                                    else:
+                                        # Emit DELTA_TEXT for subsequent tokens
+                                        _stream_emitter.emit(StreamEvent(
+                                            type=StreamEventType.DELTA_TEXT,
+                                            timestamp=last_content_time,
+                                            content=chunk_content
+                                        ))
+                                
+                                # Flush the growing partial turn so an interrupt
+                                # mid stream retains it in the store (Issue #5407,
+                                # debounced).
+                                if _can_persist_delta:
+                                    if _persist_overridden or time_module.monotonic() - getattr(self, "_partial_persist_last", 0.0) >= 0.2:
+                                        self._persist_assistant_delta("".join(response_parts))
+                                if not _hold_text:
+                                    _yielded_text = True
+                                    yield chunk_content
                             
-                            # Emit FIRST_TOKEN on first content
-                            if not first_token_emitted:
-                                self.stream_emitter.emit(StreamEvent(
-                                    type=StreamEventType.FIRST_TOKEN,
-                                    timestamp=last_content_time,
-                                    content=chunk_content
-                                ))
-                                first_token_emitted = True
-                            else:
-                                # Emit DELTA_TEXT for subsequent tokens
-                                self.stream_emitter.emit(StreamEvent(
-                                    type=StreamEventType.DELTA_TEXT,
-                                    timestamp=last_content_time,
-                                    content=chunk_content
-                                ))
-                            
-                            # Flush the growing partial turn so an interrupt
-                            # mid stream retains it in the store (Issue #5407,
-                            # debounced).
-                            active_stream["text"] = response_text
-                            self._persist_assistant_delta(response_text)
-                            if not _hold_text:
-                                _yielded_text = True
-                                yield chunk_content
-                        
-                        # Handle tool calls (accumulate but don't yield as chunks)
-                        if hasattr(delta, 'tool_calls') and delta.tool_calls:
-                            for tool_call_delta in delta.tool_calls:
-                                stream_tool_calls.add(tool_call_delta)
+                            # Handle tool calls (accumulate but don't yield as chunks)
+                            tool_calls = getattr(delta, 'tool_calls', None)
+                            if tool_calls:
+                                for tool_call_delta in tool_calls:
+                                    stream_tool_calls.add(tool_call_delta)
+                    finally:
+                        if not _wrapped_continuation:
+                            _close_quietly(provider_stream)
+                            provider_stream = None
                     
+                    response_text = "".join(response_parts)
+                    active_stream["text"] = response_text
+                    active_stream["parts"] = None
                     check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                     _stream_prompt_tokens = _stream_completion_tokens = 0
                     _stream_cost = None
@@ -9013,16 +9140,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _part_usage[0] or _part_usage[1]:
                         _stream_cost = (_stream_cost or 0) + _part_usage[2]
                     # Emit LAST_TOKEN and STREAM_END events after streaming loop
-                    if last_content_time:
-                        self.stream_emitter.emit(StreamEvent(
-                            type=StreamEventType.LAST_TOKEN,
-                            timestamp=last_content_time
+                    if _emit_stream:
+                        if last_content_time:
+                            _stream_emitter.emit(StreamEvent(
+                                type=StreamEventType.LAST_TOKEN,
+                                timestamp=last_content_time
+                            ))
+                        _stream_emitter.emit(StreamEvent(
+                            type=StreamEventType.STREAM_END,
+                            timestamp=time_module.perf_counter(),
+                            metadata={"response_length": len(response_text)}
                         ))
-                    self.stream_emitter.emit(StreamEvent(
-                        type=StreamEventType.STREAM_END,
-                        timestamp=time_module.perf_counter(),
-                        metadata={"response_length": len(response_text)}
-                    ))
                     _stream_trace.llm_response(
                         self.name,
                         duration_ms=(time_module.perf_counter() - request_start_perf) * 1000,
@@ -9095,6 +9223,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # text we just discarded (Issue #5407).
                             active_stream["after_tools"] = True
                             active_stream["text"] = ""
+                            active_stream["parts"] = None
                             # Add assistant message with tool calls to the round
                             assistant_message = {"role": "assistant", "content": response_text}
                             if response_reasoning:
@@ -9339,21 +9468,30 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 followup_args = _model_middleware.prepare(followup_args)
                             followup_args = _normalize_chat_params(followup_args)
 
+                            # Re-check emitter in case a tool registered callbacks.
+                            _stream_emitter = _existing_stream_emitter(self)
+                            _emit_stream = _emitter_is_active(_stream_emitter)
+                            if _emit_stream and StreamEvent is None:
+                                from ..streaming.events import StreamEvent, StreamEventType
+
                             # Bracket the follow-up with stream events so consumers
                             # see request/terminal telemetry for the answer too --
                             # the STREAM_END above referred only to the tool-call
                             # round, before any answer existed.
-                            self.stream_emitter.emit(StreamEvent(
-                                type=StreamEventType.REQUEST_START,
-                                timestamp=time_module.perf_counter(),
-                                metadata={
-                                    "model": self.llm,
-                                    "message_count": len(followup_args['messages']),
-                                    "phase": "post_tool_answer",
-                                }
-                            ))
+                            if _emit_stream:
+                                _stream_emitter.emit(StreamEvent(
+                                    type=StreamEventType.REQUEST_START,
+                                    timestamp=time_module.perf_counter(),
+                                    metadata={
+                                        "model": self.llm,
+                                        "message_count": len(followup_args['messages']),
+                                        "phase": "post_tool_answer",
+                                    }
+                                ))
 
-                            followup_text = ""
+                            followup_parts = []
+                            active_stream["parts"] = followup_parts
+                            active_stream["text"] = ""
                             followup_reasoning = []
                             followup_last_content_time = None
                             _followup_started = time_module.perf_counter()
@@ -9413,54 +9551,74 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 nonlocal _followup_part_budget_error
                                 _followup_part_budget_error = exc
 
-                            provider_stream = continue_cut_stream(
-                                provider_stream, _unprepared["messages"], _continuation,
-                                _continue_with(_unprepared, _record_followup_part, _set_followup_budget_error),
-                                _close_quietly)
-                            for followup_chunk in provider_stream:
-                                _last = followup_chunk
-                                if getattr(followup_chunk, "usage", None):
-                                    _followup_usage = followup_chunk
-                                if not followup_chunk.choices:
-                                    continue
-                                if getattr(followup_chunk.choices[0], "finish_reason", None):
-                                    _finish = followup_chunk
-                                _fdelta = followup_chunk.choices[0].delta
-                                _refusal = _refusal or getattr(_fdelta, "refusal", None)
-                                reasoning = getattr(_fdelta, "reasoning_content", None)
-                                if isinstance(reasoning, str) and reasoning:
-                                    followup_reasoning.append(reasoning)
-                                    if self.stream_emitter is not None:
-                                        self.stream_emitter.emit(StreamEvent(
-                                            type=StreamEventType.DELTA_TEXT,
-                                            timestamp=time_module.perf_counter(),
-                                            content=reasoning,
-                                            is_reasoning=True,
-                                        ))
-                                for _tcd in (getattr(_fdelta, 'tool_calls', None) or []):
-                                    _next_stream_calls.add(_tcd)
-                                piece = _fdelta.content
-                                if piece:
-                                    event_type = (
-                                        StreamEventType.FIRST_TOKEN
-                                        if followup_last_content_time is None
-                                        else StreamEventType.DELTA_TEXT
+                            _wrapped_followup = _continuation.remaining > 0
+                            if _wrapped_followup:
+                                provider_stream = continue_cut_stream(
+                                    provider_stream, _unprepared["messages"], _continuation,
+                                    _continue_with(_unprepared, _record_followup_part, _set_followup_budget_error),
+                                    _close_quietly)
+                            try:
+                                for followup_chunk in provider_stream:
+                                    _last = followup_chunk
+                                    if getattr(followup_chunk, "usage", None):
+                                        _followup_usage = followup_chunk
+                                    _fchoices = followup_chunk.choices
+                                    if not _fchoices:
+                                        continue
+                                    _fchoice0 = _fchoices[0]
+                                    if getattr(_fchoice0, "finish_reason", None):
+                                        _finish = followup_chunk
+                                    _fdelta = _fchoice0.delta
+                                    _refusal = _refusal or getattr(_fdelta, "refusal", None)
+                                    reasoning = (
+                                        _fdelta._raw.get("reasoning_content")
+                                        if isinstance(_fdelta, _FastView)
+                                        else getattr(_fdelta, "reasoning_content", None)
                                     )
-                                    followup_text += piece
-                                    followup_last_content_time = time_module.perf_counter()
-                                    self.stream_emitter.emit(StreamEvent(
-                                        type=event_type,
-                                        timestamp=followup_last_content_time,
-                                        content=piece,
-                                    ))
-                                    # Flush the post-tool answer incrementally too so
-                                    # an interrupt during the follow-up keeps it
-                                    # (Issue #5407, debounced).
-                                    active_stream["text"] = followup_text
-                                    self._persist_assistant_delta(followup_text)
-                                    if not _hold_text:
-                                        _yielded_text = True
-                                        yield piece
+                                    if isinstance(reasoning, str) and reasoning:
+                                        followup_reasoning.append(reasoning)
+                                        if _emit_stream:
+                                            _stream_emitter.emit(StreamEvent(
+                                                type=StreamEventType.DELTA_TEXT,
+                                                timestamp=time_module.perf_counter(),
+                                                content=reasoning,
+                                                is_reasoning=True,
+                                            ))
+                                    _ftool_calls = getattr(_fdelta, 'tool_calls', None)
+                                    if _ftool_calls:
+                                        for _tcd in _ftool_calls:
+                                            _next_stream_calls.add(_tcd)
+                                    piece = _fdelta.content
+                                    if piece:
+                                        followup_parts.append(piece)
+                                        if _emit_stream:
+                                            event_type = (
+                                                StreamEventType.FIRST_TOKEN
+                                                if followup_last_content_time is None
+                                                else StreamEventType.DELTA_TEXT
+                                            )
+                                            followup_last_content_time = time_module.perf_counter()
+                                            _stream_emitter.emit(StreamEvent(
+                                                type=event_type,
+                                                timestamp=followup_last_content_time,
+                                                content=piece,
+                                            ))
+                                        # Flush the post-tool answer incrementally too so
+                                        # an interrupt during the follow-up keeps it
+                                        # (Issue #5407, debounced).
+                                        if _can_persist_delta:
+                                            if _persist_overridden or time_module.monotonic() - getattr(self, "_partial_persist_last", 0.0) >= 0.2:
+                                                self._persist_assistant_delta("".join(followup_parts))
+                                        if not _hold_text:
+                                            _yielded_text = True
+                                            yield piece
+                            finally:
+                                if not _wrapped_followup:
+                                    _close_quietly(provider_stream)
+                                    provider_stream = None
+                            followup_text = "".join(followup_parts)
+                            active_stream["text"] = followup_text
+                            active_stream["parts"] = None
                             check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
                             _notice = ""
                             from .run_outcome import classify_finish_reason
@@ -9469,12 +9627,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 # Steps spent and still no answer: say so, as chat() does.
                                 from ..llm.llm import LLM
                                 _notice = LLM.STEP_LIMIT_FALLBACK_MESSAGE
-                                followup_last_content_time = time_module.perf_counter()
-                                self.stream_emitter.emit(StreamEvent(
-                                    type=StreamEventType.FIRST_TOKEN,
-                                    timestamp=followup_last_content_time,
-                                    content=_notice,
-                                ))
+                                if _emit_stream:
+                                    followup_last_content_time = time_module.perf_counter()
+                                    _stream_emitter.emit(StreamEvent(
+                                        type=StreamEventType.FIRST_TOKEN,
+                                        timestamp=followup_last_content_time,
+                                        content=_notice,
+                                    ))
                             _followup_prompt_tokens = _followup_completion_tokens = 0
                             _followup_cost = None
                             _followup_budget_error = _followup_part_budget_error
@@ -9492,16 +9651,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             _followup_completion_tokens += _followup_part_usage[1]
                             if _followup_part_usage[0] or _followup_part_usage[1]:
                                 _followup_cost = (_followup_cost or 0) + _followup_part_usage[2]
-                            if followup_last_content_time:
-                                self.stream_emitter.emit(StreamEvent(
-                                    type=StreamEventType.LAST_TOKEN,
-                                    timestamp=followup_last_content_time
+                            if _emit_stream:
+                                if followup_last_content_time:
+                                    _stream_emitter.emit(StreamEvent(
+                                        type=StreamEventType.LAST_TOKEN,
+                                        timestamp=followup_last_content_time
+                                    ))
+                                _stream_emitter.emit(StreamEvent(
+                                    type=StreamEventType.STREAM_END,
+                                    timestamp=time_module.perf_counter(),
+                                    metadata={"response_length": len(followup_text or _notice)}
                                 ))
-                            self.stream_emitter.emit(StreamEvent(
-                                type=StreamEventType.STREAM_END,
-                                timestamp=time_module.perf_counter(),
-                                metadata={"response_length": len(followup_text or _notice)}
-                            ))
                             _stream_trace.llm_response(
                                 self.name,
                                 duration_ms=(time_module.perf_counter() - _followup_started) * 1000,
@@ -9580,9 +9740,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # After a tool round the recoverable text is the post-tool
                     # follow-up answer, not the pre-tool response_text that was
                     # already discarded (Issue #5407).
-                    self._persist_assistant_delta(
-                        active_stream["text"], force=True
+                    _active_parts = active_stream["parts"]
+                    _partial_text = (
+                        "".join(_active_parts)
+                        if _active_parts is not None
+                        else active_stream["text"]
                     )
+                    self._persist_assistant_delta(_partial_text, force=True)
                     raise
                 except ToolExecutionError as e:
                     if _round_open:
@@ -10125,7 +10289,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         Emitted where a sync adapter refuses to stream; a no-op when nothing is
         listening, and never raises into the fallback.
         """
-        emitter = getattr(self, 'stream_emitter', None)
+        emitter = _existing_stream_emitter(self)
         if emitter is None or not getattr(emitter, 'has_callbacks', False):
             return
         try:
@@ -10146,7 +10310,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         Guarded by ``has_callbacks`` so it stays zero-overhead when nothing is
         listening, and never raises into the retry loop.
         """
-        emitter = getattr(self, 'stream_emitter', None)
+        emitter = _existing_stream_emitter(self)
         if emitter is None or not getattr(emitter, 'has_callbacks', False):
             return
         try:
@@ -10166,7 +10330,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         only visits synchronous callbacks. Same zero-overhead guard and
         never-raise contract as the sync path.
         """
-        emitter = getattr(self, 'stream_emitter', None)
+        emitter = _existing_stream_emitter(self)
         if emitter is None or not getattr(emitter, 'has_callbacks', False):
             return
         try:

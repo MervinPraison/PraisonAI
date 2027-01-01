@@ -82,11 +82,20 @@ _begun = contextvars.ContextVar("praisonai_agent_turn_begun", default=None)
 _turn_ids = contextvars.ContextVar("praisonai_agent_turn_ids", default={})
 
 
+_get_running_loop = getattr(asyncio, "_get_running_loop", None)
+_current_thread = threading.current_thread
+
+
 def _place():
+    if _get_running_loop is not None:
+        loop = _get_running_loop()
+        if loop is None:
+            return _current_thread()
+        return asyncio.current_task(loop) or _current_thread()
     try:
-        return asyncio.current_task() or threading.current_thread()
+        return asyncio.current_task() or _current_thread()
     except RuntimeError:  # no running loop
-        return threading.current_thread()
+        return _current_thread()
 
 
 _SKIP_ATTR_TYPES = frozenset({
@@ -571,19 +580,25 @@ def serial_aturn(method):
 def serial_stream_turn(method):
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
+        agent_id = id(self)
         held = _held.get()
-        if held.get(id(self)):
+        if held.get(agent_id):
             return (yield from method(self, *args, **kwargs))
         run_id, turn = uuid4().hex, _Turn()  # one turn, in no place while the stream is paused
         mark = [run_id]
         lock = _thread_lock(self)
+        last_ids = None
+        bound_ids = None
 
         def step(call, *values):
             """Run ``call`` as this turn. Plain code: it runs for every chunk."""
-            nonlocal turn
+            nonlocal turn, last_ids, bound_ids
             turn.place = _place()
             ids = _turn_ids.get()
-            token, ids_token = _turn.set(turn), _turn_ids.set({**ids, id(self): run_id})
+            if ids is not last_ids:
+                last_ids = ids
+                bound_ids = {**ids, agent_id: run_id}
+            token, ids_token = _turn.set(turn), _turn_ids.set(bound_ids)
             try:
                 return call(*values)
             finally:
@@ -597,8 +612,8 @@ def serial_stream_turn(method):
             # Mark on every step: a stream may resume or close in a fresh context
             # (thread pool), where a nested chat() would wait on itself.
             held = _held.get()
-            if not held.get(id(self)):
-                _held.set({**held, id(self): mark})
+            if not held.get(agent_id):
+                _held.set({**held, agent_id: mark})
             if _turn.get() is None:
                 return step(call, *values)
             with _waiting(self, lock):  # inside another turn, which waits for this step

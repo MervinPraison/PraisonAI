@@ -64,12 +64,28 @@ class OutputContinuation:
         return self.text + (text or "")
 
 
+_classify_finish_reason = None
+
+
+def _get_classify_finish_reason():
+    """Lazily resolve and cache ``classify_finish_reason`` without import-time coupling."""
+    global _classify_finish_reason
+    fn = _classify_finish_reason
+    if fn is None:
+        from ..agent.run_outcome import classify_finish_reason as fn
+        _classify_finish_reason = fn
+    return fn
+
+
 def is_cut(chunk_or_response: Any) -> bool:
     """True when a chat response, or the last chunk of a stream, says that the token limit cut it."""
-    from ..agent.run_outcome import classify_finish_reason
     choices = getattr(chunk_or_response, "choices", None)
-    return bool(choices) and classify_finish_reason(
-        getattr(choices[0], "finish_reason", None)) == "length_truncated"
+    if not choices:
+        return False
+    finish_reason = getattr(choices[0], "finish_reason", None)
+    if not finish_reason:
+        return False
+    return _get_classify_finish_reason()(finish_reason) == "length_truncated"
 
 
 def continue_cut_stream(
@@ -83,28 +99,48 @@ def continue_cut_stream(
     stop. ``close(stream)`` must not raise. An answer that calls a tool is never continued;
     ``calls_in_text(text)`` finds complete written calls in the reply so far.
     """
-    messages = list(messages)
+    if continuation.remaining <= 0:
+        try:
+            yield from stream
+        finally:
+            close(stream)
+        return
+    copied_messages: Optional[List[Dict[str, Any]]] = None
     reply_parts = []
     while True:
         text, cut, calls_tool = [], False, False
         try:
             for chunk in stream:
-                if getattr(chunk, "choices", None):
-                    delta = chunk.choices[0].delta
-                    if getattr(delta, "content", None):
-                        text.append(delta.content)
-                    calls_tool = calls_tool or bool(getattr(delta, "tool_calls", None))
-                    cut = cut or is_cut(chunk)
+                choices = getattr(chunk, "choices", None)
+                if choices:
+                    choice0 = choices[0]
+                    delta = choice0.delta
+                    content = getattr(delta, "content", None)
+                    if content:
+                        text.append(content)
+                    if not calls_tool and getattr(delta, "tool_calls", None):
+                        calls_tool = True
+                    if not cut:
+                        finish_reason = getattr(choice0, "finish_reason", None)
+                        if finish_reason and _get_classify_finish_reason()(finish_reason) == "length_truncated":
+                            cut = True
                 yield chunk
         finally:
             close(stream)
-        answer = "".join(text)
-        if cut and not calls_tool and calls_in_text is not None:
-            reply_parts.append(answer)
-            calls_tool = bool(calls_in_text("".join(reply_parts)))
-        if not continuation.take(messages, answer, cut and not calls_tool):
+        if not cut or calls_tool:
             return
-        stream = send(messages)
+        answer = "".join(text)
+        if not answer:
+            return
+        if calls_in_text is not None:
+            reply_parts.append(answer)
+            if calls_in_text("".join(reply_parts)):
+                return
+        if copied_messages is None:
+            copied_messages = list(messages)
+        if not continuation.take(copied_messages, answer, True):
+            return
+        stream = send(copied_messages)
         if stream is None:
             return
 
