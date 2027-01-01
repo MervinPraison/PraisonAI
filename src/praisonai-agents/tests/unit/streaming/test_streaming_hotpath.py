@@ -652,11 +652,44 @@ class TestIterStreamHotPathAndPersistence:
                 type(self).created = True
                 return fake
 
+        class _MangledSubclass(ToolExecutionMixin):
+            def __init__(self):
+                self.__stream_emitter = fake
+
+        class _CustomGetterSubclass(ToolExecutionMixin):
+            def _get_existing_stream_emitter(self):
+                return fake
+
         assert _existing_stream_emitter(_InstanceAttrSubclass()) is fake
         assert _existing_stream_emitter(_ClassAttrSubclass()) is fake
+        assert _existing_stream_emitter(_MangledSubclass()) is fake
+        assert _existing_stream_emitter(_CustomGetterSubclass()) is fake
         prop_obj = _PropertySubclass()
         assert _existing_stream_emitter(prop_obj) is None
         assert _PropertySubclass.created is False
+
+    def test_existing_stream_emitter_is_o1_on_agent_without_mro_scan(self, monkeypatch, tmp_path):
+        from praisonaiagents import Agent
+        from praisonaiagents.agent.chat_mixin import _existing_stream_emitter
+        from praisonaiagents.agent.tool_execution import ToolExecutionMixin
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        agent = Agent(instructions="x", llm="gpt-4o-mini", output="silent")
+
+        # Populate class cache first, then prove ToolExecutionMixin._get_existing_stream_emitter is bypassed.
+        assert _existing_stream_emitter(agent) is None
+        monkeypatch.setattr(
+            ToolExecutionMixin,
+            "_get_existing_stream_emitter",
+            lambda _self: (_ for _ in ()).throw(AssertionError("should not run MRO scan on Agent")),
+        )
+        assert _existing_stream_emitter(agent) is None
+        em = agent.stream_emitter
+        assert _existing_stream_emitter(agent) is em
+        # Instance-level override still respected.
+        agent._get_existing_stream_emitter = lambda: None
+        assert _existing_stream_emitter(agent) is None
 
     def test_overridden_persist_assistant_delta_is_still_called(self, monkeypatch, tmp_path):
         from praisonaiagents import Agent
