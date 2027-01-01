@@ -45,7 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Generic, List, Optional, Type, TypeVar, Union
+from typing import Any, Awaitable, Callable, Generic, List, Optional, Sequence, Type, TypeVar, Union
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,16 @@ _DEFAULT_MAX_SIZE = 10_000
 
 # Starts a reply that is sent again after a restart.
 RECOVERED_NOTE = "\u267b\ufe0f Recovered after restart — this reply may be a duplicate.\n\n"
+
+# Current and legacy lost-message restart notices sent after an unexpected stop.
+LOST_MESSAGE_NOTICE = (
+    "I was restarted before I could answer your message. Please send it again. "
+    "Check first whether part of it was already done."
+)
+_RESTART_NOTICE_TEXTS: tuple[str, ...] = (
+    LOST_MESSAGE_NOTICE,
+    "I was restarted before I could answer your message. Please send it again.",
+)
 
 # (file, row id) of the outbound rows this process is sending. Shared, because
 # two bots can open the same file.
@@ -488,17 +498,40 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
     def _key(self, row_id: int) -> tuple[str, int]:
         return (str(self.path.resolve()), row_id)
 
-    def _has_parked(self, platform: str, channel_id: str, reply_text: str, thread_id: str, reply_to: str) -> bool:
-        """Check whether this account has a durable record for the exact reply."""
+    def _has_parked(
+        self,
+        platform: str,
+        channel_id: str,
+        reply_text: Union[str, Sequence[str]],
+        thread_id: str,
+        reply_to: str,
+    ) -> bool:
+        """Check whether this account has a durable record for the exact reply.
+
+        When ``reply_text`` is a known restart-notice wording (or a sequence of
+        candidate texts), matches any wording in ``_RESTART_NOTICE_TEXTS`` (or
+        the supplied candidates) so notices parked before a wording update are
+        still recognized and never sent twice.
+        """
+        if isinstance(reply_text, str):
+            candidates: tuple[str, ...] = (
+                _RESTART_NOTICE_TEXTS if reply_text in _RESTART_NOTICE_TEXTS else (reply_text,)
+            )
+        else:
+            candidates = tuple(reply_text)
+        if not candidates:
+            return False
+        placeholders = ",".join("?" * len(candidates))
         with self._lock, self._connect() as conn:
             return conn.execute(
-                """SELECT 1 FROM outbound_entries
+                f"""SELECT 1 FROM outbound_entries
                    WHERE account IN ('', ?) AND platform = ? AND channel_id = ?
-                     AND reply_text = ? AND COALESCE(thread_id, '') = ? AND COALESCE(reply_to, '') = ?
+                     AND reply_text IN ({placeholders})
+                     AND COALESCE(thread_id, '') = ? AND COALESCE(reply_to, '') = ?
                      AND ts > ?
                    LIMIT 1""",
-                (self.account, platform, channel_id, reply_text, thread_id or '', reply_to or '',
-                 time.time() - self.ttl_seconds),
+                (self.account, platform, channel_id, *candidates,
+                 thread_id or '', reply_to or '', time.time() - self.ttl_seconds),
             ).fetchone() is not None
 
     async def begin_outbound(

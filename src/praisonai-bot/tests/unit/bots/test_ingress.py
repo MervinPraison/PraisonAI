@@ -270,3 +270,36 @@ class TestBotSessionManagerIngress:
         assert response == "ok"
         assert journal.pending_count() == 0
         assert journal.receive("telegram", "bot1", "chat1", "mid-1", {}) is None
+
+    def test_default_durable_delivery_wires_inbound_dlq_into_journal(self, tmp_path, monkeypatch):
+        import sqlite3
+
+        from praisonaiagents.bots import BotConfig
+        from praisonai_bot.bots._session import build_session_manager
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        mgr = build_session_manager(BotConfig(token="token-dlq"), "telegram")
+
+        assert mgr._ingress_journal is not None
+        assert mgr._dlq is not None
+        assert mgr._ingress_journal._dlq is mgr._dlq
+
+        key = mgr._ingress_journal.receive(
+            "telegram",
+            f"default:{mgr._bot_key}",
+            "chat-poison",
+            "msg-poison",
+            {"text": "poison payload", "user_id": "u-poison"},
+        )
+        assert key is not None
+        mgr._ingress_journal._claim_entry(key)
+        with sqlite3.connect(mgr._ingress_journal.path) as db:
+            db.execute(
+                "UPDATE ingress_journal SET attempts = 99, ts = ts - 1000000, claimed_at = claimed_at - 1000000"
+            )
+
+        assert mgr._ingress_journal.replay() == 0
+        assert mgr._ingress_journal.quarantined_count() == 1
+        assert mgr._dlq.size() == 1
+        assert mgr._dlq.list(limit=1)[0].prompt == "poison payload"
+

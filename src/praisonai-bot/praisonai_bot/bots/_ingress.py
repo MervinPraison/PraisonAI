@@ -62,7 +62,7 @@ import uuid
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from praisonaiagents.gateway import AttemptAndAgeDeadLetterPolicy
 
@@ -410,6 +410,36 @@ class InboundJournal:
         # One that used up its attempts waits for replay(), which quarantines it.
         return [e for e in (JournalEntry(*row) for row in rows)
                 if self._owner_gone(e) and not self._should_quarantine(e)]
+
+    def still_lost(self, entries: Sequence[JournalEntry]) -> List[JournalEntry]:
+        """Filter *entries* to those still holding the same lost claim.
+
+        Uses a bounded primary-key lookup (``WHERE id IN (...)``) so callers
+        re-verifying one chat's entries do O(len(entries)) work instead of
+        rescanning the entire journal.
+        """
+        if not entries:
+            return []
+        ids = [entry.id for entry in entries]
+        live: Dict[int, Tuple[str, Optional[str], Optional[float]]] = {}
+        with self._lock, self._connect() as conn:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                placeholders = ",".join("?" * len(batch))
+                for row in conn.execute(
+                    f"""SELECT id, status, owner, claimed_at
+                        FROM ingress_journal
+                        WHERE id IN ({placeholders})""",
+                    batch,
+                ).fetchall():
+                    live[row[0]] = (row[1], row[2], row[3])
+        return [
+            entry
+            for entry in entries
+            if entry.owner is not None
+            and live.get(entry.id) == ("claimed", entry.owner, entry.claimed_at)
+            and not self._should_quarantine(entry)
+        ]
 
     def get_authority(self, key: str) -> Optional[Dict[str, Any]]:
         """Return the authority frozen with this entry at admission, if any.

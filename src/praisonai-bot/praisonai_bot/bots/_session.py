@@ -4509,8 +4509,11 @@ def _build_durable_components(config, platform: str):
         from ._ingress import InboundJournal
         from ._dlq import InboundDLQ
 
-        ingress_journal = InboundJournal(path=str(store_dir / "ingress.sqlite"))
         dlq = InboundDLQ(path=str(store_dir / "inbound_dlq.sqlite"))
+        ingress_journal = InboundJournal(
+            path=str(store_dir / "ingress.sqlite"),
+            dlq=dlq,
+        )
         logger.info(
             "Durable delivery enabled for %s (store=%s)",
             platform or "bot",
