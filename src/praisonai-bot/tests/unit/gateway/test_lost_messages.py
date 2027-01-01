@@ -11,6 +11,7 @@ import pytest
 from praisonaiagents.bots import BotConfig
 
 from praisonai_bot.bots import _ingress
+from praisonai_bot.bots._debounce import InboundDebouncer, join_burst
 from praisonai_bot.bots._dlq import OutboundDLQ
 from praisonai_bot.bots._ingress import InboundJournal
 from praisonai_bot.bots._session import build_session_manager
@@ -522,6 +523,42 @@ def test_token_bot_reuses_legacy_named_account_on_redelivery(home, completed):
     explicit = session._journal_entry("u1", "chat-1", "custom", "m-legacy")
     assert explicit["account"] == f"custom:{session._bot_key}"
     assert journal.receive(**explicit) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_burst_settles_each_members_persisted_journal_identity():
+    bot = Bot(token="token-1")
+    bot.platform = "telegram"
+    WebSocketGateway._stamp_channel_account(bot, "telegram/prod")
+    session = bot._session
+    journal = session._ingress_journal
+    legacy_account = f"prod:{session._bot_key}"
+    current_account = f"default:{session._bot_key}"
+    assert journal.receive("telegram", legacy_account, "chat-1", "m-old") is not None
+
+    debouncer = InboundDebouncer(debounce_ms=1000)
+    debouncer._max_buffered = 2
+    first, last = await asyncio.gather(
+        join_burst(
+            debouncer, session, ("u1", "chat-1"), "old", "first",
+            user_id="u1", chat_id="chat-1", message_id="m-old",
+        ),
+        join_burst(
+            debouncer, session, ("u1", "chat-1"), "new", "second",
+            user_id="u1", chat_id="chat-1", message_id="m-new",
+        ),
+    )
+    assert first is None
+    assert last.final == "old\nnew"
+    assert last.items == ("first", "second")
+
+    final_key = journal.receive("telegram", current_account, "chat-1", "m-new")
+    assert final_key is not None
+    session._complete_journal(final_key)
+
+    assert journal.is_handled("telegram", legacy_account, "chat-1", "m-old")
+    assert not journal.is_handled("telegram", current_account, "chat-1", "m-old")
+    assert journal.is_handled("telegram", current_account, "chat-1", "m-new")
 
 
 def test_tokenless_bot_with_platform_named_account_matches_lost_messages():

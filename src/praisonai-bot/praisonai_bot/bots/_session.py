@@ -3797,12 +3797,12 @@ class BotSessionManager:
             except Exception as e:
                 logger.warning("Failed to settle queued journal entry: %s", e)
 
-    def _note_burst(self, entry: Dict[str, str], others: List[str]) -> None:
+    def _note_burst(self, entry: Dict[str, str], others: List[Dict[str, str]]) -> None:
         """Remember which messages the turn of *entry* answers besides its own."""
         key = ":".join(entry.values())
         self._burst_others.pop(key, None)
         if others:
-            self._burst_others[key] = [{**entry, "message_id": other} for other in others]
+            self._burst_others[key] = others
             if len(self._burst_others) > 1024:
                 del self._burst_others[next(iter(self._burst_others))]
 
