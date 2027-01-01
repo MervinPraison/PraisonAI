@@ -266,3 +266,61 @@ def test_a_blank_commit_message_is_left_to_the_hub():
     assert commit_kwargs({"commit_message": "  "}) == {}
     assert commit_kwargs({"commit_message": ""}) == {}
     assert commit_kwargs({"commit_message": "done"}) == {"commit_message": "done"}
+
+
+def test_commit_message_is_scrubbed_unless_personal_info_is_allowed(monkeypatch, tmp_path):
+    from praisonai_train import _privacy
+
+    home = tmp_path / "alice"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PRAISONAI_HOME", str(home))
+    monkeypatch.setenv("PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO", "")
+    monkeypatch.setattr(_privacy.socket, "gethostname", lambda: "alice-mbp")
+    monkeypatch.setattr(_privacy.getpass, "getuser", lambda: "alice")
+
+    secret = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3"
+    leaky = f"  trained by alice@example.com at /Users/alice/run token {secret}  "
+
+    for result in (
+        _hub.commit_kwargs({"commit_message": leaky}),
+        _hub.hub_push_kwargs({"commit_message": leaky}),
+    ):
+        msg = result["commit_message"]
+        assert "alice@example.com" not in msg
+        assert "/Users/alice/run" not in msg
+        assert secret not in msg
+        assert "trained by" in msg
+
+    for result in (
+        _hub.commit_kwargs({"commit_message": leaky, "allow_personal_info": True}),
+        _hub.hub_push_kwargs({"commit_message": leaky, "allow_personal_info": True}),
+    ):
+        assert result["commit_message"] == leaky.strip()
+
+    assert "commit_message" not in _hub.hub_push_kwargs({"commit_message": "   "})
+
+
+def test_upload_ggufs_scrubs_commit_message_and_falls_back_on_blank(uploads, tmp_path, monkeypatch):
+    from praisonai_train import _privacy
+
+    monkeypatch.setenv("PRAISONAI_TRAIN_ALLOW_PERSONAL_INFO", "")
+    monkeypatch.setattr(_privacy.socket, "gethostname", lambda: "alice-mbp")
+    monkeypatch.setattr(_privacy.getpass, "getuser", lambda: "alice")
+    monkeypatch.setattr(_privacy, "check_gguf", lambda path, config: None)
+
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF")
+    secret = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3"
+    leaky = f"  from /Users/alice/run by alice@example.com {secret}  "
+
+    _hub.upload_ggufs([str(gguf)], "me/m", {"commit_message": leaky})
+    _hub.upload_ggufs([str(gguf)], "me/m", {"commit_message": leaky, "allow_personal_info": True})
+    _hub.upload_ggufs([str(gguf)], "me/m", {"commit_message": "   "})
+
+    scrubbed_msg, raw_msg, blank_msg = (sent for _name, sent, _body in uploads)
+    assert "alice@example.com" not in scrubbed_msg
+    assert "/Users/alice/run" not in scrubbed_msg
+    assert secret not in scrubbed_msg
+    assert raw_msg == leaky.strip()
+    assert blank_msg == "Upload GGUF"

@@ -55,9 +55,9 @@ def hub_push_kwargs(config, flag=None):
     kwargs = {"token": os.getenv("HF_TOKEN")}
     # Deliberately NOT the generic coercion: see _is_private.
     kwargs["private"] = _is_private(config.get("hf_private"))
-    for key in ("commit_message", "tags"):
-        if config.get(key) is not None:
-            kwargs[key] = config[key]
+    kwargs.update(commit_kwargs(config))
+    if config.get("tags") is not None:
+        kwargs["tags"] = config["tags"]
     return kwargs
 
 
@@ -106,7 +106,12 @@ def commit_kwargs(config):
     """``commit_message`` for an upload; empty when unset, so the Hub writes its own."""
     message = config.get("commit_message")
     text = "" if message is None else str(message).strip()
-    return {"commit_message": text} if text else {}
+    if not text:
+        return {}
+    from praisonai_train import _privacy
+    if not _privacy.allowed(config):
+        text = _privacy.scrub(text)
+    return {"commit_message": text}
 
 
 def push_card(folder, repo, config=None):
@@ -162,13 +167,14 @@ def upload_ggufs(paths, repo, config):
     from huggingface_hub import HfApi  # Hub errors reach the caller as HfHubHTTPError
     api = HfApi(token=config.get("hf_token") or os.getenv("HF_TOKEN"))
     api.create_repo(repo, private=_is_private(config.get("hf_private")), exist_ok=True)
+    commit_message = commit_kwargs(config).get("commit_message") or "Upload GGUF"
     for path in paths:
         body = path
         if not path.endswith(".gguf"):
             with open(path, encoding="utf-8") as fh:
                 body = _privacy.scrub(fh.read()).encode()
         api.upload_file(path_or_fileobj=body, path_in_repo=os.path.basename(path), repo_id=repo,
-                        commit_message=config.get("commit_message") or "Upload GGUF")
+                        commit_message=commit_message)
 
 
 def push_gguf(model, saver, repo, config, **save_kw):

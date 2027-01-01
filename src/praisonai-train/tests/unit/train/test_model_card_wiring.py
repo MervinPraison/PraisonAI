@@ -54,9 +54,10 @@ def test_llm_run_pushes_the_card_after_the_merged_push(monkeypatch, tmp_path):
         setattr(tm, name, lambda *a, **k: None)
     tm.model = object()
     tm.save_model_merged = lambda: calls.append("merged")
-    monkeypatch.setattr(_hub, "push_card", lambda folder, repo, config=None: calls.append((folder, repo)))
+    monkeypatch.setattr(_hub, "push_card", lambda folder, repo, config=None: calls.append((folder, repo, config)))
     tm.run()
-    assert calls == ["merged", (str(tmp_path), "me/m")]
+    assert calls == ["merged", (str(tmp_path), "me/m", tm.config)]
+    assert calls[1][2] is tm.config
     assert trainer_mod  # imported for the patch target
 
 
@@ -68,9 +69,29 @@ def test_upload_vision_pushes_the_card_after_the_model(monkeypatch, tmp_path):
     up.prepare_model = lambda: None
     up.save_model_merged = lambda: calls.append("merged")
     up.push_model_gguf = lambda: calls.append("gguf")
-    monkeypatch.setattr(upload_vision, "push_card", lambda folder, repo, config=None: calls.append((folder, repo)))
+    monkeypatch.setattr(upload_vision, "push_card", lambda folder, repo, config=None: calls.append((folder, repo, config)))
     up.upload("huggingface")
-    assert calls == ["merged", (str(tmp_path), "me/vlm")]
+    assert calls == ["merged", (str(tmp_path), "me/vlm", up.config)]
+    assert calls[1][2] is up.config
+
+
+def test_train_vision_run_pushes_the_card_with_config(monkeypatch, tmp_path):
+    from praisonai_train import train_vision
+    tv = train_vision.TrainVisionModel.__new__(train_vision.TrainVisionModel)
+    tv.config = {
+        "train": False,
+        "huggingface_save": True,
+        "hf_model_name": "me/vlm",
+        "final_model_dir": str(tmp_path),
+    }
+    calls = []
+    for name in ("print_system_info", "check_gpu", "check_ram"):
+        setattr(tv, name, lambda *a, **k: None)
+    tv.save_model_merged = lambda: calls.append("merged")
+    monkeypatch.setattr(_hub, "push_card", lambda folder, repo, config=None: calls.append((folder, repo, config)))
+    tv.run()
+    assert calls == ["merged", (str(tmp_path), "me/vlm", tv.config)]
+    assert calls[1][2] is tv.config
 
 
 def test_llm_card_has_no_question_marks_for_unknown_row_counts(monkeypatch, tmp_path):

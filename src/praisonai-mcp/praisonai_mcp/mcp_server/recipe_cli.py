@@ -19,7 +19,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -241,6 +241,15 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
     def _print_json(self, data: dict) -> None:
         """Print JSON output."""
         print(json.dumps(data, indent=2))
+
+    def _parse_args(
+        self, parser: argparse.ArgumentParser, args: List[str]
+    ) -> Tuple[Optional[argparse.Namespace], Optional[int]]:
+        """Parse CLI arguments, turning argparse SystemExit into an exit code."""
+        try:
+            return parser.parse_args(args), None
+        except SystemExit as exc:
+            return None, self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
     
     def cmd_serve_recipe(self, args: List[str]) -> int:
         """Serve a recipe as MCP server."""
@@ -261,10 +270,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("--log-level", default="warning", choices=["debug", "info", "warning", "error"])
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         # Configure logging
         log_levels = {
@@ -341,10 +349,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         )
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         try:
             from praisonai_mcp._wrapper_bridge import wrapper_callable
@@ -411,10 +418,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("recipe_name", help="Recipe name to validate")
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         try:
             from .recipe_adapter import RecipeMCPAdapter
@@ -486,10 +492,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("--metadata", action="store_true", help="Show metadata")
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         # Default to showing all if nothing specified
         show_all = not (parsed.tools or parsed.resources or parsed.prompts or parsed.metadata)
@@ -612,10 +617,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("--port", type=int, default=8080)
         parser.add_argument("--output", default=None, help="Output file path")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         server = self._server_entry(parsed, self._stdio_recipe_command(parsed.recipe_name))
         config = self._client_config(parsed.client, parsed.recipe_name, server)
@@ -650,10 +654,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("--expires-in", type=int, default=None, help="Expiration in seconds")
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         try:
             from .auth.api_key import APIKeyAuth
@@ -699,10 +702,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("key", help="API key to validate")
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         try:
             from .auth.api_key import APIKeyAuth
@@ -733,10 +735,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("issuer", help="OIDC issuer URL")
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         try:
             import asyncio
@@ -791,10 +792,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("--limit", type=int, default=20)
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         try:
             from .tasks import get_task_manager, TaskState
@@ -834,10 +834,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("task_id", help="Task ID")
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         try:
             from .tasks import get_task_manager
@@ -875,10 +874,9 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         parser.add_argument("task_id", help="Task ID")
         parser.add_argument("--json", action="store_true")
         
-        try:
-            parsed = parser.parse_args(args)
-        except SystemExit as exc:
-            return self.EXIT_SUCCESS if exc.code in (0, None) else self.EXIT_ERROR
+        parsed, exit_code = self._parse_args(parser, args)
+        if exit_code is not None:
+            return exit_code
         
         try:
             import asyncio
