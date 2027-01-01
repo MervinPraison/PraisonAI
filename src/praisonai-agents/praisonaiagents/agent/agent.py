@@ -581,11 +581,32 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
             self._wire_deferred_history_callback()
             return self._llm_instance
         if self._llm_init_params:
+            params = dict(self._llm_init_params)
+            model_name = params.get("model")
+            if isinstance(model_name, str) and "/" in model_name:
+                from ..llm.provider_registry import (
+                    adapt_registered_provider,
+                    resolve_llm_provider,
+                )
+                _internal_keys = (
+                    "model", "failover_manager", "metrics", "max_iter",
+                    "web_search", "web_fetch", "prompt_caching", "claude_memory",
+                )
+                provider_config = {
+                    k: v for k, v in params.items()
+                    if k not in _internal_keys and v is not None
+                } or None
+                registered = resolve_llm_provider(model_name, provider_config)
+                if registered is not None:
+                    adapted = adapt_registered_provider(registered, model_name)
+                    if adapted is not None:
+                        self._llm_instance = adapted
+                        self._wire_deferred_history_callback()
+                        return self._llm_instance
             try:
                 from ..llm.llm import LLM
                 # The manager stays off _llm_init_params: _fallback_llm_for()
                 # reuses them, and a profile's model would override the fallback's.
-                params = dict(self._llm_init_params)
                 failover_manager = getattr(self, "_failover_manager", None)
                 if failover_manager is not None:
                     params["failover_manager"] = failover_manager
@@ -4596,9 +4617,89 @@ Your Role: {self.role}
                     iteration_success,
                 )
                 
-                # Check doom loop AFTER recording action so detector sees
-                # the current iteration's fingerprint (repositioned from top
-                # of loop for correct detection timing).
+                async def _record_step_progress():
+                    # Record for action history
+                    actions_taken.append({
+                        "iteration": iterations,
+                        "response": response_str[:500],
+                    })
+                    # Observability logging via ObservabilityHooks (G-UNUSED-2 fix)
+                    obs = getattr(self, '_observability_hooks', None)
+                    if obs is not None:
+                        from ..escalation.observability import EventType as _EvtType
+                        obs.increment_step()
+                        obs.emit(_EvtType.STEP_END, {
+                            "iteration": iterations,
+                            "stage": stage,
+                            "response_len": len(response_str),
+                            "agent_name": getattr(self, 'name', None),
+                        })
+                    elif self.autonomy_config.get("observe"):
+                        get_logger(__name__).info(
+                            f"[autonomy-async] iteration={iterations} stage={stage} "
+                            f"response_len={len(response_str)}"
+                        )
+                    # Auto-save session after each async iteration (memory integration).
+                    # Offloaded to a worker thread so the synchronous FileLock/JSON
+                    # write never stalls the shared event loop (mirrors the goal-
+                    # completion-judge offload below).
+                    await asyncio.to_thread(self._auto_save_session)
+
+                # ─────────────────────────────────────────────────────────────
+                # GOAL COMPLETION JUDGE (opt-in) & PROMISE DETECTION (#9099):
+                # Evaluate authoritative completion signals BEFORE _is_doom_loop()
+                # so a valid turn-N completion is never discarded as a doom loop.
+                # Non-completing ("continue") turns still flow into doom-loop
+                # checks below.
+                # ─────────────────────────────────────────────────────────────
+                _goal_gate = await self._goal_gate_async(response_str)
+                if _goal_gate is not None:
+                    _outcome, _reason = _goal_gate
+                    if _outcome == "done":
+                        await _record_step_progress()
+                        return AutonomyResult(
+                            success=True, output=response_str,
+                            completion_reason="goal_met", iterations=iterations,
+                            stage=stage, actions=actions_taken,
+                            duration_seconds=time_module.time() - start_time,
+                            started_at=started_at,
+                        )
+                    if _outcome == "budget_paused":
+                        await _record_step_progress()
+                        return AutonomyResult(
+                            success=False, output=response_str,
+                            completion_reason="budget_paused",
+                            iterations=iterations, stage=stage,
+                            actions=actions_taken,
+                            duration_seconds=time_module.time() - start_time,
+                            started_at=started_at,
+                        )
+
+                # Completion promise: when configured, it is the only success signal
+                # (heuristic exits below are skipped in promise mode). Blocking
+                # verification hooks must still pass before finalising.
+                _promise_gate_feedback = None
+                if _goal_gate is None and effective_promise:
+                    promise_tag = f"<promise>{effective_promise}</promise>"
+                    if promise_tag in response_str:
+                        _promise_gate_feedback = await self._verification_gate_async(response_str, iterations)
+                        if _promise_gate_feedback is None:
+                            await _record_step_progress()
+                            await _emit_complete("promise")
+                            return AutonomyResult(
+                                success=True,
+                                output=response_str,
+                                completion_reason="promise",
+                                iterations=iterations,
+                                stage=stage,
+                                actions=actions_taken,
+                                duration_seconds=time_module.time() - start_time,
+                                started_at=started_at,
+                            )
+
+                # Check doom loop AFTER recording action and evaluating
+                # authoritative completion signals so detector sees the current
+                # iteration's fingerprint without discarding a completed turn.
                 if self._is_doom_loop():
                     recovery = self._get_doom_recovery()
                     await execute_callback('autonomy_doom_loop', iteration=iterations, recovery_action=recovery)
@@ -4647,61 +4748,9 @@ Your Role: {self.role}
                             started_at=started_at,
                         )
                 
-                # Record for action history
-                actions_taken.append({
-                    "iteration": iterations,
-                    "response": response_str[:500],
-                })
-                
-                # Observability logging via ObservabilityHooks (G-UNUSED-2 fix)
-                obs = getattr(self, '_observability_hooks', None)
-                if obs is not None:
-                    from ..escalation.observability import EventType as _EvtType
-                    obs.increment_step()
-                    obs.emit(_EvtType.STEP_END, {
-                        "iteration": iterations,
-                        "stage": stage,
-                        "response_len": len(response_str),
-                        "agent_name": getattr(self, 'name', None),
-                    })
-                elif self.autonomy_config.get("observe"):
-                    get_logger(__name__).info(
-                        f"[autonomy-async] iteration={iterations} stage={stage} "
-                        f"response_len={len(response_str)}"
-                    )
-                
-                # Auto-save session after each async iteration (memory integration).
-                # Offloaded to a worker thread so the synchronous FileLock/JSON
-                # write never stalls the shared event loop (mirrors the goal-
-                # completion-judge offload below).
-                await asyncio.to_thread(self._auto_save_session)
+                await _record_step_progress()
 
-                # ─────────────────────────────────────────────────────────────
-                # GOAL COMPLETION JUDGE (opt-in): independent acceptance-criteria
-                # gate. No-op when no goal loop is active (behaviour unchanged).
-                # Offloaded to a worker thread (blocking judge LLM call / hooks)
-                # so it never stalls the shared event loop.
-                # ─────────────────────────────────────────────────────────────
-                _goal_gate = await self._goal_gate_async(response_str)
                 if _goal_gate is not None:
-                    _outcome, _reason = _goal_gate
-                    if _outcome == "done":
-                        return AutonomyResult(
-                            success=True, output=response_str,
-                            completion_reason="goal_met", iterations=iterations,
-                            stage=stage, actions=actions_taken,
-                            duration_seconds=time_module.time() - start_time,
-                            started_at=started_at,
-                        )
-                    if _outcome == "budget_paused":
-                        return AutonomyResult(
-                            success=False, output=response_str,
-                            completion_reason="budget_paused",
-                            iterations=iterations, stage=stage,
-                            actions=actions_taken,
-                            duration_seconds=time_module.time() - start_time,
-                            started_at=started_at,
-                        )
                     prompt = self._goal_continuation_prompt(self._goal_state)
                     await asyncio.sleep(0)
                     continue
@@ -4710,7 +4759,11 @@ Your Role: {self.role}
                 # VERIFICATION GATE (opt-in): blocking hooks must pass before a
                 # success signal below can finalise the run. No-op when unset.
                 # ─────────────────────────────────────────────────────────────
-                _gate_feedback = await self._verification_gate_async(response_str, iterations)
+                _gate_feedback = (
+                    _promise_gate_feedback
+                    if _promise_gate_feedback is not None
+                    else await self._verification_gate_async(response_str, iterations)
+                )
                 if _gate_feedback is not None:
                     prompt = _gate_feedback
                     await asyncio.sleep(0)
@@ -4743,25 +4796,10 @@ Your Role: {self.role}
                     if idx < len(stage_order) - 1:
                         stage = stage_order[idx + 1]
                         await execute_callback('autonomy_stage_change', from_stage=stage_order[idx], to_stage=stage)
+                        obs = getattr(self, '_observability_hooks', None)
                         if obs is not None:
+                            from ..escalation.observability import EventType as _EvtType
                             obs.emit(_EvtType.STAGE_ESCALATE, {"from": stage_order[idx], "to": stage})
-                
-                # Completion promise: when configured, it is the only success signal
-                # (heuristic exits above/below are skipped in promise mode)
-                if effective_promise:
-                    promise_tag = f"<promise>{effective_promise}</promise>"
-                    if promise_tag in response_str:
-                        await _emit_complete("promise")
-                        return AutonomyResult(
-                            success=True,
-                            output=response_str,
-                            completion_reason="promise",
-                            iterations=iterations,
-                            stage=stage,
-                            actions=actions_taken,
-                            duration_seconds=time_module.time() - start_time,
-                            started_at=started_at,
-                        )
                 
                 # Check for keyword-based completion signals (word-boundary, G-COMPLETION-1 fix)
                 if not effective_promise and self._is_completion_signal(response_str):
@@ -6595,6 +6633,8 @@ Your Role: {self.role}
         else:
             return False, None, guardrail_result.error
 
+    _DEFAULT_VALIDATE_WITH_GUARDRAIL = _validate_with_guardrail
+
     def _guardrail_retry_feedback(self, error):
         """The correction turn handed back to the model after a rejection.
 
@@ -6790,7 +6830,7 @@ Your Role: {self.role}
         """
         if not self._guardrail_fn and self.max_guardrail_retries >= 0:
             validate = self._validate_with_guardrail
-            if getattr(validate, "__func__", None) is Agent._validate_with_guardrail:
+            if getattr(validate, "__func__", None) is Agent._DEFAULT_VALIDATE_WITH_GUARDRAIL:
                 success, result, _ = validate(response_text)
                 if success:
                     logger.info(f"Agent {self.name}: Guardrail validation passed")

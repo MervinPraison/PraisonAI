@@ -70,3 +70,78 @@ def test_autonomous_tracker_still_detects_repetition_inside_a_response():
     chunk = "x" * tracker._delegate.config.content_chunk_size
     tracker.record_response(chunk * tracker._delegate.config.max_repeated_chunks)
     assert tracker.is_doom_loop()
+
+
+def test_turn_5_promise_completion_not_discarded_by_doom_loop(tmp_path, monkeypatch):
+    """#9099: A valid turn-5 promise completion must win over doom-loop detection."""
+    from praisonaiagents import Agent
+    from praisonaiagents.model_harness import ScriptedModel
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    # A repetitive chunk (content_chunk_size * max_repeated_chunks) inside the
+    # turn-5 completion reply trips DoomLoopDetector on turn 5; valid promise
+    # completion must still win instead of being discarded as doom_loop.
+    tracker = DoomLoopTracker()
+    cfg = tracker._delegate.config
+    repeated_chunk = ("A" * cfg.content_chunk_size) * (cfg.max_repeated_chunks + 1)
+    replies = [
+        "step 1 progress",
+        "step 2 progress",
+        "step 3 progress",
+        "step 4 progress",
+        f"{repeated_chunk} <promise>DONE</promise>",
+    ]
+    model = ScriptedModel(replies)
+    agent = Agent(
+        name="worker",
+        instructions="Complete task",
+        model=model,
+        output="silent",
+        autonomy={"level": "full_auto", "mode": "iterative", "max_iterations": 5},
+    )
+    result = agent.run_autonomous("Do 5 steps", completion_promise="DONE")
+    assert result.success is True
+    assert result.completion_reason == "promise"
+    assert result.iterations == 5
+
+
+def test_turn_5_goal_gate_done_not_discarded_by_doom_loop(tmp_path, monkeypatch):
+    """#9099: A valid turn-5 goal_gate 'done' verdict must win over doom-loop detection."""
+    from unittest.mock import patch
+    from praisonaiagents import Agent
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    agent = Agent(
+        name="goal-worker",
+        instructions="Reach goal",
+        autonomy={"max_iterations": 5, "doom_loop_threshold": 2},
+        output="silent",
+    )
+    turns = {"n": 0}
+    tracker = DoomLoopTracker()
+    cfg = tracker._delegate.config
+    repeated_chunk = ("B" * cfg.content_chunk_size) * (cfg.max_repeated_chunks + 1)
+
+    async def fake_achat(prompt):
+        turns["n"] += 1
+        if turns["n"] < 5:
+            return f"distinct progress turn {turns['n']}"
+        return f"{repeated_chunk} final answer"
+
+    def fake_judge(state, tail, **kwargs):
+        if turns["n"] >= 5:
+            return ("done", "all acceptance criteria met on turn 5")
+        return ("continue", "keep going")
+
+    with patch.object(agent, "achat", side_effect=fake_achat), \
+         patch("praisonaiagents.goal.judge.judge_goal", side_effect=fake_judge):
+        result = agent.run_goal("Complete 5-step task", goal="Finish all 5 steps", max_turns=5)
+
+    assert result.success is True
+    assert result.completion_reason == "goal_met"
+    assert result.iterations == 5
+
