@@ -194,8 +194,7 @@ def test_guidance_for_an_image_prompt_stays_in_the_history(stub, mode, route, te
     assert _run(agent, mode, prompt) == "hello"
     assert _run(agent, mode, "and now") == "hello"
     assert _carriers(1) == ["user"]
-    if mode != "stream" or route == "openai_client":  # a LiteLLM stream takes the note itself, for a text prompt too
-        assert _carriers(2) == ["user"]
+    assert _carriers(2) == ["user"]
     assert prompt == [image, *[{"type": "text", "text": "what is this"}] * text_parts]
 
 
@@ -320,3 +319,88 @@ def test_a_custom_steering_object_may_hold_its_notes_as_dicts(stub, priority, st
     agent.steer(NOTE, priority=priority)
     result = agent.execute_tool("lookup", {})
     assert (NOTE in str(result), ran, len(agent._message_steering.notes)) == ((True, [], 0) if stops else (False, [1], 1))
+
+
+@every_path
+def test_a_mid_run_steering_note_stays_in_history_for_the_next_turn(stub, monkeypatch, mode, route):
+    """A steering note injected mid-turn stays in chat_history and reaches the next turn on every route."""
+    STATE.update(tool_rounds=1, tool_batch=1)
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = _steered_agent(route, stub, [lookup])
+    _during_reply(monkeypatch, 1, lambda: agent.steer(NOTE))
+    assert _run(agent, mode) == "hello"
+    assert any(
+        m.get("role") == "user" and NOTE in str(m.get("content", ""))
+        for m in agent.chat_history
+    ), f"Steering note missing from chat_history for {mode}-{route}: {agent.chat_history}"
+
+    STATE["tool_rounds"] = 0
+    assert _run(agent, mode, "next") == "hello"
+    assert _carriers(len(REQUESTS)) == ["user"]
+
+
+@pytest.mark.parametrize("mode", ["chat", "achat"])
+def test_litellm_retry_preserves_drained_steering_notes(stub, monkeypatch, mode):
+    """If a LiteLLM attempt drains a steering note and fails before recovery retries, the note is preserved."""
+    from praisonaiagents.llm.llm import LLMResponseError
+
+    STATE.update(tool_rounds=1, tool_batch=1)
+
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found it"
+
+    agent = _steered_agent("litellm_chat", stub, [lookup])
+    agent.steer(NOTE)
+
+    orig_sync = agent.llm_instance.get_response
+    orig_async = agent.llm_instance.get_response_async
+    attempts = {"n": 0}
+
+    def flaky_sync(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            orig_comp = agent.llm_instance._completion_with_retry
+
+            def boom(*c_args, **c_kwargs):
+                monkeypatch.setattr(agent.llm_instance, "_completion_with_retry", orig_comp)
+                raise RuntimeError("transient transport glitch")
+
+            monkeypatch.setattr(agent.llm_instance, "_completion_with_retry", boom)
+            try:
+                return orig_sync(*args, **kwargs)
+            except (RuntimeError, LLMResponseError):
+                return orig_sync(*args, **kwargs)
+        return orig_sync(*args, **kwargs)
+
+    async def flaky_async(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            orig_comp = agent.llm_instance._acompletion_with_retry
+
+            async def aboom(*c_args, **c_kwargs):
+                monkeypatch.setattr(agent.llm_instance, "_acompletion_with_retry", orig_comp)
+                raise RuntimeError("transient transport glitch")
+
+            monkeypatch.setattr(agent.llm_instance, "_acompletion_with_retry", aboom)
+            try:
+                return await orig_async(*args, **kwargs)
+            except (RuntimeError, LLMResponseError):
+                return await orig_async(*args, **kwargs)
+        return await orig_async(*args, **kwargs)
+
+    monkeypatch.setattr(agent.llm_instance, "get_response", flaky_sync)
+    monkeypatch.setattr(agent.llm_instance, "get_response_async", flaky_async)
+    # Bypass pre-turn steering check so the note is drained inside LLM.get_response(_async)
+    monkeypatch.setattr(agent, "_check_steering_messages", lambda: None)
+
+    assert _run(agent, mode) == "hello"
+    assert _carriers(1) == ["user"]
+    assert any(
+        m.get("role") == "user" and NOTE in str(m.get("content", ""))
+        for m in agent.chat_history
+    ), f"Steering note lost across LiteLLM retry: {agent.chat_history}"

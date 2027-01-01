@@ -378,6 +378,25 @@ def _bind_tool_turns(response, turns):
         captured.append((response, turns))
 
 
+def _steering_capture(steering_drain, tool_turns):
+    """Return ``(captured_notes, inject)`` so drained steering notes are kept for retries and history."""
+    captured = _captured_tool_turns.get()
+    steering_notes = (
+        [] if (captured is None or steering_drain is None)
+        else captured.steering.setdefault(steering_drain, [])
+    )
+
+    def _inject(msgs) -> List[Dict[str, Any]]:
+        notes = inject_steering(msgs, steering_drain)
+        if notes:
+            steering_notes.extend(notes)
+            if tool_turns is not None:
+                tool_turns.extend(notes)
+        return notes
+
+    return steering_notes, _inject
+
+
 def _request_stop_reason(method):
     """Keep nested response calls from replacing their caller's outcome."""
     if inspect.iscoroutinefunction(method):
@@ -4426,12 +4445,11 @@ Respond with ONLY a valid JSON tool call in this format:
         def _cancel_reason() -> str:
             return getattr(cancel_token, "reason", None) or "user"
 
-        def _inject_steering(msgs) -> None:
-            inject_steering(msgs, steering_drain)
+        tool_turns = [] if _captured_tool_turns.get() is not None else None
+        _steering_notes, _inject_steering = _steering_capture(steering_drain, tool_turns)
 
         # Variable to store final response for token usage extraction
         _final_llm_response = None
-        tool_turns = [] if _captured_tool_turns.get() is not None else None
         skipped_ids = set()
 
         # Helper closure to return appropriate format based on return_token_usage
@@ -4527,6 +4545,10 @@ Respond with ONLY a valid JSON tool call in this format:
                 output_pydantic=output_pydantic,
                 tools=formatted_tools,
             )
+            if _steering_notes:
+                messages.extend(_steering_notes)
+                if tool_turns is not None:
+                    tool_turns.extend(_steering_notes)
 
             start_time = time.time()
             reflection_count = 0
@@ -6210,6 +6232,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         tool_turns = kwargs.pop("_tool_turns", None)
         skipped_ids = set()
         steering_drain = kwargs.pop("steering_drain", None)
+        _steering_notes, _inject_steering = _steering_capture(steering_drain, tool_turns)
         max_iterations = kwargs.pop("max_iterations", getattr(self, "max_iter", 20))
         output_continuation = kwargs.pop("output_continuation", True)
         self._last_stop_reason = "completed"  # not the previous turn's
@@ -6261,7 +6284,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # Provider doesn't support streaming with tools, fall back to non-streaming
                 use_streaming = False
                 
-            inject_steering(messages, steering_drain)
+            if _steering_notes:
+                messages.extend(_steering_notes)
+                if tool_turns is not None:
+                    tool_turns.extend(_steering_notes)
+            _inject_steering(messages)
             self._notify_llm_start(agent_name)
             single = False
             if use_streaming:
@@ -6596,7 +6623,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 if _stream_is_cancelled():
                                     yield f"Task interrupted: {_stream_cancel_reason()}"
                                     return
-                                if inject_steering(messages, steering_drain):
+                                if _inject_steering(messages):
                                     last_tool_call_fingerprint = last_prose = None
                                 # The streamed request already ran one round.
                                 if follow_up_iterations >= max_iterations:
@@ -6930,7 +6957,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             if _stream_is_cancelled():
                                 yield f"Task interrupted: {_stream_cancel_reason()}"
                                 return
-                            if inject_steering(messages, steering_drain):
+                            if _inject_steering(messages):
                                 last_tool_call_fingerprint = last_prose = None  # the user asked for more
                             self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
                             self._notify_llm_start(agent_name)
@@ -7134,7 +7161,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # get_response and get_response_async already perform -- the
                     # stream path was the only one that skipped it.
                     if stall_reason and tool_call_count:
-                        inject_steering(messages, steering_drain)
+                        _inject_steering(messages)
                         final_text = self._finalise_on_limit(
                             messages, "", temperature=temperature,
                             wrap_up_prompt=self.TOOL_LOOP_STALL_PROMPT, agent_name=agent_name,
@@ -7255,8 +7282,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         def _cancel_reason() -> str:
             return getattr(cancel_token, "reason", None) or "user"
 
-        def _inject_steering(msgs) -> None:
-            inject_steering(msgs, steering_drain)
+        tool_turns = [] if _captured_tool_turns.get() is not None else None
+        _steering_notes, _inject_steering = _steering_capture(steering_drain, tool_turns)
 
         def _note_finished(error, dispatch_specs, results):
             # _keep_tool_turns() gives these results to the agent.
@@ -7299,7 +7326,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 raise
             return results
 
-        tool_turns = [] if _captured_tool_turns.get() is not None else None
         messages = []  # for an error before they are built
         try:
             import litellm
@@ -7367,6 +7393,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 output_pydantic=output_pydantic,
                 tools=formatted_tools,
             )
+            if _steering_notes:
+                messages.extend(_steering_notes)
+                if tool_turns is not None:
+                    tool_turns.extend(_steering_notes)
 
             start_time = time.time()
             reflection_count = 0

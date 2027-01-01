@@ -1403,9 +1403,13 @@ class MemoryMixin:
                 break
         return recent[::-1]
 
-    def _ask_learning_model(self, prompt: str) -> str:
+    def _ask_learning_model(self, prompt: str, *, response_format: Optional[Dict[str, Any]] = None) -> str:
         """Ask what to learn: ``LearnConfig(llm=...)`` or this agent's model, at this agent's endpoint."""
-        return self._ask_helper_model(prompt, model=getattr(self._learn_config, 'llm', None) or self.llm)
+        return self._ask_helper_model(
+            prompt,
+            model=getattr(self._learn_config, 'llm', None) or self.llm,
+            response_format=response_format,
+        )
 
     def _process_auto_learning(self):
         """Process auto-learning extraction after agent response.

@@ -5258,12 +5258,34 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 # The turns of this session move the auto-save position by the messages they store.
                 self._late_results = [*getattr(self, "_late_results", ()), call, message]
                 self._auto_save_last_index = getattr(self, "_auto_save_last_index", 0) + 2
-        if self._db is None and not auto_saved:
+        if self._db is not None:
+            if (
+                not self._is_ephemeral()
+                and self._session_id
+                and hasattr(self._db, "on_assistant_message")
+                and hasattr(self._db, "on_tool_message")
+            ):
+                self._persist_messages([call, message])
+        elif not auto_saved:
             self._store_messages([call, message])  # no later turn saves them
 
     def _store_deferred_result(self, message, note):
-        """Give a saved session the result where it holds the note. A store without this keeps the note."""
-        if self._session_store is None or self._db is not None:
+        """Give a saved session or DB the result where it holds the note. A store without this keeps the note."""
+        if self._is_ephemeral():
+            return
+        if self._db is not None:
+            session_id = self._session_id
+            if not isinstance(session_id, str) or not session_id:
+                return
+            for method in ("_replace_deferred_result", "replace_deferred_result", "on_deferred_tool_result"):
+                if callable(getattr(self._db, method, None)):
+                    try:
+                        self._call_db(method, session_id, message, note)
+                    except Exception as e:  # noqa: BLE001 — the history holds the result
+                        logger.warning("Failed to save a deferred tool result to DB: %s", e)
+                    return
+            return
+        if self._session_store is None:
             return
         session_ids = [sid for sid in {self._session_id, self.auto_save} if isinstance(sid, str) and sid]
         if not session_ids:
@@ -9710,7 +9732,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return create_llm_dispatcher(llm_instance=self._fallback_llm_for(bare))
         return self._build_fallback_dispatcher(bare)
 
-    def _ask_helper_model(self, prompt, *, model=None, max_tokens=None):
+    def _ask_helper_model(self, prompt, *, model=None, max_tokens=None, response_format=None):
         """Ask one question for the agent itself, such as a summary, and return the text.
 
         Uses this agent's route, endpoint, key, rate limit, hooks, cost count and budget. The
@@ -9722,7 +9744,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         token = _helper_request.set((self, max_tokens))
         try:
             return run_coroutine_from_any_context(
-                self._aask_model(prompt, dispatcher=self._helper_dispatcher(model), sync_rate_limit=True)
+                self._aask_model(
+                    prompt,
+                    dispatcher=self._helper_dispatcher(model),
+                    sync_rate_limit=True,
+                    response_format=response_format,
+                )
             )
         finally:
             _helper_request.reset(token)
@@ -9739,7 +9766,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             options["store"] = False
         return options
 
-    async def _aask_model(self, prompt, *, dispatcher=None, sync_rate_limit=False):
+    async def _aask_model(self, prompt, *, dispatcher=None, sync_rate_limit=False, response_format=None):
         """One request without tools and events, outside of the chat history."""
         turn = _active_turn_cancel.get()
         cancel_token = turn[1] if turn is not None and turn[0] is self else None
@@ -9749,6 +9776,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             temperature=0.3,
             tools=None,
             stream=False,
+            response_format=response_format,
             emit_events=False,
             _sync_rate_limit=sync_rate_limit,
             _dispatcher=dispatcher,
