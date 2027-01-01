@@ -157,7 +157,10 @@ class ContextCompressor:
         if not chunks or not query:
             return chunks
         
-        query_words = set(query.lower().split())
+        # Match the retriever's word boundaries without losing terms like HTTP/2.
+        from ..knowledge.rerankers import _document_words, _words
+
+        query_words = _words(query)
         extracted = []
         
         for chunk in chunks:
@@ -169,7 +172,7 @@ class ContextCompressor:
             # Score sentences by relevance
             relevant_sentences = []
             for sentence in sentences:
-                sentence_words = set(sentence.lower().split())
+                sentence_words = _document_words(sentence)
                 overlap = len(query_words & sentence_words)
                 
                 # Keep sentences with any overlap or important ones
