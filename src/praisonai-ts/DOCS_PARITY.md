@@ -19,7 +19,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 |----------|----------|------|-------|
 | ✅ AGUI | 2 | 1 | 189 |
 | ✅ AI SDK | 39 | 8 | 1150 |
-| ✅ Agent | 132 | 7 | 3708 |
+| ✅ Agent | 132 | 7 | 3807 |
 | ✅ Agent-to-Agent (A2A) | 16 | 1 | 273 |
 | ✅ Agent-to-User (A2U) | 6 | 1 | 199 |
 | ✅ Approval | 20 | 1 | 617 |
@@ -79,7 +79,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Sandbox | 8 | 2 | 353 |
 | ✅ Scheduler | 2 | 2 | 434 |
 | ✅ Security | 2 | 1 | 206 |
-| ✅ Sessions | 22 | 2 | 334 |
+| ✅ Sessions | 22 | 2 | 410 |
 | ✅ Skills | 10 | 2 | 335 |
 | ✅ Streaming | 2 | 4 | 775 |
 | ✅ Tasks | 11 | 2 | 775 |
@@ -94,7 +94,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Vision | 4 | 1 | 182 |
 | ✅ Voice | 1 | 2 | 391 |
 | ✅ Web | 8 | 1 | 253 |
-| ✅ Workflows | 11 | 4 | 1440 |
+| ✅ Workflows | 11 | 4 | 1442 |
 
 ## Undocumented Categories (Need Documentation)
 

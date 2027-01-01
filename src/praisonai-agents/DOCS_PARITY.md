@@ -18,16 +18,16 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 5 | 1187 |
-| ✅ Agent | 22 | 67 | 21709 |
+| ✅ Agent | 22 | 67 | 21787 |
 | ✅ Agent-to-Agent (A2A) | 1 | 9 | 4037 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 834 |
 | ✅ Approval | 1 | 10 | 5698 |
 | ✅ Audio | 2 | 12 | 1076 |
 | ✅ Auto Generation | 5 | 12 | 4187 |
-| ✅ Autonomy | 3 | 7 | 3178 |
+| ✅ Autonomy | 3 | 7 | 3250 |
 | ✅ Bots | 7 | 44 | 18546 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 129 | 40988 |
+| ✅ CLI | 5 | 129 | 40999 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4791 |
@@ -35,13 +35,13 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Configuration | 3 | 8 | 3509 |
 | ✅ Context Management | 16 | 37 | 13205 |
 | ✅ Deep Research | 8 | 2 | 614 |
-| ✅ Display | 6 | 3 | 691 |
+| ✅ Display | 6 | 3 | 734 |
 | ✅ Embeddings | 6 | 23 | 2103 |
 | ✅ Evaluation | 1 | 9 | 3766 |
 | ✅ Events | 1 | 2 | 795 |
 | ✅ Execution | 3 | 5 | 1917 |
 | ✅ Failover | 2 | 1 | 622 |
-| ✅ Files | 2 | 7 | 2970 |
+| ✅ Files | 2 | 7 | 2971 |
 | ✅ Flow | 1 | 3 | 815 |
 | ✅ Gateway | 7 | 119 | 46569 |
 | ✅ Guardrails | 5 | 5 | 2895 |
@@ -49,7 +49,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Hooks | 2 | 9 | 5633 |
 | ✅ Image | 1 | 12 | 1955 |
 | ✅ Knowledge | 4 | 18 | 5874 |
-| ✅ LLM | 3 | 19 | 8050 |
+| ✅ LLM | 3 | 20 | 8398 |
 | ✅ Loops | 4 | 5 | 1705 |
 | ✅ MCP | 1 | 72 | 19734 |
 | ✅ Memory | 6 | 18 | 7105 |
@@ -70,7 +70,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Routing | 1 | 2 | 434 |
 | ✅ Sandbox | 5 | 7 | 4151 |
 | ✅ Security | 1 | 3 | 3620 |
-| ✅ Sessions | 4 | 20 | 9072 |
+| ✅ Sessions | 4 | 20 | 9074 |
 | ✅ Skills | 6 | 15 | 5979 |
 | ✅ Tasks | 2 | 10 | 3421 |
 | ✅ Telemetry | 1 | 2 | 644 |
