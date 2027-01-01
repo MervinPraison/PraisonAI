@@ -121,17 +121,18 @@ class InMemoryIdentityResolver:
 
 
 def _default_identity_path() -> Path:
-    """``$PRAISONAI_IDENTITY_PATH``, else ``identity.json`` in the data dir.
+    """``$PRAISONAI_IDENTITY_PATH``, else ``identity.json`` in the PraisonAI home.
 
     Resolved per resolver, not at import, so ``PRAISONAI_HOME`` and an
-    environment set after import are honoured.
+    environment set after import are honoured. Same file as the bot's
+    ``StoreBackedIdentityResolver``: ``$PRAISONAI_HOME`` or ``~/.praisonai``.
     """
     env_path = os.environ.get("PRAISONAI_IDENTITY_PATH", "").strip()
     if env_path:
         return Path(env_path).expanduser()
-    from ..paths import get_data_dir
-
-    return get_data_dir() / "identity.json"
+    home = os.environ.get("PRAISONAI_HOME", "").strip()
+    root = Path(home).expanduser() if home else Path.home() / ".praisonai"
+    return root / "identity.json"
 
 
 class FileIdentityResolver(InMemoryIdentityResolver):
@@ -140,8 +141,8 @@ class FileIdentityResolver(InMemoryIdentityResolver):
     Loads links from disk on construction; persists on every mutation
     via atomic temp-file + ``os.replace``. Thread-safe.
 
-    Default path: ``$PRAISONAI_IDENTITY_PATH``, else ``identity.json`` in the
-    PraisonAI data dir (``$PRAISONAI_HOME`` or ``~/.praisonai``).
+    Default path: ``$PRAISONAI_IDENTITY_PATH``, else ``identity.json`` in
+    ``$PRAISONAI_HOME`` or ``~/.praisonai``.
 
     Storage format (version 2)::
 

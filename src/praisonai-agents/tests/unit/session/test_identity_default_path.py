@@ -41,3 +41,17 @@ def test_identity_path_env_set_after_import_is_used(
 
     assert target.is_file()
     assert not (isolated_home / "identity.json").exists()
+
+
+def test_default_path_without_praisonai_home_matches_bot_resolver(
+    isolated_home, tmp_path, monkeypatch
+):
+    from praisonaiagents.session.identity import FileIdentityResolver
+
+    # XDG_DATA_HOME must not move the file away from where the bot looks.
+    monkeypatch.delenv("PRAISONAI_HOME")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    paths._clear_cache()
+    FileIdentityResolver().link("telegram", "12345", "alice")
+
+    assert (tmp_path / "user" / ".praisonai" / "identity.json").is_file()
