@@ -505,6 +505,25 @@ def test_token_bot_journal_entry_keeps_default_account_when_stamped():
     assert explicit["account"] == f"custom:{bot._session._bot_key}"
 
 
+@pytest.mark.parametrize("completed", [True, False])
+def test_token_bot_reuses_legacy_named_account_on_redelivery(home, completed):
+    bot = Bot(token="token-1")
+    bot.platform = "telegram"
+    WebSocketGateway._stamp_channel_account(bot, "telegram/prod")
+    session = bot._session
+    journal = session._ingress_journal
+    key = journal.receive("telegram", f"prod:{session._bot_key}", "chat-1", "m-legacy")
+    if completed:
+        journal.complete(key)
+
+    entry = session._journal_entry("u1", "chat-1", "default", "m-legacy")
+    assert journal.receive(**entry) == (None if completed else key)
+
+    explicit = session._journal_entry("u1", "chat-1", "custom", "m-legacy")
+    assert explicit["account"] == f"custom:{session._bot_key}"
+    assert journal.receive(**explicit) is not None
+
+
 def test_tokenless_bot_with_platform_named_account_matches_lost_messages():
     """CodeRabbit #80: A tokenless bot whose account equals its platform name
     normalizes effective_account to 'default' so writer and lost_messages() match."""
