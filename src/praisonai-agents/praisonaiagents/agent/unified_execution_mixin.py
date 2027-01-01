@@ -96,13 +96,19 @@ class UnifiedExecutionMixin:
         if runtime_instance is not None:
             call_kwargs = dict(kwargs)
             if args:
+                if "prompt" in call_kwargs:
+                    raise TypeError("chat() got multiple values for argument 'prompt'")
+                # Existing runtimes take the first positional argument as the prompt,
+                # even when a subclass names that argument differently in chat().
+                call_kwargs["prompt"] = args[0]
+            if len(args) > 1:
                 param_names = self._chat_positional_param_names()
                 if len(args) > len(param_names):
                     raise TypeError(
                         f"chat() takes at most {len(param_names)} positional arguments "
                         f"({len(args)} given)"
                     )
-                for name, value in zip(param_names, args):
+                for name, value in zip(param_names[1:], args[1:]):
                     if name in call_kwargs:
                         raise TypeError(
                             f"chat() got multiple values for argument '{name}'"

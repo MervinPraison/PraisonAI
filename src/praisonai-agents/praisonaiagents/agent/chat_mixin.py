@@ -8573,32 +8573,22 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     original_prompt = prompt
                 
                 messages = self._apply_context_to_native_messages(messages, tool_param)
-                _raw_steering = []
                 _steering_drain = self._drain_steering_messages
-                _steering_notes = inject_steering(
-                    messages, lambda: _steering_drain(_raw=_raw_steering)
-                )
+                with self._preflight_steering() as steering_drain:
+                    _steering_notes = inject_steering(messages, steering_drain)
 
-                # Trigger BEFORE_LLM before the first streamed request. The
-                # shared gate gives the stream the same payload, message
-                # rewrites and blocking semantics as chat(). A block ends the
-                # turn with no request; the refusal is its only text.
-                messages, _before_llm_block = self._before_llm_gate(
-                    messages, kwargs.get('temperature', 1.0)
-                )
+                    # The same gate applies rewrites and refusals on every route.
+                    messages, _before_llm_block = self._before_llm_gate(
+                        messages, kwargs.get('temperature', 1.0)
+                    )
+                    if _before_llm_block is None:
+                        # Check the rewritten payload before storing the prompt.
+                        self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
                 if _before_llm_block is not None:
-                    self._record_steering(_steering_notes)  # taken from the queue: the next turn sends them
+                    self._record_steering(_steering_notes)  # the next turn sends them
                     yield self._refused_stream_text(
                         prompt, f"[LLM request blocked by hook: {_before_llm_block}]", _turn_started)
                     return "failed"
-
-                # Check the post-hook payload once, before storing the prompt
-                # or consuming the steering notes.
-                try:
-                    self._check_budget_before_request(messages, max_tokens=kwargs.get('max_tokens'))
-                except BudgetExceededError:
-                    self._requeue_steering_messages(_raw_steering)
-                    raise
 
                 # Normalize original_prompt for consistent chat history storage
                 normalized_content = original_prompt

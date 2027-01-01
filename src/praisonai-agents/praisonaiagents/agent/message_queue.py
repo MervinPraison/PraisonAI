@@ -8,6 +8,7 @@ Thread-safe implementation for concurrent access.
 import threading
 import heapq
 import time
+from contextlib import contextmanager
 from praisonaiagents._logging import get_logger
 from typing import Optional, Any, List, Tuple
 from dataclasses import dataclass, field
@@ -62,6 +63,7 @@ class AgentMessageQueue:
         self._not_empty = threading.Condition(self._lock)
         self._max_size = max_size
         self._message_count = 0
+        self._reserved: dict[int, List[QueuedMessage]] = {}
         
     def enqueue(
         self,
@@ -81,7 +83,7 @@ class AgentMessageQueue:
             True if message was added, False if queue is full
         """
         with self._lock:
-            if self._max_size > 0 and len(self._queue) >= self._max_size:
+            if self._max_size > 0 and self._pending_size() >= self._max_size:
                 logger.warning(f"Message queue full (max_size={self._max_size})")
                 return False
                 
@@ -100,6 +102,39 @@ class AgentMessageQueue:
             logger.debug(f"Message enqueued (priority={priority}, queue_size={len(self._queue)})")
             return True
     
+    def _pending_size(self) -> int:
+        return len(self._queue) + sum(len(batch) for batch in self._reserved.values())
+
+    def _count_pending(self, matches) -> int:
+        with self._lock:
+            return sum(
+                matches(entry.content)
+                for batch in (self._queue, *self._reserved.values())
+                for entry in batch
+            )
+
+    @contextmanager
+    def _reserve_pending(self):
+        """Take existing entries while keeping their capacity until the preflight ends."""
+        with self._not_empty:
+            batch = sorted(self._queue)
+            self._queue.clear()
+            key = id(batch)
+            self._reserved[key] = batch
+        try:
+            yield [entry.content for entry in batch]
+        except BaseException:
+            with self._not_empty:
+                restored = self._reserved.pop(key, [])
+                if restored:
+                    self._queue.extend(restored)
+                    heapq.heapify(self._queue)
+                    self._not_empty.notify_all()
+            raise
+        else:
+            with self._not_empty:
+                self._reserved.pop(key, None)
+
     def dequeue(self, timeout: Optional[float] = None) -> Optional[Any]:
         """
         Remove and return the highest priority message.
@@ -142,8 +177,9 @@ class AgentMessageQueue:
     def clear(self) -> int:
         """Clear all messages from queue. Returns number of cleared messages."""
         with self._lock:
-            count = len(self._queue)
+            count = self._pending_size()
             self._queue.clear()
+            self._reserved.clear()
             return count
     
     def get_all(self) -> List[Any]:

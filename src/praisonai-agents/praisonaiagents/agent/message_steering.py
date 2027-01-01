@@ -4,11 +4,11 @@ Message Steering Implementation.
 Core implementation of real-time message steering during agent execution.
 Integrates with existing message queue infrastructure.
 """
-import heapq
 import time
 import logging
+from contextlib import contextmanager
 from typing import List, Optional, Dict, Any
-from .message_queue import AgentMessageQueue, MessagePriority, QueuedMessage
+from .message_queue import AgentMessageQueue, MessagePriority
 from .protocols import (
     MessageSteeringProtocol, 
     SteeringMessage, 
@@ -16,6 +16,7 @@ from .protocols import (
     AgentSteeringProtocol
 )
 from .turn_lock import _current_turn_id
+from ..errors import BudgetExceededError
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,10 @@ class MessageSteering:
     def _queue_event(self, event: _ExternalEvent, priority: int) -> str:
         """Queue an outside event; these fill at most half of the queue, the rest is for the user."""
         with self._message_queue._lock:  # two MCP connections may send at the same moment
-            pending = sum(isinstance(m.content, _ExternalEvent) for m in self.get_pending_messages())
+            pending = self._message_queue._count_pending(
+                lambda note: isinstance(note, SteeringMessage)
+                and isinstance(note.content, _ExternalEvent)
+            )
             if 0 < self._max_external <= pending:
                 logger.warning("Dropped a message from an outside source - too many are pending")
                 return ""
@@ -400,96 +404,52 @@ class SteeringMixin:
         steering = getattr(self, "_message_steering", None)
         if steering is None:
             return []
-        notes: List[str] = []
-        try:
+        def take():
             while steering.has_pending_messages():
                 msg = steering._message_queue.dequeue(timeout=0)
                 if msg is None:
-                    break
+                    return
                 if _raw is not None:
                     _raw.append(msg)
+                yield msg
+
+        return self._format_drained_steering(take())
+
+    def _format_drained_steering(self, messages) -> List[str]:
+        notes: List[str] = []
+        try:
+            for msg in messages:
                 content = getattr(msg, "content", None)
                 if content is None:
-                    # Non-SteeringMessage payload - inject raw content as-is.
                     if msg:
                         notes.append(str(msg))
-                    continue
-                if not content:
-                    continue
-                priority = getattr(getattr(msg, "priority", None), "name", "NORMAL")
-                notes.append(self._format_steering_note(content, priority))
+                elif content:
+                    priority = getattr(getattr(msg, "priority", None), "name", "NORMAL")
+                    notes.append(self._format_steering_note(content, priority))
         except Exception as e:  # pragma: no cover - defensive
             logger.warning(f"Draining steering messages failed: {e}")
         return notes
 
-    def _requeue_steering_messages(self, raw_messages: List[Any]) -> None:
-        """Restore drained raw steering items at the front when a pre-call gate refuses the turn.
+    @contextmanager
+    def _preflight_steering(self):
+        """Use original queue entries until the model preflight can consume them."""
+        steering = getattr(self, "_message_steering", None)
+        if type(steering) is MessageSteering:
+            with steering._message_queue._reserve_pending() as pending:
+                yield lambda: self._format_drained_steering(pending)
+            return
 
-        Bypasses the bounded queue cap so already-accepted steering notes are
-        never silently dropped if new messages arrived during ``BEFORE_LLM``.
-        """
+        raw = []
+        try:
+            yield lambda: self._drain_steering_messages(_raw=raw)
+        except BudgetExceededError:
+            self._requeue_steering_messages(raw)
+            raise
+
+    def _requeue_steering_messages(self, raw_messages: List[Any]) -> None:
+        """Restore notes through the interface of a custom steering provider."""
         steering = getattr(self, "_message_steering", None)
         if steering is None or not raw_messages:
-            return
-        queue = getattr(steering, "_message_queue", None)
-        if queue is not None and hasattr(queue, "_queue") and hasattr(queue, "_not_empty"):
-            items: List[tuple] = []
-            for msg in raw_messages:
-                if isinstance(msg, SteeringMessage):
-                    if not msg.content:
-                        continue
-                    orig_priority = self._priority_value(msg)
-                    steering_msg = msg
-                else:
-                    content = getattr(msg, "content", None)
-                    if content is None:
-                        if not msg:
-                            continue
-                        orig_priority = SteeringPriority.NORMAL.value
-                        steering_msg = SteeringMessage(
-                            content=str(msg),
-                            priority=SteeringPriority.NORMAL,
-                            metadata={"timestamp": time.time()},
-                        )
-                    elif content:
-                        orig_priority = self._priority_value(msg)
-                        try:
-                            prio_enum = SteeringPriority(orig_priority)
-                        except ValueError:
-                            prio_enum = SteeringPriority.NORMAL
-                        steering_msg = SteeringMessage(
-                            content=content,
-                            priority=prio_enum,
-                            metadata={"timestamp": time.time()},
-                        )
-                    else:
-                        continue
-                if steering_msg.priority == SteeringPriority.INTERRUPT:
-                    queue_priority = MessagePriority.URGENT.value + 1
-                else:
-                    queue_priority = min(orig_priority, MessagePriority.URGENT.value)
-                items.append((steering_msg, queue_priority, orig_priority))
-            if not items:
-                return
-            with queue._not_empty:
-                base_seq = min((entry.sequence for entry in queue._queue), default=0) - len(items)
-                for idx, (steering_msg, queue_priority, orig_priority) in enumerate(items):
-                    ts = (
-                        steering_msg.metadata.get("timestamp", time.time())
-                        if isinstance(steering_msg.metadata, dict)
-                        else time.time()
-                    )
-                    heapq.heappush(
-                        queue._queue,
-                        QueuedMessage(
-                            priority=queue_priority,
-                            timestamp=ts,
-                            content=steering_msg,
-                            metadata={"type": "steering", "original_priority": orig_priority},
-                            sequence=base_seq + idx,
-                        ),
-                    )
-                queue._not_empty.notify_all()
             return
         for msg in raw_messages:
             content = getattr(msg, "content", None)

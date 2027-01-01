@@ -353,3 +353,18 @@ def test_unified_chat_runtime_binds_positional_args_beyond_prompt(registered_tur
 
     assert result == "bound:ping:0.25"
     assert captured == {"prompt": "ping", "kwargs": {"temperature": 0.25, "stream": False}}
+
+
+def test_runtime_unified_chat_keeps_positional_prompt_on_a_subclass(registered_turn_runtime):
+    class CustomAgent(Agent):
+        def chat(self, text, **kwargs):
+            raise AssertionError("the configured runtime owns this turn")
+
+    agent = CustomAgent(instructions="t", llm="gpt-4o-mini", runtime=True, output="silent")
+    agent._provider_runtime_configs = {
+        "openai": AgentRuntimeConfig(runtime=registered_turn_runtime),
+    }
+    with patch.object(agent, "_chat_via_runtime", return_value="runtime reply") as delegated:
+        with pytest.warns(DeprecationWarning):
+            assert agent.unified_chat("hello") == "runtime reply"
+    assert delegated.await_args.args[1] == "hello"
