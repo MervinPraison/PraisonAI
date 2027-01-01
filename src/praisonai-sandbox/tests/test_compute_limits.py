@@ -361,6 +361,27 @@ def test_flyio_429_retry_backoff_excluded_from_timeout_elapsed(monkeypatch):
     assert result == {"stdout": "done\n", "stderr": "", "exit_code": 143}
 
 
+@pytest.mark.parametrize("elapsed, exit_code", [(0.75, 143), (1.0, -1)])
+def test_flyio_uses_rounded_limit_for_timeout_exit(monkeypatch, elapsed, exit_code):
+    clock = iter([100.0, 100.0 + elapsed])
+    monkeypatch.setattr(
+        flyio_mod, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(clock)),
+    )
+    compute = FlyioCompute(api_token="t", app_name="a")
+    compute._machines["box"] = {"machine_id": "m"}
+
+    async def api_request(method, path, json_data=None):
+        assert json_data["command"][-2] == "1"
+        return {"stdout": "partial\n", "stderr": "", "exit_code": 143}
+
+    monkeypatch.setattr(compute, "_api_request", api_request)
+    assert asyncio.run(compute.execute("box", "exit 143", timeout=0.5)) == {
+        "stdout": "partial\n",
+        "stderr": "Timeout" if exit_code == -1 else "",
+        "exit_code": exit_code,
+    }
+
+
 def test_modal_uses_rounded_limit_for_timeout_exit(monkeypatch):
     """Fractional timeout=0.5 rounds to limit=1; exit 137 at 0.7s is not a timeout."""
     from praisonai_sandbox.compute import modal_compute as modal_mod

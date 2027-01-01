@@ -242,7 +242,6 @@ class FlyioCompute(SyncComputeProvider):
                 "[flyio_compute] Fly.io ends a command after %ds, not %ds", _MAX_EXEC_S, limit)
             limit = _MAX_EXEC_S
         api_timeout = min(limit + LIMIT_GRACE_S, _MAX_EXEC_S) if limit else _MAX_EXEC_S
-        effective_limit = min(timeout, limit) if limit else None
         started = time.monotonic()
         attempt_tracker = [started]
         token = _attempt_started_var.set(attempt_tracker)
@@ -252,7 +251,7 @@ class FlyioCompute(SyncComputeProvider):
                 "timeout": api_timeout,
             })
         except asyncio.TimeoutError:
-            if effective_limit and time.monotonic() - attempt_tracker[0] >= effective_limit:
+            if limit and time.monotonic() - attempt_tracker[0] >= limit:
                 return timed_out()
             return {"stdout": "", "stderr": "Fly.io exec request timed out", "exit_code": -1}
         finally:
@@ -261,7 +260,7 @@ class FlyioCompute(SyncComputeProvider):
         elapsed = time.monotonic() - attempt_tracker[0]
         if "error" in result:
             error_text = str(result["error"]).lower()
-            if effective_limit and elapsed >= effective_limit and (
+            if limit and elapsed >= limit and (
                 result.get("status") in (408, 504)
                 or "timeout" in error_text
                 or "deadline" in error_text
@@ -274,7 +273,7 @@ class FlyioCompute(SyncComputeProvider):
             exit_code = 128 + result["exit_signal"]
         stdout = result.get("stdout") or ""
         stderr = result.get("stderr") or ""
-        if is_timeout_exit(exit_code, elapsed, effective_limit):
+        if is_timeout_exit(exit_code, elapsed, limit):
             return timed_out(stdout, stderr)
         return {
             "stdout": stdout,
