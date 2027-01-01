@@ -119,6 +119,8 @@ def _llm_spec_with_max_tokens(
     llm_spec: Any,
     model: Optional[str],
     max_tokens: Optional[int],
+    *,
+    explicit: bool = False,
 ) -> Any:
     """Add a resolved output budget to an LLM spec without losing options."""
     if max_tokens is None:
@@ -127,7 +129,7 @@ def _llm_spec_with_max_tokens(
     if not spec.get("model"):
         spec["model"] = llm_spec if isinstance(llm_spec, str) else model
     if not spec.get("model"):
-        if max_tokens == DEFAULT_MAX_TOKENS:
+        if not explicit and max_tokens == DEFAULT_MAX_TOKENS:
             return llm_spec  # nobody asked for a limit: the agent picks its own model
         from praisonaiagents import Agent
 
@@ -553,6 +555,7 @@ def _wire_run_agent_config(
     *,
     model: Optional[str],
     max_tokens: Optional[int],
+    max_tokens_explicit: bool = False,
     tools: Optional[str],
     toolset: Optional[str],
     mcp: Optional[str],
@@ -581,7 +584,10 @@ def _wire_run_agent_config(
     from ..state.project_sessions import build_cli_memory_config
 
     agent_config["llm"] = _llm_spec_with_max_tokens(
-        agent_config.get("llm") or model, model, max_tokens
+        agent_config.get("llm") or model,
+        model,
+        max_tokens,
+        explicit=max_tokens_explicit,
     )
 
     if approval or permissions_config:
@@ -2602,6 +2608,7 @@ def run_main(
             tools=tools,
             toolset=toolset,
             max_tokens=max_tokens,
+            max_tokens_explicit=max_tokens_explicit,
             output_mode=output_mode,
             approval=approval,
             approve_all_tools=approve_all_tools,
@@ -2805,6 +2812,7 @@ def run_main(
                 approve_all_tools=approve_all_tools,
                 approval_timeout=approval_timeout,
                 max_tokens=max_tokens,
+                max_tokens_explicit=max_tokens_explicit,
             )
         return
     
@@ -3482,6 +3490,7 @@ def _run_prompt(
                 agent_config,
                 model=model,
                 max_tokens=max_tokens,
+                max_tokens_explicit=has_explicit_max_tokens,
                 tools=tools,
                 toolset=toolset,
                 mcp=mcp,
@@ -4315,6 +4324,7 @@ def _run_custom_agent(
     *,
     create_session: bool = False,
     config_permissions: Optional[dict] = None,
+    max_tokens_explicit: bool = False,
 ):
     """Run a custom agent definition."""
     import sys
@@ -4336,7 +4346,10 @@ def _run_custom_agent(
             else:
                 agent_config["llm"] = model
         agent_config["llm"] = _llm_spec_with_max_tokens(
-            agent_config.get("llm"), model, max_tokens
+            agent_config.get("llm"),
+            model,
+            max_tokens,
+            explicit=max_tokens_explicit,
         )
 
         # Compose the agent's toolset: frontmatter ``tools:`` (name strings)
@@ -4562,6 +4575,7 @@ def _run_prompt_profiled(
     max_tokens: Optional[int] = None,
     *,
     create_session: bool = False,
+    max_tokens_explicit: bool = False,
 ):
     """Run a direct prompt with profiling enabled."""
     from praisonai_code.cli.features.cli_profiler import (
@@ -4599,7 +4613,10 @@ def _run_prompt_profiled(
     if model:
         agent_config["llm"] = model
     agent_config["llm"] = _llm_spec_with_max_tokens(
-        agent_config.get("llm"), model, max_tokens
+        agent_config.get("llm"),
+        model,
+        max_tokens,
+        explicit=max_tokens_explicit,
     )
 
     # Thread the approval backend (e.g. --plan -> PermissionMode.PLAN) into the
