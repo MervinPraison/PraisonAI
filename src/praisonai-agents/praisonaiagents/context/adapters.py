@@ -6,9 +6,12 @@ This module contains the concrete implementation of ContextCompactionPolicyProto
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Any, Optional, Union
+import sys
+from typing import Dict, List, Any, Optional, Tuple, Union
 from copy import deepcopy
 
+from . import budgeter as _budgeter_mod
+from . import tokens as _tokens_mod
 from .protocols import (
     ContextCompactionPolicyProtocol,
     CompactionRoute,
@@ -16,6 +19,61 @@ from .protocols import (
     ContextBudgetResult
 )
 from ..llm.model_providers import DEFAULT_MODEL
+
+_DEFAULT_GET_MODEL_LIMIT = _budgeter_mod.get_model_limit
+_DEFAULT_CONTEXT_BUDGETER = _budgeter_mod.ContextBudgeter
+_MODEL_BUDGET_CACHE: Dict[Tuple[str, Tuple[int, int], Optional[int]], Tuple[int, int]] = {}
+_MAX_MODEL_BUDGET_CACHE = 256
+
+
+def _get_model_budget(model: str) -> Tuple[int, int]:
+    """Return ``(model_limit, usable_tokens)`` for ``model`` with bounded caching.
+
+    Bypasses the cache if ``budgeter.get_model_limit`` or
+    ``budgeter.ContextBudgeter`` has been patched (e.g. in tests), and keys on
+    the active ``litellm.model_cost`` identity/size and probed local context
+    length so dynamic updates are always observed.
+    """
+    if (
+        _budgeter_mod.get_model_limit is not _DEFAULT_GET_MODEL_LIMIT
+        or _budgeter_mod.ContextBudgeter is not _DEFAULT_CONTEXT_BUDGETER
+    ):
+        model_limit = _budgeter_mod.get_model_limit(model)
+        return model_limit, _budgeter_mod.ContextBudgeter(
+            model=model, model_limit=model_limit
+        ).usable
+
+    litellm_mod = sys.modules.get("litellm")
+    if litellm_mod is not None:
+        mc = getattr(litellm_mod, "model_cost", None)
+        litellm_sig = (id(mc), len(mc)) if isinstance(mc, dict) else (id(mc), -1)
+    else:
+        litellm_sig = (0, -1)
+
+    embed_mod = sys.modules.get("praisonaiagents.local.embed")
+    probed = (
+        embed_mod.context_length_for(model)
+        if embed_mod is not None and getattr(embed_mod, "_MODEL_FACTS", None)
+        else None
+    )
+
+    cache_key = (model, litellm_sig, probed)
+    cached = _MODEL_BUDGET_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    model_limit = _DEFAULT_GET_MODEL_LIMIT(model)
+    output_reserve = _budgeter_mod._fit_reserve_to_window(
+        model_limit, _budgeter_mod._raw_output_reserve(model)
+    )
+    result = (model_limit, model_limit - output_reserve)
+    if len(_MODEL_BUDGET_CACHE) >= _MAX_MODEL_BUDGET_CACHE:
+        try:
+            del _MODEL_BUDGET_CACHE[next(iter(_MODEL_BUDGET_CACHE))]
+        except (KeyError, StopIteration, RuntimeError):
+            _MODEL_BUDGET_CACHE.clear()
+    _MODEL_BUDGET_CACHE[cache_key] = result
+    return result
 
 
 @dataclass
@@ -81,27 +139,21 @@ class ContextCompactionPolicyAdapter:
         Returns:
             ContextBudgetResult with routing decision
         """
-        # Get model context window
-        from .budgeter import ContextBudgeter, get_model_limit
-        model_limit = get_model_limit(model)
-        budgeter = ContextBudgeter(model=model, model_limit=model_limit)
+        # Get model context window and usable budget (cached per model)
+        model_limit, available_tokens = _get_model_budget(model)
         
         # Estimate current token usage
-        from .tokens import estimate_messages_tokens
-        current_tokens = estimate_messages_tokens(messages, use_accurate=False)
+        current_tokens = _tokens_mod.estimate_messages_tokens(messages, use_accurate=False)
         
         # Add system prompt tokens if provided
         if system_prompt:
-            from .tokens import estimate_tokens_heuristic
-            current_tokens += estimate_tokens_heuristic(system_prompt)
+            current_tokens += _tokens_mod.estimate_tokens_heuristic(system_prompt)
         
         # Add tool schema tokens if provided
         if tools:
-            from .tokens import estimate_tool_schema_tokens
-            current_tokens += estimate_tool_schema_tokens(tools, use_accurate=False)
+            current_tokens += _tokens_mod.estimate_tool_schema_tokens(tools, use_accurate=False)
         
         # Calculate utilization
-        available_tokens = budgeter.usable
         utilization = current_tokens / available_tokens if available_tokens > 0 else 1.0
         
         # Apply model-specific overrides
@@ -205,4 +257,14 @@ AGGRESSIVE_POLICY = ContextCompactionPolicyAdapter(
 
 def get_default_policy_impl() -> ContextCompactionPolicyAdapter:
     """Get the default context compaction policy implementation."""
-    return deepcopy(BALANCED_POLICY)
+    src = BALANCED_POLICY
+    overrides = src.model_overrides
+    obj = object.__new__(ContextCompactionPolicyAdapter)
+    obj.trigger_at = src.trigger_at
+    obj.strategy = src.strategy
+    obj.preserve_last_n_turns = src.preserve_last_n_turns
+    obj.max_compaction_attempts = src.max_compaction_attempts
+    obj.target_utilization = src.target_utilization
+    obj.aggressive_tool_truncation = src.aggressive_tool_truncation
+    obj.model_overrides = deepcopy(overrides) if overrides is not None else None
+    return obj

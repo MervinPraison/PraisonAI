@@ -2534,8 +2534,9 @@ Write the complete compiled report:"""
         from ..errors import ToolExecutionError
         from ..hooks.middleware import work_clock_paused
         from .tool_execution import (
-            _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments, _class_tool_method, _goes_by_another_name,
-            _offered_first, _raised_error, _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
+            ToolExecutionMixin, _CALLER_ERROR_TYPES, _checking_tools, _class_tool_arguments,
+            _class_tool_method, _get_base_tool_cls, _goes_by_another_name, _offered_first,
+            _raised_error, _raised_retry_verdict, _ToolArgumentError, _with_tool_idempotency_key,
         )
         _holder = _model_facing_holder.get()
         if _holder is not None:
@@ -2572,18 +2573,35 @@ Write the complete compiled report:"""
             # _execute_tool_impl so async callers cannot bypass a PolicyEngine
             # deny or a tool-call guardrail. A user-supplied guardrail/policy may
             # do blocking work (an LLM moderation call, a DB/network lookup), so
-            # offload to a worker thread rather than run it inline and stall the
-            # event loop for every other coroutine sharing it.
+            # offload to a worker thread when any policy, availability check,
+            # agent-wide guardrail, per-tool input guardrail, or override is active;
+            # otherwise skip the unnecessary worker-thread hop.
             check = getattr(self, "_check_tool_policy_and_guardrails", None)
             if check is not None:
-                # ``tools_override`` is threaded through so a run-scoped tool
-                # list cannot bypass the per-tool guardrails its tools declare.
-                policy_result = await asyncio.to_thread(
-                    check, function_name, arguments, tools_override
-                )
-                if isinstance(policy_result, dict):
-                    return policy_result  # Error dict
-                _, arguments = policy_result
+                _needs_policy_thread = True
+                if (
+                    getattr(check, "__func__", None) is ToolExecutionMixin._check_tool_policy_and_guardrails
+                    and getattr(getattr(self, "_check_per_tool_input_guardrails", None), "__func__", None)
+                    is ToolExecutionMixin._check_per_tool_input_guardrails
+                    and getattr(self, "_policy", None) is None
+                    and not getattr(self, "_tool_call_guardrails", None)
+                ):
+                    _find_run_tool = getattr(self, "_find_run_tool", None)
+                    if _find_run_tool is not None:
+                        _run_tool = _find_run_tool(function_name, tools_override)
+                        _avail_check = getattr(_run_tool, "check_availability", None)
+                        _has_avail = callable(_avail_check) and not isinstance(_run_tool, type)
+                        if not _has_avail and getattr(_run_tool, "input_guardrails", None) is None:
+                            _needs_policy_thread = False
+                if _needs_policy_thread:
+                    # ``tools_override`` is threaded through so a run-scoped tool
+                    # list cannot bypass the per-tool guardrails its tools declare.
+                    policy_result = await asyncio.to_thread(
+                        check, function_name, arguments, tools_override
+                    )
+                    if isinstance(policy_result, dict):
+                        return policy_result  # Error dict
+                    _, arguments = policy_result
 
             # Use the same progress channel for MCP and native tools.
             _progress_sink = None
@@ -2618,7 +2636,7 @@ Write the complete compiled report:"""
                 tools_to_search = self._dispatch_tools()
             else:
                 tools_to_search = self.tools
-            from ..tools.base import BaseTool
+            BaseTool = _get_base_tool_cls()
             plugin_owners = getattr(self, "_plugin_tool_owners", None)
             for tool in _offered_first(tools_to_search, function_name):
                 if plugin_owners and not self._is_plugin_tool_active(tool):
@@ -3061,9 +3079,23 @@ Write the complete compiled report:"""
                 # the event loop for every other coroutine sharing it.
                 apply_result_guardrails = getattr(self, "_apply_tool_result_guardrails", None)
                 if apply_result_guardrails is not None:
-                    result = await asyncio.to_thread(
-                        apply_result_guardrails, function_name, result, tools_override
-                    )
+                    _needs_result_guardrail_thread = True
+                    if (
+                        getattr(apply_result_guardrails, "__func__", None)
+                        is ToolExecutionMixin._apply_tool_result_guardrails
+                        and getattr(getattr(self, "_apply_per_tool_output_guardrails", None), "__func__", None)
+                        is ToolExecutionMixin._apply_per_tool_output_guardrails
+                        and not getattr(self, "_tool_result_guardrails", None)
+                    ):
+                        _find_run_tool = getattr(self, "_find_run_tool", None)
+                        if _find_run_tool is not None:
+                            _run_tool_out = _find_run_tool(function_name, tools_override)
+                            if getattr(_run_tool_out, "output_guardrails", None) is None:
+                                _needs_result_guardrail_thread = False
+                    if _needs_result_guardrail_thread:
+                        result = await asyncio.to_thread(
+                            apply_result_guardrails, function_name, result, tools_override
+                        )
 
                 # Prompt-injection fence for external tools — same place as the
                 # sync path: after the guardrails saw the raw result, before

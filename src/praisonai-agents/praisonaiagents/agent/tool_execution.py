@@ -36,6 +36,16 @@ logger = get_logger(__name__)
 
 
 _PLUGIN_MANAGER_MODULE = "praisonaiagents.plugins.manager"
+_BASE_TOOL_CLS = None
+
+
+def _get_base_tool_cls():
+    """Return ``BaseTool`` lazily so importing ``tool_execution`` stays lightweight."""
+    global _BASE_TOOL_CLS
+    if _BASE_TOOL_CLS is None:
+        from ..tools.base import BaseTool
+        _BASE_TOOL_CLS = BaseTool
+    return _BASE_TOOL_CLS
 
 
 def _has_registered_plugins() -> bool:
@@ -207,6 +217,8 @@ def _offered_first(tools, name):
     A call also finds a tool by its ``__name__``. ``tool(search, name="search_a")`` must not
     take the calls of another tool that is offered as ``search``.
     """
+    if isinstance(tools, (list, tuple)) and len(tools) <= 1:
+        return tools
     return sorted(tools, key=lambda tool: ToolExecutionMixin._get_tool_display_name(tool) != name)
 
 
@@ -5628,12 +5640,12 @@ class ToolExecutionMixin:
 
         # Try to find the function in the agent's tools list first
         func = None
+        BaseTool = _get_base_tool_cls()
         plugin_owners = getattr(self, "_plugin_tool_owners", None)
         for tool in _offered_first(self._dispatch_tools(), function_name):
             if plugin_owners and not self._is_plugin_tool_active(tool):
                 continue
             # Check for BaseTool instances (plugin system)
-            from ..tools.base import BaseTool
             if isinstance(tool, BaseTool) and tool.name == function_name:
                 func = tool
                 break
@@ -5685,7 +5697,6 @@ class ToolExecutionMixin:
                         return _resolve_result(target(**kw))
 
                 # BaseTool instances (plugin system) - call run() method
-                from ..tools.base import BaseTool
                 if isinstance(func, BaseTool):
                     bind_target = func.run
                     # Introspect the real parameters (e.g. the @tool-wrapped
