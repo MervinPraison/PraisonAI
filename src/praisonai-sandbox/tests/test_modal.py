@@ -2,9 +2,13 @@
 Unit tests for Modal Sandbox implementation.
 """
 
+import contextlib
+import os
 import pytest
+import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from praisonai_sandbox.modal import ModalSandbox
@@ -373,7 +377,154 @@ async def test_exit_code_124_of_a_script_is_not_a_timeout():
     (None, 100), (ResourceLimits(timeout_seconds=7), 7), (ResourceLimits(timeout_seconds=900), 100)])
 async def test_the_smaller_limit_counts(limits, expected):
     sandbox, _ = await _started(timeout=100)
-    done = subprocess.CompletedProcess([], 0, "", "")
-    with patch("subprocess.run", return_value=done) as run:
+    fake_proc = MagicMock()
+    fake_proc.returncode = 0
+    fake_proc.communicate.return_value = ("", "")
+    with patch("subprocess.Popen", return_value=fake_proc):
         await sandbox.execute("pass", limits=limits)
-    assert run.call_args.kwargs["timeout"] == expected
+    assert fake_proc.communicate.call_args.kwargs["timeout"] == expected
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # On Linux a reparented grandchild can linger briefly as a zombie ('Z')
+    # until PID 1 reaps it; a zombie is already dead.
+    stat_path = f"/proc/{pid}/stat"
+    if os.path.exists(stat_path):
+        try:
+            with open(stat_path, encoding="utf-8", errors="replace") as f:
+                stat = f.read()
+            parts = stat.rsplit(")", 1)
+            if len(parts) == 2 and parts[1].split()[0] == "Z":
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _wait_pid_dead(pid: int, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while _is_pid_alive(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX process groups")
+@pytest.mark.asyncio
+async def test_timeout_kills_grandchild_processes(tmp_path):
+    sandbox, _ = await _started()
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        f"sleep 30 >/dev/null 2>&1 &\n"
+        f"echo $! > {pid_file}\n"
+        "echo started\n"
+        "wait\n"
+    )
+    result = await sandbox.run_command(
+        script, limits=ResourceLimits(timeout_seconds=1)
+    )
+    assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
+    assert result.stdout == "started\n"
+    assert result.error == "Execution timed out after 1s"
+
+    grandchild_pid = int(pid_file.read_text().strip())
+    try:
+        assert _wait_pid_dead(grandchild_pid), f"grandchild {grandchild_pid} still alive"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(grandchild_pid, signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX process groups")
+@pytest.mark.asyncio
+async def test_timeout_sigkills_sigterm_ignoring_closed_pipe_grandchild(tmp_path):
+    sandbox, _ = await _started()
+    pid_file = tmp_path / "stubborn_grandchild.pid"
+    script = (
+        f"(trap '' TERM; exec sleep 30) >/dev/null 2>&1 &\n"
+        f"echo $! > {pid_file}\n"
+        "echo started\n"
+        "wait\n"
+    )
+    result = await sandbox.run_command(
+        script, limits=ResourceLimits(timeout_seconds=1)
+    )
+    assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
+    assert result.stdout == "started\n"
+    assert result.error == "Execution timed out after 1s"
+
+    grandchild_pid = int(pid_file.read_text().strip())
+    try:
+        assert _wait_pid_dead(grandchild_pid), (
+            f"SIGTERM-ignoring closed-pipe grandchild {grandchild_pid} escaped SIGKILL"
+        )
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(grandchild_pid, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+async def test_timeout_escalates_sigterm_to_sigkill_on_process_group():
+    sandbox, _ = await _started(timeout=10)
+    fake_proc = MagicMock()
+    fake_proc.pid = 424242
+    fake_proc.returncode = -9
+    fake_proc.communicate.side_effect = [
+        subprocess.TimeoutExpired(["bash", "x.sh"], 1, output=b"partial\n", stderr=b"err\n"),
+        subprocess.TimeoutExpired(["bash", "x.sh"], 2, output=b"partial\n", stderr=b"err\n"),
+        ("partial\n", "err\n"),
+    ]
+
+    sent_signals = []
+
+    def fake_killpg(pid, sig):
+        if sig == 0:
+            raise ProcessLookupError
+        sent_signals.append((pid, sig))
+
+    with patch("subprocess.Popen", return_value=fake_proc) as popen, \
+         patch("os.name", "posix"), \
+         patch("os.killpg", side_effect=fake_killpg, create=True):
+        result = await sandbox.execute("pass", limits=ResourceLimits(timeout_seconds=1))
+
+    assert popen.call_args.kwargs["start_new_session"] is True
+    assert sent_signals == [
+        (424242, signal.SIGTERM),
+        (424242, signal.SIGKILL),
+    ]
+    assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
+    assert result.stdout == "partial\n"
+    assert result.stderr == "err\n"
+    assert result.error == "Execution timed out after 1s"
+
+
+@pytest.mark.asyncio
+async def test_windows_timeout_bounds_communicate_and_closes_pipes():
+    sandbox, _ = await _started(timeout=10)
+    fake_proc = MagicMock()
+    fake_proc.pid = 12345
+    fake_proc.stdout = MagicMock()
+    fake_proc.stderr = MagicMock()
+    fake_proc.communicate.side_effect = [
+        subprocess.TimeoutExpired(["python", "x.py"], 1, output=b"win\n", stderr=b""),
+        subprocess.TimeoutExpired(["python", "x.py"], 1, output=b"win\n", stderr=b""),
+    ]
+
+    with patch("subprocess.Popen", return_value=fake_proc) as popen, \
+         patch("os.name", "nt"):
+        result = await sandbox.execute("pass", limits=ResourceLimits(timeout_seconds=1))
+
+    assert popen.call_args.kwargs["start_new_session"] is False
+    fake_proc.kill.assert_called_once()
+    assert fake_proc.communicate.call_args_list[-1].kwargs == {"timeout": 1}
+    fake_proc.stdout.close.assert_called_once()
+    fake_proc.stderr.close.assert_called_once()
+    fake_proc.poll.assert_called_once()
+    assert (result.status, result.exit_code) == (SandboxStatus.TIMEOUT, 124)
+    assert result.stdout == "win\n"
+    assert result.error == "Execution timed out after 1s"

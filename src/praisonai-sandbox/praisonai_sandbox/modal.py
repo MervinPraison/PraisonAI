@@ -181,10 +181,12 @@ class ModalSandbox:
             ):
                 """Execute code in Modal environment."""
                 import logging
-                import subprocess
-                import tempfile
                 import os
+                import signal
+                import subprocess
                 import sys
+                import tempfile
+                import time
                 execute_logger = logging.getLogger(__name__)
 
                 extension_map = {
@@ -222,34 +224,95 @@ class ModalSandbox:
                         os.chmod(temp_file, 0o755)
                         cmd = [temp_file]
 
-                    result = subprocess.run(
+                    # The function itself ends after execution_timeout, so a
+                    # longer limit for one run can't be kept.
+                    effective_timeout = min(timeout or execution_timeout, execution_timeout)
+                    proc = subprocess.Popen(
                         cmd,
-                        capture_output=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
                         text=True,
-                        # The function itself ends after execution_timeout, so a
-                        # longer limit for one run can't be kept.
-                        timeout=min(timeout or execution_timeout, execution_timeout),
                         env=execution_env,
                         cwd=cwd or None,
+                        start_new_session=(os.name != "nt"),
                     )
+                    try:
+                        stdout, stderr = proc.communicate(timeout=effective_timeout)
+                    except subprocess.TimeoutExpired as e:
+                        # What was printed so far is None or bytes, even with text=True
+                        def as_text(output):
+                            if isinstance(output, bytes):
+                                return output.decode("utf-8", "replace")
+                            return output or ""
+
+                        def kill_group(sig):
+                            try:
+                                os.killpg(proc.pid, sig)
+                            except OSError as kill_err:
+                                execute_logger.debug("Failed to send %s to pgid %s: %s", sig.name, proc.pid, kill_err)
+
+                        def wait_pgrp_gone(deadline):
+                            while True:
+                                try:
+                                    os.killpg(proc.pid, 0)
+                                except ProcessLookupError:
+                                    return True
+                                except OSError as probe_err:
+                                    execute_logger.debug("Failed to probe pgid %s: %s", proc.pid, probe_err)
+                                    return True
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    return False
+                                time.sleep(min(0.05, remaining))
+
+                        def drain_bounded(drain_timeout):
+                            try:
+                                return proc.communicate(timeout=drain_timeout)
+                            except subprocess.TimeoutExpired as drain_exc:
+                                for pipe in (proc.stdout, proc.stderr):
+                                    if pipe is not None:
+                                        try:
+                                            pipe.close()
+                                        except OSError as close_err:
+                                            execute_logger.debug("Failed to close pipe: %s", close_err)
+                                proc.poll()
+                                return drain_exc.stdout, drain_exc.stderr
+
+                        out, err = e.stdout, e.stderr
+                        if os.name != "nt":
+                            grace_deadline = time.monotonic() + 2.0
+                            kill_group(signal.SIGTERM)
+                            try:
+                                final_out, final_err = proc.communicate(timeout=2)
+                            except subprocess.TimeoutExpired as grace_exc:
+                                out, err = grace_exc.stdout or out, grace_exc.stderr or err
+                                kill_group(signal.SIGKILL)
+                                final_out, final_err = drain_bounded(1)
+                                wait_pgrp_gone(time.monotonic() + 0.5)
+                            else:
+                                # Pipes may hit EOF as soon as the direct child exits even
+                                # while closed-pipe grandchildren remain alive in the pgrp.
+                                if not wait_pgrp_gone(grace_deadline):
+                                    kill_group(signal.SIGKILL)
+                                    wait_pgrp_gone(time.monotonic() + 0.5)
+                        else:
+                            try:
+                                proc.kill()
+                            except OSError as kill_err:
+                                execute_logger.debug("Failed to kill process %s: %s", proc.pid, kill_err)
+                            final_out, final_err = drain_bounded(1)
+
+                        return {
+                            "exit_code": TIMEOUT_EXIT_CODE,
+                            "stdout": as_text(final_out or out),
+                            "stderr": as_text(final_err or err),
+                            "error": f"Execution timed out after {e.timeout}s",
+                        }
 
                     return {
-                        "exit_code": result.returncode,
-                        "stdout": result.stdout,
-                        "stderr": result.stderr,
-                    }
-                except subprocess.TimeoutExpired as e:
-                    # What was printed so far is None or bytes, even with text=True
-                    def as_text(output):
-                        if isinstance(output, bytes):
-                            return output.decode("utf-8", "replace")
-                        return output or ""
-
-                    return {
-                        "exit_code": TIMEOUT_EXIT_CODE,
-                        "stdout": as_text(e.stdout),
-                        "stderr": as_text(e.stderr),
-                        "error": f"Execution timed out after {e.timeout}s",
+                        "exit_code": proc.returncode,
+                        "stdout": stdout,
+                        "stderr": stderr,
                     }
                 except Exception as e:
                     return {

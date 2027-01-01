@@ -502,15 +502,17 @@ class SSHSandbox:
         }
         return extensions.get(language.lower(), "txt")
     
+    _TIMEOUT_CMD = '"$(PATH=/usr/bin:/bin${PATH:+:$PATH}; command -v timeout || printf timeout)"'
+
     @staticmethod
     def _env_prefix(env: Optional[Dict[str, str]]) -> str:
-        """``env A=1 B=2 `` to put in front of a command, or nothing."""
+        """``/usr/bin/env A=1 B=2 `` to put in front of a command, or nothing."""
         if not env:
             return ""
         for key in env:
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*\Z", key):
                 raise ValueError(f"Invalid environment variable name: {key}")
-        return "env " + "".join(f"{key}={shlex.quote(value)} " for key, value in env.items())
+        return "/usr/bin/env " + "".join(f"{key}={shlex.quote(value)} " for key, value in env.items())
 
     def _build_command(
         self, 
@@ -546,7 +548,7 @@ class SSHSandbox:
         # Add resource limits using timeout and ulimit
         if limits:
             if limits.timeout_seconds > 0:
-                base_command = f"timeout {limits.timeout_seconds} {base_command}"
+                base_command = f"{self._TIMEOUT_CMD} {limits.timeout_seconds} {base_command}"
             
             if limits.memory_mb > 0:
                 # ulimit -v sets virtual memory limit in KB
@@ -579,8 +581,8 @@ class SSHSandbox:
         if timeout:
             # Use timeout command to ensure remote process terminates
             # The variables come after ``timeout``, so a PATH among them does not hide it.
-            shell = f"{self._env_prefix(env)}/bin/sh" if env else "sh"
-            timeout_cmd = f"timeout {int(timeout)} {shell} -c {shlex.quote(command)}"
+            shell = f"{self._env_prefix(env)}/bin/sh"
+            timeout_cmd = f"{self._TIMEOUT_CMD} {int(timeout)} {shell} -c {shlex.quote(command)}"
             full_command = f"cd {shlex.quote(working_dir)} && {timeout_cmd}"
         elif env:
             # The command can be several, as in "a && b", so a shell of its own gets

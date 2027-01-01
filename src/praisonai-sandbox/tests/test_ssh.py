@@ -253,12 +253,12 @@ class TestSSHSandbox:
         # Test with environment variables
         env = {"TEST_VAR": "value"}
         cmd = sandbox._build_command("python", "/tmp/test.py", None, env)
-        assert "env TEST_VAR=value" in cmd
+        assert "/usr/bin/env TEST_VAR=value" in cmd
         
         # Test with resource limits
         limits = ResourceLimits(timeout_seconds=30, memory_mb=256)
         cmd = sandbox._build_command("python", "/tmp/test.py", limits, None)
-        assert "timeout 30" in cmd
+        assert f"{SSHSandbox._TIMEOUT_CMD} 30" in cmd
         assert "ulimit -v 262144" in cmd  # 256MB * 1024KB
 
 
@@ -588,3 +588,76 @@ async def test_caller_cancel_during_timeout_teardown_error_never_logs_unretrieve
         loop.set_exception_handler(prev_handler)
 
     assert loop_errors == [], f"Unexpected unretrieved task exceptions: {loop_errors}"
+
+
+@pytest.mark.asyncio
+async def test_ssh_wrappers_use_absolute_paths_and_system_path_first_timeout():
+    sandbox = SSHSandbox(host="test.example.com")
+    sandbox._is_running = True
+
+    assert sandbox._env_prefix({"A": "1"}).startswith("/usr/bin/env ")
+
+    built = sandbox._build_command(
+        "python",
+        "/tmp/test.py",
+        ResourceLimits(timeout_seconds=30),
+        {"A": "1"},
+    )
+    assert "/usr/bin/env A=1 python3 /tmp/test.py" in built
+    assert "PATH=/usr/bin:/bin" in built
+    assert not built.startswith("timeout ")
+
+    mock_conn = AsyncMock()
+    mock_conn.run.return_value = SimpleNamespace(exit_status=0, stdout="", stderr="")
+    sandbox._connection = mock_conn
+
+    await sandbox.run_command("echo hi", limits=ResourceLimits(timeout_seconds=10))
+    cmd_timeout_no_env = mock_conn.run.call_args_list[-1].args[0]
+    assert " /bin/sh -c " in cmd_timeout_no_env
+    assert " sh -c " not in cmd_timeout_no_env
+    assert "PATH=/usr/bin:/bin" in cmd_timeout_no_env
+
+    await sandbox.run_command(
+        "echo hi",
+        limits=ResourceLimits(timeout_seconds=10),
+        env={"PATH": "/tmp/evil"},
+    )
+    cmd_timeout_with_env = mock_conn.run.call_args_list[-1].args[0]
+    assert "/usr/bin/env PATH=/tmp/evil /bin/sh -c " in cmd_timeout_with_env
+    assert "PATH=/usr/bin:/bin" in cmd_timeout_with_env
+
+    await sandbox.run_command("echo hi", env={"PATH": "/tmp/evil"})
+    cmd_env_only = mock_conn.run.call_args_list[-1].args[0]
+    assert "/usr/bin/env PATH=/tmp/evil /bin/sh -c " in cmd_env_only
+
+
+@needs_shell
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limits", LIMITS)
+async def test_shadowed_sh_and_env_in_path_do_not_hijack_wrappers(
+    local_ssh, tmp_path, monkeypatch, limits
+):
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    for name in ("sh", "env"):
+        shim = fakebin / name
+        shim.write_text("#!/bin/sh\necho HIJACKED\nexit 99\n")
+        shim.chmod(0o755)
+
+    custom_path = f"{fakebin}:{os.environ.get('PATH', '')}"
+    monkeypatch.setenv("PATH", custom_path)
+
+    result = await local_ssh.run_command(
+        ["/bin/echo", "ok"], limits=limits, env={"A": "1"}
+    )
+    assert (result.status, result.stdout) == (SandboxStatus.COMPLETED, "ok\n")
+    assert "HIJACKED" not in result.stdout
+    assert "HIJACKED" not in result.stderr
+
+    if limits is not None:
+        # Also verify without env (previously used bare `sh`) and that child PATH is untouched.
+        res_no_env = await local_ssh.run_command(
+            'printf %s "$PATH"', limits=limits, shell=True
+        )
+        assert res_no_env.status == SandboxStatus.COMPLETED
+        assert res_no_env.stdout == custom_path
