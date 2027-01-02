@@ -79,6 +79,7 @@ class _ActiveRedelivery:
     channel_id: str
     thread_id: str
     sig: tuple[str, str, str, str]
+    reply_text: str = ""
 
 
 # Active in-flight redelivery context for the current coroutine task.
@@ -584,6 +585,13 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             return active.entry_id
         return None
 
+    def _active_redelivery_text(self, entry_id: int) -> Optional[str]:
+        """Return the latest stored text for the current task's claimed entry."""
+        active = _ACTIVE_REDELIVERY.get()
+        if active is not None and active.dlq is self and active.entry_id == entry_id:
+            return active.reply_text
+        return None
+
     async def _advance_active_redelivery(
         self, entry_id: int, remaining_text: str, reply_to: str = ""
     ) -> None:
@@ -599,6 +607,7 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         )
         active = _ACTIVE_REDELIVERY.get()
         if active is not None and active.dlq is self and active.entry_id == entry_id:
+            active.reply_text = remaining_text
             active.sig = self._park_signature(
                 active.platform,
                 active.channel_id,
@@ -926,6 +935,7 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                 channel_id=str(entry.channel_id or ""),
                 thread_id=str(entry.thread_id or ""),
                 sig=initial_sig,
+                reply_text=entry.reply_text,
             )
         )
         try:
