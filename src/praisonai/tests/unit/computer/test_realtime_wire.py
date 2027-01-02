@@ -507,3 +507,20 @@ def test_image_gates(make):
         ]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "version, keyword",
+    [("12.0", "extra_headers"), ("13.1", "extra_headers"), ("14.0", "additional_headers")],
+)
+def test_openai_header_argument_follows_the_websockets_version(monkeypatch, version, keyword):
+    seen = {}
+
+    async def connect(url, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace()
+
+    monkeypatch.setitem(sys.modules, "websockets", SimpleNamespace(__version__=version, connect=connect))
+    asyncio.run(_openai("ws://127.0.0.1:9/v1/live")._open_websocket())
+    assert list(seen) == [keyword]
+    assert seen[keyword]["Authorization"] == "Bearer sk-test"

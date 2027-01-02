@@ -194,7 +194,10 @@ class OpenAIRealtimeSession:
         try:
             import websockets  # type: ignore
 
-            ws = await websockets.connect(url, additional_headers=headers)
+            # websockets 14 renamed the argument.
+            major = int(str(getattr(websockets, "__version__", "14")).split(".")[0])
+            name = "additional_headers" if major >= 14 else "extra_headers"
+            ws = await websockets.connect(url, **{name: headers})
             self._transport = ws
             self._owns_transport = True
             return ws
