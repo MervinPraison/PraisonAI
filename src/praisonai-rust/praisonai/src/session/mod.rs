@@ -202,7 +202,13 @@ fn tail_start(messages: &[SessionMessage], max: usize) -> usize {
         return len;
     }
     let start = len - max;
-    let is_turn_start = |i: &usize| !matches!(messages[*i].role.as_str(), "tool" | "assistant");
+    let is_turn_start = |i: &usize| {
+        !matches!(messages[*i].role.as_str(), "tool" | "assistant")
+            && !messages[*i + 1..]
+                .iter()
+                .take_while(|m| m.role != "assistant")
+                .any(|m| m.role == "tool")
+    };
     let is_exchange_start = |i: &usize| messages[*i].role != "tool";
     // Prefer starting on a turn boundary (user/system) inside the window so
     // earlier assistant replies are not orphaned. Within a single turn longer
@@ -1439,5 +1445,27 @@ mod tests {
             .map(|m| m.content.as_str())
             .collect();
         assert_eq!(contents, ["x", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn trimming_does_not_orphan_tool_result_after_interleaved_user_message() {
+        let mut data = SessionData::new("s");
+        data.add_message(SessionMessage::user("q"));
+        let mut call_msg = Message::assistant("");
+        call_msg.tool_calls = Some(vec![
+            crate::ToolCall::new("a", "lookup", "{}"),
+            crate::ToolCall::new("b", "lookup", "{}"),
+        ]);
+        data.add_message(SessionMessage::from(&call_msg));
+        data.add_message(SessionMessage::from(&Message::tool("a", "res-a")));
+        data.add_message(SessionMessage::user("and"));
+        data.add_message(SessionMessage::from(&Message::tool("b", "res-b")));
+
+        // With max = 4 (start = 1), index 3 (`user("and")`) is followed by `tool("b")`
+        // before any assistant, so `tail_start` must not jump past `assistant(calls a, b)`.
+        let kept = data.get_chat_history(Some(4));
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept[0].role, crate::Role::Assistant);
+        assert_eq!(kept[3].role, crate::Role::Tool);
     }
 }
