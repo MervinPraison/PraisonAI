@@ -40,7 +40,7 @@ def _call(monkeypatch, responses):
 def test_default_branch_auto_creates_agent_branch(monkeypatch):
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("main\n", 0),
+        ("branch", "--show-current"): ("main\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
     }
     calls = _call(monkeypatch, responses)
@@ -52,14 +52,14 @@ def test_default_branch_auto_creates_agent_branch(monkeypatch):
     assert push_cmds, "expected a push"
     for c in push_cmds:
         assert "--force" not in c
-        assert "main" not in c
-        assert any(a.startswith("praisonai/") for a in c)
+        assert not any(a.endswith("main") for a in c)
+        assert any(a.startswith("refs/heads/praisonai/") for a in c)
 
 
 def test_explicit_main_refused(monkeypatch):
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("praisonai/work\n", 0),
+        ("branch", "--show-current"): ("praisonai/work\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
     }
     calls = _call(monkeypatch, responses)
@@ -68,16 +68,16 @@ def test_explicit_main_refused(monkeypatch):
     assert "praisonai/" in result
     push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
     for c in push_cmds:
-        assert "main" not in c
+        assert not any(a.endswith("main") for a in c)
 
 
 def test_release_branch_refused(monkeypatch):
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("praisonai/work\n", 0),
+        ("branch", "--show-current"): ("praisonai/work\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
         ("config", "user.email"): ("me@example.com\n", 0),
-        ("merge-base", "origin/main", "HEAD"): ("abc123\n", 0),
+        ("merge-base", "refs/remotes/origin/main", "HEAD"): ("abc123\n", 0),
         ("log", "--format=%ae", "abc123..HEAD"): ("other@x.com\nme@example.com\n", 0),
     }
     calls = _call(monkeypatch, responses)
@@ -90,7 +90,7 @@ def test_release_branch_refused(monkeypatch):
 def test_override_allows_unsafe(monkeypatch):
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("release/v2\n", 0),
+        ("branch", "--show-current"): ("release/v2\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
         ("show-ref", "--verify", "--quiet", "refs/remotes/origin/release/v2"): ("", 1),
     }
@@ -111,13 +111,13 @@ def test_override_allows_unsafe(monkeypatch):
 def test_diverged_remote_refused_no_force(monkeypatch):
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("feature/x\n", 0),
+        ("branch", "--show-current"): ("feature/x\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
         ("config", "user.email"): ("me@example.com\n", 0),
-        ("merge-base", "origin/main", "HEAD"): ("abc\n", 0),
+        ("merge-base", "refs/remotes/origin/main", "HEAD"): ("abc\n", 0),
         ("log", "--format=%ae", "abc..HEAD"): ("me@example.com\n", 0),
         ("show-ref", "--verify", "--quiet", "refs/remotes/origin/feature/x"): ("", 0),
-        ("merge-base", "--is-ancestor", "origin/feature/x", "HEAD"): ("", 1),
+        ("merge-base", "--is-ancestor", "refs/remotes/origin/feature/x", "HEAD"): ("", 1),
     }
     calls = _call(monkeypatch, responses)
     result = _run_tool(github_tools.github_commit_and_push, "fix", branch="feature/x")
@@ -132,7 +132,7 @@ def test_diverged_remote_refused_no_force(monkeypatch):
 def test_agent_branch_flow_unchanged(monkeypatch):
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("praisonai/mywork\n", 0),
+        ("branch", "--show-current"): ("praisonai/mywork\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
     }
     calls = _call(monkeypatch, responses)
@@ -142,7 +142,7 @@ def test_agent_branch_flow_unchanged(monkeypatch):
     push_cmds = [c for c in calls if c[:2] == ["git", "push"]]
     assert push_cmds
     for c in push_cmds:
-        assert "praisonai/mywork" in c
+        assert "refs/heads/praisonai/mywork:refs/heads/praisonai/mywork" in c
         assert "--force" not in c
 
 
@@ -160,7 +160,7 @@ def test_existing_local_target_not_reset(monkeypatch):
     # local-only commits are preserved.
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("praisonai/current\n", 0),
+        ("branch", "--show-current"): ("praisonai/current\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
         ("show-ref", "--verify", "--quiet", "refs/heads/praisonai/other"): ("", 0),
     }
@@ -180,10 +180,10 @@ def test_diverged_agent_branch_refused_no_force(monkeypatch):
     # agent-prefixed branches.
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("praisonai/work\n", 0),
+        ("branch", "--show-current"): ("praisonai/work\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
         ("show-ref", "--verify", "--quiet", "refs/remotes/origin/praisonai/work"): ("", 0),
-        ("merge-base", "--is-ancestor", "origin/praisonai/work", "HEAD"): ("", 1),
+        ("merge-base", "--is-ancestor", "refs/remotes/origin/praisonai/work", "HEAD"): ("", 1),
     }
     calls = _call(monkeypatch, responses)
     result = _run_tool(github_tools.github_commit_and_push, "fix")
@@ -199,10 +199,10 @@ def test_refusal_leaves_changes_uncommitted(monkeypatch):
     # so a retry can succeed.
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("release/v2\n", 0),
+        ("branch", "--show-current"): ("release/v2\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
         ("config", "user.email"): ("me@example.com\n", 0),
-        ("merge-base", "origin/main", "HEAD"): ("abc\n", 0),
+        ("merge-base", "refs/remotes/origin/main", "HEAD"): ("abc\n", 0),
         ("log", "--format=%ae", "abc..HEAD"): ("other@x.com\n", 0),
     }
     calls = _call(monkeypatch, responses)
@@ -263,7 +263,7 @@ def test_create_branch_accepts_slash_names(monkeypatch):
 def test_repo_path_used_as_cwd_for_every_git_call(monkeypatch):
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("praisonai/work\n", 0),
+        ("branch", "--show-current"): ("praisonai/work\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
     }
     calls, cwds = [], []
@@ -276,7 +276,7 @@ def test_repo_path_used_as_cwd_for_every_git_call(monkeypatch):
 def test_never_stages_untracked_with_add_dot(monkeypatch):
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("praisonai/work\n", 0),
+        ("branch", "--show-current"): ("praisonai/work\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
     }
     calls = _call(monkeypatch, responses)
@@ -295,10 +295,10 @@ def test_never_stages_untracked_with_add_dot(monkeypatch):
 def test_refusal_leaves_index_untouched(monkeypatch):
     responses = {
         ("status", "--porcelain"): ("M file\n", 0),
-        ("rev-parse", "--abbrev-ref", "HEAD"): ("release/v2\n", 0),
+        ("branch", "--show-current"): ("release/v2\n", 0),
         ("symbolic-ref", "refs/remotes/origin/HEAD"): ("refs/remotes/origin/main\n", 0),
         ("config", "user.email"): ("me@example.com\n", 0),
-        ("merge-base", "origin/main", "HEAD"): ("abc\n", 0),
+        ("merge-base", "refs/remotes/origin/main", "HEAD"): ("abc\n", 0),
         ("log", "--format=%ae", "abc..HEAD"): ("other@x.com\n", 0),
     }
     calls = _call(monkeypatch, responses)

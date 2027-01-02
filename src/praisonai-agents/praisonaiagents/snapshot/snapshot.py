@@ -441,6 +441,10 @@ class FileSnapshot:
             deletions=deletions,
         )
     
+    def _commit_id(self, name: str) -> str:
+        """Full commit id for ``name``; raises when it names no commit."""
+        return self._run_git("rev-parse", "--verify", f"{name}^{{commit}}").stdout.strip()
+
     def diff(self, from_hash: str, to_hash: Optional[str] = None) -> List[FileDiff]:
         """
         Get diff between two snapshots.
@@ -454,7 +458,11 @@ class FileSnapshot:
         """
         self._ensure_initialized()
         
-        to_hash = to_hash or "HEAD"
+        try:
+            from_hash = self._commit_id(from_hash)
+            to_hash = self._commit_id(to_hash or "HEAD")
+        except subprocess.CalledProcessError:
+            return []  # Unknown snapshot; _run_git logged it.
         
         # Get list of changed files: "status NUL path NUL", with unquoted paths.
         # The final "--" keeps a file named like a revision from being ambiguous.
@@ -608,6 +616,7 @@ class FileSnapshot:
         self._ensure_initialized()
 
         try:
+            commit_hash = self._commit_id(commit_hash)
             if files:
                 # Restore specific files
                 for file_path in files:
@@ -704,7 +713,7 @@ class FileSnapshot:
         self._ensure_initialized()
         
         result = self._run_git(
-            "log", f"-{limit}", "--format=%H|%s|%at",
+            "log", f"-{int(limit)}", "--format=%H|%s|%at",
             check=False
         )
         

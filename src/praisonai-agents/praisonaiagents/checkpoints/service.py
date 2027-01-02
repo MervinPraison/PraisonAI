@@ -600,9 +600,7 @@ class CheckpointService:
         
         async with self._get_op_lock():
             try:
-                checkpoint_id = await self._run_git(
-                    "rev-parse", "--verify", f"{checkpoint_id}^{{commit}}"
-                )
+                checkpoint_id = await self._commit_id(checkpoint_id)
                 if await self._is_initial(checkpoint_id):
                     return CheckpointResult.fail(
                         "Nothing to go back to: the initial checkpoint recorded "
@@ -656,6 +654,10 @@ class CheckpointService:
             if result.success:
                 result.undo_id = undo_id
             return result
+
+    async def _commit_id(self, name: str) -> str:
+        """Full commit id for ``name``; raises when it names no commit."""
+        return await self._run_git("rev-parse", "--verify", f"{name}^{{commit}}")
 
     async def _is_initial(self, checkpoint_id: str) -> bool:
         """Whether this is the empty root commit made by ``_init_shadow_git``."""
@@ -942,7 +944,12 @@ class CheckpointService:
                     from_id = await self._run_git("rev-parse", "HEAD~1")
                 except RuntimeError:
                     from_id = await self._run_git("rev-parse", "HEAD")
+            else:
+                from_id = await self._commit_id(from_id)
             
+            if to_id:
+                to_id = await self._commit_id(to_id)
+
             # Line counts come from --numstat; whether a file was added or
             # deleted comes from --name-status (a file that only gained lines
             # is still "modified"). Renames are split into delete + add so both
@@ -1040,7 +1047,7 @@ class CheckpointService:
         try:
             # Get commit log
             log_output = await self._run_git(
-                "log", f"-{limit}", "--format=%H|%aI|%s"
+                "log", f"-{int(limit)}", "--format=%H|%aI|%s"
             )
             
             checkpoints = []

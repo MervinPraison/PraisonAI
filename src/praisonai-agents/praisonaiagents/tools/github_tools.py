@@ -21,7 +21,8 @@ def _default_branch(cwd: Optional[str] = None) -> str:
     try:
         ref = _git("symbolic-ref", "refs/remotes/origin/HEAD", cwd=cwd).stdout.strip()
         # e.g. refs/remotes/origin/main -> main
-        return ref.rsplit("/", 1)[-1]
+        if ref.startswith("refs/remotes/origin/"):
+            return ref.removeprefix("refs/remotes/origin/")
     except subprocess.CalledProcessError:
         pass
     for candidate in ("main", "master"):
@@ -60,7 +61,7 @@ def _divergence_refusal(branch: str, cwd: Optional[str] = None) -> Optional[str]
         remote_exists = False
     if remote_exists:
         try:
-            _git("merge-base", "--is-ancestor", f"origin/{branch}", "HEAD", cwd=cwd)
+            _git("merge-base", "--is-ancestor", f"refs/remotes/origin/{branch}", "HEAD", cwd=cwd)
         except subprocess.CalledProcessError:
             return (
                 f"refusing to push to '{branch}': the remote branch has "
@@ -105,7 +106,7 @@ def _branch_push_safety(branch: str, cwd: Optional[str] = None) -> Optional[str]
     if committer:
         try:
             merge_base = _git(
-                "merge-base", f"origin/{default}", "HEAD", cwd=cwd
+                "merge-base", f"refs/remotes/origin/{default}", "HEAD", cwd=cwd
             ).stdout.strip()
             authors = _git(
                 "log", "--format=%ae", f"{merge_base}..HEAD", cwd=cwd
@@ -202,8 +203,8 @@ def github_commit_and_push(
             return "No changes to commit."
 
         # Resolve target branch (defaults to current)
-        current_branch = _git("rev-parse", "--abbrev-ref", "HEAD", cwd=repo_path).stdout.strip()
-        target_branch = branch or current_branch
+        current_branch = _git("branch", "--show-current", cwd=repo_path).stdout.strip() or "HEAD"
+        target_branch = (branch or current_branch).removeprefix("refs/heads/")
 
         default = _default_branch(cwd=repo_path)
         auto_created = False
@@ -260,8 +261,9 @@ def github_commit_and_push(
         # Commit changes on the resolved branch
         _git("commit", "-m", commit_message, cwd=repo_path)
 
-        # Push to remote (never with --force)
-        _git("push", "-u", "origin", target_branch, cwd=repo_path)
+        # Push to remote (never with --force): this branch, to the branch of the same name.
+        ref = f"refs/heads/{target_branch}"
+        _git("push", "-u", "origin", f"{ref}:{ref}", cwd=repo_path)
         if auto_created:
             return (
                 f"Successfully committed and pushed changes to new agent branch "
