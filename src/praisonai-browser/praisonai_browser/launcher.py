@@ -17,16 +17,25 @@ from typing import Optional
 
 logger = logging.getLogger("praisonai.browser.launcher")
 
+# Chromium first: branded Chrome ignores --load-extension since version 137.
+_PROGRAM_NAMES = ("chromium-browser", "chromium", "chrome", "google-chrome", "google-chrome-stable")
+
 
 def find_chrome_executable() -> Optional[str]:
-    """Find Chrome/Chromium executable on the system."""
+    """Find a Chromium or Chrome program, preferring one that still takes --load-extension."""
+    # BrowserLauncher looks up four of the names, in PATH on macOS and Windows too.
+    return _find_chrome(_PROGRAM_NAMES[:4], desktop_path=True)
+
+
+def _find_chrome(names: tuple = _PROGRAM_NAMES, desktop_path: bool = False) -> Optional[str]:
+    """Search for ``names`` in PATH: on Linux, and on macOS and Windows if ``desktop_path``."""
     system = platform.system()
     
     if system == "Darwin":  # macOS
         # Chrome 137+ removed --load-extension for branded Chrome
         # Prioritize Chrome for Testing which still supports it
         home = os.path.expanduser("~")
-        candidates = [
+        fixed = [
             # Chrome for Testing (supports --load-extension in Chrome 137+)
             os.path.join(home, ".praisonai/chrome-for-testing/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
             os.path.join(home, ".praisonai/chrome-for-testing/chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
@@ -37,50 +46,49 @@ def find_chrome_executable() -> Optional[str]:
             "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
         ]
     elif system == "Windows":
-        candidates = [
+        fixed = [
             os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
             os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
             os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
         ]
+        # An unset variable stays in the path, which would then be a relative one.
+        fixed = [path for path in fixed if not path.startswith("%")]
     else:  # Linux
-        candidates = [
+        fixed = [
+            "/usr/bin/chromium-browser",
+            "/usr/bin/chromium",
+            "/snap/bin/chromium",
             "/usr/bin/google-chrome",
             "/usr/bin/google-chrome-stable",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/snap/bin/chromium",
         ]
-    
-    # Also check PATH
-    for name in ["google-chrome", "chrome", "chromium", "chromium-browser"]:
-        path = shutil.which(name)
-        if path:
-            candidates.insert(0, path)
-    
-    for candidate in candidates:
-        if os.path.exists(candidate):
-            return candidate
-    
-    return None
+
+    search_path = desktop_path or system not in ("Darwin", "Windows")
+    found = [path for path in map(shutil.which, names if search_path else ()) if path]
+    if system == "Darwin":
+        # PATH goes after Chrome for Testing and Chromium, but before branded Chrome.
+        candidates = [*fixed[:3], *found, *fixed[3:]]
+    else:
+        candidates = [*found, *fixed]
+    return next((c for c in candidates if os.path.exists(c)), None)
 
 
 def find_extension_path() -> Optional[str]:
     """Find the PraisonAI Chrome extension dist folder."""
-    # Check common locations
-    candidates = [
-        # Relative to current working directory
-        "praisonai-chrome-extension/dist",
-        "../praisonai-chrome-extension/dist",
-        # Relative to home
-        os.path.expanduser("~/praisonai-chrome-extension/dist"),
-        # Relative to this file's package
-        str(Path(__file__).parent.parent.parent.parent.parent / "praisonai-chrome-extension" / "dist"),
-    ]
-    
-    for candidate in candidates:
+    next_to_checkout = _source_folder().parent.parent
+    return _first_extension(os.path.expanduser("~"), os.curdir, os.pardir, next_to_checkout)
+
+
+def _source_folder() -> Path:
+    """The ``src`` folder of the checkout that holds this package."""
+    return Path(__file__).parent.parent.parent
+
+
+def _first_extension(*bases) -> Optional[str]:
+    """The first built extension below ``bases``. Each caller names its own folders."""
+    for base in bases:
+        candidate = os.path.join(base, "praisonai-chrome-extension", "dist")
         if os.path.isdir(candidate) and os.path.exists(os.path.join(candidate, "manifest.json")):
             return os.path.abspath(candidate)
-    
     return None
 
 

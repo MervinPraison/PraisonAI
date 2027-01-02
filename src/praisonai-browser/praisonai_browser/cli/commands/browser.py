@@ -2438,7 +2438,6 @@ def launch_browser(
         praisonai browser launch --headless --no-server    # Headless mode, no server
     """
     import subprocess
-    import platform
     import shutil
     import tempfile
     import time
@@ -2447,6 +2446,7 @@ def launch_browser(
     import logging
     from pathlib import Path
     from datetime import datetime
+    from praisonai_browser.launcher import _find_chrome, _first_extension, _source_folder
     
     # Setup logging for debug mode
     log_dir = Path.home() / ".praisonai" / "browser_logs"
@@ -2516,43 +2516,7 @@ def launch_browser(
 
     
     # Find Chrome executable
-    system = platform.system()
-    chrome_path = None
-    
-    if system == "Darwin":  # macOS
-        # Chrome 137+ removed --load-extension for branded Chrome
-        # Prioritize Chrome for Testing which still supports it
-        home = os.path.expanduser("~")
-        candidates = [
-            # Chrome for Testing (supports --load-extension in Chrome 137+)
-            os.path.join(home, ".praisonai/chrome-for-testing/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
-            os.path.join(home, ".praisonai/chrome-for-testing/chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
-            # Chromium also supports --load-extension
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            # Fallback to branded Chrome (--load-extension may not work on 137+)
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-        ]
-    elif system == "Windows":
-        candidates = [
-            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
-            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
-            os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
-        ]
-    else:  # Linux
-        candidates = [
-            shutil.which("google-chrome"),
-            shutil.which("google-chrome-stable"),
-            shutil.which("chromium"),
-            shutil.which("chromium-browser"),
-            "/usr/bin/google-chrome",
-            "/usr/bin/chromium-browser",
-        ]
-    
-    for candidate in candidates:
-        if candidate and Path(candidate).exists():
-            chrome_path = candidate
-            break
+    chrome_path = _find_chrome()
     
     if not chrome_path:
         console.print("[red]Chrome not found.[/red] Install Google Chrome first.")
@@ -2560,17 +2524,9 @@ def launch_browser(
     
     # Find extension path
     if extension_path is None:
-        ext_candidates = [
-            Path.home() / "praisonai-chrome-extension" / "dist",
-            Path.cwd() / "praisonai-chrome-extension" / "dist",
-            Path(__file__).parent.parent.parent.parent.parent / "praisonai-chrome-extension" / "dist",
-        ]
-        for candidate in ext_candidates:
-            if candidate.exists() and (candidate / "manifest.json").exists():
-                extension_path = str(candidate)
-                break
+        extension_path = _first_extension(os.path.expanduser("~"), os.curdir, _source_folder())
     
-    if not extension_path or not Path(extension_path).exists():
+    if not extension_path or not os.path.exists(extension_path):
         console.print("[red]Extension not found.[/red]")
         console.print("Expected location: ~/praisonai-chrome-extension/dist")
         console.print("Build the extension first:")

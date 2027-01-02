@@ -391,6 +391,7 @@ class BrowserBenchmark:
         import platform
         import tempfile
         import os
+        from praisonai_browser.launcher import _find_chrome, _first_extension, _source_folder
         
         # First check if CDP is already available with extension
         if await self._check_cdp_available():
@@ -399,36 +400,15 @@ class BrowserBenchmark:
             return True
         
         # Find Chrome
-        system = platform.system()
-        chrome_path = None
-        if system == "Darwin":
-            for path in ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                         "/Applications/Chromium.app/Contents/MacOS/Chromium"]:
-                if os.path.exists(path):
-                    chrome_path = path
-                    break
-        elif system == "Linux":
-            for name in ["google-chrome", "chromium", "chromium-browser"]:
-                import shutil
-                path = shutil.which(name)
-                if path:
-                    chrome_path = path
-                    break
+        chrome_path = _find_chrome() if platform.system() in ("Darwin", "Linux", "Windows") else None
         
         if not chrome_path:
             print("❌ Chrome not found")
             return False
         
         # Find extension
-        extension_path = None
-        candidates = [
-            os.path.expanduser("~/praisonai-chrome-extension/dist"),
-            str(Path(__file__).parent.parent.parent.parent.parent / "praisonai-chrome-extension" / "dist"),
-        ]
-        for cand in candidates:
-            if os.path.isdir(cand) and os.path.exists(os.path.join(cand, "manifest.json")):
-                extension_path = os.path.abspath(cand)
-                break
+        next_to_checkout = _source_folder().parent.parent
+        extension_path = _first_extension(os.path.expanduser("~"), next_to_checkout)
         
         if not extension_path:
             print("❌ Extension not found. Build it with: cd ~/praisonai-chrome-extension && npm run build")
