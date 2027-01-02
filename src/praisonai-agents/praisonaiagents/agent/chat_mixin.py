@@ -406,6 +406,28 @@ def _emitter_is_active(emitter) -> bool:
     return bool(has_cb or getattr(emitter, "_collect_metrics", False))
 
 
+class _StreamedReply:
+    """The native streamed requests of one turn: what they share, and what the current one leaves
+    for the code around it, which reads it also when the stream is stopped or breaks."""
+    __slots__ = ("cancel_token", "trace", "middleware", "continuation", "hold_text",
+                 "provider_stream", "open_call", "parts", "text", "reasoning", "tool_calls", "finish", "notice")
+
+    def __init__(self, cancel_token, middleware, continuation, hold_text):
+        self.cancel_token, self.middleware = cancel_token, middleware
+        self.continuation, self.hold_text = continuation, hold_text
+        self.trace = self.provider_stream = None
+        self.open_call = None  # (emitter, start) of an llm_request with no llm_response yet (F-11)
+        self.parts = None  # the text pieces of the request being read
+        self.text = ""  # the text of the last request read to its end
+
+
+def _close_quietly(stream):
+    try:
+        getattr(stream, "close", lambda: None)()
+    except Exception:
+        logger.debug("Failed to close native provider stream", exc_info=True)
+
+
 class _DeferredIOState:
     """Per-agent deferred session I/O coordination state (atomic across shallow copy)."""
     __slots__ = ("lock", "exec_lock", "queue", "pending", "owner")
@@ -8620,6 +8642,269 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if durable_context is not None:
                 durable_context.close()
 
+    def _stream_one_request(self, reply, request_args, unprepared, messages, *,
+                            after_tools=False, last_round=False):
+        """Send one streamed request of the native client and yield its text; the rest goes into ``reply``.
+
+        ``request_args`` is what is sent, ``unprepared`` the same before model middleware, for the
+        requests that continue a cut answer. ``after_tools``: the request that follows a tool round,
+        which is sent again on failure. ``last_round``: say so when it brings no answer.
+        """
+        from ..llm._continuation import continue_cut_stream
+        from ..llm._fast_views import FastView
+        from ..llm.openai_client import (
+            _completion_to_stream_chunk, _normalize_chat_params, check_stream_end)
+        from .memory_mixin import MemoryMixin
+
+        cancel_token, middleware, continuation = reply.cancel_token, reply.middleware, reply.continuation
+        # Resolved once per request, so silent streams build no emitter or event objects;
+        # a tool may have registered callbacks since the last one.
+        emitter = _existing_stream_emitter(self)
+        emit = _emitter_is_active(emitter)
+        if emit:
+            from ..streaming.events import StreamEvent, StreamEventType
+        persist = getattr(self, "_persist_assistant_delta", None)
+        persist_overridden = (
+            persist is not None
+            and getattr(persist, "__func__", None) is not MemoryMixin._persist_assistant_delta
+        )
+        store = getattr(self, "_session_store", None)
+        can_persist = persist_overridden or (
+            store is not None
+            and getattr(self, "_session_id", None) is not None
+            and getattr(store, "upsert_partial_assistant_message", None) is not None
+            and not self._is_ephemeral()
+        )
+
+        started = time.perf_counter()
+        if emit:
+            metadata = {"model": self.llm, "message_count": len(messages)}
+            if after_tools:
+                metadata["phase"] = "post_tool_answer"
+            emitter.emit(StreamEvent(type=StreamEventType.REQUEST_START, timestamp=started, metadata=metadata))
+        parts, reasoning_parts, calls = [], [], _StreamToolCalls()
+        reply.parts, reply.text = parts, ""
+        # Trace parity with the non-streaming path (F-11): one
+        # llm_request / llm_response pair per streamed model call.
+        reply.trace.llm_request(
+            self.name, messages_count=len(messages), tokens_used=0,
+            model=self.llm if isinstance(self.llm, str) else None, messages=messages,
+        )
+        reply.open_call = (reply.trace, started)
+        self._notify_llm('llm_start')
+
+        if not after_tools:
+            client = self._openai_client.sync_client
+            try:
+                reply.provider_stream = _send_natively(
+                    client, client.chat.completions.create, cancel_token, request_args)
+            except Exception as request_error:
+                request_error._praisonai_request_failed = "stream"  # for stream_request_is_final()
+                raise
+        else:
+            # Retry only creation, never the tool or a partial stream.
+            attempt = 0
+            while True:
+                _check_chat_cancelled(cancel_token)
+                _acquire_slot(getattr(self, "_rate_limiter", None), cancel_token)
+                try:
+                    client = self._openai_client.sync_client
+                    reply.provider_stream = _send_natively(
+                        client, client.chat.completions.create, cancel_token, request_args)
+                    break
+                except Exception as exc:
+                    from ..llm.error_classifier import _unverified_stream_fallback_params
+                    plain = request_args.get('stream') and _unverified_stream_fallback_params(
+                        exc, logger, self.llm, self, request_args)
+                    if plain:  # repeat this request without streaming; the tools ran
+                        delay, request_args = 0, plain
+                    else:
+                        delay = self._followup_delay(exc, attempt) if self._native_endpoint_retries() else None
+                    if delay is None:
+                        raise
+                    _sleep_unless_cancelled(delay, cancel_token)
+                    attempt += 1
+            if not request_args.get('stream'):
+                reply.provider_stream = iter([_completion_to_stream_chunk(reply.provider_stream)])
+        if middleware is not None:
+            reply.provider_stream = middleware.tee(reply.provider_stream)
+        if emit and not after_tools:
+            emitter.emit(StreamEvent(type=StreamEventType.HEADERS_RECEIVED, timestamp=time.perf_counter()))
+
+        # Only what check_stream_end needs: keeping every chunk of a long
+        # answer costs memory and garbage collections.
+        usage = finish = last = refusal = budget_error = None
+        part_usage = [0, 0, 0.0]  # tokens and cost of the parts before the last one
+        last_content_time = None
+
+        def record_part():
+            """Record the usage of a cut part, which is billed on its own; False: over budget."""
+            nonlocal usage, budget_error
+            if usage is None:
+                return
+            used, usage = self._extract_llm_usage(usage), None
+            for position, amount in enumerate(used):
+                part_usage[position] += amount or 0
+            try:
+                self._record_model_llm_usage(*used, model=self.llm)
+            except BudgetExceededError as exc:
+                budget_error = exc  # raised after the end events
+                return False
+
+        def send_rest(stream_messages):
+            """Ask for the rest of a cut answer."""
+            nonlocal finish, last, budget_error
+            if record_part() is False:
+                return None
+            _check_chat_cancelled(cancel_token)
+            more_messages, blocked = self._before_llm_gate(stream_messages, unprepared.get('temperature'))
+            if blocked is not None:
+                return None
+            try:
+                max_tokens = unprepared.get('max_tokens')
+                if max_tokens is None:
+                    max_tokens = unprepared.get('max_completion_tokens')
+                self._check_budget_before_request(more_messages, max_tokens=max_tokens)
+            except BudgetExceededError as exc:
+                budget_error = exc
+                return None
+            more_args = dict(unprepared, messages=more_messages)
+            if middleware is not None:
+                more_args = middleware.prepare(more_args)
+            _acquire_slot(getattr(self, "_rate_limiter", None), cancel_token)
+            client = self._openai_client.sync_client
+            more_args = _normalize_chat_params(more_args)
+            call = partial(_send_natively, client, client.chat.completions.create, cancel_token)
+            try:
+                try:
+                    more = call(continuation.prepare(more_args, stream_messages))
+                except Exception as exc:
+                    _check_chat_cancelled(cancel_token)
+                    if not continuation.retry_with_prompt(exc, more_args, stream_messages):
+                        raise
+                    _acquire_slot(getattr(self, "_rate_limiter", None), cancel_token)
+                    more = call(more_args)
+            except Exception as error:  # noqa: BLE001
+                _check_chat_cancelled(cancel_token)
+                # What was shown stays, reported as cut at the length limit.
+                logger.warning("Could not continue the cut answer: %s", error)
+                return None
+            finish = last = None  # each part reports its own end
+            return more if middleware is None else middleware.tee(more)
+
+        wrapped = continuation.remaining > 0
+        if wrapped:
+            reply.provider_stream = continue_cut_stream(
+                reply.provider_stream, unprepared["messages"], continuation, send_rest, _close_quietly)
+        try:
+            for chunk in reply.provider_stream:
+                last = chunk
+                if getattr(chunk, "usage", None):
+                    usage = chunk
+                # Azure opens with a content-filter chunk and usage
+                # chunks carry no choices; skip them (F-10).
+                choices = chunk.choices
+                if not choices:
+                    continue
+                choice0 = choices[0]
+                if getattr(choice0, "finish_reason", None):
+                    finish = chunk
+                delta = choice0.delta
+                refusal = refusal or getattr(delta, "refusal", None)
+                reasoning = (
+                    delta._raw.get("reasoning_content")
+                    if isinstance(delta, FastView)
+                    else getattr(delta, "reasoning_content", None)
+                )
+                if isinstance(reasoning, str) and reasoning:
+                    reasoning_parts.append(reasoning)
+                    if emit:
+                        emitter.emit(StreamEvent(
+                            type=StreamEventType.DELTA_TEXT, timestamp=time.perf_counter(),
+                            content=reasoning, is_reasoning=True,
+                        ))
+                # Tool calls are collected, not yielded.
+                for call_delta in getattr(delta, 'tool_calls', None) or ():
+                    calls.add(call_delta)
+                # Ignore empty opening deltas when tracking emitted text.
+                piece = delta.content
+                if piece:
+                    parts.append(piece)
+                    if emit:
+                        event_type = (
+                            StreamEventType.FIRST_TOKEN if last_content_time is None
+                            else StreamEventType.DELTA_TEXT
+                        )
+                        last_content_time = time.perf_counter()
+                        emitter.emit(StreamEvent(type=event_type, timestamp=last_content_time, content=piece))
+                    # Flush the growing partial turn so an interrupt mid
+                    # stream retains it in the store (Issue #5407, debounced).
+                    if can_persist:
+                        if persist_overridden or time.monotonic() - getattr(self, "_partial_persist_last", 0.0) >= 0.2:
+                            self._persist_assistant_delta("".join(parts))
+                    if not reply.hold_text:
+                        yield piece
+        finally:
+            if not wrapped:
+                _close_quietly(reply.provider_stream)
+                reply.provider_stream = None
+
+        text = "".join(parts)
+        reply.text, reply.parts = text, None
+        check_stream_end([c for c in (finish, last) if c is not None], self._openai_client)
+        notice = ""
+        if last_round and not text:
+            from .run_outcome import classify_finish_reason
+            if not classify_finish_reason(finish and finish.choices[0].finish_reason, refusal):
+                # Steps spent and still no answer: say so, as chat() does.
+                from ..llm.llm import LLM
+                notice = LLM.STEP_LIMIT_FALLBACK_MESSAGE
+                if emit:
+                    last_content_time = time.perf_counter()
+                    emitter.emit(StreamEvent(
+                        type=StreamEventType.FIRST_TOKEN, timestamp=last_content_time, content=notice))
+        prompt_tokens = completion_tokens = 0
+        cost = None
+        if usage is not None:  # one billed call (F-08)
+            prompt_tokens, completion_tokens, cost = self._extract_llm_usage(usage)
+            try:
+                self._record_model_llm_usage(prompt_tokens, completion_tokens, cost, model=self.llm)
+            except BudgetExceededError as exc:
+                budget_error = exc
+        prompt_tokens += part_usage[0]
+        completion_tokens += part_usage[1]
+        if part_usage[0] or part_usage[1]:
+            cost = (cost or 0) + part_usage[2]
+        if emit:
+            if last_content_time:
+                emitter.emit(StreamEvent(type=StreamEventType.LAST_TOKEN, timestamp=last_content_time))
+            emitter.emit(StreamEvent(
+                type=StreamEventType.STREAM_END, timestamp=time.perf_counter(),
+                metadata={"response_length": len(text or notice)}
+            ))
+        reply.trace.llm_response(
+            self.name,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            response_content=text,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cost_usd=cost or 0.0,
+        )
+        reply.open_call = None
+        self._notify_llm(
+            'llm_end', tokens_in=prompt_tokens, tokens_out=completion_tokens,
+            cost=cost, usage=getattr(usage, "usage", None),
+            latency_ms=(time.perf_counter() - started) * 1000,
+        )
+        self._emit_after_llm_hook(
+            messages, text, started, prompt_tokens, completion_tokens,
+            latency_ms=(time.perf_counter() - started) * 1000,
+        )
+        if budget_error is not None:
+            raise budget_error
+        reply.reasoning, reply.tool_calls = reasoning_parts, calls.complete()
+        reply.finish, reply.notice = finish, notice
+
     def _start_stream_impl(self, prompt: str, **kwargs) -> Generator[str, None, Optional[str]]:
         """Stream generator for real-time response chunks."""
         # Warn if an output guardrail is configured: token-level streaming
@@ -8998,11 +9283,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     _own_messages.append(message)
 
                 _deferred = None
-
-                # (emitter, start) of an llm_request with no llm_response yet,
-                # so a failed stream still closes its trace pair (F-11).
-                _open_llm_call = None
-                provider_stream = None
+                reply = None
                 try:
                     # Check if OpenAI client is available
                     if self._openai_client is None:
@@ -9062,8 +9343,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     if _tool_choice or getattr(self, 'tool_choice', None):
                         completion_args["tool_choice"] = _tool_choice or self.tool_choice
 
-                    from ..llm.openai_client import (
-                        _completion_to_stream_chunk, _normalize_chat_params, check_stream_end, parse_tool_arguments)
+                    from ..llm.openai_client import _normalize_chat_params, parse_tool_arguments
                     completion_args = _normalize_chat_params(completion_args)
                     _model_middleware = self._model_middleware(live=True, unused=self._reply_counter(self.llm))
                     request_args = completion_args
@@ -9072,68 +9352,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _check_chat_cancelled(_stream_cancel_token)  # a hook may cancel the turn
 
                     from .run_outcome import classify_finish_reason
-                    from ..llm._continuation import OutputContinuation, continue_cut_stream, is_structured
+                    from ..llm._continuation import OutputContinuation, is_structured
                     _continuation = OutputContinuation(
                         False if kwargs.get('output_json') or kwargs.get('output_pydantic')
                         or is_structured(completion_args.get('response_format'))
                         else getattr(getattr(self, "execution", None), "output_continuation", True))
                     _continuation.client = self._openai_client
-
-                    def _close_quietly(stream):
-                        try:
-                            getattr(stream, "close", lambda: None)()
-                        except Exception:
-                            logger.debug("Failed to close native provider stream", exc_info=True)
-
-                    def _new_part():
-                        nonlocal _finish, _last
-                        _finish = _last = None  # each part reports its own end
-
-                    def _continue_with(sent_args, record_usage, on_budget_error=None):
-                        """Return the function that asks for the rest of a cut answer."""
-                        def send(stream_messages):
-                            if record_usage() is False:  # billed on its own; False: over budget
-                                return None
-                            _check_chat_cancelled(_stream_cancel_token)
-                            more_messages, blocked = self._before_llm_gate(
-                                stream_messages, sent_args.get('temperature'))
-                            if blocked is not None:
-                                return None
-                            try:
-                                _cont_max_tokens = sent_args.get('max_tokens')
-                                if _cont_max_tokens is None:
-                                    _cont_max_tokens = sent_args.get('max_completion_tokens')
-                                self._check_budget_before_request(
-                                    more_messages, max_tokens=_cont_max_tokens)
-                            except BudgetExceededError as exc:
-                                if on_budget_error is not None:
-                                    on_budget_error(exc)
-                                    return None
-                                raise
-                            more_args = dict(sent_args, messages=more_messages)
-                            if _model_middleware is not None:
-                                more_args = _model_middleware.prepare(more_args)
-                            _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
-                            client = self._openai_client.sync_client
-                            more_args = _normalize_chat_params(more_args)
-                            call = partial(_send_natively, client, client.chat.completions.create, _stream_cancel_token)
-                            try:
-                                try:
-                                    more = call(_continuation.prepare(more_args, stream_messages))
-                                except Exception as exc:
-                                    _check_chat_cancelled(_stream_cancel_token)
-                                    if not _continuation.retry_with_prompt(exc, more_args, stream_messages):
-                                        raise
-                                    _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
-                                    more = call(more_args)
-                            except Exception as error:  # noqa: BLE001
-                                _check_chat_cancelled(_stream_cancel_token)
-                                # What was shown stays, reported as cut at the length limit.
-                                logger.warning("Could not continue the cut answer: %s", error)
-                                return None
-                            _new_part()
-                            return more if _model_middleware is None else _model_middleware.tee(more)
-                        return send
 
                     def _record_stop(finish_chunk):
                         """Keep why a final answer ended, as chat() does."""
@@ -9142,241 +9366,19 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         if reason and getattr(self, "_last_stop_reason", "completed") == "completed":
                             self._last_stop_reason = reason
                     
-                    # Resolve stream emitter once before the loop so silent streams
-                    # avoid allocating StreamEventEmitter or per-chunk StreamEvent objects.
                     import time as time_module
-                    from ..llm._fast_views import FastView as _FastView
-                    _stream_emitter = _existing_stream_emitter(self)
-                    _emit_stream = _emitter_is_active(_stream_emitter)
-                    StreamEvent = StreamEventType = None
-                    if _emit_stream:
-                        from ..streaming.events import StreamEvent, StreamEventType
-                    from .memory_mixin import MemoryMixin as _MemoryMixin
-                    _persist_fn = getattr(self, "_persist_assistant_delta", None)
-                    _persist_overridden = (
-                        _persist_fn is not None
-                        and getattr(_persist_fn, "__func__", None) is not _MemoryMixin._persist_assistant_delta
-                    )
-                    _store = getattr(self, "_session_store", None)
-                    _can_persist_delta = _persist_overridden or (
-                        _store is not None
-                        and getattr(self, "_session_id", None) is not None
-                        and getattr(_store, "upsert_partial_assistant_message", None) is not None
-                        and not self._is_ephemeral()
-                    )
-
-                    # Emit REQUEST_START event
-                    request_start_perf = time_module.perf_counter()
-                    if _emit_stream:
-                        _stream_emitter.emit(StreamEvent(
-                            type=StreamEventType.REQUEST_START,
-                            timestamp=request_start_perf,
-                            metadata={"model": self.llm, "message_count": len(messages)}
-                        ))
-                    
-                    # Trace parity with the non-streaming path (F-11): one
-                    # llm_request / llm_response pair per streamed model call.
-                    _stream_trace = (_context_events or _get_context_events()).get_context_emitter()
-                    _stream_trace.llm_request(
-                        self.name, messages_count=len(messages), tokens_used=0,
-                        model=self.llm if isinstance(self.llm, str) else None, messages=messages,
-                    )
-                    _open_llm_call = (_stream_trace, request_start_perf)
-                    self._notify_llm('llm_start')
-                    # Local setup errors can still fall back before this first request.
-                    _no_replay = self._native_endpoint_retries() == 0
-                    _client = self._openai_client.sync_client
-                    try:
-                        provider_stream = _send_natively(
-                            _client, _client.chat.completions.create, _stream_cancel_token, request_args)
-                    except Exception as request_error:
-                        request_error._praisonai_request_failed = "stream"  # for stream_request_is_final()
-                        raise
-                    if _model_middleware is not None:
-                        provider_stream = _model_middleware.tee(provider_stream)
-                    
-                    # Emit HEADERS_RECEIVED event
-                    if _emit_stream:
-                        _stream_emitter.emit(StreamEvent(
-                            type=StreamEventType.HEADERS_RECEIVED,
-                            timestamp=time_module.perf_counter()
-                        ))
-                    
-                    # Stream the response chunks without display
-                    response_parts = []
-                    response_reasoning = []
-                    stream_tool_calls = _StreamToolCalls()
-                    first_token_emitted = False
-                    last_content_time = None
-                    # Track the text of the phase currently streaming so a
-                    # GeneratorExit (consumer Ctrl-C) recovers *that* phase's
-                    # answer. Before tools this is response_parts; after tools it
-                    # becomes the post-tool follow-up answer. Without this the
-                    # interrupt handler would force a stale (usually empty)
-                    # pre-tool response_text over the real answer (Issue #5407).
-                    active_stream = {"parts": response_parts, "text": "", "after_tools": False}
-                    
-                    _stream_usage = None
-                    # Only what check_stream_end needs: keeping every chunk of a long
-                    # answer costs memory and garbage collections.
-                    _finish = _last = None
-                    _part_usage = [0, 0, 0.0]  # tokens and cost of the parts before the last one
-                    _part_budget_error = None
-
-                    def _record_part():
-                        nonlocal _stream_usage, _part_budget_error
-                        if _stream_usage is None:
-                            return
-                        used, _stream_usage = self._extract_llm_usage(_stream_usage), None
-                        for position, amount in enumerate(used):
-                            _part_usage[position] += amount or 0
-                        try:
-                            self._record_model_llm_usage(*used, model=self.llm)
-                        except BudgetExceededError as exc:
-                            _part_budget_error = exc  # raised after the end events
-                            return False
-
-                    def _set_part_budget_error(exc):
-                        nonlocal _part_budget_error
-                        _part_budget_error = exc
-
-                    _wrapped_continuation = _continuation.remaining > 0
-                    if _wrapped_continuation:
-                        provider_stream = continue_cut_stream(
-                            provider_stream, completion_args["messages"], _continuation,
-                            _continue_with(completion_args, _record_part, _set_part_budget_error), _close_quietly)
                     # A typed answer is the text of the last round only: hold each round's
                     # text until it is known that no tool call follows it.
                     _hold_text = bool(schema_model and completion_args.get("tools"))
-                    try:
-                        for chunk in provider_stream:
-                            _last = chunk
-                            if getattr(chunk, "usage", None):
-                                _stream_usage = chunk
-                            # Azure opens with a content-filter chunk and usage
-                            # chunks carry no choices; skip them, as the follow-up
-                            # loop below does (F-10).
-                            choices = chunk.choices
-                            if not choices:
-                                continue
-                            choice0 = choices[0]
-                            if getattr(choice0, "finish_reason", None):
-                                _finish = chunk
-                            delta = choice0.delta
-                            reasoning = (
-                                delta._raw.get("reasoning_content")
-                                if isinstance(delta, _FastView)
-                                else getattr(delta, "reasoning_content", None)
-                            )
-                            if isinstance(reasoning, str) and reasoning:
-                                response_reasoning.append(reasoning)
-                                if _emit_stream:
-                                    _stream_emitter.emit(StreamEvent(
-                                        type=StreamEventType.DELTA_TEXT,
-                                        timestamp=time_module.perf_counter(),
-                                        content=reasoning,
-                                        is_reasoning=True,
-                                    ))
-                            
-                            # Ignore empty opening deltas when tracking emitted text.
-                            chunk_content = delta.content
-                            if chunk_content:
-                                response_parts.append(chunk_content)
-                                if _emit_stream:
-                                    last_content_time = time_module.perf_counter()
-                                    # Emit FIRST_TOKEN on first content
-                                    if not first_token_emitted:
-                                        _stream_emitter.emit(StreamEvent(
-                                            type=StreamEventType.FIRST_TOKEN,
-                                            timestamp=last_content_time,
-                                            content=chunk_content
-                                        ))
-                                        first_token_emitted = True
-                                    else:
-                                        # Emit DELTA_TEXT for subsequent tokens
-                                        _stream_emitter.emit(StreamEvent(
-                                            type=StreamEventType.DELTA_TEXT,
-                                            timestamp=last_content_time,
-                                            content=chunk_content
-                                        ))
-                                
-                                # Flush the growing partial turn so an interrupt
-                                # mid stream retains it in the store (Issue #5407,
-                                # debounced).
-                                if _can_persist_delta:
-                                    if _persist_overridden or time_module.monotonic() - getattr(self, "_partial_persist_last", 0.0) >= 0.2:
-                                        self._persist_assistant_delta("".join(response_parts))
-                                if not _hold_text:
-                                    _yielded_text = True
-                                    yield chunk_content
-                            
-                            # Handle tool calls (accumulate but don't yield as chunks)
-                            tool_calls = getattr(delta, 'tool_calls', None)
-                            if tool_calls:
-                                for tool_call_delta in tool_calls:
-                                    stream_tool_calls.add(tool_call_delta)
-                    finally:
-                        if not _wrapped_continuation:
-                            _close_quietly(provider_stream)
-                            provider_stream = None
-                    
-                    response_text = "".join(response_parts)
-                    active_stream["text"] = response_text
-                    active_stream["parts"] = None
-                    check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
-                    _stream_prompt_tokens = _stream_completion_tokens = 0
-                    _stream_cost = None
-                    _stream_budget_error = _part_budget_error
-                    if _stream_usage is not None:  # one billed call (F-08)
-                        _stream_prompt_tokens, _stream_completion_tokens, _stream_cost = (
-                            self._extract_llm_usage(_stream_usage)
-                        )
-                        try:
-                            self._record_model_llm_usage(
-                                _stream_prompt_tokens, _stream_completion_tokens, _stream_cost, model=self.llm
-                            )
-                        except BudgetExceededError as exc:
-                            _stream_budget_error = exc
-                    _stream_prompt_tokens += _part_usage[0]
-                    _stream_completion_tokens += _part_usage[1]
-                    if _part_usage[0] or _part_usage[1]:
-                        _stream_cost = (_stream_cost or 0) + _part_usage[2]
-                    # Emit LAST_TOKEN and STREAM_END events after streaming loop
-                    if _emit_stream:
-                        if last_content_time:
-                            _stream_emitter.emit(StreamEvent(
-                                type=StreamEventType.LAST_TOKEN,
-                                timestamp=last_content_time
-                            ))
-                        _stream_emitter.emit(StreamEvent(
-                            type=StreamEventType.STREAM_END,
-                            timestamp=time_module.perf_counter(),
-                            metadata={"response_length": len(response_text)}
-                        ))
-                    _stream_trace.llm_response(
-                        self.name,
-                        duration_ms=(time_module.perf_counter() - request_start_perf) * 1000,
-                        response_content=response_text,
-                        prompt_tokens=_stream_prompt_tokens,
-                        completion_tokens=_stream_completion_tokens,
-                        cost_usd=_stream_cost or 0.0,
-                    )
-                    _open_llm_call = None
-                    self._notify_llm(
-                        'llm_end', tokens_in=_stream_prompt_tokens, tokens_out=_stream_completion_tokens,
-                        cost=_stream_cost, usage=getattr(_stream_usage, "usage", None),
-                        latency_ms=(time_module.perf_counter() - request_start_perf) * 1000,
-                    )
-                    self._emit_after_llm_hook(
-                        messages, response_text, request_start_perf,
-                        _stream_prompt_tokens, _stream_completion_tokens,
-                        latency_ms=(time_module.perf_counter() - request_start_perf) * 1000,
-                    )
-                    
-                    if _stream_budget_error is not None:
-                        raise _stream_budget_error
-                    # Handle any tool calls that were accumulated
-                    tool_calls_data = stream_tool_calls.complete()
+                    reply = _StreamedReply(_stream_cancel_token, _model_middleware, _continuation, _hold_text)
+                    # Local setup errors can still fall back before this first request.
+                    _no_replay = self._native_endpoint_retries() == 0
+                    reply.trace = (_context_events or _get_context_events()).get_context_emitter()
+                    for piece in self._stream_one_request(reply, request_args, completion_args, messages):
+                        _yielded_text = True
+                        yield piece
+                    response_text, response_reasoning = reply.text, reply.reasoning
+                    tool_calls_data = reply.tool_calls
                     if _hold_text and response_text and not tool_calls_data:
                         _yielded_text = True
                         yield response_text
@@ -9423,9 +9425,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             # phase; reset the interrupt tracker so a Ctrl-C during
                             # the follow-up persists that answer, not the pre-tool
                             # text we just discarded (Issue #5407).
-                            active_stream["after_tools"] = True
-                            active_stream["text"] = ""
-                            active_stream["parts"] = None
+                            reply.text, reply.parts = "", None
                             # Add assistant message with tool calls to the round
                             _continuation.finish_tool_turn()
                             assistant_message = {"role": "assistant", "content": response_text}
@@ -9671,241 +9671,32 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 followup_args = _model_middleware.prepare(followup_args)
                             followup_args = _normalize_chat_params(followup_args)
 
-                            # Re-check emitter in case a tool registered callbacks.
-                            _stream_emitter = _existing_stream_emitter(self)
-                            _emit_stream = _emitter_is_active(_stream_emitter)
-                            if _emit_stream and StreamEvent is None:
-                                from ..streaming.events import StreamEvent, StreamEventType
-
-                            # Bracket the follow-up with stream events so consumers
-                            # see request/terminal telemetry for the answer too --
-                            # the STREAM_END above referred only to the tool-call
-                            # round, before any answer existed.
-                            if _emit_stream:
-                                _stream_emitter.emit(StreamEvent(
-                                    type=StreamEventType.REQUEST_START,
-                                    timestamp=time_module.perf_counter(),
-                                    metadata={
-                                        "model": self.llm,
-                                        "message_count": len(followup_args['messages']),
-                                        "phase": "post_tool_answer",
-                                    }
-                                ))
-
-                            followup_parts = []
-                            active_stream["parts"] = followup_parts
-                            active_stream["text"] = ""
-                            followup_reasoning = []
-                            followup_last_content_time = None
-                            _followup_started = time_module.perf_counter()
-                            _stream_trace.llm_request(
-                                self.name, messages_count=len(followup_args['messages']), tokens_used=0,
-                                model=self.llm if isinstance(self.llm, str) else None,
-                                messages=followup_args['messages'],
-                            )
-                            _open_llm_call = (_stream_trace, _followup_started)
-                            self._notify_llm('llm_start')
-                            _followup_usage = None
-                            _next_stream_calls = _StreamToolCalls()
-                            # Retry only creation, never the tool or a partial stream.
-                            attempt = 0
-                            while True:
-                                _check_chat_cancelled(_stream_cancel_token)
-                                _acquire_slot(getattr(self, "_rate_limiter", None), _stream_cancel_token)
-                                try:
-                                    _client = self._openai_client.sync_client
-                                    provider_stream = _send_natively(
-                                        _client, _client.chat.completions.create, _stream_cancel_token, followup_args)
-                                    break
-                                except Exception as exc:
-                                    from ..llm.error_classifier import _unverified_stream_fallback_params
-                                    plain = followup_args.get('stream') and _unverified_stream_fallback_params(
-                                        exc, logger, self.llm, self, followup_args)
-                                    if plain:  # repeat this request without streaming; the tools ran
-                                        delay, followup_args = 0, plain
-                                    else:
-                                        delay = self._followup_delay(exc, attempt) if self._native_endpoint_retries() else None
-                                    if delay is None:
-                                        raise
-                                    _sleep_unless_cancelled(delay, _stream_cancel_token)
-                                    attempt += 1
-                            if not followup_args.get('stream'):
-                                provider_stream = iter([_completion_to_stream_chunk(provider_stream)])
-                            if _model_middleware is not None:
-                                provider_stream = _model_middleware.tee(provider_stream)
-                            _finish = _last = _refusal = None
-                            _followup_part_budget_error = None
-                            _followup_part_usage = [0, 0, 0.0]  # the parts before the last one
-
-                            def _record_followup_part():
-                                nonlocal _followup_usage, _followup_part_budget_error
-                                if _followup_usage is None:
-                                    return
-                                used, _followup_usage = self._extract_llm_usage(_followup_usage), None
-                                for position, amount in enumerate(used):
-                                    _followup_part_usage[position] += amount or 0
-                                try:
-                                    self._record_model_llm_usage(*used, model=self.llm)
-                                except BudgetExceededError as exc:
-                                    _followup_part_budget_error = exc  # raised after the end events
-                                    return False
-
-                            def _set_followup_budget_error(exc):
-                                nonlocal _followup_part_budget_error
-                                _followup_part_budget_error = exc
-
-                            _wrapped_followup = _continuation.remaining > 0
-                            if _wrapped_followup:
-                                provider_stream = continue_cut_stream(
-                                    provider_stream, _unprepared["messages"], _continuation,
-                                    _continue_with(_unprepared, _record_followup_part, _set_followup_budget_error),
-                                    _close_quietly)
-                            try:
-                                for followup_chunk in provider_stream:
-                                    _last = followup_chunk
-                                    if getattr(followup_chunk, "usage", None):
-                                        _followup_usage = followup_chunk
-                                    _fchoices = followup_chunk.choices
-                                    if not _fchoices:
-                                        continue
-                                    _fchoice0 = _fchoices[0]
-                                    if getattr(_fchoice0, "finish_reason", None):
-                                        _finish = followup_chunk
-                                    _fdelta = _fchoice0.delta
-                                    _refusal = _refusal or getattr(_fdelta, "refusal", None)
-                                    reasoning = (
-                                        _fdelta._raw.get("reasoning_content")
-                                        if isinstance(_fdelta, _FastView)
-                                        else getattr(_fdelta, "reasoning_content", None)
-                                    )
-                                    if isinstance(reasoning, str) and reasoning:
-                                        followup_reasoning.append(reasoning)
-                                        if _emit_stream:
-                                            _stream_emitter.emit(StreamEvent(
-                                                type=StreamEventType.DELTA_TEXT,
-                                                timestamp=time_module.perf_counter(),
-                                                content=reasoning,
-                                                is_reasoning=True,
-                                            ))
-                                    _ftool_calls = getattr(_fdelta, 'tool_calls', None)
-                                    if _ftool_calls:
-                                        for _tcd in _ftool_calls:
-                                            _next_stream_calls.add(_tcd)
-                                    piece = _fdelta.content
-                                    if piece:
-                                        followup_parts.append(piece)
-                                        if _emit_stream:
-                                            event_type = (
-                                                StreamEventType.FIRST_TOKEN
-                                                if followup_last_content_time is None
-                                                else StreamEventType.DELTA_TEXT
-                                            )
-                                            followup_last_content_time = time_module.perf_counter()
-                                            _stream_emitter.emit(StreamEvent(
-                                                type=event_type,
-                                                timestamp=followup_last_content_time,
-                                                content=piece,
-                                            ))
-                                        # Flush the post-tool answer incrementally too so
-                                        # an interrupt during the follow-up keeps it
-                                        # (Issue #5407, debounced).
-                                        if _can_persist_delta:
-                                            if _persist_overridden or time_module.monotonic() - getattr(self, "_partial_persist_last", 0.0) >= 0.2:
-                                                self._persist_assistant_delta("".join(followup_parts))
-                                        if not _hold_text:
-                                            _yielded_text = True
-                                            yield piece
-                            finally:
-                                if not _wrapped_followup:
-                                    _close_quietly(provider_stream)
-                                    provider_stream = None
-                            followup_text = "".join(followup_parts)
-                            active_stream["text"] = followup_text
-                            active_stream["parts"] = None
-                            check_stream_end([c for c in (_finish, _last) if c is not None], self._openai_client)
-                            _notice = ""
-                            from .run_outcome import classify_finish_reason
-                            if not followup_text and _tool_round >= _max_tool_rounds and not classify_finish_reason(
-                                    _finish and _finish.choices[0].finish_reason, _refusal):
-                                # Steps spent and still no answer: say so, as chat() does.
-                                from ..llm.llm import LLM
-                                _notice = LLM.STEP_LIMIT_FALLBACK_MESSAGE
-                                if _emit_stream:
-                                    followup_last_content_time = time_module.perf_counter()
-                                    _stream_emitter.emit(StreamEvent(
-                                        type=StreamEventType.FIRST_TOKEN,
-                                        timestamp=followup_last_content_time,
-                                        content=_notice,
-                                    ))
-                            _followup_prompt_tokens = _followup_completion_tokens = 0
-                            _followup_cost = None
-                            _followup_budget_error = _followup_part_budget_error
-                            if _followup_usage is not None:  # the follow-up is billed too (F-08)
-                                _followup_prompt_tokens, _followup_completion_tokens, _followup_cost = (
-                                    self._extract_llm_usage(_followup_usage)
-                                )
-                                try:
-                                    self._record_model_llm_usage(
-                                        _followup_prompt_tokens, _followup_completion_tokens, _followup_cost, model=self.llm
-                                    )
-                                except BudgetExceededError as exc:
-                                    _followup_budget_error = exc
-                            _followup_prompt_tokens += _followup_part_usage[0]
-                            _followup_completion_tokens += _followup_part_usage[1]
-                            if _followup_part_usage[0] or _followup_part_usage[1]:
-                                _followup_cost = (_followup_cost or 0) + _followup_part_usage[2]
-                            if _emit_stream:
-                                if followup_last_content_time:
-                                    _stream_emitter.emit(StreamEvent(
-                                        type=StreamEventType.LAST_TOKEN,
-                                        timestamp=followup_last_content_time
-                                    ))
-                                _stream_emitter.emit(StreamEvent(
-                                    type=StreamEventType.STREAM_END,
-                                    timestamp=time_module.perf_counter(),
-                                    metadata={"response_length": len(followup_text or _notice)}
-                                ))
-                            _stream_trace.llm_response(
-                                self.name,
-                                duration_ms=(time_module.perf_counter() - _followup_started) * 1000,
-                                response_content=followup_text,
-                                prompt_tokens=_followup_prompt_tokens,
-                                completion_tokens=_followup_completion_tokens,
-                                cost_usd=_followup_cost or 0.0,
-                            )
-                            _open_llm_call = None
-                            self._notify_llm(
-                                'llm_end', tokens_in=_followup_prompt_tokens, tokens_out=_followup_completion_tokens,
-                                cost=_followup_cost, usage=getattr(_followup_usage, "usage", None),
-                                latency_ms=(time_module.perf_counter() - _followup_started) * 1000,
-                            )
-                            self._emit_after_llm_hook(
-                                followup_args['messages'], followup_text, _followup_started,
-                                _followup_prompt_tokens, _followup_completion_tokens,
-                                latency_ms=(time_module.perf_counter() - _followup_started) * 1000,
-                            )
-                            if _followup_budget_error is not None:
-                                raise _followup_budget_error
-                            _next_tool_calls = _next_stream_calls.complete()
+                            for piece in self._stream_one_request(
+                                    reply, followup_args, _unprepared, followup_args['messages'],
+                                    after_tools=True, last_round=_tool_round >= _max_tool_rounds):
+                                _yielded_text = True
+                                yield piece
+                            followup_text, _notice = reply.text, reply.notice
+                            _next_tool_calls = reply.tool_calls
                             if _next_tool_calls and _tool_round < _max_tool_rounds:
                                 # Another round of tools: run them and ask again.
                                 # Past the budget the calls are ignored even if a
                                 # server returns them without tools offered.
                                 tool_calls_data = _next_tool_calls
                                 response_text = followup_text
-                                response_reasoning = followup_reasoning
+                                response_reasoning = reply.reasoning
                                 continue
                             if _hold_text and followup_text:
                                 _yielded_text = True
                                 yield followup_text
                             if _notice:
-                                followup_text = active_stream["text"] = _notice
+                                followup_text = reply.text = _notice
                                 _yielded_text = True
                                 yield followup_text
                             if followup_text:
                                 if _calls_skipped or _tool_round >= _max_tool_rounds:
                                     self._last_stop_reason = "max_steps"
-                                _record_stop(_finish)
+                                _record_stop(reply.finish)
                                 _record_own(
                                     {"role": "assistant", "content": followup_text}
                                 )
@@ -9927,7 +9718,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     "no answer".format(len(tool_calls_data)))
                             break
                     else:
-                        _record_stop(_finish)
+                        _record_stop(reply.finish)
                         # Add complete response to chat history (text-only response)
                         if response_text:
                             _record_own({"role": "assistant", "content": response_text})
@@ -9943,12 +9734,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     # After a tool round the recoverable text is the post-tool
                     # follow-up answer, not the pre-tool response_text that was
                     # already discarded (Issue #5407).
-                    _active_parts = active_stream["parts"]
-                    _partial_text = (
-                        "".join(_active_parts)
-                        if _active_parts is not None
-                        else active_stream["text"]
-                    )
+                    _partial_text = "".join(reply.parts) if reply.parts is not None else reply.text
                     self._persist_assistant_delta(_partial_text, force=True)
                     raise
                 except ToolExecutionError as e:
@@ -9968,9 +9754,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     self._remove_from_chat_history(_own_messages)
                     raise
                 except Exception as e:
-                    if _open_llm_call is not None:
-                        _trace, _started = _open_llm_call
-                        _open_llm_call = None
+                    if reply is not None and reply.open_call is not None:
+                        _trace, _started = reply.open_call
+                        reply.open_call = None
                         _trace.llm_response(
                             self.name,
                             duration_ms=(time_module.perf_counter() - _started) * 1000,
@@ -10002,12 +9788,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 finally:
                     if _deferred is not None:
                         _deferred.release()
-                    close_stream = getattr(provider_stream, "close", None)
-                    if callable(close_stream):
-                        try:
-                            close_stream()
-                        except Exception:
-                            logger.debug("Failed to close native provider stream", exc_info=True)
+                    if reply is not None:
+                        _close_quietly(reply.provider_stream)
             
         except (ToolExecutionError, InterruptedError, BudgetExceededError) as e:
             # Callers must not replay the turn.
