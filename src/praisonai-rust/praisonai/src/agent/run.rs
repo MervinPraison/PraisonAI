@@ -65,6 +65,7 @@ impl Default for ToolLimits {
 pub(super) struct SessionLink {
     pub(super) store: Arc<dyn SessionStore>,
     loaded: Arc<AtomicBool>,
+    started: AtomicBool,
 }
 
 impl SessionLink {
@@ -72,52 +73,62 @@ impl SessionLink {
         Self {
             store,
             loaded: Arc::new(AtomicBool::new(false)),
+            started: AtomicBool::new(false),
         }
     }
 
     /// Restore prior session messages into memory once (without blocking the
-    /// Tokio worker thread). Coordinated under the `memory` write lock so it
-    /// cannot race with [`Agent::clear_memory`] or [`Engine::commit`].
-    /// Returns `true` if this call performed initial session setup.
-    async fn ensure_loaded(
-        &self,
-        session_id: &str,
-        memory: &Arc<RwLock<Memory>>,
-    ) -> Result<bool> {
+    /// Tokio worker thread when running inside Tokio). Coordinated under the
+    /// `memory` write lock so it cannot race with [`Agent::clear_memory`] or
+    /// [`Engine::commit`].
+    async fn ensure_loaded(&self, session_id: &str, memory: &Arc<RwLock<Memory>>) -> Result<()> {
         if self.loaded.load(Ordering::Acquire) {
-            return Ok(false);
+            return Ok(());
         }
         let mut mem = Arc::clone(memory).write_owned().await;
         if self.loaded.load(Ordering::Acquire) {
-            return Ok(false);
+            return Ok(());
         }
         if !mem.history().await?.is_empty() {
             self.loaded.store(true, Ordering::Release);
-            return Ok(true);
+            return Ok(());
         }
-        let store = Arc::clone(&self.store);
-        let id = session_id.to_string();
-        let data = tokio::task::spawn_blocking(move || store.load(&id))
-            .await
-            .map_err(|e| Error::memory(format!("loading session failed: {e}")))??;
+        let in_tokio = tokio::runtime::Handle::try_current().is_ok();
+        let data = if in_tokio {
+            let store = Arc::clone(&self.store);
+            let id = session_id.to_string();
+            tokio::task::spawn_blocking(move || store.load(&id))
+                .await
+                .map_err(|e| Error::memory(format!("loading session failed: {e}")))??
+        } else {
+            self.store.load(session_id)?
+        };
         if data.messages.is_empty() {
             self.loaded.store(true, Ordering::Release);
-            return Ok(true);
+            return Ok(());
         }
         let max = mem.config().max_messages;
         let restored = complete_tool_turns(data.get_chat_history(Some(max)));
         let loaded = Arc::clone(&self.loaded);
-        tokio::spawn(async move {
+        if in_tokio {
+            tokio::spawn(async move {
+                if let Err(err) = mem.store_turn(restored).await {
+                    let _ = mem.clear().await;
+                    return Err(err);
+                }
+                loaded.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .map_err(|e| Error::memory(format!("restoring session failed: {e}")))??;
+        } else {
             if let Err(err) = mem.store_turn(restored).await {
                 let _ = mem.clear().await;
                 return Err(err);
             }
             loaded.store(true, Ordering::Release);
-            Ok(())
-        })
-        .await
-        .map_err(|e| Error::memory(format!("restoring session failed: {e}")))??;
-        Ok(true)
+        }
+        Ok(())
     }
 }
 
@@ -143,6 +154,13 @@ pub(super) struct Engine {
 impl Engine {
     pub(super) fn session_id(&self) -> &str {
         self.session_id.as_deref().unwrap_or(&self.id)
+    }
+
+    pub(super) async fn ensure_session_loaded(&self) -> Result<()> {
+        if let Some(session) = &self.session {
+            session.ensure_loaded(self.session_id(), &self.memory).await?;
+        }
+        Ok(())
     }
 
     fn about(&self, event: HookEvent) -> HookInput {
@@ -413,10 +431,10 @@ impl Engine {
 
         // Restore persisted session history once before running hooks or reading memory.
         if let Some(session) = &self.session {
-            if session
+            session
                 .ensure_loaded(self.session_id(), &self.memory)
-                .await?
-            {
+                .await?;
+            if !session.started.swap(true, Ordering::AcqRel) {
                 let event = HookEvent::SessionStart;
                 self.controls.observe(event, || self.about(event)).await;
             }
@@ -444,6 +462,7 @@ impl Engine {
         // Text that a check may still change or refuse is not shown before.
         let held = self.controls.holds_text() || schema.is_some();
         let checks_answers = self.controls.checks_answers() || schema.is_some();
+        let use_stream = events.is_watched() && self.config.stream;
 
         while output.lock().iterations < self.config.max_iterations {
             // Read each time: a tool may have added another one.
@@ -471,7 +490,7 @@ impl Engine {
                 request.output = native;
                 let silent = Emitter::silent();
                 let watcher = if held { &silent } else { &events };
-                self.call_model(request, watcher).await?
+                self.call_model(request, watcher, use_stream).await?
             };
             drop(request);
             let was_cut = is_cut(reply.finish_reason.as_deref());
@@ -582,8 +601,13 @@ impl Engine {
     }
 
     /// Get one model reply, passing its text on as it arrives if someone watches.
-    async fn call_model(&self, request: LlmRequest<'_>, events: &Emitter) -> Result<LlmResponse> {
-        if !(events.is_watched() && self.config.stream) {
+    async fn call_model(
+        &self,
+        request: LlmRequest<'_>,
+        events: &Emitter,
+        use_stream: bool,
+    ) -> Result<LlmResponse> {
+        if !use_stream {
             let reply = self.llm.respond(request).await?;
             emit_text(events, &reply.content).await;
             return Ok(reply);
@@ -769,23 +793,63 @@ impl Engine {
             let id = self.session_id().to_string();
             let name = self.name.as_ref().to_string();
             return tokio::spawn(async move {
-                if !turn.is_empty() {
-                    let entries: Vec<SessionMessage> =
-                        turn.iter().map(SessionMessage::from).collect();
-                    tokio::task::spawn_blocking(move || {
-                        store.update(&id, &mut |data| {
+                let entries: Vec<SessionMessage> =
+                    turn.iter().map(SessionMessage::from).collect();
+                let mut previous: Option<(bool, Vec<SessionMessage>, Option<String>, String)> = None;
+                if !entries.is_empty() {
+                    let store_save = Arc::clone(&store);
+                    let id_save = id.clone();
+                    let name_save = name.clone();
+                    let entries_save = entries.clone();
+                    let prev = tokio::task::spawn_blocking(move || {
+                        let existed = store_save.exists(&id_save);
+                        let mut snapshot = None;
+                        store_save.update(&id_save, &mut |data| {
+                            snapshot = Some((
+                                existed,
+                                data.messages.clone(),
+                                data.agent_name.clone(),
+                                data.updated_at.clone(),
+                            ));
                             if data.agent_name.is_none() {
-                                data.agent_name = Some(name.clone());
+                                data.agent_name = Some(name_save.clone());
                             }
-                            for entry in &entries {
+                            for entry in &entries_save {
                                 data.add_message(entry.clone());
                             }
-                        })
+                        })?;
+                        Ok::<_, Error>(snapshot)
                     })
                     .await
                     .map_err(|e| Error::memory(format!("saving session failed: {e}")))??;
+                    previous = prev;
                 }
-                memory.store_turn(turn).await
+                if let Err(mem_err) = memory.store_turn(turn).await {
+                    if let Some((existed, prev_messages, prev_agent, prev_updated)) = previous {
+                        let rollback = tokio::task::spawn_blocking(move || {
+                            if !existed {
+                                store.delete(&id)
+                            } else {
+                                store
+                                    .update(&id, &mut |data| {
+                                        data.messages = prev_messages.clone();
+                                        data.agent_name = prev_agent.clone();
+                                        data.updated_at = prev_updated.clone();
+                                    })
+                                    .map(|_| ())
+                            }
+                        })
+                        .await;
+                        if let Ok(Err(rb_err)) = rollback {
+                            tracing::warn!(
+                                error = %rb_err,
+                                "failed to roll back session store after memory store_turn error"
+                            );
+                        }
+                    }
+                    return Err(mem_err);
+                }
+                Ok(())
             })
             .await
             .map_err(|e| Error::memory(format!("storing the turn failed: {e}")))?;

@@ -43,9 +43,12 @@ pub struct ModelArgs {
 }
 
 impl ModelArgs {
-    /// Whether an option besides `--model` is set.
+    /// Whether any model option is set.
     pub fn has_settings(&self) -> bool {
-        self.reasoning_effort.is_some() || self.max_tokens.is_some() || self.http2
+        self.model.is_some()
+            || self.reasoning_effort.is_some()
+            || self.max_tokens.is_some()
+            || self.http2
     }
 
     /// The model and its settings: the options first, then `[defaults]` of the

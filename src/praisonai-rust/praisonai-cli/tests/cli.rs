@@ -3,6 +3,7 @@
 mod support;
 
 use std::process::Output;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ const KEY: &str = "sk-very-secret-key";
 struct Model {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    max_in_flight: Arc<AtomicUsize>,
 }
 
 impl Model {
@@ -30,13 +32,26 @@ impl Model {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&requests);
+        let cur = Arc::clone(&in_flight);
+        let peak = Arc::clone(&max_in_flight);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(answer(stream, Arc::clone(&seen)));
+                tokio::spawn(answer(
+                    stream,
+                    Arc::clone(&seen),
+                    Arc::clone(&cur),
+                    Arc::clone(&peak),
+                ));
             }
         });
-        Self { url, requests }
+        Self {
+            url,
+            requests,
+            max_in_flight,
+        }
     }
 
     fn cli(&self, args: &[&str]) -> Command {
@@ -71,7 +86,22 @@ fn last_message(request: &Value) -> String {
 }
 
 /// A client that goes away early is part of some tests, so errors end the reply.
-async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io::Result<()> {
+async fn answer(
+    mut stream: TcpStream,
+    seen: Arc<Mutex<Vec<Value>>>,
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: Arc<AtomicUsize>,
+) -> std::io::Result<()> {
+    struct Active(Arc<AtomicUsize>);
+    impl Drop for Active {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    max_in_flight.fetch_max(current, Ordering::SeqCst);
+    let _active = Active(in_flight);
+
     let mut reader = BufReader::new(&mut stream);
     let mut length = 0;
     let mut key = Value::Null;
@@ -101,8 +131,11 @@ async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io:
         format!("{} heard: {message}", text(&request["model"]))
     };
     let streamed = request["stream"] == json!(true);
-    let checked = request.get("response_format").is_some();
     seen.lock().unwrap().push(request);
+
+    if message.contains("PAUSE") {
+        sleep(Duration::from_millis(80)).await;
+    }
 
     if message.contains("FAIL") {
         let body = r#"{"error":{"message":"rejected"}}"#;
@@ -117,18 +150,7 @@ async fn answer(mut stream: TcpStream, seen: Arc<Mutex<Vec<Value>>>) -> std::io:
     } else {
         "stop"
     };
-    // Nothing is shown before it is checked, so there is nothing to stream.
-    assert_eq!(streamed, !checked, "the CLI should stream");
-    if checked {
-        let choice = json!({"message": {"content": reply}, "finish_reason": reason});
-        let body = json!({"choices": [choice]}).to_string();
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n",
-            body.len()
-        );
-        return stream.write_all((head + &body).as_bytes()).await;
-    }
+    assert!(streamed, "the CLI should stream");
     stream
         .write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
@@ -371,7 +393,13 @@ async fn model_options_reach_the_request() {
         assert!(request.get(name).is_none(), "{name}: {request}");
     }
 
-    for options in [&options[..2], &options[2..], &["--http2"]] {
+    for options in [
+        &["--model", "gpt-4o"][..],
+        &["-m", "gpt-4o"][..],
+        &options[..2],
+        &options[2..],
+        &["--http2"][..],
+    ] {
         let output = model.run(&[&["jobs", "list"], options].concat()).await;
         assert_eq!(output.status.code(), Some(2), "{options:?}");
         assert!(
@@ -1198,4 +1226,31 @@ async fn chat_session_persists_clears_and_rejects_blank_id() {
     }
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn parallel_steps_cap_concurrency_at_five_and_preserve_order() {
+    let model = Model::start().await;
+    let mut yaml = String::from("process: parallel\nagents:\n");
+    for i in 1..=8 {
+        yaml.push_str(&format!("  - name: a{i}\n"));
+    }
+    yaml.push_str("steps:\n");
+    for i in 1..=8 {
+        yaml.push_str(&format!("  - {{agent: a{i}, action: \"PAUSE step-{i}\"}}\n"));
+    }
+    let file = File::new(&yaml);
+    let output = model.run(&["run", file.path()]).await;
+    assert!(output.status.success(), "{}", err(&output));
+
+    let peak = model.max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=5).contains(&peak),
+        "expected bounded parallel concurrency in 2..=5, observed {peak}"
+    );
+
+    let expected: String = (1..=8)
+        .map(|i| format!("## a{i}\ngpt-6-luna heard: PAUSE step-{i}\n\n"))
+        .collect();
+    assert_eq!(out(&output), expected);
 }

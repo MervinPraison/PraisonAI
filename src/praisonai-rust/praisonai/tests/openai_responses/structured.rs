@@ -34,13 +34,14 @@ async fn a_schema_is_sent_as_the_format_of_the_text() {
         let server = Mock::script(steps![says(GOOD)]);
         let agent = agent(&server).output_schema(schema()).build().unwrap();
         assert_eq!(turn(&agent, streams, "go").await.unwrap().content, GOOD);
-        assert_eq!(
-            server.body(0),
-            json!({
-                "model": MODEL, "store": false, "instructions": INSTRUCTIONS,
-                "input": [user("go")], "text": format(),
-            })
-        );
+        let mut expected = json!({
+            "model": MODEL, "store": false, "instructions": INSTRUCTIONS,
+            "input": [user("go")], "text": format(),
+        });
+        if streams {
+            expected["stream"] = json!(true);
+        }
+        assert_eq!(server.body(0), expected);
     }
 }
 

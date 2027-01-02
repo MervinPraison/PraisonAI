@@ -318,25 +318,31 @@ impl Agent {
         if let Some(session) = &self.engine.session {
             let store = Arc::clone(&session.store);
             let id = self.engine.session_id().to_string();
-            return tokio::spawn(async move {
-                tokio::task::spawn_blocking(move || {
-                    if store.exists(&id) {
-                        store.update(&id, &mut |data| data.clear())?;
-                    }
-                    Ok::<(), Error>(())
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return tokio::spawn(async move {
+                    tokio::task::spawn_blocking(move || {
+                        if store.exists(&id) {
+                            store.update(&id, &mut |data| data.clear())?;
+                        }
+                        Ok::<(), Error>(())
+                    })
+                    .await
+                    .map_err(|e| Error::memory(format!("clearing session failed: {e}")))??;
+                    memory.clear().await
                 })
                 .await
-                .map_err(|e| Error::memory(format!("clearing session failed: {e}")))??;
-                memory.clear().await
-            })
-            .await
-            .map_err(|e| Error::memory(format!("clearing memory failed: {e}")))?;
+                .map_err(|e| Error::memory(format!("clearing memory failed: {e}")))?;
+            }
+            if store.exists(&id) {
+                store.update(&id, &mut |data| data.clear())?;
+            }
         }
         memory.clear().await
     }
 
     /// Get conversation history
     pub async fn history(&self) -> Result<Vec<Message>> {
+        self.engine.ensure_session_loaded().await?;
         let memory = self.engine.memory.read().await;
         memory.history().await
     }

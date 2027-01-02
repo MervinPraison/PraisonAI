@@ -19,7 +19,7 @@ use crate::hooks::{
     Asking, HookDecision, HookEvent, HookInput, HookOutcome, HookRegistry, HookResult, MESSAGES,
     TOOL_RESULT,
 };
-use crate::llm::{Message, OutputSchema};
+use crate::llm::{Message, OutputSchema, Role};
 use crate::policy::{PolicyAction, PolicyEngine};
 use crate::tools::{ToolDefinition, ToolResult};
 
@@ -314,13 +314,34 @@ impl Controls {
             })?;
             // Hooks may add messages at the end, leave out old ones, or change the
             // text of this one.
-            let question = &messages[messages.len() - turn];
-            let found = changed
-                .iter()
-                .rposition(|m| m.role == question.role && m.content == question.content);
+            let question_idx = messages.len().checked_sub(turn);
+            let question = question_idx.and_then(|i| messages.get(i));
+            let found = question.and_then(|question| {
+                changed
+                    .iter()
+                    .rposition(|m| m.role == question.role && m.content == question.content)
+            });
             turn = match found {
                 Some(index) => changed.len() - index,
-                None => turn + changed.len().saturating_sub(messages.len()),
+                None => {
+                    let role = question.map_or(Role::User, |m| m.role);
+                    let after = question_idx
+                        .and_then(|i| messages.get(i + 1..))
+                        .map_or(0, |tail| tail.iter().filter(|m| m.role == role).count());
+                    let matched = changed
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .filter(|(_, m)| m.role == role)
+                        .nth(after)
+                        .map(|(index, _)| index)
+                        .or_else(|| changed.iter().rposition(|m| m.role == role));
+                    match matched {
+                        Some(index) => changed.len() - index,
+                        None => (turn + changed.len().saturating_sub(messages.len()))
+                            .min(changed.len()),
+                    }
+                }
             };
             messages = Cow::Owned(changed);
         }

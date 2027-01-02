@@ -183,8 +183,7 @@ async fn a_schema_that_claude_cannot_hold_to_is_asked_for_in_words() {
         OutputSchema::new("counted", schema)
     };
     for mode in MODES {
-        // The agent does not stream a checked answer, whatever the mode.
-        let answer = |json: &str| reply(Mode::Execute, json!([text(json)]), "end_turn");
+        let answer = |json: &str| reply(mode, json!([text(json)]), "end_turn");
         let server = Server::script([
             answer("{\"count\":-1}"),
             answer("{\"count\":1}"),
@@ -197,6 +196,10 @@ async fn a_schema_that_claude_cannot_hold_to_is_asked_for_in_words() {
         turn(&agent.build().unwrap(), mode, "go").await.unwrap();
 
         let requests = server.requests();
+        if mode == Mode::Stream {
+            assert_eq!(requests[0].body["stream"], json!(true));
+            assert_eq!(requests[0].body["max_tokens"], json!(64_000));
+        }
         let system = |index: usize| requests[index].body["system"].as_str().unwrap();
         assert!(requests[0].body.get("output_config").is_none());
         assert!(system(0).contains("\"minimum\":0"));
@@ -214,14 +217,13 @@ async fn a_schema_that_claude_cannot_hold_to_is_asked_for_in_words() {
 #[tokio::test]
 async fn reasoning_that_a_hook_changed_leaves_no_original_behind() {
     for mode in MODES {
-        // With such a hook the agent does not stream, whatever the mode.
         let asks = json!([
             {"type": "thinking", "thinking": "The code is 1234.", "signature": "sig"},
             {"type": "tool_use", "id": "t1", "name": "lookup", "input": {}},
         ]);
         let server = Server::script([
-            reply(Mode::Execute, asks, "tool_use"),
-            reply(Mode::Execute, json!([text("done")]), "end_turn"),
+            reply(mode, asks, "tool_use"),
+            reply(mode, json!([text("done")]), "end_turn"),
         ]);
         let mut hooks = HookRegistry::new();
         hooks.add_hook(HookEvent::AfterLlm, |input| {
@@ -261,15 +263,14 @@ async fn thinking_from_after_a_rejected_answer_is_not_stored() {
         OutputSchema::new("count", schema)
     };
     for mode in MODES {
-        // The agent does not stream a checked answer, whatever the mode.
         let asks = |signature: &str, id: &str| {
             let content = json!([
                 {"type": "thinking", "thinking": "", "signature": signature},
                 {"type": "tool_use", "id": id, "name": "lookup", "input": {}},
             ]);
-            reply(Mode::Execute, content, "tool_use")
+            reply(mode, content, "tool_use")
         };
-        let answer = |json: &str| reply(Mode::Execute, json!([text(json)]), "end_turn");
+        let answer = |json: &str| reply(mode, json!([text(json)]), "end_turn");
         let server = Server::script([
             asks("before", "t1"),
             answer("nope"),

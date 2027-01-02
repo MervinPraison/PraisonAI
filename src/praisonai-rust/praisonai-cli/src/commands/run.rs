@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use futures::future::join_all;
+use futures::StreamExt;
 use praisonai::{Agent, AgentTeam, LlmConfig, Process};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -13,6 +13,10 @@ use crate::output;
 
 /// What agents are asked when the file has no steps.
 const DEFAULT_ACTION: &str = "Execute the workflow";
+
+/// Most workflow steps run concurrently under `process: parallel`, matching
+/// `AgentTeam`'s default `max_parallel`.
+const DEFAULT_MAX_PARALLEL: usize = 5;
 
 /// Workflow definition from YAML. Unknown keys are errors: a misspelled key
 /// would otherwise change what runs without anybody noticing.
@@ -385,12 +389,14 @@ async fn run_in_order(steps: &[Step<'_>], verbose: bool) -> Result<()> {
 
 /// Steps do not see each other. Prints what succeeded, and fails if any did not.
 async fn run_together(steps: &[Step<'_>], verbose: bool) -> Result<()> {
-    let runs = steps
-        .iter()
-        .map(|step| ask(step.agent, step.action, Show::Nothing, verbose));
+    let outcomes: Vec<_> = futures::stream::iter(steps.iter())
+        .map(|step| ask(step.agent, step.action, Show::Nothing, verbose))
+        .buffered(DEFAULT_MAX_PARALLEL)
+        .collect()
+        .await;
     let mut failed = Vec::new();
     let mut printed = Ok(());
-    for (step, outcome) in steps.iter().zip(join_all(runs).await) {
+    for (step, outcome) in steps.iter().zip(outcomes) {
         match outcome {
             Ok(run) if printed.is_ok() => {
                 printed =

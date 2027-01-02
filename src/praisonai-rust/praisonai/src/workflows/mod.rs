@@ -457,6 +457,12 @@ impl AgentTeam {
     /// returned manager directly while sharing the exact delegation tools and
     /// prompt contract of [`AgentTeam::start`].
     pub async fn prepare_hierarchical(&self, task: &str) -> Result<(Arc<Agent>, String)> {
+        if self.process != Process::Hierarchical {
+            return Err(Error::config(format!(
+                "a {:?} team has no use for a manager; use `Process::Hierarchical`",
+                self.process
+            )));
+        }
         if self.agents.is_empty() {
             return Err(Error::workflow("No agents in team"));
         }
@@ -2096,5 +2102,39 @@ mod tests {
         let outputs = team.execute_tasks(&mut tasks, HashMap::new()).await.unwrap();
         let raws: Vec<&str> = outputs.iter().map(|o| o.raw.as_str()).collect();
         assert_eq!(raws, ["a-out", "b-out"]);
+    }
+
+    #[tokio::test]
+    async fn execute_tasks_rejects_then_or_else_task_without_when() {
+        let llm = mock(&["should-not-run"]);
+        let team = AgentTeam::new().agent(agent("worker", &llm)).build();
+        let mut tasks = vec![
+            Task::new("A").name("a").then_task("b").build(),
+            Task::new("B").name("b").build(),
+        ];
+        let err = team
+            .execute_tasks(&mut tasks, HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(llm.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prepare_hierarchical_rejects_non_hierarchical_process() {
+        let llm = mock(&[]);
+        for process in [Process::Sequential, Process::Parallel] {
+            let team = AgentTeam::new()
+                .agent(agent("worker", &llm))
+                .manager(agent("boss", &llm))
+                .process(process)
+                .build();
+            let err = team.prepare_hierarchical("do work").await.unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{process:?}: {err:?}");
+            assert!(
+                err.to_string().contains("Process::Hierarchical"),
+                "{process:?}: {err}"
+            );
+        }
     }
 }

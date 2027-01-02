@@ -144,7 +144,7 @@ fn validate_args(cli: &Cli) -> Option<clap::Error> {
         return Some(Cli::command().error(ErrorKind::ArgumentConflict, message));
     }
     if matches!(cli.command, Some(Commands::Jobs { .. })) && cli.model.has_settings() {
-        let message = "--reasoning-effort, --max-tokens and --http2 do not work with jobs: \
+        let message = "--model, --reasoning-effort, --max-tokens and --http2 do not work with jobs: \
                        the Jobs server runs the model";
         return Some(Cli::command().error(ErrorKind::ArgumentConflict, message));
     }
