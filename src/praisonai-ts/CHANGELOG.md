@@ -2,14 +2,26 @@
 
 What changed in each release of the `praisonai` npm package.
 
-## Unreleased
+## 1.17.0 (January 2027)
 
 - **Changed:** `praisonai-ts gateway` takes the tools of its file by name. A path below `tools:` works only when the
   file is in your PraisonAI folder or one folder below it; save a tool with `praisonai-ts tools add` and write its
   name. In such a file a tool you saved goes before a built-in one of the same name.
+- **Changed:** short names of models that were switched off, such as `claude-3.5-sonnet`, now mean current models in
+  `getModel()`, `createModel()` and `parseModel()`; the first two say so once. `llama-3.1-405b` now goes to Groq.
+- **Changed:** your computer-use functions now stop waiting after 30 seconds. Set `timeout` for another limit, or `0`.
+- **Changed:** with `PRAISONAI_HOME` set, skills are no longer also read from `~/.praison/skills`.
+- **Changed:** what an agent said in a workflow branch or loop item is still saved, but is not loaded as its own chat.
+- `planning.tools` lets the planner look things up before it writes the plan.
+- `AgentOS({ agents: [() => new MyAgent()] })` serves a class with `#private` fields.
+- New `triageDecision()`, `DecisionTriageRouter` and `asystemOne()`; `triagedStart()` also returns the confidence.
+- Computer use: `screenshotDir` saves screenshots, and tools for double click, mouse move, wait and screen size
+  appear when you supply those functions.
 - `FastContext` scores its sources for every question. The scores of the first question were kept, so each later one
   got the text that matched the first. Two different questions can no longer share a cached answer, and
   registering or clearing sources drops the cached ones.
+- Fixed: ignore rules no longer bring back a file from an excluded folder, as in git; rerankers no longer call their
+  provider for an empty list; `createMCP()` closes its client when it cannot connect.
 
 ## 1.16.0 (December 2026)
 
