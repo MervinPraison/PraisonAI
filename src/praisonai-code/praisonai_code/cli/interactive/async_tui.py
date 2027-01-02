@@ -657,14 +657,6 @@ class AsyncTUI:
             return prompt
         return f"{cleaned}\n\n{context}".rstrip()
     
-    # Tool names that can mutate the workspace or run commands. Review turns
-    # run with these filtered OUT so a purported read-only review cannot write
-    # files or execute commands even if the model attempts a write tool call.
-    _WRITE_TOOL_NAMES = frozenset({
-        "write_file", "edit_file", "apply_patch", "create_file", "delete_file",
-        "move_file", "execute_command", "run_command", "shell", "bash",
-    })
-
     def _persist_turn(self, user_content: str, assistant_content: Optional[str]) -> None:
         """Write a completed turn to the session store.
 
@@ -775,8 +767,8 @@ class AsyncTUI:
         """Lazy-load the agent with tools.
 
         When ``read_only`` is True a separate, cached agent is built whose tool
-        set excludes write/command-execution tools (see ``_WRITE_TOOL_NAMES``),
-        enforcing review commands at the capability level rather than by prompt
+        set holds only tools known to read (see ``read_only_tools``), enforcing
+        review commands at the capability level rather than by prompt
         instruction alone.
         """
         # Rebuild when rules/instruction/definition files changed since the
@@ -804,11 +796,11 @@ class AsyncTUI:
                 
                 # Load interactive tools (read_file, write_file, execute_command, etc.)
                 tools = self._load_tools()
-                if read_only and tools:
-                    tools = [
-                        t for t in tools
-                        if getattr(t, "__name__", "") not in self._WRITE_TOOL_NAMES
-                    ]
+                if read_only:
+                    from praisonai_code.cli.features.interactive_tools import read_only_tools
+                    offered, tools = tools or [], read_only_tools(tools)
+                    logger.debug("Review runs without: %s. An MCP tool takes part when its server sets readOnlyHint.", [
+                        getattr(t, "name", None) or getattr(t, "__name__", t) for t in offered if t not in tools])
                 logger.debug(f"Tools for agent: {len(tools) if tools else 0}")
                 
                 instructions = "You are Praison AI, a helpful assistant. Be concise and helpful. You have access to tools for file operations, code execution, and web search."
@@ -891,6 +883,9 @@ class AsyncTUI:
 
                 logger.debug(f"Agent config: model={self.config.model}, tools={len(tools) if tools else 0}")
                 agent = Agent(**agent_config)
+                if read_only:
+                    # Plugins and capability options add tools of their own.
+                    agent.tools = read_only_tools(getattr(agent, "tools", None))
                 logger.debug("Agent created successfully")
 
                 # When resuming (bare `praisonai -c/--session` or `/continue`),
