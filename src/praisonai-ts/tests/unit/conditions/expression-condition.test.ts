@@ -16,6 +16,25 @@ describe('ExpressionCondition', () => {
     expect(new ExpressionCondition('done == true').evaluate({ done: true })).toBe(true);
   });
 
+  it('reads numeric literals as a workflow condition does', () => {
+    expect(evaluateCondition('score == 1e3', { score: 1000 })).toBe(true);
+    expect(evaluateCondition('ratio == .5', { ratio: 0.5 })).toBe(true);
+    expect(evaluateCondition('ratio == 5.', { ratio: 5 })).toBe(true);
+    expect(evaluateCondition('score == +5', { score: 5 })).toBe(true);
+    expect(evaluateCondition('score >= 1e3', { score: 1000 })).toBe(true);
+  });
+
+  it('reads strict equality operators', () => {
+    expect(evaluateCondition('score === 5', { score: 5 })).toBe(true);
+    expect(evaluateCondition('score === 5', { score: '5' })).toBe(false);
+    expect(evaluateCondition('score !== 5', { score: 5 })).toBe(false);
+    expect(evaluateCondition('score !== 5', { score: 6 })).toBe(true);
+  });
+
+  it('does not read mismatched quotes as a string literal', () => {
+    expect(evaluateCondition('status == "ok\'', { status: 'ok' })).toBe(false);
+  });
+
   it('looks up a bare variable', () => {
     expect(new ExpressionCondition('flag').evaluate({ flag: 1 })).toBe(true);
     expect(new ExpressionCondition('flag').evaluate({ flag: 0 })).toBe(false);
