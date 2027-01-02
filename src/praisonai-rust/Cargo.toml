@@ -26,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 # Python tells the messages of a shared session file apart by their timestamps:
 # without `float_roundtrip` one in 230 changes in its last digit when read.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-serde_yaml = "0.9"
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 
 # Error handling
 thiserror = "2"

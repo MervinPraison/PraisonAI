@@ -143,7 +143,11 @@ impl WorkflowYaml {
             line.is_empty() || line.starts_with('#') || line == "---"
         };
         anyhow::ensure!(!content.lines().all(is_blank), "the file is empty");
-        let workflow: Self = serde_yaml::from_str(content)?;
+        let mut options = serde_saphyr::Options::default();
+        options.with_snippet = false;
+        options.strict_booleans = true;
+        options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
+        let workflow: Self = serde_saphyr::from_str_with_options(content, options)?;
         anyhow::ensure!(!workflow.agents.is_empty(), "`agents` is empty");
         Ok(workflow)
     }

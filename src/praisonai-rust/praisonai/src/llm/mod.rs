@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(old.timeout, Duration::from_secs(600));
 
         let yaml = "model: m\ntimeout: 30\nstream_idle_timeout: 0.5\nmax_retries: 0\n";
-        let set: LlmConfig = serde_yaml::from_str(yaml).unwrap();
+        let set: LlmConfig = crate::fsutil::parse_yaml(yaml).unwrap();
         assert_eq!(set.timeout, Duration::from_secs(30));
         assert_eq!(set.stream_idle_timeout, Duration::from_millis(500));
         assert_eq!(set.max_retries, 0);
@@ -737,7 +737,7 @@ mod tests {
 
         for bad in ["0", "-1", ".nan", "1e300"] {
             let yaml = format!("model: m\ntimeout: {bad}\n");
-            assert!(serde_yaml::from_str::<LlmConfig>(&yaml).is_err(), "{bad}");
+            assert!(crate::fsutil::parse_yaml::<LlmConfig>(&yaml).is_err(), "{bad}");
         }
     }
 
@@ -751,7 +751,7 @@ mod tests {
         let json = r#"{"model": "m", "max_token": "sk-secret"}"#;
         refused(serde_json::from_str::<LlmConfig>(json).unwrap_err().to_string());
         let yaml = "model: m\nmax_token: sk-secret\n";
-        refused(serde_yaml::from_str::<LlmConfig>(yaml).unwrap_err().to_string());
+        refused(crate::fsutil::parse_yaml::<LlmConfig>(yaml).unwrap_err().to_string());
 
         // Every key that is written can be read.
         let all = LlmConfig::new("m")

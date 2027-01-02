@@ -49,9 +49,9 @@ pub struct SkillProperties {
 }
 
 /// A YAML value as text. JSON, because it can show nested values on one line.
-fn yaml_to_text<E: serde::de::Error>(value: serde_yaml::Value) -> Result<String, E> {
+fn yaml_to_text<E: serde::de::Error>(value: serde_json::Value) -> Result<String, E> {
     match value {
-        serde_yaml::Value::String(text) => Ok(text),
+        serde_json::Value::String(text) => Ok(text),
         other => serde_json::to_string(&other).map_err(E::custom),
     }
 }
@@ -59,7 +59,7 @@ fn yaml_to_text<E: serde::de::Error>(value: serde_yaml::Value) -> Result<String,
 fn text_values<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<HashMap<String, String>, D::Error> {
-    let values = Option::<HashMap<String, serde_yaml::Value>>::deserialize(deserializer)?;
+    let values = Option::<HashMap<String, serde_json::Value>>::deserialize(deserializer)?;
     values
         .unwrap_or_default()
         .into_iter()
@@ -370,9 +370,9 @@ fn parse_skill(content: &str) -> Result<SkillProperties, ParseError> {
         return Err(ParseError::new("Missing closing frontmatter delimiter"));
     }
 
-    let mut skill: SkillProperties = serde_yaml::from_str(&yaml).map_err(|e| ParseError {
+    let mut skill: SkillProperties = crate::fsutil::parse_yaml(&yaml).map_err(|e| ParseError {
         message: e.to_string(),
-        line: e.location().map(|l| l.line()),
+        line: e.location().and_then(|l| usize::try_from(l.line()).ok()),
     })?;
     skill.name = skill.name.trim().to_string();
     skill.description = skill.description.trim().to_string();
