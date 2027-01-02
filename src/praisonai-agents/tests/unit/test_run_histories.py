@@ -462,3 +462,47 @@ def test_empty_adopt_fork_marks_seen_keys_so_concurrent_direct_chat_is_not_swept
             agent._append_to_chat_history({"role": "user", "content": "run2-msg"})
 
     assert _texts(agent) == ["before", "concurrent-direct-chat", "run2-msg"]
+
+
+def test_handler_only_team_task_tracks_agent_history_across_sync_and_async_runs():
+    """Handler-only team tasks calling agent.chat/achat must be scoped to the run
+    so run-1 messages do not leak into run-2 (while pre-existing direct chat stays)."""
+    import asyncio
+    from praisonaiagents import AgentTeam
+
+    # Sync start() path
+    worker = Agent(name="worker", instructions="x", output="silent")
+    _say(worker, "direct-keep")
+    run_no = {"n": 0}
+
+    def sync_handler(_ctx):
+        run_no["n"] += 1
+        worker._append_to_chat_history({"role": "user", "content": f"sync-handler-run-{run_no['n']}"})
+        return f"ok-{run_no['n']}"
+
+    t_sync = Task(name="h_sync", description="run handler", expected_output="out", handler=sync_handler)
+    team_sync = AgentTeam(agents=[worker], tasks=[t_sync], output="silent")
+    team_sync.start()
+    assert _texts(worker) == ["direct-keep", "sync-handler-run-1"]
+    team_sync.start()
+    assert _texts(worker) == ["direct-keep", "sync-handler-run-2"]
+
+    # Async astart() path
+    async_worker = Agent(name="async_worker", instructions="x", output="silent")
+    _say(async_worker, "async-direct-keep")
+    async_run_no = {"n": 0}
+
+    async def async_handler(_ctx):
+        async_run_no["n"] += 1
+        async_worker._append_to_chat_history(
+            {"role": "user", "content": f"async-handler-run-{async_run_no['n']}"}
+        )
+        return f"aok-{async_run_no['n']}"
+
+    t_async = Task(name="h_async", description="run async handler", expected_output="out", handler=async_handler)
+    team_async = AgentTeam(agents=[async_worker], tasks=[t_async], output="silent")
+    asyncio.run(team_async.astart())
+    assert _texts(async_worker) == ["async-direct-keep", "async-handler-run-1"]
+    asyncio.run(team_async.astart())
+    assert _texts(async_worker) == ["async-direct-keep", "async-handler-run-2"]
+
