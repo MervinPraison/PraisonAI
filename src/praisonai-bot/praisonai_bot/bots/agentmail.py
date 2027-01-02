@@ -402,56 +402,63 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
                 if isinstance(event, MessageReceivedEvent):
                     await self._handle_ws_event(event)
     
+    def _message_from(
+        self, get: Callable[..., Any], source: str = ""
+    ) -> Optional[BotMessage]:
+        """The BotMessage for one received mail, or None when it is not to be handled.
+
+        ``get(name, default=None)`` reads one field of the mail.
+        """
+        msg_id = get("message_id")
+        # Dedup — shared by websocket, webhook and poll mode
+        if not msg_id or msg_id in self._processed_ids:
+            return None
+        self._processed_ids.add(msg_id)
+
+        sender_email = extract_email_address(get("from_") or "")
+
+        # Skip auto-replies and blocked senders. A field that is present can still be null.
+        if is_auto_reply(get("headers") or {}):
+            logger.debug(f"Skipping auto-reply from {sender_email}")
+            return None
+        if is_blocked_sender(sender_email):
+            logger.debug(f"Skipping blocked sender: {sender_email}")
+            return None
+
+        metadata = {
+            "subject": get("subject", ""),
+            "message_id": msg_id,
+            "in_reply_to": get("in_reply_to", ""),
+        }
+        if source:
+            metadata["source"] = source
+
+        # SDK uses .text / .extracted_text, not .body
+        return BotMessage(
+            message_id=msg_id,
+            content=get("extracted_text") or get("text") or "",
+            message_type=MessageType.TEXT,
+            sender=BotUser(
+                user_id=sender_email,
+                username=sender_email,
+                display_name=sender_email.split("@")[0] if sender_email else "unknown",
+            ),
+            channel=BotChannel(
+                channel_id=self._inbox_id,
+                name=self._email_address or self._inbox_id,
+            ),
+            thread_id=get("thread_id"),
+            metadata=metadata,
+        )
+
     async def _handle_ws_event(self, event: Any) -> None:
         """Convert a WebSocket MessageReceivedEvent to BotMessage and handle."""
         try:
-            msg_id = getattr(event, 'message_id', None)
-            if not msg_id:
-                return
-            
-            # Dedup — shared with poll mode
-            if msg_id in self._processed_ids:
-                return
-            self._processed_ids.add(msg_id)
-            
-            sender_raw = getattr(event, 'from_', '') or ''
-            sender_email = extract_email_address(sender_raw)
-            
-            # Skip auto-replies and blocked senders
-            headers = getattr(event, 'headers', {}) or {}
-            if is_auto_reply(headers):
-                logger.debug(f"Skipping auto-reply from {sender_email}")
-                return
-            if is_blocked_sender(sender_email):
-                logger.debug(f"Skipping blocked sender: {sender_email}")
-                return
-            
-            body = getattr(event, 'extracted_text', '') or getattr(event, 'text', '') or ''
-            
-            message = BotMessage(
-                message_id=msg_id,
-                content=body,
-                message_type=MessageType.TEXT,
-                sender=BotUser(
-                    user_id=sender_email,
-                    username=sender_email,
-                    display_name=sender_email.split("@")[0] if sender_email else "unknown",
-                ),
-                channel=BotChannel(
-                    channel_id=self._inbox_id,
-                    name=self._email_address or self._inbox_id,
-                ),
-                thread_id=getattr(event, 'thread_id', None),
-                metadata={
-                    "subject": getattr(event, 'subject', ''),
-                    "message_id": msg_id,
-                    "in_reply_to": getattr(event, 'in_reply_to', ''),
-                    "source": "websocket",
-                },
+            message = self._message_from(
+                lambda name, default=None: getattr(event, name, default), "websocket"
             )
-            
-            await self._handle_message(message)
-            
+            if message is not None:
+                await self._handle_message(message)
         except Exception as e:
             logger.error(f"Error handling WS event: {e}")
     
@@ -546,52 +553,15 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
         """Process a webhook payload in the background."""
         try:
             data = body.get("data", body)
-            msg_id = data.get("message_id", "")
-            
-            if not msg_id:
-                return
-            
-            # Dedup
-            if msg_id in self._processed_ids:
-                return
-            self._processed_ids.add(msg_id)
-            
-            sender_raw = data.get("from") or data.get("from_") or ""
-            sender_email = extract_email_address(sender_raw)
-            
-            # A field that is present can still be null.
-            headers = data.get("headers") or {}
-            if is_auto_reply(headers):
-                return
-            if is_blocked_sender(sender_email):
-                return
-            
-            body_text = data.get("extracted_text") or data.get("text") or ""
-            
-            message = BotMessage(
-                message_id=msg_id,
-                content=body_text,
-                message_type=MessageType.TEXT,
-                sender=BotUser(
-                    user_id=sender_email,
-                    username=sender_email,
-                    display_name=sender_email.split("@")[0] if sender_email else "unknown",
-                ),
-                channel=BotChannel(
-                    channel_id=self._inbox_id,
-                    name=self._email_address or self._inbox_id,
-                ),
-                thread_id=data.get("thread_id"),
-                metadata={
-                    "subject": data.get("subject", ""),
-                    "message_id": msg_id,
-                    "in_reply_to": data.get("in_reply_to", ""),
-                    "source": "webhook",
-                },
-            )
-            
-            await self._handle_message(message)
-            
+
+            def get(name: str, default: Any = None) -> Any:
+                if name == "from_":  # the payload names the sender "from"
+                    return data.get("from") or data.get("from_")
+                return data.get(name, default)
+
+            message = self._message_from(get, "webhook")
+            if message is not None:
+                await self._handle_message(message)
         except Exception as e:
             logger.error(f"Error processing webhook payload: {e}")
     
@@ -617,54 +587,12 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
             msg_list = response.messages if hasattr(response, 'messages') else response
             
             for msg in msg_list:
-                # SDK v0.4.7: Message uses .message_id, not .id
-                msg_id = msg.message_id
-                
-                # Skip already processed
-                if msg_id in self._processed_ids:
-                    continue
-                
-                self._processed_ids.add(msg_id)
-                
-                # SDK v0.4.7: Message uses .from_ (not .from_address)
-                sender_raw = getattr(msg, 'from_', '') or ''
-                sender_email = extract_email_address(sender_raw)
-                
-                # Skip auto-replies and blocked senders
-                headers = getattr(msg, 'headers', {}) or {}
-                if is_auto_reply(headers):
-                    logger.debug(f"Skipping auto-reply from {sender_email}")
-                    continue
-                
-                if is_blocked_sender(sender_email):
-                    logger.debug(f"Skipping blocked sender: {sender_email}")
-                    continue
-                
-                # Build BotMessage — SDK uses .text / .extracted_text, not .body
-                body = getattr(msg, 'extracted_text', '') or getattr(msg, 'text', '') or ''
-                
-                message = BotMessage(
-                    message_id=msg_id,
-                    content=body,
-                    message_type=MessageType.TEXT,
-                    sender=BotUser(
-                        user_id=sender_email,
-                        username=sender_email,
-                        display_name=sender_email.split("@")[0] if sender_email else "unknown",
-                    ),
-                    channel=BotChannel(
-                        channel_id=self._inbox_id,
-                        name=self._email_address or self._inbox_id,
-                    ),
-                    thread_id=getattr(msg, 'thread_id', None),
-                    metadata={
-                        "subject": getattr(msg, 'subject', ''),
-                        "message_id": msg_id,
-                        "in_reply_to": getattr(msg, 'in_reply_to', ''),
-                    },
+                # SDK v0.4.7: Message uses .message_id (not .id) and .from_ (not .from_address)
+                message = self._message_from(
+                    lambda name, default=None: getattr(msg, name, default)
                 )
-                
-                await self._handle_message(message)
+                if message is not None:
+                    await self._handle_message(message)
                 
         except Exception as e:
             logger.error(f"AgentMail API error: {e}")
