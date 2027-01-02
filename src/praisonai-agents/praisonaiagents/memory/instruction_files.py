@@ -178,18 +178,12 @@ def _is_blocked_ip(addr: str) -> bool:
     """Whether a resolved address string is in a non-global (blocked) range."""
     import ipaddress
 
+    from ..tools.url_safety import is_blocked_ip
+
     try:
-        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+        return is_blocked_ip(ipaddress.ip_address(addr.split("%", 1)[0]))
     except ValueError:
         return True
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-    )
 
 
 def _resolve_public_addrs(host: str) -> Optional[List[str]]:

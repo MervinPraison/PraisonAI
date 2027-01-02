@@ -60,7 +60,11 @@ def test_sources_and_hook(ctx, repo, caplog):
     assert "read_file" in ctx.file_tool_matcher()
 
 
-@pytest.mark.parametrize("address, allowed", [("8.8.8.8", True), ("10.0.0.1", False), ("127.0.0.1", False), ("::1", False)])
+@pytest.mark.parametrize("address, allowed", [
+    ("8.8.8.8", True), ("10.0.0.1", False),
+    ("127.0.0.1", False), ("::1", False),
+    # As in ``tools.url_safety``: shared address space, and public IPv4 written as IPv6.
+    ("100.64.0.1", False), ("::ffff:8.8.8.8", True), ("64:ff9b::808:808", True)])
 def test_remote_address_check(ctx, address, allowed, monkeypatch):
     monkeypatch.delenv("PRAISONAI_INSTRUCTIONS_ALLOW_LOCAL_URLS", raising=False)
     monkeypatch.setattr("socket.getaddrinfo", lambda host, port, *a, **k: [(2, 1, 6, "", (address, 80))])
