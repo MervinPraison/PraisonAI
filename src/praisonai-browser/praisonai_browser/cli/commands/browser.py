@@ -297,17 +297,15 @@ def _require_bridge(port: int = 8765) -> None:
         console.print(f"  Verify: curl {url}")
         raise typer.Exit(2)
 
-    # Prefer the explicit extension count; fall back to total connections for
-    # older servers that don't report extension_connections. Guard against
-    # malformed (non-object / non-integer) responses.
+    # Guard against malformed (non-object / non-integer) responses.
     if not isinstance(data, dict):
         console.print("[red]Bridge returned an unexpected health response[/red]")
         console.print(f"  Verify: curl {url}")
         raise typer.Exit(2)
 
-    ext = data.get("extension_connections")
-    if ext is None:
-        ext = data.get("connections", 0)
+    from praisonai_browser.launcher import INCOMPATIBLE_EXTENSION, count_extensions, extension_state
+
+    ext = count_extensions(data)
     if not isinstance(ext, int) or isinstance(ext, bool):
         console.print("[red]Bridge returned an invalid connection count[/red]")
         console.print(f"  Verify: curl {url}")
@@ -320,7 +318,6 @@ def _require_bridge(port: int = 8765) -> None:
         console.print("  Tip: use --engine cdp for extension-free automation")
         raise typer.Exit(2)
 
-    from praisonai_browser.launcher import INCOMPATIBLE_EXTENSION, extension_state
     state = extension_state(data)
     if state == "incompatible":
         console.print(f"[red]{INCOMPATIBLE_EXTENSION}[/red]")
@@ -1540,18 +1537,9 @@ def chrome_start(
     # Check if Chrome is already listening on this port
     import asyncio
     
-    async def check_port():
-        try:
-            import aiohttp
-            async with aiohttp.ClientSession() as session:
-                async with session.get(f"http://localhost:{port}/json/version", timeout=aiohttp.ClientTimeout(total=2)) as resp:
-                    if resp.status == 200:
-                        return True
-        except Exception:
-            pass
-        return False
+    from praisonai_browser._health import is_up
     
-    if asyncio.run(check_port()):
+    if asyncio.run(is_up(f"http://localhost:{port}/json/version", 2)):
         console.print(f"[green]Chrome is already running with debug port {port}[/green]")
         return
     
@@ -1575,7 +1563,7 @@ def chrome_start(
         max_attempts = 5
         for attempt in range(max_attempts):
             time.sleep(1)
-            if asyncio.run(check_port()):
+            if asyncio.run(is_up(f"http://localhost:{port}/json/version", 2)):
                 console.print(f"[green]✓ Chrome started successfully[/green]")
                 console.print(f"  Debug URL: http://localhost:{port}")
                 console.print(f"  PID: {process.pid}")
@@ -1751,16 +1739,9 @@ def extension_load(
         console.print("[green]✓ Manifest is valid[/green]")
     
     # Check Chrome status
-    async def check_chrome():
-        try:
-            import aiohttp
-            async with aiohttp.ClientSession() as session:
-                async with session.get(f"http://localhost:{port}/json/version", timeout=aiohttp.ClientTimeout(total=3)) as resp:
-                    return resp.status == 200
-        except Exception:
-            return False
+    from praisonai_browser._health import is_up
     
-    chrome_running = asyncio.run(check_chrome())
+    chrome_running = asyncio.run(is_up(f"http://localhost:{port}/json/version", 3))
     
     if not chrome_running:
         console.print(f"[yellow]Chrome not running on port {port}[/yellow]")
@@ -2446,6 +2427,7 @@ def launch_browser(
     import logging
     from pathlib import Path
     from datetime import datetime
+    from praisonai_browser._health import is_up
     from praisonai_browser.launcher import _find_chrome, _first_extension, _source_folder
     
     # Setup logging for debug mode
@@ -2568,16 +2550,8 @@ def launch_browser(
     server_process = None
     if not no_server:
         # Check if server is already running
-        async def check_server():
-            try:
-                import aiohttp
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(f"http://localhost:{server_port}/health", timeout=aiohttp.ClientTimeout(total=2)) as resp:
-                        return resp.status == 200
-            except Exception:
-                return False
-        
-        server_running = asyncio.run(check_server())
+        health_url = f"http://localhost:{server_port}/health"
+        server_running = asyncio.run(is_up(health_url, 2))
         
         if not server_running:
             console.print(f"[cyan]Starting bridge server on port {server_port}...[/cyan]")
@@ -2592,7 +2566,7 @@ def launch_browser(
             time.sleep(2)  # Give server time to start
             
             # Verify server started
-            if asyncio.run(check_server()):
+            if asyncio.run(is_up(health_url, 2)):
                 console.print(f"[green]✓ Bridge server started[/green]")
             else:
                 console.print("[yellow]⚠️ Bridge server may not have started properly[/yellow]")
@@ -2650,16 +2624,6 @@ def launch_browser(
     
     # Wait for Chrome to start
     time.sleep(3)
-    
-    # Verify Chrome is running with CDP
-    async def check_chrome():
-        try:
-            import aiohttp
-            async with aiohttp.ClientSession() as session:
-                async with session.get(f"http://localhost:{port}/json/version", timeout=aiohttp.ClientTimeout(total=3)) as resp:
-                    return resp.status == 200
-        except Exception:
-            return False
     
     # Verify extension is loaded by checking chrome://extensions page
     async def verify_extension_loaded():
@@ -2720,7 +2684,8 @@ def launch_browser(
             return False, str(e)
         return False, "No extension targets found"
     
-    chrome_ok = asyncio.run(check_chrome())
+    # Verify Chrome is running with CDP
+    chrome_ok = asyncio.run(is_up(f"http://localhost:{port}/json/version", 3))
     if chrome_ok:
         console.print(f"[green]✓ Chrome started with debug port {port}[/green]")
         
