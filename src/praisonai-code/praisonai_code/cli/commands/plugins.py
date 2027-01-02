@@ -495,7 +495,7 @@ def plugins_add(
 
     if not new_names:
         typer.echo(
-            f"[yellow]No new plugins were registered by '{package}'.[/yellow]\n"
+            typer.style(f"No new plugins were registered by '{package}'.", fg="yellow") + "\n"
             "The package installed but exposed no 'praisonai.plugins' entry points, "
             "or an entry point failed to load. Run 'praisonai plugins list' to inspect.",
             err=True,
@@ -570,7 +570,7 @@ def plugins_create(
         # Write file
         plugin_path.write_text(template)
         
-        typer.echo(f"[green]✓[/green] Created plugin: {plugin_path}")
+        typer.echo(f"{typer.style('✓', fg='green')} Created plugin: {plugin_path}")
         typer.echo(f"\nNext steps:")
         typer.echo(f"  1. Edit {plugin_path} to add your tools")
         typer.echo(f"  2. Run 'praisonai plugins discover' to verify")
@@ -702,7 +702,7 @@ def plugins_install(
         
         shutil.copy2(source_path, dest_path)
         
-        typer.echo(f"[green]✓[/green] Installed '{plugin_name}' to {dest_path}")
+        typer.echo(f"{typer.style('✓', fg='green')} Installed '{plugin_name}' to {dest_path}")
         typer.echo("\nRun 'praisonai plugins reload' to load it now, or it "
                    "loads on next run.")
         
@@ -837,7 +837,7 @@ def plugins_remove(
                 raise typer.Exit(0)
         
         plugin_path.unlink()
-        typer.echo(f"[green]✓[/green] Removed: {plugin_path}")
+        typer.echo(f"{typer.style('✓', fg='green')} Removed: {plugin_path}")
         
     except ImportError:
         # Fallback without praisonaiagents
@@ -849,7 +849,7 @@ def plugins_remove(
         if plugin_path.exists():
             if force or typer.confirm(f"Remove plugin {plugin_path}?"):
                 plugin_path.unlink()
-                typer.echo(f"[green]✓[/green] Removed: {plugin_path}")
+                typer.echo(f"{typer.style('✓', fg='green')} Removed: {plugin_path}")
         else:
             typer.echo(f"Plugin not found: {name}", err=True)
             raise typer.Exit(1)

@@ -280,9 +280,9 @@ def sandbox_recreate(
             try:
                 _remove_container(container.get("name"))
                 removed += 1
-                typer.echo(f"[green]✓[/green] Removed: {container.get('name')}")
+                typer.echo(f"{typer.style('✓', fg='green')} Removed: {container.get('name')}")
             except Exception as e:
-                typer.echo(f"[red]✗[/red] Failed to remove {container.get('name')}: {e}")
+                typer.echo(f"{typer.style('✗', fg='red')} Failed to remove {container.get('name')}: {e}")
         
         typer.echo(f"\nRemoved {removed}/{len(containers)} containers")
         typer.echo("Containers will be recreated on next use")
