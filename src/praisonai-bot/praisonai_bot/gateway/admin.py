@@ -472,6 +472,7 @@ def _apply_channel_edit(config_path, cfg, name, settings, remove) -> dict:
     from copy import deepcopy
 
     from praisonai_bot.bots._channel_access import channel_platform
+    from praisonai_bot.bots._config_compose import check_config_to_run
     from praisonai_bot.bots._config_schema import validate_gateway_config
 
     before = deepcopy(cfg)
@@ -496,6 +497,8 @@ def _apply_channel_edit(config_path, cfg, name, settings, remove) -> dict:
         for b in channels.values()
     ):
         raise ValueError("at least one enabled channel must remain configured")
+    # Validation runs the command of a secret, so refuse an unlisted one first.
+    check_config_to_run(cfg, config_path)
     # Validate an env-resolved copy (as the runtime does; unset ``${VAR}``
     # refs are left as-is) while the saved file keeps the references.
     validate_gateway_config(cfg)

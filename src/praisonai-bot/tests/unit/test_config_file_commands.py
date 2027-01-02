@@ -8,7 +8,8 @@ import yaml
 from praisonai_bot.bots._config_compose import load_config_to_run
 from praisonai_bot.bots._config_schema import load_and_validate_gateway_yaml
 from praisonai_bot.bots.botos import BotOS
-from praisonai_bot.gateway.preflight import load_channels_mapping
+from praisonai_bot.gateway.admin import edit_gateway_channel
+from praisonai_bot.gateway.preflight import load_channels_mapping, resolve_gateway_auth_token, resolve_verify_turn, run_shell_readiness_check
 from praisonai_bot.gateway.server import WebSocketGateway
 
 BASE = {"agents": {"helper": {"instructions": "i"}}, "channels": {"local": {}}}
@@ -152,3 +153,22 @@ def test_schedule_add_says_when_an_entry_is_missing(folder, noted, home, tmp_pat
     with open(path) as saved:
         assert yaml.safe_load(saved)["schedules"]["daily"]["pre_run"] == "/opt/check"
     assert ("gateway.trusted_commands" in result.output) is noted
+
+
+@pytest.mark.parametrize("read, data", [
+    (lambda p: resolve_verify_turn(p), {"gateway": {"preflight": {"verify_turn": _secret("/opt/check")}}}),
+    (lambda p: run_shell_readiness_check(p),
+     {"channels": {"local": {"allow_shell": True, "platform": _secret("/opt/check")}}}),
+    (lambda p: resolve_gateway_auth_token(p), {"gateway": {"auth_token": _secret("/opt/check")}}),
+    (lambda p: edit_gateway_channel(p, "local", {"token": _secret("/opt/check")}), {}),
+])
+def test_an_unlisted_command_is_not_run_by_a_reader_or_an_edit(read, data, home, tmp_path, monkeypatch):
+    ran = []
+    monkeypatch.setattr("praisonaiagents.secrets.resolve_secret", lambda *a, **k: ran.append(a))
+    path = _write(tmp_path / "project" / "bot.yaml", {**BASE, **data})
+    before = (tmp_path / "project" / "bot.yaml").read_text()
+    try:
+        read(path)
+    except ValueError as stopped:
+        assert "gateway.trusted_commands" in str(stopped)
+    assert not ran and (tmp_path / "project" / "bot.yaml").read_text() == before

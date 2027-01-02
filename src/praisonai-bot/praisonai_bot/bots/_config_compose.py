@@ -157,17 +157,26 @@ def load_config_to_run(path: str) -> Any:
     Raises:
         ValueError: The file asks for something that the user did not list.
     """
+    raw = load_composed_yaml(path)
+    check_config_to_run(raw, path)
+    return raw
+
+
+def check_config_to_run(raw: Any, path: str) -> None:
+    """The checks of :func:`load_config_to_run`, on a mapping that is to be saved to *path* or was read from it.
+
+    Raises:
+        ValueError: The mapping asks for something that the user did not list.
+    """
     from praisonaiagents.config.trust import check_file_commands, is_user_source
 
-    raw = load_composed_yaml(path)
     if not isinstance(raw, dict) or is_user_source(os.path.realpath(path)):
-        return raw
+        return
     try:
         _check_model_addresses(raw)
         check_file_commands(_commands(raw))
     except ValueError as exc:
         raise ValueError(f"{path}: {exc}") from None
-    return raw
 
 
 def _load(
