@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use super::jsonrpc::{
@@ -23,6 +23,10 @@ use crate::tools::Tool;
 
 /// Time for running calls to finish once the client has gone.
 const DRAIN: Duration = Duration::from_secs(2);
+/// Maximum number of messages accepted in a single JSON-RPC batch.
+const MAX_BATCH_SIZE: usize = 256;
+/// Maximum number of tool calls executed concurrently per client connection.
+const MAX_CONCURRENT_CALLS: usize = 32;
 
 /// MCP server for exposing tools.
 ///
@@ -106,10 +110,17 @@ impl MCPServer {
             );
         }
         let definition = tool.definition();
-        self.tools.push(
-            MCPTool::new(&definition.name, definition.description)
-                .input_schema(definition.parameters),
-        );
+        let entry = MCPTool::new(&definition.name, definition.description)
+            .input_schema(definition.parameters);
+        if let Some(existing) = self.tools.iter_mut().find(|t| t.name == definition.name) {
+            tracing::warn!(
+                tool = %definition.name,
+                "replacing already registered MCP tool"
+            );
+            *existing = entry;
+        } else {
+            self.tools.push(entry);
+        }
         self.handlers.insert(definition.name, Arc::new(tool));
     }
 
@@ -265,6 +276,7 @@ impl Service {
             service: self,
             calls: JoinSet::new(),
             running: HashMap::new(),
+            call_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
             version: None,
         };
         while let Some(line) = jsonrpc::read_line(&mut reader).await? {
@@ -356,6 +368,8 @@ struct Client {
     calls: JoinSet<()>,
     /// Running tools by request id, for cancellation
     running: HashMap<String, AbortHandle>,
+    /// Bounds concurrent tool executions for this connection
+    call_permits: Arc<Semaphore>,
     /// The revision agreed on in `initialize`
     version: Option<&'static str>,
 }
@@ -372,6 +386,15 @@ impl Client {
 
     /// Answer the messages of a batch together, once the last tool is done.
     async fn handle_batch(&mut self, messages: Vec<Value>, answers: &mpsc::Sender<Value>) {
+        if messages.len() > MAX_BATCH_SIZE {
+            let answer = jsonrpc::failure(
+                Value::Null,
+                INVALID_REQUEST,
+                format!("batch exceeds maximum size of {MAX_BATCH_SIZE}"),
+            );
+            let _ = answers.send(answer).await;
+            return;
+        }
         // One place for each message, so that sending never has to wait.
         let (parts, mut outcome) = mpsc::channel(messages.len());
         for message in messages {
@@ -434,7 +457,7 @@ impl Client {
                                 let result = self.service.tools.clone();
                                 jsonrpc::success(id, self.service.complete_list(result))
                             }
-                            "tools/call" => return self.spawn_call(id, params, true, answers),
+                            "tools/call" => return self.spawn_call(id, params, true, answers).await,
                             _ => not_found(id, &method),
                         }
                     }
@@ -444,7 +467,7 @@ impl Client {
                     jsonrpc::failure(id, INVALID_REQUEST, "initialize first")
                 }
                 "tools/list" => jsonrpc::success(id, self.service.tools.clone()),
-                "tools/call" => return self.spawn_call(id, params, false, answers),
+                "tools/call" => return self.spawn_call(id, params, false, answers).await,
                 _ => not_found(id, &method),
             },
         };
@@ -454,17 +477,31 @@ impl Client {
 
     /// Run a tool in its own task, so that a slow one does not block `ping`,
     /// cancellation or other calls.
-    fn spawn_call(
+    async fn spawn_call(
         &mut self,
         id: Value,
         params: Value,
         stateless: bool,
         answers: &mpsc::Sender<Value>,
     ) {
-        let (service, answers) = (self.service.clone(), answers.clone());
+        self.forget_finished();
         let key = id.to_string();
+        if self.running.contains_key(&key) {
+            let answer = jsonrpc::failure(id, INVALID_REQUEST, "duplicate in-flight request id");
+            let _ = answers.send(answer).await;
+            return;
+        }
+        let (service, answers, permits) = (
+            self.service.clone(),
+            answers.clone(),
+            self.call_permits.clone(),
+        );
         let call = self.calls.spawn(async move {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
             let mut answer = service.call(id, params).await;
+            drop(_permit);
             if let (true, Some(result)) = (stateless, answer.get_mut("result")) {
                 service.complete(result);
             }
