@@ -146,6 +146,8 @@ class _AgentServerRegistry:
         registering routes on an app whose server never came up.
         """
         from ..permissions.user_rules import let_user_rules_approve
+        from .launch_security import launch_auth_token
+        from .origin_guard import guard_loopback_requests
 
         let_user_rules_approve(False)  # others call these agents
         with self._lock:
@@ -160,6 +162,12 @@ class _AgentServerRegistry:
             with self._lock:
                 self._started[port] = False
             raise ValueError(f"No app registered for port {port}")
+        guarded = guard_loopback_requests(
+            app, host, hint="To use another host name, set PRAISONAI_LAUNCH_AUTH_TOKEN")
+
+        async def served(scope, receive, send):
+            # With a token the caller proves itself. A later launch() may set one.
+            await (app if launch_auth_token() else guarded)(scope, receive, send)
 
         ready_event = self._ready_events[port]
 
@@ -167,7 +175,7 @@ class _AgentServerRegistry:
             try:
                 import uvicorn
                 # Remove hardcoded log_level to avoid conflict with kwargs
-                config = uvicorn.Config(app, host=host, port=port, **kwargs)
+                config = uvicorn.Config(served, host=host, port=port, **kwargs)
                 server = uvicorn.Server(config)
 
                 # Signal readiness only once uvicorn reports the socket is bound

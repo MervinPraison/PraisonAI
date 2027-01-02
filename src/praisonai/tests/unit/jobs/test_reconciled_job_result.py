@@ -59,7 +59,8 @@ def test_result_endpoint_for_reconciled_job(tmp_path):
 
     store = SqliteJobStore(db)
     executor = JobExecutor(store=store, max_concurrent=1)
-    with TestClient(create_app(store=store, executor=executor)) as client:
+    app = create_app(store=store, executor=executor)
+    with TestClient(app, base_url="http://127.0.0.1:8005") as client:
         response = client.get(f"/api/v1/runs/{job.id}/result")
 
     assert response.status_code == 200

@@ -279,6 +279,12 @@ class AgentServer:
         if self._app is None:
             logger.error("Failed to create app - missing dependencies")
             return
+        if not self.config.auth_token:  # with a token the caller proves itself
+            from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+            self._app = guard_loopback_requests(
+                self._app, self.host, self.config.cors_origins,
+                hint="Set ServerConfig(auth_token=...), or name the page in cors_origins")
         
         self._running = True
         

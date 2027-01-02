@@ -586,6 +586,14 @@ class LocalRegistry:
         return True
 
 
+def _refusal(e) -> str:
+    """The server's own reason for a 403, or the usual text."""
+    try:
+        return str(json.loads(e.read())["error"])
+    except (ValueError, KeyError, TypeError):
+        return "Access denied. Token may lack required permissions."
+
+
 class HttpRegistry:
     """
     HTTP-based recipe registry client.
@@ -652,7 +660,7 @@ class HttpRegistry:
             if e.code == 401:
                 raise RegistryAuthError("Authentication failed. Check your token.")
             elif e.code == 403:
-                raise RegistryAuthError("Access denied. Token may lack required permissions.")
+                raise RegistryAuthError(_refusal(e))
             elif e.code == 404:
                 raise RecipeNotFoundError(f"Not found: {path}")
             elif e.code == 409:
@@ -692,6 +700,8 @@ class HttpRegistry:
                 return {"downloaded": False, "cached": True}
             elif e.code == 404:
                 raise RecipeNotFoundError(f"Not found: {path}")
+            elif e.code == 403:
+                raise RegistryAuthError(_refusal(e))
             else:
                 raise RegistryError(f"Download error ({e.code})")
         except urllib.error.URLError as e:

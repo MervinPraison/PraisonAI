@@ -17,9 +17,18 @@ from praisonaiagents.agent.origin_guard import guard_loopback_requests, is_loopb
     ({"host": "127.0.0.1:8000", "origin": "https://foreign.example"}, False),  # cross-site
     ({"host": "127.0.0.1:8000", "origin": "null"}, False),
     ({}, False),
+    ({"host": "127.0.0.1", "origin": ""}, False),
+    ({"host": "[x"}, False),                                          # not an address
+    ({"host": "127.0.0.1", "origin": "http://[x"}, False),
 ])
 def test_loopback_request_classification(headers, ok):
     assert is_loopback_request(headers) is ok
+
+
+def test_one_listed_origin_may_be_a_plain_string():
+    headers = {"host": "localhost", "origin": "https://ui.example"}
+    assert is_loopback_request(headers, cors_origins="https://ui.example")
+    assert not is_loopback_request({**headers, "origin": "https://ui"}, cors_origins="https://ui.example")
 
 
 async def _ok(scope, receive, send):

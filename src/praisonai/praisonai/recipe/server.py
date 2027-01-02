@@ -581,7 +581,36 @@ def create_wsgi_app(
         
         return [resp_body]
     
-    return app
+    if server.token or read_only:
+        return app
+    return _local_requests_only(app, None, None)  # its address is not known here
+
+
+def _local_requests_only(app: Callable, host: Optional[str], token: Optional[str]) -> Callable:
+    """WSGI form of ``guard_loopback_requests``; a request with ``token`` passes too."""
+    from praisonaiagents.agent.launch_security import token_matches
+    from praisonaiagents.agent.origin_guard import is_loopback_host, is_loopback_request
+
+    if host is not None and not is_loopback_host(host):
+        return app
+
+    def guarded(environ, start_response):
+        headers = {k[5:].lower(): v for k, v in environ.items() if k in ("HTTP_HOST", "HTTP_ORIGIN")}
+        auth = environ.get("HTTP_AUTHORIZATION", "")
+        if is_loopback_request(headers, host is not None) or (
+            auth.startswith("Bearer ") and token_matches(auth[7:], token)
+        ):
+            return app(environ, start_response)
+        start_response("403 Forbidden", [("Content-Type", "application/json")])
+        return [json.dumps({
+            "ok": False,
+            "error": "This registry answers requests of this machine only. "
+                     "From elsewhere, start it with `praisonai serve registry --token` "
+                     "or PRAISONAI_REGISTRY_TOKEN and send that token.",
+            "code": "cross_site",
+        }).encode("utf-8")]
+
+    return guarded
 
 
 def run_server(
@@ -622,6 +651,7 @@ def run_server(
         read_only=read_only,
     )
     
+    app = _local_requests_only(app, host, token or os.environ.get("PRAISONAI_REGISTRY_TOKEN"))
     server = make_server(host, port, app, handler_class=QuietHandler)
     
     print(f"Recipe Registry Server running on http://{host}:{port}")
