@@ -127,8 +127,12 @@ impl ContextAgent {
         }
     }
 
-    /// Create a new context agent, failing with [`Error::Unsupported`] if
-    /// `config.strategy` is not [`ContextStrategy::Recent`].
+    /// Create a new context agent with strict strategy validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] if `config.strategy` is not
+    /// [`ContextStrategy::Recent`].
     pub fn try_new(config: ContextAgentConfig) -> Result<Self> {
         if let Some(problem) = unsupported_context_strategy(config.strategy) {
             return Err(Error::unsupported(problem));
@@ -178,8 +182,12 @@ impl ContextAgent {
         kept
     }
 
-    /// Like [`get_context`](Self::get_context), or fail with
-    /// [`Error::Unsupported`] if `config.strategy` is not
+    /// Like [`get_context`](Self::get_context), validating that
+    /// `config.strategy` is supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] if `config.strategy` is not
     /// [`ContextStrategy::Recent`].
     pub fn try_get_context(&self) -> Result<Vec<&ContextEntry>> {
         if let Some(problem) = unsupported_context_strategy(self.config.strategy) {

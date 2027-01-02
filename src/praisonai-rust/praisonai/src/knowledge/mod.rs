@@ -534,8 +534,10 @@ pub(crate) fn rerank_items(
     }
 
     let terms = content_tokens(query);
-    let phrase = query.trim().to_lowercase();
-    let has_phrase = phrase.chars().count() >= 3;
+    let query_lower = query.to_lowercase();
+    let query_ordered: Vec<&str> = words(&query_lower).collect();
+    let has_phrase = query_ordered.len() >= 2
+        || (!query_ordered.is_empty() && query.trim().chars().count() >= 3);
 
     let lexical_scores: Vec<f32> = items
         .iter()
@@ -544,18 +546,20 @@ pub(crate) fn rerank_items(
                 return 0.0;
             }
             let lower = item.text.to_lowercase();
-            let item_tokens: HashSet<&str> = words(&lower).collect();
+            let item_ordered: Vec<&str> = words(&lower).collect();
+            let item_tokens: HashSet<&str> = item_ordered.iter().copied().collect();
             let matched = terms
                 .iter()
                 .filter(|term| item_tokens.contains(term.as_str()))
                 .count();
             let overlap = matched as f32 / terms.len() as f32;
-            let phrase_bonus = if has_phrase && lower.contains(&phrase) {
-                0.15
-            } else {
-                0.0
-            };
-            (overlap + phrase_bonus).min(1.0)
+            let phrase_bonus =
+                if has_phrase && contains_token_sequence(&item_ordered, &query_ordered) {
+                    0.15
+                } else {
+                    0.0
+                };
+            (0.85 * overlap + phrase_bonus).min(1.0)
         })
         .collect();
 
@@ -570,6 +574,10 @@ pub(crate) fn rerank_items(
     items.sort_by(|a, b| best_first(a.score, b.score));
     items.truncate(limit);
     items
+}
+
+fn contains_token_sequence(haystack: &[&str], needle: &[&str]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
 }
 
 // =============================================================================
@@ -1903,6 +1911,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(with_nan.items[0].id, "ok");
+    }
+
+    #[tokio::test]
+    async fn simple_reranker_exact_phrase_outranks_scrambled_terms() {
+        let reranker = SimpleReranker::new();
+        let items = vec![
+            SearchResultItem::new("scrambled", "checker borrow rust guide", 0.70),
+            SearchResultItem::new("exact", "rust borrow checker guide", 0.70),
+        ];
+
+        let result = reranker.rerank("rust borrow checker", items, 2).await.unwrap();
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].id, "exact");
+        assert_eq!(result.items[1].id, "scrambled");
+        assert!(result.items[0].score > result.items[1].score);
+    }
+
+    #[tokio::test]
+    async fn simple_reranker_ignores_substring_non_token_matches() {
+        let reranker = SimpleReranker::new();
+        let items = vec![
+            SearchResultItem::new("substring", "crust baking", 0.80),
+            SearchResultItem::new("unrelated", "gardening tips", 0.90),
+        ];
+
+        let result = reranker.rerank("rust", items, 2).await.unwrap();
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].id, "unrelated");
+        assert_eq!(result.items[1].id, "substring");
+        assert!((result.items[0].score - 0.90).abs() < f32::EPSILON);
+        assert!((result.items[1].score - 0.80).abs() < f32::EPSILON);
     }
 
     #[tokio::test]
