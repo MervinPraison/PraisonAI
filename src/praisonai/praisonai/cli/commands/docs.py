@@ -27,7 +27,6 @@ def _get_default_docs_path() -> Path:
     """Get default docs path."""
     candidates = [
         Path.home() / "PraisonAIDocs" / "docs",
-        Path("/Users/praison/PraisonAIDocs/docs"),
         Path.cwd() / "docs",
         Path(__file__).parent.parent.parent.parent.parent / "docs",
     ]
@@ -931,7 +930,6 @@ def cli_run_all(
         # Default to CLI docs directory
         candidates = [
             Path.home() / "PraisonAIDocs" / "docs" / "cli",
-            Path("/Users/praison/PraisonAIDocs/docs/cli"),
             Path.cwd() / "docs" / "cli",
         ]
         docs = None
@@ -1193,7 +1191,6 @@ def cli_list(
     else:
         candidates = [
             Path.home() / "PraisonAIDocs" / "docs" / "cli",
-            Path("/Users/praison/PraisonAIDocs/docs/cli"),
         ]
         docs = None
         for candidate in candidates:
@@ -1249,7 +1246,6 @@ def cli_stats(
     else:
         candidates = [
             Path.home() / "PraisonAIDocs" / "docs" / "cli",
-            Path("/Users/praison/PraisonAIDocs/docs/cli"),
         ]
         docs = None
         for candidate in candidates:
