@@ -781,6 +781,85 @@ def _delta_reasoning(chunk):
     return getattr(delta, "reasoning_content", None) or None
 
 
+class _StreamReader:
+    """Collects the chunks of one streamed reply and turns each into stream events.
+
+    It knows nothing about the display or async: the caller sends the events.
+    ``reasoning_first`` is the event order of one chunk without a display;
+    with one it is text, tool calls, reasoning, and ``text`` and ``reasoning``
+    are collected for it. ``request_started`` switches the TTFT debug line on.
+    """
+
+    def __init__(self, emit: bool, *, reasoning_first: bool, request_started: Optional[float] = None):
+        self.chunks: List[Any] = []
+        self.text = self.reasoning = ""
+        self.new_text = self.new_reasoning = None  # of the last chunk
+        self.last_content_time: Optional[float] = None
+        self._emit = emit
+        self._reasoning_first = reasoning_first
+        self._request_started = request_started
+        if emit:
+            from ..streaming.events import StreamEvent, StreamEventType
+            self._event, self._type = StreamEvent, StreamEventType
+
+    def add(self, chunk) -> List["StreamEvent"]:
+        """Store one chunk and return its events, an empty list when ``emit`` is off."""
+        self.chunks.append(chunk)
+        choices = getattr(chunk, "choices", None)
+        delta = getattr(choices[0], "delta", None) if choices else None
+        content = self.new_text = getattr(delta, "content", None) or None
+        reasoning = self.new_reasoning = _delta_reasoning(chunk)
+        first = self.last_content_time is None
+        if content:
+            self.last_content_time = time.perf_counter()
+            if first and self._request_started is not None:
+                ttft_ms = (self.last_content_time - self._request_started) * 1000
+                logger.debug(f"TTFT (Time To First Token): {ttft_ms:.0f}ms")
+        if not self._reasoning_first:
+            self.text += content or ""
+            self.reasoning += reasoning or ""
+        if not self._emit:
+            return []
+
+        events, thought = [], []
+        if content:
+            events.append(self._event(
+                type=self._type.FIRST_TOKEN if first else self._type.DELTA_TEXT,
+                timestamp=self.last_content_time, content=content))
+        for tc in getattr(delta, "tool_calls", None) or []:
+            events.append(self._event(
+                type=self._type.DELTA_TOOL_CALL,
+                timestamp=time.perf_counter(),
+                tool_call={
+                    "index": tc.index,
+                    "id": getattr(tc, 'id', None),
+                    "name": getattr(tc.function, 'name', None) if tc.function else None,
+                    "arguments": getattr(tc.function, 'arguments', None) if tc.function else None
+                }))
+        if reasoning:
+            thought.append(self._event(
+                type=self._type.DELTA_TEXT, timestamp=time.perf_counter(),
+                content=reasoning, is_reasoning=True))
+        return thought + events if self._reasoning_first else events + thought
+
+    def finish(self) -> List["StreamEvent"]:
+        """LAST_TOKEN, if there was text, and STREAM_END with the chunk count."""
+        if not self._emit:
+            return []
+        last = [self._event(type=self._type.LAST_TOKEN, timestamp=self.last_content_time)
+                ] if self.last_content_time else []
+        return last + [self._event(type=self._type.STREAM_END, timestamp=time.perf_counter(),
+                                   metadata={"chunk_count": len(self.chunks)})]
+
+
+def _show_chunk(live, display_fn, reader: _StreamReader, reasoning_steps: bool, start_time: float) -> None:
+    """Update the live display with what the reader's last chunk added."""
+    if reader.new_text:
+        _live_update(live, display_fn, reader.text, start_time)
+    if reasoning_steps and reader.new_reasoning:
+        _live_update(live, display_fn, f"{reader.text}\n[Reasoning: {reader.reasoning}]", start_time)
+
+
 def _tool_call_message(message, tool_calls):
     assistant = {"role": "assistant", "content": message.content, "tool_calls": tool_calls}
     # Some thinking-mode providers require the previous reasoning when
