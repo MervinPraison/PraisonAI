@@ -23,6 +23,11 @@ __all__ = [
     'recipe',
     'embed',
     'embedding',
+    'aembed',
+    'aembedding',
+    'EmbeddingResult',
+    'build_host_app',
+    'configure_host',
     'DB',  # Deprecated alias for PraisonAIDB — prefer `from praisonaiagents import db`
     'ManagedAgent',
     'ManagedConfig',
