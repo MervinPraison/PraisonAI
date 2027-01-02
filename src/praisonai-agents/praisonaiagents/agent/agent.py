@@ -4456,6 +4456,7 @@ Your Role: {self.role}
             level == "full_auto"
             and hasattr(self, "_approval_config")
             and (self._approval_config is False or self._approval_config is None)
+            and getattr(self, "_approval_backend", None) is None
         ):
             from ..approval.backends import AutoApproveBackend
             self._approval_backend = AutoApproveBackend()
