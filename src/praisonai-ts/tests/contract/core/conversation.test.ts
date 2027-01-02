@@ -1,5 +1,5 @@
 /** Streaming, memory between turns, and many callers on one agent. */
-import { contractCase, conversation, gate, lastUserText, outcome, PATHS, readAll } from './support';
+import { contractCase, conversation, gate, lastUserText, outcome, PATHS, readAll, together } from './support';
 
 contractCase('Text arrives while the model is still writing', async ({ serve, agent }) => {
   for (const { path, llm } of PATHS) {
@@ -71,8 +71,11 @@ contractCase('A tool result is still there in the next turn', async ({ serve, ag
 });
 
 contractCase('Overlapping chats on one agent get their own replies', async ({ serve, agent }) => {
+  // No reply goes out before all three requests are in, so a slow machine cannot miss the overlap.
+  const all = together(3);
   const server = await serve(({ body }) => ({
     text: `re:${lastUserText(body)}`,
+    waitFor: all(),
     delayMs: lastUserText(body) === 'A' ? 40 : 5,
   }));
   const a = agent(server);

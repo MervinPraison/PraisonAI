@@ -285,3 +285,29 @@ describe('Repeat Helper', () => {
     expect(results).toEqual([0, 2, 4, 6]);
   });
 });
+
+describe('Task with an async quality check', () => {
+  const checked = (qualityCheck: (output: any) => Promise<boolean>, execute: () => number) =>
+    new Task({ name: 'draft', execute, execution: { rerun: true, maxRerunAttempts: 3, qualityCheck } });
+
+  it('reruns until the check resolves to true', async () => {
+    let n = 0;
+    const { output } = await new AgentFlow({ steps: [checked(async (draft) => draft >= 3, () => ++n)] }).run('x');
+    expect([output, n]).toEqual([3, 3]);
+  });
+
+  it('fails the step when the check rejects', async () => {
+    const task = checked(async () => { throw new Error('no judge'); }, () => 1);
+    const ended = await task.run('x', { metadata: {} } as any);
+    expect([ended.status, ended.error?.message]).toEqual(['failed', 'no judge']);
+  });
+
+  it('does not run the step again when the run is cancelled during the check', async () => {
+    const stop = new AbortController();
+    let n = 0;
+    const task = checked(async () => { stop.abort(); return false; }, () => ++n);
+    const context: any = { metadata: {}, signal: stop.signal };
+    const ended = await task.run('x', context);
+    expect([ended.status, n]).toEqual(['failed', 1]);
+  });
+});
