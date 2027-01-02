@@ -154,7 +154,7 @@ class GitRemoteSkillSource:
                 cmd = ["git", "clone", "--depth=1"]
                 if self.ref:
                     cmd += ["--branch", self.ref]
-                cmd += [self.url, str(clone_path)]
+                cmd += ["--", self.url, str(clone_path)]
                 proc = subprocess.run(
                     cmd, capture_output=True, text=True, timeout=_GIT_TIMEOUT,
                     env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
