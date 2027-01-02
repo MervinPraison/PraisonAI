@@ -47,6 +47,12 @@ it('compares and ranks texts', async () => {
   expect(await agent.findMostSimilar('cat', [], 2)).toEqual([]);
 });
 
+it.each([0, -1])('returns empty without calling the embedding endpoint when topK is %s', async (topK) => {
+  const agent = agentWith();
+  expect(await agent.findMostSimilar('cat', ['car', 'kitten'], topK)).toEqual([]);
+  expect(server.requests).toHaveLength(0);
+});
+
 it('reads the model from the environment', async () => {
   process.env.PRAISONAI_EMBEDDING_MODEL = 'from-env';
   await agentWith().aembed('cat');
