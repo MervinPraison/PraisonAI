@@ -1516,8 +1516,11 @@ def _adapt_plugin_hooks(plugin: Plugin) -> Iterator[Tuple["HookEvent", Callable]
 
     if _overrides("after_llm"):
         def after_llm_hook(data, _p=resolving_plugin):
-            new_resp = _p.after_llm(getattr(data, "response", ""),
-                                    {"tokens_used": getattr(data, "tokens_used", 0)})
+            new_resp = _p.after_llm(getattr(data, "response", ""), {
+                "tokens_used": getattr(data, "tokens_used", 0),
+                "prompt_tokens": getattr(data, "prompt_tokens", 0),
+                "completion_tokens": getattr(data, "completion_tokens", 0),
+            })
             if isinstance(new_resp, str) and hasattr(data, "response"):
                 data.response = new_resp
             return HookResult.allow()
