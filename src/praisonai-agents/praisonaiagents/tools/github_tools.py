@@ -46,11 +46,11 @@ def _auto_branch_name(commit_message: str) -> str:
     return f"{AGENT_BRANCH_PREFIX}{_slugify(commit_message)}-{secrets.token_hex(3)}"
 
 
-def _divergence_refusal(branch: str, cwd: Optional[str] = None) -> Optional[str]:
+def _divergence_refusal(branch: str, cwd: Optional[str] = None, tip: str = "HEAD") -> Optional[str]:
     """Return a refusal reason if pushing ``branch`` would require a force.
 
     A force push is required when the remote branch exists but is not an
-    ancestor of HEAD. This check is *never* overridable (see
+    ancestor of ``tip``, the commit that is pushed. This check is *never* overridable (see
     github_commit_and_push) and therefore applies to every branch, including
     agent-prefixed ones.
     """
@@ -61,7 +61,7 @@ def _divergence_refusal(branch: str, cwd: Optional[str] = None) -> Optional[str]
         remote_exists = False
     if remote_exists:
         try:
-            _git("merge-base", "--is-ancestor", f"refs/remotes/origin/{branch}", "HEAD", cwd=cwd)
+            _git("merge-base", "--is-ancestor", f"refs/remotes/origin/{branch}", tip, cwd=cwd)
         except subprocess.CalledProcessError:
             return (
                 f"refusing to push to '{branch}': the remote branch has "
@@ -70,7 +70,7 @@ def _divergence_refusal(branch: str, cwd: Optional[str] = None) -> Optional[str]
     return None
 
 
-def _branch_push_safety(branch: str, cwd: Optional[str] = None) -> Optional[str]:
+def _branch_push_safety(branch: str, cwd: Optional[str] = None, tip: str = "HEAD") -> Optional[str]:
     """Return a refusal reason if pushing ``branch`` is unsafe, else None.
 
     Rules (see github_commit_and_push docstring):
@@ -83,7 +83,7 @@ def _branch_push_safety(branch: str, cwd: Optional[str] = None) -> Optional[str]
         (i.e. would require a force push) are refused.
     """
     # Divergence (force-push) is refused for every branch, agent-prefixed or not.
-    diverged = _divergence_refusal(branch, cwd=cwd)
+    diverged = _divergence_refusal(branch, cwd=cwd, tip=tip)
     if diverged:
         return diverged
 
@@ -106,10 +106,10 @@ def _branch_push_safety(branch: str, cwd: Optional[str] = None) -> Optional[str]
     if committer:
         try:
             merge_base = _git(
-                "merge-base", f"refs/remotes/origin/{default}", "HEAD", cwd=cwd
+                "merge-base", f"refs/remotes/origin/{default}", tip, cwd=cwd
             ).stdout.strip()
             authors = _git(
-                "log", "--format=%ae", f"{merge_base}..HEAD", cwd=cwd
+                "log", "--format=%ae", f"{merge_base}..{tip}", cwd=cwd
             ).stdout.split()
             foreign = {a for a in authors if a and a != committer}
             if foreign:
@@ -204,7 +204,7 @@ def github_commit_and_push(
 
         # Resolve target branch (defaults to current)
         current_branch = _git("branch", "--show-current", cwd=repo_path).stdout.strip() or "HEAD"
-        target_branch = (branch or current_branch).removeprefix("refs/heads/")
+        target_branch = branch.removeprefix("refs/heads/") if branch else current_branch
 
         default = _default_branch(cwd=repo_path)
         auto_created = False
@@ -214,12 +214,21 @@ def github_commit_and_push(
             target_branch = _auto_branch_name(commit_message)
             auto_created = True
 
+        # The commits that are pushed: those of an existing other branch, else of HEAD.
+        tip = "HEAD"
+        if not auto_created and target_branch != current_branch:
+            try:
+                found = _git("rev-parse", "--verify", "--quiet", f"refs/heads/{target_branch}", cwd=repo_path)
+                tip = found.stdout.strip() or "HEAD"
+            except subprocess.CalledProcessError:
+                pass
+
         # Safety checks run BEFORE any commit or branch mutation so that a
         # refusal leaves the working tree and pending changes untouched (a
         # retry can then succeed). Adding the new commit does not change the
         # divergence/foreign-author verdicts, which are about existing history.
         if not allow_unsafe:
-            reason = _branch_push_safety(target_branch, cwd=repo_path)
+            reason = _branch_push_safety(target_branch, cwd=repo_path, tip=tip)
             if reason:
                 return f"Error: {reason}"
         else:
@@ -229,7 +238,7 @@ def github_commit_and_push(
                     "checks for '%s'", target_branch
                 )
             # Even when overriding, divergence (force) is never permitted.
-            diverged = _divergence_refusal(target_branch, cwd=repo_path)
+            diverged = _divergence_refusal(target_branch, cwd=repo_path, tip=tip)
             if diverged:
                 return f"Error: {diverged}"
 

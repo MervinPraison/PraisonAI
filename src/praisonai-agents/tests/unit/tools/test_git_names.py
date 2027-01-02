@@ -17,7 +17,8 @@ def _git(*args, cwd):
 
 @pytest.fixture(autouse=True)
 def _local_git(tmp_path, monkeypatch):
-    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                 "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
@@ -164,3 +165,18 @@ def test_skill_source_address_follows_the_end_of_options(tmp_path, monkeypatch):
     monkeypatch.setattr(remote.subprocess, "run", run)
     remote.GitRemoteSkillSource("--no-checkout", ref="v1").fetch(tmp_path / "cache")
     assert commands[0][-3:-1] == ["--", "--no-checkout"]
+
+
+def test_the_commits_of_the_named_branch_are_checked_not_those_of_head(tmp_path):
+    from praisonaiagents.tools.github_tools import github_commit_and_push
+
+    origin, mine = _clone(tmp_path)
+    _git("checkout", "-q", "-b", "feature", cwd=mine)
+    (mine / "g.txt").write_text("theirs\n")
+    _git("add", "g.txt", cwd=mine)
+    _git("commit", "-q", "-m", "theirs", "--author", "other <other@example.com>", cwd=mine)
+    _git("checkout", "-q", "main", cwd=mine)
+    (mine / "f.txt").write_text("2\n")
+    result = github_commit_and_push("mine", branch="feature", repo_path=str(mine))
+    assert "authored by someone else" in result
+    assert "feature" not in _git("branch", "--list", cwd=origin)

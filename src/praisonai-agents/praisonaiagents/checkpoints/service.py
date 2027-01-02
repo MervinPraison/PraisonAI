@@ -956,10 +956,10 @@ class CheckpointService:
             # commands report the same paths.
             async def run_diffs(*range_args: str):
                 counts = await self._run_git(
-                    "diff", "--numstat", "--no-renames", "-z", *range_args
+                    "diff", "--numstat", "--no-renames", "-z", *range_args, "--"
                 )
                 statuses = await self._run_git(
-                    "diff", "--name-status", "--no-renames", "-z", *range_args
+                    "diff", "--name-status", "--no-renames", "-z", *range_args, "--"
                 )
                 return counts, statuses
 
