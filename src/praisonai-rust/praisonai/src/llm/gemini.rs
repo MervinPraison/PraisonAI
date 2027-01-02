@@ -652,16 +652,20 @@ fn part_signature(part: &Value) -> Option<&str> {
 fn usage(chunk: &Value) -> Option<Usage> {
     let usage = chunk.get("usageMetadata")?.as_object()?;
     let count = |name: &str| {
-        let count = usage.get(name).and_then(Value::as_u64).unwrap_or_default();
-        u32::try_from(count).unwrap_or(u32::MAX)
+        let count = usage.get(name)?.as_u64()?;
+        Some(u32::try_from(count).unwrap_or(u32::MAX))
     };
-    let sum = |a: &str, b: &str| count(a).saturating_add(count(b));
-    let prompt_tokens = sum("promptTokenCount", "toolUsePromptTokenCount");
-    let completion_tokens = sum("candidatesTokenCount", "thoughtsTokenCount");
-    let total_tokens = match count("totalTokenCount") {
-        0 => prompt_tokens.saturating_add(completion_tokens),
-        total => total,
-    };
+    let prompt = count("promptTokenCount");
+    let tool_use = count("toolUsePromptTokenCount");
+    let candidates = count("candidatesTokenCount");
+    let thoughts = count("thoughtsTokenCount");
+    let total = count("totalTokenCount");
+    prompt.or(tool_use).or(candidates).or(thoughts).or(total)?;
+    let prompt_tokens = prompt.unwrap_or(0).saturating_add(tool_use.unwrap_or(0));
+    let completion_tokens = candidates.unwrap_or(0).saturating_add(thoughts.unwrap_or(0));
+    let total_tokens = total
+        .filter(|&total| total > 0)
+        .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
     Some(Usage {
         prompt_tokens,
         completion_tokens,
@@ -1182,6 +1186,36 @@ mod tests {
             assert!(head.contains("x-goog-api-key: aiza-secret\r\n"));
             assert!(!head.contains("authorization"));
         }
+    }
+
+    #[tokio::test]
+    async fn an_empty_usage_metadata_chunk_does_not_overwrite_earlier_usage() {
+        assert!(usage(&json!({"usageMetadata": {}})).is_none());
+
+        let first = json!({
+            "candidates": [{"content": {"parts": [{"text": "Hello"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "candidatesTokenCount": 7,
+                "thoughtsTokenCount": 3,
+                "totalTokenCount": 22,
+            },
+        });
+        let mut last = candidate(json!([{"text": " world"}]), "STOP");
+        last["usageMetadata"] = json!({});
+
+        let wire = data(&first) + &data(&last);
+        let server = TestServer::start([Answer::sse([wire])]).await;
+        let events = collect(&server).await.unwrap();
+        let Some(LlmEvent::Completed(reply)) = events.last() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(reply.content, "Hello world");
+        let usage = reply.usage.clone().expect("earlier usage must be preserved");
+        assert_eq!(
+            (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens),
+            (12, 10, 22)
+        );
     }
 
     #[tokio::test]
