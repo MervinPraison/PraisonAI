@@ -263,7 +263,8 @@ export function createKeywordSearch<T extends SearchEntry>(newestFirst = false):
   }
 
   function search(items: Iterable<T>, query: string, limit: number, keep?: (item: T) => boolean): Array<KeywordHit<T>> {
-    if (limit <= 0) return [];
+    const max = Math.floor(limit);
+    if (!(max >= 1)) return [];
     sync(items, keep);
     const phrase = query.toLowerCase();
     const words = wordsOf(query, false);
@@ -272,7 +273,7 @@ export function createKeywordSearch<T extends SearchEntry>(newestFirst = false):
     if (terms.length === 0) {
       // Only filler or punctuation: nothing to rank by, but the text itself may be there.
       const hits = order.filter((slot) => slot.text.toLowerCase().includes(phrase));
-      return hits.sort((a, b) => age(a.doc, b.doc)).slice(0, limit).map(({ item }) => ({ item, score: 1, exact: true }));
+      return hits.sort((a, b) => age(a.doc, b.doc)).slice(0, max).map(({ item }) => ({ item, score: 1, exact: true }));
     }
 
     const lists = postings ?? reset();
@@ -334,13 +335,13 @@ export function createKeywordSearch<T extends SearchEntry>(newestFirst = false):
     for (const doc of touched) scores[doc] = scores[doc] / best + (exact.has(doc) ? 10 : 0);
 
     let ranked = touched;
-    if (touched.length > limit) {
-      const cut = lowestOfBest(touched, scores, limit);
+    if (touched.length > max) {
+      const cut = lowestOfBest(touched, scores, max);
       ranked = touched.filter((doc) => scores[doc] >= cut);
     }
     const hits = ranked
       .sort((a, b) => scores[b] - scores[a] || age(a, b))
-      .slice(0, limit)
+      .slice(0, max)
       .map((doc) => ({ item: docs[doc]!.item, score: exact.has(doc) ? 1 : Math.min(scores[doc], 0.99), exact: exact.has(doc) }));
     for (const doc of touched) scores[doc] = matched[doc] = 0;
     return hits;
