@@ -164,7 +164,12 @@ def test_non_string_sources_are_bounded_and_hashable(
 ):
     import praisonaiagents.knowledge.indexing as indexing
 
-    monkeypatch.setattr(indexing, "index_source", lambda *a, **k: None)
+    def fake_index_source(knowledge, source, scope, stored):
+        if not isinstance(source, str):
+            raise TypeError(f"unsupported source type: {type(source).__name__}")
+        return None
+
+    monkeypatch.setattr(indexing, "index_source", fake_index_source)
     agent = Agent(
         name="s", instructions="Answer from the documents.",
         model="gpt-4o-mini", knowledge=[{"path": "a.md"}, isolated_cwd / "missing.md"],
@@ -175,13 +180,18 @@ def test_non_string_sources_are_bounded_and_hashable(
     )
 
     agent._ensure_knowledge_processed()
-    assert agent._knowledge_errors
+    assert len(agent._knowledge_errors) == 2
+    assert any(
+        key.startswith("dict (") and "TypeError" in err
+        for key, err in agent._knowledge_errors.items()
+    )
     assert all(
         isinstance(key, str) and len(key) <= 120
         for key in agent._knowledge_errors
     )
     prompt = agent._add_knowledge_context("question", "question")
     assert "[Not loaded:" in prompt
+    assert "dict (" in prompt
     assert "Relevant text" in prompt
 
 
@@ -289,7 +299,7 @@ def test_chat_with_context_notice(
     captured = {}
     monkeypatch.setattr(
         agent, "_validate_input_with_guardrail",
-        lambda text: (captured.setdefault("text", text), True, None),
+        lambda text: (True, captured.setdefault("text", text), None),
     )
     monkeypatch.setattr(agent, "chat", lambda message, **kwargs: "answer")
 
@@ -511,3 +521,67 @@ def test_partition_key_failure_does_not_publish_store(isolated_cwd, monkeypatch)
     assert agent.knowledge is not None
     assert agent._knowledge_partition is not None
     assert agent._knowledge_processed is True
+
+
+def test_pathlike_with_spaces_missing_file_is_recorded_and_labeled_cleanly(
+    isolated_cwd, monkeypatch, retry_clock
+):
+    from pathlib import Path
+    import praisonaiagents.knowledge.indexing as indexing
+
+    def fake_index_source(knowledge, source, scope, stored):
+        raise AssertionError("a nonexistent PathLike must never be indexed as raw text")
+
+    monkeypatch.setattr(indexing, "index_source", fake_index_source)
+    missing_md = Path("my docs/missing.md")
+    missing_custom = Path("my docs/notes.custom")
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=[missing_md, missing_custom],
+    )
+
+    agent._ensure_knowledge_processed()
+
+    for path in (missing_md, missing_custom):
+        label = str(path)
+        assert label in agent._knowledge_errors
+        assert agent._knowledge_errors[label].startswith(
+            f"FileNotFoundError: Knowledge file not found: {label}"
+        )
+    assert not any("Path (" in key for key in agent._knowledge_errors)
+    assert agent._knowledge_processed is False
+
+
+def test_auto_rag_computes_scope_after_ensure_knowledge_processed(
+    isolated_cwd, monkeypatch, retry_clock
+):
+    import praisonaiagents.knowledge.indexing as indexing
+    from praisonaiagents.agents.auto_rag_agent import AutoRagAgent
+    from praisonaiagents.rag import ContextPack
+
+    (isolated_cwd / "doc.md").write_text("Refund window is 14 days.")
+    monkeypatch.setattr(indexing, "index_source", lambda *a, **k: None)
+
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=["doc.md"],
+    )
+    assert agent._knowledge_partition is None
+
+    captured_kwargs = {}
+
+    def fake_retrieve(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return ContextPack(context="ctx", citations=[])
+
+    auto = AutoRagAgent(agent=agent)
+    # Bypass auto.rag -> agent.rag so _retrieve() is the first call to trigger
+    # _ensure_knowledge_processed() and establish _knowledge_partition.
+    auto._rag = SimpleNamespace(retrieve=fake_retrieve)
+
+    auto._retrieve()
+
+    assert agent._knowledge_partition is not None
+    assert captured_kwargs["agent_id"] == agent._knowledge_partition["agent_id"]
+    assert captured_kwargs["agent_id"] != agent.agent_id
+    assert captured_kwargs["user_id"] == agent._knowledge_partition["user_id"]

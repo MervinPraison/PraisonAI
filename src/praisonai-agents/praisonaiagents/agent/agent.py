@@ -1,4 +1,3 @@
-import hashlib
 import os
 import re
 import time
@@ -15,7 +14,7 @@ import inspect
 import uuid
 
 # Decomposed agent functionality - real implementations in mixin files
-from .chat_mixin import ChatMixin, _TurnCancelToken, _deadline_scope, _loop_window_scope, _turn_context
+from .chat_mixin import ChatMixin, _TurnCancelToken, _append_knowledge_errors_notice, _deadline_scope, _loop_window_scope, _turn_context
 from .execution_mixin import ExecutionMixin
 from .memory_mixin import MemoryMixin, _memory_write_metadata
 from .async_memory_mixin import AsyncMemoryMixin
@@ -550,8 +549,8 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
     # After a failed listing of the knowledge store: when to try again (monotonic).
     # One turn asks up to three times, and concurrent turns wait for each other.
     _knowledge_retry_at = 0.0
-    _knowledge_errors: Dict[str, str] = {}
-    _knowledge_completed_sources: set = set()
+    _knowledge_errors: Optional[Dict[str, str]] = None
+    _knowledge_completed_sources: Optional[set] = None
     _KNOWLEDGE_RETRY_SECONDS = 5.0
     _agent_counter_lock = threading.Lock()
     # Class-level cache for environment variables (avoid repeated os.environ.get)
@@ -2499,17 +2498,15 @@ Your Role: {self.role}
                 self._retrieval_config = RetrievalConfig.from_dict(retrieval_config)
         
         self._knowledge_lock = threading.RLock()  # Sources are ingested once
-        self._knowledge_errors = {}
-        self._knowledge_completed_sources = set()
         # Check if knowledge parameter has any values
         if not knowledge:
             self.knowledge = None
             self._knowledge_sources = None
-            self._knowledge_errors = {}
-            self._knowledge_completed_sources = set()
             self._knowledge_processed = True  # No knowledge to process
             self._rag_instance = None
         else:
+            self._knowledge_errors = {}
+            self._knowledge_completed_sources = set()
             # Check if knowledge is a Knowledge instance (shared knowledge)
             if hasattr(knowledge, 'search') and hasattr(knowledge, 'add'):
                 # It's a Knowledge instance - use directly
@@ -6137,25 +6134,29 @@ Your Role: {self.role}
             from praisonaiagents.knowledge import Knowledge
             from praisonaiagents.knowledge.indexing import partition_entries, partition_key
 
-            if self.knowledge is None:
-                knowledge_config = None
-                if self._retrieval_config is not None:
-                    knowledge_config = self._retrieval_config.to_knowledge_config()
+            if self.knowledge is None or self._knowledge_partition is None:
+                knowledge = self.knowledge
+                if knowledge is None:
+                    knowledge_config = None
+                    if self._retrieval_config is not None:
+                        knowledge_config = self._retrieval_config.to_knowledge_config()
+                    knowledge = Knowledge(knowledge_config)
 
                 # Publish the store only after its partition is initialized: a
-                # failure in partition_key() must not leave a store with no scope.
-                knowledge = Knowledge(knowledge_config)
+                # failure in partition_key() must not leave a store with no scope,
+                # and concurrent readers must not observe self.knowledge before
+                # its partition metadata is in place.
                 partition = {
                     "user_id": self.user_id or _DEFAULT_USER_ID,
                     "agent_id": self._knowledge_agent_id or partition_key(self.name, self._knowledge_sources),
                 }
-                self.knowledge = knowledge
-                self._rag_instance = None  # An earlier attempt's RAG reads the store of that attempt
+                # This agent's per-instance id keeps working as a filter on its store.
+                knowledge._agent_partitions = {self.agent_id: partition}
                 # Reads keep using the scope the sources were stored under, even if
                 # user_id is assigned later (AgentTeam and the gateway do that).
                 self._knowledge_partition = partition
-                # This agent's per-instance id keeps working as a filter on its store.
-                knowledge._agent_partitions = {self.agent_id: partition}
+                self._rag_instance = None  # An earlier attempt's RAG reads the store of that attempt
+                self.knowledge = knowledge
 
             stored = partition_entries(
                 self.knowledge, self._knowledge_partition, self._knowledge_agent_id or self.agent_id)
@@ -6163,7 +6164,7 @@ Your Role: {self.role}
                 # Storing now could duplicate every source; a later use tries again
                 self._knowledge_retry_at = time.monotonic() + self._KNOWLEDGE_RETRY_SECONDS
                 return
-            completed = set(self._knowledge_completed_sources)
+            completed = set(self._knowledge_completed_sources or ())
             failed: Dict[str, str] = {}
             seen: set = set()
             for source in self._knowledge_sources:
@@ -6459,12 +6460,8 @@ Your Role: {self.role}
         """
         # Pre-retrieved context skips _add_knowledge_context(); carry its bounded
         # failure notice so the model knows when a source was not loaded.
-        context_text = context.context
         errors = (getattr(context, "metadata", None) or {}).get("knowledge_errors")
-        if errors:
-            names = ", ".join(str(name)[:120] for name in errors)
-            note = f"[Not loaded: {names}. Say so if the answer depends on them.]"
-            context_text = f"{context_text}\n{note}" if context_text else note
+        context_text = _append_knowledge_errors_notice(context.context, errors)
         # The context gets the same input check as the message, by itself.
         allowed, text, error = self._validate_input_with_guardrail(context_text)
         if not allowed:
@@ -6491,9 +6488,12 @@ Your Role: {self.role}
     @staticmethod
     def _knowledge_source_label(source) -> str:
         """Bounded, hashable label for a knowledge source in errors and notices."""
+        if isinstance(source, os.PathLike):
+            source = os.fspath(source)
         text = source if isinstance(source, str) else repr(source)
         if isinstance(source, str) and len(text) <= 120 and "\n" not in text:
             return text  # Keep whitespace: "doc.md" and " doc.md" are distinct.
+        import hashlib
         digest = hashlib.sha256(text.encode(errors="surrogatepass")).hexdigest()[:8]
         kind = "raw text" if isinstance(source, str) else type(source).__name__
         return f"{kind} ({digest})"
@@ -6507,10 +6507,10 @@ Your Role: {self.role}
         """
         try:
             from praisonaiagents.knowledge.indexing import index_source
-            item = (
-                os.fspath(knowledge_item)
-                if isinstance(knowledge_item, os.PathLike) else knowledge_item
-            )
+            is_pathlike = isinstance(knowledge_item, os.PathLike)
+            item = os.fspath(knowledge_item) if is_pathlike else knowledge_item
+            if is_pathlike and not os.path.exists(item):
+                raise FileNotFoundError(f"Knowledge file not found: {item}")
             if isinstance(item, str) and item.startswith(("http://", "https://")):
                 # It's a URL. URL knowledge ingestion is not yet implemented in the
                 # core SDK, so warn instead of silently dropping the source. Log only

@@ -284,13 +284,15 @@ class AutoRagAgent:
             and rag.knowledge is self.agent.knowledge)
         if not own or not isinstance(self.agent, Agent):
             return retrieve(**options, **scope)
+        # Ingestion failures on the agent's own store must be reported and
+        # retried here too: retrieval turns call the cached RAG directly and
+        # skip Agent.retrieve() / _add_knowledge_context(). Run this before
+        # computing the scope so a retry that establishes or rebinds
+        # _knowledge_partition is reflected in agent_scope.
+        self.agent._ensure_knowledge_processed()
         agent_scope = _knowledge_scope(self.agent)
         if user_id:
             agent_scope["user_id"] = user_id
-        # Ingestion failures on the agent's own store must be reported and
-        # retried here too: retrieval turns call the cached RAG directly and
-        # skip Agent.retrieve() / _add_knowledge_context().
-        self.agent._ensure_knowledge_processed()
         try:
             result = retrieve(**options, **agent_scope)
         except TypeError as e:
