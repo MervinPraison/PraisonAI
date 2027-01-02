@@ -15,6 +15,7 @@ Supported Provider Types:
 - tools-mcp: Tools exposed as MCP server
 - a2a: Agent-to-agent protocol
 - a2u: Agent-to-user event stream
+- openai-compat: OpenAI-compatible HTTP API
 
 All commands use the canonical `praisonai endpoints` prefix.
 
@@ -46,6 +47,7 @@ PROVIDER_TYPES = [
     "tools-mcp",
     "a2a",
     "a2u",
+    "openai-compat",
 ]
 
 
@@ -172,6 +174,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
   tools-mcp         Tools exposed as MCP server
   a2a               Agent-to-agent protocol
   a2u               Agent-to-user event stream
+  openai-compat     OpenAI-compatible HTTP API
 
 [bold]Environment Variables:[/bold]
   PRAISONAI_ENDPOINTS_URL      Default server URL
@@ -225,7 +228,12 @@ Unified client CLI for interacting with PraisonAI endpoints.
     def _parse_args(self, args: List[str], spec: Dict[str, Any]) -> Dict[str, Any]:
         """Parse command arguments based on spec."""
         from ._argspec import parse_spec_args
-        return parse_spec_args(args, spec)
+
+        parsed = parse_spec_args(args, spec)
+        # --api-key is a global option: every request of this command sends it,
+        # the discovery request included.
+        self._api_key = parsed.get("api_key")
+        return parsed
     
     def _client(self, url: Optional[str], api_key: Optional[str]):
         """Provider whose request methods talk to the server (they are the same in every provider)."""
@@ -250,11 +258,12 @@ Unified client CLI for interacting with PraisonAI endpoints.
         url: Optional[str] = None,
         api_key: Optional[str] = None,
         json_data: Optional[Dict] = None,
+        method: str = "POST",
     ):
         """Make streaming HTTP request."""
         data = json.dumps(json_data).encode("utf-8") if json_data else None
         try:
-            yield from self._client(url, api_key)._stream_events("POST", path, data)
+            yield from self._client(url, api_key)._stream_events(method, path, data)
         except Exception as e:
             yield {"error": str(e)}
     
@@ -284,6 +293,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
             "tags": {"default": None},
             "url": {"default": None},
             "type": {"default": None},
+            "api_key": {"default": None},
         }
         parsed = self._parse_args(args, spec)
         
@@ -387,6 +397,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
             "schema": {"flag": True, "default": False},
             "url": {"default": None},
             "type": {"default": None},
+            "api_key": {"default": None},
         }
         parsed = self._parse_args(args, spec)
         
@@ -428,6 +439,9 @@ Unified client CLI for interacting with PraisonAI endpoints.
             
             result = self._make_request("GET", path, url=parsed["url"])
             
+            if result.get("status") in (401, 403):
+                return self._auth_error()
+            
             if not result.get("error") and result.get("status") != 404:
                 data = result.get("data", {})
                 # Add provider_type for consistency
@@ -437,6 +451,10 @@ Unified client CLI for interacting with PraisonAI endpoints.
         
         # Try agents-api
         if not parsed["type"] or parsed["type"] == "agents-api":
+            # A server that refuses the caller has said nothing about the endpoint
+            result = self._make_request("GET", "/", url=parsed["url"])
+            if result.get("status") in (401, 403):
+                return self._auth_error()
             # Return basic info for agent endpoints
             endpoint_info = {
                 "name": endpoint_name,
@@ -541,6 +559,11 @@ Unified client CLI for interacting with PraisonAI endpoints.
         return self._make_request(
             "POST", path, url=parsed["url"], api_key=parsed["api_key"], json_data=body,
         )
+    
+    def _auth_error(self) -> int:
+        """Say that the server wants a key and return the exit code."""
+        self._print_error("Authentication required. Use --api-key or set PRAISONAI_ENDPOINTS_API_KEY")
+        return self.EXIT_AUTH_ERROR
     
     def _connection_error(self, result: Dict) -> int:
         """Print the error of a failed request and return the exit code."""
@@ -690,6 +713,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
             f"/a2u/events/{name}",
             url=parsed["url"],
             api_key=parsed["api_key"],
+            method="GET",
         ):
             if event.get("error"):
                 self._print_error(event["error"])
@@ -705,8 +729,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
     def _handle_invoke_result(self, result: Dict, name: str, parsed: Dict) -> int:
         """Handle common invoke result processing."""
         if result.get("status") == 401:
-            self._print_error("Authentication required. Use --api-key or set PRAISONAI_ENDPOINTS_API_KEY")
-            return self.EXIT_AUTH_ERROR
+            return self._auth_error()
         
         if result.get("status") == 404:
             self._print_error(f"Endpoint not found: {name}")
@@ -772,6 +795,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
             "url": {"default": None},
             "type": {"default": None},
             "format": {"default": "table"},
+            "api_key": {"default": None},
         }
         parsed = self._parse_args(args, spec)
         
@@ -822,6 +846,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
         """List supported provider types."""
         spec = {
             "format": {"default": "table"},
+            "api_key": {"default": None},
         }
         parsed = self._parse_args(args, spec)
         
@@ -832,6 +857,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
             {"type": "tools-mcp", "description": "Tools exposed as MCP server", "capabilities": ["list-tools", "call-tool"]},
             {"type": "a2a", "description": "Agent-to-agent protocol", "capabilities": ["agent-card", "message-send", "stream"]},
             {"type": "a2u", "description": "Agent-to-user event stream", "capabilities": ["subscribe", "stream"]},
+            {"type": "openai-compat", "description": "OpenAI-compatible HTTP API", "capabilities": ["chat", "completions", "models", "tools"]},
         ]
         
         # Append anything contributed through the entry-point group so
@@ -877,6 +903,7 @@ Unified client CLI for interacting with PraisonAI endpoints.
         """Show raw discovery document."""
         spec = {
             "url": {"default": None},
+            "api_key": {"default": None},
         }
         parsed = self._parse_args(args, spec)
         

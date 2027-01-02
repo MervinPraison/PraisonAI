@@ -6,6 +6,8 @@ Provides API endpoint management commands. Handlers dispatch directly to
 (bridged from the praisonai wrapper) instead of re-entering the legacy CLI.
 """
 
+from typing import Optional
+
 import typer
 
 from ._forward import forward_commands
@@ -22,16 +24,16 @@ def _run(argv):
 
 COMMANDS = (
     ("list", "", "List available endpoints.",
-     {"--url": "URL", "--type": "TYPE", "--tags": "A,B", "--format": "table|json"}),
+     {"--url": "URL", "--api-key": "KEY", "--type": "TYPE", "--tags": "A,B", "--format": "table|json"}),
     ("describe", "NAME", "Show details of an endpoint.",
-     {"--schema": "", "--url": "URL", "--type": "TYPE"}),
+     {"--schema": "", "--url": "URL", "--api-key": "KEY", "--type": "TYPE"}),
     ("invoke", "NAME", "Call an endpoint.",
      {"--input": "TEXT|FILE", "-i": "TEXT|FILE", "--input-json": "JSON",
       "--config": "KEY=VALUE", "--type": "TYPE", "--url": "URL", "--api-key": "KEY",
       "--stream": "", "--dry-run": "", "--json": ""}),
-    ("health", "", "Check the health of the server.", {"--url": "URL", "--format": "table|json"}),
-    ("types", "", "List the supported provider types.", {"--format": "table|json"}),
-    ("discovery", "", "Show the raw discovery document.", {"--url": "URL"}),
+    ("health", "", "Check the health of the server.", {"--url": "URL", "--api-key": "KEY", "--format": "table|json"}),
+    ("types", "", "List the supported provider types.", {"--api-key": "KEY", "--format": "table|json"}),
+    ("discovery", "", "Show the raw discovery document.", {"--url": "URL", "--api-key": "KEY"}),
 )
 forward_commands(app, _run, COMMANDS)
 
@@ -39,6 +41,7 @@ forward_commands(app, _run, COMMANDS)
 @app.command("test")
 def endpoints_test(
     endpoint: str = typer.Argument(..., help="Endpoint to test"),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key of the server"),
 ):
     """Test an endpoint by invoking it."""
-    _run(["invoke", endpoint])
+    _run(["invoke", endpoint, *(["--api-key", api_key] if api_key else [])])

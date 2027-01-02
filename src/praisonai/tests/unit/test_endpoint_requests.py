@@ -163,8 +163,8 @@ def test_cli_stream(server, capsys):
     assert _invoke(capsys, server.url, "--type", "recipe", "--stream") == (
         3, "Streaming output...\n  Started: 7\nError: from server\n"
     )
-    assert [(method, headers["Content-Type"]) for method, _, headers, _ in server.seen] == [
-        ("POST", "application/json"), ("POST", "application/json")
+    assert [(method, headers.get("Content-Type")) for method, _, headers, _ in server.seen] == [
+        ("GET", None), ("POST", "application/json")
     ]
     code, out = _invoke(capsys, "http://127.0.0.1:1", "--type", "recipe", "--stream")
     assert code == 8 and out.startswith("Streaming output...\nError: <urlopen error ")
