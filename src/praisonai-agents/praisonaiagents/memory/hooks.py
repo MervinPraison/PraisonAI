@@ -51,6 +51,7 @@ import logging
 import shlex
 from praisonaiagents._logging import get_logger
 from praisonaiagents._process import run_command
+from ..utils.atomic_io import atomic_write_text
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Callable, Literal
@@ -413,7 +414,7 @@ class HooksManager:
         }
         
         config_path = config_dir / "hooks.json"
-        config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        atomic_write_text(config_path, json.dumps(config, indent=2), keep_mode=True)
         
         self._log(f"Created hooks config at {config_path}")
         self.reload()

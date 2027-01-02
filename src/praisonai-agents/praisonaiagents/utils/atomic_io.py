@@ -172,22 +172,39 @@ def set_replacement_mode(f: Any, path: str) -> Optional[int]:
     return mode
 
 
-def atomic_write_text(path: str, text: str, encoding: str = "utf-8") -> None:
+def atomic_write_text(
+    path: str, text: str, encoding: str = "utf-8", *, keep_mode: bool = False
+) -> None:
     """Atomically write ``text`` to ``path`` (temp file + ``os.replace``).
 
     For already-serialised payloads (markdown, pre-dumped JSON strings) where
     the caller holds a string rather than a JSON-serialisable object. The old
     file is untouched until the fully-written temp file is swapped in.
+
+    ``keep_mode`` is for a file the user edits, and behaves as ``open(path, "w")``
+    does: a symlink is written through, a read-only file refuses, and the file
+    keeps its mode (a new one gets the usual mode) instead of becoming 0600.
     """
+    if keep_mode:
+        path = os.path.realpath(path)
+        try:
+            os.close(os.open(path, os.O_WRONLY))  # raises if not writable
+        except FileNotFoundError:
+            pass
     directory = os.path.dirname(os.path.abspath(path)) or "."
-    fd, tmp = tempfile.mkstemp(
-        dir=directory, prefix=os.path.basename(path) + ".", suffix=".tmp"
-    )
+    # A short prefix, so that a long file name still has room for its temp file.
+    prefix = ".aw-" if keep_mode else os.path.basename(path) + "."
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=".tmp")
     try:
+        mode = None
         with os.fdopen(fd, "w", encoding=encoding) as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+            if keep_mode:
+                mode = set_replacement_mode(f, path)
+        if mode is not None:  # no fchmod on this platform
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:
