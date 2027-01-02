@@ -156,7 +156,9 @@ class Memory(MemoryCoreMixin):
         self._init_legacy_compatibility()
         
         # Initialize learning manager if configured
-        self._learn_manager = None  # Lazy-loaded LearnManager
+        self._learn_managers: Dict[Any, Any] = {}  # Lazy-loaded LearnManager of each user, last used last
+        self._learn_lock = threading.Lock()
+        self._learn_backend = None  # One for all of them: it holds the connections
         self._learn_config = self.cfg.get("learn", None)  # Learn configuration
 
     def _configure_dependency_logging(self):
@@ -2207,7 +2209,9 @@ class Memory(MemoryCoreMixin):
         # If using mem0, pass all parameters directly
         if self.use_mem0 and hasattr(self, "mem0_client"):
             scope = {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}
-            return self._mem0_search(query, limit, scope, rerank=rerank, **kwargs)
+            metadata_filter = kwargs.pop("metadata_filter", None)  # Mem0 does not know it
+            found = self._mem0_search(query, self._fetch_limit(limit, metadata_filter), scope, rerank=rerank, **kwargs)
+            return self._apply_metadata_filter(found, metadata_filter)[:limit]
         
         # For MongoDB or local memory, use specific search methods
         if user_id:
@@ -2810,16 +2814,14 @@ class Memory(MemoryCoreMixin):
         """
         Get the LearnManager for continuous learning capabilities.
         
-        Returns None if learn is not enabled in config.
+        Returns None if learn is not enabled in config. In a gateway turn it is
+        the one of the person the turn belongs to.
         
         Usage:
             memory = Memory({"learn": True})
             memory.learn.capture_persona("User prefers concise responses")
             memory.learn.capture_insight("User works in data science")
         """
-        if self._learn_manager is not None:
-            return self._learn_manager
-        
         if self._learn_config is None or self._learn_config is False:
             return None
         
@@ -2835,9 +2837,17 @@ class Memory(MemoryCoreMixin):
         else:
             return None
         
-        user_id = self.cfg.get("user_id", "default")
-        self._learn_manager = LearnManager(config=config, user_id=user_id)
-        return self._learn_manager
+        user_id = self._default_user_id or None
+        with self._learn_lock:
+            manager = self._learn_managers.pop(user_id, None) or LearnManager(
+                config=config, user_id=user_id, backend=self._learn_backend)
+            self._learn_backend = manager._backend
+            self._learn_managers[user_id] = manager
+            # A gateway may serve any number of people; what awaits approval is only in memory.
+            for other in list(self._learn_managers)[:-64]:
+                if not self._learn_managers[other].pending_learnings:
+                    del self._learn_managers[other]
+        return manager
     
     def get_learn_context(self) -> str:
         """

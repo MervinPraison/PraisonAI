@@ -48,6 +48,7 @@ class LearnManager:
         user_id: Optional[str] = None,
         store_path: Optional[str] = None,
         custom_stores: Optional[Dict[str, Any]] = None,
+        backend: Any = None,
     ):
         """
         Initialize LearnManager.
@@ -55,10 +56,11 @@ class LearnManager:
         Args:
             config: LearnConfig for enabling/disabling learning capabilities
             user_id: User identifier for scoping learnings
-            store_path: Custom path for storing learning data
+            store_path: Custom folder for learning data, with a folder in it for each user unless the scope is shared
             custom_stores: Optional dict of custom store implementations.
                           Keys are store names (e.g., "domain", "skills").
                           Values must implement LearnProtocol (add, search, list_all, etc.)
+            backend: Storage backend to share with other managers, in place of a new one from config
                           
         Example:
             ```python
@@ -78,11 +80,11 @@ class LearnManager:
             ```
         """
         self.config = config or LearnConfig()
-        self.user_id = user_id or "default"
+        self.user_id = "default" if user_id is None else user_id
         self.store_path = store_path or self.config.store_path
         
         # Resolve backend from config
-        self._backend = self._create_backend()
+        self._backend = backend or self._create_backend()
         if self._backend is not None:
             logger.info(
                 f"LearnManager using {self.config.backend} backend"
@@ -95,75 +97,37 @@ class LearnManager:
         self._stores: Dict[str, Any] = {}
         self._custom_stores = custom_stores or {}
         
-        # Retention policy (0 = unbounded; backward-compatible default)
-        retention = {
+        common = {
+            "store_dir": self.store_path,
+            "user_id": user_id,
+            "scope": scope,
+            "backend": self._backend,
+            # Retention policy (0 = unbounded; backward-compatible default)
             "max_entries": getattr(self.config, "max_entries", 0),
             "retention_days": getattr(self.config, "retention_days", 0),
         }
         
         # Built-in stores are added first, custom stores can override them
         if self.config.persona and "persona" not in self._custom_stores:
-            self._stores["persona"] = PersonaStore(
-                store_path=self._get_store_path("persona"),
-                user_id=self.user_id,
-                scope=scope,
-                backend=self._backend,
-                **retention,
-            )
+            self._stores["persona"] = PersonaStore(**common)
         
         if self.config.insights and "insights" not in self._custom_stores:
-            self._stores["insights"] = InsightStore(
-                store_path=self._get_store_path("insights"),
-                user_id=self.user_id,
-                scope=scope,
-                backend=self._backend,
-                **retention,
-            )
+            self._stores["insights"] = InsightStore(**common)
         
         if self.config.thread and "threads" not in self._custom_stores:
-            self._stores["threads"] = ThreadStore(
-                store_path=self._get_store_path("threads"),
-                user_id=self.user_id,
-                scope=scope,
-                backend=self._backend,
-                **retention,
-            )
+            self._stores["threads"] = ThreadStore(**common)
         
         if self.config.patterns and "patterns" not in self._custom_stores:
-            self._stores["patterns"] = PatternStore(
-                store_path=self._get_store_path("patterns"),
-                user_id=self.user_id,
-                scope=scope,
-                backend=self._backend,
-                **retention,
-            )
+            self._stores["patterns"] = PatternStore(**common)
         
         if self.config.decisions and "decisions" not in self._custom_stores:
-            self._stores["decisions"] = DecisionStore(
-                store_path=self._get_store_path("decisions"),
-                user_id=self.user_id,
-                scope=scope,
-                backend=self._backend,
-                **retention,
-            )
+            self._stores["decisions"] = DecisionStore(**common)
         
         if self.config.feedback and "feedback" not in self._custom_stores:
-            self._stores["feedback"] = FeedbackStore(
-                store_path=self._get_store_path("feedback"),
-                user_id=self.user_id,
-                scope=scope,
-                backend=self._backend,
-                **retention,
-            )
+            self._stores["feedback"] = FeedbackStore(**common)
         
         if self.config.improvements and "improvements" not in self._custom_stores:
-            self._stores["improvements"] = ImprovementStore(
-                store_path=self._get_store_path("improvements"),
-                user_id=self.user_id,
-                scope=scope,
-                backend=self._backend,
-                **retention,
-            )
+            self._stores["improvements"] = ImprovementStore(**common)
         
         # Add custom stores last (they override built-in stores)
         if self._custom_stores:
@@ -215,12 +179,6 @@ class LearnManager:
                 return None
         
         logger.warning(f"Unknown learn backend '{backend_str}'. Falling back to FILE.")
-        return None
-    
-    def _get_store_path(self, store_name: str) -> Optional[str]:
-        """Get path for a specific store."""
-        if self.store_path:
-            return f"{self.store_path}/{store_name}.json"
         return None
     
     def capture_persona(self, content: str, category: str = "general") -> Optional[LearnEntry]:

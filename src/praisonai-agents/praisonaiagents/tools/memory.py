@@ -19,7 +19,7 @@ Usage:
 """
 
 from typing import Optional, List, Dict, Any
-from ..memory.scope import get_memory_user_id
+from ..memory.scope import get_memory_user_id, get_store_scope
 from .injected import Injected, AgentState, get_current_state
 
 
@@ -95,7 +95,7 @@ def search_memory(
 
     results: List[str] = []
     user_id = get_memory_user_id()
-    scope = {"user_id": user_id} if user_id else {}
+    scope = {"user_id": user_id} if user_id else get_store_scope(memory)
 
     try:
         # Search long-term memory first (most important)

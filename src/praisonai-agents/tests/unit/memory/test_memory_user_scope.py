@@ -1,5 +1,6 @@
 """Issue #7862: a turn-bound memory user scope overrides MemoryConfig.user_id."""
 
+import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -72,11 +73,51 @@ def test_search_memory_tool_returns_only_the_turn_users_facts(store):
     for user in ("alice-global", "bob-global"):
         with memory_user_scope(user):
             store_memory(f"{user} favourite tea", state=state)
+    store_memory("agent-scope favourite tea", state=state)
     with memory_user_scope("bob-global"):
         found = search_memory("favourite tea", state=state)
     assert "bob-global" in found and "alice-global" not in found
-    # Outside a bound turn the tool still searches the whole store.
-    assert "alice-global" in search_memory("favourite tea", state=state)
+    # Outside a bound turn the tool searches for the user of the store.
+    found = search_memory("favourite tea", state=state)
+    assert "agent-scope" in found and "alice-global" not in found and "bob-global" not in found
+
+
+@pytest.mark.parametrize("memory_type", ["long_term", "short_term"])
+def test_search_memory_tool_finds_what_the_agents_own_user_may_see(tmp_path, memory_type, monkeypatch):
+    """Agents on the same files: each finds its user's facts; agents without a user find each other's."""
+    from praisonaiagents.memory.memory import Memory
+    from praisonaiagents.memory.scope import new_agent_user_id
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+
+    def state(user_id):
+        files = {"short_db": str(tmp_path / "short.db"), "long_db": str(tmp_path / "long.db")}
+        memory = Memory({"provider": "sqlite", **files, **({"user_id": user_id} if user_id else {})})
+        return AgentState(agent_id="a", run_id="r", session_id="s", memory=memory)
+
+    for name, user_id in (("ALICE", "alice"), ("BOB", "bob"), ("AGENT", new_agent_user_id())):
+        store_memory(f"codename {name}", memory_type, state=state(user_id))
+    others = [(repr(user_id), user_id) for user_id in (uuid.uuid4(), b"alice", ("alice",))]
+    found = {name: {word for word in ("ALICE", "BOB", "AGENT") if word in search_memory("codename", state=state(user_id))}
+             for name, user_id in (("bob", "bob"), ("agent", new_agent_user_id()), ("nobody", None), *others)}
+    assert found == {"bob": {"BOB"}, "agent": {"AGENT"}, "nobody": {"ALICE", "BOB", "AGENT"}, **{name: set() for name, _ in others}}
+
+
+def test_search_memory_tool_asks_mem0_only_for_what_it_knows(store):
+    """The tool's last search goes to the store's generic ``search``, here on Mem0."""
+    class Client:
+        def search(self, query, limit, rerank=False, **ids):  # mem0 asks for an id
+            assert "metadata_filter" not in ids  # Mem0 does not know it
+            return [{"memory": "ALICE", "metadata": {"user_id": "alice"}}, {"memory": "AGENT", "metadata": {}}]
+
+    from praisonaiagents.memory.scope import new_agent_user_id
+
+    store.cfg["user_id"] = new_agent_user_id()  # an agent that names no user
+    store.search_short_term = store.search_long_term = lambda *args, **kwargs: []
+    store.use_mem0, store.mem0_client = True, Client()
+    found = search_memory("tea", state=AgentState(agent_id="a", run_id="r", session_id="s", memory=store))
+    assert found == "Found 1 memories:\n- AGENT"
 
 
 def test_memory_tools_work_with_file_memory_in_a_bound_turn(tmp_path):

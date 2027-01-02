@@ -15,14 +15,21 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 # DRY: Import base storage for thread safety
 from ...storage.base import BaseJSONStore
+from ...utils.safe_path import folder_of_id, name_of_id
+from ..scope import _GeneratedUserId
 
 if TYPE_CHECKING:
     from ...storage.protocols import StorageBackendProtocol
+
+
+_SAID: set = set()  # places that a warning has named
 
 
 @dataclass
@@ -76,14 +83,20 @@ class BaseStore(ABC):
         backend: Optional["StorageBackendProtocol"] = None,
         max_entries: int = 0,
         retention_days: int = 0,
+        store_dir: Optional[str] = None,
     ):
-        self.user_id = user_id or "default"
+        self.user_id = "default" if user_id is None else str(user_id)
         self.scope = scope
         self._backend = backend
         # Retention policy: 0 disables (permissive default — backward-compatible)
         self.max_entries = max_entries or 0
         self.retention_days = retention_days or 0
-        self.store_path = store_path or self._default_path()
+        # A store_dir or a backend has a place for each user. Without a user, or shared, it is one for all.
+        self._store_dir = store_dir
+        shared = scope in ("shared", "global")
+        owned = not (store_path or shared or user_id is None or isinstance(user_id, _GeneratedUserId))
+        self.store_path = store_path or self._default_path(owned)
+        key = "/".join((scope, name_of_id(self.user_id), self.store_name)) if owned else None
         self._entries: Dict[str, LearnEntry] = {}
         self._was_updated: bool = False
         
@@ -93,6 +106,7 @@ class BaseStore(ABC):
             self._store = BaseJSONStore(
                 storage_path=self.store_path,
                 backend=backend,
+                storage_key=key,
             )
         except Exception as e:
             import logging
@@ -103,6 +117,8 @@ class BaseStore(ABC):
                 backend=None,
             )
         self._load()
+        if owned and not self._entries:
+            self._mention_unowned()
     
     @property
     @abstractmethod
@@ -119,12 +135,29 @@ class BaseStore(ABC):
         """Reset the was_updated flag."""
         self._was_updated = False
     
-    def _default_path(self) -> str:
+    def _default_path(self, owned: bool = True) -> str:
         """Default storage path (uses centralized paths - DRY)."""
-        from ...paths import get_learn_dir, ensure_dir
-        base = get_learn_dir() / self.scope / self.user_id
-        ensure_dir(base)
+        from ...paths import get_learn_dir
+        if not self._store_dir:
+            base = folder_of_id(get_learn_dir() / self.scope, self.user_id)
+        else:
+            base = Path(self._store_dir, *((self.scope, name_of_id(self.user_id)) if owned else ()))
         return str(base / f"{self.store_name}.json")
+
+    def _mention_unowned(self) -> None:
+        """A user starts empty. Say once where the entries are that were saved without one."""
+        file = self._store_dir and os.path.join(self._store_dir, f"{self.store_name}.json")
+        try:
+            there = self._backend.exists(self.store_name) if self._backend else file and os.path.exists(file)
+        except Exception:
+            return  # it is only a hint
+        place = f"the key {self.store_name} of {getattr(self._backend, 'db_path', 'the database')}" if self._backend else file
+        if there and place not in _SAID:
+            _SAID.add(place)
+            logging.getLogger(__name__).warning(
+                'What was learned in %s was saved without a user, so it is not used for one. '
+                'Set scope="shared" in LearnConfig to use it for everyone%s.', place,
+                "" if self._backend else f", or move it to {os.path.join(self._store_dir, self.scope, '<user>', '')} for one user")
     
     def _load(self, *, strict: bool = False) -> None:
         """Load entries from storage using BaseJSONStore."""

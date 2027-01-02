@@ -173,6 +173,7 @@ class BaseJSONStore:
         use_file_lock: bool = True,
         lock_timeout: float = 10.0,
         backend: Optional["StorageBackendProtocol"] = None,
+        storage_key: Optional[str] = None,
     ):
         """
         Initialize the store.
@@ -184,6 +185,7 @@ class BaseJSONStore:
             lock_timeout: Timeout for file lock acquisition
             backend: Optional storage backend (file, sqlite, etc.)
                      If provided, storage_path is used as the key.
+            storage_key: Key for the backend, in place of the name in storage_path
         """
         self.storage_path = Path(storage_path)
         self.use_file_lock = use_file_lock
@@ -204,7 +206,7 @@ class BaseJSONStore:
                 self._data = self._default_data()
         else:
             # Backend-based storage
-            self._storage_key = self.storage_path.stem
+            self._storage_key = storage_key or self.storage_path.stem
             loaded = backend.load(self._storage_key)
             if loaded is not None:
                 self._data = loaded
@@ -242,7 +244,7 @@ class BaseJSONStore:
             self._read_failed = not isinstance(e, FileNotFoundError)
             if strict and not isinstance(e, FileNotFoundError):
                 raise
-            logger.warning(f"Failed to load {self.storage_path}: {e}")
+            (logger.warning if self._read_failed else logger.debug)(f"Failed to load {self.storage_path}: {e}")
             self._data = self._default_data()
 
     def _load_strict(self) -> Dict[str, Any]:
