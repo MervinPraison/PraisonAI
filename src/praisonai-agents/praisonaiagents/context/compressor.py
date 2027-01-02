@@ -7,6 +7,7 @@ Implements the architecture described in issue #1806.
 
 from typing import Dict, List, Any, Optional, Callable
 from dataclasses import dataclass
+import asyncio
 import inspect
 import json
 import uuid
@@ -391,8 +392,11 @@ Provide a concise summary under {max_tokens} tokens that preserves the essential
                 if hasattr(self.llm.chat.completions, 'acreate'):
                     response = await self.llm.chat.completions.acreate(**_req_params)
                 else:
-                    # Sync create blocks; AsyncOpenAI's create returns a coroutine
-                    response = self.llm.chat.completions.create(**_req_params)
+                    # Run a blocking sync create off the event loop;
+                    # AsyncOpenAI's create returns a coroutine to await here.
+                    response = await asyncio.to_thread(
+                        self.llm.chat.completions.create, **_req_params
+                    )
                     if inspect.isawaitable(response):
                         response = await response
                 return response.choices[0].message.content
