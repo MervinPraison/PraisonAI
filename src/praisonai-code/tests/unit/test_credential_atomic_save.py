@@ -71,3 +71,22 @@ def test_env_blob_save_writes_nothing(tmp_path, monkeypatch):
     store = CredentialStore(credentials_path=tmp_path / "new" / "credentials.json")
     _save(store)
     assert os.listdir(tmp_path) == []
+
+
+def test_flushed_to_disk_before_replace(store, monkeypatch):
+    calls = []
+    replace = os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: calls.append("fsync"))
+    monkeypatch.setattr(os, "replace", lambda *a: (calls.append("replace"), replace(*a)))
+    _save(store)
+    assert calls == ["fsync", "replace"]
+
+
+def test_interrupted_save_leaves_no_temporary_file(store, monkeypatch):
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _save(store)
+    assert os.listdir(store.credentials_path.parent) == []

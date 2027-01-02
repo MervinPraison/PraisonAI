@@ -12,7 +12,6 @@ import time
 from pathlib import Path
 from typing import Dict, Optional, Any
 from dataclasses import dataclass, asdict, field
-import tempfile
 
 
 #: Environment variable that, when set, supplies the entire credential store as
@@ -197,45 +196,11 @@ class CredentialStore:
         # Ensure parent directory exists before writing
         self._ensure_directory_exists()
         
-        # Use atomic write: write to temp file, then rename
-        temp_fd = None
-        temp_path = None
-        
-        try:
-            # Create temporary file in same directory for atomic rename
-            temp_fd, temp_path = tempfile.mkstemp(
-                dir=self.credentials_path.parent,
-                prefix='.credentials_tmp_'
-            )
-            
-            # Set proper permissions before writing (user read/write only)
-            os.chmod(temp_path, 0o600)
-            
-            # Write JSON data
-            # Transfer ownership to the file object; clear fd so the except
-            # handler won't attempt a double-close if json.dump raises.
-            f = os.fdopen(temp_fd, 'w')
-            temp_fd = None
-            with f:
-                json.dump(credentials, f, indent=2)
-            
-            # Atomic rename (os.replace handles existing dest on Windows)
-            os.replace(temp_path, self.credentials_path)
-            temp_path = None  # Successfully moved
-            
-        except Exception:
-            # Clean up on error
-            if temp_fd is not None:
-                try:
-                    os.close(temp_fd)
-                except OSError:
-                    pass
-            if temp_path is not None and os.path.exists(temp_path):
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
-            raise
+        from praisonaiagents.utils.atomic_io import atomic_write_json
+
+        atomic_write_json(self.credentials_path, credentials, indent=2)
+        # The temp file is created 0600 less the umask; keep exactly 0600.
+        os.chmod(self.credentials_path, 0o600)
     
     def store_credential(self, provider: str, api_key: str, 
                         base_url: Optional[str] = None,
