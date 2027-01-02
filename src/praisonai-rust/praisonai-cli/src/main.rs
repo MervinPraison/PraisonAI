@@ -13,7 +13,7 @@
 mod commands;
 mod output;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -117,6 +117,41 @@ fn init_logging(verbose: bool) {
         .init();
 }
 
+fn validate_args(cli: &Cli) -> Option<clap::Error> {
+    // The options that only a single prompt has.
+    let for_prompt = match (cli.output_schema.is_some(), cli.image.is_empty()) {
+        (true, _) => Some("--output-schema"),
+        (false, false) => Some("--image"),
+        (false, true) => None,
+    };
+    if let (Some(option), false) = (
+        for_prompt,
+        matches!(cli.command, None | Some(Commands::Prompt { .. })),
+    ) {
+        let message = format!("{option} works only with a single prompt");
+        return Some(Cli::command().error(ErrorKind::ArgumentConflict, message));
+    }
+    if let (Some(option), None, true) = (for_prompt, &cli.command, cli.prompt.is_empty()) {
+        let message = format!("{option} needs a prompt");
+        return Some(Cli::command().error(ErrorKind::MissingRequiredArgument, message));
+    }
+    if cli.command.is_some() && cli.prompt.iter().any(|word| !word.is_empty()) {
+        let message = "there is text before the subcommand; put a whole prompt in quotes";
+        return Some(Cli::command().error(ErrorKind::ArgumentConflict, message));
+    }
+    if matches!(cli.command, Some(Commands::Jobs { .. })) && cli.model.has_settings() {
+        let message = "--reasoning-effort, --max-tokens and --http2 do not work with jobs: \
+                       the Jobs server runs the model";
+        return Some(Cli::command().error(ErrorKind::ArgumentConflict, message));
+    }
+    None
+}
+
+fn note_sync(text: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(text.as_bytes()).and_then(|()| stderr.flush());
+}
+
 async fn run(cli: Cli) -> Result<ExitCode> {
     let Cli {
         command,
@@ -126,40 +161,6 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         output_schema,
         image,
     } = cli;
-    // The options that only a single prompt has.
-    let for_prompt = match (output_schema.is_some(), image.is_empty()) {
-        (true, _) => Some("--output-schema"),
-        (false, false) => Some("--image"),
-        (false, true) => None,
-    };
-    if let (Some(option), false) = (
-        for_prompt,
-        matches!(command, None | Some(Commands::Prompt { .. })),
-    ) {
-        let message = format!("{option} works only with a single prompt");
-        let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
-        output::note(error.to_string()).await;
-        return Ok(ExitCode::from(2));
-    }
-    if let (Some(option), None, true) = (for_prompt, &command, prompt.is_empty()) {
-        let message = format!("{option} needs a prompt");
-        let error = Cli::command().error(ErrorKind::MissingRequiredArgument, message);
-        output::note(error.to_string()).await;
-        return Ok(ExitCode::from(2));
-    }
-    if command.is_some() && prompt.iter().any(|word| !word.is_empty()) {
-        let message = "there is text before the subcommand; put a whole prompt in quotes";
-        let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
-        output::note(error.to_string()).await;
-        return Ok(ExitCode::from(2));
-    }
-    if matches!(command, Some(Commands::Jobs { .. })) && model.has_settings() {
-        let message = "--reasoning-effort, --max-tokens and --http2 do not work with jobs: \
-                       the Jobs server runs the model";
-        let error = Cli::command().error(ErrorKind::ArgumentConflict, message);
-        output::note(error.to_string()).await;
-        return Ok(ExitCode::from(2));
-    }
     match command {
         Some(Commands::Jobs {
             base_url,
@@ -177,7 +178,6 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let config = model.llm_config(verbose).await?;
             commands::prompt::run(text, config, output_schema, image, verbose).await?
         }
-        None if prompt.is_empty() => Cli::command().print_help().map_err(output::stdout_error)?,
         None => {
             let config = model.llm_config(verbose).await?;
             commands::prompt::run(prompt.join(" "), config, output_schema, image, verbose).await?
@@ -186,22 +186,48 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(error) = validate_args(&cli) {
+        note_sync(&error.to_string());
+        return ExitCode::from(2);
+    }
+    if cli.command.is_none() && cli.prompt.is_empty() {
+        return match Cli::command().print_help().map_err(output::stdout_error) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) if error.is::<output::StdoutClosed>() => ExitCode::SUCCESS,
+            Err(error) => {
+                note_sync(&format!("Error: {error:?}\n"));
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     init_logging(cli.verbose);
-    match run(cli).await {
-        Ok(code) => code,
-        Err(error) if error.is::<output::StdoutClosed>() => ExitCode::SUCCESS,
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
         Err(error) => {
-            let message = format!("Error: {error:?}");
-            tokio::select! {
-                () = output::note_line(&message) => ExitCode::FAILURE,
-                // After a chat, Ctrl-C does not end the process by itself.
-                Ok(()) = tokio::signal::ctrl_c() => ExitCode::from(commands::INTERRUPTED),
+            note_sync(&format!("Error: cannot start async runtime: {error}\n"));
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async move {
+        match run(cli).await {
+            Ok(code) => code,
+            Err(error) if error.is::<output::StdoutClosed>() => ExitCode::SUCCESS,
+            Err(error) => {
+                let message = format!("Error: {error:?}");
+                tokio::select! {
+                    () = output::note_line(&message) => ExitCode::FAILURE,
+                    // After a chat, Ctrl-C does not end the process by itself.
+                    Ok(()) = tokio::signal::ctrl_c() => ExitCode::from(commands::INTERRUPTED),
+                }
             }
         }
-    }
+    })
 }
 
 #[cfg(test)]
