@@ -21,6 +21,12 @@ def text(value):
     return {"type": "message.delta", "text": value}
 
 
+@pytest.fixture(autouse=True)
+def _isolate_praisonai_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai_home"))
+    monkeypatch.delenv("PRAISONAI_DATA_DIR", raising=False)
+
+
 @pytest.fixture
 def cli(tmp_path):
     """Return ``run(events, exit_code, stderr)``, which sets what the stand-in does, and its calls."""
