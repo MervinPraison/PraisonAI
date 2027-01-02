@@ -48,7 +48,7 @@ from praisonaiagents.bots import (
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
 from ._channel_access import access_note, user_ids, warn_if_nobody_matches
-from ._failure import failure_reply_text
+from ._text_turn import run_text_turn
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
 from ._outbound_resilience import OutboundResilienceMixin
@@ -393,54 +393,28 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
                 author="bot" if by_bot else "user",
             )
 
-        decision = await self.afire_message_received(bot_message)
-        if decision.get("drop"):
-            logger.debug("Signal message dropped by MESSAGE_RECEIVED hook")
-            return
-        content = decision.get("content", content)
+        def command_denial(name: str) -> Optional[str]:
+            # One account, several ids: refused only when every id is refused.
+            denials = [self.command_denial(i, name) for i in ids]
+            return denials[0] if all(denials) else None
 
-        for handler in self._message_handlers:
-            try:
-                await handler(bot_message)
-            except Exception as e:  # noqa: BLE001
-                logger.error("Signal message handler error: %s", e)
+        async def send(text: str) -> None:
+            await self.send_message(chat_id, text, group=is_group)
 
-        text = content.strip()
-        if text.startswith("/"):
-            cmd_name = text.split()[0][1:].lower()
-            cmd_handler = self._command_handlers.get(cmd_name)
-            if cmd_handler:
-                try:
-                    denials = [self.command_denial(i, cmd_name) for i in ids]
-                    response = denials[0] if all(denials) else await cmd_handler(bot_message)
-                    if response:
-                        await self.send_message(chat_id, response, group=is_group)
-                except Exception as e:  # noqa: BLE001
-                    logger.error("Signal command '%s' error: %s", cmd_name, e)
-                    await self.send_message(chat_id, f"Error: {e}", group=is_group)
-                return
+        async def send_voice(text: str) -> None:
+            await self._maybe_send_voice_reply(chat_id, text, inbound_was_voice=inbound_was_voice)
 
-        if self._agent and content:
-            try:
-                response = await self._session.chat(
-                    self._agent, source, self._with_quote(bot_message, content),
-                    chat_id=chat_id,
-                    chat_type=bot_message.channel.channel_type,
-                    user_name=source_name or "",
-                    message_id=bot_message.message_id,
-                    account=getattr(self.config, "account", "default"),
-                )
-                if response:
-                    send_result = await self.afire_message_sending(chat_id, str(response))
-                    if not send_result["cancel"]:
-                        await self.send_message(chat_id, send_result["content"], group=is_group)
-                        await self._maybe_send_voice_reply(
-                            chat_id, send_result["content"], inbound_was_voice=inbound_was_voice,
-                        )
-                        await self.afire_message_sent(chat_id, send_result["content"])
-            except Exception as e:  # noqa: BLE001
-                logger.error("Signal agent chat error: %s", e)
-                await self.send_message(chat_id, failure_reply_text(e), group=is_group)
+        await run_text_turn(
+            self, bot_message,
+            session=self._session,
+            user_id=source,
+            chat_id=chat_id,
+            user_name=source_name or "",
+            send=send,
+            label="Signal",
+            command_denial=command_denial,
+            after_send=send_voice,
+        )
 
     # ── Sending ─────────────────────────────────────────────────────
 
