@@ -25,7 +25,7 @@ import asyncio
 import logging
 import os
 import time
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Set
 
 from ._approval_base import (
     DEFAULT_APPROVAL_TIMEOUT,
@@ -36,6 +36,7 @@ from ._approval_base import (
     enforce_deny_only,
     format_arguments,
     is_authorized_actor,
+    turn_approvers,
     origin_chat,
     normalize_approvers,
     reply_edits,
@@ -63,8 +64,9 @@ class DiscordApproval(DurableApprovalMixin):
         allowed_approvers: Optional set of Discord user IDs permitted to
             approve/deny. When provided, a reply from any other user is
             ignored, so an unauthorised member of a shared channel cannot
-            resolve a gated tool. When ``None`` (default) any user may respond
-            (legacy behaviour, backward compatible). Falls back to a
+            resolve a gated tool. When ``None`` (default), a card in the channel
+            of the turn that asks is answered by that turn's sender only; a card
+            in any other channel by anyone there. Falls back to a
             comma-separated ``DISCORD_APPROVERS`` env var when not passed.
 
     Example::
@@ -194,6 +196,7 @@ class DiscordApproval(DurableApprovalMixin):
                 # 2. Poll for text reply
                 decision = await self._poll_for_response(
                     channel_id, msg_id, request=request, session=session,
+                    approvers=turn_approvers(self._allowed_approvers, channel_id, "discord"),
                 )
 
                 # 3. Update original message with result
@@ -263,9 +266,12 @@ class DiscordApproval(DurableApprovalMixin):
         message_id: str,
         request: Optional[Any] = None,
         session: Optional[Any] = None,
+        approvers: Optional[Set[str]] = None,
     ) -> Any:
         """Poll channel messages for a reply after the approval message."""
         from praisonaiagents.approval.protocols import ApprovalDecision
+
+        approvers = self._allowed_approvers if approvers is None else approvers
 
         deadline = time.monotonic() + self._timeout
 
@@ -303,7 +309,7 @@ class DiscordApproval(DurableApprovalMixin):
                     # Authorization boundary: ignore replies from users not in
                     # the allowlist so an unauthorised channel member cannot
                     # resolve a gated tool.
-                    if not is_authorized_actor(user_id, self._allowed_approvers):
+                    if not is_authorized_actor(user_id, approvers):
                         logger.warning(
                             "Ignoring Discord approval reply from unauthorized "
                             "user %s", user_id,

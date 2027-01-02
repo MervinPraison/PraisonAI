@@ -89,8 +89,9 @@ def is_authorized_actor(
         actor: The resolving user's ID (may be ``None`` if the channel could
             not determine it).
         allowed_approvers: Normalised allowlist (see :func:`normalize_approvers`).
-            ``None`` means no restriction (any actor allowed — legacy
-            behaviour). An empty set denies everyone.
+            ``None`` means no restriction (any actor allowed); see
+            :func:`turn_approvers` for the default inside a chat turn. An empty
+            set denies everyone.
 
     Returns:
         ``True`` when there is no restriction, or *actor* is in the allowlist;
@@ -118,6 +119,29 @@ def origin_chat(platform: str, approvers: Optional[Set[str]]) -> Optional[str]:
     if turn.platform != platform or not turn.chat_id or not approvers:
         return None
     return str(turn.chat_id) if str(turn.user_id) in approvers else None
+
+
+def turn_approvers(
+    allowed_approvers: Optional[Set[str]], chat: Optional[str], platform: Optional[str] = None,
+) -> Optional[Set[str]]:
+    """Who may answer an approval that is asked in *chat*.
+
+    A configured list is returned as it is. Without one, an approval asked in the
+    chat of the turn that needs it is answered by that turn's sender only, not by
+    anyone else in a group. ``None``, no restriction, stays for an approval asked
+    in another chat, such as an operator's, and outside a chat turn.
+    """
+    if allowed_approvers is not None:
+        return allowed_approvers
+    try:
+        from praisonaiagents.session.context import get_session_context
+    except ImportError:
+        return None
+    turn = get_session_context()
+    if not chat or str(turn.chat_id) != str(chat) or (platform and turn.platform != platform):
+        return None
+    sender = str(turn.user_id)
+    return {sender} if sender not in ("", "unknown") else None
 
 
 NO_APPROVAL_CHAT = (

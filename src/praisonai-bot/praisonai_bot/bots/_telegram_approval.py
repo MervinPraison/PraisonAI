@@ -28,7 +28,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Set
 
 from ._approval_base import (
     DEFAULT_APPROVAL_TIMEOUT,
@@ -39,6 +39,7 @@ from ._approval_base import (
     enforce_deny_only,
     format_arguments,
     is_authorized_actor,
+    turn_approvers,
     normalize_approvers,
     reply_edits,
     sync_wrapper,
@@ -72,8 +73,9 @@ class TelegramApproval(DurableApprovalMixin):
         allowed_approvers: Optional set of Telegram user IDs permitted to
             approve/deny. When provided, a button tap or keyword reply from any
             other user is ignored, so an unauthorised member of a shared group
-            cannot resolve a gated tool. When ``None`` (default) any user may
-            respond (legacy behaviour, backward compatible). Falls back to a
+            cannot resolve a gated tool. When ``None`` (default), a card in the
+            chat of the turn that asks is answered by that turn's sender only;
+            a card in any other chat by anyone there. Falls back to a
             comma-separated ``TELEGRAM_APPROVERS`` env var when not passed.
 
     Example::
@@ -188,6 +190,7 @@ class TelegramApproval(DurableApprovalMixin):
                 # 2. Poll for callback_query response
                 decision = await self._poll_for_callback(
                     chat_id, message_id, request=request, session=session,
+                    approvers=turn_approvers(self._allowed_approvers, chat_id, "telegram"),
                 )
 
                 # 3. Update original message with result
@@ -257,9 +260,12 @@ class TelegramApproval(DurableApprovalMixin):
         message_id: int,
         request: Optional[Any] = None,
         session: Optional[Any] = None,
+        approvers: Optional[Set[str]] = None,
     ) -> Any:
         """Poll getUpdates for callback_query matching our message."""
         from praisonaiagents.approval.protocols import ApprovalDecision
+
+        approvers = self._allowed_approvers if approvers is None else approvers
 
         deadline = time.monotonic() + self._timeout
         offset = 0
@@ -304,7 +310,7 @@ class TelegramApproval(DurableApprovalMixin):
                             # Authorization boundary: an unauthorised presser
                             # must not resolve a gated tool. Answer the callback
                             # with an alert and ignore the tap (keep polling).
-                            if not is_authorized_actor(user_id, self._allowed_approvers):
+                            if not is_authorized_actor(user_id, approvers):
                                 logger.warning(
                                     "Ignoring Telegram approval tap from "
                                     "unauthorized user %s", user_id,
@@ -351,7 +357,7 @@ class TelegramApproval(DurableApprovalMixin):
 
                             # Authorization boundary for keyword/free-text
                             # replies: ignore replies from unauthorised users.
-                            if not is_authorized_actor(user_id, self._allowed_approvers):
+                            if not is_authorized_actor(user_id, approvers):
                                 logger.warning(
                                     "Ignoring Telegram approval reply from "
                                     "unauthorized user %s", user_id,

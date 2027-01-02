@@ -28,7 +28,7 @@ import asyncio
 import logging
 from typing import Any, Iterable, Optional, Set
 
-from ._approval_base import NO_APPROVAL_CHAT, origin_chat
+from ._approval_base import NO_APPROVAL_CHAT, origin_chat, turn_approvers
 from ._presentation_approval import PresentationApprovalHandler
 
 logger = logging.getLogger(__name__)
@@ -50,8 +50,9 @@ class PresentationApprovalBackend:
             (e.g. :class:`ApprovalStore`). When supplied, pending approvals are
             persisted and survive a restart.
         allowed_actors: Optional set of actor (user) IDs permitted to resolve an
-            approval (owner / operator scope). When ``None`` any actor may
-            resolve (legacy, backward-compatible behaviour).
+            approval (owner / operator scope). When ``None``, an approval asked
+            in the chat of the turn is resolved by that turn's sender only;
+            any other one by any actor.
         channel_send_func: Optional async callable ``(target, presentation)``
             used to render the approval presentation on a chat channel.
         target: Optional default channel/chat id passed to ``channel_send_func``.
@@ -172,7 +173,7 @@ class PresentationApprovalBackend:
             channel_send_func=self._channel_send_func,
             target=target,
             timeout=self._timeout,
-            allowed_actors=self._allowed_actors,
+            allowed_actors=turn_approvers(self._allowed_actors, target),
             approval_id=request.approval_id,
             agent_name=request.agent_name,
             session_id=request.session_id,
