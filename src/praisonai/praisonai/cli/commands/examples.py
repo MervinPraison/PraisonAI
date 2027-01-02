@@ -23,7 +23,6 @@ def _get_default_examples_path() -> Path:
     """Get default examples path (repo examples/ or cwd)."""
     candidates = [
         Path.home() / "praisonai-package" / "examples",
-        Path("/Users/praison/praisonai-package/examples"),
         Path.cwd() / "examples",
         Path(__file__).parent.parent.parent.parent.parent / "examples",  # repo root
     ]
