@@ -38,6 +38,36 @@ def get_git_root(path: Optional[str] = None) -> Optional[Path]:
         return None
 
 
+def _home() -> Path:
+    """The real home folder; unlike ``Path.home()`` this also works for a user without one."""
+    return Path(os.path.realpath(os.path.expanduser("~")))
+
+
+def project_root(folder: Path) -> Path:
+    """Return the nearest folder with a ``.git`` from *folder* up to the home folder, or *folder* without one."""
+    folder, home = folder.resolve(), _home()
+    for parent in (folder, *folder.parents):
+        if parent == home:
+            break
+        if os.path.exists(parent / ".git"):
+            return parent
+    return folder
+
+
+def check_in_project(path: Path, root: Path) -> None:
+    """Raise ``ValueError`` if *path* leads out of the project *root*, a result of ``project_root``.
+
+    The user's home folder is no project: its definitions may link anywhere.
+    """
+    target = Path(os.path.realpath(path))
+    # Not resolve_inside: it expands a "$NAME", which is a plain folder or file name here.
+    if root != _home() and not target.is_relative_to(root):
+        raise ValueError(
+            f"'{path.name}' leads to {target}, outside the project {root}. Keep the file "
+            "in the project, or in ~/.praisonai, which may hold links."
+        )
+
+
 def _git_output(args, cwd) -> Optional[str]:
     """Run a git command and return stripped stdout, or None on any failure."""
     try:

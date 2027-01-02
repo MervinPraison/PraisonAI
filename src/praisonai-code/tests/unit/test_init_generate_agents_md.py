@@ -22,7 +22,7 @@ def _run_init(tmp_path: Path, **kwargs) -> None:
     class _Ctx:
         invoked_subcommand = None
 
-    with patch.object(init_mod, "get_git_root", return_value=tmp_path):
+    with patch.object(init_mod, "project_root", return_value=tmp_path):
         init_mod.init(_Ctx(), global_=kwargs.get("global_", False),
                       force=kwargs.get("force", False),
                       generate=kwargs.get("generate", False))
