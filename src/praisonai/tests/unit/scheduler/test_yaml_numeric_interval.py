@@ -61,3 +61,22 @@ def test_yaml_rejects_zero_before_creating_the_ticker(tmp_path, key, value):
 def test_validated_periodic_formats_match_the_ticker(interval, seconds):
     validate_schedule_config({"interval": interval})
     assert ScheduleTicker(interval).seconds_until_next() == seconds
+
+
+def test_empty_schedule_block_uses_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "agents.yaml"
+    path.write_text(
+        "agents:\n"
+        "  - name: Monitor\n"
+        "task: check\n"
+        "schedule:\n",
+        encoding="utf-8",
+    )
+
+    _, schedule_config = load_agent_yaml_with_schedule(str(path))
+
+    assert schedule_config["interval"] == "hourly"
+    assert schedule_config["max_retries"] == 3
+    validate_schedule_config(schedule_config)
