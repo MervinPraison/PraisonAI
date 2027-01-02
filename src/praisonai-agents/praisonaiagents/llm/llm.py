@@ -5773,36 +5773,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     # Optionally display reasoning if present
                     if verbose and reasoning_content:
-                        _get_display_functions()['display_interaction'](
-                            "Reflection reasoning:",
-                            f"Reflection result:\n{reflection_text}",
-                            _display_prefix=reasoning_content,
-                            _intermediate=True,
-                            markdown=markdown,
-                            generation_time=time.time() - start_time,
-                            console=self.console,
-                            agent_name=agent_name,
-                            agent_role=agent_role,
-                            agent_tools=agent_tools,
-                            task_name=task_name,
-                            task_description=task_description,
-                            task_id=task_id
-                        )
+                        self._show_interaction("Reflection reasoning:", f"Reflection result:\n{reflection_text}", start_time,
+                                               details, intermediate=True, _display_prefix=reasoning_content)
                     elif verbose:
-                        _get_display_functions()['display_interaction'](
-                            "Self-reflection (non-streaming):",
-                            reflection_text,
-                            _intermediate=True,
-                            markdown=markdown,
-                            generation_time=time.time() - start_time,
-                            console=self.console,
-                            agent_name=agent_name,
-                            agent_role=agent_role,
-                            agent_tools=agent_tools,
-                            task_name=task_name,
-                            task_description=task_description,
-                            task_id=task_id
-                        )
+                        self._show_interaction("Self-reflection (non-streaming):", reflection_text, start_time,
+                                               details, intermediate=True)
                 else:
                     # Existing streaming approach
                     if verbose:
@@ -5851,19 +5826,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     if satisfactory and reflection_count >= min_reflect - 1:
                         if verbose and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](prompt, response_text, markdown=markdown,
-                                             generation_time=time.time() - start_time, console=self.console,
-                                             agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                             task_name=task_name, task_description=task_description, task_id=task_id)
+                            self._show_interaction(prompt, response_text, start_time, details)
                             interaction_displayed = True
                         return _prepare_return_value(response_text)
 
                     if reflection_count >= max_reflect - 1:
                         if verbose and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](prompt, response_text, markdown=markdown,
-                                             generation_time=time.time() - start_time, console=self.console,
-                                             agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                             task_name=task_name, task_description=task_description, task_id=task_id)
+                            self._show_interaction(prompt, response_text, start_time, details)
                             interaction_displayed = True
                         return _prepare_return_value(response_text)
 
@@ -5917,10 +5886,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     reflection_count += 1
                     if reflection_count >= max_reflect:
                         if verbose and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](prompt, response_text, markdown=markdown,
-                                             generation_time=time.time() - start_time, console=self.console,
-                                             agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                             task_name=task_name, task_description=task_description, task_id=task_id)
+                            self._show_interaction(prompt, response_text, start_time, details)
                             interaction_displayed = True
                         return _prepare_return_value(response_text)
                     continue
@@ -5932,9 +5898,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
             # If we've exhausted reflection attempts
             if verbose and not interaction_displayed:
-                _get_display_functions()['display_interaction'](prompt, response_text, markdown=markdown,
-                                 generation_time=time.time() - start_time, console=self.console,
-                                 task_name=task_name, task_description=task_description, task_id=task_id)
+                self._show_interaction(prompt, response_text, start_time, {k: v for k, v in details.items() if not k.startswith("agent_")})
                 interaction_displayed = True
             return _prepare_return_value(response_text)
 
