@@ -165,10 +165,9 @@ anyhow = "1"                                       # Error context (command line
 clap = { version = "4", features = ["derive"] }   # CLI parsing
 tracing = "0.1"                                    # Logging
 uuid = { version = "1", features = ["v4"] }       # Session IDs
-reqwest = { version = "0.12", default-features = false, features = [
-    "json", "stream", "multipart", "http2", "macos-system-configuration",
-    "rustls-tls-native-roots", "rustls-tls-webpki-roots",
-] }                                                # HTTP client (rustls, no OpenSSL; trusts the system store plus the bundled Mozilla roots)
+reqwest = { version = "0.13", default-features = false, features = [
+    "json", "query", "stream", "multipart", "http2", "system-proxy", "rustls",
+] }                                                # HTTP client (rustls + OS trust store, no OpenSSL)
 ```
 
 ---
