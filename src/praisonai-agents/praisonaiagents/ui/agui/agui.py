@@ -39,6 +39,14 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+_STORE_BULK_METHODS = (
+    "add_message",
+    "add_user_message",
+    "add_assistant_message",
+    "update_session_metadata",
+)
+
+
 def _same_message(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return (
         a.get("role") == b.get("role")
@@ -96,11 +104,12 @@ async def _sync_client_history(entity: Any, history: List[Dict[str, Any]]) -> No
         if pending:
             hist_idx = 0
             for pmsg in pending:
-                while hist_idx < restored_matched and not _same_message(history[hist_idx], pmsg):
-                    hist_idx += 1
-                if hist_idx < restored_matched:
-                    to_persist.append(history[hist_idx])
-                    hist_idx += 1
+                scan = hist_idx
+                while scan < restored_matched and not _same_message(history[scan], pmsg):
+                    scan += 1
+                if scan < restored_matched:
+                    to_persist.append(history[scan])
+                    hist_idx = scan + 1
         if restored_matched == len(restored) and restored_matched < len(history):
             to_persist.extend(history[restored_matched:])
         remaining: List[Dict[str, Any]] = []
@@ -117,9 +126,25 @@ async def _sync_client_history(entity: Any, history: List[Dict[str, Any]]) -> No
                         remaining = to_persist[idx:]
                         break
             elif not has_auto_save and has_session_store and hasattr(entity, "_persist_messages"):
-                ok = await asyncio.to_thread(entity._persist_messages, to_persist)
-                if ok is False:
-                    remaining = to_persist
+                store = getattr(entity, "_session_store", None)
+                from praisonaiagents.agent.memory_mixin import _uses_built_in
+
+                bulk_store = (
+                    store is not None
+                    and hasattr(type(store), "_append_messages")
+                    and all(hasattr(store, name) for name in _STORE_BULK_METHODS)
+                    and _uses_built_in(store, *_STORE_BULK_METHODS)
+                )
+                if bulk_store:
+                    ok = await asyncio.to_thread(entity._persist_messages, to_persist)
+                    if ok is False:
+                        remaining = to_persist
+                else:
+                    for idx, msg in enumerate(to_persist):
+                        ok = await asyncio.to_thread(entity._persist_messages, [msg])
+                        if ok is False:
+                            remaining = to_persist[idx:]
+                            break
         entity._agui_pending_persist = remaining
 
 class AGUI:

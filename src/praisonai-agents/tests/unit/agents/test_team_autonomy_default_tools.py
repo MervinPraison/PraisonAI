@@ -228,4 +228,72 @@ def test_ensure_goal_autonomy_does_not_overwrite_approval_backend():
     guarded._ensure_goal_autonomy()
     assert guarded._approval_backend is backend
     assert not isinstance(guarded._approval_backend, AutoApproveBackend)
+    assert getattr(guarded, "_autonomy_level_for_approval", None) is None
+
+
+def test_bridge_autonomy_level_full_auto_overrides_default_backend_but_preserves_explicit():
+    from praisonaiagents.approval.backends import AutoApproveBackend, ConsoleBackend
+
+    # Default auto-attached TTY backend (attached_by_default=True) is overridden by full_auto.
+    tty_agent = Agent(name="tty_member", instructions="x", output="silent")
+    default_backend = ConsoleBackend()
+    default_backend.attached_by_default = True
+    tty_agent._approval_backend = default_backend
+
+    AgentTeam(
+        agents=[tty_agent],
+        tasks=[Task(description="d", expected_output="o", agent=tty_agent)],
+        autonomy="full_auto",
+        output="silent",
+    )
+    assert isinstance(tty_agent._approval_backend, AutoApproveBackend)
+
+    # Explicit/host backend with attached_by_default=False is preserved.
+    host_agent = Agent(name="host_member", instructions="x", output="silent")
+    host_backend = ConsoleBackend()
+    host_backend.attached_by_default = False
+    host_agent._approval_backend = host_backend
+
+    host_agent._bridge_autonomy_level("full_auto")
+    assert host_agent._approval_backend is host_backend
+    assert not isinstance(host_agent._approval_backend, AutoApproveBackend)
+
+
+def test_ensure_goal_autonomy_restores_backend_and_level_on_exception(monkeypatch):
+    from praisonaiagents.approval.backends import AutoApproveBackend, ConsoleBackend
+
+    # Case 1: agent with default backend and prior autonomy level.
+    agent = Agent(name="failing_goal", instructions="x", output="silent")
+    default_backend = ConsoleBackend()
+    default_backend.attached_by_default = True
+    agent._approval_backend = default_backend
+    agent._autonomy_level_for_approval = "suggest"
+
+    def _failing_init_autonomy(_config):
+        agent._bridge_autonomy_level("full_auto")
+        assert isinstance(agent._approval_backend, AutoApproveBackend)
+        assert agent._autonomy_level_for_approval == "full_auto"
+        raise RuntimeError("init autonomy failed")
+
+    monkeypatch.setattr(agent, "_init_autonomy", _failing_init_autonomy)
+    with pytest.raises(RuntimeError, match="init autonomy failed"):
+        agent._ensure_goal_autonomy()
+
+    assert agent._approval_backend is default_backend
+    assert agent._autonomy_level_for_approval == "suggest"
+
+    # Case 2: plain agent with None backend and unset level.
+    plain = Agent(name="failing_plain_goal", instructions="x", output="silent")
+    plain._approval_backend = None
+
+    def _failing_plain_init(_config):
+        plain._bridge_autonomy_level("full_auto")
+        raise RuntimeError("plain init failed")
+
+    monkeypatch.setattr(plain, "_init_autonomy", _failing_plain_init)
+    with pytest.raises(RuntimeError, match="plain init failed"):
+        plain._ensure_goal_autonomy()
+
+    assert plain._approval_backend is None
+    assert plain._autonomy_level_for_approval is None
 

@@ -4439,11 +4439,12 @@ Your Role: {self.role}
         # During __init__, _approval_config is not set yet (assigned later),
         # so the block below only fires for post-construction _init_autonomy().
         self._autonomy_level_for_approval = level
+        existing = getattr(self, "_approval_backend", None)
         if (
             level == "full_auto"
             and hasattr(self, "_approval_config")
             and (self._approval_config is False or self._approval_config is None)
-            and getattr(self, "_approval_backend", None) is None
+            and (existing is None or getattr(existing, "attached_by_default", False) is True)
         ):
             from ..approval.backends import AutoApproveBackend
             self._approval_backend = AutoApproveBackend()
