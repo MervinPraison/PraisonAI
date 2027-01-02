@@ -25,12 +25,14 @@ import re
 import threading
 import time
 import weakref
+from collections import deque
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from .._lockmap import LockMap
+from ._redis_turn_lock import TurnLockUnavailableError
 from ._model_override import (
     MODEL_OVERRIDE_METADATA_KEY,
     ModelOverride,
@@ -368,6 +370,10 @@ def warn_unlinked_memories(*agents: Any) -> None:
 
 
 class BotSessionManager:
+    # Backoff for retrying a schedule continuation append while a fail-closed
+    # distributed turn lock is unavailable (the append still takes the lease).
+    _APPEND_RETRY_INITIAL_SECONDS = 1.0
+    _APPEND_RETRY_MAX_SECONDS = 30.0
     """Lightweight per-user session store for bot agents.
 
     Usage inside a bot message handler::
@@ -444,6 +450,11 @@ class BotSessionManager:
         self._bot_key = ""
         self._last_active: Dict[str, float] = {}
         self._mirror_tasks: set = set()  # saves started by _add_mirror_entry_sync
+        self._pending_append_tasks: set = set()  # refused appends waiting for the turn lock
+        self._append_generation: Dict[str, int] = {}  # bumped by reset() per key
+        self._append_epoch = 0  # bumped by reset_all()
+        self._pending_append_queues: Dict[str, deque] = {}
+        self._pending_append_workers: Dict[str, asyncio.Task] = {}
         self._job_turn_tasks: set = set()  # turns started by finished background jobs
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
@@ -3578,9 +3589,16 @@ class BotSessionManager:
         while (now := time.monotonic()) < deadline:
             if self.running_turns():
                 self._last_work = now
-            elif not self._mirror_tasks and now - self._last_work >= _REPLY_GRACE_SECONDS:
+            elif (
+                not self._mirror_tasks
+                and not self._pending_append_tasks
+                and now - self._last_work >= _REPLY_GRACE_SECONDS
+            ):
                 break
             await asyncio.sleep(0.1)
+        # Pending appends either finish within the drain budget above or are
+        # stopped here, so no worker outlives the manager.
+        await self.stop_pending_appends()
         return self.running_turns()
 
     def running_turns(self) -> int:
@@ -4055,6 +4073,7 @@ class BotSessionManager:
         self._last_active.pop(storage_key, None)
         self._waiting_passive.pop(storage_key, None)
         self._last_reset[storage_key] = time.monotonic()
+        self._append_generation[storage_key] = self._append_generation.get(storage_key, 0) + 1
         # Clear any per-user model override (set via /model) so a "start fresh"
         # actually remedies a bad/unavailable model instead of every later turn
         # silently failing at the provider (Issue #4318). Overrides are keyed by
@@ -4343,6 +4362,7 @@ class BotSessionManager:
 
         self._histories.clear()
         self._rewrite_bases.clear()
+        self._append_epoch += 1  # invalidate pending continuation appends from before the reset
         # Clear prompt-prefix baselines alongside history so reopened sessions
         # each establish a fresh baseline (Issue #3352).
         self._prefix_sig.clear()
@@ -4413,10 +4433,70 @@ class BotSessionManager:
                 return list(history)
         return list(self._histories.get(storage_key, []))
 
+    def _append_token(self, key: str) -> Tuple[int, int]:
+        return (self._append_epoch, self._append_generation.get(key, 0))
+
     async def _append_delivered_exchange(
         self, key: str, prompt: str, result: str,
     ) -> None:
+        token = self._append_token(key)
+        if key in self._pending_append_workers:
+            # Reserve order: this exchange waits behind the one already in
+            # flight or queued for the same session.
+            self._pending_append_queues.setdefault(key, deque()).append((prompt, result, token))
+            worker = self._pending_append_workers[key]
+            if worker is None:
+                return  # first acquisition in flight; it starts the worker
+            if not worker.done():
+                return
+            # The worker finished but its done callback has not run yet; the
+            # new queue still needs a live worker.
+            self._start_append_worker(key)
+            return
+        self._pending_append_workers[key] = None  # first acquisition in flight
+        try:
+            await self._append_delivered_exchange_locked(key, prompt, result, token)
+        except TurnLockUnavailableError:
+            queue = self._pending_append_queues.setdefault(key, deque())
+            queue.appendleft((prompt, result, token))
+            self._start_append_worker(key)
+            return
+        except asyncio.CancelledError:
+            if self._pending_append_workers.get(key, "missing") is None:
+                self._pending_append_workers.pop(key, None)
+            self._pending_append_queues.pop(key, None)  # shutdown: discard queued exchanges
+            raise
+        except BaseException:
+            if self._pending_append_workers.get(key, "missing") is None:
+                self._pending_append_workers.pop(key, None)
+            if self._pending_append_queues.get(key):
+                self._start_append_worker(key)
+            else:
+                self._pending_append_queues.pop(key, None)
+            raise
+        if self._pending_append_workers.get(key, "missing") is None:
+            self._pending_append_workers.pop(key, None)
+        if self._pending_append_queues.get(key):
+            self._start_append_worker(key)
+
+    def _start_append_worker(self, key: str) -> None:
+        task = asyncio.get_running_loop().create_task(self._drain_pending_appends(key))
+        self._pending_append_workers[key] = task
+        self._pending_append_tasks.add(task)
+
+        def _done(finished: asyncio.Task, pending_key: str = key) -> None:
+            self._pending_append_tasks.discard(finished)
+            if self._pending_append_workers.get(pending_key) is finished:
+                self._pending_append_workers.pop(pending_key, None)
+
+        task.add_done_callback(_done)
+
+    async def _append_delivered_exchange_locked(
+        self, key: str, prompt: str, result: str, token: Optional[Tuple[int, int]] = None,
+    ) -> bool:
         async with self._locks.get(key):
+            if token is not None and token != self._append_token(key):
+                return False  # session was reset while this append waited
             # Let a failed read abort the append rather than replace history.
             history = (
                 self._read_rewrite_history(key) if self._store is not None
@@ -4428,6 +4508,41 @@ class BotSessionManager:
             ))
             self._save_history_for_key(key, history)
             self._last_active[key] = time.monotonic()
+            return True
+
+    async def _drain_pending_appends(self, key: str) -> None:
+        queue = self._pending_append_queues[key]
+        delay = self._APPEND_RETRY_INITIAL_SECONDS
+        try:
+            while queue:
+                prompt, result, token = queue[0]
+                if token != self._append_token(key):
+                    queue.popleft()  # session reset while this exchange waited
+                    continue
+                try:
+                    await self._append_delivered_exchange_locked(key, prompt, result, token)
+                except TurnLockUnavailableError:
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, self._APPEND_RETRY_MAX_SECONDS)
+                    continue
+                except Exception:
+                    logger.warning("BotOS: scheduled delivery history update failed", exc_info=True)
+                    queue.popleft()  # drop only the failed head; keep later exchanges
+                    delay = self._APPEND_RETRY_INITIAL_SECONDS
+                    continue
+                queue.popleft()
+                delay = self._APPEND_RETRY_INITIAL_SECONDS
+        finally:
+            self._pending_append_queues.pop(key, None)
+
+    async def stop_pending_appends(self) -> None:
+        """Cancel queued delivered-history appends at shutdown and drop them."""
+        tasks = [task for task in self._pending_append_tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._pending_append_queues.clear()
 
     def seed_history(
         self, storage_key: str, history: List[Dict[str, Any]]
