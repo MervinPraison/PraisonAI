@@ -179,6 +179,12 @@ class UnifiedDelivery:
                 msg = await self.bot.send_message(channel_id, chunk, **kwargs)
             except Exception as exc:
                 if idx > 0:
+                    await self._park_unsent_chunks(
+                        channel_id,
+                        chunks[idx + 1 :],
+                        exc,
+                        thread_id=kwargs.get("thread_id", ""),
+                    )
                     marked = mark_partial_delivery(exc)
                     if marked is not exc:
                         raise marked from exc
@@ -282,12 +288,18 @@ class UnifiedDelivery:
             
             # Send remaining chunks as new messages (chunk 0 is already posted/edited,
             # so any failure here must mark partial delivery to prevent outer replay).
-            for chunk in chunks[1:]:
+            for idx, chunk in enumerate(chunks[1:], 1):
                 if caps.needs_rate_limit:
                     await self._acquire_rate_limit(channel_id)
                 try:
                     msg = await self.bot.send_message(channel_id, chunk)
                 except Exception as exc:
+                    await self._park_unsent_chunks(
+                        channel_id,
+                        chunks[idx + 1 :],
+                        exc,
+                        thread_id=kwargs.get("thread_id", ""),
+                    )
                     marked = mark_partial_delivery(exc)
                     if marked is not exc:
                         raise marked from exc
@@ -307,6 +319,49 @@ class UnifiedDelivery:
         
         return messages
     
+    async def _park_unsent_chunks(
+        self,
+        channel_id: str,
+        remaining_chunks: List[str],
+        exc: BaseException,
+        thread_id: str = "",
+    ) -> None:
+        """Best-effort park trailing chunks that never ran after a mid-sequence failure."""
+        if not remaining_chunks:
+            return
+        dlq = getattr(self.bot, "_outbound_dlq", None)
+        if dlq is None:
+            return
+        enqueue = getattr(dlq, "enqueue_outbound", None)
+        if not callable(enqueue):
+            return
+        if not hasattr(type(dlq), "enqueue_outbound"):
+            import inspect
+
+            if not inspect.iscoroutinefunction(enqueue):
+                return
+        try:
+            platform = getattr(self.bot, "platform", "") or ""
+            if not isinstance(platform, str) or not platform:
+                caps_platform = getattr(self.capabilities, "platform", None)
+                platform = getattr(caps_platform, "value", "") or (
+                    caps_platform if isinstance(caps_platform, str) else ""
+                )
+            extra = {"thread_id": str(thread_id)} if thread_id else {}
+            await enqueue(
+                platform=platform,
+                channel_id=str(channel_id),
+                reply_text="\n".join(remaining_chunks),
+                error=f"{type(exc).__name__}: {exc}",
+                **extra,
+            )
+        except Exception as dlq_exc:  # noqa: BLE001 — best-effort preservation
+            logger.warning(
+                "Failed to park unsent trailing chunks for %s: %s",
+                channel_id,
+                dlq_exc,
+            )
+
     async def _show_typing(self, channel_id: str) -> None:
         """Show typing indicator for a few seconds.
         

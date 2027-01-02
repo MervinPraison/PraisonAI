@@ -419,3 +419,226 @@ class TestOutboundRowInFlight:
         assert await self._replay(dlq) == ["old"]
         await dlq.finish_outbound(row)
         assert dlq.size() == 0
+
+
+# ─── Hardening: stored_parts redelivery + task-scoped ContextVar ─────
+class TestOutboundRedeliverySafety:
+    """Regression tests for stored_parts redelivery safety and concurrent task isolation."""
+
+    @pytest.mark.asyncio
+    async def test_stored_parts_redelivery_chunk0_failure_preserves_full_row(self, tmp_path):
+        """When chunk 0 fails inside stored_parts during redeliver(), the DLQ row
+        must keep the untouched original reply_text and reply_to (never overwritten
+        with chunks[-1]), begin_outbound must not be called upfront, and
+        release_outbound(-1, ...) must never be called."""
+        from praisonai_bot.bots._dlq import OutboundDLQ
+        from praisonai_bot.bots._resilience import (
+            BackoffPolicy,
+            deliver_with_retry,
+            stored_parts,
+        )
+
+        dlq = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+        parts = ["chunk-0", "chunk-1", "chunk-2"]
+        full_text = "\n".join(parts)
+        await dlq.enqueue_outbound(
+            platform="slack",
+            channel_id="C1",
+            reply_text=full_text,
+            error="initial outage",
+            thread_id="t1",
+            reply_to="r-orig",
+        )
+
+        begin_calls = []
+        release_calls = []
+        orig_begin = dlq.begin_outbound
+        orig_release = dlq.release_outbound
+
+        async def spy_begin(**kwargs):
+            begin_calls.append(kwargs)
+            return await orig_begin(**kwargs)
+
+        async def spy_release(row_id, error):
+            release_calls.append((row_id, error))
+            return await orig_release(row_id, error)
+
+        dlq.begin_outbound = spy_begin
+        dlq.release_outbound = spy_release
+
+        async def send_chunk0_fails(entry):
+            chunks = entry.reply_text.split("\n")
+            async with stored_parts(
+                dlq,
+                entry.platform,
+                chunks,
+                channel_id=entry.channel_id,
+                thread_id=entry.thread_id,
+                reply_to=entry.reply_to,
+            ):
+                for idx, part in enumerate(chunks):
+                    async def _fail():
+                        raise ConnectionRefusedError("down on chunk 0")
+
+                    await deliver_with_retry(
+                        _fail,
+                        policy=BackoffPolicy(max_attempts=1, initial_ms=1, max_ms=1, jitter=0),
+                        platform=entry.platform,
+                        parked_store=dlq,
+                        reply_data={
+                            "channel_id": entry.channel_id,
+                            "reply_text": part,
+                            "thread_id": entry.thread_id,
+                            "reply_to": entry.reply_to if idx == 0 else "",
+                        },
+                    )
+
+        delivered = await dlq.redeliver(send_chunk0_fails)
+        assert delivered == 0
+        assert begin_calls == []
+        assert release_calls == []
+        entries = dlq.list()
+        assert len(entries) == 1
+        assert entries[0].reply_text == full_text
+        assert entries[0].reply_to == "r-orig"
+        assert entries[0].attempts == 1
+
+    @pytest.mark.asyncio
+    async def test_stored_parts_redelivery_chunk1_failure_advances_row_in_place(self, tmp_path):
+        """When chunk 0 succeeds and chunk 1 fails inside stored_parts during
+        redeliver(), the claimed DLQ row advances in place to chunks[1:] with
+        reply_to='' and the next redeliver sends only the unsent remainder."""
+        from praisonai_bot.bots._dlq import OutboundDLQ
+        from praisonai_bot.bots._resilience import (
+            BackoffPolicy,
+            deliver_with_retry,
+            stored_parts,
+        )
+
+        dlq = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+        await dlq.enqueue_outbound(
+            platform="telegram",
+            channel_id="42",
+            reply_text="part-0\npart-1\npart-2",
+            error="initial outage",
+            thread_id="topic-9",
+            reply_to="msg-7",
+        )
+
+        sent = []
+        fail_once = {"target": "part-1"}
+
+        async def send_chunks(entry):
+            chunks = entry.reply_text.split("\n")
+            async with stored_parts(
+                dlq,
+                entry.platform,
+                chunks,
+                channel_id=entry.channel_id,
+                thread_id=entry.thread_id,
+                reply_to=entry.reply_to,
+            ):
+                for idx, part in enumerate(chunks):
+                    async def _send(p=part):
+                        if fail_once["target"] == p:
+                            fail_once["target"] = None
+                            raise ConnectionRefusedError("down on part-1")
+                        sent.append(p)
+                        return {"ok": True}
+
+                    await deliver_with_retry(
+                        _send,
+                        policy=BackoffPolicy(max_attempts=1, initial_ms=1, max_ms=1, jitter=0),
+                        platform=entry.platform,
+                        parked_store=dlq,
+                        reply_data={
+                            "channel_id": entry.channel_id,
+                            "reply_text": part,
+                            "thread_id": entry.thread_id,
+                            "reply_to": entry.reply_to if idx == 0 else "",
+                        },
+                    )
+
+        assert await dlq.redeliver(send_chunks) == 0
+        assert sent == ["part-0"]
+        entries = dlq.list()
+        assert len(entries) == 1
+        assert entries[0].reply_text == "part-1\npart-2"
+        assert entries[0].reply_to == ""
+
+        # Second redelivery sends only the unsent remainder and deletes the row.
+        assert await dlq.redeliver(send_chunks) == 1
+        assert sent == ["part-0", "part-1", "part-2"]
+        assert dlq.size() == 0
+
+    @pytest.mark.asyncio
+    async def test_concurrent_redeliver_tasks_are_isolated_via_contextvar(self, tmp_path):
+        """Two concurrent redeliver() calls on the same OutboundDLQ instance must
+        not clobber each other's redelivery state, and an unrelated task sending
+        the exact same payload must not be falsely suppressed."""
+        import asyncio
+        from praisonai_bot.bots._dlq import OutboundDLQ
+
+        dlq = OutboundDLQ(path=tmp_path / "outbound.sqlite")
+        await dlq.enqueue_outbound(
+            platform="slack", channel_id="C1", reply_text="alpha", error="e1",
+        )
+        await dlq.enqueue_outbound(
+            platform="slack", channel_id="C2", reply_text="beta", error="e2",
+        )
+
+        task1_in_send = asyncio.Event()
+        task2_in_send = asyncio.Event()
+        task1_done = asyncio.Event()
+        observations = {}
+
+        async def send1(entry):
+            assert entry.channel_id == "C1"
+            task1_in_send.set()
+            await task2_in_send.wait()
+            observations["task1_sig"] = dlq._redelivering
+            # Task 1 succeeds and exits while Task 2 is still in flight.
+
+        async def send2(entry):
+            assert entry.channel_id == "C2"
+            task2_in_send.set()
+            # Wait until Task 1 has completely finished its _redeliver_one finally block.
+            await task1_done.wait()
+            observations["task2_sig_after_task1_exit"] = dlq._redelivering
+            # Nested re-park inside Task 2 must STILL be suppressed (-1).
+            nested = await dlq.enqueue_outbound(
+                platform="slack", channel_id="C2", reply_text="beta", error="still down",
+            )
+            observations["task2_nested_row"] = nested
+            raise ConnectionError("still down")
+
+        async def run_task1():
+            try:
+                return await dlq.redeliver(send1, limit=1)
+            finally:
+                task1_done.set()
+
+        t1 = asyncio.create_task(run_task1())
+        await task1_in_send.wait()
+        # Task 2 claims C2 (C1 is already claimed in _sending by Task 1).
+        t2 = asyncio.create_task(dlq.redeliver(send2, limit=2))
+        await task2_in_send.wait()
+
+        # Unrelated task (outside redeliver) sees _redelivering is None and can
+        # still enqueue a genuinely new reply even with the same text/channel.
+        assert dlq._redelivering is None
+        unrelated_row = await dlq.enqueue_outbound(
+            platform="slack", channel_id="C2", reply_text="beta", error="unrelated",
+        )
+        assert unrelated_row != -1
+
+        r1, r2 = await asyncio.gather(t1, t2)
+        assert r1 == 1
+        assert r2 == 0
+        assert observations["task1_sig"] is not None
+        assert observations["task2_sig_after_task1_exit"] is not None
+        assert observations["task2_sig_after_task1_exit"][1] == "C2"
+        assert observations["task2_nested_row"] == -1
+        assert dlq._redelivering is None
+        # C1 deleted; C2 original kept + unrelated new row persisted (2 rows, no dup from Task 2).
+        assert dlq.size() == 2

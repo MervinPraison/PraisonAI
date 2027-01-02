@@ -719,6 +719,10 @@ class ConnectionMonitor:
 _sending_preview = ContextVar("sending_preview", default=False)
 # Rows of ``stored_parts``: the next send takes the first one.
 _stored_rows: ContextVar[Optional[List[int]]] = ContextVar("stored_rows", default=None)
+# Settler for active-redelivery ``stored_parts``: (store, advance_callback).
+_stored_row_settler: ContextVar[
+    Optional[tuple[Any, Callable[[], Awaitable[None]]]]
+] = ContextVar("stored_row_settler", default=None)
 
 
 @asynccontextmanager
@@ -737,7 +741,47 @@ async def stored_parts(
         parts: The texts, in the order in which they are sent.
         target: ``channel_id``, ``thread_id`` and ``reply_to`` of the rows.
     """
-    rows: List[int] = []
+    active_id: Optional[int] = None
+    if hasattr(type(store), "_active_redelivery_id"):
+        active_id = store._active_redelivery_id(
+            platform,
+            target.get("channel_id") or "",
+            target.get("thread_id") or "",
+        )
+
+    if active_id is not None:
+        unsent = list(parts)
+        rows: List[int] = [-1] * len(unsent)
+
+        async def advance_redelivery() -> None:
+            if not unsent:
+                return
+            unsent.pop(0)
+            if unsent:
+                try:
+                    await store._advance_active_redelivery(
+                        active_id, "\n".join(unsent), reply_to=""
+                    )
+                except Exception as exc:
+                    logger.error(
+                        f"[{platform}] Failed to advance active redelivery remainder: {exc}"
+                    )
+
+        async def settle_active() -> None:
+            if rows:
+                rows.pop(0)
+            await advance_redelivery()
+
+        token = _stored_rows.set(rows)
+        settler_token = _stored_row_settler.set((store, advance_redelivery))
+        try:
+            yield settle_active
+        finally:
+            _stored_row_settler.reset(settler_token)
+            _stored_rows.reset(token)
+        return
+
+    rows = []
     reason = "an earlier part was not sent"
 
     async def settle(done: bool) -> None:
@@ -750,6 +794,7 @@ async def stored_parts(
             logger.error(f"[{platform}] Failed to settle a stored part: {exc}")
 
     token = _stored_rows.set(rows)
+    settler_token = _stored_row_settler.set(None)
     try:
         if hasattr(type(store), "begin_outbound"):
             try:
@@ -765,6 +810,7 @@ async def stored_parts(
         reason = "stopped during the send"
         raise
     finally:
+        _stored_row_settler.reset(settler_token)
         _stored_rows.reset(token)
         while rows:
             await settle(False)
@@ -814,11 +860,16 @@ async def deliver_with_retry(
         parked_store = None
     attempt = 0
     row_id: Optional[int] = None  # the stored reply; -1: a resend, whose caller keeps the row
+    on_sent: Optional[Callable[[], Awaitable[None]]] = None
 
     waiting = (_stored_rows.get() if parked_store is not None else None) or []
     # Asked of the type, because a mock has every attribute.
     if waiting:
         row_id = waiting.pop(0)
+        if row_id == -1:
+            settler = _stored_row_settler.get()
+            if settler is not None and settler[0] is parked_store:
+                on_sent = settler[1]
     elif hasattr(type(parked_store), "begin_outbound"):
         try:
             row_id = await parked_store.begin_outbound(platform=platform, **reply_data)
@@ -882,6 +933,8 @@ async def deliver_with_retry(
                     await parked_store.finish_outbound(row_id)
                 except Exception as dlq_exc:
                     logger.error(f"[{platform}] Failed to remove sent message from the store: {dlq_exc}")
+            elif on_sent is not None:
+                await on_sent()
             return result
 
 

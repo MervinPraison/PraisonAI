@@ -69,12 +69,24 @@ _RESTART_NOTICE_TEXTS: tuple[str, ...] = (
     "I was restarted before I could answer your message. Please send it again.",
 )
 
-# Active in-flight redelivery context for the current coroutine task:
-# (dlq_instance, entry_id, platform, channel_id, thread_id).
-# Scopes nested chunk/remainder updates to the exact redelivering task while
-# letting unrelated concurrent sends create their own DLQ rows.
-_ACTIVE_REDELIVERY: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
-    "_active_dlq_redelivery", default=None
+@dataclass
+class _ActiveRedelivery:
+    """Task-scoped state for an in-flight ``OutboundDLQ.redeliver()`` entry."""
+
+    dlq: "OutboundDLQ"
+    entry_id: int
+    platform: str
+    channel_id: str
+    thread_id: str
+    sig: tuple[str, str, str, str]
+
+
+# Active in-flight redelivery context for the current coroutine task.
+# Scopes nested chunk/remainder updates and park suppression to the exact
+# redelivering task while isolating concurrent redeliveries and letting
+# unrelated sends create their own DLQ rows.
+_ACTIVE_REDELIVERY: contextvars.ContextVar[Optional[_ActiveRedelivery]] = (
+    contextvars.ContextVar("_active_dlq_redelivery", default=None)
 )
 
 # (file, row id) of the outbound rows this process is sending. Shared, because
@@ -435,11 +447,16 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
     # a parked reply through the adapter's normal ``send_message``, a
     # re-failure re-enters ``enqueue_outbound`` via the resilience wrapper
     # and would create a *duplicate* row for the very reply ``replay`` is
-    # already keeping + re-attempting. We suppress **only that** nested
-    # re-park by matching the in-flight entry's identity — a *different*
-    # (genuinely new) reply that fails concurrently is still persisted, so
-    # the durable-outbound contract holds even during recovery.
-    _redelivering: Optional[tuple[str, str, str, str]] = None
+    # already keeping + re-attempting. State lives in ``_ACTIVE_REDELIVERY``
+    # (task-scoped ContextVar) so concurrent ``redeliver()`` calls on the same
+    # ``OutboundDLQ`` instance are isolated per asyncio task.
+    @property
+    def _redelivering(self) -> Optional[tuple[str, str, str, str]]:
+        """In-flight redelivery signature for the current task, or ``None``."""
+        active = _ACTIVE_REDELIVERY.get()
+        if active is not None and active.dlq is self:
+            return active.sig
+        return None
 
     def __init__(self, path: Union[str, Path], *, account: str = "", **limits: int) -> None:
         # Bots of one platform share the default file; each resends its own replies.
@@ -553,6 +570,43 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             )
             conn.commit()
 
+    def _active_redelivery_id(
+        self, platform: str, channel_id: str, thread_id: str = ""
+    ) -> Optional[int]:
+        """Return the claimed entry id if this task is redelivering to the same target."""
+        active = _ACTIVE_REDELIVERY.get()
+        if (
+            active is not None
+            and active.dlq is self
+            and (str(platform), str(channel_id), str(thread_id or ""))
+            == (active.platform, active.channel_id, active.thread_id)
+        ):
+            return active.entry_id
+        return None
+
+    async def _advance_active_redelivery(
+        self, entry_id: int, remaining_text: str, reply_to: str = ""
+    ) -> None:
+        """Update the claimed redelivery row in place to the remaining unsent text."""
+        await asyncio.shield(
+            asyncio.get_running_loop().run_in_executor(
+                self._thread,
+                self._update_entry_payload_sync,
+                entry_id,
+                remaining_text,
+                reply_to,
+            )
+        )
+        active = _ACTIVE_REDELIVERY.get()
+        if active is not None and active.dlq is self and active.entry_id == entry_id:
+            active.sig = self._park_signature(
+                active.platform,
+                active.channel_id,
+                remaining_text,
+                active.thread_id,
+                reply_to,
+            )
+
     async def _suppress_nested_redelivery(
         self,
         platform: str,
@@ -568,26 +622,18 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         in place so a failure on chunk ``idx`` keeps a single row holding only
         the unsent suffix instead of creating a duplicate row.
         """
-        sig = self._park_signature(platform, channel_id, reply_text, thread_id, reply_to)
-        if self._redelivering is not None and self._redelivering == sig:
-            return True
         active = _ACTIVE_REDELIVERY.get()
-        if (
-            active is not None
-            and active[0] is self
-            and (platform, channel_id, thread_id) == (active[2], active[3], active[4])
+        if active is None or active.dlq is not self:
+            return False
+        sig = self._park_signature(platform, channel_id, reply_text, thread_id, reply_to)
+        if active.sig == sig:
+            return True
+        if (str(platform), str(channel_id), str(thread_id or "")) == (
+            active.platform,
+            active.channel_id,
+            active.thread_id,
         ):
-            entry_id = active[1]
-            await asyncio.shield(
-                asyncio.get_running_loop().run_in_executor(
-                    self._thread,
-                    self._update_entry_payload_sync,
-                    entry_id,
-                    reply_text,
-                    reply_to,
-                )
-            )
-            self._redelivering = sig
+            await self._advance_active_redelivery(active.entry_id, reply_text, reply_to)
             return True
         return False
 
@@ -865,15 +911,22 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
     ) -> bool:
         if prepare is not None:
             entry = replace(entry, reply_text=prepare(entry.reply_text))
-        # Scope the nested-park suppression to *this* entry only, so a re-failed
-        # redelivery keeps its single row while unrelated concurrent failures
-        # are still persisted (Issue #3862).
-        self._redelivering = self._park_signature(
+        # Scope the nested-park suppression to *this* task and entry only, so a
+        # re-failed redelivery keeps its single row while concurrent
+        # redeliveries or unrelated failures remain isolated (Issue #3862).
+        initial_sig = self._park_signature(
             entry.platform, entry.channel_id, entry.reply_text,
             entry.thread_id, entry.reply_to,
         )
         token = _ACTIVE_REDELIVERY.set(
-            (self, entry.id, entry.platform, entry.channel_id, entry.thread_id)
+            _ActiveRedelivery(
+                dlq=self,
+                entry_id=entry.id,
+                platform=entry.platform,
+                channel_id=entry.channel_id,
+                thread_id=entry.thread_id,
+                sig=initial_sig,
+            )
         )
         try:
             await send(entry)
@@ -888,7 +941,6 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             return False
         finally:
             _ACTIVE_REDELIVERY.reset(token)
-            self._redelivering = None
 
     _delete_entry = _DeadLetterStore._delete
 
