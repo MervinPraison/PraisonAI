@@ -94,3 +94,31 @@ def test_input_of_a_step_is_read_after_the_call(run, monkeypatch):
     monkeypatch.setattr(FakeAgent, "chat", lambda self, prompt: self.execute_tool("read_file", {"path": "a.txt"}))
     _, steps = run("go")
     assert steps[0][3] == "({'path': 'b.txt'},){}"
+
+
+@pytest.mark.parametrize("failing_type", ["tool_call", "chat"])
+def test_a_raising_callback_does_not_add_a_failed_step(monkeypatch, failing_type):
+    """Only a failed call is a failed step, not a callback that raised after a good one."""
+    monkeypatch.setattr("praisonaiagents.Agent", FakeAgent)
+    seen = []
+
+    def callback(step):
+        seen.append(step)
+        if step.action_type == failing_type:
+            raise RuntimeError("cannot print")
+
+    if failing_type == "tool_call":
+        monkeypatch.setattr(FakeAgent, "chat", lambda self, prompt: self.execute_tool("read_file"))
+    else:
+        monkeypatch.setattr(FakeAgent, "chat", lambda self, prompt: "answer")
+
+    result = tracker._run_tracked_task("go", [], 5, None, False, callback)
+
+    assert result.completion_reason == "error"
+    assert seen == result.steps
+    recorded = [(s.action_type, s.success) for s in seen]
+    if failing_type == "tool_call":
+        # The chat that made the call did fail.
+        assert recorded == [("tool_call", True), ("error", False)]
+    else:
+        assert recorded == [("chat", True)]

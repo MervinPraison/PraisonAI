@@ -251,102 +251,56 @@ When you have fully completed the task, say 'Task completed' or 'Done'.""",
     
     agent = Agent(**agent_kwargs)
     
-    # Wrap execute_tool to track tool calls
-    original_execute_tool = agent.execute_tool
-    
+    def track(call, inputs, ok, failed):
+        """Run *call* and record it as one step; *ok* and *failed* are its (type, name)."""
+        nonlocal step_number
+        step_number += 1
+        started = time.time()
+
+        def record(kind, output="", error=None):
+            step = TrackedStep(
+                # Read when the step ends: a chat gets the number of its last tool call.
+                step_number=step_number,
+                timestamp=datetime.now().isoformat(),
+                action_type=kind[0],
+                action_name=kind[1],
+                # Read after the call: execute_tool may change the arguments in place.
+                input_summary=_summarize_text(inputs()),
+                output_summary=_summarize_text(output),
+                duration_seconds=time.time() - started,
+                success=error is None,
+                error=error,
+            )
+            steps.append(step)
+            if step_callback:
+                step_callback(step)
+
+        try:
+            result = call()
+        except Exception as e:
+            record(failed, error=str(e))
+            raise
+        record(ok, output=str(result))
+        return result
+
+    original_execute_tool, original_chat = agent.execute_tool, agent.chat
+
     def tracked_execute_tool(tool_name, *args, **kwargs):
-        nonlocal step_number
-        step_number += 1
-        step_start = time.time()
         tools_used.add(tool_name)
-        
-        try:
-            result = original_execute_tool(tool_name, *args, **kwargs)
-            duration = time.time() - step_start
-            
-            step = TrackedStep(
-                step_number=step_number,
-                timestamp=datetime.now().isoformat(),
-                action_type="tool_call",
-                action_name=tool_name,
-                input_summary=_summarize_text(str(args) + str(kwargs)),
-                output_summary=_summarize_text(str(result)),
-                duration_seconds=duration,
-                success=True,
-            )
-            steps.append(step)
-            if step_callback:
-                step_callback(step)
-            return result
-        except Exception as e:
-            duration = time.time() - step_start
-            step = TrackedStep(
-                step_number=step_number,
-                timestamp=datetime.now().isoformat(),
-                action_type="tool_error",
-                action_name=tool_name,
-                input_summary=_summarize_text(str(args) + str(kwargs)),
-                output_summary="",
-                duration_seconds=duration,
-                success=False,
-                error=str(e),
-            )
-            steps.append(step)
-            if step_callback:
-                step_callback(step)
-            raise
-    
-    agent.execute_tool = tracked_execute_tool
-    
-    # Track chat calls
-    original_chat = agent.chat
-    
+        return track(
+            lambda: original_execute_tool(tool_name, *args, **kwargs),
+            lambda: str(args) + str(kwargs), ("tool_call", tool_name), ("tool_error", tool_name),
+        )
+
     def tracked_chat(prompt, *args, **kwargs):
-        nonlocal step_number
-        step_number += 1
-        step_start = time.time()
-        
-        try:
-            result = original_chat(prompt, *args, **kwargs)
-            duration = time.time() - step_start
-            
-            # Record step
-            step = TrackedStep(
-                step_number=step_number,
-                timestamp=datetime.now().isoformat(),
-                action_type="chat",
-                action_name="thinking",
-                input_summary=_summarize_text(prompt),
-                output_summary=_summarize_text(str(result)),
-                duration_seconds=duration,
-                success=True,
-            )
-            steps.append(step)
-            
-            if step_callback:
-                step_callback(step)
-            
-            return result
-        except Exception as e:
-            duration = time.time() - step_start
-            step = TrackedStep(
-                step_number=step_number,
-                timestamp=datetime.now().isoformat(),
-                action_type="error",
-                action_name="chat_error",
-                input_summary=_summarize_text(prompt),
-                output_summary="",
-                duration_seconds=duration,
-                success=False,
-                error=str(e),
-            )
-            steps.append(step)
-            if step_callback:
-                step_callback(step)
-            raise
-    
+        return track(
+            lambda: original_chat(prompt, *args, **kwargs),
+            lambda: prompt, ("chat", "thinking"), ("error", "chat_error"),
+        )
+
+    agent.execute_tool = tracked_execute_tool
     agent.chat = tracked_chat
-    
+
     # Run autonomous loop
     try:
         result = agent.run_autonomous(
