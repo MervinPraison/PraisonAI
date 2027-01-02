@@ -1086,6 +1086,13 @@ class GatewayHandler:
             cfg["schedules"] = schedules
             save()
             print(f"Added schedule '{name}' to {config_path}")
+            if pre_run:
+                from ...bots._config_compose import load_config_to_run
+
+                try:
+                    load_config_to_run(config_path)
+                except ValueError as exc:
+                    print(f"Note: the gateway does not start with this file yet. {exc}")
             return 0
 
         print("Usage: praisonai gateway schedule {add|list|remove} ...")

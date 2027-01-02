@@ -194,7 +194,10 @@ def run_shell_readiness_check(config_path: str) -> ShellReadinessResult:
     from praisonai_bot.bots._channel_access import channel_access_kwargs, channel_platform
     from praisonai_bot.bots._defaults import apply_bot_smart_defaults, enable_shell_tools
 
-    cfg = load_composed_yaml(config_path) or {}
+    try:
+        cfg = load_config_to_run(config_path) or {}  # a platform name below can be a command
+    except ValueError as exc:
+        return ShellReadinessResult(ok=False, message=str(exc))
 
     channels = cfg.get("channels") or {}
     agents_cfg = cfg.get("agents") or {}
@@ -366,9 +369,11 @@ def _preflight_settings(config_path: str) -> Dict[str, Any]:
     from praisonai_bot.bots._config_schema import GatewayPreflightSchema
 
     try:
-        cfg = load_composed_yaml(config_path) or {}
+        cfg = load_config_to_run(config_path) or {}  # a value below can be a command
     except OSError:
         return {}
+    except ValueError:  # the start that follows refuses the file and says why
+        return {"verify_turn": False}
     block = (cfg.get("gateway") or {}).get("preflight") or {}
     if not isinstance(block, dict):  # the start that follows refuses the file and says why
         return {"verify_turn": False}
@@ -667,7 +672,7 @@ def gateway_token_from_env() -> str:
 def resolve_gateway_auth_token(config_path: str) -> str:
     """The token that the gateway of ``config_path`` expects: its own setting first."""
     try:
-        gateway_cfg = (load_composed_yaml(config_path) or {}).get("gateway") or {}
+        gateway_cfg = (load_config_to_run(config_path) or {}).get("gateway") or {}
         token = resolve_env_token(gateway_cfg.get("auth_token"))
     except Exception:
         token = None

@@ -170,6 +170,8 @@ KNOWN_TOP_LEVEL_KEYS = {
     "migrated_schedules",
     # Coding CLI commands that an agents file may use ({trusted}); praisonaiagents.config.trust
     "cli_backend",
+    # Commands that a bot or gateway file may run ({trusted_commands}); praisonaiagents.config.trust
+    "gateway",
 }
 
 # Reserved keys in the plugins section; any other key is a per-plugin option map.
