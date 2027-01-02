@@ -1930,6 +1930,13 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         Returns how many turns still ran after ``timeout`` seconds and were cut.
         """
         deadline = time.monotonic() + timeout
+        # A tap on an approval card is an update, so keep fetching while a turn
+        # waits for one (#8952). New messages are answered with the restart notice.
+        pending = getattr(self._approval_backend, "has_pending", None)
+        if callable(pending) and pending() is True:
+            self._session._draining = True
+            while pending() and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
         await self.stop_fetching()
         if self._application is None or not self._application.running:
             return 0

@@ -2131,6 +2131,9 @@ class WebSocketGateway:
         self._on_quiesce: Optional[Callable[[], Any]] = None
         self._lifecycle_task: Optional[asyncio.Task] = None
         self._drain_marker_task: Optional[asyncio.Task] = None
+        # The drain window of a SIGTERM/SIGINT shutdown, and what is used of it (#8952).
+        self._shutdown_drain_timeout: Optional[float] = None
+        self._drain_spent = 0.0
         self._lifecycle_drain_timeout: Optional[float] = None
 
         # Issue #5170: opt-in out-of-band idle-session compaction. A background
@@ -3935,6 +3938,8 @@ class WebSocketGateway:
         async def announce_and_shutdown(sockets: Any = None) -> None:
             # SIGTERM and SIGINT end here without ``stop()`` (Issue #8066).
             await self._announce_drain()
+            # Approval answers arrive on these sockets, so wait before they close.
+            await self._drain_pending_approvals()
             # Not only in the ``finally`` of ``serve()``: uvicorn then raises the
             # signal again, and an unhandled SIGTERM ends the process at once.
             await self._close_tunnel()
@@ -5252,6 +5257,53 @@ class WebSocketGateway:
                 except Exception as e:
                     logger.error(f"Failed to persist timed-out session {session.session_id}: {e}")
 
+    def _has_pending_approvals(self) -> bool:
+        """Whether a turn waits for an answer from a person."""
+        if self._open_requests:
+            return True
+        try:
+            from .exec_approval import get_exec_approval_manager
+
+            if get_exec_approval_manager().has_waiters():
+                return True
+        except Exception as e:  # never block a shutdown on the queue
+            logger.debug("Could not read pending approvals: %s", e)
+        return any(
+            getattr(getattr(bot, "_approval_backend", None), "has_pending", lambda: False)() is True
+            for bot in self._channel_bots.values()
+        )
+
+    async def _drain_pending_approvals(self) -> None:
+        """Drain with the listeners still open while a turn waits on a person (#8952).
+
+        A signal closes the sockets before the ordinary drain runs, so the answer
+        could not arrive. Only with a drain timeout, whose window this shares.
+        """
+        self._drain_spent = 0.0
+        timeout = self._shutdown_drain_timeout
+        if not timeout or timeout <= 0 or not self._has_pending_approvals():
+            return
+        started = time.monotonic()
+        self._draining = True  # new messages are turned away from here on
+        logger.info("Waiting up to %.0fs for pending approvals before closing", timeout)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *[
+                        self._drain_channel_bot(name, bot, timeout)
+                        for name, bot in list(self._channel_bots.items())
+                    ],
+                    self._drain_active_sessions(reason="shutdown", timeout=timeout),
+                ),
+                timeout + 1.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Approvals still pending after the drain timeout")
+        except Exception as e:
+            logger.warning("Error draining before close: %s", e)
+        finally:
+            self._drain_spent = time.monotonic() - started
+
     async def _announce_drain(self) -> None:
         """Tell connected clients the shutdown is planned, not a crash (Issue #8066)."""
         async def announce() -> None:
@@ -5928,6 +5980,19 @@ class WebSocketGateway:
                 session = self._sessions.get(session_id)
                 if session:
                     content = data.get("content", "")
+                    # Issue #8952: a draining gateway takes no new turn, which it
+                    # could not finish. Answers, aborts and "/stop" still work.
+                    if self._draining and str(content).strip().lower() not in (
+                        "/stop", "stop", "/stop all", "/cancel",
+                    ):
+                        request_id = data.get("request_id")
+                        await self._send_to_client(client_id, {
+                            "type": "error", "code": "draining", "retryable": True,
+                            "message": "The gateway is restarting. Send the message again after it reconnects.",
+                            "session_id": session_id,
+                            **({"request_id": request_id} if isinstance(request_id, str) else {}),
+                        })
+                        return True
                     files: List[_InlineFile] = []
                     if data.get("attachments"):
                         # Issue #7100: running the turn without the files would
@@ -16742,6 +16807,8 @@ class WebSocketGateway:
         # Claim the state root BEFORE channels start: channel setup replays the
         # inbound journal, which a rejected second gateway must never touch.
         self._acquire_state_lock()
+        self._shutdown_drain_timeout = drain_timeout_cfg
+        self._drain_spent = 0.0
         self._managed_shutdown = True
         try:
             await _run_all()
@@ -16762,7 +16829,11 @@ class WebSocketGateway:
             if drain_timeout_cfg and drain_timeout_cfg > 0:
                 drain_deadline += float(drain_timeout_cfg)
             self._arm_shutdown_deadline(drain_deadline)
-            drain_overall_start = time.monotonic()
+            # The part of the window used while the listeners were open counts too.
+            drain_overall_start = time.monotonic() - self._drain_spent
+            channel_drain = drain_timeout_cfg
+            if channel_drain and self._drain_spent:
+                channel_drain = max(0.0, float(channel_drain) - self._drain_spent)
             try:
                 if self._config_watch_task:
                     self._config_watch_task.cancel()
@@ -16784,7 +16855,7 @@ class WebSocketGateway:
                 # shutdown drain: track elapsed across both phases so channel
                 # bots + websocket sessions don't sum to 2 * drain_timeout.
                 # No-op when unset (today's behaviour).
-                await self.stop_channels(drain_timeout=drain_timeout_cfg)
+                await self.stop_channels(drain_timeout=channel_drain)
                 if drain_timeout_cfg and drain_timeout_cfg > 0:
                     remaining = drain_timeout_cfg - (time.monotonic() - drain_overall_start)
                     if remaining > 0:

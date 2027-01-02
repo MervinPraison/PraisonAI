@@ -98,6 +98,10 @@ class PresentationApprovalBackend:
         except RuntimeError:
             pass
 
+    def has_pending(self) -> bool:
+        """Whether a turn waits for a tap on one of the cards."""
+        return any(not f.done() for f in self._handler._approval_futures.values())
+
     @property
     def handler(self) -> PresentationApprovalHandler:
         """The underlying durable, authorised approval handler."""

@@ -1162,6 +1162,11 @@ class ExecApprovalManager:
                 or visible_to in r.authorized_reviewers
             ]
 
+    def has_waiters(self) -> bool:
+        """Whether a turn of this process still waits on a pending request."""
+        with self._lock:
+            return any(r._future is not None and not r._future.done() for r in self._pending.values())
+
     def get_pending(self, request_id: str) -> Optional[PendingRequest]:
         """Get a single pending request by ID."""
         with self._lock:
