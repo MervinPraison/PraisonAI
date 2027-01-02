@@ -18,16 +18,16 @@ This report compares **Python SDK feature categories** against **Python document
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
 | ✅ AGUI | 1 | 5 | 1250 |
-| ✅ Agent | 22 | 67 | 22000 |
+| ✅ Agent | 22 | 67 | 22002 |
 | ✅ Agent-to-Agent (A2A) | 1 | 9 | 4140 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 834 |
 | ✅ Approval | 1 | 10 | 5703 |
 | ✅ Audio | 2 | 12 | 1076 |
 | ✅ Auto Generation | 5 | 12 | 4187 |
 | ✅ Autonomy | 3 | 7 | 3292 |
-| ✅ Bots | 7 | 45 | 18934 |
+| ✅ Bots | 7 | 45 | 18933 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 129 | 41117 |
+| ✅ CLI | 5 | 129 | 41126 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4839 |
@@ -43,7 +43,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 622 |
 | ✅ Files | 2 | 7 | 2971 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 119 | 46617 |
+| ✅ Gateway | 7 | 119 | 46631 |
 | ✅ Guardrails | 5 | 5 | 2895 |
 | ✅ Handoffs | 11 | 6 | 2889 |
 | ✅ Hooks | 2 | 9 | 5633 |
@@ -51,7 +51,7 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Knowledge | 4 | 18 | 5894 |
 | ✅ LLM | 3 | 20 | 8480 |
 | ✅ Loops | 4 | 6 | 1865 |
-| ✅ MCP | 1 | 72 | 19746 |
+| ✅ MCP | 1 | 72 | 19744 |
 | ✅ Memory | 6 | 18 | 7105 |
 | ✅ OCR | 2 | 1 | 291 |
 | ✅ Observability | 2 | 24 | 3085 |
@@ -63,9 +63,9 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Prompts | 2 | 9 | 2166 |
 | ✅ Providers | 1 | 52 | 9155 |
 | ✅ Query | 1 | 2 | 736 |
-| ✅ RAG | 5 | 14 | 2978 |
+| ✅ RAG | 5 | 14 | 2980 |
 | ✅ Realtime | 2 | 5 | 696 |
-| ✅ Reflection | 3 | 3 | 753 |
+| ✅ Reflection | 3 | 3 | 755 |
 | ✅ Retrieval | 2 | 4 | 1084 |
 | ✅ Routing | 1 | 2 | 434 |
 | ✅ Sandbox | 5 | 7 | 4235 |
@@ -75,12 +75,12 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Tasks | 2 | 10 | 3421 |
 | ✅ Telemetry | 1 | 2 | 644 |
 | ✅ Templates | 1 | 8 | 1806 |
-| ✅ Tools | 13 | 138 | 46106 |
+| ✅ Tools | 13 | 138 | 46107 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1313 |
 | ✅ Video | 2 | 13 | 2132 |
 | ✅ Vision | 2 | 1 | 354 |
-| ✅ Web | 3 | 10 | 3179 |
+| ✅ Web | 3 | 10 | 3177 |
 | ✅ Workflows | 5 | 23 | 11337 |
 
 ## Documentation Without Features
