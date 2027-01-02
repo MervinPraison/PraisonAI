@@ -48,7 +48,7 @@ This report compares **TypeScript/JavaScript SDK feature categories** against **
 | ✅ Failover | 5 | 1 | 143 |
 | ✅ Files | 18 | 1 | 258 |
 | ✅ Flow | 11 | 2 | 576 |
-| ✅ Gateway | 10 | 1 | 1086 |
+| ✅ Gateway | 10 | 1 | 1182 |
 | ✅ Guardrails | 19 | 3 | 673 |
 | ✅ Handoffs | 17 | 1 | 503 |
 | ✅ Hooks | 8 | 1 | 315 |

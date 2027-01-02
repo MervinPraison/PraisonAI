@@ -17,22 +17,22 @@ This report compares **Python SDK feature categories** against **Python document
 
 | Category | Features | Docs | Lines |
 |----------|----------|------|-------|
-| ✅ AGUI | 1 | 5 | 1187 |
-| ✅ Agent | 22 | 67 | 21836 |
+| ✅ AGUI | 1 | 5 | 1250 |
+| ✅ Agent | 22 | 67 | 22000 |
 | ✅ Agent-to-Agent (A2A) | 1 | 9 | 4140 |
 | ✅ Agent-to-User (A2U) | 1 | 3 | 834 |
 | ✅ Approval | 1 | 10 | 5703 |
 | ✅ Audio | 2 | 12 | 1076 |
 | ✅ Auto Generation | 5 | 12 | 4187 |
 | ✅ Autonomy | 3 | 7 | 3292 |
-| ✅ Bots | 7 | 45 | 18932 |
+| ✅ Bots | 7 | 45 | 18934 |
 | ✅ Budget | 1 | 1 | 287 |
-| ✅ CLI | 5 | 129 | 41074 |
+| ✅ CLI | 5 | 129 | 41117 |
 | ✅ Chunking | 2 | 1 | 295 |
 | ✅ Citations | 2 | 1 | 202 |
 | ✅ Code Execution | 2 | 14 | 4839 |
 | ✅ Conditions | 1 | 3 | 1674 |
-| ✅ Configuration | 3 | 8 | 3509 |
+| ✅ Configuration | 3 | 8 | 3522 |
 | ✅ Context Management | 16 | 37 | 13209 |
 | ✅ Deep Research | 8 | 2 | 614 |
 | ✅ Display | 6 | 3 | 734 |
@@ -43,20 +43,20 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Failover | 2 | 1 | 622 |
 | ✅ Files | 2 | 7 | 2971 |
 | ✅ Flow | 1 | 3 | 815 |
-| ✅ Gateway | 7 | 119 | 46587 |
+| ✅ Gateway | 7 | 119 | 46617 |
 | ✅ Guardrails | 5 | 5 | 2895 |
 | ✅ Handoffs | 11 | 6 | 2889 |
 | ✅ Hooks | 2 | 9 | 5633 |
 | ✅ Image | 1 | 12 | 1955 |
-| ✅ Knowledge | 4 | 18 | 5874 |
-| ✅ LLM | 3 | 20 | 8398 |
-| ✅ Loops | 4 | 5 | 1705 |
-| ✅ MCP | 1 | 72 | 19744 |
+| ✅ Knowledge | 4 | 18 | 5894 |
+| ✅ LLM | 3 | 20 | 8480 |
+| ✅ Loops | 4 | 6 | 1865 |
+| ✅ MCP | 1 | 72 | 19746 |
 | ✅ Memory | 6 | 18 | 7105 |
 | ✅ OCR | 2 | 1 | 291 |
 | ✅ Observability | 2 | 24 | 3085 |
 | ✅ Optimizer | 1 | 2 | 821 |
-| ✅ Output | 3 | 6 | 1794 |
+| ✅ Output | 3 | 6 | 1796 |
 | ✅ Parallel Execution | 3 | 2 | 547 |
 | ✅ Planning | 6 | 7 | 2149 |
 | ✅ Plugins | 8 | 10 | 5758 |
@@ -68,20 +68,20 @@ This report compares **Python SDK feature categories** against **Python document
 | ✅ Reflection | 3 | 3 | 753 |
 | ✅ Retrieval | 2 | 4 | 1084 |
 | ✅ Routing | 1 | 2 | 434 |
-| ✅ Sandbox | 5 | 7 | 4221 |
+| ✅ Sandbox | 5 | 7 | 4235 |
 | ✅ Security | 1 | 3 | 3620 |
 | ✅ Sessions | 4 | 20 | 9076 |
 | ✅ Skills | 6 | 15 | 5979 |
 | ✅ Tasks | 2 | 10 | 3421 |
 | ✅ Telemetry | 1 | 2 | 644 |
 | ✅ Templates | 1 | 8 | 1806 |
-| ✅ Tools | 13 | 138 | 45996 |
+| ✅ Tools | 13 | 138 | 46106 |
 | ✅ Tracing | 3 | 2 | 139 |
 | ✅ Vector Store | 1 | 12 | 1313 |
 | ✅ Video | 2 | 13 | 2132 |
 | ✅ Vision | 2 | 1 | 354 |
 | ✅ Web | 3 | 10 | 3179 |
-| ✅ Workflows | 5 | 23 | 11283 |
+| ✅ Workflows | 5 | 23 | 11337 |
 
 ## Documentation Without Features
 
