@@ -1892,7 +1892,7 @@
         }
       ],
       "python": {
-        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:6334",
+        "location": "src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:6358",
         "resolved_class": "ChatMixin"
       },
       "ts_only": [
