@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
-import hashlib
 import json
 import logging
 import os
@@ -16,7 +14,7 @@ from urllib.parse import urlsplit
 
 from praisonaiagents.computer.protocols import ComputerDriverProtocol, RealtimeEvent
 
-from ..audio.resampler import PCM16Resampler
+from ._ws_session import _AiohttpWSAdapter, _headers_argument, _WebSocketSession
 
 logger = logging.getLogger(__name__)
 
@@ -39,38 +37,7 @@ class OpenAIRealtimeConfig:
     rollover_s: float = ROLLOVER_INTERVAL_S
 
 
-class _AiohttpWSAdapter:
-    """Thin adapter exposing ``send``/``recv``/``close`` over an ``aiohttp`` WebSocket."""
-
-    def __init__(self, session: Any, ws: Any, ws_msg_type: Any) -> None:
-        self._session = session
-        self._ws = ws
-        self._WSMsgType = ws_msg_type
-
-    async def send(self, data: Any) -> None:
-        if isinstance(data, (bytes, bytearray)):
-            await self._ws.send_bytes(bytes(data))
-        else:
-            await self._ws.send_str(str(data))
-
-    async def recv(self) -> Any:
-        msg = await self._ws.receive()
-        if msg.type in (self._WSMsgType.TEXT, self._WSMsgType.BINARY):
-            return msg.data
-        if msg.type in (self._WSMsgType.CLOSE, self._WSMsgType.CLOSING, self._WSMsgType.CLOSED):
-            return None
-        if msg.type == self._WSMsgType.ERROR:
-            raise ConnectionError(f"aiohttp WebSocket error: {self._ws.exception()}")
-        return None
-
-    async def close(self) -> None:
-        try:
-            await self._ws.close()
-        finally:
-            await self._session.close()
-
-
-class OpenAIRealtimeSession:
+class OpenAIRealtimeSession(_WebSocketSession):
     """OpenAI Realtime WebSocket session implementing ``RealtimeSessionProtocol``.
 
     Key invariants:
@@ -86,6 +53,9 @@ class OpenAIRealtimeSession:
     """
 
     ROLLOVER_INTERVAL_S = ROLLOVER_INTERVAL_S
+    _NAME = "OpenAIRealtimeSession"
+    _READER_TASK_NAME = "openai-realtime-reader"
+    _log = logger
 
     def __init__(
         self,
@@ -97,28 +67,19 @@ class OpenAIRealtimeSession:
         frame_gate: Optional[Any] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.config = config or OpenAIRealtimeConfig()
-        self._transport = transport
-        self._owns_transport: bool = False
-        self._reader_task: Optional[asyncio.Task[Any]] = None
-        self._driver = driver
-        self._echo_gate = echo_gate
-        self._frame_gate = frame_gate
-        self._clock = clock
-        self._callbacks: List[Callable[[Any], Any]] = []
-        self._resamplers: Dict[int, PCM16Resampler] = {}
-
-        self.state: str = "disconnected"
+        super().__init__(
+            config or OpenAIRealtimeConfig(),
+            transport=transport,
+            driver=driver,
+            echo_gate=echo_gate,
+            frame_gate=frame_gate,
+            clock=clock,
+        )
         self.connected_at: Optional[float] = None
         self.rollover_count: int = 0
-        self._last_image_sent_at: Optional[float] = None
-        self._last_image_digest: Optional[str] = None
         self._image_seq: int = 0
         self._image_ring: Deque[str] = deque()
         self.evicted_image_ids: List[str] = []
-        self.dropped_frames_fps: int = 0
-        self.dropped_frames_static: int = 0
-        self.dropped_audio_echo: int = 0
         self.sent_events: List[Dict[str, Any]] = []
 
     def _uses_beta_protocol(self) -> bool:
@@ -163,27 +124,13 @@ class OpenAIRealtimeSession:
 
     async def _send_json(self, payload: Dict[str, Any]) -> None:
         self.sent_events.append(payload)
-        if self._transport is None:
-            return
-        send_fn = getattr(self._transport, "send", None)
-        if callable(send_fn):
-            res = send_fn(json.dumps(payload))
-            if asyncio.iscoroutine(res):
-                await res
+        await super()._send_json(payload)
 
-    def _emit_event(self, event: RealtimeEvent) -> None:
-        for cb in list(self._callbacks):
-            try:
-                cb(event)
-            except Exception as exc:
-                logger.warning("OpenAIRealtimeSession callback failed: %s", exc)
+    async def _dispatch(self, message: Mapping[str, Any]) -> None:
+        await self.handle_server_event(message)
 
-    def _safe_release_modifiers(self) -> None:
-        if self._driver is not None:
-            try:
-                self._driver.release_all_modifiers()
-            except Exception as exc:
-                logger.warning("Failed to release modifiers during rollover/disconnect: %s", exc)
+    def _on_line_lost(self) -> None:
+        self.connected_at = None
 
     async def _open_websocket(self) -> Any:
         api_key = self.config.api_key or os.environ.get("OPENAI_API_KEY") or ""
@@ -194,7 +141,7 @@ class OpenAIRealtimeSession:
         try:
             import websockets  # type: ignore
 
-            ws = await websockets.connect(url, additional_headers=headers)
+            ws = await websockets.connect(url, **{_headers_argument(websockets): headers})
             self._transport = ws
             self._owns_transport = True
             return ws
@@ -221,169 +168,6 @@ class OpenAIRealtimeSession:
         self._transport = adapter
         self._owns_transport = True
         return adapter
-
-    async def _close_transport(self) -> None:
-        if self._transport is not None:
-            close_fn = getattr(self._transport, "close", None)
-            if callable(close_fn):
-                try:
-                    res = close_fn()
-                    if asyncio.iscoroutine(res):
-                        await res
-                except Exception as exc:
-                    logger.debug("Ignoring OpenAIRealtimeSession transport close error: %s", exc)
-            if self._owns_transport:
-                self._transport = None
-                self._owns_transport = False
-
-    def _transport_supports_receive(self) -> bool:
-        if self._transport is None:
-            return False
-        return callable(getattr(self._transport, "recv", None)) or callable(
-            getattr(self._transport, "__aiter__", None)
-        )
-
-    @staticmethod
-    def _decode_incoming_message(raw: Any) -> Optional[Mapping[str, Any]]:
-        if raw is None:
-            return None
-        if isinstance(raw, Mapping):
-            return raw
-        if isinstance(raw, (bytes, bytearray)):
-            raw = raw.decode("utf-8", errors="replace")
-        if isinstance(raw, str):
-            parsed = json.loads(raw)
-            return parsed if isinstance(parsed, Mapping) else None
-        return None
-
-    async def _reader_loop(self, transport: Any) -> None:
-        my_task = asyncio.current_task()
-        recv_fn = getattr(transport, "recv", None)
-        use_recv = callable(recv_fn)
-        clean_eof = False
-        try:
-            if use_recv:
-                while (
-                    self._reader_task is my_task
-                    and self._transport is transport
-                    and self.state == "connected"
-                ):
-                    raw = recv_fn()
-                    if asyncio.iscoroutine(raw) or hasattr(raw, "__await__"):
-                        raw = await raw
-                    if raw is None:
-                        clean_eof = True
-                        break
-                    if self._reader_task is not my_task or self.state != "connected":
-                        break
-                    try:
-                        msg = self._decode_incoming_message(raw)
-                    except json.JSONDecodeError as exc:
-                        logger.warning("OpenAIRealtimeSession received invalid JSON: %s", exc)
-                        self._emit_event(
-                            RealtimeEvent(
-                                kind="error",
-                                text=f"invalid_json:{exc}",
-                                raw={"raw": str(raw)[:256]},
-                            )
-                        )
-                        continue
-                    if msg is not None:
-                        await self.handle_server_event(msg)
-            else:
-                async for raw in transport:
-                    if (
-                        self._reader_task is not my_task
-                        or self._transport is not transport
-                        or self.state != "connected"
-                    ):
-                        break
-                    if raw is None:
-                        continue
-                    try:
-                        msg = self._decode_incoming_message(raw)
-                    except json.JSONDecodeError as exc:
-                        logger.warning("OpenAIRealtimeSession received invalid JSON: %s", exc)
-                        self._emit_event(
-                            RealtimeEvent(
-                                kind="error",
-                                text=f"invalid_json:{exc}",
-                                raw={"raw": str(raw)[:256]},
-                            )
-                        )
-                        continue
-                    if msg is not None:
-                        await self.handle_server_event(msg)
-                else:
-                    clean_eof = True
-        except asyncio.CancelledError:
-            raise
-        except (StopAsyncIteration, EOFError):
-            clean_eof = True
-        except Exception as exc:
-            if type(exc).__name__ == "ConnectionClosedOK":
-                clean_eof = True
-            elif self._reader_task is my_task and self._transport is transport and self.state == "connected":
-                logger.warning("OpenAIRealtimeSession reader closed unexpectedly: %s", exc)
-                self.state = "disconnected"
-                self.connected_at = None
-                self._transport = None
-                self._owns_transport = False
-                self._reader_task = None
-                self._safe_release_modifiers()
-                self._emit_event(
-                    RealtimeEvent(
-                        kind="error",
-                        text=f"transport_closed:{exc}",
-                        raw={"error": str(exc), "exc_type": type(exc).__name__},
-                    )
-                )
-        finally:
-            is_active_owner = (
-                self._reader_task is my_task
-                and self._transport is transport
-                and self.state == "connected"
-            )
-            if self._reader_task is my_task:
-                self._reader_task = None
-            if clean_eof and is_active_owner:
-                self.state = "disconnected"
-                self.connected_at = None
-                self._transport = None
-                self._owns_transport = False
-                self._safe_release_modifiers()
-                self._emit_event(
-                    RealtimeEvent(
-                        kind="disconnected",
-                        text="eof",
-                        raw={"type": "disconnected", "reason": "eof"},
-                    )
-                )
-
-    def _start_reader_task(self) -> Optional[asyncio.Task[Any]]:
-        if not self._transport_supports_receive():
-            return None
-        if self._reader_task is not None and not self._reader_task.done():
-            return self._reader_task
-        transport = self._transport
-        self._reader_task = asyncio.create_task(
-            self._reader_loop(transport),
-            name="openai-realtime-reader",
-        )
-        return self._reader_task
-
-    async def _stop_reader_task(self) -> None:
-        task = self._reader_task
-        self._reader_task = None
-        if task is None or task.done():
-            return
-        if task is asyncio.current_task():
-            return
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
 
     async def connect(self) -> None:
         """Open the OpenAI Realtime connection and send ``session.update``."""
@@ -442,52 +226,6 @@ class OpenAIRealtimeSession:
             )
         )
 
-    def _frame_gate_allows(
-        self,
-        image_bytes: bytes,
-        *,
-        width: Optional[int] = None,
-        height: Optional[int] = None,
-        pixel_format: str = "rgb",
-        raw_frame: Any = None,
-        now: float,
-    ) -> bool:
-        if self._frame_gate is None:
-            return True
-        if raw_frame is not None:
-            dec = self._frame_gate.evaluate(
-                raw_frame,
-                width=width,
-                height=height,
-                pixel_format=pixel_format,
-                timestamp=now,
-            )
-            return bool(dec.emit)
-        if width is not None and height is not None:
-            dec = self._frame_gate.evaluate(
-                image_bytes,
-                width=width,
-                height=height,
-                pixel_format=pixel_format,
-                timestamp=now,
-            )
-            return bool(dec.emit)
-        try:
-            dec = self._frame_gate.evaluate(image_bytes, timestamp=now)
-            return bool(dec.emit)
-        except (TypeError, ValueError):
-            digest = hashlib.sha256(image_bytes).hexdigest()
-            heartbeat_s = float(getattr(self._frame_gate, "heartbeat_s", 0.0) or 0.0)
-            heartbeat_due = (
-                heartbeat_s > 0.0
-                and self._last_image_sent_at is not None
-                and (now - self._last_image_sent_at) >= heartbeat_s
-            )
-            if self._last_image_digest is not None and digest == self._last_image_digest and not heartbeat_due:
-                return False
-            self._last_image_digest = digest
-            return True
-
     async def send_text(self, text: str) -> None:
         """Send a user text message and request a response."""
         await self.check_rollover()
@@ -506,22 +244,8 @@ class OpenAIRealtimeSession:
     async def send_audio(self, pcm_bytes: bytes, sample_rate: int = 24000) -> None:
         """Gate via optional ``EchoGate``, resample PCM16 audio to 24 kHz, and append."""
         await self.check_rollover()
-        if self._echo_gate is not None:
-            decision = self._echo_gate.evaluate(pcm_bytes)
-            if not decision.allow:
-                self.dropped_audio_echo += 1
-                return
-
         target = self.config.audio_sample_rate
-        if sample_rate != target:
-            resampler = self._resamplers.get(sample_rate)
-            if resampler is None:
-                resampler = PCM16Resampler(sample_rate, target)
-                self._resamplers[sample_rate] = resampler
-            payload_bytes = resampler.process(pcm_bytes)
-        else:
-            payload_bytes = pcm_bytes
-
+        payload_bytes = self._gate_audio(pcm_bytes, sample_rate, target)
         if not payload_bytes:
             return
         await self._send_json(
@@ -544,12 +268,7 @@ class OpenAIRealtimeSession:
         """Inject an ``input_image`` clamped to 0.5 FPS with optional ``FrameGate`` & ring eviction."""
         await self.check_rollover()
         now = self._clock()
-        min_interval = 1.0 / max(self.config.max_fps, 1e-6)
-        if self._last_image_sent_at is not None and (now - self._last_image_sent_at) < min_interval:
-            self.dropped_frames_fps += 1
-            return
-
-        if not self._frame_gate_allows(
+        if not self._gate_image(
             image_bytes,
             width=width,
             height=height,
@@ -557,7 +276,6 @@ class OpenAIRealtimeSession:
             raw_frame=raw_frame,
             now=now,
         ):
-            self.dropped_frames_static += 1
             return
 
         self._last_image_sent_at = now
@@ -609,9 +327,6 @@ class OpenAIRealtimeSession:
         if self._echo_gate is not None:
             self._echo_gate.interrupted()
         await self._send_json({"type": "response.cancel"})
-
-    def on_event(self, callback: Callable[[Any], Any]) -> None:
-        self._callbacks.append(callback)
 
     @property
     def active_image_ids(self) -> Tuple[str, ...]:
