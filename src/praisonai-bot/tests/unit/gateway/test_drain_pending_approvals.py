@@ -55,7 +55,7 @@ async def test_an_approval_can_be_answered_after_sigterm(tmp_path):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     client = GatewayClient(url=f"ws://127.0.0.1:{port}/ws", agent_id="a1", token=TOKEN)
-    connected, frames = asyncio.Event(), []
+    connected = asyncio.Event()
     client.on_state_change = lambda state: state == "connected" and connected.set()
     base = f"http://127.0.0.1:{port}/api/approval"
     headers = {"Authorization": f"Bearer {TOKEN}"}
@@ -77,13 +77,19 @@ async def test_an_approval_can_be_answered_after_sigterm(tmp_path):
                 event = await asyncio.wait_for(client._event_queue.get(), 10)
                 if event.type == "gateway_draining":
                     break
-            await client._ws.send(_frame("another turn"))
-            while True:
+            # More than the flood limit: these refusals must not close the socket.
+            for _ in range(12):
+                await client._ws.send(_frame("another turn"))
+            refused = []
+            while len(refused) < 12:
                 event = await asyncio.wait_for(client._event_queue.get(), 10)
-                frames.append(event)
                 if event.type == "error":
-                    break
-            assert event.data.get("code") == "draining"
+                    refused.append(event.data.get("code"))
+            assert set(refused) == {"draining"}
+            assert client._ws.close_code is None
+
+            async with http.post(f"http://127.0.0.1:{port}/_wake", json={}) as response:
+                assert response.status == 503
 
             async with http.post(f"{base}/resolve", json={
                 "request_id": pending[0]["request_id"], "approved": True,
@@ -114,7 +120,7 @@ async def test_telegram_keeps_fetching_while_a_card_waits():
     bot = TelegramBot.__new__(TelegramBot)
     waiting = [True, True, False]
     bot._approval_backend = MagicMock(has_pending=lambda: waiting.pop(0) if waiting else False)
-    bot._session = MagicMock()
+    bot._session = MagicMock(running_turns=lambda: 0)
     bot._application = None
 
     async def stop_fetching():
@@ -127,12 +133,34 @@ async def test_telegram_keeps_fetching_while_a_card_waits():
     assert bot._session._draining is True
 
 
+def test_telegram_keeps_fetching_while_a_turn_may_ask_again():
+    """One card is answered, and the same turn asks for another."""
+    from unittest.mock import MagicMock
+
+    from praisonai_bot.bots.telegram import TelegramBot
+
+    order = []
+    bot = TelegramBot.__new__(TelegramBot)
+    turns = [1, 1, 1, 0]
+    bot._approval_backend = MagicMock(has_pending=lambda: False)
+    bot._session = MagicMock(running_turns=lambda: turns.pop(0) if turns else 0)
+    bot._application = None
+
+    async def stop_fetching():
+        order.append(len(turns))
+
+    bot.stop_fetching = stop_fetching
+
+    asyncio.run(bot.drain(5))
+    assert order == [0]
+
+
 def test_only_a_request_someone_waits_on_counts():
     """One reloaded from the store after a restart has no turn to finish."""
     from praisonai_bot.gateway.exec_approval import ExecApprovalManager, PendingRequest
 
     async def run():
-        manager = ExecApprovalManager(store=None)
+        manager = ExecApprovalManager(store=None, durable=False)
         manager._pending["old"] = PendingRequest(request_id="old", tool_name="t", arguments={})
         assert not manager.has_waiters()
         _, future = await manager.register(tool_name="t", arguments={"a": 1})

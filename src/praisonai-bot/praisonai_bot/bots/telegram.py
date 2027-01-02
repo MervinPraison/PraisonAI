@@ -1931,11 +1931,19 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         """
         deadline = time.monotonic() + timeout
         # A tap on an approval card is an update, so keep fetching while a turn
-        # waits for one (#8952). New messages are answered with the restart notice.
+        # waits for one, or may still ask (#8952). New messages are answered
+        # with the restart notice.
         pending = getattr(self._approval_backend, "has_pending", None)
-        if callable(pending) and pending() is True:
+
+        def may_need_a_tap() -> bool:
+            if not callable(pending):
+                return False
+            waiting = pending()
+            return waiting is True or (waiting is False and self._session.running_turns() > 0)
+
+        if may_need_a_tap():
             self._session._draining = True
-            while pending() and time.monotonic() < deadline:
+            while may_need_a_tap() and time.monotonic() < deadline:
                 await asyncio.sleep(0.1)
         await self.stop_fetching()
         if self._application is None or not self._application.running:

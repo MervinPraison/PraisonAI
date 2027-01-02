@@ -1868,6 +1868,7 @@ class WebSocketGateway:
         
         self._is_running = False
         self._draining = False
+        self._shutdown_draining = False  # a shutdown drain owns _draining
         self._managed_shutdown = False
         self._started_at: Optional[float] = None
         self._server = None
@@ -3913,9 +3914,30 @@ class WebSocketGateway:
         from starlette.middleware import Middleware
 
         body_cap = max(DEFAULT_MAX_BODY_BYTES, 25 * 1024 * 1024)
+        def refuse_turns_while_draining(app):
+            async def call(scope, receive, send):
+                if scope["type"] == "http" and scope["method"] == "POST" and self._shutdown_draining:
+                    path = scope["path"]
+                    # Approval answers and cancels still get through.
+                    if path.startswith("/hooks/") or path in (
+                        "/v1/chat/completions", "/v1/responses", "/mcp", "/_wake",
+                    ):
+                        await JSONResponse(
+                            {"error": {"code": "draining", "message": "The gateway is restarting."}},
+                            status_code=503,
+                            headers={"Retry-After": "5"},
+                        )(scope, receive, send)
+                        return
+                await app(scope, receive, send)
+
+            return call
+
         app = Starlette(
             routes=routes,
-            middleware=[Middleware(limit_request_body, max_bytes=body_cap)],
+            middleware=[
+                Middleware(refuse_turns_while_draining),
+                Middleware(limit_request_body, max_bytes=body_cap),
+            ],
         )
         
         from .port_utils import tls_files
@@ -3965,6 +3987,7 @@ class WebSocketGateway:
         # Clear shutdown state so a stopped-then-restarted instance reports
         # ready again instead of being stuck reporting "draining".
         self._draining = False
+        self._shutdown_draining = False
         # Stop and reload must share the same close state even before the first hook.
         self._get_hook_coalescer().reopen()
         self._is_running = True
@@ -5112,7 +5135,8 @@ class WebSocketGateway:
                         timeout=float(drain_timeout) if drain_timeout else 10.0,
                     )
                 finally:
-                    self._draining = False
+                    # A shutdown that began meanwhile keeps admission closed.
+                    self._draining = self._shutdown_draining
         except asyncio.CancelledError:
             raise
 
@@ -5285,6 +5309,7 @@ class WebSocketGateway:
             return
         started = time.monotonic()
         self._draining = True  # new messages are turned away from here on
+        self._shutdown_draining = True  # and new HTTP turns, while we listen
         logger.info("Waiting up to %.0fs for pending approvals before closing", timeout)
         try:
             await asyncio.wait_for(
@@ -5992,7 +6017,8 @@ class WebSocketGateway:
                             "session_id": session_id,
                             **({"request_id": request_id} if isinstance(request_id, str) else {}),
                         })
-                        return True
+                        # Authorised: it must not count towards the flood limit.
+                        return False
                     files: List[_InlineFile] = []
                     if data.get("attachments"):
                         # Issue #7100: running the turn without the files would

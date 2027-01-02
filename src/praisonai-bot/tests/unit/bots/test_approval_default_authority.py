@@ -98,3 +98,24 @@ def test_telegram_polling_ignores_another_member_of_the_group(monkeypatch):
 
     decision = asyncio.run(run())
     assert decision.approver == "111" and not decision.approved
+
+
+def test_a_restart_keeps_the_sender_only_rule(tmp_path):
+    from praisonai_bot.bots._approval_store import ApprovalStore
+    from praisonai_bot.bots._presentation_approval import PresentationApprovalHandler
+
+    async def run():
+        store = ApprovalStore(str(tmp_path / "approvals.db"))
+        before = PresentationApprovalHandler(store=store)
+        waiting = asyncio.ensure_future(before.request_approval(
+            tool_name="t", arguments={}, approval_id="a1", allowed_actors={"111"},
+        ))
+        while not await store.list_pending():
+            await asyncio.sleep(0.01)
+        after = PresentationApprovalHandler(store=store)
+        assert await after.rehydrate(allowed_actors=None) == 1
+        assert not after.is_authorized("a1", "222")
+        assert after.is_authorized("a1", "111")
+        waiting.cancel()
+
+    asyncio.run(run())
