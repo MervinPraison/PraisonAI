@@ -90,38 +90,60 @@ class DictCondition:
         self.routes = routes
         self.key = key
     
+    def _lookup(self, context: Dict[str, Any]):
+        """Return ``(found, targets)`` for the context decision.
+
+        String decisions match route keys case-insensitively and ignore
+        surrounding whitespace on both sides, so a route declared as
+        ``"Approved"`` matches an LLM answer of ``" approved\\n"``.
+        Non-string decisions and keys keep exact matching. When two route
+        keys normalise to the same string, the later one wins, mirroring
+        duplicate keys in a dict literal.
+        """
+        decision = context.get(self.key, "")
+        if not isinstance(decision, str):
+            try:
+                return decision in self.routes, self.routes.get(decision, [])
+            except TypeError:
+                # Unhashable decision (e.g. a list from a parsed answer)
+                # can never be a route key.
+                return False, []
+        wanted = decision.strip().lower()
+        found = False
+        targets: Any = []
+        for route_key, route_targets in self.routes.items():
+            if isinstance(route_key, str) and route_key.strip().lower() == wanted:
+                found = True
+                targets = route_targets
+        return found, targets
+
     def evaluate(self, context: Dict[str, Any]) -> bool:
         """
         Check if the context contains a valid routing decision.
-        
+
         Args:
             context: Dictionary containing the decision key.
-            
+
         Returns:
             True if decision value matches a route key.
         """
-        decision = context.get(self.key, "")
-        if isinstance(decision, str):
-            decision = decision.lower()
-        return decision in self.routes
-    
+        return self._lookup(context)[0]
+
     def get_target(self, context: Dict[str, Any]) -> List[str]:
         """
         Get target tasks based on the decision value.
-        
+
         Args:
             context: Dictionary containing the decision key.
-            
+
         Returns:
             List of target task names, or empty list if no match.
         """
-        decision = context.get(self.key, "")
-        if isinstance(decision, str):
-            decision = decision.lower()
-        targets = self.routes.get(decision, [])
+        targets = self._lookup(context)[1]
         if isinstance(targets, str):
             return [targets]
-        return targets if targets else []
+        # Copy so callers cannot mutate the route table through the result.
+        return list(targets) if targets else []
     
     def __repr__(self) -> str:
         return f"DictCondition(routes={self.routes!r}, key={self.key!r})"

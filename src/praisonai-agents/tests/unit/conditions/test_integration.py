@@ -142,6 +142,43 @@ class TestDictConditionForAgentTeam:
         assert cond.evaluate({"decision": "Approved"}) is True
         assert cond.get_target({"decision": "APPROVED"}) == ["publish"]
 
+    def test_dict_condition_mixed_case_route_keys(self):
+        """Route keys match regardless of their own casing or padding."""
+        from praisonaiagents.conditions.evaluator import DictCondition
+
+        cond = DictCondition(
+            {"Approved": ["publish"], " REJECTED ": ["revise"]},
+            key="decision"
+        )
+
+        assert cond.evaluate({"decision": "approved"}) is True
+        assert cond.evaluate({"decision": "Approved"}) is True
+        assert cond.get_target({"decision": " approved\n"}) == ["publish"]
+        assert cond.get_target({"decision": "rejected"}) == ["revise"]
+        assert cond.evaluate({"decision": "unknown"}) is False
+        assert cond.get_target({"decision": "unknown"}) == []
+
+    def test_dict_condition_non_string_decision(self):
+        """Non-string decisions keep exact matching and never raise."""
+        from praisonaiagents.conditions.evaluator import DictCondition
+
+        cond = DictCondition({1: ["one"], "two": "second"}, key="decision")
+
+        assert cond.evaluate({"decision": 1}) is True
+        assert cond.get_target({"decision": 1}) == ["one"]
+        assert cond.get_target({"decision": " TWO "}) == ["second"]
+        assert cond.evaluate({"decision": ["approved"]}) is False
+        assert cond.get_target({"decision": ["approved"]}) == []
+
+    def test_dict_condition_targets_are_copied(self):
+        """Mutating a returned target list must not corrupt the routes."""
+        from praisonaiagents.conditions.evaluator import DictCondition
+
+        cond = DictCondition({"approved": ["publish"]}, key="decision")
+        cond.get_target({"decision": "approved"}).append("extra")
+
+        assert cond.get_target({"decision": "approved"}) == ["publish"]
+
 
 class TestExpressionConditionClass:
     """Test ExpressionCondition class wrapper."""
