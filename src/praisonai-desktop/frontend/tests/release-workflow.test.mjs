@@ -708,6 +708,7 @@ test('desktop installers exclude tests, e2e scripts, and caches while keeping al
     'engine/computer.py',
     'engine/knowledge.py',
     'engine/media.py',
+    'engine/private_file.py',
     'engine/studio.py',
     'engine/training.py',
   ]) {

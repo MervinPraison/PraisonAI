@@ -96,6 +96,7 @@
       "../engine/floors.json": "engine/floors.json",
       "../engine/knowledge.py": "engine/knowledge.py",
       "../engine/media.py": "engine/media.py",
+      "../engine/private_file.py": "engine/private_file.py",
       "../engine/server.py": "engine/server.py",
       "../engine/studio.py": "engine/studio.py",
       "../engine/training.py": "engine/training.py"
