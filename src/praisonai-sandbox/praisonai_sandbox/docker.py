@@ -363,59 +363,8 @@ class DockerSandbox:
             args=args,
         )
         
-        started_at = time.time()
-        
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *docker_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=limits.timeout_seconds,
-                )
-                
-                completed_at = time.time()
-
-                stdout = self._truncate_output(stdout)
-                stderr = self._truncate_output(stderr)
-
-                return SandboxResult(
-                    execution_id=execution_id,
-                    status=SandboxStatus.COMPLETED,
-                    exit_code=proc.returncode,
-                    stdout=stdout.decode("utf-8", errors="replace"),
-                    stderr=stderr.decode("utf-8", errors="replace"),
-                    duration_seconds=completed_at - started_at,
-                    started_at=started_at,
-                    completed_at=completed_at,
-                )
-            except asyncio.TimeoutError:
-                await _kill_container(container_name, proc)
-
-                return SandboxResult(
-                    execution_id=execution_id,
-                    status=SandboxStatus.TIMEOUT,
-                    error=f"Execution timed out after {limits.timeout_seconds}s",
-                    duration_seconds=limits.timeout_seconds,
-                    started_at=started_at,
-                    completed_at=time.time(),
-                )
-            except asyncio.CancelledError:
-                await _kill_container(container_name, proc)
-                raise
-        except Exception as e:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.FAILED,
-                error=str(e),
-                duration_seconds=time.time() - started_at,
-                started_at=started_at,
-                completed_at=time.time(),
-            )
+            return await self._run(docker_cmd, container_name, execution_id, limits, "Execution")
         finally:
             if os.path.exists(code_file):
                 os.remove(code_file)
@@ -496,47 +445,23 @@ class DockerSandbox:
 
         # Generate container name for timeout cleanup
         container_name = f"praisonai-{execution_id}"
-        
-        # Mount the sandbox directory. write_file() writes into self._temp_dir
-        # on the HOST, and `docker run` never mounted it -- so a write reported
-        # success, the file landed outside the container, and reading it back
-        # failed. Nothing carried between commands either, because each one got
-        # a fresh --rm container with no shared storage.
-        docker_cmd = [
-            "docker", "run", "--rm", "--name", container_name,
-            *self._mount_args(),
-            *self._privilege_args(),
-            "-w", SANDBOX_ROOT,
-            "--memory", f"{limits.memory_mb}m",
-            "--cpus", str(limits.cpu_percent / 100),
-        ]
+        docker_cmd = self._docker_argv(
+            ["sh", "-c", cmd_str], limits, env, working_dir, container_name
+        )
+        return await self._run(docker_cmd, container_name, execution_id, limits, "Command")
+    
+    async def _run(
+        self,
+        docker_cmd: List[str],
+        container_name: str,
+        execution_id: str,
+        limits: ResourceLimits,
+        what: str,
+    ) -> SandboxResult:
+        """Run *docker_cmd* to its end, or kill the container at the time limit.
 
-        # max_processes was accepted and ignored here while the other execution
-        # path applied it, so a fork bomb ran unbounded through the bridged
-        # execute_command tool. Docker enforces pids per CONTAINER, so unlike
-        # setrlimit's per-user RLIMIT_NPROC it means what it says.
-        #
-        # The floor matters though. max_processes defaults to 10, a number
-        # chosen for the rlimit world, and `--pids-limit 10` kills the
-        # container before the shell finishes starting -- `docker run` exits
-        # 125 with "No such container". A shell, its pipeline and the command
-        # itself need more than that, so the cap is raised to something a
-        # container can actually live within. It still bounds a fork bomb,
-        # which is the point; it just stops the bound from being the bug.
-        if limits.max_processes and limits.max_processes > 0:
-            pids = max(limits.max_processes, MIN_CONTAINER_PIDS)
-            docker_cmd.extend(["--pids-limit", str(pids)])
-        
-        docker_cmd.extend(self._network_args(limits))
-        
-        for key, value in {**self.config.env, **(env or {})}.items():
-            docker_cmd.extend(["-e", f"{key}={value}"])
-        
-        if working_dir and working_dir != SANDBOX_ROOT:
-            docker_cmd.extend(["-w", working_dir])
-        
-        docker_cmd.extend([self._image, "sh", "-c", cmd_str])
-        
+        *what* names the call in the time limit error.
+        """
         started_at = time.time()
         
         try:
@@ -573,7 +498,7 @@ class DockerSandbox:
                 return SandboxResult(
                     execution_id=execution_id,
                     status=SandboxStatus.TIMEOUT,
-                    error=f"Command timed out after {limits.timeout_seconds}s",
+                    error=f"{what} timed out after {limits.timeout_seconds}s",
                     duration_seconds=limits.timeout_seconds,
                     started_at=started_at,
                     completed_at=time.time(),
@@ -651,21 +576,15 @@ class DockerSandbox:
         await self.stop()
         await self.start()
     
-    def _build_docker_command(
+    def _docker_argv(
         self,
-        script_name: str,
-        language: str,
+        inner: Sequence[str],
         limits: ResourceLimits,
-        env: Optional[Dict[str, str]] = None,
-        working_dir: Optional[str] = None,
-        container_name: str = "",
-        args: Sequence[str] = (),
+        env: Optional[Dict[str, str]],
+        working_dir: Optional[str],
+        container_name: str,
     ) -> List[str]:
-        """Build the Docker run command.
-
-        The script lives in the mounted sandbox dir (SANDBOX_ROOT), so execute()
-        shares the same storage as write_file() and run_command().
-        """
+        """Build the `docker run` command for *inner* with every isolation flag."""
         # Named so a timeout can kill the container by name rather than just the
         # docker client -- without --name a timed-out run left a container with a
         # random Docker name that nothing could reach. Labelled `praisonai=sandbox-exec`,
@@ -674,6 +593,11 @@ class DockerSandbox:
         # sole input to DockerCompute.list_instances(). Tagging them managed made
         # `praisonai managed ps` list a `praisonai-<uuid>` name that `managed stop`
         # (which resolves `praisonai_<id>`) could never reclaim.
+        #
+        # The sandbox directory is mounted because write_file() writes into it on
+        # the HOST: without the mount a write reported success, the file landed
+        # outside the container, and reading it back failed. Nothing carried
+        # between runs either, each one being a fresh --rm container.
         docker_cmd = [
             "docker", "run", "--rm",
             "--name", container_name,
@@ -684,11 +608,12 @@ class DockerSandbox:
             "--cpus", str(limits.cpu_percent / 100),
         ]
 
-        # Same floor as run_command(): --pids-limit is per CONTAINER, and the
-        # default max_processes of 10 was chosen for setrlimit's per-user world.
-        # A raw 10 here kills the container before python even starts (exit 125),
-        # so raise it to something a container can live within. Still bounds a
-        # fork bomb; just stops the bound from being the bug.
+        # --pids-limit is per CONTAINER, unlike setrlimit's per-user
+        # RLIMIT_NPROC, and the default max_processes of 10 was chosen for the
+        # rlimit world. A raw 10 here kills the container before the program
+        # starts (`docker run` exits 125), so raise it to something a container
+        # can live within. Still bounds a fork bomb; just stops the bound from
+        # being the bug.
         if limits.max_processes and limits.max_processes > 0:
             docker_cmd.extend(
                 ["--pids-limit", str(max(limits.max_processes, MIN_CONTAINER_PIDS))]
@@ -699,15 +624,26 @@ class DockerSandbox:
         for key, value in {**self.config.env, **(env or {})}.items():
             docker_cmd.extend(["-e", f"{key}={value}"])
         
-        docker_cmd.extend(["-w", working_dir or SANDBOX_ROOT])
-        
-        docker_cmd.append(self._image)
-        
-        script_path = f"{SANDBOX_ROOT}/{script_name}"
-        if language == "bash":
-            docker_cmd.extend(["bash", script_path])
-        else:
-            docker_cmd.extend(["python", script_path])
-        docker_cmd.extend(args)
-        
+        docker_cmd.extend(["-w", working_dir or SANDBOX_ROOT, self._image, *inner])
         return docker_cmd
+
+    def _build_docker_command(
+        self,
+        script_name: str,
+        language: str,
+        limits: ResourceLimits,
+        env: Optional[Dict[str, str]] = None,
+        working_dir: Optional[str] = None,
+        container_name: str = "",
+        args: Sequence[str] = (),
+    ) -> List[str]:
+        """Build the Docker run command for a script.
+
+        The script lives in the mounted sandbox dir (SANDBOX_ROOT), so execute()
+        shares the same storage as write_file() and run_command().
+        """
+        interpreter = "bash" if language == "bash" else "python"
+        return self._docker_argv(
+            [interpreter, f"{SANDBOX_ROOT}/{script_name}", *args],
+            limits, env, working_dir, container_name,
+        )
