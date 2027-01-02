@@ -1070,6 +1070,11 @@ class GatewayApiEndpoints:
             obj["error"] = {"message": error}
         return obj
 
+    def background_tasks(self) -> List[asyncio.Task]:
+        """Background runs still working after their ``202`` (Issue #8952)."""
+        tasks = (entry.get("task") for entry in self._responses.values())
+        return [task for task in tasks if task is not None and not task.done()]
+
     def _evict_if_full(self) -> None:
         """Drop the oldest *terminal* entry when the store is at capacity.
 

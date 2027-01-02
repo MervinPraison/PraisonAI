@@ -3926,7 +3926,7 @@ class WebSocketGateway:
                 )):
                     await app(scope, receive, send)
                     return
-                if self._shutdown_draining:
+                if self._draining or self._shutdown_draining:
                     await JSONResponse(
                         {"error": {"code": "draining", "message": "The gateway is restarting."}},
                         status_code=503,
@@ -3977,6 +3977,12 @@ class WebSocketGateway:
             # signal again, and an unhandled SIGTERM ends the process at once.
             await self._close_tunnel()
             await uvicorn.Server.shutdown(server, sockets)
+            # A request admitted before the signal may have started its run only now.
+            if self._shutdown_drain_timeout and self._background_runs():
+                started = time.monotonic()
+                left = max(0.0, self._shutdown_drain_timeout - self._drain_spent)
+                await self._drain_active_sessions(reason="shutdown", timeout=left)
+                self._drain_spent += time.monotonic() - started
 
         server.shutdown = announce_and_shutdown
 
@@ -3999,6 +4005,10 @@ class WebSocketGateway:
         # ready again instead of being stuck reporting "draining".
         self._draining = False
         self._shutdown_draining = False
+        if not self._managed_shutdown:  # plain ``start()``: the window is the config's
+            self._shutdown_drain_timeout = self._shutdown_drain_timeout or getattr(
+                self.config, "drain_timeout", None
+            )
         # Stop and reload must share the same close state even before the first hook.
         self._get_hook_coalescer().reopen()
         self._is_running = True
@@ -5231,14 +5241,17 @@ class WebSocketGateway:
             if session._is_executing or not session._inbox.empty()
         ]
         
-        if not active_sessions:
+        if not active_sessions and not self._background_runs():
             return
         
-        logger.info(f"Draining {len(active_sessions)} active sessions (reason: {reason})")
+        logger.info(
+            "Draining %d active sessions and %d background responses (reason: %s)",
+            len(active_sessions), len(self._background_runs()), reason,
+        )
         
         # Give sessions time to complete
         start_time = time.monotonic()
-        while active_sessions and (time.monotonic() - start_time) < timeout:
+        while (active_sessions or self._background_runs()) and (time.monotonic() - start_time) < timeout:
             # Check which sessions are still active
             still_active = []
             for session in active_sessions:
@@ -5258,7 +5271,7 @@ class WebSocketGateway:
                             logger.error(f"Failed to persist drained session {session.session_id}: {e}")
             
             active_sessions = still_active
-            if active_sessions:
+            if active_sessions or self._background_runs():
                 await asyncio.sleep(0.5)  # Brief wait before checking again
         
         # For any remaining active sessions, persist them as-is with pending work
@@ -5291,6 +5304,13 @@ class WebSocketGateway:
                     )
                 except Exception as e:
                     logger.error(f"Failed to persist timed-out session {session.session_id}: {e}")
+        if late := len(self._background_runs()):
+            logger.warning("%d background response(s) still running after the %s drain", late, reason)
+
+    def _background_runs(self) -> list:
+        """``/v1/responses`` runs that no session or connection tracks (#8952)."""
+        api = getattr(self, "_api_endpoints", None)
+        return api.background_tasks() if api is not None else []
 
     def _has_pending_approvals(self) -> bool:
         """Whether a turn waits for an answer from a person."""
@@ -5309,9 +5329,12 @@ class WebSocketGateway:
         )
 
     def _close_admission_for_approvals(self) -> None:
-        """Take no new turn if the shutdown is going to wait on an approval (#8952)."""
+        """Take no new turn if the shutdown is going to wait before it closes (#8952).
+
+        It waits on an approval or on a background response.
+        """
         timeout = self._shutdown_drain_timeout
-        if timeout and timeout > 0 and self._has_pending_approvals():
+        if timeout and timeout > 0 and (self._has_pending_approvals() or self._background_runs()):
             self._draining = True  # new messages are turned away from here on
             self._shutdown_draining = True  # and new HTTP turns, while we listen
 
@@ -5319,15 +5342,18 @@ class WebSocketGateway:
         """Drain with the listeners still open while a turn waits on a person (#8952).
 
         A signal closes the sockets before the ordinary drain runs, so the answer
-        could not arrive. Only with a drain timeout, whose window this shares.
+        could not arrive. A background response is waited on here too: its client
+        polls for it. Only with a drain timeout, whose window this shares.
         """
         self._drain_spent = 0.0
         timeout = self._shutdown_drain_timeout
-        if not timeout or timeout <= 0 or not self._has_pending_approvals():
+        if not timeout or timeout <= 0 or not (
+            self._has_pending_approvals() or self._background_runs()
+        ):
             return
         started = time.monotonic()
         self._close_admission_for_approvals()  # a turn may have asked meanwhile
-        logger.info("Waiting up to %.0fs for pending approvals before closing", timeout)
+        logger.info("Waiting up to %.0fs for unfinished turns before closing", timeout)
         try:
             await asyncio.wait_for(
                 asyncio.gather(
@@ -5342,10 +5368,11 @@ class WebSocketGateway:
             # No session tracks an HTTP turn, which may also ask again.
             while (
                 getattr(self, "_http_turns", 0) or self._has_pending_approvals()
+                or self._background_runs()
             ) and time.monotonic() - started < timeout:
                 await asyncio.sleep(0.1)
         except asyncio.TimeoutError:
-            logger.warning("Approvals still pending after the drain timeout")
+            logger.warning("Turns still unfinished after the drain timeout")
         except Exception as e:
             logger.warning("Error draining before close: %s", e)
         finally:
