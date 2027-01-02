@@ -36,7 +36,7 @@ import json
 import os
 import threading
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from praisonaiagents._logging import get_logger
 
@@ -401,6 +401,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
         error_label: str = "modify session",
         apply_retention: bool = True,
         touch: bool = True,
+        on_failure: Optional[Callable[[str], None]] = None,
     ) -> bool:
         """Read-modify-write a session row atomically.
 
@@ -420,6 +421,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
                 conn.execute("BEGIN IMMEDIATE")
             except Exception as exc:
                 logger.error("Failed to begin %s %s: %s", error_label, session_id, exc)
+                if on_failure:
+                    on_failure(str(exc))
                 return False
             try:
                 data = self._read_row(session_id, conn=conn)
@@ -439,6 +442,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
                 if not self._write_row(session, conn=conn):
                     conn.execute("ROLLBACK")
                     logger.error("Failed to %s %s", error_label, session_id)
+                    if on_failure:
+                        on_failure("atomic write failed")
                     return False
                 conn.execute("COMMIT")
             except Exception as exc:
@@ -451,34 +456,13 @@ class SqliteTranscriptStore(DefaultSessionStore):
                         exc_info=True,
                     )
                 logger.error("Failed to %s %s: %s", error_label, session_id, exc)
+                if on_failure:
+                    on_failure(str(exc))
                 return False
             self._settle_spill(session, recovered)
             with self._lock:
                 self._cache[session_id] = session
             return True
-
-    def add_message(
-        self,
-        session_id: str,
-        role: str,
-        content: str,
-        metadata: Optional[Dict[str, Any]] = None,
-        tool_calls: Optional[List[Dict[str, Any]]] = None,
-        tool_call_id: Optional[str] = None,
-    ) -> bool:
-        from .store import SessionMessage
-        import time
-
-        message = SessionMessage(
-            role=role,
-            content=content,
-            timestamp=time.time(),
-            metadata=metadata or {},
-            tool_calls=tool_calls,
-            tool_call_id=tool_call_id,
-        )
-
-        return self._append_rows(session_id, [message], error_label="add message to session")
 
     def delete_session(self, session_id: str) -> bool:
         conn = self._connect()

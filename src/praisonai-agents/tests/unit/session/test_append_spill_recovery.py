@@ -246,9 +246,7 @@ def _reported(reports):
 def test_refused_write_is_reported(any_store, monkeypatch, reports):
     store = any_store()
     _refuse(monkeypatch, store, ("assistant", "reply"))
-    own_text = isinstance(store, (HierarchicalSessionStore, SqliteTranscriptStore))
-    error = "failed to add message to session" if own_text else "atomic write failed"
-    assert _reported(reports) == [("s", "assistant", "reply", error, True)]
+    assert _reported(reports) == [("s", "assistant", "reply", "atomic write failed", True)]
     assert _contents(any_store()) == ["reply"]
 
 
@@ -264,12 +262,11 @@ def test_message_is_kept_when_the_session_cannot_be_opened(cls, step, tmp_path, 
     with monkeypatch.context() as patch:
         patch.setattr(store, step, refuse)
         assert store.add_message("s", "assistant", "reply") is False
-    error = "failed to add message to session" if cls is HierarchicalSessionStore else "refused"
-    assert _reported(reports) == [("s", "assistant", "reply", error, True)]
+    assert _reported(reports) == [("s", "assistant", "reply", "refused", True)]
     assert _contents(cls(session_dir=store.session_dir)) == ["question", "reply"]
 
 
-@pytest.mark.parametrize("cls", [DefaultSessionStore])
+@pytest.mark.parametrize("cls", [DefaultSessionStore, HierarchicalSessionStore])
 def test_refused_message_is_salvaged_before_the_next_writer_gets_in(cls, tmp_path, monkeypatch):
     store, other = (cls(session_dir=str(tmp_path / "sessions")) for _ in range(2))
     writer = threading.Thread(target=other.add_message, args=("s", "user", "next"))
@@ -281,8 +278,22 @@ def test_refused_message_is_salvaged_before_the_next_writer_gets_in(cls, tmp_pat
         return spill(*args)
 
     monkeypatch.setattr(store, "_spill", spill_while_another_writes)
-    _refuse(monkeypatch, store, ("assistant", "reply"))
+    unlocked = []  # the hook may read the session, so the lock is free by then
+
+    def try_lock(data):
+        lock = store_module.FileLock(store._get_session_path("s"), 0.1)
+        unlocked.append(lock.acquire())
+        lock.release()
+        return HookResult.allow()
+
+    registry = get_default_registry()
+    hook = registry.register_function(HookEvent.SESSION_PERSIST_FAILED, try_lock)
+    try:
+        _refuse(monkeypatch, store, ("assistant", "reply"))
+    finally:
+        registry.unregister(hook)
     writer.join(30)
+    assert unlocked == [True]
     assert _contents(store) == ["reply", "next"]
 
 

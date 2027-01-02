@@ -1834,25 +1834,32 @@ class DefaultSessionStore:
         error_label: str = "modify session",
         apply_retention: bool = True,
         touch: bool = True,
+        on_failure: Optional[Callable[[str], None]] = None,
     ) -> bool:
         """Apply mutator under FileLock. An explicit False declines the write.
 
         ``touch=False`` keeps ``updated_at``, for housekeeping writes that must
-        not make the session look like the last one used.
+        not make the session look like the last one used. ``on_failure`` gets
+        the error of a session that cannot be read or written, before the lock
+        is released.
         """
         try:
             filepath = self._get_session_path(session_id, strict=True)
-        except OSError:
+        except OSError as exc:
             logger.error(f"Failed to {error_label} {session_id}: could not migrate existing session")
+            if on_failure:
+                on_failure(str(exc))
             return False
 
         with FileLock(filepath, self.lock_timeout):
             try:
                 session = self._load_session_from_disk(session_id, filepath)
-            except OSError:
+            except OSError as exc:
                 # Transient read failure — abort rather than overwrite the
                 # existing (still valid) session file with partial data.
                 logger.error(f"Failed to {error_label} {session_id}: could not read existing session")
+                if on_failure:
+                    on_failure(str(exc))
                 return False
             recovered = self._fold_spill(session_id, session)
             if mutator(session) is False:
@@ -1865,13 +1872,17 @@ class DefaultSessionStore:
 
             if not self._atomic_write_json(filepath, self._session_to_storage(session)):
                 logger.error(f"Failed to {error_label} {session_id}")
+                if on_failure:
+                    on_failure("atomic write failed")
                 return False
             self._settle_spill(session, recovered, filepath)
-
-            with self._lock:
-                self._cache[session_id] = session
-
+            self._remember_written(session_id, session, filepath)
             return True
+
+    def _remember_written(self, session_id: str, session: SessionData, filepath: str) -> None:
+        """Cache a session just written, while its file lock is still held."""
+        with self._lock:
+            self._cache[session_id] = session
     
     def _session_to_storage(self, session: SessionData) -> Dict[str, Any]:
         """Serialize a durable record; subclasses may retain portable exports."""
@@ -1928,59 +1939,7 @@ class DefaultSessionStore:
             tool_calls=tool_calls,
             tool_call_id=tool_call_id,
         )
-        
-        try:
-            filepath = self._get_session_path(session_id, strict=True)
-        except OSError as exc:
-            logger.error(f"Failed to save session {session_id}: {exc}")
-            self._on_write_failure(session_id, [message], str(exc))
-            return False
-
-        # Use file lock for atomic read-modify-write
-        with FileLock(filepath, self.lock_timeout):
-            # Always reload from disk inside lock to avoid race conditions.
-            # A transient read error must NOT be collapsed into an empty
-            # session here, or appending this one message and writing would
-            # permanently destroy all prior history while reporting success.
-            try:
-                session = self._load_session_from_disk(session_id, filepath)
-            except OSError as e:
-                logger.error(
-                    f"Failed to save session {session_id}: could not read existing session"
-                )
-                # Issue #3597: the read failed, so the durable file is intact
-                # but this turn is unpersisted — salvage it and signal instead
-                # of losing it silently.
-                self._on_write_failure(session_id, [message], str(e))
-                return False
-
-            # Add message, after any turn that an earlier failure spilled
-            recovered = self._fold_spill(session_id, session)
-            self._append_session_message(session, message)
-            session.updated_at = datetime.now(timezone.utc).isoformat()
-            
-            # Apply retention policy to the active window (Issue #2709)
-            self._enforce_window(session)
-            
-            # Write atomically
-            if not self._atomic_write_json(filepath, self._session_to_storage(session)):
-                logger.error(f"Failed to save session {session_id}")
-                # Issue #3597: durable write failed (disk-full / corruption).
-                # Spill just this turn to a fallback file and fire the
-                # SESSION_PERSIST_FAILED hook so the loss is observable and
-                # recoverable on next load.
-                self._on_write_failure(session_id, [message], "atomic write failed")
-                return False
-            self._settle_spill(session, recovered, filepath)
-
-            # Update cache
-            with self._lock:
-                self._cache[session_id] = session
-
-        # Local write succeeded → mirror the new record (non-blocking, off the
-        # lock). A mirror outage never reaches here as a failure (Issue #3646).
-        self._mirror_append(session_id, [message])
-        return True
+        return self._append_rows(session_id, [message], error_label="save session")
 
     def _append_messages(
         self, session_id: str, messages: List[Dict[str, Any]], metadata: Dict[str, Any],
@@ -2064,8 +2023,8 @@ class DefaultSessionStore:
     ) -> bool:
         """Append ``rows``, merge ``metadata`` and add ``usage`` in one locked write, then mirror the rows.
 
-        If the write is refused, ``rows`` are spilled unless ``salvage`` is
-        False. An exception is left to the caller, which may retry.
+        If the write is refused, ``rows`` are spilled and reported unless
+        ``salvage`` is False. An exception is left to the caller, which may retry.
         """
         def _apply(session: SessionData) -> None:
             for row in rows:
@@ -2073,9 +2032,20 @@ class DefaultSessionStore:
             self._merge_metadata(session, metadata or {})
             self._add_usage(session, usage or {})
 
-        if not self._modify_session_locked(session_id, _apply, error_label=error_label):
+        spilled: List[Tuple[str, Optional[str]]] = []  # (error, spill file)
+
+        def _salvage(error: str = f"failed to {error_label}") -> None:
+            # Called under the session lock, so the next writer takes these rows in first.
+            spilled.append((error, self._spill(session_id, rows)))
+
+        if not self._modify_session_locked(
+            session_id, _apply, error_label=error_label, on_failure=_salvage if salvage else None
+        ):
             if salvage:
-                self._on_write_failure(session_id, rows, f"failed to {error_label}")
+                if not spilled:
+                    _salvage()
+                # Off the lock: a hook may read the session.
+                self._fire_persist_failed_hook(session_id, rows[-1], *spilled[0])
             return False
         self._mirror_append(session_id, rows)
         return True
