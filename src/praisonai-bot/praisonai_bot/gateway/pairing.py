@@ -15,7 +15,6 @@ import json
 import logging
 import os
 import secrets
-import tempfile
 import time
 import threading
 from dataclasses import asdict, dataclass, field
@@ -529,6 +528,8 @@ class PairingStore:
 
         Writes to a temp file then renames — prevents corruption on crash.
         """
+        from praisonaiagents.utils.atomic_io import atomic_write_json
+
         try:
             Path(self._dir).mkdir(parents=True, exist_ok=True)
             # Merge in-memory (raw-code) pending with any cross-process entries
@@ -551,21 +552,7 @@ class PairingStore:
                 ],
                 "pending": pending_out,
             }
-            # Atomic write: tempfile → rename
-            fd, tmp_path = tempfile.mkstemp(
-                dir=self._dir, suffix=".tmp", prefix="pairing_"
-            )
-            try:
-                with os.fdopen(fd, "w") as fh:
-                    json.dump(data, fh, indent=2)
-                os.replace(tmp_path, self._path)  # atomic on POSIX
-            except Exception:
-                # Clean up temp file on failure
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
+            atomic_write_json(self._path, data, indent=2)
         except OSError as exc:
             logger.warning("Failed to save pairing store: %s", exc)
 

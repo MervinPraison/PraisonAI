@@ -7,13 +7,13 @@ No external dependencies required.
 
 import json
 import logging
-import os
 import re
-import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
 import threading
+
+from praisonaiagents.utils.atomic_io import atomic_write_json
 
 from .base import ConversationStore, ConversationSession, ConversationMessage
 
@@ -43,29 +43,9 @@ def _validate_id(session_id: str) -> str:
 
 
 def _atomic_write_json(path: Path, payload, pretty: bool = True) -> None:
-    """Write JSON to ``path`` atomically (temp file + os.replace).
-
-    A crash / Ctrl-C mid-write can never leave the file empty or truncated,
-    which would otherwise silently zero a session's conversation history on the
-    next load.
-    """
+    """Write JSON to ``path`` atomically and create its folder."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".conv-", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w") as f:
-            if pretty:
-                json.dump(payload, f, indent=2, default=str)
-            else:
-                json.dump(payload, f, default=str)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    atomic_write_json(path, payload, default=str, indent=2 if pretty else None)
 
 
 class JSONConversationStore(ConversationStore):

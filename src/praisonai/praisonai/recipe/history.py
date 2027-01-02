@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import shutil
-import tempfile
 import threading
 from contextlib import contextmanager, nullcontext as _nullcontext
 from datetime import datetime, timezone, timedelta
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from .models import RecipeResult
+from praisonaiagents.utils.atomic_io import atomic_write_json
 from praisonaiagents.utils.safe_path import safe_child
 from praisonai._errors import _WrapperError
 
@@ -157,9 +157,8 @@ class RunHistory:
     def _save_index(self, index: Dict[str, Any]):
         """Save run index.
 
-        File-based writes go to a temp file in the same directory and are then
-        atomically ``os.replace``d over ``index.json`` so a crash mid-write can
-        never leave a half-written (truncated) index behind.
+        File-based writes replace ``index.json`` atomically so a crash mid-write
+        can never leave a half-written (truncated) index behind.
         """
         index["updated"] = _get_timestamp()
         
@@ -167,19 +166,7 @@ class RunHistory:
             self._backend.save("_index", index)
             return
         
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=".index-", suffix=".json", dir=str(self.path)
-        )
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(index, f, indent=2)
-            os.replace(tmp_path, self.index_path)
-        except BaseException:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        atomic_write_json(self.index_path, index, indent=2)
     
     def _run_dir(self, run_id: str) -> Path:
         """``<runs>/<run_id>``; a run id (or ``trace_name``) is one path component."""
