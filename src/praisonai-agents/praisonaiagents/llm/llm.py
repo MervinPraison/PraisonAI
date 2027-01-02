@@ -4497,6 +4497,25 @@ Respond with ONLY a valid JSON tool call in this format:
             logger.debug(f"In-loop context management skipped: {e}")
             return messages
 
+    def _show_interaction(self, message, response, started: float, details: Dict[str, Any], *,
+                          intermediate: bool = False, reasoning: Optional[str] = None, **display_only) -> None:
+        """Display one answer of the LiteLLM loops.
+
+        ``started`` is the time base of ``generation_time``; ``details`` holds markdown and the agent and
+        task fields. ``reasoning`` is displayed ahead of the answer, which callbacks then get on its own.
+        """
+        if intermediate:
+            display_only["_intermediate"] = True
+        if reasoning and response:
+            display_only.update(_display_prefix=f"Reasoning:\n{reasoning}", _callback_response=response)
+            response = f"Answer:\n{response}"
+        elif reasoning:
+            display_only["_intermediate"] = True
+            response = f"Reasoning:\n{reasoning}"
+        _get_display_functions()['display_interaction'](
+            message, response, generation_time=time.time() - started, console=self.console,
+            **details, **display_only)
+
     @_request_stop_reason
     @_obey_passed_token
     def get_response(
@@ -4655,6 +4674,22 @@ Respond with ONLY a valid JSON tool call in this format:
             reflection_count = 0
             callback_executed = False  # Track if callback has been executed for this interaction
             interaction_displayed = False  # Track if interaction has been displayed
+            details = dict(markdown=markdown, agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
+                           task_name=task_name, task_description=task_description, task_id=task_id)
+
+            def show(response, started, *, more=False, reasoning=None):
+                """Display answers until a final one is shown, else report to ``interaction`` once."""
+                nonlocal interaction_displayed, callback_executed
+                if verbose and not interaction_displayed:
+                    self._show_interaction(original_prompt, response, started, details,
+                                           intermediate=more, reasoning=reasoning)
+                    # Reasoning alone, or a reply with tool calls, is not the final one.
+                    interaction_displayed = not more and bool(response or not reasoning)
+                elif not callback_executed:
+                    _get_display_functions()['execute_sync_callback'](
+                        'interaction', message=original_prompt, response=response,
+                        generation_time=time.time() - started, **details)
+                callback_executed = True
 
             # Display initial instruction once
             if verbose:
@@ -4808,30 +4843,7 @@ Respond with ONLY a valid JSON tool call in this format:
                         }
 
                         # Display / callback handling (same as Chat Completions path)
-                        if verbose and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](
-                                original_prompt, response_text,
-                                _intermediate=bool(tool_calls),
-                                markdown=markdown,
-                                generation_time=time.time() - current_time,
-                                console=self.console,
-                                agent_name=agent_name, agent_role=agent_role,
-                                agent_tools=agent_tools, task_name=task_name,
-                                task_description=task_description, task_id=task_id,
-                            )
-                            interaction_displayed = not bool(tool_calls)
-                            callback_executed = True
-                        elif not callback_executed:
-                            _get_display_functions()['execute_sync_callback'](
-                                'interaction',
-                                message=original_prompt, response=response_text,
-                                markdown=markdown,
-                                generation_time=time.time() - current_time,
-                                agent_name=agent_name, agent_role=agent_role,
-                                agent_tools=agent_tools, task_name=task_name,
-                                task_description=task_description, task_id=task_id,
-                            )
-                            callback_executed = True
+                        show(response_text, current_time, more=bool(tool_calls))
 
                         # Emit llm_content for intermediate narrative display
                         if response_text and response_text.strip():
@@ -5046,65 +5058,8 @@ Respond with ONLY a valid JSON tool call in this format:
                             usage=usage,
                         )
                         
-                        # Execute callbacks and display based on verbose setting
-                        generation_time_val = time.time() - current_time
-                        
-                        # Optionally display reasoning if present
-                        has_tool_calls = bool(_field(message, "tool_calls"))
-                        if verbose and reasoning_content and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](
-                                original_prompt,
-                                f"Answer:\n{response_text}" if response_text else f"Reasoning:\n{reasoning_content}",
-                                **({
-                                    "_display_prefix": f"Reasoning:\n{reasoning_content}",
-                                    "_callback_response": response_text,
-                                    **({"_intermediate": True} if has_tool_calls else {}),
-                                } if response_text else {"_intermediate": True}),
-                                markdown=markdown,
-                                generation_time=generation_time_val,
-                                console=self.console,
-                                agent_name=agent_name,
-                                agent_role=agent_role,
-                                agent_tools=agent_tools,
-                                task_name=task_name,
-                                task_description=task_description,
-                                task_id=task_id
-                            )
-                            interaction_displayed = bool(response_text) and not has_tool_calls  # else the reply after the tools shows it
-                            callback_executed = True
-                        elif verbose and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](
-                                original_prompt,
-                                response_text,
-                                _intermediate=has_tool_calls,
-                                markdown=markdown,
-                                generation_time=generation_time_val,
-                                console=self.console,
-                                agent_name=agent_name,
-                                agent_role=agent_role,
-                                agent_tools=agent_tools,
-                                task_name=task_name,
-                                task_description=task_description,
-                                task_id=task_id
-                            )
-                            interaction_displayed = not has_tool_calls
-                            callback_executed = True
-                        elif not callback_executed:
-                            # Only execute callback if display_interaction hasn't been called (which would trigger callbacks internally)
-                            _get_display_functions()['execute_sync_callback'](
-                                'interaction',
-                                message=original_prompt,
-                                response=response_text,
-                                markdown=markdown,
-                                generation_time=generation_time_val,
-                                agent_name=agent_name,
-                                agent_role=agent_role,
-                                agent_tools=agent_tools,
-                                task_name=task_name,
-                                task_description=task_description,
-                                task_id=task_id
-                            )
-                            callback_executed = True
+                        show(response_text, current_time, more=bool(_field(message, "tool_calls")),
+                             reasoning=reasoning_content)
                     
                     # Otherwise do the existing streaming approach
                     else:
@@ -5287,40 +5242,7 @@ Respond with ONLY a valid JSON tool call in this format:
                                             response_text = response_content if response_content is not None else ""
                                             
                                         
-                                        # Execute callbacks and display based on verbose setting
-                                        if verbose and not interaction_displayed:
-                                            # Display the complete response at once (this will trigger callbacks internally)
-                                            _get_display_functions()['display_interaction'](
-                                                original_prompt,
-                                                response_text,
-                                                markdown=markdown,
-                                                generation_time=time.time() - current_time,
-                                                console=self.console,
-                                                agent_name=agent_name,
-                                                agent_role=agent_role,
-                                                agent_tools=agent_tools,
-                                                task_name=task_name,
-                                                task_description=task_description,
-                                                task_id=task_id
-                                            )
-                                            interaction_displayed = True
-                                            callback_executed = True
-                                        elif not callback_executed:
-                                            # Only execute callback if display_interaction hasn't been called
-                                            _get_display_functions()['execute_sync_callback'](
-                                                'interaction',
-                                                message=original_prompt,
-                                                response=response_text,
-                                                markdown=markdown,
-                                                generation_time=time.time() - current_time,
-                                                agent_name=agent_name,
-                                                agent_role=agent_role,
-                                                agent_tools=agent_tools,
-                                                task_name=task_name,
-                                                task_description=task_description,
-                                                task_id=task_id
-                                            )
-                                            callback_executed = True
+                                        show(response_text, current_time)
                                         
                                         # Mark that fallback completed successfully
                                         fallback_completed = True
@@ -5355,21 +5277,8 @@ Respond with ONLY a valid JSON tool call in this format:
                                     response_text = _unless_blank(response_text)
                                 
                                 # Execute callbacks after streaming completes (only if not verbose, since verbose will call display_interaction later)
-                                if not verbose and not callback_executed:
-                                    _get_display_functions()['execute_sync_callback'](
-                                        'interaction',
-                                        message=original_prompt,
-                                        response=response_text,
-                                        markdown=markdown,
-                                        generation_time=time.time() - current_time,
-                                        agent_name=agent_name,
-                                        agent_role=agent_role,
-                                        agent_tools=agent_tools,
-                                        task_name=task_name,
-                                        task_description=task_description,
-                                        task_id=task_id
-                                    )
-                                    callback_executed = True
+                                if not verbose:
+                                    show(response_text, current_time)
 
                                 # Create a mock final_response with the captured data
                                 final_response = {
@@ -5500,40 +5409,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             
                             # Execute callbacks and display based on verbose setting
                             has_tool_calls = bool(_field(self._first_choice_message(final_response), "tool_calls"))
-                            if verbose and not interaction_displayed:
-                                # Display the complete response at once (this will trigger callbacks internally)
-                                _get_display_functions()['display_interaction'](
-                                    original_prompt,
-                                    response_text,
-                                    _intermediate=has_tool_calls,
-                                    markdown=markdown,
-                                    generation_time=time.time() - current_time,
-                                    console=self.console,
-                                    agent_name=agent_name,
-                                    agent_role=agent_role,
-                                    agent_tools=agent_tools,
-                                    task_name=task_name,
-                                    task_description=task_description,
-                                    task_id=task_id
-                                )
-                                interaction_displayed = not has_tool_calls
-                                callback_executed = True
-                            elif not callback_executed:
-                                # Only execute callback if display_interaction hasn't been called
-                                _get_display_functions()['execute_sync_callback'](
-                                    'interaction',
-                                    message=original_prompt,
-                                    response=response_text,
-                                    markdown=markdown,
-                                    generation_time=time.time() - current_time,
-                                    agent_name=agent_name,
-                                    agent_role=agent_role,
-                                    agent_tools=agent_tools,
-                                    task_name=task_name,
-                                    task_description=task_description,
-                                    task_id=task_id
-                                )
-                                callback_executed = True
+                            show(response_text, current_time, more=has_tool_calls)
                     
                     tool_calls = _field(self._first_choice_message(final_response), "tool_calls")
                     tool_calls = tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)
@@ -5851,77 +5727,11 @@ Respond with ONLY a valid JSON tool call in this format:
                     
             # End of while loop - return final response
             if final_response_text:
-                # Display the final response if verbose mode is enabled
-                if verbose and not interaction_displayed:
-                    generation_time_val = time.time() - start_time
-                    _get_display_functions()['display_interaction'](
-                        original_prompt,
-                        final_response_text,
-                        markdown=markdown,
-                        generation_time=generation_time_val,
-                        console=self.console,
-                        agent_name=agent_name,
-                        agent_role=agent_role,
-                        agent_tools=agent_tools,
-                        task_name=task_name,
-                        task_description=task_description,
-                        task_id=task_id
-                    )
-                    interaction_displayed = True
-                    callback_executed = True
-                elif not callback_executed:
-                    # Execute callback if not already done
-                    _get_display_functions()['execute_sync_callback'](
-                        'interaction',
-                        message=original_prompt,
-                        response=final_response_text,
-                        markdown=markdown,
-                        generation_time=time.time() - start_time,
-                        agent_name=agent_name,
-                        agent_role=agent_role,
-                        agent_tools=agent_tools,
-                        task_name=task_name,
-                        task_description=task_description,
-                        task_id=task_id
-                    )
-                    callback_executed = True
+                show(final_response_text, start_time)
                 return _prepare_return_value(final_response_text)
             
             # No tool calls were made in this iteration, return the response
-            generation_time_val = time.time() - start_time
-            
-            if verbose and not interaction_displayed:
-                _get_display_functions()['display_interaction'](
-                    original_prompt,
-                    response_text,
-                    markdown=markdown,
-                    generation_time=generation_time_val,
-                    console=self.console,
-                    agent_name=agent_name,
-                    agent_role=agent_role,
-                    agent_tools=agent_tools,
-                    task_name=task_name,
-                    task_description=task_description,
-                    task_id=task_id
-                )
-                interaction_displayed = True
-                callback_executed = True
-            elif not callback_executed:
-                # Only execute callback if display_interaction hasn't been called
-                _get_display_functions()['execute_sync_callback'](
-                    'interaction',
-                    message=original_prompt,
-                    response=response_text,
-                    markdown=markdown,
-                    generation_time=generation_time_val,
-                    agent_name=agent_name,
-                    agent_role=agent_role,
-                    agent_tools=agent_tools,
-                    task_name=task_name,
-                    task_description=task_description,
-                    task_id=task_id
-                )
-                callback_executed = True
+            show(response_text, start_time)
             
             response_text = _unless_blank(response_text)
             
