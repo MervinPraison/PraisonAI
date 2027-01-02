@@ -535,6 +535,8 @@ def _called_actions(chain: List[Any], given: List[Any]) -> List[Any]:
                 bound = inspect.signature(level.func).bind_partial(*level.args).arguments
                 if "action" in bound:
                     return [bound["action"]]
+            # Its own signature: metadata that ``wraps`` copied describes another callable.
+            entry = functools.partial(level.func, *level.args, **level.keywords)
         elif not inspect.isroutine(level):
             target = None if inspect.isclass(level) else getattr(level, "_signature_target", None)
             # A class is run by the method that the agent picks for it, ``_run`` first.
@@ -546,11 +548,35 @@ def _called_actions(chain: List[Any], given: List[Any]) -> List[Any]:
             continue
         if "action" in params:
             return given or [params["action"].default]
-        if inspect.ismethod(entry) and entry.__name__ not in _RUN_METHODS:
-            return [entry.__name__]
+        name = getattr(entry, "__name__", None)
+        if inspect.ismethod(entry) and name not in _RUN_METHODS:
+            return [name]
         any_name = any_name and any(p.kind is p.VAR_KEYWORD for p in params.values())
     # Without a parameter that takes it, an ``action`` sent along never arrives.
     return given if given and any_name else [None]
+
+
+def _stands_for(tool: Any) -> List[Any]:
+    """What a bound method, ``functools.partial``, decorated function or ``@tool`` wrapper calls."""
+    import functools
+    import inspect
+    import types
+
+    if isinstance(tool, functools.partial):  # ``partial(Mail.send, mail)`` is ``mail.send``
+        owner = tool.args[0] if tool.args else tool.keywords.get("self")
+        unbound = owner is not None and any(
+            member is tool.func for kind in type(owner).__mro__ for member in vars(kind).values()
+        )
+        target = types.MethodType(tool.func, owner) if unbound else tool.func
+        wrapped = getattr(tool, "__wrapped__", None)  # ``functools.wraps`` on a partial
+        if wrapped is None:
+            return [target]
+        # A bound owner is what runs; copied wrapper metadata can name another instance.
+        return [target, wrapped] if unbound else [wrapped, target]
+    names = ("__wrapped__", "func", "_func", "__self__")
+    if inspect.ismethod(tool):  # decorated, its ``__wrapped__`` is a plain function that knows no tool
+        names = ("__self__", *names[:3])
+    return [t for t in (getattr(tool, name, None) for name in names) if t is not None]
 
 
 def action_approval_risk(tool: Any, arguments: Optional[Dict[str, Any]] = None) -> Optional[str]:
@@ -560,18 +586,19 @@ def action_approval_risk(tool: Any, arguments: Optional[Dict[str, Any]] = None) 
     from the tool or from the tool that a bound method, ``functools.partial``,
     ``functools.wraps`` function or ``@tool`` wrapper stands for.
     """
-    chain: List[Any] = []
-    while True:
-        chain.append(tool)
-        levels = getattr(tool, "approval_actions", None)
+    chains: List[List[Any]] = [[tool]]
+    for _ in range(32):  # more than any real tool has
+        if not chains:
+            return None
+        chain = chains.pop()
+        levels = getattr(chain[-1], "approval_actions", None)
         if isinstance(levels, str):  # one name
             levels = (levels,)
         if isinstance(levels, (Mapping, list, tuple, set, frozenset)):
             break
-        inner = (getattr(tool, name, None) for name in ("__wrapped__", "func", "_func", "__self__"))
-        tool = next((t for t in inner if t is not None), None)
-        if tool is None or len(chain) > 8:
-            return None
+        chains += [[*chain, inner] for inner in reversed(_stands_for(chain[-1]))]
+    else:
+        return None
 
     def fold(action: Any) -> Any:
         return action.strip().lower().replace("-", "_") if isinstance(action, str) else None
