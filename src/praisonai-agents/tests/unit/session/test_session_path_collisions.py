@@ -112,7 +112,7 @@ def test_spill_recovery_does_not_wait_on_own_lock(store, monkeypatch, tmp_path):
     monkeypatch.setattr(store, "_spill_dir", lambda: str(spill))
     # Legacy name of "alice.smith" belongs to another id, so it is never migrated.
     _write_legacy(store, "alice_smith", "alice:smith", "theirs")
-    (spill / "alice_smith.1.json").write_text(json.dumps({"session_id": "alice.smith", "messages": [
+    (spill / "alice_smith.1.json").write_text(json.dumps({"session_id": "alice.smith", "store": store._spill_owner(), "messages": [
         {"role": "user", "content": "spilled", "timestamp": 2.0}]}), encoding="utf-8")
     start = time.monotonic()
     assert [m["content"] for m in store.get_chat_history("alice.smith")] == ["spilled"]
@@ -238,7 +238,7 @@ def test_delete_does_not_discard_spill_when_locked_path_recheck_fails(tmp_path, 
     spill.mkdir()
     monkeypatch.setattr(store, "_spill_dir", lambda: str(spill))
     recovery = spill / "safe_id.1.json"
-    recovery.write_text(json.dumps({"session_id": session_id, "messages": [
+    recovery.write_text(json.dumps({"session_id": session_id, "store": store._spill_owner(), "messages": [
         {"role": "user", "content": "pending", "timestamp": 2.0}]}), encoding="utf-8")
     real_stat = os.stat
     checks = 0

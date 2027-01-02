@@ -29,6 +29,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from contextlib import nullcontext
+from pathlib import Path
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -72,6 +73,8 @@ _WARNED_NO_FCNTL = False
 # Orders spill files written by this process within the same millisecond;
 # ``next()`` on a count is atomic under the GIL.
 _SPILL_SEQ = itertools.count()
+# Spill files that name no store: each one is read and reported only once.
+_UNNAMED_SPILLS: set = set()
 
 # Bounds for the salvage folder, so a disk that stays broken cannot fill it:
 # the oldest files go first (Issue #8285).
@@ -1413,13 +1416,22 @@ class DefaultSessionStore:
         from ..paths import get_session_spill_dir
         return str(get_session_spill_dir())
 
-    def _spill_owner(self) -> str:
-        """Which store a spill belongs to; two stores can hold the same session id."""
-        return self._spill_relative(self.session_dir)
+    def _spill_owner(self, up: int = 0) -> str:
+        """Which store a spill belongs to; two stores can hold the same session id.
 
-    def _spill_relative(self, path: str) -> str:
+        Spills are written with every link resolved (``up=0``). Reading also accepts
+        the path with links kept in its last ``up`` parts, so a folder moved
+        elsewhere and linked from its old place keeps them.
+        """
+        return self._spill_relative(self.session_dir, up)
+
+    def _spill_relative(self, path: str, up: int = 0) -> str:
         """``path`` seen from the spill folder, so a moved home keeps its spills."""
-        path = os.path.realpath(path)
+        if up and os.pardir not in Path(path).parts:  # ".." needs the link before it resolved
+            parts = Path(os.path.abspath(path)).parts
+            path = os.path.join(os.path.realpath(Path(*parts[:-up])), *parts[-up:])
+        else:
+            path = os.path.realpath(path)
         try:
             return os.path.relpath(path, os.path.realpath(self._spill_dir()))
         except ValueError:  # another drive on Windows
@@ -1551,7 +1563,7 @@ class DefaultSessionStore:
             if self._is_snapshot(messages):
                 # The gateway writes a new snapshot at every retry: keep the last.
                 self._discard_spill([
-                    spill for spill in self._collect_spill(session_id, owned=True)
+                    spill for spill in self._collect_spill(session_id)
                     if spill[0] < filepath and self._is_snapshot(spill[1])
                 ])
             return filepath
@@ -1625,20 +1637,21 @@ class DefaultSessionStore:
                 f"{_safe_session_filename(session_id)}.",
                 f"{_legacy_session_filename(session_id)}.",
             )
-            return sorted(
+            paths = sorted(
                 os.path.join(spill_dir, f) for f in os.listdir(spill_dir)
                 if f.startswith(prefixes) and f.endswith(".json")
             )
+            return [path for path in paths if path not in _UNNAMED_SPILLS]
         except (IOError, OSError):
             return []
 
     def _collect_spill(
-        self, session_id: str, session: Optional[SessionData] = None, *, owned: bool = False
+        self, session_id: str, session: Optional[SessionData] = None
     ) -> List[Tuple[str, List["SessionMessage"]]]:
         """Read a session's spills as ``(path, messages)``; changes nothing.
 
         Messages already in ``session`` (matched on role+content+timestamp) are
-        left out. ``owned`` leaves out older spills that do not name their store.
+        left out, and so are older spills that do not name their store.
         """
         candidates = self._spill_files(session_id)
         if not candidates:
@@ -1679,7 +1692,8 @@ class DefaultSessionStore:
                 message.role, message.content, message.timestamp,
             ))
 
-        owner = self._spill_owner()
+        # The last one keeps every link: the path as it was given.
+        owners = [self._spill_owner(up) for up in (0, 1, 2, sys.maxsize)]
         seen = set()
         # A recovered turn may already have been compacted out of the window.
         known = [*session.archived_messages, *session.messages] if session is not None else []
@@ -1704,7 +1718,14 @@ class DefaultSessionStore:
                 continue
             if data.get("session_id") != session_id:
                 continue
-            if data.get("store", None if owned else owner) != owner:  # absent in older spills
+            if "store" not in data:
+                _UNNAMED_SPILLS.add(filepath)
+                logger.warning(
+                    "%s does not say which session store its messages belong to, so "
+                    "they are not restored. Add them to the right store with "
+                    "add_message(), then delete the file", filepath)
+                continue
+            if data["store"] not in owners:
                 continue
             raw_messages = data.get("messages")
             if not isinstance(raw_messages, list):
@@ -3294,7 +3315,7 @@ class DefaultSessionStore:
     def session_exists(self, session_id: str) -> bool:
         """Check if a session exists, even if its only turns are still salvaged."""
         filepath = self._get_session_path(session_id)
-        return os.path.exists(filepath) or bool(self._collect_spill(session_id, owned=True))
+        return os.path.exists(filepath) or bool(self._collect_spill(session_id))
 
     # ── Portable export / import / migration (Issue #4267) ────────────────
     #
