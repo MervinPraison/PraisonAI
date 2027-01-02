@@ -153,16 +153,26 @@ def test_second_caller_waits_for_a_slow_loader(case):
         registry.register("k", _handler)
 
     registry.register_lazy(slow)
+    calling = threading.Event()
     lengths = []
-    first, second = (
-        threading.Thread(target=lambda: lengths.append(len(registry.list_all())), daemon=True)
-        for _ in range(2)
-    )
+
+    def read():
+        lengths.append(len(registry.list_all()))
+
+    def read_second():
+        calling.set()
+        read()
+
+    first = threading.Thread(target=read, daemon=True)
+    second = threading.Thread(target=read_second, daemon=True)
     first.start()
     assert started.wait(5)
     second.start()
-    second.join(0.5)  # the loader is still running, so the caller must still be waiting
+    assert calling.wait(5)
+    second.join(0.5)
+    waiting = second.is_alive()  # the loader is still running, so it must not have returned
     release.set()
     first.join(5)
     second.join(5)
+    assert waiting
     assert lengths == [1, 1]
