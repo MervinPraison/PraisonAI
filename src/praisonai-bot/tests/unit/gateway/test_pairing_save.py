@@ -73,3 +73,23 @@ def test_failed_replace_is_logged_not_raised(store, path, monkeypatch, caplog):
     store._save()
     assert "Failed to save pairing store: disk full" in caplog.text
     assert sorted(os.listdir(path.parent)) == before
+
+
+def test_flushed_to_disk_before_replace(store, monkeypatch):
+    calls = []
+    replace = os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: calls.append("fsync"))
+    monkeypatch.setattr(os, "replace", lambda *a: (calls.append("replace"), replace(*a)))
+    store._save()
+    assert calls == ["fsync", "replace"]
+
+
+def test_interrupted_save_leaves_no_temporary_file(store, path, monkeypatch):
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    before = sorted(os.listdir(path.parent))
+    monkeypatch.setattr(os, "replace", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        store._save()
+    assert sorted(os.listdir(path.parent)) == before
