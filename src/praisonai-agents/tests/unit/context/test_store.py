@@ -343,3 +343,50 @@ class TestGlobalStore:
         reset_global_store()
         store2 = get_global_store()
         assert store1 is not store2
+
+
+@pytest.mark.parametrize("content", [None, ""])
+def test_store_counts_tool_calls_without_assistant_text(content):
+    from praisonaiagents.context.tokens import estimate_message_tokens
+
+    message = {
+        "role": "assistant", "content": content,
+        "tool_calls": [{"id": "call_1", "type": "function",
+                        "function": {"name": "lookup", "arguments": {"query": "x" * 600}}}],
+    }
+    store = ContextStoreImpl()
+    writer = store.get_mutator("agent")
+    writer.append(message)
+    writer.commit()
+    view = store.get_view("agent")
+    cost = estimate_message_tokens(message)
+    assert view.get_token_count() == cost
+    assert view.get_messages(max_tokens=cost - 1) == []
+    assert view.get_messages(max_tokens=cost) == [message]
+
+
+def test_budget_does_not_reuse_plain_text_cost_for_a_named_tool_result():
+    from praisonaiagents.context.tokens import estimate_message_tokens
+
+    store = ContextStoreImpl()
+    plain = {"role": "user", "content": "OK"}
+    tool = {"role": "tool", "content": "OK", "tool_call_id": "call_1", "name": "lookup"}
+    for key, message in [("a", plain), ("b", tool)]:
+        writer = store.get_mutator(key)
+        writer.append(message)
+        writer.commit()
+        assert store.get_view(key).get_token_count() == estimate_message_tokens(message)
+
+
+def test_restore_recounts_tool_messages_from_older_snapshots():
+    import json
+
+    from praisonaiagents.context.tokens import estimate_message_tokens
+
+    message = {"role": "tool", "content": "OK", "tool_call_id": "call_1"}
+    old = dict(message, _token_cache=5)
+    store = ContextStoreImpl()
+    store.restore(json.dumps({"agent_messages": {"agent": [old]}}).encode())
+    view = store.get_view("agent")
+    assert view.get_token_count() == estimate_message_tokens(message)
+    assert view.get_messages() == [message]
