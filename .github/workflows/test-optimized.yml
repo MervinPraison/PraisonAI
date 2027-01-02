@@ -502,273 +502,57 @@ jobs:
   # EXTENDED PROVIDER TESTS - Nightly only
   # Runs all provider-specific tests
   # ============================================
-  extended-anthropic:
+  # One job per provider whose tests need a paid key.
+  extended-provider:
+    name: extended-${{ matrix.provider }}
     if: github.event_name == 'schedule' || github.event.inputs.tier == 'extended' || github.event.inputs.tier == 'nightly'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    
-    steps:
-    - name: Check if Anthropic key is available
-      id: check-key
-      env:
-        ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      run: |
-        if [ -n "$ANTHROPIC_API_KEY" ]; then
-          echo "has_key=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "has_key=false" >> "$GITHUB_OUTPUT"
-          echo "⚠️ ANTHROPIC_API_KEY not set - skipping tests"
-        fi
-    
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-      if: steps.check-key.outputs.has_key == 'true'
-    
-    - name: Set up Python 3.11
-      if: steps.check-key.outputs.has_key == 'true'
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    
-    - name: Install dependencies
-      if: steps.check-key.outputs.has_key == 'true'
-      run: |
-        pip install --upgrade pip
-        pip install pytest pytest-asyncio pytest-timeout
-    - uses: ./.github/actions/install-monorepo-packages
-      if: steps.check-key.outputs.has_key == 'true'
-      with:
-        agents-extras: ".[all]"
-        wrapper-extras: ".[anthropic]"
-    
-    - name: Run Anthropic Tests
-      if: steps.check-key.outputs.has_key == 'true'
-      env:
-        PRAISONAI_ALLOW_NETWORK: '1'
-        PRAISONAI_LIVE_TESTS: '1'
-        PRAISONAI_TEST_PROVIDERS: 'anthropic'
-        ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      run: |
-        cd src/praisonai
-        python -m pytest tests/ \
-          -m "provider_anthropic" \
-          -v --tb=short \
-          --timeout=120 \
-          --ignore=tests/fixtures \
-          || echo "Anthropic tests completed"
-    
-    - name: Skip notice
-      if: steps.check-key.outputs.has_key == 'false'
-      run: echo "✅ Anthropic tests skipped (no API key available)"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - {provider: anthropic, key: ANTHROPIC_API_KEY, tests: anthropic}
+        - {provider: google, key: GOOGLE_API_KEY, tests: google}
+        - {provider: groq, key: GROQ_API_KEY, tests: groq}
+        - {provider: xai, key: XAI_API_KEY, tests: grok_xai}
+        - {provider: cohere, key: COHERE_API_KEY, tests: cohere}
+    env:
+      KEY_NAME: ${{ matrix.key }}
 
-  extended-google:
-    if: github.event_name == 'schedule' || github.event.inputs.tier == 'extended' || github.event.inputs.tier == 'nightly'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    
     steps:
-    - name: Check if Google key is available
+    - name: Check if the provider's key is available
       id: check-key
       env:
-        GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+        # A new provider needs a matrix row and a line here. Keep each secret
+        # written by name, and keep the final '' (without it a missing key
+        # reads as the text "false").
+        KEY: &provider_key >-
+          ${{ matrix.provider == 'anthropic' && secrets.ANTHROPIC_API_KEY
+          || matrix.provider == 'google' && secrets.GOOGLE_API_KEY
+          || matrix.provider == 'groq' && secrets.GROQ_API_KEY
+          || matrix.provider == 'xai' && secrets.XAI_API_KEY
+          || matrix.provider == 'cohere' && secrets.COHERE_API_KEY
+          || '' }}
       run: |
-        if [ -n "$GOOGLE_API_KEY" ]; then
+        if [ -n "$KEY" ]; then
           echo "has_key=true" >> "$GITHUB_OUTPUT"
         else
           echo "has_key=false" >> "$GITHUB_OUTPUT"
-          echo "⚠️ GOOGLE_API_KEY not set - skipping tests"
+          echo "⚠️ $KEY_NAME not set - skipping tests"
         fi
-    
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-      if: steps.check-key.outputs.has_key == 'true'
-    
-    - name: Set up Python 3.11
-      if: steps.check-key.outputs.has_key == 'true'
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    
-    - name: Install dependencies
-      if: steps.check-key.outputs.has_key == 'true'
-      run: |
-        pip install --upgrade pip
-        pip install pytest pytest-asyncio pytest-timeout
-    - uses: ./.github/actions/install-monorepo-packages
-      if: steps.check-key.outputs.has_key == 'true'
-      with:
-        agents-extras: ".[all]"
-        wrapper-extras: ".[google]"
-    
-    - name: Run Google/Gemini Tests
-      if: steps.check-key.outputs.has_key == 'true'
-      env:
-        PRAISONAI_ALLOW_NETWORK: '1'
-        PRAISONAI_LIVE_TESTS: '1'
-        PRAISONAI_TEST_PROVIDERS: 'google'
-        GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-      run: |
-        cd src/praisonai
-        python -m pytest tests/ \
-          -m "provider_google" \
-          -v --tb=short \
-          --timeout=120 \
-          --ignore=tests/fixtures \
-          || echo "Google tests completed"
-    
-    - name: Skip notice
-      if: steps.check-key.outputs.has_key == 'false'
-      run: echo "✅ Google tests skipped (no API key available)"
 
-  extended-groq:
-    if: github.event_name == 'schedule' || github.event.inputs.tier == 'extended' || github.event.inputs.tier == 'nightly'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    
-    steps:
-    - name: Check if Groq key is available
-      id: check-key
-      env:
-        GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-      run: |
-        if [ -n "$GROQ_API_KEY" ]; then
-          echo "has_key=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "has_key=false" >> "$GITHUB_OUTPUT"
-          echo "⚠️ GROQ_API_KEY not set - skipping tests"
-        fi
-    
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
       if: steps.check-key.outputs.has_key == 'true'
-    
-    - name: Set up Python 3.11
-      if: steps.check-key.outputs.has_key == 'true'
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    
-    - name: Install dependencies
-      if: steps.check-key.outputs.has_key == 'true'
-      run: |
-        pip install --upgrade pip
-        pip install pytest pytest-asyncio pytest-timeout
-    - uses: ./.github/actions/install-monorepo-packages
-      if: steps.check-key.outputs.has_key == 'true'
-      with:
-        agents-extras: ".[all]"
-    
-    - name: Run Groq Tests
-      if: steps.check-key.outputs.has_key == 'true'
-      env:
-        PRAISONAI_ALLOW_NETWORK: '1'
-        PRAISONAI_LIVE_TESTS: '1'
-        PRAISONAI_TEST_PROVIDERS: 'groq'
-        GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-      run: |
-        cd src/praisonai
-        python -m pytest tests/ \
-          -m "provider_groq" \
-          -v --tb=short \
-          --timeout=120 \
-          --ignore=tests/fixtures \
-          || echo "Groq tests completed"
-    
-    - name: Skip notice
-      if: steps.check-key.outputs.has_key == 'false'
-      run: echo "✅ Groq tests skipped (no API key available)"
 
-  extended-xai:
-    if: github.event_name == 'schedule' || github.event.inputs.tier == 'extended' || github.event.inputs.tier == 'nightly'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    
-    steps:
-    - name: Check if xAI key is available
-      id: check-key
-      env:
-        XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
-      run: |
-        if [ -n "$XAI_API_KEY" ]; then
-          echo "has_key=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "has_key=false" >> "$GITHUB_OUTPUT"
-          echo "⚠️ XAI_API_KEY not set - skipping tests"
-        fi
-    
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-      if: steps.check-key.outputs.has_key == 'true'
-    
     - name: Set up Python 3.11
       if: steps.check-key.outputs.has_key == 'true'
       uses: actions/setup-python@v5
       with:
         python-version: '3.11'
-    
-    - name: Install dependencies
-      if: steps.check-key.outputs.has_key == 'true'
-      run: |
-        pip install --upgrade pip
-        pip install pytest pytest-asyncio pytest-timeout
-    - uses: ./.github/actions/install-monorepo-packages
-      if: steps.check-key.outputs.has_key == 'true'
-      with:
-        agents-extras: ".[all]"
-    
-    - name: Run xAI/Grok Tests
-      if: steps.check-key.outputs.has_key == 'true'
-      env:
-        PRAISONAI_ALLOW_NETWORK: '1'
-        PRAISONAI_LIVE_TESTS: '1'
-        PRAISONAI_TEST_PROVIDERS: 'grok_xai'
-        XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
-      run: |
-        cd src/praisonai
-        python -m pytest tests/ \
-          -m "provider_grok_xai" \
-          -v --tb=short \
-          --timeout=120 \
-          --ignore=tests/fixtures \
-          || echo "xAI tests completed"
-    
-    - name: Skip notice
-      if: steps.check-key.outputs.has_key == 'false'
-      run: echo "✅ xAI tests skipped (no API key available)"
 
-  extended-cohere:
-    if: github.event_name == 'schedule' || github.event.inputs.tier == 'extended' || github.event.inputs.tier == 'nightly'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    
-    steps:
-    - name: Check if Cohere key is available
-      id: check-key
-      env:
-        COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
-      run: |
-        if [ -n "$COHERE_API_KEY" ]; then
-          echo "has_key=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "has_key=false" >> "$GITHUB_OUTPUT"
-          echo "⚠️ COHERE_API_KEY not set - skipping tests"
-        fi
-    
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-      if: steps.check-key.outputs.has_key == 'true'
-    
-    - name: Set up Python 3.11
-      if: steps.check-key.outputs.has_key == 'true'
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    
     - name: Install dependencies
       if: steps.check-key.outputs.has_key == 'true'
       run: |
@@ -778,27 +562,29 @@ jobs:
       if: steps.check-key.outputs.has_key == 'true'
       with:
         agents-extras: ".[all]"
-        wrapper-extras: ".[cohere]"
-    
-    - name: Run Cohere Tests
+
+    - name: Run provider tests
       if: steps.check-key.outputs.has_key == 'true'
       env:
         PRAISONAI_ALLOW_NETWORK: '1'
         PRAISONAI_LIVE_TESTS: '1'
-        PRAISONAI_TEST_PROVIDERS: 'cohere'
-        COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+        PRAISONAI_TEST_PROVIDERS: ${{ matrix.tests }}
+        KEY: *provider_key
+        TESTS: ${{ matrix.tests }}
       run: |
+        export "$KEY_NAME=$KEY"
+        unset KEY
         cd src/praisonai
         python -m pytest tests/ \
-          -m "provider_cohere" \
+          -m "provider_$TESTS" \
           -v --tb=short \
           --timeout=120 \
           --ignore=tests/fixtures \
-          || echo "Cohere tests completed"
-    
+          || echo "$TESTS tests completed"
+
     - name: Skip notice
       if: steps.check-key.outputs.has_key == 'false'
-      run: echo "✅ Cohere tests skipped (no API key available)"
+      run: echo "✅ ${{ matrix.provider }} tests skipped (no API key available)"
 
   # ============================================
   # OLLAMA LIVE TESTS - Real local model, no API key
@@ -999,7 +785,7 @@ jobs:
   # TEST SUMMARY
   # ============================================
   test-summary:
-    needs: [smoke, main, openai-live, extended-anthropic, extended-google, extended-groq, extended-xai, extended-cohere, extended-ollama, legacy-unit]
+    needs: [smoke, main, openai-live, extended-provider, extended-ollama, legacy-unit]
     if: always()
     runs-on: ubuntu-latest
     
