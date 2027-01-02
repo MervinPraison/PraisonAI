@@ -413,7 +413,7 @@ class TestGoalJudgeWithoutLiteLLMAndCircuitBreaker:
             def do_POST(self):
                 length = int(self.headers.get("content-length", 0))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
-                seen_headers.append(dict(self.headers))
+                seen_headers.append({k.lower(): v for k, v in self.headers.items()})
                 seen_bodies.append(body)
                 reply = {
                     "id": "chatcmpl-judge-1",
@@ -466,7 +466,7 @@ class TestGoalJudgeWithoutLiteLLMAndCircuitBreaker:
         assert reason == "all checks pass"
         assert len(seen_bodies) == 1
         assert seen_bodies[0]["model"] == "gpt-4o-mini"
-        assert seen_headers[0].get("Authorization") == "Bearer sk-judge-direct"
+        assert seen_headers[0].get("authorization") == "Bearer sk-judge-direct"
 
     def test_run_goal_custom_base_url_forwards_creds_and_defaults_model_without_litellm(
         self, monkeypatch, tmp_path
@@ -489,7 +489,7 @@ class TestGoalJudgeWithoutLiteLLMAndCircuitBreaker:
             def do_POST(self):
                 length = int(self.headers.get("content-length", 0))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
-                seen_requests.append((dict(self.headers), body))
+                seen_requests.append(({k.lower(): v for k, v in self.headers.items()}, body))
                 reply = {
                     "id": "chatcmpl-local-judge",
                     "object": "chat.completion",
@@ -544,7 +544,7 @@ class TestGoalJudgeWithoutLiteLLMAndCircuitBreaker:
         assert len(seen_requests) == 1
         headers, body = seen_requests[0]
         assert body["model"] == "local-qwen"
-        assert headers.get("Authorization") == "Bearer sk-local-secret"
+        assert headers.get("authorization") == "Bearer sk-local-secret"
 
     def test_goal_judge_does_not_leak_credentials_across_providers(self, monkeypatch, tmp_path):
         """Agent credentials must not be forwarded when judge_model targets another provider."""
