@@ -5,7 +5,8 @@ do one job in several copies. This test records each turn completely, so a chang
 that joins two copies can show that nothing else moved. It runs only by hand:
 name a file in ``PRAISONAI_ROUTE_RECORD``. A turn that is not in the file yet is
 written to it, a turn that is there is compared. So run it once on the code
-before the change and once after it, with the same file.
+before the change and once after it, with the same file. Do not run it with
+``-n``: parallel workers would overwrite each other's entries.
 """
 
 import asyncio
@@ -22,7 +23,8 @@ from tests.unit.contract.test_chat_path_contract import (  # noqa: F401  (fixtur
     REQUESTS, STATE, _agent, stub,
 )
 
-RECORD = os.environ.get("PRAISONAI_ROUTE_RECORD")
+# Resolved now: the stub server fixture changes the working directory for each test.
+RECORD = os.path.abspath(os.environ["PRAISONAI_ROUTE_RECORD"]) if os.environ.get("PRAISONAI_ROUTE_RECORD") else None
 pytestmark = pytest.mark.skipif(not RECORD, reason="PRAISONAI_ROUTE_RECORD names no file")
 KINDS = ("interaction", "instruction", "tool_call", "llm_start", "llm_end", "llm_content",
          "self_reflection", "error", "generating", "retry")
@@ -46,6 +48,8 @@ def _plain(value):
         return {str(k): _plain(v) for k, v in value.items() if k not in CLOCK}
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
+    if isinstance(value, BaseModel):
+        return _plain(value.model_dump())
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     return type(value).__name__
@@ -95,6 +99,8 @@ def arguments(monkeypatch):
         message, finish = chat(req)
         for call in message.get("tool_calls") or ():
             call["function"]["arguments"] = fixed.get("all") or json.dumps({"query": call["id"]})
+        if message.get("content") and fixed.get("text"):
+            message["content"] = fixed["text"]
         return message, finish
 
     def responses_output(req):
@@ -102,6 +108,8 @@ def arguments(monkeypatch):
         for item in items:
             if item["type"] == "function_call":
                 item["arguments"] = fixed.get("all") or json.dumps({"query": item["call_id"]})
+            elif item["type"] == "message" and fixed.get("text"):
+                item["content"][0]["text"] = fixed["text"]
         return items
     monkeypatch.setattr(contract, "_chat_reply", chat_reply)
     monkeypatch.setattr(contract, "_responses_output", responses_output)
@@ -134,6 +142,8 @@ def test_agent_turn(stub, seen, arguments, mode, route, scenario):  # noqa: F811
     state, args, limits, options = SCENARIOS[scenario]
     STATE.update(state)
     arguments["all"] = args
+    if "output_pydantic" in options:
+        arguments["text"] = '{"text": "hello"}'  # the reply has to parse as the schema
     agent = _agent(route, stub, tools=[lookup], execution=ExecutionConfig(**limits))
     events = []
     agent.stream_emitter.add_callback(lambda event: events.append(_event(event)))
@@ -161,6 +171,8 @@ def test_llm_call(stub, seen, arguments, monkeypatch, method, route, stream, ver
     state, args, limits, options = SCENARIOS[scenario]
     STATE.update(state)
     arguments["all"] = args
+    if "output_pydantic" in options:
+        arguments["text"] = '{"text": "hello"}'  # the reply has to parse as the schema
     llm = LLM(model="openai/gpt-4o-mini" if route == "litellm_responses" else "openai/local-model",
               base_url=stub, api_key="sk-local-fake")
     if route == "no_streamed_tools":
