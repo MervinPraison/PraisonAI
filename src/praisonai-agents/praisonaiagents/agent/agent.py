@@ -6381,7 +6381,7 @@ Your Role: {self.role}
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
         
         kwargs = _knowledge_call(self, kwargs)
-        errors = dict(self._knowledge_errors)
+        errors = dict(getattr(self, "_knowledge_errors", None) or {})
         return _attach_knowledge_errors(self, rag.query(question, **kwargs), errors)
     
     def rag_query(self, question: str, **kwargs) -> "RAGResult":
@@ -6417,7 +6417,7 @@ Your Role: {self.role}
         
         # Pass agent context
         kwargs = _knowledge_call(self, kwargs)
-        errors = dict(self._knowledge_errors)
+        errors = dict(getattr(self, "_knowledge_errors", None) or {})
         return _attach_knowledge_errors(self, rag.query(question, **kwargs), errors)
     
     def chat_with_context(
