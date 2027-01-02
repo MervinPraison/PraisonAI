@@ -363,59 +363,8 @@ class DockerSandbox:
             args=args,
         )
         
-        started_at = time.time()
-        
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *docker_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=limits.timeout_seconds,
-                )
-                
-                completed_at = time.time()
-
-                stdout = self._truncate_output(stdout)
-                stderr = self._truncate_output(stderr)
-
-                return SandboxResult(
-                    execution_id=execution_id,
-                    status=SandboxStatus.COMPLETED,
-                    exit_code=proc.returncode,
-                    stdout=stdout.decode("utf-8", errors="replace"),
-                    stderr=stderr.decode("utf-8", errors="replace"),
-                    duration_seconds=completed_at - started_at,
-                    started_at=started_at,
-                    completed_at=completed_at,
-                )
-            except asyncio.TimeoutError:
-                await _kill_container(container_name, proc)
-
-                return SandboxResult(
-                    execution_id=execution_id,
-                    status=SandboxStatus.TIMEOUT,
-                    error=f"Execution timed out after {limits.timeout_seconds}s",
-                    duration_seconds=limits.timeout_seconds,
-                    started_at=started_at,
-                    completed_at=time.time(),
-                )
-            except asyncio.CancelledError:
-                await _kill_container(container_name, proc)
-                raise
-        except Exception as e:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.FAILED,
-                error=str(e),
-                duration_seconds=time.time() - started_at,
-                started_at=started_at,
-                completed_at=time.time(),
-            )
+            return await self._run(docker_cmd, container_name, execution_id, limits, "Execution")
         finally:
             if os.path.exists(code_file):
                 os.remove(code_file)
@@ -499,7 +448,20 @@ class DockerSandbox:
         docker_cmd = self._docker_argv(
             ["sh", "-c", cmd_str], limits, env, working_dir, container_name
         )
-        
+        return await self._run(docker_cmd, container_name, execution_id, limits, "Command")
+    
+    async def _run(
+        self,
+        docker_cmd: List[str],
+        container_name: str,
+        execution_id: str,
+        limits: ResourceLimits,
+        what: str,
+    ) -> SandboxResult:
+        """Run *docker_cmd* to its end, or kill the container at the time limit.
+
+        *what* names the call in the time limit error.
+        """
         started_at = time.time()
         
         try:
@@ -536,7 +498,7 @@ class DockerSandbox:
                 return SandboxResult(
                     execution_id=execution_id,
                     status=SandboxStatus.TIMEOUT,
-                    error=f"Command timed out after {limits.timeout_seconds}s",
+                    error=f"{what} timed out after {limits.timeout_seconds}s",
                     duration_seconds=limits.timeout_seconds,
                     started_at=started_at,
                     completed_at=time.time(),

@@ -1,6 +1,9 @@
 """The full `docker run` command of every path of DockerSandbox, without a Docker daemon."""
 
 import asyncio
+import logging
+import os
+import stat
 
 import pytest
 
@@ -122,3 +125,56 @@ def test_environment_of_the_config_and_the_call(tmp_path, monkeypatch, path):
 def test_working_folder(tmp_path, monkeypatch, path, working_dir):
     argv, result = _run(tmp_path, monkeypatch, path, {}, ResourceLimits(), working_dir=working_dir)
     assert argv == _expected(tmp_path, path, result, working_dir=working_dir)
+
+
+# ---- the time limit ----
+
+LIMIT_ERRORS = {"execute": "Execution timed out after 1s", "run_command": "Command timed out after 1s"}
+
+
+@pytest.fixture
+def docker_log(tmp_path, monkeypatch):
+    """A `docker` program, first in PATH, that logs its arguments; `run` takes a minute."""
+    log = tmp_path / "calls.txt"
+    program = tmp_path / "bin" / "docker"
+    program.parent.mkdir()
+    program.write_text(f'''#!/bin/sh\necho "$@" >> "{log}"\n[ "$1" = run ] && exec sleep 60\nexit 0\n''')
+    program.chmod(program.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}{os.environ['PATH']}")
+    return lambda: log.read_text().splitlines()
+
+
+def _run_into_the_limit(tmp_path, method):
+    sandbox = _sandbox(tmp_path)
+    limits = ResourceLimits(timeout_seconds=1)
+    what = "pass" if method == "execute" else ["sleep", "60"]
+    return asyncio.run(getattr(sandbox, method)(what, limits=limits))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a shell script stands in for docker")
+@pytest.mark.parametrize("method", LIMIT_ERRORS)
+def test_the_time_limit_kills_the_container(tmp_path, docker_log, method):
+    result = _run_into_the_limit(tmp_path, method)
+    assert (result.status, result.error) == (SandboxStatus.TIMEOUT, LIMIT_ERRORS[method])
+    run, kill = docker_log()
+    assert kill == f"kill praisonai-{result.execution_id}"
+    assert f"--name praisonai-{result.execution_id} " in run
+    assert list((tmp_path / "shared").iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="a shell script stands in for docker")
+@pytest.mark.parametrize("method", LIMIT_ERRORS)
+def test_a_docker_kill_that_cannot_start(tmp_path, docker_log, monkeypatch, caplog, method):
+    real = asyncio.create_subprocess_exec
+
+    async def start(*argv, **kwargs):
+        if argv[1] == "kill":
+            raise OSError("cannot start")
+        return await real(*argv, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    with caplog.at_level(logging.WARNING, logger="praisonai_sandbox.docker"):
+        result = _run_into_the_limit(tmp_path, method)
+    assert (result.status, result.error) == (SandboxStatus.TIMEOUT, LIMIT_ERRORS[method])
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == [f"Could not kill container praisonai-{result.execution_id}"]
