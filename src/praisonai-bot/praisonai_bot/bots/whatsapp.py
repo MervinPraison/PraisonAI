@@ -1159,6 +1159,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         sent_msg = None
         if getattr(self, "_mode", "cloud") == "web":
             for idx, chunk in enumerate(chunks):
+                remainder = "".join(chunks[idx:]) if idx > 0 else text
                 await self._rate_limiter.acquire(to)
 
                 async def _send_chunk(chunk_text: str = chunk) -> str:
@@ -1170,7 +1171,10 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
 
                 try:
                     msg_id = await self.deliver_outbound(
-                        _send_chunk, channel_id=to, reply_text=chunk, reply_to=reply_to,
+                        _send_chunk,
+                        channel_id=to,
+                        reply_text=remainder,
+                        reply_to=reply_to if idx == 0 else None,
                     )
                 except Exception as exc:
                     if idx > 0:
@@ -1190,6 +1194,7 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             raise ImportError("aiohttp is required for WhatsApp bot")
 
         for idx, chunk in enumerate(chunks):
+            remainder = "".join(chunks[idx:]) if idx > 0 else text
             url = f"{self._graph_api_base}/{self._phone_number_id}/messages"
             headers = {
                 "Authorization": f"Bearer {self._token}",
@@ -1202,8 +1207,8 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 "text": {"body": chunk},
             }
 
-            # Add reply context if provided
-            if reply_to:
+            # Add reply context if provided (only on the first chunk)
+            if reply_to and idx == 0:
                 payload["context"] = {"message_id": reply_to}
 
             # Rate limit before sending
@@ -1224,16 +1229,13 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     return result
 
             # Durable delivery: retry transient failures with backoff and park
-            # the chunk in the outbound DLQ on permanent failure. The original
-            # exception is allowed to propagate (parity with Telegram/Slack/
-            # Discord) so callers never treat an undelivered or partially
-            # delivered reply as successfully sent.
+            # the unsent remainder in the outbound DLQ on permanent failure.
             try:
                 result = await self.deliver_outbound(
                     _post_chunk,
                     channel_id=to,
-                    reply_text=chunk,
-                    reply_to=reply_to,
+                    reply_text=remainder,
+                    reply_to=reply_to if idx == 0 else None,
                 )
             except Exception as exc:
                 if idx > 0:

@@ -101,3 +101,67 @@ async def test_discord_first_chunk_failure_parks_full_text_and_is_not_partial(
     assert len(entries) == 1
     assert entries[0].reply_text == full_text
     assert entries[0].reply_to == "orig-1"
+
+
+@pytest.mark.asyncio
+async def test_discord_redeliver_updates_single_dlq_row_in_place_without_duplicates(
+    monkeypatch, tmp_path
+):
+    """During OutboundDLQ.redeliver(), if chunk 0 succeeds and chunk 1 fails,
+    the claimed DLQ row is updated in place to the unsent remainder and NO
+    duplicate DLQ row is created; the next redeliver sends only the remainder."""
+    from praisonai_bot.gateway import pairing
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.setattr(pairing, "_DEFAULT_STORE_DIR", str(tmp_path / "pairing"))
+
+    sent = []
+    fail_second_chunk = {"active": True}
+
+    async def send(text, **kwargs):
+        if fail_second_chunk["active"] and text == "part-two-bbb":
+            fail_second_chunk["active"] = False
+            raise ConnectionRefusedError("connection refused")
+        sent.append(text)
+        return SimpleNamespace(id=len(sent))
+
+    async def resolve(_channel_id):
+        return SimpleNamespace(send=send)
+
+    bot = DiscordBot(token="x")
+    bot._client, bot._resolve_channel = object(), resolve
+    bot._ensure_outbound_resilience()
+    bot._outbound_backoff = BackoffPolicy(initial_ms=1, max_ms=2, factor=1.0, max_attempts=1, jitter=0.0)
+    dlq = OutboundDLQ(path=tmp_path / "dlq.sqlite")
+    bot._outbound_dlq = dlq
+
+    full_text = "part-one-aaa\npart-two-bbb\npart-three-ccc"
+    bot._chunk_message = lambda text: text.split("\n")
+
+    await dlq.enqueue_outbound(
+        platform="discord",
+        channel_id="1",
+        reply_text=full_text,
+        error="initial failure",
+        reply_to="orig-1",
+    )
+
+    # First redeliver: chunk 0 succeeds, chunk 1 fails -> single row updated to remainder.
+    delivered = await dlq.redeliver(
+        lambda entry: bot.send_message(entry.channel_id, entry.reply_text, reply_to=entry.reply_to or None)
+    )
+    assert delivered == 0
+    assert sent == ["part-one-aaa"]
+    entries = dlq.list()
+    assert len(entries) == 1
+    assert entries[0].reply_text == "part-two-bbb\npart-three-ccc"
+    assert entries[0].reply_to == ""
+
+    # Second redeliver: sends only the unsent remainder, never re-sends part-one-aaa.
+    delivered2 = await dlq.redeliver(
+        lambda entry: bot.send_message(entry.channel_id, entry.reply_text, reply_to=entry.reply_to or None)
+    )
+    assert delivered2 == 1
+    assert sent == ["part-one-aaa", "part-two-bbb", "part-three-ccc"]
+    assert dlq.list() == []
+
