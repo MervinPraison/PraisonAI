@@ -6,14 +6,14 @@ Handles session creation, persistence, and resume functionality.
 
 import json
 import logging
-import os
 import re
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from praisonaiagents.utils.atomic_io import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -157,25 +157,9 @@ class SessionStore:
 
     @staticmethod
     def _atomic_write(path: Path, text: str) -> None:
-        """Write ``text`` to ``path`` atomically via a temp file + os.replace.
-
-        A crash or Ctrl-C mid-write can never leave the target empty or
-        half-written — the old content survives until the rename succeeds.
-        """
+        """Write ``text`` to ``path`` atomically and create its folder."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".sess-", suffix=".tmp", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        atomic_write_text(path, text)
 
     def save(self, session: ACPSession) -> None:
         """Save session to disk atomically."""

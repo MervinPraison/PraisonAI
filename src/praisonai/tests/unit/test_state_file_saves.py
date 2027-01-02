@@ -128,3 +128,17 @@ def test_saved_files_are_owner_read_write_only(tmp_path, runs):
     SessionStore._atomic_write(session, "{}")
     runs._save_index({"runs": {}})
     assert [_mode(p) for p in (conversation, session, runs.index_path)] == [0o600] * 3
+
+
+@pytest.mark.parametrize("save", ["conversation", "session", "run_index"])
+def test_flushed_to_disk_before_replace(tmp_path, runs, monkeypatch, save):
+    calls = []
+    replace = os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: calls.append("fsync"))
+    monkeypatch.setattr(os, "replace", lambda *a: (calls.append("replace"), replace(*a)))
+    {
+        "conversation": lambda: json_store._atomic_write_json(tmp_path / "c.json", {}),
+        "session": lambda: SessionStore._atomic_write(tmp_path / "s.json", "{}"),
+        "run_index": lambda: runs._save_index({"runs": {}}),
+    }[save]()
+    assert calls == ["fsync", "replace"]
