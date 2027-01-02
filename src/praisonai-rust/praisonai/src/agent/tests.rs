@@ -923,3 +923,74 @@ async fn the_builder_rejects_tools_that_could_not_be_called() {
     let long_term = MemoryConfig::new().with_long_term();
     assert!(Agent::new().memory_config(long_term).build().is_err());
 }
+
+#[tokio::test]
+async fn session_store_auto_persists_and_restores_across_agents() {
+    use crate::hooks::{HookEvent, HookRegistry, HookResult};
+    use crate::session::{FileSessionStore, InMemorySessionStore, SessionStore};
+
+    // Fail-fast on invalid combinations.
+    let mem_store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    assert!(Agent::new()
+        .memory(false)
+        .session_store(Arc::clone(&mem_store))
+        .build()
+        .is_err());
+    assert!(Agent::new()
+        .session_id("   ")
+        .session_store(Arc::clone(&mem_store))
+        .build()
+        .is_err());
+
+    // Round-trip through a real FileSessionStore across two separate Agent instances.
+    let dir = std::env::temp_dir().join(format!("praisonai-session-wire-{}", uuid::Uuid::new_v4()));
+    let file_store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::with_dir(&dir));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let starts_seen = Arc::clone(&starts);
+    let mut hooks = HookRegistry::new();
+    hooks.add_hook(HookEvent::SessionStart, move |_| {
+        starts_seen.fetch_add(1, Ordering::SeqCst);
+        HookResult::allow()
+    });
+
+    let first_provider = Script::new([text("Remembered blue."), text("Still here.")]);
+    let first = agent(&first_provider)
+        .name("persisted")
+        .session_id("sess-1")
+        .session_store(Arc::clone(&file_store))
+        .hooks(Arc::new(hooks))
+        .build()
+        .unwrap();
+    assert_eq!(first.chat("My color is blue").await.unwrap(), "Remembered blue.");
+    assert_eq!(first.chat("Second turn").await.unwrap(), "Still here.");
+    // SessionStart fires once per agent session initialization, not on every turn.
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    // A brand-new Agent with the same session_id + store restores prior history automatically.
+    let second_provider = Script::new([text("Your color is blue.")]);
+    let second = agent(&second_provider)
+        .name("persisted")
+        .session_id("sess-1")
+        .session_store(Arc::clone(&file_store))
+        .build()
+        .unwrap();
+    assert_eq!(
+        second.chat("What is my color?").await.unwrap(),
+        "Your color is blue."
+    );
+    let seen = second_provider.request(0);
+    assert!(
+        seen.iter().any(|m| m.content.contains("My color is blue")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|m| m.content.contains("Remembered blue.")),
+        "{seen:?}"
+    );
+
+    // clear_memory clears both in-memory and persisted session history.
+    second.clear_memory().await.unwrap();
+    assert!(file_store.load("sess-1").unwrap().messages.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

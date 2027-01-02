@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::Value;
-use tokio::sync::RwLock;
+use tokio::sync::{OnceCell, RwLock};
 use tokio::task::JoinSet;
 use tracing::Instrument;
 
@@ -35,6 +35,7 @@ use crate::llm::{
     Message, OutputSchema, ToolCall, Usage,
 };
 use crate::memory::Memory;
+use crate::session::{SessionMessage, SessionStore};
 use crate::tools::{validate_tool_name, Tool, ToolDefinition, ToolRegistry, ToolResult};
 
 /// How the tools of one reply are run.
@@ -59,6 +60,91 @@ impl Default for ToolLimits {
     }
 }
 
+/// Optional persistent session attachment. Zero cost when `Engine.session` is `None`.
+pub(super) struct SessionLink {
+    store: Arc<dyn SessionStore>,
+    loaded: OnceCell<()>,
+}
+
+impl SessionLink {
+    pub(super) fn new(store: Arc<dyn SessionStore>) -> Self {
+        Self {
+            store,
+            loaded: OnceCell::new(),
+        }
+    }
+
+    /// Restore prior session messages into memory once (without blocking the
+    /// Tokio worker thread). Returns `true` if this call performed initial load.
+    async fn ensure_loaded(
+        &self,
+        session_id: &str,
+        memory: &Arc<RwLock<Memory>>,
+    ) -> Result<bool> {
+        let mut loaded_now = false;
+        self.loaded
+            .get_or_try_init(|| async {
+                let store = Arc::clone(&self.store);
+                let id = session_id.to_string();
+                let data = tokio::task::spawn_blocking(move || store.load(&id))
+                    .await
+                    .map_err(|e| Error::memory(format!("loading session failed: {e}")))??;
+                if !data.messages.is_empty() {
+                    let mut mem = memory.write().await;
+                    if mem.history().await?.is_empty() {
+                        let max = mem.config().max_messages;
+                        let restored = complete_tool_turns(data.get_chat_history(Some(max)));
+                        for message in restored {
+                            mem.store(message).await?;
+                        }
+                    }
+                }
+                loaded_now = true;
+                Ok::<(), Error>(())
+            })
+            .await?;
+        Ok(loaded_now)
+    }
+
+    pub(super) async fn append_turn(
+        &self,
+        session_id: &str,
+        agent_name: &str,
+        turn: &[Message],
+    ) -> Result<()> {
+        if turn.is_empty() {
+            return Ok(());
+        }
+        let store = Arc::clone(&self.store);
+        let id = session_id.to_string();
+        let name = agent_name.to_string();
+        let entries: Vec<SessionMessage> = turn.iter().map(SessionMessage::from).collect();
+        tokio::task::spawn_blocking(move || {
+            store.update(&id, &mut |data| {
+                if data.agent_name.is_none() {
+                    data.agent_name = Some(name.clone());
+                }
+                for entry in &entries {
+                    data.add_message(entry.clone());
+                }
+            })
+        })
+        .await
+        .map_err(|e| Error::memory(format!("saving session failed: {e}")))??;
+        Ok(())
+    }
+
+    pub(super) async fn clear(&self, session_id: &str) -> Result<()> {
+        let _ = self.loaded.set(());
+        let store = Arc::clone(&self.store);
+        let id = session_id.to_string();
+        tokio::task::spawn_blocking(move || store.update(&id, &mut |data| data.clear()))
+            .await
+            .map_err(|e| Error::memory(format!("clearing session failed: {e}")))??;
+        Ok(())
+    }
+}
+
 /// What a run needs. Shared by all runs of an agent.
 pub(super) struct Engine {
     pub(super) id: String,
@@ -71,6 +157,7 @@ pub(super) struct Engine {
     pub(super) limits: ToolLimits,
     pub(super) controls: Controls,
     pub(super) session_id: Option<String>,
+    pub(super) session: Option<SessionLink>,
     /// For runs that bring none of their own.
     pub(super) output_schema: Option<Arc<OutputSchema>>,
 }
@@ -78,7 +165,7 @@ pub(super) struct Engine {
 /// Seams. Everything that inspects, changes or blocks a run belongs in
 /// [`Controls`] and is called from these functions, not from the loop.
 impl Engine {
-    fn session_id(&self) -> &str {
+    pub(super) fn session_id(&self) -> &str {
         self.session_id.as_deref().unwrap_or(&self.id)
     }
 
@@ -353,6 +440,17 @@ impl Engine {
             emit_text(&events, &content).await;
             return Ok(());
         };
+
+        // Restore persisted session history once before reading memory.
+        if let Some(session) = &self.session {
+            if session
+                .ensure_loaded(self.session_id(), &self.memory)
+                .await?
+            {
+                let event = HookEvent::SessionStart;
+                self.controls.observe(event, || self.about(event)).await;
+            }
+        }
 
         // Everything that is sent. The part from `turn` on is stored at the end,
         // except `drafts`: rejected answers and what was said about them.
@@ -673,6 +771,11 @@ impl Engine {
     /// it is stored. Only a memory backend that fails halfway can leave part of a
     /// turn; [`complete_tool_turns`] keeps that from breaking later runs.
     pub(super) async fn commit(&self, turn: Vec<Message>) -> Result<()> {
+        if let Some(session) = &self.session {
+            session
+                .append_turn(self.session_id(), self.name.as_ref(), &turn)
+                .await?;
+        }
         let mut memory = Arc::clone(&self.memory).write_owned().await;
         let mut storing = Box::pin(async move { memory.store_turn(turn).await });
         // In-process memory finishes at once. Only a store that has to wait can
