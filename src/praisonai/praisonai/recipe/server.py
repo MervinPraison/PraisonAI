@@ -588,10 +588,10 @@ def create_wsgi_app(
 
 def _local_requests_only(app: Callable, host: Optional[str], token: Optional[str]) -> Callable:
     """WSGI form of ``guard_loopback_requests``; a request with ``token`` passes too."""
-    from praisonaiagents.agent.launch_security import _is_loopback, token_matches
-    from praisonaiagents.agent.origin_guard import is_loopback_request
+    from praisonaiagents.agent.launch_security import token_matches
+    from praisonaiagents.agent.origin_guard import is_loopback_host, is_loopback_request
 
-    if host is not None and not _is_loopback(host):
+    if host is not None and not is_loopback_host(host):
         return app
 
     def guarded(environ, start_response):

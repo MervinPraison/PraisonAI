@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from .launch_security import _is_loopback
 
-__all__ = ["guard_loopback_requests", "is_loopback_request"]
+__all__ = ["guard_loopback_requests", "is_loopback_host", "is_loopback_request"]
 
 
 def _loopback_name(url: str) -> bool:
@@ -27,6 +27,11 @@ def _loopback_name(url: str) -> bool:
     except ValueError:  # not a valid address
         return False
     return _is_loopback(hostname) or hostname.endswith(".localhost")
+
+
+def is_loopback_host(host: str) -> bool:
+    """Whether a server bound to ``host`` answers this machine only."""
+    return _is_loopback(host)
 
 
 def is_loopback_request(headers: dict, check_host: bool = True, cors_origins=()) -> bool:
