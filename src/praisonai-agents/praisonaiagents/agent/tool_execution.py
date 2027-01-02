@@ -1896,10 +1896,8 @@ class ToolExecutionMixin:
             if isinstance(owner, FunctionTool):
                 func = owner._func
             sig = inspect.signature(func)
-            try:  # resolve postponed (string) annotations
-                hints = typing.get_type_hints(func)
-            except Exception:
-                hints = {}
+            from ..tools.schema import resolve_type_hints
+            hints = resolve_type_hints(func)
             casted_args = {}
             arguments = _clean_argument_names(func, arguments)
             if bind_idempotency_key:

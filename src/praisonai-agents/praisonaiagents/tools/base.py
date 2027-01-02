@@ -15,13 +15,13 @@ Usage:
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, get_type_hints
+from typing import Any, Callable, Dict, List, Optional
 import inspect
 import json
 from praisonaiagents._logging import get_logger
 import copy
 
-from .schema import build_parameters_schema
+from .schema import build_parameters_schema, resolve_type_hints
 
 logger = get_logger(__name__)
 
@@ -266,7 +266,7 @@ class BaseTool(ABC):
         """Generate JSON Schema from run() method signature."""
         try:
             sig = inspect.signature(self.run)
-            hints = get_type_hints(self.run) if hasattr(self.run, '__annotations__') else {}
+            hints = resolve_type_hints(self.run)
         except (ValueError, NameError, Exception) as e:
             # Handle built-ins, forward references, and other signature/type issues
             logger.debug(f"Could not generate schema for {self.name}: {e}")
