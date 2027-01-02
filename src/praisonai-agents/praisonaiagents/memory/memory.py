@@ -2210,8 +2210,8 @@ class Memory(MemoryCoreMixin):
         if self.use_mem0 and hasattr(self, "mem0_client"):
             scope = {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}
             metadata_filter = kwargs.pop("metadata_filter", None)  # Mem0 does not know it
-            return self._apply_metadata_filter(
-                self._mem0_search(query, limit, scope, rerank=rerank, **kwargs), metadata_filter)
+            found = self._mem0_search(query, self._fetch_limit(limit, metadata_filter), scope, rerank=rerank, **kwargs)
+            return self._apply_metadata_filter(found, metadata_filter)[:limit]
         
         # For MongoDB or local memory, use specific search methods
         if user_id:

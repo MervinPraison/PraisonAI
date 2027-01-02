@@ -83,10 +83,13 @@ def test_search_memory_tool_returns_only_the_turn_users_facts(store):
 
 
 @pytest.mark.parametrize("memory_type", ["long_term", "short_term"])
-def test_search_memory_tool_finds_what_the_agents_own_user_may_see(tmp_path, memory_type):
+def test_search_memory_tool_finds_what_the_agents_own_user_may_see(tmp_path, memory_type, monkeypatch):
     """Agents on the same files: each finds its user's facts; agents without a user find each other's."""
     from praisonaiagents.memory.memory import Memory
     from praisonaiagents.memory.scope import new_agent_user_id
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
 
     def state(user_id):
         files = {"short_db": str(tmp_path / "short.db"), "long_db": str(tmp_path / "long.db")}
@@ -105,6 +108,7 @@ def test_search_memory_tool_asks_mem0_only_for_what_it_knows(store):
     """The tool's last search goes to the store's generic ``search``, here on Mem0."""
     class Client:
         def search(self, query, limit, rerank=False, **ids):  # mem0 asks for an id
+            assert "metadata_filter" not in ids  # Mem0 does not know it
             return [{"memory": "ALICE", "metadata": {"user_id": "alice"}}, {"memory": "AGENT", "metadata": {}}]
 
     from praisonaiagents.memory.scope import new_agent_user_id

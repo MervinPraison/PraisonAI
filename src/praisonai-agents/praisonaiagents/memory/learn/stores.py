@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 # DRY: Import base storage for thread safety
 from ...storage.base import BaseJSONStore
 from ...utils.safe_path import folder_of_id, name_of_id
-from ..scope import names_no_user
+from ..scope import _GeneratedUserId
 
 if TYPE_CHECKING:
     from ...storage.protocols import StorageBackendProtocol
@@ -94,7 +94,7 @@ class BaseStore(ABC):
         # A store_dir or a backend has a place for each user. Without a user, or shared, it is one for all.
         self._store_dir = store_dir
         shared = scope in ("shared", "global")
-        owned = not (store_path or shared or user_id is None or (user_id and names_no_user(user_id)))
+        owned = not (store_path or shared or user_id is None or isinstance(user_id, _GeneratedUserId))
         self.store_path = store_path or self._default_path(owned)
         key = "/".join((scope, name_of_id(self.user_id), self.store_name)) if owned else None
         self._entries: Dict[str, LearnEntry] = {}
