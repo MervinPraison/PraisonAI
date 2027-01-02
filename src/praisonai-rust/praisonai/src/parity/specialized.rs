@@ -7,7 +7,7 @@
 //! - AutoAgents, AutoRagAgent, AutoRagConfig
 //! - TraceSink, TraceSinkProtocol, ContextTraceSink
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -73,7 +73,7 @@ pub struct ContextAgent {
     /// Configuration
     pub config: ContextAgentConfig,
     /// Context window
-    context: Vec<ContextEntry>,
+    context: VecDeque<ContextEntry>,
     /// Maximum entries
     max_entries: usize,
 }
@@ -102,7 +102,7 @@ impl ContextAgent {
     pub fn new(config: ContextAgentConfig) -> Self {
         Self {
             config,
-            context: Vec::new(),
+            context: VecDeque::new(),
             max_entries: 100,
         }
     }
@@ -115,11 +115,11 @@ impl ContextAgent {
             timestamp: std::time::SystemTime::now(),
             metadata: HashMap::new(),
         };
-        self.context.push(entry);
+        self.context.push_back(entry);
 
         // Trim if exceeds max
         if self.context.len() > self.max_entries {
-            self.context.remove(0);
+            self.context.pop_front();
         }
     }
 
@@ -398,12 +398,14 @@ impl FastContext {
         let content = content.into();
         let content_len = content.chars().count();
 
-        // Remove old entries if needed
-        while self.current_size + content_len > self.max_size && !self.entries.is_empty() {
-            if let Some(removed) = self.entries.first() {
-                self.current_size -= removed.chars().count();
-            }
-            self.entries.remove(0);
+        // Drop the oldest prefix in one O(n) drain instead of O(n^2) remove(0) shifts.
+        let mut evict = 0;
+        while evict < self.entries.len() && self.current_size + content_len > self.max_size {
+            self.current_size -= self.entries[evict].chars().count();
+            evict += 1;
+        }
+        if evict > 0 {
+            self.entries.drain(..evict);
         }
 
         self.entries.push(content);

@@ -34,6 +34,7 @@ use crate::hooks::{Hook, HookEvent, HookInput, HookResult};
 use async_trait::async_trait;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -382,6 +383,8 @@ pub struct PolicyEngine {
     rules: Vec<Entry>,
     /// Whether the engine is enabled
     enabled: bool,
+    /// False if `get_rule_mut` may have changed a rule's priority out of order.
+    sorted: bool,
 }
 
 impl Default for PolicyEngine {
@@ -407,6 +410,7 @@ impl PolicyEngine {
         Self {
             rules: Vec::new(),
             enabled: true,
+            sorted: true,
         }
     }
 
@@ -420,11 +424,8 @@ impl PolicyEngine {
         self.enabled = false;
     }
 
-    /// Add a rule. One without a pattern and keywords matches nothing; a warning
-    /// is logged unless it is disabled or allows. A rule that cannot be evaluated is kept and blocks
-    /// everything; [`try_add_rule`](Self::try_add_rule) rejects it instead.
-    pub fn add_rule(&mut self, rule: PolicyRule) {
-        if let Err(error) = rule.validate() {
+    fn insert_compiled(&mut self, rule: PolicyRule, compiled: std::result::Result<Matchers, String>) {
+        if let Err(error) = &compiled {
             tracing::error!(%error, "invalid policy rule; it will block all content");
         } else if rule.enabled
             && rule.action != PolicyAction::Allow
@@ -438,16 +439,25 @@ impl PolicyEngine {
         }
         self.rules.push(Entry {
             rule,
-            matchers: OnceLock::new(),
+            matchers: OnceLock::from(compiled),
         });
         self.rules
             .sort_by_key(|e| std::cmp::Reverse(e.rule.priority));
+        self.sorted = true;
+    }
+
+    /// Add a rule. One without a pattern and keywords matches nothing; a warning
+    /// is logged unless it is disabled or allows. A rule that cannot be evaluated is kept and blocks
+    /// everything; [`try_add_rule`](Self::try_add_rule) rejects it instead.
+    pub fn add_rule(&mut self, rule: PolicyRule) {
+        let compiled = Matchers::compile(&rule);
+        self.insert_compiled(rule, compiled);
     }
 
     /// Add a rule, or return an error if it cannot be evaluated.
     pub fn try_add_rule(&mut self, rule: PolicyRule) -> Result<()> {
-        rule.validate()?;
-        self.add_rule(rule);
+        let compiled = Matchers::compile(&rule).map_err(Error::config)?;
+        self.insert_compiled(rule, Ok(compiled));
         Ok(())
     }
 
@@ -465,8 +475,9 @@ impl PolicyEngine {
     /// Get mutable rule by name.
     pub fn get_rule_mut(&mut self, name: &str) -> Option<&mut PolicyRule> {
         let entry = self.rules.iter_mut().find(|e| e.rule.name == name)?;
-        // The caller may change the pattern or keywords.
+        // The caller may change the pattern, keywords, or priority.
         entry.matchers = OnceLock::new();
+        self.sorted = false;
         Some(&mut entry.rule)
     }
 
@@ -480,42 +491,53 @@ impl PolicyEngine {
     /// On `Redact`, `modified_content` has every redaction applied and must
     /// be used in place of the original.
     pub fn check(&self, content: &str) -> PolicyResult {
-        self.check_and_redact(content).0
+        self.evaluate(content).0
     }
 
     /// Check content, and return it with every redaction applied.
     pub fn check_and_redact(&self, content: &str) -> (PolicyResult, String) {
         let (result, text, _) = self.evaluate(content);
-        (result, text)
+        (result, text.into_owned())
     }
 
     /// Also names the first rule that redacted something, which a more severe
     /// action hides from the result.
-    fn evaluate(&self, content: &str) -> (PolicyResult, String, Option<&str>) {
-        let mut redacted_by = None;
-        let mut text = content.to_string();
+    fn evaluate<'a, 'b>(&'b self, content: &'a str) -> (PolicyResult, Cow<'a, str>, Option<&'b str>) {
+        let mut redacted_by: Option<&'b str> = None;
+        let mut text = Cow::Borrowed(content);
         let mut worst = PolicyResult::pass();
-        if !self.enabled {
+        if !self.enabled || self.rules.is_empty() {
             return (worst, text, redacted_by);
         }
 
-        // A priority may have been changed through `get_rule_mut`.
-        let mut rules: Vec<_> = self.rules.iter().collect();
-        rules.sort_by_key(|e| std::cmp::Reverse(e.rule.priority));
-
-        for entry in rules {
+        let mut apply_entry = |entry: &'b Entry| -> bool {
             let mut result = entry.apply(&text);
             if let Some(redacted) = result.modified_content.take() {
-                text = redacted;
+                text = Cow::Owned(redacted);
                 redacted_by.get_or_insert(entry.rule.name.as_str());
             }
             worst.raise_to(result);
-            if worst.action == PolicyAction::Block {
-                break;
+            worst.action == PolicyAction::Block
+        };
+
+        if self.sorted {
+            for entry in &self.rules {
+                if apply_entry(entry) {
+                    break;
+                }
+            }
+        } else {
+            // A priority may have been changed through `get_rule_mut`.
+            let mut rules: Vec<_> = self.rules.iter().collect();
+            rules.sort_by_key(|e| std::cmp::Reverse(e.rule.priority));
+            for entry in rules {
+                if apply_entry(entry) {
+                    break;
+                }
             }
         }
         if worst.action == PolicyAction::Redact {
-            worst.modified_content = Some(text.clone());
+            worst.modified_content = Some(text.as_ref().to_string());
         }
         (worst, text, redacted_by)
     }
@@ -537,15 +559,19 @@ impl PolicyEngine {
         use serde_json::Value;
         match value {
             Value::Null | Value::Bool(_) => {}
-            Value::String(_) | Value::Number(_) => {
-                let text = match &*value {
-                    Value::String(text) => text.clone(),
-                    other => other.to_string(),
-                };
-                let (result, redacted) = self.check_and_redact(&text);
+            Value::String(text) => {
+                let (result, redacted, redacted_by) = self.evaluate(text);
                 worst.raise_to(result);
-                if redacted != text {
-                    *value = Value::String(redacted);
+                if redacted_by.is_some() && redacted.as_ref() != text.as_str() {
+                    *text = redacted.into_owned();
+                }
+            }
+            Value::Number(num) => {
+                let text = num.to_string();
+                let (result, redacted, redacted_by) = self.evaluate(&text);
+                worst.raise_to(result);
+                if redacted_by.is_some() && redacted.as_ref() != text.as_str() {
+                    *value = Value::String(redacted.into_owned());
                 }
             }
             Value::Array(items) => {
@@ -575,6 +601,7 @@ impl PolicyEngine {
     /// Clear all rules.
     pub fn clear(&mut self) {
         self.rules.clear();
+        self.sorted = true;
     }
 }
 
