@@ -1,7 +1,8 @@
 //! Client transport over Streamable HTTP: every message is a POST, answered
 //! with JSON or with an event stream.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,7 +16,7 @@ use super::jsonrpc::{self, Incoming, MAX_MESSAGE_BYTES, META_VERSION};
 use super::session::{CallError, CallResult, Connection};
 use crate::error::{Error, Result};
 use crate::llm::warn_if_unencrypted;
-use crate::sse::{EventTooLarge, SseDecoder};
+use crate::sse::{EventTooLarge, SseDecoder, SseEvent};
 
 const SESSION_ID: &str = "mcp-session-id";
 const PROTOCOL_VERSION: &str = "mcp-protocol-version";
@@ -23,9 +24,74 @@ const LAST_EVENT_ID: &str = "last-event-id";
 const EVENT_STREAM: &str = "text/event-stream";
 /// For messages whose outcome nobody waits for.
 const FAREWELL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest wait for a connection to open, unless the request timeout is shorter.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reconnect delay when the server names none, and the shortest one honoured.
 const DEFAULT_RETRY: Duration = Duration::from_secs(1);
 const MIN_RETRY: Duration = Duration::from_millis(50);
+/// Cap for backoff added when consecutive SSE resumes do not advance `last_id`.
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// Stop resuming after this many consecutive streams without advancing `last_id`.
+const MAX_STALE_RESUMES: usize = 3;
+/// Stop resuming after this many total reconnects for a single request.
+const MAX_RESUMES: usize = 8;
+/// At most this many clients are cached for one Tokio runtime.
+const MAX_CACHED_CLIENTS: usize = 32;
+
+/// The runtime (`None`: outside of one) and the client's connect timeout.
+type ClientKey = (Option<tokio::runtime::Id>, Duration);
+
+static CLIENTS: LazyLock<Mutex<HashMap<ClientKey, Client>>> = LazyLock::new(Mutex::default);
+
+/// Drops the clients of a runtime when that ends.
+struct ForgetClients(tokio::runtime::Id);
+
+impl Drop for ForgetClients {
+    fn drop(&mut self) {
+        let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        clients.retain(|key, _| key.0 != Some(self.0));
+    }
+}
+
+/// Shared MCP HTTP client for the current Tokio runtime and connect timeout.
+fn http_client(connect_timeout: Duration) -> Result<Client> {
+    let handle = tokio::runtime::Handle::try_current().ok();
+    let runtime = handle.as_ref().map(tokio::runtime::Handle::id);
+    let key = (runtime, connect_timeout);
+    if let Some(client) = CLIENTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(client.clone());
+    }
+    // Build outside the lock: loading root certificates can take a while.
+    let built = Client::builder()
+        .connect_timeout(connect_timeout)
+        .pool_idle_timeout(Duration::from_secs(4))
+        // A redirect could leave the allowed hosts and carry the auth
+        // headers with it.
+        .redirect(redirect::Policy::none())
+        .build()
+        .map_err(http_error)?;
+    let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let first = clients.keys().all(|known| known.0 != runtime);
+    let cached = clients.keys().filter(|known| known.0 == runtime).count();
+    if !clients.contains_key(&key) && cached >= MAX_CACHED_CLIENTS {
+        clients.retain(|known, _| known.0 != runtime);
+    }
+    let client = clients.entry(key).or_insert(built).clone();
+    // Unlock first: a runtime that is ending drops a new task at once.
+    drop(clients);
+    if let (true, Some(handle)) = (first, handle) {
+        let forget = ForgetClients(handle.id());
+        handle.spawn(async move {
+            let _forget = forget;
+            std::future::pending::<()>().await
+        });
+    }
+    Ok(client)
+}
 
 #[derive(Default)]
 struct State {
@@ -74,12 +140,11 @@ impl HttpConnection {
         if !headers.is_empty() || !url.username().is_empty() || url.password().is_some() {
             warn_if_unencrypted(&url);
         }
-        let client = Client::builder()
-            // A redirect could leave the allowed hosts and carry the auth
-            // headers with it.
-            .redirect(redirect::Policy::none())
-            .build()
-            .map_err(http_error)?;
+        let connect_timeout = config
+            .transport
+            .request_timeout()?
+            .min(DEFAULT_CONNECT_TIMEOUT);
+        let client = http_client(connect_timeout)?;
         Ok(Self {
             client,
             url,
@@ -208,6 +273,19 @@ impl HttpConnection {
         None
     }
 
+    /// Process one decoded SSE event and return the answer to `id` if present.
+    async fn handle_event(
+        &self,
+        id: u64,
+        method: &str,
+        event: &SseEvent,
+    ) -> Option<CallResult<Value>> {
+        if !matches!(event.name.as_str(), "" | "message") {
+            return None;
+        }
+        self.receive(id, method, event.data.as_bytes()).await
+    }
+
     /// Read event streams until the answer arrives. A server may cut a stream
     /// and let the client continue from the last event id, but not in the stateless
     /// revision.
@@ -219,35 +297,88 @@ impl HttpConnection {
         may_resume: bool,
     ) -> CallResult<Value> {
         let mut last_id = String::new();
+        let mut resumes: usize = 0;
+        let mut stale_resumes: usize = 0;
         loop {
             let mut decoder = SseDecoder::new(MAX_MESSAGE_BYTES);
-            // A read error is treated like the end of the stream: resume if possible.
-            while let Ok(Some(chunk)) = response.chunk().await {
-                decoder.push(&chunk).map_err(|EventTooLarge(limit)| {
-                    Error::tool(format!("event larger than {limit} bytes"))
-                })?;
-                while let Some(event) = decoder.next_event() {
-                    if !matches!(event.name.as_str(), "" | "message") {
-                        continue;
+            let mut stream_err: Option<reqwest::Error> = None;
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        decoder.push(&chunk).map_err(|EventTooLarge(limit)| {
+                            Error::tool(format!("event larger than {limit} bytes"))
+                        })?;
+                        while let Some(event) = decoder.next_event() {
+                            if let Some(answer) = self.handle_event(id, method, &event).await {
+                                return answer;
+                            }
+                        }
                     }
-                    let payload = event.data.as_bytes();
-                    if let Some(answer) = self.receive(id, method, payload).await {
-                        return answer;
+                    Ok(None) => {
+                        if let Some(event) = decoder.finish() {
+                            if let Some(answer) = self.handle_event(id, method, &event).await {
+                                return answer;
+                            }
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        stream_err = Some(err);
+                        break;
                     }
                 }
             }
             // A stream without ids keeps the place of the one before it. An
             // empty id takes that place back.
+            let prev_id = last_id.clone();
             if let Some(id) = decoder.last_id() {
                 last_id = id.to_string();
             }
             let resume = HeaderValue::from_str(&last_id).ok();
             let Some(resume) = resume.filter(|id| may_resume && !id.is_empty()) else {
+                if let Some(err) = stream_err {
+                    return Err(http_error(err).into());
+                }
                 return Err(
                     Error::tool(format!("{method}: the stream ended before the answer")).into(),
                 );
             };
-            tokio::time::sleep(decoder.retry().unwrap_or(DEFAULT_RETRY).max(MIN_RETRY)).await;
+            if last_id != prev_id {
+                stale_resumes = 0;
+            } else {
+                stale_resumes += 1;
+                if stale_resumes >= MAX_STALE_RESUMES {
+                    let context = format!(
+                        "{method}: the stream ended before the answer \
+                         (resume did not advance after {stale_resumes} attempts)"
+                    );
+                    return Err(match stream_err {
+                        Some(err) => http_error(err).with_context(context).into(),
+                        None => Error::tool(context).into(),
+                    });
+                }
+            }
+            if resumes >= MAX_RESUMES {
+                let context = format!(
+                    "{method}: the stream ended before the answer \
+                     (exceeded {MAX_RESUMES} resume attempts)"
+                );
+                return Err(match stream_err {
+                    Some(err) => http_error(err).with_context(context).into(),
+                    None => Error::tool(context).into(),
+                });
+            }
+            resumes += 1;
+            let base_delay = decoder.retry().unwrap_or(DEFAULT_RETRY).max(MIN_RETRY);
+            let delay = if stale_resumes > 0 {
+                let factor = 1u32 << stale_resumes.min(4);
+                base_delay
+                    .saturating_mul(factor)
+                    .min(MAX_RETRY_BACKOFF.max(base_delay))
+            } else {
+                base_delay
+            };
+            tokio::time::sleep(delay).await;
             let mut headers = self.headers();
             headers.insert(ACCEPT, HeaderValue::from_static(EVENT_STREAM));
             headers.insert(LAST_EVENT_ID, resume);

@@ -1312,6 +1312,80 @@ async fn http_needs_permission_and_a_valid_url() {
     );
 }
 
+#[tokio::test]
+async fn http_event_stream_flushes_final_event_on_eof() {
+    let (url, _) = http_mock(|r| {
+        let answer = text_answer(&r.body["id"], "from-eof");
+        http_events(&format!("data: {answer}"))
+    })
+    .await;
+    let mcp = connect_http(&url).await;
+    assert_eq!(call(&mcp, "t", json!({})).await.unwrap(), "from-eof");
+
+    let (url, _) = http_mock(|r| {
+        let answer = text_answer(&r.body["id"], "from-eof-nl");
+        http_events(&format!("event: message\ndata: {answer}\n"))
+    })
+    .await;
+    let mcp = connect_http(&url).await;
+    assert_eq!(call(&mcp, "t", json!({})).await.unwrap(), "from-eof-nl");
+}
+
+#[tokio::test]
+async fn http_event_stream_propagates_read_error_when_not_resumable() {
+    let (url, _) = http_mock(|_| {
+        concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "content-type: text/event-stream\r\n",
+            "content-length: 1000\r\n",
+            "connection: close\r\n\r\n",
+            ": keepalive\n\n"
+        )
+        .to_string()
+    })
+    .await;
+    let mcp = connect_http(&url).await;
+    let error = call(&mcp, "t", json!({})).await.unwrap_err().to_string();
+    assert!(
+        !error.contains("stream ended before the answer"),
+        "transport error was masked as clean EOF: {error}"
+    );
+    assert!(
+        error.contains("HTTP error"),
+        "expected underlying HTTP transport error, got: {error}"
+    );
+}
+
+#[tokio::test]
+async fn http_stale_last_id_resume_loop_is_bounded() {
+    let (url, seen) = http_mock(|r| match r.verb.as_str() {
+        "POST" => http_events("id: e1\nretry: 50\ndata:\n\n"),
+        _ => http_events("retry: 50\n\n"),
+    })
+    .await;
+    let transport = TransportConfig::http(&url).timeout(10);
+    let mut mcp = MCP::new().name("web").transport(transport).build().unwrap();
+    mcp.connect().await.unwrap();
+
+    let start = Instant::now();
+    let error = call(&mcp, "t", json!({})).await.unwrap_err().to_string();
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "resume loop should stop before the request timeout"
+    );
+    assert!(
+        !error.contains("timed out") && error.contains("did not advance"),
+        "{error}"
+    );
+    let gets = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.verb == "GET")
+        .count();
+    assert_eq!(gets, 3);
+}
+
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
@@ -1596,4 +1670,262 @@ async fn server_speaks_both_kinds_of_revision_over_one_pipe() {
     let old = answers[2]["result"].as_object().unwrap();
     assert_eq!(old.keys().collect::<Vec<_>>(), ["tools"]);
     assert_eq!(answers[3]["result"], json!({}));
+}
+
+#[tokio::test]
+async fn server_add_tool_replaces_existing_tool_in_place() {
+    let mut server = MCPServer::new("replace");
+    let schema_v1 = json!({"type": "object", "properties": {"v": {"type": "integer"}}});
+    let schema_v2 = json!({"type": "object", "properties": {"x": {"type": "string"}}});
+    server.add_tool(FunctionTool::new("greet", "v1 desc", schema_v1, |_| async {
+        Ok(json!("v1"))
+    }));
+    server.add_tool(FunctionTool::new(
+        "other",
+        "other desc",
+        json!({"type": "object"}),
+        |_| async { Ok(json!("other")) },
+    ));
+    server.add_tool(FunctionTool::new(
+        "greet",
+        "v2 desc",
+        schema_v2.clone(),
+        |_| async { Ok(json!("v2")) },
+    ));
+
+    assert_eq!(server.tools().len(), 2);
+    assert_eq!(server.tools()[0].name, "greet");
+    assert_eq!(server.tools()[0].description, "v2 desc");
+    assert_eq!(server.tools()[0].input_schema, schema_v2);
+    assert_eq!(server.tools()[1].name, "other");
+
+    let input = [
+        initialize("2025-11-25"),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "greet", "arguments": {}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let (mut client, output) = tokio::io::duplex(1 << 16);
+    server
+        .serve_on(std::io::Cursor::new(input), output)
+        .await
+        .unwrap();
+    let mut raw = String::new();
+    client.read_to_string(&mut raw).await.unwrap();
+    let answers: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    let tools = answers[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["name"], "greet");
+    assert_eq!(tools[0]["description"], "v2 desc");
+    assert_eq!(answers[2]["result"]["content"][0]["text"], "v2");
+}
+
+#[tokio::test]
+async fn server_rejects_oversized_batch() {
+    let oversized: Vec<Value> = (0..257)
+        .map(|i| json!({"jsonrpc": "2.0", "id": i + 2, "method": "ping"}))
+        .collect();
+    let input = format!(
+        "{}\n{}\n",
+        initialize("2025-03-26"),
+        Value::Array(oversized)
+    );
+    let answers = serve(&input).await;
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert_eq!(answers[1]["id"], Value::Null);
+    assert_eq!(answers[1]["error"]["code"], -32600);
+    assert!(
+        answers[1]["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("batch exceeds maximum size"),
+        "{:?}",
+        answers[1]
+    );
+}
+
+#[tokio::test]
+async fn server_rejects_duplicate_in_flight_request_id_without_leaking_abort_handle() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag(Arc<AtomicBool>, Arc<tokio::sync::Notify>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.notify_waiters();
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mut server = MCPServer::new("dup-id");
+    let s = started.clone();
+    let d = dropped.clone();
+    let dn = dropped_notify.clone();
+    server.add_tool(FunctionTool::new(
+        "hold",
+        "Holds until cancelled",
+        json!({"type": "object"}),
+        move |_| {
+            let s = s.clone();
+            let d = d.clone();
+            let dn = dn.clone();
+            async move {
+                let _guard = DropFlag(d, dn);
+                s.notify_one();
+                std::future::pending::<()>().await;
+                Ok(Value::Null)
+            }
+        },
+    ));
+    server.add_tool(FunctionTool::new(
+        "fast",
+        "Returns immediately",
+        json!({"type": "object"}),
+        |_| async { Ok(json!("fast")) },
+    ));
+
+    let (client_stream, server_stream) = tokio::io::duplex(1 << 16);
+    let (srv_read, srv_write) = tokio::io::split(server_stream);
+    let (cli_read, mut cli_write) = tokio::io::split(client_stream);
+    let mut cli_lines = BufReader::new(cli_read).lines();
+
+    let serving = tokio::spawn(async move { server.serve_on(srv_read, srv_write).await });
+
+    async fn write_msg(w: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, v: Value) {
+        let line = format!("{v}\n");
+        w.write_all(line.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    write_msg(&mut cli_write, initialize("2025-11-25")).await;
+    let init_resp: Value =
+        serde_json::from_str(&cli_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(init_resp["id"], 1);
+
+    // Start first call with id=10.
+    write_msg(
+        &mut cli_write,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "hold", "arguments": {}}}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("hold tool did not start");
+
+    // Send a duplicate in-flight request with the same id=10.
+    write_msg(
+        &mut cli_write,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "fast", "arguments": {}}}),
+    )
+    .await;
+    let dup_resp: Value =
+        serde_json::from_str(&cli_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(dup_resp["id"], 10);
+    assert_eq!(dup_resp["error"]["code"], -32600);
+    assert!(
+        dup_resp["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("duplicate in-flight request id"),
+        "{dup_resp}"
+    );
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "first call must still be running"
+    );
+
+    // Cancel id=10: the first call's AbortHandle must still be intact.
+    write_msg(
+        &mut cli_write,
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 10}}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !dropped.load(Ordering::SeqCst) {
+            dropped_notify.notified().await;
+        }
+    })
+    .await
+    .expect("first call was not aborted after duplicate id rejection");
+
+    // Server stays responsive after cancellation.
+    write_msg(
+        &mut cli_write,
+        json!({"jsonrpc": "2.0", "id": 11, "method": "ping"}),
+    )
+    .await;
+    let ping_resp: Value =
+        serde_json::from_str(&cli_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(ping_resp["id"], 11);
+    assert_eq!(ping_resp["result"], json!({}));
+
+    drop(cli_lines);
+    drop(cli_write);
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn server_bounds_concurrent_tool_executions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+
+    let mut server = MCPServer::new("bounded");
+    let a = active.clone();
+    let p = peak.clone();
+    server.add_tool(FunctionTool::new(
+        "work",
+        "Tracks concurrency",
+        json!({"type": "object"}),
+        move |_| {
+            let a = a.clone();
+            let p = p.clone();
+            async move {
+                let now = a.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                a.fetch_sub(1, Ordering::SeqCst);
+                Ok(json!("ok"))
+            }
+        },
+    ));
+
+    let mut lines = vec![initialize("2025-11-25").to_string()];
+    for i in 0..48 {
+        lines.push(
+            json!({"jsonrpc": "2.0", "id": i + 2, "method": "tools/call", "params": {"name": "work", "arguments": {}}})
+                .to_string(),
+        );
+    }
+    let input = lines.join("\n");
+    let (mut client, output) = tokio::io::duplex(1 << 18);
+    server
+        .serve_on(std::io::Cursor::new(input), output)
+        .await
+        .unwrap();
+    let mut raw = String::new();
+    client.read_to_string(&mut raw).await.unwrap();
+    let answers: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    assert_eq!(answers.len(), 49);
+    let max_seen = peak.load(Ordering::SeqCst);
+    assert!(
+        max_seen > 1 && max_seen <= 32,
+        "peak concurrency was {max_seen}"
+    );
 }
