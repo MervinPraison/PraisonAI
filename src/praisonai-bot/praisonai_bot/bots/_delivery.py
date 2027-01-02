@@ -178,13 +178,16 @@ class UnifiedDelivery:
             try:
                 msg = await self.bot.send_message(channel_id, chunk, **kwargs)
             except Exception as exc:
-                if idx > 0:
+                if len(chunks) > 1:
                     await self._park_unsent_chunks(
                         channel_id,
                         chunks[idx:],
                         exc,
                         thread_id=kwargs.get("thread_id", ""),
+                        reply_to=kwargs.get("reply_to", "") if idx == 0 else "",
+                        redelivery_only=(idx == 0),
                     )
+                if idx > 0:
                     marked = mark_partial_delivery(exc)
                     if marked is not exc:
                         raise marked from exc
@@ -325,6 +328,9 @@ class UnifiedDelivery:
         unsent_from_failed: List[str],
         exc: BaseException,
         thread_id: str = "",
+        *,
+        reply_to: str = "",
+        redelivery_only: bool = False,
     ) -> None:
         """Best-effort park unsent chunks after a mid-sequence failure.
 
@@ -333,11 +339,13 @@ class UnifiedDelivery:
         ``bot.send_message`` already parks ``chunks[idx]`` in its own row, so
         only trailing chunks ``unsent_from_failed[1:]`` are parked. During an
         active ``OutboundDLQ.redeliver()``, there is a single claimed row that
-        nested ``enqueue_outbound`` updates in place, so the full
-        ``unsent_from_failed`` (including ``chunks[idx]``) is passed so the
-        failed chunk is preserved alongside trailing chunks.
+        nested ``begin_outbound`` / ``enqueue_outbound`` updates in place, so
+        the full ``unsent_from_failed`` (including ``chunks[idx]``) is passed
+        so the failed chunk is preserved alongside trailing chunks. When
+        ``redelivery_only=True`` (chunk 0 failure), nothing is parked unless an
+        active redelivery is in progress with remaining chunks.
         """
-        if not unsent_from_failed:
+        if not unsent_from_failed or (redelivery_only and len(unsent_from_failed) <= 1):
             return
         dlq = getattr(self.bot, "_outbound_dlq", None)
         if dlq is None:
@@ -363,10 +371,16 @@ class UnifiedDelivery:
                 and callable(active_fn)
                 and active_fn(platform, str(channel_id), str(thread_id or "")) is not None
             )
+            if redelivery_only and not is_redelivering:
+                return
             to_park = unsent_from_failed if is_redelivering else unsent_from_failed[1:]
             if not to_park:
                 return
-            extra = {"thread_id": str(thread_id)} if thread_id else {}
+            extra = {}
+            if thread_id:
+                extra["thread_id"] = str(thread_id)
+            if reply_to:
+                extra["reply_to"] = str(reply_to)
             await enqueue(
                 platform=platform,
                 channel_id=str(channel_id),

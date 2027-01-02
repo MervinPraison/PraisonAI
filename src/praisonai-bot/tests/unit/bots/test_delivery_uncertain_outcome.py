@@ -596,3 +596,101 @@ async def test_unified_delivery_redeliver_preserves_failed_chunk_and_null_thread
     assert rows[0].reply_text == "bbbbbbbb\ncccccccc"
 
 
+@pytest.mark.asyncio
+async def test_unified_delivery_chunk0_failure_restores_all_chunks_only_on_redelivery(tmp_path):
+    """During OutboundDLQ.redeliver(), if chunk 0 calls begin_outbound (overwriting
+    the single claimed row with chunks[0]) and then raises, UnifiedDelivery must
+    restore ALL chunks without marking partial delivery. Outside redelivery, a
+    chunk-0 failure must neither park trailing chunks nor set _partial_delivery."""
+    from types import SimpleNamespace
+    from praisonai_bot.bots._delivery import UnifiedDelivery
+    from praisonai_bot.bots._dlq import OutboundDLQ
+
+    # 1. Active redelivery: chunk 0 calls begin_outbound and fails -> all chunks preserved.
+    dlq = OutboundDLQ(path=tmp_path / "unified_redeliver_chunk0.sqlite")
+    await dlq.enqueue_outbound(
+        platform="discord",
+        channel_id="chan-6",
+        reply_text="aaaaaaaa\n\nbbbbbbbb\n\ncccccccc",
+        reply_to="orig-msg-1",
+        error="initial failure",
+    )
+
+    class _NestedBeginFailBot:
+        platform = "discord"
+        _outbound_dlq = dlq
+
+        async def send_message(self, channel_id, content, **kwargs):
+            await dlq.begin_outbound(
+                platform="discord",
+                channel_id=channel_id,
+                reply_text=content,
+                reply_to=kwargs.get("reply_to", ""),
+            )
+            raise ConnectionRefusedError("chunk 0 failed during redelivery")
+
+    delivery = UnifiedDelivery(_NestedBeginFailBot())
+    delivery._capabilities = SimpleNamespace(
+        max_message_length=10,
+        length_unit="chars",
+        supports_edit=False,
+        supports_typing=False,
+        needs_rate_limit=False,
+        edit_interval_ms=0,
+    )
+
+    captured_exc = None
+
+    async def _send(entry):
+        nonlocal captured_exc
+        try:
+            await delivery.send_message(
+                entry.channel_id,
+                entry.reply_text,
+                stream=False,
+                typing=False,
+                reply_to=entry.reply_to,
+            )
+        except Exception as exc:
+            captured_exc = exc
+            raise
+
+    delivered = await dlq.redeliver(_send)
+    assert delivered == 0
+    assert captured_exc is not None
+    assert getattr(captured_exc, "_partial_delivery", False) is False
+    rows = dlq.list()
+    assert len(rows) == 1
+    assert rows[0].reply_text == "aaaaaaaa\nbbbbbbbb\ncccccccc"
+    assert rows[0].reply_to == "orig-msg-1"
+    assert rows[0].attempts == 1
+
+    # 2. Normal (non-redelivery) chunk-0 failure: must NOT park trailing chunks or set _partial_delivery.
+    dlq_normal = OutboundDLQ(path=tmp_path / "unified_normal_chunk0.sqlite")
+
+    class _NormalChunk0FailBot:
+        platform = "discord"
+        _outbound_dlq = dlq_normal
+
+        async def send_message(self, channel_id, content, **kwargs):
+            raise ConnectionRefusedError("chunk 0 failed")
+
+    d_normal = UnifiedDelivery(_NormalChunk0FailBot())
+    d_normal._capabilities = SimpleNamespace(
+        max_message_length=10,
+        length_unit="chars",
+        supports_edit=False,
+        supports_typing=False,
+        needs_rate_limit=False,
+        edit_interval_ms=0,
+    )
+
+    with pytest.raises(ConnectionRefusedError) as exc_info:
+        await d_normal.send_message(
+            "chan-6", "aaaaaaaa\n\nbbbbbbbb\n\ncccccccc", stream=False, typing=False
+        )
+    assert getattr(exc_info.value, "_partial_delivery", False) is False
+    assert classify_send_outcome(exc_info.value, "discord") is DeliveryOutcome.NEVER_SENT
+    assert dlq_normal.list() == []
+
+
