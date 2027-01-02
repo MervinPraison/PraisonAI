@@ -32,6 +32,8 @@ from praisonaiagents.context.artifacts import (
     compute_checksum,
 )
 
+from ._text_lines import grep_lines
+
 logger = logging.getLogger(__name__)
 
 
@@ -287,35 +289,21 @@ class HistoryStore:
         except re.error:
             regex = re.compile(re.escape(pattern), re.IGNORECASE)
         
-        # Read all lines for context
-        all_lines = []
-        with open(history_path, "r", encoding="utf-8") as f:
-            all_lines = f.readlines()
-        
-        matches = []
-        for i, line in enumerate(all_lines):
+        def content_matches(line: str) -> object:
             try:
                 message = json.loads(line)
-                content = message.get("content", "")
-                if isinstance(content, str) and regex.search(content):
-                    # Get context
-                    start = max(0, i - context_lines)
-                    end = min(len(all_lines), i + context_lines + 1)
-                    
-                    match = GrepMatch(
-                        line_number=i + 1,
-                        line_content=line.rstrip("\n"),
-                        context_before=[ln.rstrip("\n") for ln in all_lines[start:i]],
-                        context_after=[ln.rstrip("\n") for ln in all_lines[i+1:end]],
-                    )
-                    matches.append(match)
-                    
-                    if len(matches) >= max_matches:
-                        break
             except json.JSONDecodeError:
-                continue
+                return False
+            content = message.get("content", "")
+            return isinstance(content, str) and regex.search(content)
         
-        return matches
+        return grep_lines(
+            history_path,
+            content_matches,
+            context_lines=context_lines,
+            max_matches=max_matches,
+            errors="strict",
+        )
     
     def clear(self, agent_id: str, run_id: str) -> bool:
         """

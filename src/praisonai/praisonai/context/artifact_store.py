@@ -26,6 +26,8 @@ from praisonaiagents.context.artifacts import (
     redact_content,
 )
 
+from ._text_lines import grep_lines, tail_lines
+
 logger = logging.getLogger(__name__)
 
 
@@ -253,7 +255,7 @@ class FileSystemArtifactStore:
         
         Args:
             ref: Reference to the artifact
-            lines: Number of lines to return
+            lines: Number of lines to return (0 or less returns nothing)
             
         Returns:
             String containing the last N lines
@@ -262,37 +264,7 @@ class FileSystemArtifactStore:
         if not file_path.exists():
             raise FileNotFoundError(f"Artifact not found: {ref.path}")
         
-        # Efficient tail for large files
-        with open(file_path, "rb") as f:
-            # Seek to end
-            f.seek(0, 2)
-            file_size = f.tell()
-            
-            # Read in chunks from the end
-            chunk_size = 8192
-            found_lines = []
-            position = file_size
-            
-            while position > 0 and len(found_lines) < lines + 1:
-                read_size = min(chunk_size, position)
-                position -= read_size
-                f.seek(position)
-                chunk = f.read(read_size).decode("utf-8", errors="replace")
-                
-                # Split into lines and prepend
-                chunk_lines = chunk.split("\n")
-                if position + read_size == file_size and chunk_lines[-1] == "":
-                    # The final newline terminates a line; it does not add one.
-                    chunk_lines.pop()
-                if found_lines:
-                    # Merge with previous chunk
-                    chunk_lines[-1] += found_lines[0]
-                    found_lines = chunk_lines + found_lines[1:]
-                else:
-                    found_lines = chunk_lines
-            
-            # Return last N lines
-            return "\n".join(found_lines[-lines:])
+        return tail_lines(file_path, lines)
     
     def head(self, ref: ArtifactRef, lines: int = 50) -> str:
         """
@@ -346,29 +318,12 @@ class FileSystemArtifactStore:
         except re.error as e:
             raise ValueError(f"Invalid regex pattern: {e}")
         
-        matches = []
-        
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            all_lines = f.readlines()
-        
-        for i, line in enumerate(all_lines):
-            if regex.search(line):
-                # Get context
-                start = max(0, i - context_lines)
-                end = min(len(all_lines), i + context_lines + 1)
-                
-                match = GrepMatch(
-                    line_number=i + 1,
-                    line_content=line.rstrip("\n"),
-                    context_before=[ln.rstrip("\n") for ln in all_lines[start:i]],
-                    context_after=[ln.rstrip("\n") for ln in all_lines[i+1:end]],
-                )
-                matches.append(match)
-                
-                if len(matches) >= max_matches:
-                    break
-        
-        return matches
+        return grep_lines(
+            file_path,
+            regex.search,
+            context_lines=context_lines,
+            max_matches=max_matches,
+        )
     
     def chunk(
         self,
