@@ -106,16 +106,19 @@ def is_authorized_actor(
 def origin_chat(platform: str, approvers: Optional[Set[str]]) -> Optional[str]:
     """The chat of the turn that asks, if its sender may answer the approval there.
 
+    A background sub-agent asks for the turn that started it.
+
     ``None`` when there is no such turn (a scheduled run, a script), the turn is
     on another platform, or its sender is not one of *approvers*: the approval
     then goes to the usual approval chat, so it never waits where nobody may
     answer it.
     """
     try:
-        from praisonaiagents.session.context import get_session_context
+        from praisonaiagents.session import context
     except ImportError:
         return None
-    turn = get_session_context()
+    # get_approval_turn is not in an older praisonaiagents.
+    turn = getattr(context, "get_approval_turn", context.get_session_context)()
     if turn.platform != platform or not turn.chat_id or not approvers:
         return None
     return str(turn.chat_id) if str(turn.user_id) in approvers else None
