@@ -455,6 +455,17 @@ class RunHistory:
         
         return True
     
+    def _load_run_meta(self, run_id: str) -> Optional[Dict[str, Any]]:
+        """The stored ``run.json`` metadata of a run, or None if it is gone."""
+        if self._backend is not None:
+            full_data = self._backend.load(f"run:{run_id}")
+            return full_data.get("run") if full_data else None
+        run_path = self.path / run_id / "run.json"
+        if not run_path.exists():
+            return None
+        with open(run_path) as f:
+            return json.load(f)
+
     def cleanup(self, retention_days: Optional[int] = None) -> int:
         """
         Clean up old runs based on retention policy.
@@ -475,9 +486,7 @@ class RunHistory:
             index = self._load_index()
             orphans_removed = False
             for run_id in list(index["runs"].keys()):
-                run_dir = self.path / run_id
-                run_path = run_dir / "run.json"
-                if not run_path.exists():
+                if self._load_run_meta(run_id) is None:
                     # Clean up orphaned index entry
                     del index["runs"][run_id]
                     deleted += 1
@@ -487,11 +496,9 @@ class RunHistory:
             expired = list(index["runs"].keys())
         
         for run_id in expired:
-            run_path = self.path / run_id / "run.json"
-            if not run_path.exists():
+            run_data = self._load_run_meta(run_id)
+            if run_data is None:
                 continue
-            with open(run_path) as f:
-                run_data = json.load(f)
             
             # Check retention
             run_retention = retention_days or run_data.get("retention_days")
