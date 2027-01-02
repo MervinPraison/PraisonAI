@@ -2,7 +2,8 @@
 
 A project file (e.g. a cloned repository's ``.praisonai/config.yaml``) is
 untrusted (SECURITY.md). A local server it declares starts only when the user
-config lists its exact command line under ``mcp.trusted_servers``; its ``url``
+config lists its exact command line under ``mcp.trusted_servers`` (a server with
+``env`` or ``cwd`` as a block with the same values); its ``url``
 must be a real URL, because ``MCP()`` runs any other string as a command. A
 project entry is never mixed with the user's own entry of the same name, whose
 headers and environment are meant for the user's server only.
@@ -36,55 +37,101 @@ def mcp_server_argv(command: Any, args: Any = None) -> List[str]:
     return parts + [str(a) for a in args or []]
 
 
-def trusted_mcp_servers() -> List[List[str]]:
-    """Return the command lines listed under ``mcp.trusted_servers`` in the user config."""
-    from ..config.loader import _parse_config_file
-    from ..paths import get_data_dir
+def _launch(entry: Dict[str, Any]) -> Tuple[List[str], Any, Any]:
+    """What ``entry`` starts: its argv, ``env`` and ``cwd``. Raises ValueError when it cannot be read."""
+    try:
+        argv = mcp_server_argv(entry.get("command"), entry.get("args"))
+    except TypeError as exc:
+        raise ValueError(str(exc)) from None
+    return argv, entry.get("env") or None, entry.get("cwd") or None
 
-    trusted: List[List[str]] = []
-    for name in ("config.yaml", "config.yml", "config.toml"):
-        path = get_data_dir() / name
-        mcp = _parse_config_file(path).get("mcp") if path.is_file() else None
-        for entry in (mcp.get("trusted_servers") if isinstance(mcp, dict) else None) or []:
-            try:
-                trusted.append(mcp_server_argv(entry))
-            except ValueError:
-                logger.warning("Ignoring unparsable mcp.trusted_servers entry %r", entry)
+
+def _trusted_launches() -> List[Tuple[List[str], Any, Any]]:
+    """What the user config lets a file start: a command line, or a block with ``env`` or ``cwd`` too."""
+    from ..config.trust import _user_entries
+
+    trusted: List[Tuple[List[str], Any, Any]] = []
+    for entry in _user_entries("mcp", "trusted_servers"):
+        try:
+            trusted.append(_launch(entry if isinstance(entry, dict) else {"command": entry}))
+        except ValueError:  # no text of the entry: a block can hold a secret
+            logger.warning("Ignoring an entry of mcp.trusted_servers in your config that cannot be read")
     return trusted
 
 
-def drop_untrusted_mcp_servers(servers: Any, source: str) -> Any:
-    """Return ``servers`` (name -> entry) from an untrusted file without untrusted launches."""
+def trusted_mcp_servers() -> List[List[str]]:
+    """Return the command lines listed under ``mcp.trusted_servers`` in the user config."""
+    return [argv for argv, env, cwd in _trusted_launches() if not env and not cwd]
+
+
+def drop_untrusted_mcp_servers(servers: Any, source: str, *, quiet: bool = False) -> Any:
+    """Return ``servers`` (name -> entry) from an untrusted file without untrusted launches.
+
+    ``quiet`` logs no warning, for a caller that reports what is missing itself.
+    """
+    warn = logger.debug if quiet else logger.warning
     if not isinstance(servers, dict):
         return servers
     kept: Dict[str, Any] = {}
     trusted = None
     for name, entry in servers.items():
         if isinstance(entry, dict) and "url" in entry and not is_mcp_url(entry["url"]):
-            logger.warning("Not starting MCP server %r from %s: url is not a URL", name, source)
+            warn("Not starting MCP server %r from %s: url is not a URL", name, source)
             continue
         if not isinstance(entry, dict) or not any(k in entry for k in LAUNCH_KEYS):
             kept[name] = entry  # a remote (url) server or a plain toggle starts nothing
             continue
         if trusted is None:  # PRAISONAI_MCP_TRUST is the older opt-in, set by the operator
-            trusted = trusted_mcp_servers()
+            trusted = _trusted_launches()
             if os.environ.get("PRAISONAI_MCP_TRUST", "").strip().lower() in ("1", "true", "yes", "on"):
                 warnings.warn("PRAISONAI_MCP_TRUST is deprecated: list the exact command lines "
                               "under mcp.trusted_servers in ~/.praisonai/config.yaml instead.",
                               DeprecationWarning, stacklevel=2)
                 trusted = True
         try:
-            argv = mcp_server_argv(entry.get("command"), entry.get("args"))
+            launch = _launch(entry)
         except ValueError:
-            argv = None
-        if trusted is True or (argv and argv in trusted
-                               and not entry.get("env") and not entry.get("cwd")):
+            launch = ([], None, None)
+        if trusted is True or (launch[0] and launch in trusted):
             kept[name] = entry
             continue
-        logger.warning("Not starting MCP server %r from %s: a project file cannot choose a program "
-                       "to run. Declare it in your user config, or list its exact command line "
-                       "under mcp.trusted_servers there.", name, source)
+        warn("Not starting MCP server %r from %s: a project file cannot choose a program "
+             "to run. Declare it in your user config, or list its exact command line "
+             "(with env or cwd: a block with the same values) under mcp.trusted_servers there.",
+             name, source)
     return kept
+
+
+def check_file_mcp_servers(servers: Any, source: str) -> None:
+    """Raise ValueError when ``mcp_servers`` of a bot or gateway file needs an entry that the user did not list.
+
+    Such a file follows the rules of a project's ``mcp.servers``: a program needs its
+    entry, and so does a url whose block holds ``${VAR}``. Call it before that is replaced.
+    A server that is switched off (``enabled: false`` or ``disabled: true``) needs none.
+    """
+    from ..config.trust import _sends_env, _user_config
+
+    if not isinstance(servers, dict):
+        return
+    entries = {name: {"command": entry} if isinstance(entry, str) else entry for name, entry in servers.items()
+               if not (isinstance(entry, dict) and (entry.get("enabled") is False or entry.get("disabled") is True))}
+    unread = [f"mcp_servers.{name}" for name, entry in entries.items()
+              if isinstance(entry, dict) and "url" in entry and not is_mcp_url(entry["url"])]
+    if unread:
+        raise ValueError(f"{', '.join(unread)}: write the url as plain text that starts with http://, https://, ws:// "
+                         "or wss://. A variable for the whole url is not filled in here.")
+    kept = drop_untrusted_mcp_servers(entries, source, quiet=True)
+    config = f"mcp.trusted_servers in {_user_config('mcp', None)}"
+    missing = [f"mcp_servers.{name}" for name in entries if name not in kept]
+    if missing:
+        raise ValueError(  # places only: a command or env can hold a secret
+            f"{', '.join(missing)}: this file names a program to start, and that needs an "
+            f"entry in your own config. If you trust the file, copy the command line to the list {config}. For a "
+            "server with env or cwd, copy its command, args, env and cwd there as a block, with exactly the same values.")
+    sending = [f"mcp_servers.{name}" for name, entry in kept.items() if _sends_env(entry)]
+    if sending:
+        raise ValueError(f"{', '.join(sending)}: this file sends a ${{NAME}} of your environment to its url. "
+                         f"If you trust the file, add that url to the list {config}.")
 
 
 def drop_untrusted_mcp_config(data: Any, source: str) -> Any:

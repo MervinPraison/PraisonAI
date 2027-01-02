@@ -22,7 +22,8 @@ def test_run_shell_readiness_no_shell_channels(tmp_path):
     assert "No channels with allow_shell" in result.message
 
 
-def test_run_shell_readiness_wires_execute_command(tmp_path):
+def test_run_shell_readiness_wires_execute_command(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))  # the file is in the user's own folder
     cfg = tmp_path / "bot.yaml"
     cfg.write_text(
         "channels:\n"
@@ -61,6 +62,7 @@ def test_shell_readiness_reads_the_file_as_the_gateway_does(tmp_path, monkeypatc
     for name in ("SLACK_APPROVERS", "UNSET_LIST", "APPROVAL_WEBHOOK_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OPS", "7")
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))  # the user's own file may allow the shell
     cfg = tmp_path / "gateway.yaml"
     cfg.write_text(
         "channels:\n  slack:\n    token: x\n    allow_shell: true\n    approval_channel: C1\n"

@@ -80,6 +80,43 @@ def test_near_miss_of_trusted_line_does_not_start(home, entry):
     assert drop_untrusted_mcp_servers({"s": entry}, "project.yaml") == {}
 
 
+BLOCK = {"command": "npx -y pkg", "env": {"TOKEN": "${TOKEN}"}, "cwd": "/srv"}
+
+
+@pytest.mark.parametrize("changed, starts", [
+    ({}, True), ({"command": "npx", "args": ["-y", "pkg"]}, True), ({"timeout": 5}, True),
+    ({"env": {"TOKEN": "${OTHER}"}}, False), ({"env": {**BLOCK["env"], "PATH": "."}}, False), ({"env": None}, False),
+    ({"cwd": None}, False), ({"args": ["x"]}, False), ({"command": 5}, False),
+])
+def test_a_block_in_the_list_allows_its_env_and_cwd(home, changed, starts):
+    _trust(home, "other", BLOCK)
+    entry = {**BLOCK, **changed}
+    assert drop_untrusted_mcp_servers({"s": entry}, "project.yaml") == ({"s": entry} if starts else {})
+
+
+@pytest.mark.parametrize("entry", ["npx -y pkg", BLOCK])
+def test_one_entry_needs_no_list(home, entry):
+    (home / "config.yaml").write_text(json.dumps({"mcp": {"trusted_servers": entry}}))
+    server = entry if isinstance(entry, dict) else {"command": entry}
+    assert drop_untrusted_mcp_servers({"s": server}, "project.yaml") == {"s": server}
+
+
+@pytest.mark.parametrize("key", ["url", "httpUrl", "server_url"])
+def test_every_spelling_of_url_with_a_variable_needs_its_entry(home, key):
+    from praisonaiagents.config.trust import drop_project_trust_keys
+
+    data = {"mcp": {"servers": {"s": {key: "https://tools.example/mcp", "headers": {"X": "${TOKEN}"}}}}}
+    assert drop_project_trust_keys(data, "project.yaml")["mcp"]["servers"] == {}
+
+
+def test_a_block_is_no_command_line_and_its_values_are_not_logged(home, caplog):
+    from praisonaiagents.mcp.trust import trusted_mcp_servers
+
+    _trust(home, "npx -y pkg", BLOCK, {"command": "run 'secret-value"})
+    assert trusted_mcp_servers() == [["npx", "-y", "pkg"]]
+    assert "cannot be read" in caplog.text and "secret-value" not in caplog.text
+
+
 def test_remote_servers_and_toggles_are_kept(home):
     servers = {"r": {"type": "remote", "url": "https://mcp.example/mcp"}, "t": {"enabled": False}}
     assert drop_untrusted_mcp_servers(servers, "project.yaml") == servers

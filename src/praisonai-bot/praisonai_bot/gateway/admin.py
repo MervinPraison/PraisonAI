@@ -415,7 +415,7 @@ def restore_config(config_path: PathLike) -> str:
         with open(src, "rb") as fh:
             payload = fh.read()
         try:
-            parsed = load_config_to_run(src)
+            parsed = load_config_to_run(src, runs_as=config_path)
         except (yaml.YAMLError, UnicodeDecodeError):
             raise ValueError(f"backup {src} is not valid YAML") from None
         if not isinstance(parsed, dict):
