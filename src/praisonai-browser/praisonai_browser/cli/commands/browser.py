@@ -2446,7 +2446,7 @@ def launch_browser(
     import logging
     from pathlib import Path
     from datetime import datetime
-    from praisonai_browser.launcher import find_chrome_executable, find_extension_path
+    from praisonai_browser.launcher import _find_chrome, _first_extension, _source_folder
     
     # Setup logging for debug mode
     log_dir = Path.home() / ".praisonai" / "browser_logs"
@@ -2516,7 +2516,7 @@ def launch_browser(
 
     
     # Find Chrome executable
-    chrome_path = find_chrome_executable()
+    chrome_path = _find_chrome()
     
     if not chrome_path:
         console.print("[red]Chrome not found.[/red] Install Google Chrome first.")
@@ -2524,7 +2524,7 @@ def launch_browser(
     
     # Find extension path
     if extension_path is None:
-        extension_path = find_extension_path()
+        extension_path = _first_extension(os.path.expanduser("~"), os.curdir, _source_folder())
     
     if not extension_path or not os.path.exists(extension_path):
         console.print("[red]Extension not found.[/red]")

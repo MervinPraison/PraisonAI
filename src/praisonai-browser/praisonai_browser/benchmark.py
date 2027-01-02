@@ -388,8 +388,10 @@ class BrowserBenchmark:
     async def _ensure_chrome_with_extension(self) -> bool:
         """Ensure Chrome is running with the extension loaded."""
         import subprocess
+        import platform
         import tempfile
-        from praisonai_browser.launcher import find_chrome_executable, find_extension_path
+        import os
+        from praisonai_browser.launcher import _find_chrome, _first_extension, _source_folder
         
         # First check if CDP is already available with extension
         if await self._check_cdp_available():
@@ -398,14 +400,15 @@ class BrowserBenchmark:
             return True
         
         # Find Chrome
-        chrome_path = find_chrome_executable()
+        chrome_path = _find_chrome() if platform.system() in ("Darwin", "Linux", "Windows") else None
         
         if not chrome_path:
             print("❌ Chrome not found")
             return False
         
         # Find extension
-        extension_path = find_extension_path()
+        next_to_checkout = _source_folder().parent.parent
+        extension_path = _first_extension(os.path.expanduser("~"), next_to_checkout)
         
         if not extension_path:
             print("❌ Extension not found. Build it with: cd ~/praisonai-chrome-extension && npm run build")

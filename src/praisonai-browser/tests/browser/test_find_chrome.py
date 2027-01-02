@@ -1,6 +1,7 @@
-"""Every command picks the same Chrome and the same extension folder."""
+"""How each command picks Chrome and the extension folder."""
 
 import asyncio
+import ntpath
 import os
 import platform
 import shutil
@@ -16,13 +17,15 @@ from praisonai_browser.benchmark import BrowserBenchmark
 from praisonai_browser.cli.commands.browser import app
 
 HOME = "<home>"
-CFT = HOME + (
-    "/.praisonai/chrome-for-testing/chrome-mac-arm64/"
-    "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+CFT = os.path.join(
+    HOME,
+    ".praisonai/chrome-for-testing/chrome-mac-arm64/"
+    "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
 )
 CHROMIUM = "/Applications/Chromium.app/Contents/MacOS/Chromium"
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 PROGRAM_FILES = r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"
+PROGRAM_FILES_X86 = r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
 LOCAL_APP_DATA = r"%LocalAppData%\Google\Chrome\Application\chrome.exe"
 
 # (system, existing fixed files, programs in PATH, expected choice)
@@ -50,13 +53,12 @@ CHOICES = {
     "mac-chromium-before-chrome": ("Darwin", [CHROME, CHROMIUM], {}, CHROMIUM),
     "mac-chrome": ("Darwin", [CHROME], {}, CHROME),
     "mac-testing-before-path": ("Darwin", [CFT], {"chromium": "/opt/chromium"}, CFT),
-    "mac-path": ("Darwin", [], {"chromium": "/opt/chromium"}, "/opt/chromium"),
     "windows-program-files": ("Windows", [PROGRAM_FILES], {}, PROGRAM_FILES),
     "windows-local-app-data": ("Windows", [LOCAL_APP_DATA], {}, LOCAL_APP_DATA),
     "windows-fixed-before-path": (
         "Windows", [PROGRAM_FILES], {"chrome": "/opt/chrome.exe"}, PROGRAM_FILES
     ),
-    "windows-path": ("Windows", [], {"chrome": "/opt/chrome.exe"}, "/opt/chrome.exe"),
+    "windows-unset-variable": ("Windows", [PROGRAM_FILES_X86], {}, None),
 }
 
 
@@ -105,6 +107,12 @@ def started(monkeypatch, tmp_path):
 
 def install(monkeypatch, system, files, programs):
     """Make only the given browsers exist, and return a path with the home filled in."""
+    if system == "Windows":
+        monkeypatch.setattr(os.path, "expandvars", ntpath.expandvars)
+        monkeypatch.setenv("ProgramFiles", r"C:\Program Files")
+        monkeypatch.setenv("LocalAppData", r"C:\Users\me\AppData\Local")
+        monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+
     def fill(path):
         return path and os.path.expandvars(path.replace(HOME, os.path.expanduser("~")))
 
@@ -131,7 +139,7 @@ def from_launcher(started):
 def from_launch_command(started):
     result = CliRunner().invoke(app, ["launch", "--no-server", "--engine", "cdp", "--temp-profile"])
     if not started:
-        assert "Chrome not found" in result.output, result.output
+        assert "not found" in result.output, result.output
         assert result.exit_code == 1
     return started[0][0] if started else None
 
@@ -157,22 +165,65 @@ def test_chrome_choice(case, command, places, started, monkeypatch):
     assert command(started) == fill(expected)
 
 
-ORDER = ["home", "current", "above", "next-to-checkout", "below-src"]
+COMMANDS = [from_launcher, from_launch_command, from_benchmark]
+LINUX_NAMES = ["google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser"]
+LAUNCHER_NAMES = ["google-chrome", "chrome", "chromium", "chromium-browser"]
 
 
-@pytest.mark.parametrize("place", ORDER)
-def test_extension_in_each_place(place, places):
+@pytest.mark.parametrize(("system", "command", "names"), [
+    *[("Linux", command, LINUX_NAMES) for command in COMMANDS],
+    *[(system, from_launcher, LAUNCHER_NAMES) for system in ("Darwin", "Windows")],
+    *[(system, command, []) for system in ("Darwin", "Windows")
+      for command in (from_launch_command, from_benchmark)],
+    ("FreeBSD", from_benchmark, []),
+])
+def test_names_looked_up_in_path(system, command, names, places, started, monkeypatch):
+    add_extension(places["home"])
+    install(monkeypatch, system, [], {})
+    asked = []
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: asked.append(name))
+
+    assert command(started) is None
+    assert asked == names
+
+
+# The folders each caller searches, in order. Adding one changes what code can be loaded.
+FOLDERS = {
+    from_launcher: ["home", "current", "above", "next-to-checkout"],
+    from_launch_command: ["home", "current", "below-src"],
+    from_benchmark: ["home", "next-to-checkout"],
+}
+EVERY_FOLDER = ["home", "current", "above", "next-to-checkout", "below-src"]
+
+
+def loaded_extension(command, started, monkeypatch):
+    if command is from_launcher:
+        return launcher.find_extension_path()
+    install(monkeypatch, "Linux", [], {"google-chrome": "/opt/google-chrome"})
+    command(started)
+    flags = [arg for line in started for arg in line if arg.startswith("--load-extension=")]
+    return flags[0].split("=", 1)[1] if flags else None
+
+
+@pytest.mark.parametrize("place", EVERY_FOLDER)
+@pytest.mark.parametrize("command", COMMANDS)
+def test_folders_each_caller_searches(command, place, places, started, monkeypatch):
     folder = add_extension(places[place])
 
-    assert launcher.find_extension_path() == folder
+    expected = folder if place in FOLDERS[command] else None
+    assert loaded_extension(command, started, monkeypatch) == expected
 
 
-@pytest.mark.parametrize(("first", "second"), list(zip(ORDER, ORDER[1:])))
-def test_extension_order(first, second, places):
+@pytest.mark.parametrize(("command", "first", "second"), [
+    (command, first, second)
+    for command, folders in FOLDERS.items()
+    for first, second in zip(folders, folders[1:])
+])
+def test_extension_order(command, first, second, places, started, monkeypatch):
     expected = add_extension(places[first])
     add_extension(places[second])
 
-    assert launcher.find_extension_path() == expected
+    assert loaded_extension(command, started, monkeypatch) == expected
 
 
 def test_extension_needs_a_manifest(places):
@@ -185,14 +236,3 @@ def test_extension_search_survives_a_shallow_install(places, monkeypatch):
     monkeypatch.setattr(launcher, "__file__", os.path.abspath("/praisonai_browser/launcher.py"))
 
     assert launcher.find_extension_path() is None
-
-
-@pytest.mark.parametrize("command", [from_launch_command, from_benchmark])
-@pytest.mark.parametrize("place", ORDER)
-def test_commands_load_the_same_extension(command, place, places, started, monkeypatch):
-    folder = add_extension(places[place])
-    install(monkeypatch, "Linux", [], {"google-chrome": "/opt/google-chrome"})
-
-    command(started)
-
-    assert f"--load-extension={folder}" in started[0]

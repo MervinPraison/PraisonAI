@@ -22,6 +22,12 @@ _PROGRAM_NAMES = ("google-chrome", "google-chrome-stable", "chrome", "chromium",
 
 def find_chrome_executable() -> Optional[str]:
     """Find a Chrome or Chromium program; on macOS one that still takes --load-extension first."""
+    # BrowserLauncher also looks in PATH on macOS and Windows, for these names.
+    return _find_chrome(("google-chrome", "chrome", "chromium", "chromium-browser"))
+
+
+def _find_chrome(desktop_names: tuple = ()) -> Optional[str]:
+    """Linux searches PATH; macOS and Windows search it only for ``desktop_names``."""
     system = platform.system()
     
     if system == "Darwin":  # macOS
@@ -44,6 +50,8 @@ def find_chrome_executable() -> Optional[str]:
             os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
             os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
         ]
+        # An unset variable stays in the path, which would then be a relative one.
+        fixed = [path for path in fixed if not path.startswith("%")]
     else:  # Linux
         fixed = [
             "/usr/bin/google-chrome",
@@ -53,22 +61,28 @@ def find_chrome_executable() -> Optional[str]:
             "/snap/bin/chromium",
         ]
 
-    found = [path for path in map(shutil.which, _PROGRAM_NAMES) if path]
+    desktop = system in ("Darwin", "Windows")
+    names = desktop_names if desktop else _PROGRAM_NAMES
+    found = [path for path in map(shutil.which, names) if path]
     # Linux trusts PATH first; elsewhere the fixed places keep their preference.
-    candidates = [*fixed, *found] if system in ("Darwin", "Windows") else [*found, *fixed]
+    candidates = [*fixed, *found] if desktop else [*found, *fixed]
     return next((c for c in candidates if os.path.exists(c)), None)
 
 
 def find_extension_path() -> Optional[str]:
     """Find the PraisonAI Chrome extension dist folder."""
-    source = Path(__file__).resolve().parent.parent.parent  # the checkout's src folder
-    for base in (
-        os.path.expanduser("~"),
-        os.curdir,
-        os.pardir,
-        source.parent.parent,  # next to the checkout
-        source,
-    ):
+    next_to_checkout = _source_folder().parent.parent
+    return _first_extension(os.path.expanduser("~"), os.curdir, os.pardir, next_to_checkout)
+
+
+def _source_folder() -> Path:
+    """The ``src`` folder of the checkout that holds this package."""
+    return Path(__file__).parent.parent.parent
+
+
+def _first_extension(*bases) -> Optional[str]:
+    """The first built extension below ``bases``. Each caller names its own folders."""
+    for base in bases:
         candidate = os.path.join(base, "praisonai-chrome-extension", "dist")
         if os.path.isdir(candidate) and os.path.exists(os.path.join(candidate, "manifest.json")):
             return os.path.abspath(candidate)
