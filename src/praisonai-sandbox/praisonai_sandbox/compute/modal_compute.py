@@ -20,7 +20,7 @@ import math
 import os
 import time
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -166,32 +166,11 @@ class ModalCompute(SyncComputeProvider):
                 logger.warning("[modal_compute] shutdown error: %s", e)
             logger.info("[modal_compute] shutdown: %s", instance_id)
 
-    async def get_status(self, instance_id: str) -> Any:
-        from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
-
-        info = self._sandboxes.get(instance_id)
-        if not info:
-            return InstanceInfo(
-                instance_id=instance_id,
-                status=InstanceStatus.STOPPED,
-                provider="modal",
-            )
-
+    def _is_running(self, info: Dict[str, Any]) -> Optional[bool]:
         try:
-            rc = info["sandbox"].returncode
-            # If returncode is not None, sandbox has exited
-            status = InstanceStatus.STOPPED if rc is not None else InstanceStatus.RUNNING
+            return info["sandbox"].returncode is None  # an exit code means it ended
         except Exception:
-            status = InstanceStatus.RUNNING
-
-        return InstanceInfo(
-            instance_id=instance_id,
-            status=status,
-            endpoint=f"modal://{info['sandbox_id']}",
-            provider="modal",
-            created_at=info.get("created_at", 0),
-        )
-
+            return None
 
     def _execute_sync(
         self, instance_id: str, command: str, timeout: int,
@@ -280,22 +259,3 @@ class ModalCompute(SyncComputeProvider):
         except Exception as e:
             logger.error("[modal_compute] download failed: %s", e)
             return False
-
-    async def list_instances(self) -> List[Any]:
-        from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
-
-        result = []
-        for iid, info in self._sandboxes.items():
-            try:
-                rc = info["sandbox"].returncode
-                if rc is None:  # Still running
-                    result.append(InstanceInfo(
-                        instance_id=iid,
-                        status=InstanceStatus.RUNNING,
-                        endpoint=f"modal://{info['sandbox_id']}",
-                        provider="modal",
-                        created_at=info.get("created_at", 0),
-                    ))
-            except Exception:
-                pass
-        return result

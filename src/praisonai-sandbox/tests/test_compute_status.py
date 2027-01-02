@@ -1,6 +1,7 @@
 """Status, listing and shutdown of the cloud compute providers."""
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,6 +10,7 @@ import pytest
 from praisonai_sandbox.compute.daytona import DaytonaCompute
 from praisonai_sandbox.compute.e2b import E2BCompute
 from praisonai_sandbox.compute.modal_compute import ModalCompute
+from praisonai_sandbox.compute.tenki import TenkiCompute
 from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
 
 
@@ -135,3 +137,34 @@ def test_shutdown_releases_the_sandbox_at_exit(cls, release):
 
     getattr(sandbox, release).assert_called_once_with()
     assert provider._sandboxes == {}
+
+
+def test_tenki_status_and_list_answer_at_exit():
+    provider = TenkiCompute(api_key="test", workspace_id="workspace-test")
+    put(provider, "box", Mock(state="RUNNING"))
+    running = expected("tenki", "box", InstanceStatus.RUNNING)
+
+    assert asyncio.run(_without_executor(lambda: provider.get_status("box"))) == running
+    assert asyncio.run(_without_executor(provider.list_instances)) == [running]
+
+
+# ── the event loop stays free ────────────────────────────────────────────────
+@pytest.mark.parametrize("method, args", [("get_status", ("box",)), ("list_instances", ())])
+def test_e2b_is_asked_off_the_event_loop(method, args):
+    provider = E2BCompute()
+    asked_on = []
+
+    def is_running():
+        asked_on.append(threading.get_ident())
+        return True
+
+    put(provider, "box", SimpleNamespace(is_running=is_running))
+
+    async def drive():
+        await getattr(provider, method)(*args)
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(drive())
+
+    assert len(asked_on) == 1
+    assert asked_on[0] != loop_thread
