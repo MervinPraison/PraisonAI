@@ -29,6 +29,17 @@ def test_framework_modules(monkeypatch, name):
     assert getattr(main, f"_fw_{function}_module")() == f"praisonai.framework_adapters.{name}"
 
 
+SHARED = ["_AVAILABILITY_FLAGS", "_compute_availability_flag", "stream_subprocess", "_get_call_module", *LAZY,
+          "_fw_registry_module", "_fw_validators_module", "_fw_workflow_module"]
+
+
+@pytest.mark.parametrize("name", SHARED)
+def test_helpers_have_one_definition(name):
+    from praisonai_code.cli.legacy import praison_ai
+
+    assert getattr(main, name) is getattr(praison_ai, name)
+
+
 def test_flags_are_filled_in_this_module_only_on_use():
     code = (f"from praisonai_code.cli import main\nflags = {FLAGS}\n"
             "assert not set(flags) & set(vars(main))\n"
