@@ -29,7 +29,7 @@ def client(store, executor, monkeypatch):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(executor, "_run_agent", pending_agent)
-    with TestClient(create_app(store=store, executor=executor)) as test_client:
+    with TestClient(create_app(store=store, executor=executor), base_url="http://127.0.0.1:8005") as test_client:
         yield test_client
 
 
@@ -140,7 +140,7 @@ class TestRecipeFields:
         executor._run_recipe = fake_run_recipe
 
         app = create_app(store=store, executor=executor)
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1:8005")
 
         response = client.post(
             "/api/v1/runs",
@@ -184,7 +184,7 @@ class TestRecipeFields:
         executor._run_praisonai_agents = fake_run_praisonai_agents
 
         app = create_app(store=store, executor=executor)
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1:8005")
 
         response = client.post("/api/v1/runs", json={"prompt": "Test prompt"})
 

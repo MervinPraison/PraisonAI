@@ -977,7 +977,7 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Any:
         # Keyless: refuse cross-site (foreign Origin) requests from web pages.
         from praisonaiagents.agent.origin_guard import guard_loopback_requests
 
-        middleware.insert(0, Middleware(guard_loopback_requests, host=None))
+        middleware.insert(0, Middleware(guard_loopback_requests, host=config.get("bind_host")))
     
     return Starlette(routes=routes, middleware=middleware)
 
@@ -1076,7 +1076,7 @@ def serve(
         # multiple worker processes; passing the app object silently degrades
         # to a single worker. Hand it an app-factory import string and ship the
         # config to each worker via the environment.
-        worker_config = dict(config or {})
+        worker_config = {**(config or {}), "bind_host": host}
         # Each worker owns an independent in-memory limiter, so without this the
         # effective quota would be ~workers× the configured limit. Split the
         # aggregate limit across workers (best-effort) and warn that exact
@@ -1109,7 +1109,7 @@ def serve(
         # Uvicorn needs an import string (not a live app object) to enable
         # reload; passing the instance silently drops reload. Reuse the same
         # app-factory + env-var config pattern as the multi-worker path above.
-        os.environ[_SERVE_CONFIG_ENV] = json.dumps(dict(config or {}))
+        os.environ[_SERVE_CONFIG_ENV] = json.dumps({**(config or {}), "bind_host": host})
         uvicorn.run(
             "praisonai.recipe.serve:_app_factory",
             host=host,

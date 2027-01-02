@@ -228,6 +228,12 @@ def create_app(
                     status_code=401,
                 )(scope, receive, send)
 
+        # A declared loopback bind answers this machine and the listed origins only.
+        from praisonaiagents.agent.origin_guard import guard_loopback_requests
+
+        app.add_middleware(
+            guard_loopback_requests, host=declared, cors_origins=origins,
+            hint="Set PRAISONAI_JOBS_API_KEY, or name the page in JOBS_CORS_ORIGINS")
         app.add_middleware(JobsAuthRequiredMiddleware)
         logger.warning(
             "Jobs API has no PRAISONAI_JOBS_API_KEY: any local process can submit "

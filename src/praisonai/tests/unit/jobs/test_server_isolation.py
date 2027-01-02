@@ -27,7 +27,7 @@ def test_second_app_does_not_clobber_first(monkeypatch):
 
     # Stub agent execution so the test checks routing/storage only.
     monkeypatch.setattr(app_a.state.job_executor, "_run_agent", _no_agent)
-    with TestClient(app_a) as client:
+    with TestClient(app_a, base_url="http://127.0.0.1:8005") as client:
         job_id = client.post("/api/v1/runs", json={"prompt": "hi"}).json()["job_id"]
     assert len(a._jobs) == 1 and job_id in a._jobs
     assert len(b._jobs) == 0
