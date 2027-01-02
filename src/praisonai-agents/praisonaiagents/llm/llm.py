@@ -4477,10 +4477,37 @@ Respond with ONLY a valid JSON tool call in this format:
             clear_at = int(budget * compactor.config.clear_threshold_pct)
             compact_at = int(budget * compactor.config.compact_threshold_pct)
             lead_at = compactor.lead_threshold_tokens()
-            hard_compact_at = min(
+            raw_hard = min(
                 int(budget * 0.95),
                 int(budget * (compactor.config.compact_threshold_pct + compactor.config.precompute_lead_pct)),
             )
+            # Keep input + configured output cap within the context window so
+            # cache deferral cannot push Responses/Completions past the ceiling.
+            output_cap = getattr(self, "max_tokens", None)
+            if isinstance(output_cap, int) and output_cap > 0:
+                hard_compact_at = min(raw_hard, max(0, budget - output_cap))
+            else:
+                hard_compact_at = raw_hard
+
+            conv_key = self._loop_conversation_key(messages)
+            conv_var = getattr(self, "_active_loop_conv_key_var", None)
+            if conv_var is None:
+                conv_var = self._active_loop_conv_key_var = contextvars.ContextVar(
+                    "praison_llm_loop_conv_key", default=None
+                )
+            conv_var.set(conv_key)
+
+            cache_map = getattr(self, "_loop_cache_activity", None)
+            if not isinstance(cache_map, dict):
+                cache_map = self._loop_cache_activity = {}
+            cache_scope = (conv_key, self.model)
+            scoped_cache_at = cache_map.get(cache_scope)
+            if scoped_cache_at is not None:
+                compactor.note_cache_activity(now=scoped_cache_at)
+            elif cache_map:
+                # Other conversations on this shared LLM recorded cache activity,
+                # but this conversation has none — do not inherit theirs.
+                compactor.clear_cache_activity()
 
             tokens = compactor.count_total_tokens(messages)
             cache_fresh = compactor.is_prompt_cache_fresh()
@@ -4502,9 +4529,10 @@ Respond with ONLY a valid JSON tool call in this format:
                 lead_at <= tokens < compact_at
                 and remaining_ttl is not None
                 and not cache_fresh
-                and compactor.has_ready_precomputed(messages)
+                and compactor.has_ready_precomputed(messages, proactive=True)
             ):
                 messages, _ = compactor.compact(messages, proactive=True)
+                cache_map.pop(cache_scope, None)
                 if len(managed) >= 64:
                     managed.clear()
                 managed[self._loop_conversation_key(messages)] = compactor.count_total_tokens(messages)
@@ -4517,7 +4545,7 @@ Respond with ONLY a valid JSON tool call in this format:
             # provider prompt cache. Below the summarise threshold, avoid
             # invalidating a fresh prompt cache and wait until the context has
             # grown by a reserve band since the last pass.
-            last = managed.get(self._loop_conversation_key(messages))
+            last = managed.get(conv_key)
             reserve = int(budget * self._LOOP_CLEAR_RESERVE_PCT)
             if tokens < compact_at:
                 if cache_fresh:
@@ -4530,6 +4558,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 )
                 if cleared != messages:
                     compactor.clear_cache_activity()
+                    cache_map.pop(cache_scope, None)
                 messages = cleared
                 if len(managed) >= 64:
                     managed.clear()
@@ -4557,9 +4586,11 @@ Respond with ONLY a valid JSON tool call in this format:
                     messages, _ = compactor.compact(messages)
                 else:
                     messages, _ = compactor.compact(cleared)
+                cache_map.pop(cache_scope, None)
             else:
                 if cleared != messages:
                     compactor.clear_cache_activity()
+                    cache_map.pop(cache_scope, None)
                 messages = cleared
 
             if len(managed) >= 64:  # bound memory for long-lived shared LLMs
@@ -8662,10 +8693,20 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             self.last_token_metrics = metrics
             if metrics.cached_tokens > 0 or _usage_value("cache_creation_input_tokens") > 0:
                 _cache_now = time.monotonic()
-                self._last_prompt_cache_at = _cache_now
-                _loop_compactor = getattr(self, "_loop_compactor", None)
-                if _loop_compactor is not None:
-                    _loop_compactor.note_cache_activity(now=_cache_now)
+                _conv_var = getattr(self, "_active_loop_conv_key_var", None)
+                _conv_key = _conv_var.get() if _conv_var is not None else None
+                if _conv_key is not None:
+                    _cache_map = getattr(self, "_loop_cache_activity", None)
+                    if not isinstance(_cache_map, dict):
+                        _cache_map = self._loop_cache_activity = {}
+                    if len(_cache_map) >= 64:
+                        _cache_map.clear()
+                    _cache_map[(_conv_key, self.model)] = _cache_now
+                else:
+                    self._last_prompt_cache_at = _cache_now
+                    _loop_compactor = getattr(self, "_loop_compactor", None)
+                    if _loop_compactor is not None:
+                        _loop_compactor.note_cache_activity(now=_cache_now)
             
             # Update session metrics
             if not self.session_token_metrics:
@@ -8978,6 +9019,17 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 clone.__dict__[key] = contextvars.ContextVar(
                     "current_agent_id", default=None
                 )
+                continue
+            if key == "_active_loop_conv_key_var":
+                clone.__dict__[key] = contextvars.ContextVar(
+                    "praison_llm_loop_conv_key", default=None
+                )
+                continue
+            if key in ("_loop_compactor", "_loop_compactor_model", "_last_prompt_cache_at"):
+                clone.__dict__[key] = None
+                continue
+            if key in ("_loop_managed_tokens", "_loop_cache_activity"):
+                clone.__dict__[key] = {}
                 continue
             if type(value) is type(threading.RLock()):
                 clone.__dict__[key] = threading.RLock()

@@ -3046,12 +3046,30 @@ class ChatMixin:
         
         return policy, budget_result
 
+    def _active_compaction_cancel_token(self):
+        """Return the active turn's cancel token, falling back to interrupt_controller."""
+        turn = _active_turn_cancel.get()
+        if turn is not None and turn[0] is self and turn[1] is not None:
+            return turn[1]
+        return getattr(self, "interrupt_controller", None)
+
+    def _reset_cached_compactors(self) -> None:
+        """Cancel and clear per-agent cached compactors (e.g. on clear_history)."""
+        for slot in ("_budget_compactor", "_explicit_compactor"):
+            compactor = getattr(self, slot, None)
+            if compactor is not None:
+                cancel = getattr(compactor, "cancel_precompute", None)
+                if cancel is not None:
+                    cancel()
+            self.__dict__.pop(slot, None)
+            self.__dict__.pop(f"{slot}_key", None)
+
     def _get_or_create_compactor(
         self,
         *,
         max_tokens: int,
         target_tokens: Optional[int] = None,
-        preserve_recent: int = 5,
+        preserve_recent: Optional[int] = None,
         strategy: Any = None,
         llm_summarize_fn: Any = None,
         slot: str = "_agent_compactor",
@@ -3061,25 +3079,36 @@ class ChatMixin:
         from ..compaction.strategy import CompactionStrategy
 
         resolved_strategy = strategy if strategy is not None else CompactionStrategy.TRUNCATE
-        resolved_target = target_tokens if target_tokens is not None else int(max_tokens * 0.75)
         strategy_val = (
             resolved_strategy.value
             if isinstance(resolved_strategy, CompactionStrategy)
             else str(resolved_strategy)
         )
-        key = (max_tokens, resolved_target, preserve_recent, strategy_val, llm_summarize_fn is not None)
+        key = (
+            ContextCompactor,
+            max_tokens,
+            target_tokens,
+            preserve_recent,
+            strategy_val,
+            llm_summarize_fn is not None,
+        )
         cache_attr = f"{slot}_key"
         compactor = getattr(self, slot, None)
         if compactor is None or getattr(self, cache_attr, None) != key:
             if compactor is not None:
-                compactor.cancel_precompute()
-            compactor = ContextCompactor(
-                max_tokens=max_tokens,
-                target_tokens=resolved_target,
-                strategy=resolved_strategy,
-                preserve_recent=preserve_recent,
-                llm_summarize_fn=llm_summarize_fn,
-            )
+                cancel = getattr(compactor, "cancel_precompute", None)
+                if cancel is not None:
+                    cancel()
+            ctor_kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
+            if target_tokens is not None:
+                ctor_kwargs["target_tokens"] = target_tokens
+            if preserve_recent is not None:
+                ctor_kwargs["preserve_recent"] = preserve_recent
+            if strategy is not None:
+                ctor_kwargs["strategy"] = resolved_strategy
+            if llm_summarize_fn is not None or slot == "_explicit_compactor":
+                ctor_kwargs["llm_summarize_fn"] = llm_summarize_fn
+            compactor = ContextCompactor(**ctor_kwargs)
             setattr(self, slot, compactor)
             setattr(self, cache_attr, key)
         elif llm_summarize_fn is not None:
@@ -3105,11 +3134,14 @@ class ChatMixin:
             strategy=strategy,
             slot="_budget_compactor",
         )
-        lead_trigger = effective_trigger * (1.0 - compactor.config.precompute_lead_pct)
-        if compactor.config.proactive_precompute and budget_result.utilization >= lead_trigger:
+        cfg = getattr(compactor, "config", None)
+        if cfg is None or not getattr(cfg, "proactive_precompute", False):
+            return
+        lead_trigger = effective_trigger * (1.0 - cfg.precompute_lead_pct)
+        if budget_result.utilization >= lead_trigger and hasattr(compactor, "precompute"):
             compactor.precompute(
                 messages,
-                cancel_token=getattr(self, "interrupt_controller", None),
+                cancel_token=self._active_compaction_cancel_token(),
                 force=True,
             )
 
@@ -10378,10 +10410,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             )
             
             if not _compactor.needs_compaction(messages):
-                if _compactor.should_precompute(messages):
+                should_pre = getattr(_compactor, "should_precompute", None)
+                if should_pre is not None and should_pre(messages):
                     _compactor.precompute(
                         messages,
-                        cancel_token=getattr(self, "interrupt_controller", None),
+                        cancel_token=self._active_compaction_cancel_token(),
                     )
                 return False
                 
@@ -10476,10 +10509,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             )
             
             if not _compactor.needs_compaction(messages):
-                if _compactor.should_precompute(messages):
+                should_pre = getattr(_compactor, "should_precompute", None)
+                if should_pre is not None and should_pre(messages):
                     _compactor.precompute(
                         messages,
-                        cancel_token=getattr(self, "interrupt_controller", None),
+                        cancel_token=self._active_compaction_cancel_token(),
                     )
                 return False
                 

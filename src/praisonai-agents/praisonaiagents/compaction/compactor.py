@@ -5,6 +5,8 @@ Manages context window by compacting messages when needed.
 """
 
 import contextlib
+import contextvars
+import copy
 import hashlib
 import json
 import re
@@ -200,8 +202,47 @@ class ContextCompactor:
         self._in_flight_loop: Optional[asyncio.AbstractEventLoop] = None
         self._in_flight_thread: Optional[threading.Thread] = None
         self._in_flight_cancel: Optional[threading.Event] = None
+        self._settling_tasks: List[asyncio.Task] = []
+        self._settling_threads: List[threading.Thread] = []
         self._precompute_failures: int = 0
         self._cache_established_at: Optional[float] = None
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "ContextCompactor":
+        """Copy configuration and summary state with fresh locks and no inherited background work."""
+        clone = type(self).__new__(type(self))
+        memo[id(self)] = clone
+        clone.config = copy.deepcopy(self.config, memo)
+        clone.max_tokens = self.max_tokens
+        clone.target_tokens = self.target_tokens
+        clone.strategy = self.strategy
+        clone.preserve_system = self.preserve_system
+        clone.preserve_recent = self.preserve_recent
+        clone.llm_summarize_fn = self.llm_summarize_fn
+        clone._default_tool_pruner = copy.deepcopy(self._default_tool_pruner, memo)
+        if self.tool_pruner is self._default_tool_pruner:
+            clone.tool_pruner = clone._default_tool_pruner
+        else:
+            clone.tool_pruner = copy.deepcopy(self.tool_pruner, memo)
+        clone.message_formatter = copy.deepcopy(self.message_formatter, memo)
+        clone.summary_builder = copy.deepcopy(self.summary_builder, memo)
+        clone._last_savings_pct = self._last_savings_pct
+        clone._low_savings_streak = self._low_savings_streak
+        clone._low_savings_tokens = self._low_savings_tokens
+        clone._previous_summary = self._previous_summary
+        clone._previous_summary_global_idx = self._previous_summary_global_idx
+        clone._used_previous_summary = False
+        clone._precompute_lock = threading.Lock()
+        clone._precomputed = None
+        clone._in_flight_key = None
+        clone._in_flight_task = None
+        clone._in_flight_loop = None
+        clone._in_flight_thread = None
+        clone._in_flight_cancel = None
+        clone._settling_tasks = []
+        clone._settling_threads = []
+        clone._precompute_failures = 0
+        clone._cache_established_at = None
+        return clone
     
     def estimate_tokens(self, text: str) -> int:
         """
@@ -292,8 +333,6 @@ class ContextCompactor:
         now: Optional[float] = None,
     ) -> bool:
         """Return True when a tracked prompt cache still has > cache_margin_seconds left."""
-        if self.config.cache_margin_seconds <= 0.0:
-            return False
         remaining = self.remaining_cache_lifetime(
             cache_remaining_seconds=cache_remaining_seconds, now=now
         )
@@ -311,18 +350,8 @@ class ContextCompactor:
 
     @staticmethod
     def _compute_prefix_key(other_prefix: List[Dict[str, Any]]) -> str:
-        """Stable content hash for the older non-system prefix covered by a summary."""
-        canonical = [
-            {
-                "role": m.get("role", ""),
-                "content": m.get("content", ""),
-                "tool_call_id": m.get("tool_call_id"),
-                "tool_calls": m.get("tool_calls"),
-                "name": m.get("name"),
-            }
-            for m in other_prefix
-        ]
-        payload = json.dumps(canonical, sort_keys=True, default=str)
+        """Stable content hash covering all fields of the older non-system prefix."""
+        payload = json.dumps(other_prefix, sort_keys=True, default=str)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def _strategy_value(self) -> str:
@@ -539,6 +568,7 @@ class ContextCompactor:
         messages: List[Dict[str, Any]],
         *,
         focus_topic: str = "",
+        proactive: bool = False,
     ) -> bool:
         """Return True when a completed precomputed summary matches ``messages``."""
         with self._precompute_lock:
@@ -546,13 +576,20 @@ class ContextCompactor:
         if entry is None:
             return False
         processed_messages, _ = self._prepare_tool_results(messages)
-        return self._match_precomputed_entry(entry, processed_messages, focus_topic) is not None
+        return (
+            self._match_precomputed_entry(
+                entry, processed_messages, focus_topic, proactive=proactive
+            )
+            is not None
+        )
 
     def _match_precomputed_entry(
         self,
         entry: _PrecomputedSummary,
         messages: List[Dict[str, Any]],
         focus_topic: str,
+        *,
+        proactive: bool = False,
     ) -> Optional[Tuple[List[Dict[str, Any]], int]]:
         """Validate ``entry`` against ``messages`` and return ``(compacted, kept_recent)`` or None."""
         if (
@@ -577,16 +614,16 @@ class ContextCompactor:
             compacted.append(dict(entry.summary_msg))
         compacted.extend(recent)
 
-        # Exact boundary matches are always equivalent to a synchronous build.
-        # For a prefix match (new turns arrived after precompute), require that
-        # swapping the precomputed prefix still brings the transcript within ceiling.
+        # For proactive swaps (when messages already fit) and prefix matches
+        # (new turns arrived after precompute), require that swapping the
+        # precomputed prefix strictly reduces tokens and fits within max_tokens.
         keep = max(self.preserve_recent, 1)
         current_cut = (
             self._snap_to_pair_boundary(other_msgs, len(other_msgs) - keep)
             if len(other_msgs) > keep
             else 0
         )
-        if entry.cut != current_cut:
+        if proactive or entry.cut != current_cut:
             original_tokens = self.count_total_tokens(messages)
             compacted_tokens = self.count_total_tokens(compacted)
             if compacted_tokens > self.max_tokens or compacted_tokens >= original_tokens:
@@ -598,13 +635,17 @@ class ContextCompactor:
         self,
         messages: List[Dict[str, Any]],
         focus_topic: str,
+        *,
+        proactive: bool = False,
     ) -> Optional[List[Dict[str, Any]]]:
         """Swap in a ready precomputed summary if valid; never blocks."""
         with self._precompute_lock:
             entry = self._precomputed
         if entry is None:
             return None
-        matched = self._match_precomputed_entry(entry, messages, focus_topic)
+        matched = self._match_precomputed_entry(
+            entry, messages, focus_topic, proactive=proactive
+        )
         if matched is None:
             with self._precompute_lock:
                 if self._precomputed is entry:
@@ -766,6 +807,11 @@ class ContextCompactor:
                     self._in_flight_loop = None
                     self._in_flight_thread = None
                     self._in_flight_cancel = None
+                self._settling_tasks = [t for t in self._settling_tasks if not t.done()]
+                self._settling_threads = [
+                    th for th in self._settling_threads
+                    if th.is_alive() and th is not threading.current_thread()
+                ]
 
         def _run_sync_unit() -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
             if strategy_val == CompactionStrategy.SUMMARIZE.value:
@@ -859,8 +905,10 @@ class ContextCompactor:
                     self._in_flight_task = task
             return True
 
+        ctx = contextvars.copy_context()
         thread = threading.Thread(
-            target=_thread_worker,
+            target=ctx.run,
+            args=(_thread_worker,),
             name="praisonai-compaction-precompute",
             daemon=True,
         )
@@ -877,8 +925,13 @@ class ContextCompactor:
             cancel_event = self._in_flight_cancel
             task = self._in_flight_task
             loop = self._in_flight_loop
+            thread = self._in_flight_thread
             if cancel_event is not None:
                 cancel_event.set()
+            if task is not None and not task.done():
+                self._settling_tasks.append(task)
+            if thread is not None and thread.is_alive():
+                self._settling_threads.append(thread)
             self._in_flight_key = None
             self._in_flight_task = None
             self._in_flight_loop = None
@@ -895,29 +948,65 @@ class ContextCompactor:
         return had_work
 
     def wait_for_precompute(self, timeout: Optional[float] = None) -> bool:
-        """Wait for an in-flight thread precompute to finish. Returns True if none remains."""
+        """Wait for any in-flight or cancelling thread precompute to settle."""
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self._precompute_lock:
-            thread = self._in_flight_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout)
-            return not thread.is_alive()
+            threads = list(self._settling_threads)
+            if self._in_flight_thread is not None and self._in_flight_thread not in threads:
+                threads.append(self._in_flight_thread)
+        for thread in threads:
+            if thread.is_alive():
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                thread.join(remaining)
+                if thread.is_alive():
+                    return False
         with self._precompute_lock:
-            return self._in_flight_key is None
+            self._settling_threads = [th for th in self._settling_threads if th.is_alive()]
+            return self._in_flight_key is None and not self._settling_threads
 
     async def wait_for_precompute_async(self, timeout: Optional[float] = None) -> bool:
-        """Await an in-flight precompute task or thread to settle."""
+        """Await any in-flight or cancelling precompute task or thread to settle."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        current_loop = asyncio.get_running_loop()
         with self._precompute_lock:
-            task = self._in_flight_task
-            thread = self._in_flight_thread
-        if task is not None and not task.done():
+            tasks = list(self._settling_tasks)
+            if self._in_flight_task is not None and self._in_flight_task not in tasks:
+                tasks.append(self._in_flight_task)
+            threads = list(self._settling_threads)
+            if self._in_flight_thread is not None and self._in_flight_thread not in threads:
+                threads.append(self._in_flight_thread)
+
+        # Wait on thread-backed workers via thread.join so we never try to await
+        # an asyncio.Task owned by a worker thread's private event loop.
+        for thread in threads:
+            if thread.is_alive():
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                await asyncio.to_thread(thread.join, remaining)
+                if thread.is_alive():
+                    return False
+
+        for task in tasks:
+            if task.done():
+                continue
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+                if task.get_loop() is not current_loop:
+                    continue
+            except Exception:
+                logger.debug("Could not inspect precompute task loop", exc_info=True)
+                continue
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            except asyncio.TimeoutError:
                 return False
-            return True
-        if thread is not None and thread.is_alive():
-            await asyncio.to_thread(thread.join, timeout)
-            return not thread.is_alive()
+            except asyncio.CancelledError:
+                # A cancelled background task has settled once shield returns CancelledError
+                if not task.done():
+                    return False
+
+        with self._precompute_lock:
+            self._settling_tasks = [t for t in self._settling_tasks if not t.done()]
+            self._settling_threads = [th for th in self._settling_threads if th.is_alive()]
         return True
 
     def needs_compaction(
@@ -968,7 +1057,7 @@ class ContextCompactor:
             if (
                 remaining is not None
                 and not cache_fresh
-                and self.has_ready_precomputed(messages)
+                and self.has_ready_precomputed(messages, proactive=True)
             ):
                 return True
 
@@ -1057,6 +1146,16 @@ class ContextCompactor:
         self._record_savings_outcome(result.savings_pct, original_tokens)
         if result.was_compacted:
             self.clear_cache_activity()
+            # Release the background precompute failure cap once a non-degraded
+            # foreground summary succeeds so recovery is not permanent backoff.
+            is_degraded_fallback = any(
+                isinstance(m, dict) and m.get("_fallback") for m in compacted
+            )
+            if not is_degraded_fallback and (
+                used_precomputed or result.summary
+            ):
+                with self._precompute_lock:
+                    self._precompute_failures = 0
         
         return compacted, result
 
@@ -1094,7 +1193,9 @@ class ContextCompactor:
         if early_result is not None:
             return early_msgs, early_result
         used_precomputed = False
-        precomputed_msgs = self._try_consume_precomputed(processed_messages, focus_topic)
+        precomputed_msgs = self._try_consume_precomputed(
+            processed_messages, focus_topic, proactive=proactive
+        )
         if precomputed_msgs is not None:
             compacted = precomputed_msgs
             used_precomputed = True
@@ -1169,7 +1270,9 @@ class ContextCompactor:
         if early_result is not None:
             return early_msgs, early_result
         used_precomputed = False
-        precomputed_msgs = self._try_consume_precomputed(processed_messages, focus_topic)
+        precomputed_msgs = self._try_consume_precomputed(
+            processed_messages, focus_topic, proactive=proactive
+        )
         if precomputed_msgs is not None:
             compacted = precomputed_msgs
             used_precomputed = True
@@ -1302,7 +1405,7 @@ class ContextCompactor:
             and tokens_fit
             and not has_image_overflow
             and original_tokens >= self.lead_threshold_tokens()
-            and self.has_ready_precomputed(messages, focus_topic=focus_topic)
+            and self.has_ready_precomputed(messages, focus_topic=focus_topic, proactive=True)
         )
 
         if tokens_fit and not has_image_overflow and not allow_proactive_swap:
@@ -1350,12 +1453,16 @@ class ContextCompactor:
                 was_skipped_due_to_low_savings=skip_low_savings,
             )
             result.calculate_savings_pct()
+            if tool_results_pruned > 0 or result.was_compacted:
+                self.clear_cache_activity()
             return processed_messages, result, processed_messages, tool_results_pruned
 
         prune_result = self._default_prune_result(
             processed_messages, tool_results_pruned, original_tokens, focus_topic
         )
         if prune_result is not None:
+            if tool_results_pruned > 0 or prune_result.was_compacted:
+                self.clear_cache_activity()
             return processed_messages, prune_result, processed_messages, tool_results_pruned
 
         return None, None, processed_messages, tool_results_pruned
