@@ -17,16 +17,18 @@ from typing import Optional
 
 logger = logging.getLogger("praisonai.browser.launcher")
 
+_PROGRAM_NAMES = ("google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser")
+
 
 def find_chrome_executable() -> Optional[str]:
-    """Find Chrome/Chromium executable on the system."""
+    """Find a Chrome or Chromium program; on macOS one that still takes --load-extension first."""
     system = platform.system()
     
     if system == "Darwin":  # macOS
         # Chrome 137+ removed --load-extension for branded Chrome
         # Prioritize Chrome for Testing which still supports it
         home = os.path.expanduser("~")
-        candidates = [
+        fixed = [
             # Chrome for Testing (supports --load-extension in Chrome 137+)
             os.path.join(home, ".praisonai/chrome-for-testing/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
             os.path.join(home, ".praisonai/chrome-for-testing/chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
@@ -37,50 +39,39 @@ def find_chrome_executable() -> Optional[str]:
             "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
         ]
     elif system == "Windows":
-        candidates = [
+        fixed = [
             os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
             os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
             os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
         ]
     else:  # Linux
-        candidates = [
+        fixed = [
             "/usr/bin/google-chrome",
             "/usr/bin/google-chrome-stable",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
             "/snap/bin/chromium",
         ]
-    
-    # Also check PATH
-    for name in ["google-chrome", "chrome", "chromium", "chromium-browser"]:
-        path = shutil.which(name)
-        if path:
-            candidates.insert(0, path)
-    
-    for candidate in candidates:
-        if os.path.exists(candidate):
-            return candidate
-    
-    return None
+
+    found = [path for path in map(shutil.which, _PROGRAM_NAMES) if path]
+    # Linux trusts PATH first; elsewhere the fixed places keep their preference.
+    candidates = [*fixed, *found] if system in ("Darwin", "Windows") else [*found, *fixed]
+    return next((c for c in candidates if os.path.exists(c)), None)
 
 
 def find_extension_path() -> Optional[str]:
     """Find the PraisonAI Chrome extension dist folder."""
-    # Check common locations
-    candidates = [
-        # Relative to current working directory
-        "praisonai-chrome-extension/dist",
-        "../praisonai-chrome-extension/dist",
-        # Relative to home
-        os.path.expanduser("~/praisonai-chrome-extension/dist"),
-        # Relative to this file's package
-        str(Path(__file__).parent.parent.parent.parent.parent / "praisonai-chrome-extension" / "dist"),
-    ]
-    
-    for candidate in candidates:
+    source = Path(__file__).resolve().parent.parent.parent  # the checkout's src folder
+    for base in (
+        os.path.expanduser("~"),
+        os.curdir,
+        os.pardir,
+        source.parent.parent,  # next to the checkout
+        source,
+    ):
+        candidate = os.path.join(base, "praisonai-chrome-extension", "dist")
         if os.path.isdir(candidate) and os.path.exists(os.path.join(candidate, "manifest.json")):
             return os.path.abspath(candidate)
-    
     return None
 
 
