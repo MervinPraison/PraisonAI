@@ -6,6 +6,7 @@ gate is a transparent no-op when admission control is not configured.
 """
 
 import asyncio
+import logging
 
 import pytest
 
@@ -495,3 +496,19 @@ def test_unscoped_gate_ignores_scope_state():
             assert gate.in_flight == 1
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("extra", [{}, {"per_user_per_minute": 5}], ids=["no-gate", "gate"])
+def test_per_scope_limit_without_a_ceiling_is_warned_about(extra, caplog):
+    with caplog.at_level(logging.WARNING, logger="praisonai_bot.bots._admission"):
+        build_admission_gate(max_concurrent_runs_per_scope=2, **extra)
+    assert "max_concurrent_runs_per_scope has no effect" in caplog.text
+
+
+@pytest.mark.parametrize("config", [
+    {}, {"max_concurrent_runs": 4, "max_concurrent_runs_per_scope": 2},
+], ids=["unset", "with-ceiling"])
+def test_per_scope_warning_only_when_the_limit_is_dropped(config, caplog):
+    with caplog.at_level(logging.WARNING, logger="praisonai_bot.bots._admission"):
+        build_admission_gate(**config)
+    assert "has no effect" not in caplog.text

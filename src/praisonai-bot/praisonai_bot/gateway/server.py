@@ -6074,7 +6074,7 @@ class WebSocketGateway:
                                 "type": "error", "code": "invalid_request_id",
                                 "message": f"request_id must be a string of up to {_MAX_REQUEST_ID_LENGTH} characters",
                             })
-                            return True
+                            return False  # a bad value from an authorised client
                         rid_key = f"op:{session_id}:{request_id}"
                         digest = hashlib.sha256(str(content).encode("utf-8", "replace"))
                         for file in files:
@@ -16250,6 +16250,10 @@ class WebSocketGateway:
                 **{k: int(v) if k in ("port", "db") else v for k, v in redis.items()}
             )
         unused = [f"gateway.{name}" for name in self._WITHOUT_EFFECT if gw_cfg.get(name)]
+        # Only ``level`` of the logging block is applied.
+        log_cfg = gw_cfg.get("logging")
+        if isinstance(log_cfg, Mapping):
+            unused += [f"gateway.logging.{key}" for key in log_cfg if key != "level"]
         if unused:
             logger.warning("These settings have no effect yet: %s", ", ".join(unused))
         self.apply_hot_reload({"gateway.logging.level"}, {"gateway": gw_cfg})

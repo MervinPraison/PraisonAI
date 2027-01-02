@@ -440,3 +440,16 @@ def test_stable_request_id_is_preserved_across_queue():
         assert client._pending_outbox[0]["request_id"] == "fixed-id"
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("bad_id", [7, "x" * 10_000], ids=["not-a-string", "too-long"])
+def test_bad_request_id_is_refused_without_counting_as_unauthorized(bad_id):
+    """The client may send; a bad id must not add up to the flood close."""
+    async def go():
+        gw, _session, calls, sent = _make_gateway_with_session()
+        frame = {"type": "message", "content": "hi", "request_id": bad_id}
+        assert await gw._handle_client_message("client-1", frame) is False
+        assert sent[-1]["code"] == "invalid_request_id"
+        assert calls == []
+
+    asyncio.run(go())
