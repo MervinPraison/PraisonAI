@@ -2821,12 +2821,7 @@ class OpenAIClient:
                     timestamp=time.perf_counter()
                 ))
             
-            full_response_text = ""
-            reasoning_content = ""
-            chunks = []
-            first_token_emitted = False
-            last_content_time = None
-            ttft_logged = False
+            reader = _StreamReader(_emit, reasoning_first=not display_fn, request_started=request_start_perf)
             
             # If display function provided, use Live display
             if display_fn:
@@ -2840,138 +2835,24 @@ class OpenAIClient:
                     auto_refresh=True
                 ) as live:
                     for chunk in response_stream:
-                        chunks.append(chunk)
-                        
-                        # Check for content delta
-                        if chunk.choices and chunk.choices[0].delta.content:
-                            content = chunk.choices[0].delta.content
-                            full_response_text += content
-                            last_content_time = time.perf_counter()
-                            
-                            # Log TTFT on first token
-                            if not ttft_logged:
-                                ttft_ms = (last_content_time - request_start_perf) * 1000
-                                logger.debug(f"TTFT (Time To First Token): {ttft_ms:.0f}ms")
-                                ttft_logged = True
-                            
-                            # Emit FIRST_TOKEN on first content
-                            if _emit and not first_token_emitted:
-                                stream_callback(StreamEvent(
-                                    type=StreamEventType.FIRST_TOKEN,
-                                    timestamp=last_content_time,
-                                    content=content
-                                ))
-                                first_token_emitted = True
-                            elif _emit:
-                                # Emit DELTA_TEXT for subsequent tokens
-                                stream_callback(StreamEvent(
-                                    type=StreamEventType.DELTA_TEXT,
-                                    timestamp=last_content_time,
-                                    content=content
-                                ))
-                            
-                            _live_update(live, display_fn, full_response_text, start_time)
-                        
-                        # Handle tool calls streaming
-                        if _emit and chunk.choices and hasattr(chunk.choices[0].delta, 'tool_calls') and chunk.choices[0].delta.tool_calls:
-                            for tc in chunk.choices[0].delta.tool_calls:
-                                stream_callback(StreamEvent(
-                                    type=StreamEventType.DELTA_TOOL_CALL,
-                                    timestamp=time.perf_counter(),
-                                    tool_call={
-                                        "index": tc.index,
-                                        "id": getattr(tc, 'id', None),
-                                        "name": getattr(tc.function, 'name', None) if tc.function else None,
-                                        "arguments": getattr(tc.function, 'arguments', None) if tc.function else None
-                                    }
-                                ))
-                        
-                        # Reasoning deltas are always emitted as StreamEvents
-                        # (is_reasoning=True, as on the LiteLLM path); the live
-                        # display shows them only with reasoning_steps.
-                        rc = _delta_reasoning(chunk)
-                        if rc:
-                            if _emit:
-                                stream_callback(StreamEvent(
-                                    type=StreamEventType.DELTA_TEXT,
-                                    timestamp=time.perf_counter(),
-                                    content=rc,
-                                    is_reasoning=True
-                                ))
-                            if reasoning_steps:
-                                reasoning_content += rc
-                                _live_update(live, display_fn, f"{full_response_text}\n[Reasoning: {reasoning_content}]", start_time)
+                        for event in reader.add(chunk):
+                            stream_callback(event)
+                        _show_chunk(live, display_fn, reader, reasoning_steps, start_time)
                 
                 # Clear the last generating display with a blank line
                 console.print()
             else:
                 # Just collect chunks without display, but still emit events
                 for chunk in response_stream:
-                    chunks.append(chunk)
-
-                    rc = _delta_reasoning(chunk) if _emit else None
-                    if rc:
-                        stream_callback(StreamEvent(
-                            type=StreamEventType.DELTA_TEXT,
-                            timestamp=time.perf_counter(),
-                            content=rc,
-                            is_reasoning=True
-                        ))
-                    
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        content = chunk.choices[0].delta.content
-                        last_content_time = time.perf_counter()
-                        
-                        # Log TTFT on first token
-                        if not ttft_logged:
-                            ttft_ms = (last_content_time - request_start_perf) * 1000
-                            logger.debug(f"TTFT (Time To First Token): {ttft_ms:.0f}ms")
-                            ttft_logged = True
-                        
-                        if _emit and not first_token_emitted:
-                            stream_callback(StreamEvent(
-                                type=StreamEventType.FIRST_TOKEN,
-                                timestamp=last_content_time,
-                                content=content
-                            ))
-                            first_token_emitted = True
-                        elif _emit:
-                            # Emit DELTA_TEXT for subsequent tokens
-                            stream_callback(StreamEvent(
-                                type=StreamEventType.DELTA_TEXT,
-                                timestamp=last_content_time,
-                                content=content
-                            ))
-                    
-                    # Handle tool calls streaming
-                    if _emit and chunk.choices and hasattr(chunk.choices[0].delta, 'tool_calls') and chunk.choices[0].delta.tool_calls:
-                        for tc in chunk.choices[0].delta.tool_calls:
-                            stream_callback(StreamEvent(
-                                type=StreamEventType.DELTA_TOOL_CALL,
-                                timestamp=time.perf_counter(),
-                                tool_call={
-                                    "index": tc.index,
-                                    "id": getattr(tc, 'id', None),
-                                    "name": getattr(tc.function, 'name', None) if tc.function else None,
-                                    "arguments": getattr(tc.function, 'arguments', None) if tc.function else None
-                                }
-                            ))
+                    for event in reader.add(chunk):
+                        stream_callback(event)
             
-            check_stream_end(chunks, self)
+            check_stream_end(reader.chunks, self)
             # Emit LAST_TOKEN and STREAM_END events
-            if _emit:
-                if last_content_time:
-                    stream_callback(StreamEvent(
-                        type=StreamEventType.LAST_TOKEN,
-                        timestamp=last_content_time
-                    ))
-                stream_callback(StreamEvent(
-                    type=StreamEventType.STREAM_END,
-                    timestamp=time.perf_counter(),
-                    metadata={"chunk_count": len(chunks)}
-                ))
+            for event in reader.finish():
+                stream_callback(event)
             
-            final_response = process_stream_chunks(chunks)
+            final_response = process_stream_chunks(reader.chunks)
             return final_response
             
         except Exception as e:
