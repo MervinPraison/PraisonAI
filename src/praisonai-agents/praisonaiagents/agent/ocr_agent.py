@@ -63,6 +63,7 @@ class OCRAgent(_MediaAgentHelpers):
         ```
     """
     
+    _litellm_purpose = "OCR"
     DEFAULT_MODEL = "mistral/mistral-ocr-latest"
     
     def __init__(
@@ -108,28 +109,7 @@ class OCRAgent(_MediaAgentHelpers):
     
     def _resolve_ocr_config(self, ocr: Optional[Union[bool, Dict, OCRConfig]]) -> OCRConfig:
         """Resolve ocr parameter using Precedence Ladder."""
-        if ocr is None or ocr is True or ocr is False:
-            return OCRConfig()
-        elif isinstance(ocr, OCRConfig):
-            return ocr
-        elif isinstance(ocr, dict):
-            return OCRConfig(**ocr)
-        return OCRConfig()
-    
-    @property
-    def litellm(self):
-        """Lazy load litellm module when needed."""
-        if self._litellm is None:
-            try:
-                import litellm
-                litellm.telemetry = False
-                self._litellm = litellm
-            except ImportError:
-                raise ImportError(
-                    "litellm is required for OCR. "
-                    "Please install with: pip install litellm"
-                )
-        return self._litellm
+        return self._resolve_config(ocr, OCRConfig)
     
     def _build_document(self, source: str) -> Dict[str, str]:
         """Build document dict from source URL or path."""

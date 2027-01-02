@@ -84,6 +84,7 @@ class VisionAgent(_MediaAgentHelpers):
         ```
     """
     
+    _litellm_purpose = "vision processing"
     # The prefix lets LiteLLM releases whose bundled map predates the model route it.
     DEFAULT_MODEL = "openai/gpt-6-luna"
     
@@ -133,28 +134,7 @@ class VisionAgent(_MediaAgentHelpers):
     
     def _resolve_vision_config(self, vision: Optional[Union[bool, Dict, VisionConfig]]) -> VisionConfig:
         """Resolve vision parameter using Precedence Ladder."""
-        if vision is None or vision is True or vision is False:
-            return VisionConfig()
-        elif isinstance(vision, VisionConfig):
-            return vision
-        elif isinstance(vision, dict):
-            return VisionConfig(**vision)
-        return VisionConfig()
-    
-    @property
-    def litellm(self):
-        """Lazy load litellm module when needed."""
-        if self._litellm is None:
-            try:
-                import litellm
-                litellm.telemetry = False
-                self._litellm = litellm
-            except ImportError:
-                raise ImportError(
-                    "litellm is required for vision processing. "
-                    "Please install with: pip install litellm"
-                )
-        return self._litellm
+        return self._resolve_config(vision, VisionConfig)
     
     @staticmethod
     def _fit_params(params: Dict[str, Any]) -> Dict[str, Any]:

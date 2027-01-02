@@ -106,6 +106,7 @@ class AudioAgent(_MediaAgentHelpers):
         ```
     """
     
+    _litellm_purpose = "audio processing"
     # Default models
     DEFAULT_TTS_MODEL = DEFAULT_SPEECH_MODEL
     DEFAULT_STT_MODEL = "openai/gpt-transcribe"
@@ -162,28 +163,7 @@ class AudioAgent(_MediaAgentHelpers):
     
     def _resolve_audio_config(self, audio: Optional[Union[bool, Dict, AudioConfig]]) -> AudioConfig:
         """Resolve audio parameter using Precedence Ladder."""
-        if audio is None or audio is True or audio is False:
-            return AudioConfig()
-        elif isinstance(audio, AudioConfig):
-            return audio
-        elif isinstance(audio, dict):
-            return AudioConfig(**audio)
-        return AudioConfig()
-    
-    @property
-    def litellm(self):
-        """Lazy load litellm module when needed."""
-        if self._litellm is None:
-            try:
-                import litellm
-                litellm.telemetry = False
-                self._litellm = litellm
-            except ImportError:
-                raise ImportError(
-                    "litellm is required for audio processing. "
-                    "Please install with: pip install litellm"
-                )
-        return self._litellm
+        return self._resolve_config(audio, AudioConfig)
     
     # ─────────────────────────────────────────────────────────────────────────
     # Text-to-Speech (TTS)

@@ -1,8 +1,8 @@
-"""Helpers shared by AudioAgent, OCRAgent and VisionAgent (G-30).
+"""Helpers shared by AudioAgent, OCRAgent, VisionAgent and EmbeddingAgent (G-30).
 
-The three agents had identical copies of these methods; they now inherit
-this one. Each agent still sets ``_console``, ``llm``, ``api_key`` and
-``base_url`` in its own ``__init__``.
+The agents had identical copies of these methods; they now inherit
+this one. Each agent still sets ``_console``, ``_litellm``, ``llm``,
+``api_key`` and ``base_url`` in its own ``__init__``.
 """
 
 import logging
@@ -12,7 +12,32 @@ from praisonaiagents._logging import get_logger
 
 
 class _MediaAgentHelpers:
-    """Lazy console, litellm log levels and LiteLLM call parameters."""
+    """Lazy console and LiteLLM, config option, log levels and call parameters."""
+
+    # What the agent does, for the error when LiteLLM is missing.
+    _litellm_purpose: str
+
+    @staticmethod
+    def _resolve_config(value: Any, config_class: type) -> Any:
+        """A config instance as given, a dict as its fields, anything else as the defaults."""
+        if isinstance(value, config_class):
+            return value
+        return config_class(**value) if isinstance(value, dict) else config_class()
+
+    @property
+    def litellm(self):
+        """Lazy load litellm module when needed."""
+        if self._litellm is None:
+            try:
+                import litellm
+                litellm.telemetry = False
+                self._litellm = litellm
+            except ImportError:
+                raise ImportError(
+                    f"litellm is required for {self._litellm_purpose}. "
+                    "Please install with: pip install litellm"
+                )
+        return self._litellm
 
     @property
     def console(self):
