@@ -4444,6 +4444,14 @@ class BotSessionManager:
             # Reserve order: this exchange waits behind the one already in
             # flight or queued for the same session.
             self._pending_append_queues.setdefault(key, deque()).append((prompt, result, token))
+            worker = self._pending_append_workers[key]
+            if worker is None:
+                return  # first acquisition in flight; it starts the worker
+            if not worker.done():
+                return
+            # The worker finished but its done callback has not run yet; the
+            # new queue still needs a live worker.
+            self._start_append_worker(key)
             return
         self._pending_append_workers[key] = None  # first acquisition in flight
         try:
@@ -4453,10 +4461,17 @@ class BotSessionManager:
             queue.appendleft((prompt, result, token))
             self._start_append_worker(key)
             return
+        except asyncio.CancelledError:
+            if self._pending_append_workers.get(key, "missing") is None:
+                self._pending_append_workers.pop(key, None)
+            self._pending_append_queues.pop(key, None)  # shutdown: discard queued exchanges
+            raise
         except BaseException:
             if self._pending_append_workers.get(key, "missing") is None:
                 self._pending_append_workers.pop(key, None)
-            if not self._pending_append_queues.get(key):
+            if self._pending_append_queues.get(key):
+                self._start_append_worker(key)
+            else:
                 self._pending_append_queues.pop(key, None)
             raise
         if self._pending_append_workers.get(key, "missing") is None:

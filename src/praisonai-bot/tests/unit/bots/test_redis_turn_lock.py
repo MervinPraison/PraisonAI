@@ -1039,6 +1039,9 @@ async def test_refused_appends_preserve_order_while_worker_recovers():
 async def test_overlapping_append_reserves_order_before_first_wait():
     from praisonai_bot.bots._redis_turn_lock import TurnLockUnavailableError
 
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
     class FirstRefusesLock:
         def __init__(self):
             self.calls = 0
@@ -1049,7 +1052,8 @@ async def test_overlapping_append_reserves_order_before_first_wait():
         async def __aenter__(self):
             self.calls += 1
             if self.calls == 1:
-                await asyncio.sleep(0.02)
+                entered.set()
+                await release.wait()
                 raise TurnLockUnavailableError("turn lock unavailable")
             return self
 
@@ -1062,9 +1066,11 @@ async def test_overlapping_append_reserves_order_before_first_wait():
     key = manager._storage_key("user-1")
 
     older = asyncio.create_task(manager._append_delivered_exchange(key, "older", "old-reply"))
-    await asyncio.sleep(0.005)  # older is waiting in the first acquisition
+    await asyncio.wait_for(entered.wait(), timeout=1.0)  # older is waiting in acquisition
     newer = asyncio.create_task(manager._append_delivered_exchange(key, "newer", "new-reply"))
-    await asyncio.gather(older, newer)
+    await asyncio.wait_for(newer, timeout=1.0)  # newer is queued behind older
+    release.set()
+    await asyncio.wait_for(older, timeout=1.0)
     tasks = list(manager._pending_append_tasks)
     if tasks:
         await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
@@ -1150,3 +1156,46 @@ async def test_drain_stops_pending_append_workers():
     assert not manager._pending_append_tasks
     assert not manager._pending_append_queues
     assert manager._read_exported_history(key) == []
+
+
+@pytest.mark.asyncio
+async def test_queued_exchange_survives_initial_append_error():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class FirstFailsHardLock:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, _key):
+            return self
+
+        async def __aenter__(self):
+            self.calls += 1
+            if self.calls == 1:
+                entered.set()
+                await release.wait()
+                raise OSError("history store unavailable")
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+    manager = BotSessionManager(platform="telegram", turn_lock_map=FirstFailsHardLock())
+    manager._APPEND_RETRY_INITIAL_SECONDS = 0.001
+    manager._APPEND_RETRY_MAX_SECONDS = 0.001
+    key = manager._storage_key("user-1")
+
+    older = asyncio.create_task(manager._append_delivered_exchange(key, "older", "old-reply"))
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    newer = asyncio.create_task(manager._append_delivered_exchange(key, "newer", "new-reply"))
+    await asyncio.wait_for(newer, timeout=1.0)
+    release.set()
+    with pytest.raises(OSError):
+        await asyncio.wait_for(older, timeout=1.0)
+    tasks = list(manager._pending_append_tasks)
+    assert tasks
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
+
+    history = manager._read_exported_history(key)
+    assert [row["content"] for row in history] == ["newer", "new-reply"]
