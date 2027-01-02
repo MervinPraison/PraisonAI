@@ -43,10 +43,10 @@ import inspect
 import functools
 import logging
 import warnings
-from typing import Any, Callable, Dict, Optional, Union, get_type_hints
+from typing import Any, Callable, Dict, Optional, Union
 
 from .base import BaseTool
-from .schema import _TOOL_SETTINGS, _named_function, build_parameters_schema
+from .schema import _TOOL_SETTINGS, _named_function, build_parameters_schema, resolve_type_hints
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +206,7 @@ class FunctionTool(BaseTool):
         """
         try:
             sig = inspect.signature(func)
-            hints = get_type_hints(func) if hasattr(func, '__annotations__') else {}
+            hints = resolve_type_hints(func) if hasattr(func, '__annotations__') else {}
         except (ValueError, NameError, Exception) as e:
             # Handle built-ins, forward references, and other signature/type issues
             logger.debug(f"Could not generate schema for {func.__name__}: {e}")
@@ -488,7 +488,7 @@ def _schema_from_function(func: Callable) -> Dict[str, Any]:
     
     try:
         sig = inspect.signature(func)
-        hints = get_type_hints(func) if hasattr(func, '__annotations__') else {}
+        hints = resolve_type_hints(func) if hasattr(func, '__annotations__') else {}
     except (ValueError, NameError, Exception) as e:
         # Handle built-ins, forward references, and other signature/type issues
         logger.debug(f"Could not generate schema for {name}: {e}")

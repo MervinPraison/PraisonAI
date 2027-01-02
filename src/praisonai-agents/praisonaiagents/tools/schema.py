@@ -29,6 +29,37 @@ from typing import Any, Union, Literal, get_origin, get_args, get_type_hints, Ca
 logger = logging.getLogger(__name__)
 
 
+def resolve_type_hints(func: Any) -> Dict[str, Any]:
+    """``get_type_hints(func)``, keeping the hints that resolve when another one does not.
+
+    With postponed annotations, one name that is only imported under
+    ``TYPE_CHECKING`` or local to a factory makes ``get_type_hints()`` raise for
+    the whole function. The tool must still offer every parameter, so each
+    annotation is then resolved on its own and the ones that fail are left out.
+    """
+    try:
+        return get_type_hints(func)
+    except Exception as e:  # noqa: BLE001 - evaluates the author's annotations
+        logger.debug("Could not resolve every type hint of %r: %s", getattr(func, "__name__", func), e)
+    try:
+        annotations = dict(getattr(func, "__annotations__", None) or {})
+    except Exception:  # noqa: BLE001 - lazy annotations may raise on access
+        return {}
+    globalns = getattr(inspect.unwrap(func), "__globals__", None)
+
+    def probe():
+        """Holds one annotation at a time."""
+
+    hints: Dict[str, Any] = {}
+    for name, annotation in annotations.items():
+        probe.__annotations__ = {name: annotation}
+        try:
+            hints.update(get_type_hints(probe, globalns=globalns))
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Type hint %r of %r is left out: %s", name, getattr(func, "__name__", func), e)
+    return hints
+
+
 def annotation_to_json_schema(annotation: Any) -> dict:
     """Convert Python type annotation to JSON Schema format.
     
@@ -664,11 +695,7 @@ def build_tool_definition(
     docstring = inspect.getdoc(func)
     param_descriptions = _parse_docstring_args(docstring)
 
-    # Resolve type hints once; fall back to raw annotations if resolution fails
-    try:
-        hints = get_type_hints(func) if getattr(func, "__annotations__", None) else {}
-    except (NameError, TypeError, AttributeError):
-        hints = getattr(func, "__annotations__", {}) or {}
+    hints = resolve_type_hints(func) if getattr(func, "__annotations__", None) else {}
 
     parameters: Dict[str, Any] = {
         "type": "object",
