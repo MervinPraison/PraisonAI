@@ -8,6 +8,7 @@ Provides storage and retrieval of recipe run history for:
 """
 
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -20,6 +21,8 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from .models import RecipeResult
 from praisonaiagents.utils.safe_path import safe_child
 from praisonai._errors import _WrapperError
+
+logger = logging.getLogger(__name__)
 
 try:
     import fcntl
@@ -455,16 +458,29 @@ class RunHistory:
         
         return True
     
+    def _run_exists(self, run_id: str) -> bool:
+        """Return True if stored run data exists for ``run_id``."""
+        if self._backend is not None:
+            exists = getattr(self._backend, "exists", None)
+            if callable(exists):
+                return bool(exists(f"run:{run_id}"))
+            return self._backend.load(f"run:{run_id}") is not None
+        return (self._run_dir(run_id) / "run.json").exists()
+
     def _load_run_meta(self, run_id: str) -> Optional[Dict[str, Any]]:
         """The stored ``run.json`` metadata of a run, or None if it is gone."""
         if self._backend is not None:
             full_data = self._backend.load(f"run:{run_id}")
-            return full_data.get("run") if full_data else None
-        run_path = self.path / run_id / "run.json"
+            if not isinstance(full_data, dict):
+                return None
+            meta = full_data.get("run")
+            return meta if isinstance(meta, dict) else None
+        run_path = self._run_dir(run_id) / "run.json"
         if not run_path.exists():
             return None
         with open(run_path) as f:
-            return json.load(f)
+            meta = json.load(f)
+        return meta if isinstance(meta, dict) else None
 
     def cleanup(self, retention_days: Optional[int] = None) -> int:
         """
@@ -486,7 +502,7 @@ class RunHistory:
             index = self._load_index()
             orphans_removed = False
             for run_id in list(index["runs"].keys()):
-                if self._load_run_meta(run_id) is None:
+                if not self._run_exists(run_id):
                     # Clean up orphaned index entry
                     del index["runs"][run_id]
                     deleted += 1
@@ -496,7 +512,11 @@ class RunHistory:
             expired = list(index["runs"].keys())
         
         for run_id in expired:
-            run_data = self._load_run_meta(run_id)
+            try:
+                run_data = self._load_run_meta(run_id)
+            except (json.JSONDecodeError, OSError):
+                logger.warning("Skipping corrupt run metadata during cleanup: %s", run_id)
+                continue
             if run_data is None:
                 continue
             
