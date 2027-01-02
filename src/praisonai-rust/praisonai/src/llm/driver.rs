@@ -63,6 +63,17 @@ pub(super) trait Wire: Send + Sync + 'static {
         stream: bool,
     ) -> Result<Value, LlmFailure>;
 
+    /// Optional direct-to-JSON fast path used when no fallback/repair changes
+    /// are active, avoiding an intermediate `serde_json::Value` DOM round-trip.
+    fn body_bytes(
+        _config: &LlmConfig,
+        _request: LlmRequest<'_>,
+        _endpoint: &Endpoint,
+        _stream: bool,
+    ) -> Option<Result<Vec<u8>, LlmFailure>> {
+        None
+    }
+
     /// Read a complete reply. `may_be_empty`: the model is answering tool
     /// results and may have nothing to add.
     fn read(body: &[u8], may_be_empty: bool) -> Result<LlmResponse, LlmFailure>;
@@ -203,12 +214,24 @@ pub(super) struct Call<'a, W> {
 }
 
 impl<W: Wire> Call<'_, W> {
-    pub fn body(&self) -> Result<Value, LlmFailure> {
+    fn check_images(&self) -> Result<(), LlmFailure> {
         let mut messages = self.request.messages.iter();
         if messages.any(|m| m.role != Role::User && !m.images.is_empty()) {
             return Err(refused("only a user message can have images"));
         }
+        Ok(())
+    }
+
+    pub fn body(&self) -> Result<Value, LlmFailure> {
+        self.check_images()?;
         W::body(self.config, self.request, &self.endpoint, self.stream)
+    }
+
+    pub fn body_bytes(&self) -> Option<Result<Vec<u8>, LlmFailure>> {
+        if let Err(err) = self.check_images() {
+            return Some(Err(err));
+        }
+        W::body_bytes(self.config, self.request, &self.endpoint, self.stream)
     }
 }
 
@@ -231,7 +254,8 @@ impl<W: Wire> Driver<W> {
         let call = self.prepare(request, false)?;
         let reply = with_retries(self.config.max_retries, self.config.timeout, |limit| {
             let (call, deadline) = (&call, Deadline::after(limit));
-            self.negotiate(
+            self.negotiate_with_bytes(
+                || call.body_bytes(),
                 || call.body(),
                 deadline,
                 move |body| async move {
@@ -250,7 +274,8 @@ impl<W: Wire> Driver<W> {
         let call = &self.prepare(request, true)?;
         let events = with_retries(self.config.max_retries, self.config.timeout, |limit| {
             let deadline = Deadline::after(limit);
-            self.negotiate(
+            self.negotiate_with_bytes(
+                || call.body_bytes(),
                 || call.body(),
                 deadline,
                 move |body| async move { self.open_stream(call, body, deadline).await },
@@ -297,8 +322,23 @@ impl<W: Wire> Driver<W> {
     /// each of [`Wire::FALLBACKS`] that the answer calls for. What was learned is
     /// used from the start next time. All of it shares the `deadline`; once that is
     /// over, the answer stands.
+    #[cfg(test)]
     pub async fn negotiate<T, Fut>(
         &self,
+        build: impl Fn() -> Result<Value, LlmFailure>,
+        deadline: Deadline,
+        send: impl Fn(Vec<u8>) -> Fut,
+    ) -> Result<T, LlmFailure>
+    where
+        Fut: Future<Output = Result<T, LlmFailure>>,
+    {
+        self.negotiate_with_bytes(|| None, build, deadline, send)
+            .await
+    }
+
+    async fn negotiate_with_bytes<T, Fut>(
+        &self,
+        fast_bytes: impl Fn() -> Option<Result<Vec<u8>, LlmFailure>>,
         build: impl Fn() -> Result<Value, LlmFailure>,
         deadline: Deadline,
         send: impl Fn(Vec<u8>) -> Fut,
@@ -326,10 +366,20 @@ impl<W: Wire> Driver<W> {
         // Ends, because each change can be made only once.
         loop {
             // Nothing but the text is kept while the model works.
-            let text = serde_json::to_vec(&build(&changes)?).map_err(|error| {
-                let problem = format!("the request cannot be written as JSON: {error}");
-                LlmFailure::new(LlmErrorKind::InvalidRequest, problem)
-            })?;
+            let text = if changes.is_empty() {
+                match fast_bytes() {
+                    Some(result) => result?,
+                    None => serde_json::to_vec(&build(&changes)?).map_err(|error| {
+                        let problem = format!("the request cannot be written as JSON: {error}");
+                        LlmFailure::new(LlmErrorKind::InvalidRequest, problem)
+                    })?,
+                }
+            } else {
+                serde_json::to_vec(&build(&changes)?).map_err(|error| {
+                    let problem = format!("the request cannot be written as JSON: {error}");
+                    LlmFailure::new(LlmErrorKind::InvalidRequest, problem)
+                })?
+            };
             let failure = match send(text).await {
                 Err(LlmFailure {
                     code: Some(code),

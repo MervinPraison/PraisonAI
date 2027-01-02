@@ -1,5 +1,8 @@
 //! Provider for OpenAI and every server that speaks its Chat Completions API.
 
+use std::borrow::Cow;
+
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::driver::{impl_provider, Driver, Fallback, Wire};
@@ -367,6 +370,70 @@ pub(super) fn in_family(model: &str, family: &str) -> bool {
         .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
+fn wire_schema_cow(schema: &Value) -> Cow<'_, Value> {
+    if let Value::Object(fields) = schema {
+        if let Some(kind) = fields.get("type") {
+            if kind != "object"
+                || fields
+                    .get("properties")
+                    .is_some_and(|properties| !properties.is_null())
+            {
+                return Cow::Borrowed(schema);
+            }
+        }
+    }
+    Cow::Owned(wire_schema(schema))
+}
+
+#[derive(Serialize)]
+struct FastStreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct FastFunction<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: Cow<'a, Value>,
+}
+
+#[derive(Serialize)]
+struct FastTool<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: FastFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct FastChatRequest<'a> {
+    model: &'a str,
+    messages: &'a [Message],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<FastTool<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<FastStreamOptions>,
+}
+
+fn messages_need_scrubbing(messages: &[Message], is_official: bool) -> bool {
+    messages.iter().any(|message| {
+        (is_official && message.reasoning_content.is_some())
+            || message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|call| call.extra_content.is_some()))
+    })
+}
+
 /// The Chat Completions API.
 struct ChatCompletions;
 
@@ -378,6 +445,60 @@ impl Wire for ChatCompletions {
 
     fn path(_: &LlmConfig, _: bool) -> Vec<String> {
         vec!["chat".into(), "completions".into()]
+    }
+
+    fn body_bytes(
+        config: &LlmConfig,
+        request: LlmRequest<'_>,
+        endpoint: &Endpoint,
+        stream: bool,
+    ) -> Option<Result<Vec<u8>, LlmFailure>> {
+        if request.output.is_some()
+            || messages_need_scrubbing(request.messages, endpoint.is_official())
+        {
+            return None;
+        }
+        let model = match wire_model(config, endpoint) {
+            Ok(model) => model,
+            Err(error) => return Some(Err(error)),
+        };
+        let has_tools = request.tools.is_some_and(|t| !t.is_empty());
+        let (reasoning_effort, temperature) = effort_and_temperature(config, has_tools);
+        let (max_completion_tokens, max_tokens) = match config.max_tokens {
+            Some(limit) if Family::of(&config.model).is_reasoning => (Some(limit), None),
+            Some(limit) => (None, Some(limit)),
+            None => (None, None),
+        };
+        let tools = request.tools.filter(|t| !t.is_empty()).map(|tools| {
+            tools
+                .iter()
+                .map(|t| FastTool {
+                    kind: "function",
+                    function: FastFunction {
+                        name: &t.name,
+                        description: &t.description,
+                        parameters: wire_schema_cow(&t.parameters),
+                    },
+                })
+                .collect()
+        });
+        let body = FastChatRequest {
+            model,
+            messages: request.messages,
+            reasoning_effort,
+            temperature,
+            max_completion_tokens,
+            max_tokens,
+            tools,
+            stream: stream.then_some(true),
+            stream_options: stream.then_some(FastStreamOptions {
+                include_usage: true,
+            }),
+        };
+        Some(serde_json::to_vec(&body).map_err(|error| {
+            let problem = format!("the request cannot be written as JSON: {error}");
+            LlmFailure::new(crate::error::LlmErrorKind::InvalidRequest, problem)
+        }))
     }
 
     fn body(
@@ -1413,6 +1534,55 @@ mod tests {
         assert!(requests[2].body.get("response_format").is_some());
         for request in requests.iter() {
             assert!(request.body.get("temperature").is_some());
+        }
+    }
+
+    #[test]
+    fn direct_body_bytes_matches_value_body_across_modes() {
+        let messages = [Message::system("Be brief"), Message::user("Hi")];
+        let tools = [
+            ToolDefinition {
+                name: "lookup".into(),
+                description: "Find it".into(),
+                parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            },
+            ToolDefinition {
+                name: "ping".into(),
+                description: "No props".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+        for model in ["gpt-4o-mini", "gpt-6-luna", "o3-mini", "openai/gpt-4o"] {
+            for stream in [false, true] {
+                for with_tools in [false, true] {
+                    let mut cfg = LlmConfig::new(model);
+                    cfg.max_tokens = Some(256);
+                    let req = LlmRequest::new(&messages, with_tools.then_some(&tools[..]));
+                    let endpoint = Endpoint::of(
+                        &OPENAI,
+                        Some("http://127.0.0.1:1/v1"),
+                        &["chat", "completions"],
+                        Some("sk-test"),
+                        cfg.connect_timeout,
+                        false,
+                    )
+                    .unwrap();
+                    let mut via_value = ChatCompletions::body(&cfg, req, &endpoint, stream).unwrap();
+                    let raw = ChatCompletions::body_bytes(&cfg, req, &endpoint, stream)
+                        .expect("fast path should run")
+                        .unwrap();
+                    let mut via_bytes: Value = serde_json::from_slice(&raw).unwrap();
+                    // Direct `f32` serialization writes `0.7` instead of `json!(f32)`'s
+                    // widened `0.699999988079071`; compare temperature within f32 epsilon.
+                    if let (Some(a), Some(b)) = (
+                        via_bytes.as_object_mut().and_then(|o| o.remove("temperature")),
+                        via_value.as_object_mut().and_then(|o| o.remove("temperature")),
+                    ) {
+                        assert!((a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-6);
+                    }
+                    assert_eq!(via_bytes, via_value, "model={model} stream={stream} tools={with_tools}");
+                }
+            }
         }
     }
 }
