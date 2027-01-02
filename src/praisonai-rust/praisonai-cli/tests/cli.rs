@@ -872,3 +872,80 @@ async fn the_documented_workflow_files_run() {
         assert!(output.status.success(), "{}", err(&output));
     }
 }
+
+#[tokio::test]
+async fn agents_map_syntax_runs_in_declaration_order() {
+    let model = Model::start().await;
+    let file = File::new(
+        "name: map-workflow
+agents:
+  researcher:
+    role: Researcher
+    model: big
+  writer:
+    role: Writer
+    instructions: Keep it short.
+steps:
+  - agent: researcher
+    action: Gather facts
+  - agent: writer
+    action: Summarize
+",
+    );
+    let output = model.run(&["run", file.path()]).await;
+    assert!(output.status.success(), "{}", err(&output));
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, "big");
+    assert_eq!(requests[1].0, "gpt-6-luna");
+    assert!(requests[1].1.contains("Previous output:"));
+}
+
+#[tokio::test]
+async fn hierarchical_workflow_with_manager_runs_and_validates_early() {
+    let model = Model::start().await;
+    // Valid hierarchical workflow with explicit manager runs through AgentTeam.
+    let valid = File::new(
+        "process: hierarchical
+manager: lead
+agents:
+  lead:
+    role: Team Lead
+  worker:
+    role: Specialist
+steps:
+  - agent: lead
+    action: Deliver the final report
+",
+    );
+    let output = model.run(&["run", valid.path()]).await;
+    assert!(output.status.success(), "{}", err(&output));
+    assert!(
+        out(&output).contains("Deliver the final report"),
+        "{}",
+        out(&output)
+    );
+
+    // Invalid manager configurations fail before any model call.
+    let before = model.requests().len();
+    for (content, expected) in [
+        (
+            "process: sequential\nmanager: lead\nagents: [{name: lead}]",
+            "only be set with `process: hierarchical`",
+        ),
+        (
+            "process: hierarchical\nmanager: ghost\nagents: [{name: worker}]",
+            "no manager agent \"ghost\"",
+        ),
+        (
+            "process: hierarchical\nmanager: lead\nagents: [{name: lead}]",
+            "at least one worker agent",
+        ),
+    ] {
+        let file = File::new(content);
+        let output = model.run(&["run", file.path()]).await;
+        assert_eq!(output.status.code(), Some(1), "{content}");
+        assert!(err(&output).contains(expected), "{expected}: {}", err(&output));
+    }
+    assert_eq!(model.requests().len(), before);
+}
