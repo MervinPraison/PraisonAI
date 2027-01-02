@@ -33,6 +33,7 @@ class FakeTelegram(BaseRequest):
 
     def __init__(self):
         self.updates, self.sent, self.chats, self.reactions = [], [], [], []
+        self.edits = []
 
     async def initialize(self):
         pass
@@ -53,6 +54,8 @@ class FakeTelegram(BaseRequest):
             self.sent.append(params["text"])
             self.chats.append(int(params["chat_id"]))
             result = {"message_id": 999, "date": 1, "chat": {"id": 5, "type": "private"}}
+        elif name == "editMessageText":
+            self.edits.append(params["text"])
         elif name == "setMessageReaction":
             self.reactions += [(params["message_id"], r["emoji"]) for r in params["reaction"]]
         return 200, json.dumps({"ok": True, "result": result}).encode()
@@ -132,7 +135,7 @@ def start(request, monkeypatch, tmp_path):
         else:
             task = asyncio.create_task(bot.start())
         await api.until(lambda: bot.is_running and bot._application.running)
-        api.bot = bot
+        api.bot, api.task = bot, task
 
         async def stop():
             agent.release.set()
@@ -734,5 +737,71 @@ async def test_stop_drops_text_waiting_in_the_window(start):
         api.say("later")
         await api.until(lambda: "answer to later" in api.sent)
         assert agent.calls == ["other", "later"]
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.parametrize("how", ["stop", "cancel"])
+@pytest.mark.asyncio
+async def test_a_standalone_stop_cuts_a_turn_that_takes_too_long(start, how, monkeypatch):
+    monkeypatch.setattr(module, "_DEFAULT_DRAIN_SECONDS", 0.3, raising=False)
+    api, agent, stop = await start()
+    try:
+        api.say("long task")
+        await api.until(lambda: agent.calls)
+        if how == "stop":
+            await api.bot.stop()
+        else:
+            api.task.cancel()
+        await asyncio.wait_for(asyncio.gather(api.task, return_exceptions=True), 3)
+        assert api.sent == [RESTART_NOTICE] and not api.bot.is_running
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.asyncio
+async def test_a_standalone_stop_lets_a_short_turn_answer(start):
+    api, agent, stop = await start()
+    try:
+        api.say("short task")
+        await api.until(lambda: agent.calls)
+        await api.bot.stop()
+        agent.release.set()
+        await asyncio.wait_for(api.task, 3)
+        assert api.sent == ["answer to short task"]
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("start", ["standalone"], indirect=True)
+@pytest.mark.asyncio
+async def test_a_second_cancel_of_a_standalone_bot_does_not_wait(start):
+    api, agent, stop = await start()
+    try:
+        api.say("long task")
+        await api.until(lambda: agent.calls)
+        api.task.cancel()
+        await api.until(lambda: not api.bot._application.running)  # it waits for the turn
+        api.task.cancel()
+        await asyncio.wait_for(asyncio.gather(api.task, return_exceptions=True), 2)
+        assert api.sent == []
+    finally:
+        await stop()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.asyncio
+async def test_a_draining_bot_sends_one_restart_notice_to_a_chat(start, streaming):
+    api, agent, stop = await start(streaming=streaming)
+    try:
+        api.bot._session._draining = True
+        api.say("one", "two", "three")
+        api.say("four", user=6, chat=6)
+        await api.until(lambda: 6 in api.chats and RESTART_NOTICE in api.sent + api.edits)
+        await asyncio.sleep(0.5)
+        assert (api.sent + api.edits).count(RESTART_NOTICE) == 2  # one for each chat
+        assert not agent.calls
     finally:
         await stop()

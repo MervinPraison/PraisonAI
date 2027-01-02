@@ -934,6 +934,12 @@ class MessageHookMixin:
         Returns:
             dict with keys ``content`` (possibly modified) and ``cancel`` (bool).
         """
+        claim_send = getattr(content, "claim_send", None)
+        if claim_send is not None:  # a restart notice: one for each chat is enough
+            content = claim_send()
+            if content is None:
+                return {"content": "", "cancel": True, "silent": True}
+
         # Check for intentional silence first (if enabled)
         if getattr(self, '_allow_silence', False):
             custom_token = getattr(self.config, 'silence_token', None) if hasattr(self, 'config') else None
