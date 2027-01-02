@@ -11,6 +11,7 @@ from praisonai_code.cli_backends.claude import ClaudeCodeBackend
 from praisonai_code.cli_backends.codex import CodexBackend
 from praisonai_code.cli_backends.gemini import GeminiBackend
 from praisonai_code.cli_backends.grok import GrokBackend
+from praisonai_code.cli_backends.registry import resolve_cli_backend
 
 BACKENDS = [(CodexBackend, "Codex CLI"), (GeminiBackend, "Gemini CLI"), (GrokBackend, "Grok CLI")]
 REPORT = "import json, os; print(json.dumps([os.getcwd(), os.environ.get('GONE'), os.environ.get('ADDED')]))"
@@ -90,3 +91,9 @@ def test_every_backend_cleans_the_environment_alike(cls, monkeypatch):
     expected = {key: value for key, value in os.environ.items() if key != "GONE"}
     expected["BOTH"] = "child"
     assert backend._get_env() == expected
+
+
+def test_atomcode_clears_a_variable_named_by_a_string(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-x")
+    backend = resolve_cli_backend("atomcode", overrides={"clear_env": "OPENAI_API_KEY"})
+    assert "OPENAI_API_KEY" not in backend._get_env()

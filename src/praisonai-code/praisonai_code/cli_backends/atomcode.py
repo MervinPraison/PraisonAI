@@ -19,7 +19,6 @@ from praisonaiagents.cli_backend.protocols import (
 
 from ._errors import called_process_error_message
 from ._process import communicate
-from ._text_cli import clean_env
 
 logger = logging.getLogger(__name__)
 
@@ -166,4 +165,4 @@ class AtomCodeBackend:
         return stdout.decode(errors="replace")
 
     def _get_env(self) -> Dict[str, str]:
-        return clean_env(self.config)
+        return {**{k: v for k, v in os.environ.items() if k not in self.config.clear_env}, **self.config.env}
