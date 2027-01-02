@@ -1363,6 +1363,21 @@ class Handoff:
         except Exception as e:
             logger.error(f"Callback error: {e}")
     
+    def _tell_source_memory(self, source_agent: 'Agent', task: str, result: HandoffResult) -> None:
+        """Call ``on_delegation`` of the source agent's memory, if it has one. A failure is only logged."""
+        memory = getattr(source_agent, '_memory_instance', None)
+        if not memory or not hasattr(memory, 'on_delegation'):
+            return
+        try:
+            memory.on_delegation(
+                task=task,
+                result=result.response or "",
+                agent_name=self.agent.name,
+                metadata={"handoff_depth": result.handoff_depth},
+            )
+        except Exception as e:
+            logger.warning(f"[{source_agent.name}] Memory on_delegation hook failed: {e}")
+
     def execute_programmatic(
         self,
         source_agent: 'Agent',
@@ -1431,19 +1446,7 @@ class Handoff:
             # Execute on_complete callback
             self._execute_callback(self.config.on_complete, source_agent, kwargs, result)
             
-            # Call on_delegation hook on source agent's memory
-            if (hasattr(source_agent, '_memory_instance') and 
-                source_agent._memory_instance and
-                hasattr(source_agent._memory_instance, 'on_delegation')):
-                try:
-                    source_agent._memory_instance.on_delegation(
-                        task=full_prompt,
-                        result=result.response or "",
-                        agent_name=self.agent.name,
-                        metadata={"handoff_depth": result.handoff_depth}
-                    )
-                except Exception as e:
-                    logger.warning(f"[{source_agent.name}] Memory on_delegation hook failed: {e}")
+            self._tell_source_memory(source_agent, full_prompt, result)
             
             return result
             
@@ -1540,19 +1543,7 @@ class Handoff:
                     handoff_depth=_get_handoff_depth(),
                 )
                 
-                # Call on_delegation hook on source agent's memory
-                if (hasattr(source_agent, '_memory_instance') and 
-                    source_agent._memory_instance and
-                    hasattr(source_agent._memory_instance, 'on_delegation')):
-                    try:
-                        source_agent._memory_instance.on_delegation(
-                            task=full_prompt,
-                            result=result.response or "",
-                            agent_name=self.agent.name,
-                            metadata={"handoff_depth": result.handoff_depth}
-                        )
-                    except Exception as e:
-                        logger.warning(f"[{source_agent.name}] Memory on_delegation hook failed: {e}")
+                self._tell_source_memory(source_agent, full_prompt, result)
                 
                 return result
             finally:
@@ -1704,19 +1695,7 @@ class Handoff:
                     )
                     self._execute_callback(self.config.on_complete, source_agent, kwargs, result)
                     
-                    # Call on_delegation hook on source agent's memory
-                    if (hasattr(source_agent, '_memory_instance') and 
-                        source_agent._memory_instance and
-                        hasattr(source_agent._memory_instance, 'on_delegation')):
-                        try:
-                            source_agent._memory_instance.on_delegation(
-                                task=prompt,
-                                result=result.response or "",
-                                agent_name=self.agent.name,
-                                metadata={"handoff_depth": result.handoff_depth}
-                            )
-                        except Exception as e:
-                            logger.warning(f"[{source_agent.name}] Memory on_delegation hook failed: {e}")
+                    self._tell_source_memory(source_agent, prompt, result)
                     
                     return f"Handoff successful. {self.agent.name} response: {response}"
                 
@@ -2301,6 +2280,7 @@ class TypedHandoff(Handoff, Generic[T]):
             
             # Execute on_complete callback
             self._execute_callback(self.config.on_complete, source_agent, kwargs, result)
+            self._tell_source_memory(source_agent, full_prompt, result)
             
             return result
             
@@ -2407,7 +2387,7 @@ class TypedHandoff(Handoff, Generic[T]):
                     kwargs, prior_messages=handoff_data.messages, started=started,
                 )
                 
-                return HandoffResult(
+                result = HandoffResult(
                     success=True,
                     response=str(response) if response else "",
                     target_agent=self.agent.name,
@@ -2415,6 +2395,8 @@ class TypedHandoff(Handoff, Generic[T]):
                     duration_seconds=time.time() - start_time,
                     handoff_depth=_get_handoff_depth(),
                 )
+                self._tell_source_memory(source_agent, full_prompt, result)
+                return result
             finally:
                 if pushed:
                     _pop_handoff()

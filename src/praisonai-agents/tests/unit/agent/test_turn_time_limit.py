@@ -662,3 +662,25 @@ def test_a_direct_llm_call_obeys_the_token_during_a_request(server, route, mode)
     server.mode = "ok"
     server.release.set()
     assert llm.get_response("go", stream=False, verbose=False) == "late"  # the token bound only that call
+
+
+@pytest.mark.parametrize("mode", [*MODES, "start"])
+def test_loading_the_model_library_does_not_count(server, monkeypatch, mode):
+    """The first turn imports LiteLLM, which can take longer than the limit."""
+    build = Agent._ensure_llm_instance
+
+    def slow_first_build(self):
+        if self._llm_instance is None:
+            time.sleep(TOOL_LIMIT * 1.5)
+        return build(self)
+
+    make(server, "litellm")  # the real import is done here
+    monkeypatch.setattr(Agent, "_ensure_llm_instance", slow_first_build)
+    agent = Agent(name="t", instructions="x", llm=ROUTES["litellm"], base_url=server.url, output="silent",
+                  **({"autonomy": True} if mode == "start" else {}))
+    if mode == "start":
+        out = str(agent.start("go", timeout=TOOL_LIMIT))
+    else:
+        agent.max_execution_time = TOOL_LIMIT
+        out, _ = run(agent, mode)
+    assert out == "late" and agent.last_stop_reason == "completed"

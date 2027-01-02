@@ -42,6 +42,18 @@ class TestDetectorEnabledByDefault:
         assert config.enabled is True
         assert history == []
 
+    def test_second_thread_never_sees_the_config_without_the_history(self):
+        seen = []
+
+        class Racing(Agent):
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
+                if name == "_loop_detector_config" and value is not None:
+                    seen.append(self._ensure_loop_detector()[0])  # what another thread would get here
+
+        history, _ = Racing(instructions="Test agent", output="silent")._ensure_loop_detector()
+        assert len(seen) == 1 and seen[0] is history
+
 
 class TestResultAwareToolPath:
     """The detector must key on name+args+output, not just name+args."""

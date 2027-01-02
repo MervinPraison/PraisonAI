@@ -1197,6 +1197,14 @@ class ChatMixin:
 
         return get_durable_run()
 
+    def _load_llm_before_clock(self, source: Any) -> None:
+        """Build the model object before a time limit starts, unless ``source`` already stopped the turn."""
+        cancelled = getattr(source, "is_set", None)
+        if getattr(self, "_using_custom_llm", False) and not (cancelled and cancelled()):
+            # Loading LiteLLM takes seconds the first time: it is not the turn's time.
+            with contextlib.suppress(Exception):  # the turn itself reports what is wrong
+                self.llm_instance
+
     def _turn_cancel_token(self, source: Any, *, explicit: bool):
         """Create per-turn cancellation state while consuming default requests once.
 
@@ -1206,11 +1214,8 @@ class ChatMixin:
         limit = getattr(self, "max_execution_time", None)
         begin_turn = None if explicit else getattr(source, "_begin_turn", None)
         turn_id = begin_turn() if callable(begin_turn) else None  # from here a stop reaches the turn
-        cancelled = getattr(source, "is_set", None)
-        if limit and getattr(self, "_using_custom_llm", False) and not (cancelled and cancelled()):
-            # Loading LiteLLM takes seconds the first time: it is not the turn's time.
-            with contextlib.suppress(Exception):  # the turn itself reports what is wrong
-                self.llm_instance
+        if limit:
+            self._load_llm_before_clock(source)
         deadline = time.monotonic() + limit if limit else None
         outer = _run_deadline.get()
         if outer is not None:

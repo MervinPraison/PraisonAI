@@ -24,3 +24,13 @@ def test_capability_check_returns_false_when_litellm_raises(method):
     llm = LLM(model="gpt-4o-mini")
     with patch("litellm.get_supported_openai_params", side_effect=RuntimeError("boom")):
         assert getattr(llm, method)() is False
+
+
+@pytest.mark.parametrize("params, expected", [
+    (["tools", "stop"], (True, True)),
+    (["response_format"], (False, False)),  # structured output is not tool use
+])
+def test_capability_check_reads_its_own_parameter(params, expected):
+    llm = LLM(model="my-custom-provider/some-model")
+    with patch("litellm.get_supported_openai_params", return_value=params):
+        assert (llm.can_use_tools(), llm.can_use_stop_words()) == expected

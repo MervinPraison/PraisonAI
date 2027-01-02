@@ -818,8 +818,9 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
         """
         if self._loop_detector_config is None:
             from .loop_detection import LoopDetectionConfig
-            self._loop_detector_config = LoopDetectionConfig(enabled=True)
+            # The config goes last: a thread that sees it also expects the list.
             self._loop_detector_history = []
+            self._loop_detector_config = LoopDetectionConfig(enabled=True)
         from .chat_mixin import _current_turn_loop_window
         window = _current_turn_loop_window(self)
         return (window if window is not None else self._loop_detector_history), self._loop_detector_config
