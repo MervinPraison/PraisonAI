@@ -251,102 +251,56 @@ When you have fully completed the task, say 'Task completed' or 'Done'.""",
     
     agent = Agent(**agent_kwargs)
     
-    # Wrap execute_tool to track tool calls
-    original_execute_tool = agent.execute_tool
-    
+    def track(call, inputs, ok, failed):
+        """Run *call* and record it as one step; *ok* and *failed* are its (type, name)."""
+        nonlocal step_number
+        step_number += 1
+        started = time.time()
+
+        def record(kind, output="", error=None):
+            step = TrackedStep(
+                # Read when the step ends: a chat gets the number of its last tool call.
+                step_number=step_number,
+                timestamp=datetime.now().isoformat(),
+                action_type=kind[0],
+                action_name=kind[1],
+                # Read after the call: execute_tool may change the arguments in place.
+                input_summary=_summarize_text(inputs()),
+                output_summary=_summarize_text(output),
+                duration_seconds=time.time() - started,
+                success=error is None,
+                error=error,
+            )
+            steps.append(step)
+            if step_callback:
+                step_callback(step)
+
+        try:
+            result = call()
+        except Exception as e:
+            record(failed, error=str(e))
+            raise
+        record(ok, output=str(result))
+        return result
+
+    original_execute_tool, original_chat = agent.execute_tool, agent.chat
+
     def tracked_execute_tool(tool_name, *args, **kwargs):
-        nonlocal step_number
-        step_number += 1
-        step_start = time.time()
         tools_used.add(tool_name)
-        
-        try:
-            result = original_execute_tool(tool_name, *args, **kwargs)
-            duration = time.time() - step_start
-            
-            step = TrackedStep(
-                step_number=step_number,
-                timestamp=datetime.now().isoformat(),
-                action_type="tool_call",
-                action_name=tool_name,
-                input_summary=_summarize_text(str(args) + str(kwargs)),
-                output_summary=_summarize_text(str(result)),
-                duration_seconds=duration,
-                success=True,
-            )
-            steps.append(step)
-            if step_callback:
-                step_callback(step)
-            return result
-        except Exception as e:
-            duration = time.time() - step_start
-            step = TrackedStep(
-                step_number=step_number,
-                timestamp=datetime.now().isoformat(),
-                action_type="tool_error",
-                action_name=tool_name,
-                input_summary=_summarize_text(str(args) + str(kwargs)),
-                output_summary="",
-                duration_seconds=duration,
-                success=False,
-                error=str(e),
-            )
-            steps.append(step)
-            if step_callback:
-                step_callback(step)
-            raise
-    
-    agent.execute_tool = tracked_execute_tool
-    
-    # Track chat calls
-    original_chat = agent.chat
-    
+        return track(
+            lambda: original_execute_tool(tool_name, *args, **kwargs),
+            lambda: str(args) + str(kwargs), ("tool_call", tool_name), ("tool_error", tool_name),
+        )
+
     def tracked_chat(prompt, *args, **kwargs):
-        nonlocal step_number
-        step_number += 1
-        step_start = time.time()
-        
-        try:
-            result = original_chat(prompt, *args, **kwargs)
-            duration = time.time() - step_start
-            
-            # Record step
-            step = TrackedStep(
-                step_number=step_number,
-                timestamp=datetime.now().isoformat(),
-                action_type="chat",
-                action_name="thinking",
-                input_summary=_summarize_text(prompt),
-                output_summary=_summarize_text(str(result)),
-                duration_seconds=duration,
-                success=True,
-            )
-            steps.append(step)
-            
-            if step_callback:
-                step_callback(step)
-            
-            return result
-        except Exception as e:
-            duration = time.time() - step_start
-            step = TrackedStep(
-                step_number=step_number,
-                timestamp=datetime.now().isoformat(),
-                action_type="error",
-                action_name="chat_error",
-                input_summary=_summarize_text(prompt),
-                output_summary="",
-                duration_seconds=duration,
-                success=False,
-                error=str(e),
-            )
-            steps.append(step)
-            if step_callback:
-                step_callback(step)
-            raise
-    
+        return track(
+            lambda: original_chat(prompt, *args, **kwargs),
+            lambda: prompt, ("chat", "thinking"), ("error", "chat_error"),
+        )
+
+    agent.execute_tool = tracked_execute_tool
     agent.chat = tracked_chat
-    
+
     # Run autonomous loop
     try:
         result = agent.run_autonomous(
@@ -412,6 +366,19 @@ When you have fully completed the task, say 'Task completed' or 'Done'.""",
             os.environ.pop("PRAISONAI_AUTO_APPROVE", None)
         else:
             os.environ["PRAISONAI_AUTO_APPROVE"] = prev_auto_approve
+
+
+def _tool_names(tools: Optional[str], extended: bool) -> List[str]:
+    """The names in ``--tools``, else the default tools, with the extended ones on request."""
+    if tools:
+        return [t.strip() for t in tools.split(",")]
+    return AUTONOMY_DEFAULT_TOOLS + (EXTENDED_TOOLS if extended else [])
+
+
+def _print_step(step: TrackedStep) -> None:
+    """Print one step while the task runs."""
+    status = "✅" if step.success else "❌"
+    console.print(f"  [{step.step_number}] {status} {step.action_type}: {step.action_name} ({step.duration_seconds:.2f}s)")
 
 
 def _print_step_table(steps: List[TrackedStep]) -> None:
@@ -522,24 +489,13 @@ def _run_and_display(
 ) -> TrackerResult:
     """Shared logic: run a tracked task and display results."""
     # Resolve tools
-    tool_names = AUTONOMY_DEFAULT_TOOLS.copy()
-    if extended:
-        tool_names.extend(EXTENDED_TOOLS)
-    if tools:
-        tool_names = [t.strip() for t in tools.split(",")]
-    
+    tool_names = _tool_names(tools, extended)
     resolved_tools = _get_tools(tool_names)
     
     console.print(f"\n[bold cyan]🔍 Agent Tracker[/bold cyan]")
     console.print(f"[dim]Task: {_summarize_text(task, 70)}[/dim]")
     console.print(f"[dim]Tools: {len(resolved_tools)} loaded ({', '.join(tool_names[:5])}{'...' if len(tool_names) > 5 else ''})[/dim]")
     console.print(f"[dim]Max iterations: {max_iterations}[/dim]\n")
-    
-    # Step callback for live updates
-    def step_callback(step: TrackedStep):
-        if live:
-            status = "✅" if step.success else "❌"
-            console.print(f"  [{step.step_number}] {status} {step.action_type}: {step.action_name} ({step.duration_seconds:.2f}s)")
     
     # Run tracked task
     with console.status("[bold green]Running autonomous agent...[/bold green]") if not live else console:
@@ -549,7 +505,7 @@ def _run_and_display(
             max_iterations=max_iterations,
             model=model,
             verbose=verbose,
-            step_callback=step_callback if live else None,
+            step_callback=_print_step if live else None,
         )
     
     # Print results
@@ -795,12 +751,7 @@ def tracker_judge(
         praisonai tracker judge "What is 2+2?" --expected "4" --threshold 8.0
     """
     # Resolve tools
-    tool_names = AUTONOMY_DEFAULT_TOOLS.copy()
-    if extended:
-        tool_names.extend(EXTENDED_TOOLS)
-    if tools:
-        tool_names = [t.strip() for t in tools.split(",")]
-    
+    tool_names = _tool_names(tools, extended)
     resolved_tools = _get_tools(tool_names)
     
     console.print(f"\n[bold cyan]⚖️ Agent Tracker + Judge[/bold cyan]")
@@ -810,17 +761,13 @@ def tracker_judge(
     # Step 1: Run the task
     console.print("[bold]Phase 1: Executing task...[/bold]\n")
     
-    def step_callback(step: TrackedStep):
-        status = "✅" if step.success else "❌"
-        console.print(f"  [{step.step_number}] {status} {step.action_type}: {step.action_name} ({step.duration_seconds:.2f}s)")
-    
     result = _run_tracked_task(
         task=task,
         tools=resolved_tools,
         max_iterations=max_iterations,
         model=model,
         verbose=verbose,
-        step_callback=step_callback,
+        step_callback=_print_step,
     )
     
     # Print step table + summary
