@@ -1497,6 +1497,11 @@ class ChatMixin:
         if not wanted or not self.knowledge:
             return llm_prompt
         context, _ = self._get_knowledge_context(query, use_rag=True)
+        errors = getattr(self, "_knowledge_errors", None)
+        if errors:
+            names = ", ".join(errors)
+            note = f"[Not loaded: {names}. Say so if the answer depends on them.]"
+            context = f"{context}\n{note}" if context else note
         return self._with_context_block(llm_prompt, context)
 
     async def _aprefetch_memory(self, prompt: Any) -> str:

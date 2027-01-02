@@ -531,6 +531,7 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
     # After a failed listing of the knowledge store: when to try again (monotonic).
     # One turn asks up to three times, and concurrent turns wait for each other.
     _knowledge_retry_at = 0.0
+    _knowledge_errors: Dict[str, str] = {}
     _KNOWLEDGE_RETRY_SECONDS = 5.0
     _agent_counter_lock = threading.Lock()
     # Class-level cache for environment variables (avoid repeated os.environ.get)
@@ -2482,6 +2483,7 @@ Your Role: {self.role}
         if not knowledge:
             self.knowledge = None
             self._knowledge_sources = None
+            self._knowledge_errors = {}
             self._knowledge_processed = True  # No knowledge to process
             self._rag_instance = None
         else:
@@ -6135,10 +6137,18 @@ Your Role: {self.role}
                 # Storing now could duplicate every source; a later use tries again
                 self._knowledge_retry_at = time.monotonic() + self._KNOWLEDGE_RETRY_SECONDS
                 return
+            failed: Dict[str, str] = {}
             for source in self._knowledge_sources:
-                self._process_knowledge(source, stored)
-            
-            self._knowledge_processed = True
+                error = self._process_knowledge(source, stored)
+                if error:
+                    failed[source] = error
+            self._knowledge_errors = failed
+            if failed:
+                # Already-stored sources are skipped; a later turn retries the rest.
+                self._knowledge_retry_at = (
+                    time.monotonic() + self._KNOWLEDGE_RETRY_SECONDS
+                )
+            self._knowledge_processed = not failed
     
     @property
     def retrieval_config(self) -> Optional[Any]:
@@ -6304,7 +6314,7 @@ Your Role: {self.role}
         
         kwargs = _knowledge_call(self, kwargs)
         
-        return rag.retrieve(query, **kwargs)
+        return self._with_knowledge_errors(rag.retrieve(query, **kwargs))
     
     def query(self, question: str, **kwargs) -> "RAGResult":
         """
@@ -6340,7 +6350,7 @@ Your Role: {self.role}
         
         kwargs = _knowledge_call(self, kwargs)
         
-        return rag.query(question, **kwargs)
+        return self._with_knowledge_errors(rag.query(question, **kwargs))
     
     def rag_query(self, question: str, **kwargs) -> "RAGResult":
         """
@@ -6376,7 +6386,7 @@ Your Role: {self.role}
         # Pass agent context
         kwargs = _knowledge_call(self, kwargs)
         
-        return rag.query(question, **kwargs)
+        return self._with_knowledge_errors(rag.query(question, **kwargs))
     
     def chat_with_context(
         self,
@@ -6439,13 +6449,12 @@ Your Role: {self.role}
         """Process and store knowledge from a file path, URL, or string.
 
         ``stored`` holds the partition's entries, so unchanged sources are skipped.
+        Returns None on success or ``"Type: message"`` on failure so the caller
+        can report and retry the source instead of answering without it.
         """
         try:
             from praisonaiagents.knowledge.indexing import index_source
-            if os.path.exists(knowledge_item):
-                # It's a file path
-                index_source(self.knowledge, knowledge_item, self._knowledge_partition, stored)
-            elif knowledge_item.startswith("http://") or knowledge_item.startswith("https://"):
+            if knowledge_item.startswith(("http://", "https://")):
                 # It's a URL. URL knowledge ingestion is not yet implemented in the
                 # core SDK, so warn instead of silently dropping the source. Log only
                 # the scheme+host to avoid leaking any credentials or signed tokens
@@ -6460,10 +6469,32 @@ Your Role: {self.role}
                     "file path, instead."
                 )
             else:
-                # It's a string content
+                if not os.path.exists(knowledge_item):
+                    from praisonaiagents.knowledge.knowledge import SUPPORTED_EXTENSIONS
+                    name = knowledge_item.strip()
+                    looks_like_path = (
+                        "://" not in name
+                        and len(name.split()) == 1
+                        and name.lower().endswith((*SUPPORTED_EXTENSIONS, "/", os.sep))
+                    )
+                    if looks_like_path:
+                        raise FileNotFoundError(f"File not found: {knowledge_item}")
                 index_source(self.knowledge, knowledge_item, self._knowledge_partition, stored)
         except Exception as e:
             logger.error(f"Error processing knowledge item: {knowledge_item}, error: {e}")
+            return f"{type(e).__name__}: {e}"
+        return None
+
+    def _with_knowledge_errors(self, result):
+        """Attach ingestion failures to a retrieval result when any occurred."""
+        if (
+            result is not None
+            and self._knowledge_errors
+            and isinstance(getattr(result, "metadata", None), dict)
+        ):
+            errors = dict(self._knowledge_errors)
+            result.metadata = {**result.metadata, "knowledge_errors": errors}
+        return result
 
     @staticmethod
     def _is_interactive_session() -> bool:
