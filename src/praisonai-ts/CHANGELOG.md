@@ -9,11 +9,11 @@ What changed in each release of the `praisonai` npm package.
   name. In such a file a tool you saved goes before a built-in one of the same name.
 - **Changed:** short names of models that were switched off, such as `claude-3.5-sonnet`, now mean current models in
   `getModel()`, `createModel()` and `parseModel()`; the first two say so once. `llama-3.1-405b` now goes to Groq.
-- **Changed:** your computer-use functions now stop waiting after 30 seconds. Set `timeout` for another limit, or `0`.
+- **Changed:** your computer-use functions, except `execute` and `wait`, are waited for 30 seconds. Set `timeout` to change it.
 - **Changed:** with `PRAISONAI_HOME` set, skills are no longer also read from `~/.praison/skills`.
 - **Changed:** what an agent said in a workflow branch or loop item is still saved, but is not loaded as its own chat.
 - `planning.tools` lets the planner look things up before it writes the plan.
-- `AgentOS({ agents: [() => new MyAgent()] })` serves a class with `#private` fields.
+- `new AgentOS({ agents: [() => new MyAgent()] })` serves a class with `#private` fields.
 - New `triageDecision()`, `DecisionTriageRouter` and `asystemOne()`; `triagedStart()` also returns the confidence.
 - Computer use: `screenshotDir` saves screenshots, and tools for double click, mouse move, wait and screen size
   appear when you supply those functions.
