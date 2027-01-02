@@ -222,7 +222,8 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
         """Print error message."""
         try:
             from rich import print as rprint
-            rprint(f"[red]Error: {message}[/red]")
+            from rich.markup import escape
+            rprint(f"[red]Error: {escape(str(message))}[/red]")
         except ImportError:
             print(f"Error: {message}", file=sys.stderr)
     
@@ -234,7 +235,7 @@ Serve PraisonAI recipes as MCP servers for Claude Desktop, Cursor, Windsurf, and
             from rich.markup import escape
             # Escape the marker so Rich renders "[OK]" literally instead of
             # trying to parse it as a (invalid) markup tag.
-            rprint(f"[green]{escape(mark)} {escape(message)}[/green]")
+            rprint(f"[green]{escape(mark)} {escape(str(message))}[/green]")
         except ImportError:
             print(f"{mark} {message}")
     
