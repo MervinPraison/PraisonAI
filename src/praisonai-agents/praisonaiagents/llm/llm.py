@@ -4627,7 +4627,6 @@ Respond with ONLY a valid JSON tool call in this format:
             if _emit:
                 from ..streaming.events import StreamEvent, StreamEventType
                 _first_token_emitted = False
-                _last_content_time = None
                 _request_start_perf = time.perf_counter()
                 stream_callback(StreamEvent(
                     type=StreamEventType.REQUEST_START,
@@ -4678,7 +4677,6 @@ Respond with ONLY a valid JSON tool call in this format:
             tool_call_count = 0  # Track total tool calls for guardrails
             final_response_text = ""
             response_text = ""  # Initialize to prevent UnboundLocalError on API errors
-            stored_reasoning_content = None  # Store reasoning content from tool execution
             accumulated_tool_results = []  # Store all tool results across iterations
             # Structured stop reason so callers can distinguish completion from
             # truncation (unified with the OpenAI-native path). "completed" default.
@@ -4911,7 +4909,6 @@ Respond with ONLY a valid JSON tool call in this format:
                                 cancel_token=cancel_token,
                             )
                             
-                            tool_results = []
                             _deferred_media_followups: List[Dict[str, Any]] = []
                             for tool_call_obj, tool_result_obj in zip(tool_calls_batch, tool_results_batch):
                                 self._track_tool_result(skipped_ids, tool_result_obj)
@@ -4923,7 +4920,6 @@ Respond with ONLY a valid JSON tool call in this format:
                                     tool_result = {"error": _format_tool_error(tool_result_obj.error)}
                                 else:
                                     tool_result = tool_result_obj.result
-                                tool_results.append(tool_result)
                                 accumulated_tool_results.append(tool_result)
 
                                 logger.debug("[RESPONSES_API] Executed tool %s with result: %s", tool_result_obj.function_name, tool_result)
@@ -5129,7 +5125,7 @@ Respond with ONLY a valid JSON tool call in this format:
                             _json_answer = bool(output_json or output_pydantic)
 
                             def _emit_stream_text(text_piece: str) -> None:
-                                nonlocal _first_token_emitted, _last_content_time
+                                nonlocal _first_token_emitted
                                 if _emit and text_piece:
                                     now = time.perf_counter()
                                     stream_callback(StreamEvent(
@@ -5142,7 +5138,6 @@ Respond with ONLY a valid JSON tool call in this format:
                                         content=text_piece,
                                     ))
                                     _first_token_emitted = True
-                                    _last_content_time = now
 
                             # Wrap streaming with error handling for LiteLLM JSON parsing errors
                             try:
@@ -5629,7 +5624,6 @@ Respond with ONLY a valid JSON tool call in this format:
                             })
                         
                         should_continue = False
-                        tool_results = []  # Store current iteration tool results
                         tool_result_mapping = {}  # Store function results by name for Ollama chaining
                         
                         # Collect media-bearing follow-up messages so they are
@@ -5724,7 +5718,6 @@ Respond with ONLY a valid JSON tool call in this format:
                                     skipped_ids, {"error": _format_tool_error(tool_error)}, function_name, tool_call_id, arguments)
                             tool_call_count += 1  # Increment tool call counter for guardrails
                             logger.debug("[TOOL_EXEC_DEBUG] Tool execution result: %s (call #%s)", tool_result, tool_call_count)
-                            tool_results.append(tool_result)  # Store the result
                             accumulated_tool_results.append(tool_result)  # Accumulate across iterations
                             
                             # For Ollama, store the result for potential chaining
@@ -5896,38 +5889,21 @@ Respond with ONLY a valid JSON tool call in this format:
             
             # No tool calls were made in this iteration, return the response
             generation_time_val = time.time() - start_time
-            response_content = f"Reasoning:\n{stored_reasoning_content}\n\nAnswer:\n{response_text}" if stored_reasoning_content else response_text
             
             if verbose and not interaction_displayed:
-                # If we have stored reasoning content from tool execution, display it
-                if stored_reasoning_content:
-                    _get_display_functions()['display_interaction'](
-                        original_prompt,
-                        f"Reasoning:\n{stored_reasoning_content}\n\nAnswer:\n{response_text}",
-                        markdown=markdown,
-                        generation_time=generation_time_val,
-                        console=self.console,
-                        agent_name=agent_name,
-                        agent_role=agent_role,
-                        agent_tools=agent_tools,
-                        task_name=task_name,
-                        task_description=task_description,
-                        task_id=task_id
-                    )
-                else:
-                    _get_display_functions()['display_interaction'](
-                        original_prompt,
-                        response_text,
-                        markdown=markdown,
-                        generation_time=generation_time_val,
-                        console=self.console,
-                        agent_name=agent_name,
-                        agent_role=agent_role,
-                        agent_tools=agent_tools,
-                        task_name=task_name,
-                        task_description=task_description,
-                        task_id=task_id
-                    )
+                _get_display_functions()['display_interaction'](
+                    original_prompt,
+                    response_text,
+                    markdown=markdown,
+                    generation_time=generation_time_val,
+                    console=self.console,
+                    agent_name=agent_name,
+                    agent_role=agent_role,
+                    agent_tools=agent_tools,
+                    task_name=task_name,
+                    task_description=task_description,
+                    task_id=task_id
+                )
                 interaction_displayed = True
                 callback_executed = True
             elif not callback_executed:
@@ -5935,7 +5911,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 _get_display_functions()['execute_sync_callback'](
                     'interaction',
                     message=original_prompt,
-                    response=response_content,
+                    response=response_text,
                     markdown=markdown,
                     generation_time=generation_time_val,
                     agent_name=agent_name,
@@ -5949,66 +5925,8 @@ Respond with ONLY a valid JSON tool call in this format:
             
             response_text = _unless_blank(response_text)
             
-            # Return reasoning content if reasoning_steps is True and we have it
-            if reasoning_steps and stored_reasoning_content:
-                _bind_tool_turns(stored_reasoning_content, tool_turns)
-                return stored_reasoning_content
-            
-            # Handle output formatting
-            if output_json or output_pydantic:
-                if verbose and not interaction_displayed:
-                    _get_display_functions()['display_interaction'](original_prompt, response_text, markdown=markdown,
-                                     generation_time=time.time() - start_time, console=self.console,
-                                     agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                     task_name=task_name, task_description=task_description, task_id=task_id)
-                    interaction_displayed = True
-                    callback_executed = True
-                elif not callback_executed:
-                    # Only execute callback if display_interaction hasn't been called
-                    _get_display_functions()['execute_sync_callback'](
-                        'interaction',
-                        message=original_prompt,
-                        response=response_text,
-                        markdown=markdown,
-                        generation_time=time.time() - start_time,
-                        agent_name=agent_name,
-                        agent_role=agent_role,
-                        agent_tools=agent_tools,
-                        task_name=task_name,
-                        task_description=task_description,
-                        task_id=task_id
-                    )
-                    callback_executed = True
-                return _prepare_return_value(response_text)
-
-            if not self_reflect:
-                if verbose and not interaction_displayed:
-                    _get_display_functions()['display_interaction'](original_prompt, response_text, markdown=markdown,
-                                     generation_time=time.time() - start_time, console=self.console,
-                                     agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                     task_name=task_name, task_description=task_description, task_id=task_id)
-                    interaction_displayed = True
-                    callback_executed = True
-                elif not callback_executed:
-                    # Only execute callback if display_interaction hasn't been called
-                    _get_display_functions()['execute_sync_callback'](
-                        'interaction',
-                        message=original_prompt,
-                        response=response_text,
-                        markdown=markdown,
-                        generation_time=time.time() - start_time,
-                        agent_name=agent_name,
-                        agent_role=agent_role,
-                        agent_tools=agent_tools,
-                        task_name=task_name,
-                        task_description=task_description,
-                        task_id=task_id
-                    )
-                    callback_executed = True
-                
-                # Return reasoning content if reasoning_steps is True
-                if reasoning_steps and stored_reasoning_content:
-                    return _prepare_return_value(stored_reasoning_content)
+            # Structured output, or no reflection: this is the final answer
+            if output_json or output_pydantic or not self_reflect:
                 return _prepare_return_value(response_text)
 
             # Handle self-reflection loop
@@ -6217,11 +6135,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 self._keep_tool_turns(error, tool_turns, messages, skipped_ids)
             _get_display_functions()['display_error'](f"Error in get_response: {str(error)}")
             raise
-
-        # Log completion time if in debug mode
-        if get_logger().getEffectiveLevel() == logging.DEBUG:
-            total_time = time.time() - start_time
-            logger.debug(f"get_response completed in {total_time:.2f} seconds")
 
     def _prepare_prompt(self, prompt, system_prompt=None, chat_history=None):
         """The prompt a streamed turn sends; called once, when the stream is first read. A subclass may add to it."""
@@ -7609,7 +7522,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
             start_time = time.time()
             reflection_count = 0
-            callback_executed = False  # Track if callback has been executed for this interaction
             interaction_displayed = False  # Track if interaction has been displayed
 
             # Initialize variables for iteration loop
@@ -7632,7 +7544,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 if token_usage is None:
                     token_usage = TokenUsage()
                 return text, token_usage
-            stored_reasoning_content = None  # Store reasoning content from tool execution
             accumulated_tool_results = []  # Store all tool results across iterations
             # Structured stop reason (unified with the OpenAI-native path).
             self._last_stop_reason = "completed"
@@ -7727,7 +7638,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             task_description=task_description, task_id=task_id,
                         )
                         interaction_displayed = not bool(tool_calls)
-                        callback_executed = True
 
                     # Emit llm_content for narrative display
                     if response_text and response_text.strip():
@@ -8056,7 +7966,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             **reasoning,
                         })
                     
-                    tool_results = []  # Store current iteration tool results
                     # Collect media-bearing follow-up messages so they are
                     # flushed only AFTER every tool reply for this assistant
                     # turn, keeping all tool replies consecutive (provider contract).
@@ -8125,7 +8034,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         _, function_name, arguments, tool_call_id = _plan
                         tool_result = next(_result_iter)
                         tool_call_count += 1  # Increment tool call counter for guardrails
-                        tool_results.append(tool_result)  # Store the result
                         accumulated_tool_results.append(tool_result)  # Accumulate across iterations
 
                         if is_ollama and _ollama_tool_result_is_successful(tool_result):
@@ -8248,32 +8156,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             if not self_reflect:
                 display_text = response_text  # the tool loop's answer, "" when only spaces
                 
-                # Display with stored reasoning content if available
                 if verbose and not interaction_displayed:
-                    if stored_reasoning_content:
-                        _get_display_functions()['display_interaction'](
-                            original_prompt,
-                            f"Reasoning:\n{stored_reasoning_content}\n\nAnswer:\n{display_text}",
-                            markdown=markdown,
-                            generation_time=time.time() - start_time,
-                            console=self.console,
-                            agent_name=agent_name,
-                            agent_role=agent_role,
-                            agent_tools=agent_tools,
-                            task_name=task_name,
-                            task_description=task_description,
-                            task_id=task_id
-                        )
-                    else:
-                        _get_display_functions()['display_interaction'](original_prompt, display_text, markdown=markdown,
-                                         generation_time=time.time() - start_time, console=self.console,
-                                         agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                         task_name=task_name, task_description=task_description, task_id=task_id)
+                    _get_display_functions()['display_interaction'](original_prompt, display_text, markdown=markdown,
+                                     generation_time=time.time() - start_time, console=self.console,
+                                     agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
+                                     task_name=task_name, task_description=task_description, task_id=task_id)
                     interaction_displayed = True
                 
-                # Return reasoning content if reasoning_steps is True and we have it
-                if reasoning_steps and stored_reasoning_content:
-                    return _prepare_return_value(stored_reasoning_content)
                 return _prepare_return_value(display_text)
 
             # Handle self-reflection
@@ -8427,11 +8316,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 raise LLMContextLengthExceededException(str(error))
             _get_display_functions()['display_error'](f"Error in get_response_async: {str(error)}")
             raise
-            
-        # Log completion time if in debug mode
-        if get_logger().getEffectiveLevel() == logging.DEBUG:
-            total_time = time.time() - start_time
-            logger.debug(f"get_response_async completed in {total_time:.2f} seconds")
 
     def can_use_tools(self) -> bool:
         """Check if this model can use tool functions"""
