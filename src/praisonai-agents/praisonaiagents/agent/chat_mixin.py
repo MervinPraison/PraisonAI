@@ -4249,6 +4249,51 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             return
         self._fail_without_restart(error)
 
+    def _classify_failure(self, exc, messages, model_name: str, retry_depth: int):
+        """``classify_llm_error`` with the provider guessed from the model name and the token estimate."""
+        from ..llm.error_classifier import classify_llm_error
+        provider = "openai"  # Default assumption
+        if "claude" in model_name.lower() or "anthropic" in model_name.lower():
+            provider = "anthropic"
+        elif "azure" in model_name.lower():
+            provider = "azure"
+
+        # Token counts for context-aware classification
+        prompt_tokens = 0
+        try:
+            from ..context.tokens import estimate_messages_tokens
+            prompt_tokens = estimate_messages_tokens(messages)
+        except Exception:
+            logger.debug("Token estimation failed; reporting the error without token counts", exc_info=True)
+
+        return classify_llm_error(
+            exc, provider=provider, model=model_name, prompt_tokens=prompt_tokens,
+            context_length=prompt_tokens, retry_depth=retry_depth,
+        )
+
+    def _llm_error(self, exc, classification, model_name: str, fallback_index: int, *, is_retryable: bool):
+        """The ``LLMError`` a failed model call raises, with hints for recovery that was not possible."""
+        from ..errors import LLMError
+        user_message = classification.user_message
+        if classification.should_rotate_credential and not self._credential_failover_active():
+            user_message += " Credential rotation is not yet implemented."
+        if classification.should_fallback_model:
+            if not self.fallback_models:
+                user_message += " No fallback models configured."
+            elif fallback_index >= len(self.fallback_models):
+                user_message += f" All {len(self.fallback_models)} fallback models exhausted."
+        return LLMError(
+            str(exc) + self._endpoint_not_found_hint(exc),
+            model_name=model_name,
+            agent_id=self.name,
+            is_retryable=is_retryable,
+            context={
+                "session_id": getattr(self, "_session_id", "unknown"),
+                "error_category": classification.error_category,
+                "user_message": user_message,
+            },
+        )
+
     def _fail_without_restart(self, error):
         """Report ``error`` as final: a restart would repeat a tool or text that a listener already has."""
         from ..errors import LLMError
@@ -4654,6 +4699,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             attempt=cycle - 1,
         )
 
+    def _recovery_cycles_for(self, error, state, fallback_index: int) -> int:
+        """Allowed recovery cycles; 0 when the bounded recovery does not apply."""
+        cfg = getattr(self, "_retry_config", None)
+        cycles = getattr(cfg, "recovery_cycles", 0) if cfg is not None else 0
+        if (
+            state is None
+            or cycles <= 0
+            or fallback_index < len(getattr(self, "fallback_models", None) or ())
+            or state["answer_streamed"]
+            or state.get("tool_runs") != self._turn_tool_count()
+            or not self._is_transient_transport_error(error)
+        ):
+            return 0
+        return cycles
+
     def _bounded_transient_recovery(
         self, error, state, *, retry_call, fallback_index, cancel_token=None
     ):
@@ -4665,17 +4725,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         ``state["recovery_cycle"]``, so the total number of parks is capped by
         ``RetryBackoffConfig.recovery_cycles``.
         """
-        cfg = getattr(self, "_retry_config", None)
-        cycles = getattr(cfg, "recovery_cycles", 0) if cfg is not None else 0
-        fallbacks = getattr(self, "fallback_models", None) or ()
-        if (
-            state is None
-            or cycles <= 0
-            or fallback_index < len(fallbacks)
-            or state["answer_streamed"]
-            or state.get("tool_runs") != self._turn_tool_count()
-            or not self._is_transient_transport_error(error)
-        ):
+        cycles = self._recovery_cycles_for(error, state, fallback_index)
+        if not cycles:
             return _RECOVERY_NOT_APPLIED
 
         current = error
@@ -4721,17 +4772,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         self, error, state, *, retry_call, fallback_index, cancel_token=None
     ):
         """Async twin of :meth:`_bounded_transient_recovery`."""
-        cfg = getattr(self, "_retry_config", None)
-        cycles = getattr(cfg, "recovery_cycles", 0) if cfg is not None else 0
-        fallbacks = getattr(self, "fallback_models", None) or ()
-        if (
-            state is None
-            or cycles <= 0
-            or fallback_index < len(fallbacks)
-            or state["answer_streamed"]
-            or state.get("tool_runs") != self._turn_tool_count()
-            or not self._is_transient_transport_error(error)
-        ):
+        cycles = self._recovery_cycles_for(error, state, fallback_index)
+        if not cycles:
             return _RECOVERY_NOT_APPLIED
 
         from .retry_utils import interruptible_sleep
@@ -4896,6 +4938,25 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                         _acquire_slot(limiter, cancel_token)
                     return self._chat_completion_with_retry(**kwargs)
 
+        # One set of arguments for every attempt below; only ``stream`` differs.
+        stream_emitter = _existing_stream_emitter(self)
+        call = dict(
+            cancel_token=cancel_token,
+            messages=messages,
+            temperature=temperature,
+            tools=formatted_tools,
+            reasoning_steps=reasoning_steps,
+            task_name=task_name,
+            task_description=task_description,
+            task_id=task_id,
+            response_format=response_format,
+            stream_callback=stream_emitter.emit if stream_emitter is not None else None,
+            emit_events=True,
+            _fallback_index=_fallback_index,
+            _recovery_state=_recovery_state,
+            _outer_accounting=True,
+        )
+
         # Smart fallback for streaming: try streaming first, fall back to non-streaming if unsupported
         streaming_response = request_error = None
         if stream is None or stream is True:
@@ -4904,25 +4965,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # surface as chat(stream=True) -> None (#5737).
             try:
                 # First attempt: try with streaming enabled for better user experience
-                stream_emitter = _existing_stream_emitter(self)
-                stream_callback = stream_emitter.emit if stream_emitter is not None else None
-                streaming_response = run_completion(
-                    cancel_token=cancel_token,
-                    messages=messages,
-                    temperature=temperature,
-                    tools=formatted_tools,
-                    stream=True,  # Try streaming first
-                    reasoning_steps=reasoning_steps,
-                    task_name=task_name,
-                    task_description=task_description,
-                    task_id=task_id,
-                    response_format=response_format,
-                    stream_callback=stream_callback,
-                    emit_events=True,
-                    _fallback_index=_fallback_index,
-                    _recovery_state=_recovery_state,
-                    _outer_accounting=True,
-                )
+                streaming_response = run_completion(**call, stream=True)  # Try streaming first
                 # The streaming client logs a failed request and returns None.
                 if streaming_response is None and self._turn_tool_count() != _tool_runs_at_start:
                     raise RuntimeError("The model call returned no response; the log has the cause.")
@@ -4956,8 +4999,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             # NEW: Unified protocol dispatch path (Issue #1304, #1362)
             # UNIFIED: Single protocol-driven dispatch path (fixes DRY violation)
             # All LLM providers now go through unified dispatcher for consistency and maintainability
-            stream_emitter = _existing_stream_emitter(self)
-            stream_callback = stream_emitter.emit if stream_emitter is not None else None
             _raise_failed_stream_request(self)
             if request_error is not None:
                 raise request_error
@@ -4965,23 +5006,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 final_response = streaming_response
             else:
                 try:
-                    final_response = run_completion(
-                        cancel_token=cancel_token,
-                        messages=messages,
-                        temperature=temperature,
-                        tools=formatted_tools,
-                        stream=stream,
-                        reasoning_steps=reasoning_steps,
-                        task_name=task_name,
-                        task_description=task_description,
-                        task_id=task_id,
-                        response_format=response_format,
-                        stream_callback=stream_callback,
-                        emit_events=True,
-                        _fallback_index=_fallback_index,
-                        _recovery_state=_recovery_state,
-                        _outer_accounting=True,
-                    )
+                    final_response = run_completion(**call, stream=stream)
                 except ValueError as e:
                     # Explicit stream=True against a sync adapter that cannot
                     # stream must not bubble up as None (see issue #5737). Fall
@@ -4990,23 +5015,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     if stream and "Streaming is not supported" in str(e):
                         logger.debug(f"{self.name}: Streaming not supported by adapter, falling back to non-streaming")
                         self._emit_stream_unavailable()
-                        final_response = run_completion(
-                            cancel_token=cancel_token,
-                            messages=messages,
-                            temperature=temperature,
-                            tools=formatted_tools,
-                            stream=False,
-                            reasoning_steps=reasoning_steps,
-                            task_name=task_name,
-                            task_description=task_description,
-                            task_id=task_id,
-                            response_format=response_format,
-                            stream_callback=stream_callback,
-                            emit_events=True,
-                            _fallback_index=_fallback_index,
-                            _recovery_state=_recovery_state,
-                            _outer_accounting=True,
-                        )
+                        final_response = run_completion(**call, stream=False)
                     else:
                         raise
 
@@ -5051,8 +5060,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         except ToolExecutionError:
             raise
         except Exception as e:
-            from ..errors import LLMError
-            
             # Emit LLM response trace event on error
             _duration_ms = (time.time() - start_time) * 1000
             _trace_emitter.llm_response(
@@ -5063,37 +5070,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
             )
             
             # Use structured error classification for all error types (replaces legacy heuristic checks)
-            from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
+            from ..llm.error_classifier import _model_fallback_attempt
             
             model_name = self.llm if isinstance(self.llm, str) else "unknown"
-            session_id = getattr(self, '_session_id', 'unknown')
-            
-            # Determine provider from model name or use default
-            provider = "openai"  # Default assumption
-            if "claude" in model_name.lower() or "anthropic" in model_name.lower():
-                provider = "anthropic"
-            elif "azure" in model_name.lower():
-                provider = "azure"
-            
-            # Get token counts for context-aware classification
-            prompt_tokens = 0
-            context_length = 0
-            try:
-                from ..context.tokens import estimate_messages_tokens
-                prompt_tokens = estimate_messages_tokens(messages)
-                context_length = prompt_tokens
-            except Exception:
-                logger.debug("Token estimation failed; reporting the error without token counts", exc_info=True)
-            
-            # Classify error with structured recovery hints
-            classification = classify_llm_error(
-                e,
-                provider=provider,
-                model=model_name,
-                prompt_tokens=prompt_tokens,
-                context_length=context_length,
-                retry_depth=_retry_depth,
-            )
+            classification = self._classify_failure(e, messages, model_name, _retry_depth)
             
             self._prevent_endpoint_tool_replay(_tool_runs_at_start, e)
             # Execute recovery actions based on classification
@@ -5238,42 +5218,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 raise
             except Exception as recovery_error:
                 e = recovery_error
-                classification = classify_llm_error(
-                    e,
-                    provider=provider,
-                    model=model_name,
-                    prompt_tokens=prompt_tokens,
-                    context_length=context_length,
-                    retry_depth=_retry_depth,
-                )
+                classification = self._classify_failure(e, messages, model_name, _retry_depth)
             else:
                 if recovered is not _RECOVERY_NOT_APPLIED:
                     return recovered
 
-            # Include remediation hints for unimplemented recovery actions
-            user_message = classification.user_message
-            if classification.should_rotate_credential and not self._credential_failover_active():
-                user_message += " Credential rotation is not yet implemented."
-            if classification.should_fallback_model:
-                if not self.fallback_models:
-                    user_message += " No fallback models configured."
-                elif _fallback_index >= len(self.fallback_models):
-                    user_message += f" All {len(self.fallback_models)} fallback models exhausted."
-            
-            # Create LLMError with classification context
-            error = LLMError(
-                str(e) + self._endpoint_not_found_hint(e),
-                model_name=model_name,
-                agent_id=self.name,
-                is_retryable=classification.is_retryable,
-                context={
-                    "session_id": session_id,
-                    "error_category": classification.error_category,
-                    "user_message": user_message,
-                },
-            )
-            
-            raise error from e
+            raise self._llm_error(
+                e, classification, model_name, _fallback_index, is_retryable=classification.is_retryable
+            ) from e
 
     async def _handle_async_llm_error(
         self, 
@@ -5302,31 +5254,12 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         Mirrors the sync error handling logic but with async-compatible primitives.
         """
         import asyncio
-        from ..llm.error_classifier import _model_fallback_attempt, classify_llm_error
-        from ..errors import LLMError
+        from ..llm.error_classifier import _model_fallback_attempt
         
         # A fallback attempt runs on its own dispatcher, so self.llm is still the primary.
         failed_dispatcher = _dispatcher if _dispatcher is not None else getattr(self, "_unified_dispatcher", None)
         failed_model = getattr(failed_dispatcher, "model", None) or self.llm
         model_name = failed_model if isinstance(failed_model, str) else "unknown"
-        session_id = getattr(self, '_session_id', 'unknown')
-        
-        # Determine provider from model name or use default
-        provider = "openai"  # Default assumption
-        if "claude" in model_name.lower() or "anthropic" in model_name.lower():
-            provider = "anthropic"
-        elif "azure" in model_name.lower():
-            provider = "azure"
-        
-        # Get token counts for context-aware classification
-        prompt_tokens = 0
-        context_length = 0
-        try:
-            from ..context.tokens import estimate_messages_tokens
-            prompt_tokens = estimate_messages_tokens(messages)
-            context_length = prompt_tokens
-        except Exception:
-            logger.debug("Token estimation failed; reporting the error without token counts", exc_info=True)
         
         # Older OpenAI SDKs can let the HTTP protocol error escape during
         # stream iteration. New SDKs wrap it in a retryable APIConnectionError.
@@ -5337,14 +5270,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 and type(exc).__name__ == "RemoteProtocolError"
                 and type(exc).__module__ in ("httpx", "httpx2")):
             classification_error = ConnectionError(str(exc))
-        classification = classify_llm_error(
-            classification_error,
-            provider=provider,
-            model=model_name,
-            prompt_tokens=prompt_tokens,
-            context_length=context_length,
-            retry_depth=_retry_depth,
-        )
+        classification = self._classify_failure(classification_error, messages, model_name, _retry_depth)
         
         self._prevent_endpoint_tool_replay(_tool_runs_at_start, exc)
         # Execute recovery actions based on classification (async-compatible)
@@ -5434,29 +5360,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
         # retry layer on the async path (P-2). Re-driving the call from here
         # re-entered this handler at depth 0, so retries never ended.
 
-        # Include remediation hints for unimplemented recovery actions
-        user_message = classification.user_message
-        if classification.should_rotate_credential and not self._credential_failover_active():
-            user_message += " Credential rotation is not yet implemented."
-        if classification.should_fallback_model:
-            if not self.fallback_models:
-                user_message += " No fallback models configured."
-            elif _fallback_index >= len(self.fallback_models):
-                user_message += f" All {len(self.fallback_models)} fallback models exhausted."
-        
-        # Create LLMError with classification context
-        error = LLMError(
-            str(exc) + self._endpoint_not_found_hint(exc),
-            model_name=model_name,
-            agent_id=self.name,
-            # As on sync (``_retry_delay``): an overflow compression did not fix
-            # would fail the same way, so the retry loop must not resend it.
+        # As on sync (``_retry_delay``): an overflow compression did not fix would
+        # fail the same way, so the retry loop must not resend it.
+        error = self._llm_error(
+            exc, classification, model_name, _fallback_index,
             is_retryable=classification.is_retryable and not classification.should_compress_context,
-            context={
-                "session_id": session_id,
-                "error_category": classification.error_category,
-                "user_message": user_message,
-            },
         )
         
         # Where the retry loop continues: fallbacks spend its budget, as on sync.
