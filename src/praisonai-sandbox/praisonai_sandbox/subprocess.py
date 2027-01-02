@@ -25,6 +25,8 @@ from praisonaiagents.sandbox import (
 )
 from praisonaiagents.sandbox.config import SecurityPolicy
 
+from ._collect import _drain_and_wait
+
 logger = logging.getLogger(__name__)
 
 
@@ -41,19 +43,6 @@ async def _kill_group(proc) -> None:
         except ProcessLookupError:
             pass
     await _drain_and_wait(proc)
-
-
-async def _drain_and_wait(proc) -> None:
-    """Wait for a killed process, reading what is left in its pipes."""
-    # Drain first: before Python 3.12 wait() also waits for the pipes to close,
-    # which never happens while unread output has paused them.
-    pipes = (getattr(proc, "stdout", None), getattr(proc, "stderr", None))
-    drain = asyncio.gather(*(pipe.read() for pipe in pipes if isinstance(pipe, asyncio.StreamReader)))
-    try:
-        await asyncio.wait_for(drain, 0.5)
-    except asyncio.TimeoutError:  # a child that left the group still holds them open
-        proc._transport.close()
-    await proc.wait()
 
 
 class SubprocessSandbox:

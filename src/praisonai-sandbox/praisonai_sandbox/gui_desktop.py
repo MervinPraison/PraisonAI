@@ -25,7 +25,6 @@ import shlex
 import shutil
 import socket
 import subprocess
-import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -33,7 +32,9 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from praisonaiagents.agent.launch_security import require_bind_token
-from praisonaiagents.sandbox import SandboxResult, SandboxStatus
+from praisonaiagents.sandbox import SandboxResult
+
+from ._collect import run_and_collect
 
 logger = logging.getLogger(__name__)
 
@@ -199,51 +200,6 @@ def _validate_shared_dirs(
             raise ValueError(f"shared_dirs mode must be 'ro' or 'rw', got {mode!r}")
         validated.append((host_path, mode))
     return tuple(validated)
-
-
-async def _run_and_collect(cmd: Sequence[str], timeout: float, what: str) -> SandboxResult:
-    """Run ``cmd`` to its end, or kill it at the time limit; ``what`` names it in that error."""
-    execution_id = str(uuid.uuid4())
-    started_at = time.time()
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.TIMEOUT,
-                error=f"{what} timed out after {timeout}s",
-                duration_seconds=timeout,
-                started_at=started_at,
-                completed_at=time.time(),
-            )
-        completed_at = time.time()
-        return SandboxResult(
-            execution_id=execution_id,
-            status=SandboxStatus.COMPLETED,
-            exit_code=proc.returncode,
-            stdout=stdout.decode("utf-8", errors="replace"),
-            stderr=stderr.decode("utf-8", errors="replace"),
-            duration_seconds=completed_at - started_at,
-            started_at=started_at,
-            completed_at=completed_at,
-        )
-    except Exception as exc:
-        return SandboxResult(
-            execution_id=execution_id,
-            status=SandboxStatus.FAILED,
-            error=str(exc),
-            duration_seconds=time.time() - started_at,
-            started_at=started_at,
-            completed_at=time.time(),
-        )
 
 
 @dataclass
@@ -589,7 +545,7 @@ class DockerGuiSandbox:
         else:
             exec_cmd.extend(list(command))
 
-        return await _run_and_collect(exec_cmd, timeout, "GUI sandbox command")
+        return await run_and_collect(exec_cmd, timeout, "GUI sandbox command")
 
     async def stop(self) -> None:
         """Stop and remove the running GUI container."""
@@ -963,7 +919,7 @@ class LumeVmSandbox:
 
         ssh_cmd = self.build_ssh_command(command, user=user)
 
-        return await _run_and_collect(ssh_cmd, timeout, "Lume VM command")
+        return await run_and_collect(ssh_cmd, timeout, "Lume VM command")
 
     async def delete(self) -> None:
         """Stop (if needed) and delete the Lume VM."""
