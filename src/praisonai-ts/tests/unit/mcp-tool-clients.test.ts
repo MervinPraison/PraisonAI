@@ -71,3 +71,15 @@ describe.each([
     expect((mcp as any).client).toBeNull();
   });
 });
+
+it('MCP of mcpSse uses createTransport so saved OAuth tokens reach authenticated SSE servers', async () => {
+  const connectMod = await import('../../src/mcp/connect');
+  const spy = jest.spyOn(connectMod, 'createTransport');
+  cleanups.push(() => spy.mockRestore());
+  const server = await startOfficialServer();
+  cleanups.push(server.close);
+  const mcp = new SseMCP(server.base + '/sse');
+  cleanups.push(() => mcp.close());
+  await mcp.initialize();
+  expect(spy).toHaveBeenCalledWith({ type: 'sse', url: server.base + '/sse' });
+});
