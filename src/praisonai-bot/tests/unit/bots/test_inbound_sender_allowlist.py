@@ -91,8 +91,12 @@ def test_every_chat_adapter_checks_senders():
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {
             n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
         }
+        # Either ``session.chat(...)`` or the shared ``run_text_turn(...)``.
         runs_agent = any(
-            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "chat"
+            isinstance(n, ast.Call) and (
+                (isinstance(n.func, ast.Attribute) and n.func.attr in {"chat", "run_text_turn"})
+                or (isinstance(n.func, ast.Name) and n.func.id == "run_text_turn")
+            )
             for n in ast.walk(tree)
         )
         if not runs_agent:
@@ -100,7 +104,8 @@ def test_every_chat_adapter_checks_senders():
         runners.append(path.name)
         if path.name not in EXEMPT and not names & ALLOW_LIST_NAMES:
             unchecked.append(path.name)
-    assert {"telegram.py", "slack.py", "discord.py", "_email_inbound.py"} <= set(runners)
+    assert {"telegram.py", "slack.py", "discord.py", "_email_inbound.py",
+            "local.py", "signal.py", "whatsapp.py"} <= set(runners)
     assert not unchecked, f"apply the sender allow-list (is_sender_allowed) in: {unchecked}"
 
 

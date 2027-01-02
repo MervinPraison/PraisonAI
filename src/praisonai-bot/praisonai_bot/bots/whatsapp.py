@@ -53,6 +53,7 @@ from praisonaiagents.bots import (
 )
 
 from ._failure import failure_reply_text
+from ._text_turn import run_text_turn
 from ._session import BotSessionManager
 from ._rate_limit import RateLimiter
 from ._ack import AckReactor
@@ -578,53 +579,19 @@ class WhatsAppBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     quoted=_web_quote(ext_text),
                 )
 
-                decision = await self.afire_message_received(bot_message)
-                if decision.get("drop"):
-                    logger.debug("Message dropped by MESSAGE_RECEIVED hook")
-                    return
-                content = decision.get("content", content)
+                async def send(text: str) -> None:
+                    await self._web_send(chat_jid_obj or chat_jid, text)
 
-                # Fire registered message handlers
-                for handler in self._message_handlers:
-                    try:
-                        await handler(bot_message)
-                    except Exception as e:
-                        logger.error(f"Message handler error: {e}")
-
-                # Check for commands
-                text = content.strip()
-                if text.startswith("/"):
-                    cmd_name = text.split()[0][1:].lower()
-                    cmd_handler = self._command_handlers.get(cmd_name)
-                    if cmd_handler:
-                        try:
-                            response = self.command_denial(sender_jid, cmd_name) or await cmd_handler(bot_message)
-                            if response:
-                                await self._web_send(chat_jid_obj or chat_jid, response)
-                        except Exception as e:
-                            logger.error(f"Command '{cmd_name}' error: {e}")
-                            await self._web_send(chat_jid_obj or chat_jid, f"Error: {e}")
-                        return
-
-                # Route to agent
-                if self._agent and content:
-                    try:
-                        response = await self._session_mgr.chat(
-                            self._agent, sender_jid, self._with_quote(bot_message, content),
-                            chat_id=chat_jid,
-                            chat_type=channel.channel_type,
-                            user_name=sender_name or "",
-                            message_id=msg_id,
-                            account=getattr(self.config, "account", "default"),
-                        )
-                        if response:
-                            send_result = await self.afire_message_sending(chat_jid, str(response))
-                            if not send_result["cancel"]:
-                                await self._web_send(chat_jid_obj or chat_jid, send_result["content"])
-                                await self.afire_message_sent(chat_jid, send_result["content"])
-                    except Exception as e:
-                        logger.error(f"Agent chat error: {e}")
-                        await self._web_send(chat_jid_obj or chat_jid, failure_reply_text(e))
+                await run_text_turn(
+                    self, bot_message,
+                    session=self._session_mgr,
+                    user_id=sender_jid,
+                    chat_id=chat_jid,
+                    user_name=sender_name or "",
+                    send=send,
+                    label="WhatsApp",
+                    command_denial=lambda name: self.command_denial(sender_jid, name),
+                )
 
             except Exception as e:
                 logger.error(f"Web mode message processing error: {e}")

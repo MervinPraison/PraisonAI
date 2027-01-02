@@ -60,7 +60,7 @@ from praisonaiagents.bots import (
 )
 from praisonaiagents.bots.protocols import ChannelField, PlatformCapabilities
 
-from ._failure import failure_reply_text
+from ._text_turn import run_text_turn
 
 logger = logging.getLogger(__name__)
 
@@ -306,50 +306,20 @@ class LocalBot(ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
             timestamp=time.time(),
         )
 
-        decision = await self.afire_message_received(bot_message)
-        if decision.get("drop"):
-            logger.debug("Local message dropped by MESSAGE_RECEIVED hook")
-            return
-        content = decision.get("content", content)
+        async def send(text: str) -> None:
+            await self.send_message(_LOCAL_CHAT_ID, text)
 
-        for handler in self._message_handlers:
-            try:
-                await handler(bot_message)
-            except Exception as e:  # noqa: BLE001
-                logger.error("Local message handler error: %s", e)
-
-        text = content.strip()
-        if text.startswith("/"):
-            cmd_name = text.split()[0][1:].lower()
-            cmd_handler = self._command_handlers.get(cmd_name)
-            if cmd_handler:
-                try:
-                    response = await cmd_handler(bot_message)
-                    if response:
-                        await self.send_message(_LOCAL_CHAT_ID, response)
-                except Exception as e:  # noqa: BLE001
-                    logger.error("Local command '%s' error: %s", cmd_name, e)
-                    await self.send_message(_LOCAL_CHAT_ID, f"Error: {e}")
-                return
-
-        if self._agent and content:
-            try:
-                response = await self._session.chat(
-                    self._agent, _LOCAL_USER_ID, content,
-                    chat_id=_LOCAL_CHAT_ID,
-                    chat_type="dm",
-                    user_name="local",
-                    message_id=bot_message.message_id,
-                    account=getattr(self.config, "account", "default"),
-                )
-                if response:
-                    send_result = await self.afire_message_sending(_LOCAL_CHAT_ID, str(response))
-                    if not send_result["cancel"]:
-                        await self.send_message(_LOCAL_CHAT_ID, send_result["content"])
-                        await self.afire_message_sent(_LOCAL_CHAT_ID, send_result["content"])
-            except Exception as e:  # noqa: BLE001
-                logger.error("Local agent chat error: %s", e)
-                await self.send_message(_LOCAL_CHAT_ID, failure_reply_text(e))
+        await run_text_turn(
+            self, bot_message,
+            session=self._session,
+            user_id=_LOCAL_USER_ID,
+            chat_id=_LOCAL_CHAT_ID,
+            user_name="local",
+            send=send,
+            label="Local",
+            # The terminal belongs to the operator: every command is theirs to run.
+            command_denial=lambda name: None,
+        )
 
     # ── Sending ─────────────────────────────────────────────────────
 

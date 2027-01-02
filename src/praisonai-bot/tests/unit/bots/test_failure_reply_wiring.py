@@ -26,7 +26,8 @@ def test_terminal_agent_paths_use_the_canonical_renderer():
         "telegram.py": 3,
         "discord.py": 3,
         "slack.py": 3,
-        "whatsapp.py": 2,
+        "whatsapp.py": 1,  # Cloud mode
+        "_text_turn.py": 1,  # Local, Signal and WhatsApp Web
     }
 
     for filename, minimum in expected_calls.items():
