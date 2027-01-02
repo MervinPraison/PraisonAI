@@ -825,33 +825,12 @@ class ScheduledAgentExecutor:
         # Deliver to channel bot if delivery target exists
         delivered = False
         delivery_error: Optional[str] = None
-        delivery = self._concrete(getattr(job, "delivery", None), job)
         if silent:
             logger.info(
                 "Job '%s' has nothing to say; delivery suppressed", job.id,
             )
-        elif delivery and self._can_deliver(delivery):
-            try:
-                delivered = await self._dispatch_delivery(delivery, result_str, job=job)
-                if delivered:
-                    logger.info(
-                        "Delivered job '%s' result to %s:%s",
-                        job.id, delivery.channel, delivery.channel_id,
-                    )
-                else:
-                    delivery_error = (
-                        f"delivery to {delivery.preview()} did not complete"
-                    )
-                    logger.warning(
-                        "Delivery did not complete for job '%s' to %s:%s",
-                        job.id, delivery.channel, delivery.channel_id,
-                    )
-            except Exception as e:
-                delivery_error = str(e)
-                logger.warning(
-                    "Delivery failed for job '%s' to %s:%s: %s",
-                    job.id, delivery.channel, delivery.channel_id, e,
-                )
+        else:
+            delivered, delivery_error = await self._deliver_text(job, result_str, "job")
 
         # Log history with execution results.  last_status is the *execution*
         # status (succeeded) recorded separately from any delivery error, so a
@@ -991,27 +970,10 @@ class ScheduledAgentExecutor:
 
         delivered = False
         delivery_error: Optional[str] = None
-        delivery = self._concrete(getattr(job, "delivery", None), job)
-        if succeeded and text and not silent and delivery and self._can_deliver(delivery):
-            try:
-                delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
-                if delivered:
-                    logger.info(
-                        "Delivered backend job '%s' output to %s:%s",
-                        job.id, delivery.channel, delivery.channel_id,
-                    )
-                else:
-                    delivery_error = (
-                        f"delivery to {delivery.preview()} did not complete"
-                    )
-                    logger.warning(
-                        "Delivery did not complete for backend job '%s'", job.id,
-                    )
-            except Exception as e:
-                delivery_error = str(e)
-                logger.warning(
-                    "Delivery failed for backend job '%s': %s", job.id, e,
-                )
+        if succeeded and text and not silent:
+            delivered, delivery_error = await self._deliver_text(
+                job, text, "backend job", authored_by="external",
+            )
 
         if succeeded and pending_state_updates:
             self._persist_job_state(job, prior_state, pending_state_updates)
@@ -1092,27 +1054,10 @@ class ScheduledAgentExecutor:
         # Deliver verbatim through the existing DeliveryTarget path, unchanged.
         delivered = False
         delivery_error: Optional[str] = None
-        delivery = self._concrete(getattr(job, "delivery", None), job)
-        if text and delivery and self._can_deliver(delivery):
-            try:
-                delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
-                if delivered:
-                    logger.info(
-                        "Delivered command job '%s' output to %s:%s",
-                        job.id, delivery.channel, delivery.channel_id,
-                    )
-                else:
-                    delivery_error = (
-                        f"delivery to {delivery.preview()} did not complete"
-                    )
-                    logger.warning(
-                        "Delivery did not complete for command job '%s'", job.id,
-                    )
-            except Exception as e:
-                delivery_error = str(e)
-                logger.warning(
-                    "Delivery failed for command job '%s': %s", job.id, e,
-                )
+        if text:
+            delivered, delivery_error = await self._deliver_text(
+                job, text, "command job", authored_by="external",
+            )
 
         status = "succeeded" if succeeded else "failed"
         self._runner.mark_run(
@@ -1926,6 +1871,37 @@ class ScheduledAgentExecutor:
                 f"{type(e).__name__}: {e} (the result is kept and will be sent on a later run)"
             ) from e
         return result is not False
+
+    async def _deliver_text(
+        self, job: "ScheduleJob", text: str, label: str, **options: Any,
+    ) -> Tuple[bool, Optional[str]]:
+        """Send *text* to the job's target: (delivered, delivery error).
+
+        ``label`` names the kind of job in the log; ``options`` go to
+        :meth:`_dispatch_delivery`.
+        """
+        delivery = self._concrete(getattr(job, "delivery", None), job)
+        if not delivery or not self._can_deliver(delivery):
+            return False, None
+        try:
+            delivered = await self._dispatch_delivery(delivery, text, job=job, **options)
+        except Exception as e:
+            logger.warning(
+                "Delivery failed for %s '%s' to %s:%s: %s",
+                label, job.id, delivery.channel, delivery.channel_id, e,
+            )
+            return False, str(e)
+        if delivered:
+            logger.info(
+                "Delivered %s '%s' output to %s:%s",
+                label, job.id, delivery.channel, delivery.channel_id,
+            )
+            return delivered, None
+        logger.warning(
+            "Delivery did not complete for %s '%s' to %s:%s",
+            label, job.id, delivery.channel, delivery.channel_id,
+        )
+        return delivered, f"delivery to {delivery.preview()} did not complete"
 
     def _incident_tracker(self) -> Optional[Any]:
         """Lazily build the shared core incident brain from the run policy.

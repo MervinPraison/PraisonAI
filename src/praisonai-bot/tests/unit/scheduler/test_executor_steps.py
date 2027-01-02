@@ -546,3 +546,18 @@ def test_empty_output_is_not_sent(world, monkeypatch, path):
     result = _run(executor, job)
     assert result.status == "succeeded" and not result.delivered
     assert _calls(world, "deliver") == []
+
+
+@pytest.mark.parametrize("answer, message", [
+    (True, "Delivered {label} 'j1' output to telegram:7"),
+    (False, "Delivery did not complete for {label} 'j1' to telegram:7"),
+    (RuntimeError("offline"), "Delivery failed for {label} 'j1' to telegram:7: offline"),
+])
+@pytest.mark.parametrize("path", SENDERS)
+def test_delivery_log_names_the_kind_and_the_channel(world, monkeypatch, caplog, path, answer, message):
+    caplog.set_level(logging.INFO, logger=executor_module.__name__)
+    world.answer = answer
+    executor, job = _send(world, monkeypatch, path)
+    _run(executor, job)
+    label = {"agent": "job", "backend": "backend job", "command": "command job"}[path]
+    assert message.format(label=label) in caplog.messages
