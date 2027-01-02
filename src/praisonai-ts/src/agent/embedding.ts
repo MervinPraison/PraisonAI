@@ -260,6 +260,7 @@ export class EmbeddingAgent {
   findMostSimilar(query: string, candidates: string[]): Promise<SimilarText>;
   findMostSimilar(query: string, candidates: string[], topK: number, options?: EmbeddingOptions): Promise<SimilarText[]>;
   async findMostSimilar(query: string, candidates: string[], topK?: number, options?: EmbeddingOptions): Promise<SimilarText | SimilarText[]> {
+    if (topK !== undefined && topK <= 0) return [];
     if (candidates.length === 0) {
       if (topK !== undefined) return [];
       throw new Error('findMostSimilar: there are no candidates to compare with.');
