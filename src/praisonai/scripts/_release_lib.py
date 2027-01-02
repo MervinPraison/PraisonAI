@@ -28,7 +28,7 @@ PYPI_NAMES = {
     "wrapper": "praisonai",
 }
 
-PACKAGE_KEYS = ("agents", "code", "bot", "train", "browser", "mcp", "sandbox", "deploy", "wrapper")
+PACKAGE_KEYS = tuple(PYPI_NAMES)  # publish order: the core first, the wrapper last
 
 PACKAGE_LABELS = {
     "agents": "Agents",
@@ -58,14 +58,7 @@ CORE_PYPROJECT = "src/praisonai-agents/pyproject.toml"
 
 # Path prefixes used to detect which packages changed in git (longest match wins).
 PACKAGE_PATH_PREFIXES: dict[str, tuple[str, ...]] = {
-    "agents": ("src/praisonai-agents/",),
-    "code": ("src/praisonai-code/",),
-    "bot": ("src/praisonai-bot/",),
-    "train": ("src/praisonai-train/",),
-    "browser": ("src/praisonai-browser/",),
-    "mcp": ("src/praisonai-mcp/",),
-    "sandbox": ("src/praisonai-sandbox/",),
-    "deploy": ("src/praisonai-deploy/",),
+    **{key: (f"src/praisonai-{key}/",) for key in PACKAGE_KEYS if key != "wrapper"},
     "wrapper": ("src/praisonai/", "docker/"),
 }
 
@@ -74,40 +67,10 @@ def project_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent.parent
 
 
-def agents_dir() -> Path:
-    return project_root() / "src/praisonai-agents"
-
-
-def code_dir() -> Path:
-    return project_root() / "src/praisonai-code"
-
-
-def bot_dir() -> Path:
-    return project_root() / "src/praisonai-bot"
-
-
-def train_dir() -> Path:
-    return project_root() / "src/praisonai-train"
-
-
-def browser_dir() -> Path:
-    return project_root() / "src/praisonai-browser"
-
-
-def mcp_dir() -> Path:
-    return project_root() / "src/praisonai-mcp"
-
-
-def sandbox_dir() -> Path:
-    return project_root() / "src/praisonai-sandbox"
-
-
-def deploy_dir() -> Path:
-    return project_root() / "src/praisonai-deploy"
-
-
-def wrapper_dir() -> Path:
-    return project_root() / "src/praisonai"
+def package_dir(key: str, root: Path | None = None) -> Path:
+    """Folder of a package in the checkout at ``root`` (default: this one)."""
+    folder = "praisonai" if key == "wrapper" else f"praisonai-{key}"
+    return (root or project_root()) / "src" / folder
 
 
 def run(cmd: list[str], cwd: Optional[Path] = None, check: bool = True) -> subprocess.CompletedProcess:
@@ -154,8 +117,7 @@ def write_pyproject_version(path: Path, current: str, new: str) -> None:
 
 
 def read_wrapper_version(root: Optional[Path] = None) -> str:
-    base = (root / "src/praisonai") if root is not None else wrapper_dir()
-    version_py = base / "praisonai/version.py"
+    version_py = package_dir("wrapper", root) / "praisonai/version.py"
     match = re.search(r'__version__ = "([^"]+)"', version_py.read_text())
     if not match:
         raise ValueError("Could not read wrapper version")
@@ -163,28 +125,10 @@ def read_wrapper_version(root: Optional[Path] = None) -> str:
 
 
 def read_current_versions(root: Optional[Path] = None) -> dict[str, str]:
-    if root is None:
-        return {
-            "agents": read_pyproject_version(agents_dir() / "pyproject.toml"),
-            "code": read_pyproject_version(code_dir() / "pyproject.toml"),
-            "bot": read_pyproject_version(bot_dir() / "pyproject.toml"),
-            "train": read_pyproject_version(train_dir() / "pyproject.toml"),
-            "browser": read_pyproject_version(browser_dir() / "pyproject.toml"),
-            "mcp": read_pyproject_version(mcp_dir() / "pyproject.toml"),
-            "sandbox": read_pyproject_version(sandbox_dir() / "pyproject.toml"),
-            "deploy": read_pyproject_version(deploy_dir() / "pyproject.toml"),
-            "wrapper": read_wrapper_version(),
-        }
     return {
-        "agents": read_pyproject_version(root / "src/praisonai-agents/pyproject.toml"),
-        "code": read_pyproject_version(root / "src/praisonai-code/pyproject.toml"),
-        "bot": read_pyproject_version(root / "src/praisonai-bot/pyproject.toml"),
-        "train": read_pyproject_version(root / "src/praisonai-train/pyproject.toml"),
-        "browser": read_pyproject_version(root / "src/praisonai-browser/pyproject.toml"),
-        "mcp": read_pyproject_version(root / "src/praisonai-mcp/pyproject.toml"),
-        "sandbox": read_pyproject_version(root / "src/praisonai-sandbox/pyproject.toml"),
-        "deploy": read_pyproject_version(root / "src/praisonai-deploy/pyproject.toml"),
-        "wrapper": read_wrapper_version(root=root),
+        key: read_wrapper_version(root) if key == "wrapper"
+        else read_pyproject_version(package_dir(key, root) / "pyproject.toml")
+        for key in PACKAGE_KEYS
     }
 
 
@@ -263,15 +207,14 @@ def get_pypi_latest(package: str) -> Optional[str]:
 
 
 def bump_agents_files(new_version: str, root: Optional[Path] = None) -> None:
-    base = (root / "src/praisonai-agents") if root is not None else agents_dir()
-    path = base / "pyproject.toml"
+    path = package_dir("agents", root) / "pyproject.toml"
     current = read_pyproject_version(path)
     write_pyproject_version(path, current, new_version)
 
 
 def bump_small_package_files(key: str, new_version: str, root: Optional[Path] = None) -> None:
     """Write ``new_version`` into the pyproject and the ``__version__`` of a small package."""
-    package = (root or project_root()) / f"src/praisonai-{key}"
+    package = package_dir(key, root)
     pyproject = package / "pyproject.toml"
     write_pyproject_version(pyproject, read_pyproject_version(pyproject), new_version)
     version_py = package / VERSION_FILES[key]
@@ -310,7 +253,7 @@ def raise_core_minimum(minimum: str, keys: Iterable[str], root: Optional[Path] =
     if parts(current) < parts(minimum):
         write_pyproject_version(core, current, minimum)
     for key in keys:
-        pyproject = root / f"src/praisonai-{key}/pyproject.toml"
+        pyproject = package_dir(key, root) / "pyproject.toml"
         content = pyproject.read_text()
         found = re.search(r'"praisonaiagents>=([0-9.]+)"', content)
         if not found:
@@ -343,21 +286,21 @@ def ensure_uv_publish_token() -> None:
         os.environ["UV_PUBLISH_TOKEN"] = token
 
 
-def publish_package(package_dir: Path) -> None:
+def publish_package(folder: Path) -> None:
     token = resolve_pypi_token()
     if not token:
         raise RuntimeError("Missing PyPI credentials. Set UV_PUBLISH_TOKEN or PYPI_TOKEN.")
     ensure_uv_publish_token()
-    dist = package_dir / "dist"
+    dist = folder / "dist"
     if dist.exists():
         import shutil
         shutil.rmtree(dist)
     # Regenerate the lockfile so it matches the current pyproject. `--frozen` fails
     # when a package has no committed lockfile or when dependencies changed; a plain
     # `uv lock` creates/updates it, keeping publish resilient to dependency edits.
-    run(["uv", "lock"], cwd=package_dir)
-    run(["uv", "build"], cwd=package_dir)
-    run(["uv", "publish", "--trusted-publishing", "never"], cwd=package_dir)
+    run(["uv", "lock"], cwd=folder)
+    run(["uv", "build"], cwd=folder)
+    run(["uv", "publish", "--trusted-publishing", "never"], cwd=folder)
 
 
 def git_commit_files(message: str, rel_paths: list[str], root: Optional[Path] = None) -> bool:
