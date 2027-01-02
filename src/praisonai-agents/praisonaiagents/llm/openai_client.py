@@ -591,7 +591,7 @@ def _get_display_tool_call():
         _display_tool_call = display_tool_call
     return _display_tool_call
 
-# Sampling params reasoning models reject (same set as ``llm.py``).
+# Sampling params reasoning models reject.
 _REASONING_UNSUPPORTED_PARAMS = (
     "temperature", "top_p", "presence_penalty", "frequency_penalty", "logit_bias",
     "logprobs", "top_logprobs",
@@ -610,27 +610,13 @@ def _drop_private_keys(params: Dict[str, Any]) -> Dict[str, Any]:
     return params
 
 
-def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Make Chat Completions params acceptable to reasoning models (#5909).
+def _apply_reasoning_model_rule(params: Dict[str, Any], model: str) -> None:
+    """Change ``params`` in place to what ``model`` accepts if it is a reasoning model.
 
-    An unset ``temperature``/``max_tokens`` is omitted rather than sent as
-    JSON ``null``, which reasoning models reject, and so are ``tools`` and
-    ``tool_choice`` for a request without tools; an explicit ``max_tokens``
-    becomes ``max_completion_tokens`` for them and unsupported sampling
-    params are dropped (mirrors ``llm.py``, #6128).
+    An explicit ``max_tokens`` becomes ``max_completion_tokens`` and unsupported
+    sampling params are dropped; GPT-6 Luna keeps them with its reasoning off.
+    Both the native and the LiteLLM route apply this.
     """
-    _drop_private_keys(params)
-    for key in ("temperature", "max_tokens"):
-        if key in params and params[key] is None:
-            del params[key]
-    if not params.get("tools"):
-        params.pop("tools", None)
-        params.pop("tool_choice", None)
-    elif params.get("tool_choice", "") is None:
-        del params["tool_choice"]
-    elif "tool_choice" in params:
-        params["tool_choice"] = chat_tool_choice(params["tool_choice"])
-    model = params.get("model") or ""
     has_reasoning_params = any(
         key in params for key in ("max_tokens",) + _REASONING_UNSUPPORTED_PARAMS
     )
@@ -671,6 +657,28 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
                 params.setdefault("max_completion_tokens", params.pop("max_tokens"))
             for key in _REASONING_UNSUPPORTED_PARAMS:
                 params.pop(key, None)
+
+
+def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Make Chat Completions params acceptable to reasoning models (#5909).
+
+    An unset ``temperature``/``max_tokens`` is omitted rather than sent as
+    JSON ``null``, which reasoning models reject, and so are ``tools`` and
+    ``tool_choice`` for a request without tools. Reasoning models then get
+    ``_apply_reasoning_model_rule`` (#6128).
+    """
+    _drop_private_keys(params)
+    for key in ("temperature", "max_tokens"):
+        if key in params and params[key] is None:
+            del params[key]
+    if not params.get("tools"):
+        params.pop("tools", None)
+        params.pop("tool_choice", None)
+    elif params.get("tool_choice", "") is None:
+        del params["tool_choice"]
+    elif "tool_choice" in params:
+        params["tool_choice"] = chat_tool_choice(params["tool_choice"])
+    _apply_reasoning_model_rule(params, params.get("model") or "")
     if "tool_choice" in params:
         from ..tools.schema import _settle_tool_choice
         _settle_tool_choice(params)

@@ -25,7 +25,6 @@ COMPARED = (
     "logprobs", "top_logprobs", "max_tokens", "max_completion_tokens",
     "reasoning_effort", "extra_body",
 )
-LUNA = ("gpt-6-luna", "openai/gpt-6-luna")
 
 
 def _rule(params):
@@ -34,8 +33,6 @@ def _rule(params):
 
 def _differs(model, name, tools):
     """Where the LiteLLM route differs from the shared rule."""
-    if model in LUNA and name == "top_logprobs" and not tools:
-        return True  # its own copy of the rule does not count top_logprobs
     # Not part of the rule: LiteLLM's route drops an effort the model has no control for.
     return model == "gpt-4o" and name == "effort"
 
