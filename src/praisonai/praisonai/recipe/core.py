@@ -969,6 +969,28 @@ def describe(name: str, offline: bool = False) -> Optional[RecipeConfig]:
 
 # --- Internal Functions ---
 
+def _config_from_template(template: Any) -> RecipeConfig:
+    """Return the recipe config of a loaded template."""
+    raw = template.raw
+    return RecipeConfig(
+        name=template.name,
+        version=template.version,
+        description=template.description,
+        author=template.author,
+        license=template.license,
+        tags=template.tags,
+        requires=template.requires,
+        tools=raw.get("tools", {}),
+        config_schema=template.config_schema,
+        defaults=template.defaults,
+        outputs=raw.get("outputs", []),
+        governance=raw.get("governance", {}),
+        data_policy=raw.get("data_policy", {}),
+        path=str(template.path) if template.path else None,
+        raw=raw,
+    )
+
+
 def _load_recipe(name: str, offline: bool = False) -> Optional[RecipeConfig]:
     """Load a recipe by name or URI or path."""
     # Prevent path traversal vulnerabilities
@@ -988,72 +1010,19 @@ def _load_recipe(name: str, offline: bool = False) -> Optional[RecipeConfig]:
             
             if agents_yaml.exists() or template_yaml.exists():
                 loader = TemplateLoader(offline=offline)
-                template = loader.load(str(name_path))
-                
-                return RecipeConfig(
-                    name=template.name,
-                    version=template.version,
-                    description=template.description,
-                    author=template.author,
-                    license=template.license,
-                    tags=template.tags,
-                    requires=template.requires,
-                    tools=template.raw.get("tools", {}),
-                    config_schema=template.config_schema,
-                    defaults=template.defaults,
-                    outputs=template.raw.get("outputs", []),
-                    governance=template.raw.get("governance", {}),
-                    data_policy=template.raw.get("data_policy", {}),
-                    path=str(template.path) if template.path else None,
-                    raw=template.raw,
-                )
+                return _config_from_template(loader.load(str(name_path)))
         
         discovery = _get_recipe_discovery()
         discovered = discovery.find_template(name)
         
         if discovered:
             loader = TemplateLoader(offline=offline)
-            template = loader.load(str(discovered.path))
-            
-            return RecipeConfig(
-                name=template.name,
-                version=template.version,
-                description=template.description,
-                author=template.author,
-                license=template.license,
-                tags=template.tags,
-                requires=template.requires,
-                tools=template.raw.get("tools", {}),
-                config_schema=template.config_schema,
-                defaults=template.defaults,
-                outputs=template.raw.get("outputs", []),
-                governance=template.raw.get("governance", {}),
-                data_policy=template.raw.get("data_policy", {}),
-                path=str(template.path) if template.path else None,
-                raw=template.raw,
-            )
+            return _config_from_template(loader.load(str(discovered.path)))
         
         # Try loading directly as URI
         loader = TemplateLoader(offline=offline)
         try:
-            template = loader.load(name)
-            return RecipeConfig(
-                name=template.name,
-                version=template.version,
-                description=template.description,
-                author=template.author,
-                license=template.license,
-                tags=template.tags,
-                requires=template.requires,
-                tools=template.raw.get("tools", {}),
-                config_schema=template.config_schema,
-                defaults=template.defaults,
-                outputs=template.raw.get("outputs", []),
-                governance=template.raw.get("governance", {}),
-                data_policy=template.raw.get("data_policy", {}),
-                path=str(template.path) if template.path else None,
-                raw=template.raw,
-            )
+            return _config_from_template(loader.load(name))
         except Exception as e:
             if name_path.is_dir():
                 logger.warning("Recipe '%s' exists but cannot be loaded: %s", name, e)
