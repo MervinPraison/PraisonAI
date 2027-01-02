@@ -148,6 +148,13 @@ fn validate_args(cli: &Cli) -> Option<clap::Error> {
                        the Jobs server runs the model";
         return Some(Cli::command().error(ErrorKind::ArgumentConflict, message));
     }
+    if matches!(
+        &cli.command,
+        Some(Commands::Chat { session: Some(id), .. }) if id.trim().is_empty()
+    ) {
+        let message = "--session must not be empty";
+        return Some(Cli::command().error(ErrorKind::InvalidValue, message));
+    }
     None
 }
 

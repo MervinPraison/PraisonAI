@@ -938,8 +938,32 @@ steps:
             "no manager agent \"ghost\"",
         ),
         (
+            "process: hierarchical\nmanager: ghost\nagents:\n  worker: {}\nsteps:\n  - agent: ghost\n    action: go",
+            "no manager agent \"ghost\"",
+        ),
+        (
             "process: hierarchical\nmanager: lead\nagents: [{name: lead}]",
             "at least one worker agent",
+        ),
+        (
+            "process: hierarchical\nmanager: lead\nagents:\n  lead: {}\n  Worker: {}\n  worker: {}",
+            "two agents are named",
+        ),
+        (
+            "agents: {}",
+            "`agents` is empty",
+        ),
+        (
+            "agents:\n  a: { role: one }\n  a: { role: two }",
+            "defined twice",
+        ),
+        (
+            "agents:\n  a:\n    name: b",
+            "conflicting `name: \"b\"`",
+        ),
+        (
+            "agents:\n  \" \": {}",
+            "`name` is blank",
         ),
     ] {
         let file = File::new(content);
@@ -948,4 +972,232 @@ steps:
         assert!(err(&output).contains(expected), "{expected}: {}", err(&output));
     }
     assert_eq!(model.requests().len(), before);
+
+    // 1-step targeting a worker preserves the worker name; unnamed multi-step
+    // avoids duplicating `(agent) (agent)`; >52-char, punctuation, and non-ASCII
+    // worker names succeed via `handoff::agent_tool_name` without collisions.
+    let worker_step = File::new(
+        "process: hierarchical
+manager: lead
+agents:
+  lead:
+    role: Lead
+  worker:
+    role: Specialist
+steps:
+  - agent: worker
+    action: Audit auth.rs
+",
+    );
+    let output = model.run(&["run", worker_step.path()]).await;
+    assert!(output.status.success(), "{}", err(&output));
+    let reqs = model.requests();
+    let prompt = &reqs.last().unwrap().1;
+    assert!(prompt.contains("You manage a team."), "{prompt}");
+    assert!(prompt.contains("Delegate to worker: Audit auth.rs"), "{prompt}");
+
+    let long_name = "a".repeat(53);
+    let multi_and_tricky = File::new(&format!(
+        "process: hierarchical
+manager: lead
+agents:
+  lead: null
+  {long_name}: {{}}
+  a.b: {{}}
+  a_b: {{}}
+  日本語: {{}}
+  한국어: {{}}
+steps:
+  - agent: lead
+    action: Gather data
+  - agent: a.b
+    action: Analyze data
+"
+    ));
+    let output = model.run(&["run", multi_and_tricky.path()]).await;
+    assert!(output.status.success(), "{}", err(&output));
+    let reqs = model.requests();
+    let prompt = &reqs.last().unwrap().1;
+    assert!(prompt.contains("- step 1 (lead): Gather data"), "{prompt}");
+    assert!(!prompt.contains("(lead) (lead)"), "{prompt}");
+    assert!(prompt.contains("- step 2 (a.b): Analyze data"), "{prompt}");
+    let raw = model.requests.lock().unwrap();
+    let tools = raw.last().unwrap()["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    assert!(tools
+        .iter()
+        .all(|t| t["function"]["name"].as_str().unwrap().len() <= 64));
+}
+
+#[tokio::test]
+async fn hierarchical_workflow_delegates_to_worker_tool_end_to_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_server = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let mut turn = 0usize;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            turn += 1;
+            let current = turn;
+            let seen_conn = Arc::clone(&seen_server);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                seen_conn.lock().unwrap().push(req.clone());
+                let streamed = req["stream"] == json!(true);
+                if current == 1 {
+                    // Manager turn 1 (streamed): delegate to worker.
+                    assert!(streamed);
+                    let chunk1 = json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "delegate_to_worker",
+                                        "arguments": "{\"task\":\"compute 2+2\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    let chunk2 = json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]});
+                    let sse = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                         data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n"
+                    );
+                    let _ = stream.write_all(sse.as_bytes()).await;
+                } else if !streamed {
+                    // Worker execution (non-streamed via HandoffTool).
+                    let resp = json!({
+                        "choices": [{
+                            "message": {"role": "assistant", "content": "WORKER_FOUR"},
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                } else {
+                    // Manager turn 2 (streamed): synthesize worker result.
+                    let chunk1 = json!({"choices": [{"delta": {"content": "FINAL: WORKER_FOUR"}, "finish_reason": Value::Null}]});
+                    let chunk2 = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+                    let sse = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                         data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n"
+                    );
+                    let _ = stream.write_all(sse.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let file = File::new(
+        "process: hierarchical
+manager: lead
+agents:
+  lead:
+    role: Team Lead
+  worker:
+    role: Calculator
+steps:
+  - agent: lead
+    action: Compute 2+2
+",
+    );
+    let mut cmd = cli(&["run", file.path()]);
+    cmd.env("OPENAI_BASE_URL", &url).env("OPENAI_API_KEY", KEY);
+    let output = finish(cmd.spawn().unwrap()).await;
+    assert!(output.status.success(), "{}", err(&output));
+    assert_eq!(out(&output).trim(), "FINAL: WORKER_FOUR");
+
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    // Manager saw delegate_to_worker with HandoffTool's `task` parameter.
+    let tool = &calls[0]["tools"][0]["function"];
+    assert_eq!(tool["name"], "delegate_to_worker");
+    assert!(tool["parameters"]["properties"].get("task").is_some());
+    // Worker received the delegated task.
+    assert_eq!(last_message(&calls[1]), "compute 2+2");
+    // Manager received the worker's output in the tool message.
+    assert!(calls[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "tool" && text(&m["content"]).contains("WORKER_FOUR")));
+}
+
+#[tokio::test]
+async fn chat_session_persists_clears_and_rejects_blank_id() {
+    let model = Model::start().await;
+
+    // Blank --session fails fast with exit code 2 before any model call.
+    for bad in ["", "   "] {
+        let output = model.run(&["chat", "--session", bad]).await;
+        assert_eq!(output.status.code(), Some(2), "{bad:?}: {}", err(&output));
+        assert!(err(&output).contains("--session"), "{}", err(&output));
+    }
+    assert!(model.requests().is_empty());
+
+    let home = std::env::temp_dir().join(format!("praisonai-cli-sess-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+
+    // Run 1: send a message and exit.
+    let mut cmd1 = model.cli(&["chat", "--session", "demo"]);
+    cmd1.env("PRAISONAI_HOME", &home);
+    let out1 = finish_with_input(&mut cmd1, b"Remember violet\nexit\n").await;
+    assert!(out1.status.success(), "{}", err(&out1));
+
+    // Run 2: separate invocation restores history from PRAISONAI_HOME/sessions.
+    let mut cmd2 = model.cli(&["chat", "--session", "demo"]);
+    cmd2.env("PRAISONAI_HOME", &home);
+    let out2 = finish_with_input(&mut cmd2, b"What color?\n/clear\nexit\n").await;
+    assert!(out2.status.success(), "{}", err(&out2));
+    {
+        let reqs = model.requests.lock().unwrap();
+        let messages = reqs[1]["messages"].as_array().unwrap();
+        assert!(
+            messages.iter().any(|m| text(&m["content"]).contains("Remember violet")),
+            "{messages:?}"
+        );
+    }
+
+    // Run 3: after /clear, persisted history is empty.
+    let mut cmd3 = model.cli(&["chat", "--session", "demo"]);
+    cmd3.env("PRAISONAI_HOME", &home);
+    let out3 = finish_with_input(&mut cmd3, b"Fresh start\nexit\n").await;
+    assert!(out3.status.success(), "{}", err(&out3));
+    {
+        let reqs = model.requests.lock().unwrap();
+        let messages = reqs[2]["messages"].as_array().unwrap();
+        assert!(
+            !messages.iter().any(|m| text(&m["content"]).contains("Remember violet")),
+            "{messages:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&home);
 }

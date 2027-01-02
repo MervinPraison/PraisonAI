@@ -281,6 +281,17 @@ fn check_max_parallel(max_parallel: usize) -> Result<()> {
     Ok(())
 }
 
+fn hierarchical_prompt(task: &str) -> String {
+    format!(
+        "You manage a team. Your tools delegate work to its members. Give each member a \
+         complete, self-contained task: they see neither this conversation nor each other's \
+         work. If one fails, try again differently or say what is missing. If the failure \
+         says that tools had already run or that it timed out, do not give out that work \
+         again, because it may be done in part: say what happened. Then combine their work \
+         into one final answer.\n\nThe task:\n{task}"
+    )
+}
+
 /// Agent team for multi-agent workflows
 ///
 /// Coordinates multiple agents to work together on tasks. See [`Process`] for
@@ -413,6 +424,26 @@ impl AgentTeam {
         Ok(sections.join("\n\n"))
     }
 
+    /// Prepare a hierarchical team's manager by binding every worker as a
+    /// delegation tool and formatting the hierarchical coordination prompt.
+    ///
+    /// Callers that need streaming events (such as the CLI) can drive the
+    /// returned manager directly while sharing the exact delegation tools and
+    /// prompt contract of [`AgentTeam::start`].
+    pub async fn prepare_hierarchical(&self, task: &str) -> Result<(Arc<Agent>, String)> {
+        if self.agents.is_empty() {
+            return Err(Error::workflow("No agents in team"));
+        }
+        let manager = self
+            .manager
+            .as_ref()
+            .ok_or_else(|| Error::config("hierarchical process requires a manager"))?;
+        self.manager_ready
+            .get_or_try_init(|| self.give_workers_to(manager))
+            .await?;
+        Ok((Arc::clone(manager), hierarchical_prompt(task)))
+    }
+
     async fn run_hierarchical(
         &self,
         runner: &mut Runner,
@@ -422,14 +453,7 @@ impl AgentTeam {
         self.manager_ready
             .get_or_try_init(|| self.give_workers_to(manager))
             .await?;
-        let prompt = format!(
-            "You manage a team. Your tools delegate work to its members. Give each member a \
-             complete, self-contained task: they see neither this conversation nor each other's \
-             work. If one fails, try again differently or say what is missing. If the failure \
-             says that tools had already run or that it timed out, do not give out that work \
-             again, because it may be done in part: say what happened. Then combine their work \
-             into one final answer.\n\nThe task:\n{task}"
-        );
+        let prompt = hierarchical_prompt(task);
         let (outcome, delegated) = handoff::record_handoffs(runner.ask(manager, &prompt)).await;
         for work in delegated {
             runner.context.add_result(StepResult {

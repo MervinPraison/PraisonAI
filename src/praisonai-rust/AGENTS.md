@@ -123,7 +123,7 @@ Documentation site: the PraisonAIDocs repository, docs/rust/ (Mintlify)
 | `workflows/`, `handoff/`, `task/` | `AgentTeam`, `AgentFlow`, `Handoff`, `Task` | Works |
 | `hooks/`, `policy/`, `guardrails/`, `display.rs` | Hooks, policy rules, guardrails, approval | Works, wired into the agent |
 | `mcp/` | Client (stdio, Streamable HTTP) and stdio server | Works |
-| `session/` | Conversations on disk, shared with the Python SDK | Works |
+| `session/` | Conversations on disk, shared with the Python SDK (`AgentBuilder::session_store` or `Session`) | Works |
 | `context/` | Fit a conversation into a token budget | Works |
 | `embedding/`, `knowledge/`, `rag/` | Embeddings API, in-memory vector store, retrieval and answers | Works |
 | `skills/` | Loads `SKILL.md` files | Works |
@@ -558,9 +558,11 @@ steps:
 ```
 
 - Steps run in order; each gets the output of the one before. With `process: parallel` they run together and do not see each other.
+- `agents` accepts either a list (`- name: ...`) or a Python-style mapping (`researcher: { role: ... }`).
 - `workflow`, `step` and `task` are accepted for `steps`, `name` and `action` of a step. Agents may have a `model`; the default is `--model`.
+- `process: hierarchical` delegates from `manager: <agent>` to the other agents through `AgentTeam`.
 - Without steps, every agent runs once.
-- Errors, reported before any model call: unknown keys, agents and process values, agents defined twice, `tools` (the CLI has none to offer) and `process: hierarchical` (the file cannot name a manager).
+- Errors, reported before any model call: unknown keys, agents and process values, agents defined twice, `tools` (the CLI has none to offer), `manager` outside `hierarchical`, and `process: hierarchical` without a valid `manager` or worker.
 
 ---
 
