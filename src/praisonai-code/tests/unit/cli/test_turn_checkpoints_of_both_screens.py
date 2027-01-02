@@ -98,3 +98,8 @@ def test_config_that_cannot_be_read(screen, built, monkeypatch):
                         lambda: (_ for _ in ()).throw(ValueError("bad yaml")))
     screen()._get_checkpoints()
     assert built[0].options["config"] is None
+
+
+def test_both_screens_share_the_methods():
+    for name in ("_get_checkpoints", "_checkpoint_turn"):
+        assert getattr(InteractiveREPL, name) is getattr(AsyncTUI, name), name

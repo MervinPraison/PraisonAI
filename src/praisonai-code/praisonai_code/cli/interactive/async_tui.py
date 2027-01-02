@@ -130,6 +130,7 @@ if os.environ.get("PRAISON_DEBUG", "").lower() in ("1", "true", "yes"):
 # ============================================================================
 
 from praisonai_code.cli.branding import get_logo, get_version
+from praisonai_code.cli.features.session_checkpoints import TurnCheckpoints, open_turn_checkpoints
 
 
 class ReviewDiffError(RuntimeError):
@@ -416,7 +417,7 @@ class ChatMessage:
 # Async TUI Application
 # ============================================================================
 
-class AsyncTUI:
+class AsyncTUI(TurnCheckpoints):
     """
     Async TUI with non-blocking LLM execution and scrollable output.
     
@@ -464,8 +465,6 @@ class AsyncTUI:
         self._runtime = None  # InteractiveRuntime for ACP/LSP
         self._runtime_started = False
         self._registry = None  # Unified command registry (lazy)
-        self._checkpoints = None  # SessionCheckpointManager (lazy)
-        self._checkpoints_ready = False
         self._prev_permission_mode = None  # Approval mode to restore when leaving PLAN
         # Sync PLAN indicator/toggle with a backend launched via --approval plan.
         self._sync_plan_mode_from_backend()
@@ -498,59 +497,20 @@ class AsyncTUI:
         except Exception:
             pass
     
-    def _get_checkpoints(self):
-        """Lazily build the coherent turn-checkpoint manager for this session.
+    def _open_checkpoints(self):
+        """Checkpoints over this screen's files and in-memory conversation history."""
+        from praisonai_code.cli.interactive.repl import _InMemoryConversationStore
 
-        Binds ``SessionCheckpointManager`` to a view over the TUI's in-memory
-        conversation history so ``/undo`` and ``/revert`` roll back **files and
-        chat history together** on the default path — the same proven engine the
-        legacy REPL uses. Enabled by default for interactive runs
-        (``default=True``); opt out with ``checkpoints.auto: false`` or
-        ``PRAISONAI_CHECKPOINTS=off``. Degrades to ``None`` on any failure so a
-        checkpoint problem never breaks the TUI.
-        """
-        if self._checkpoints_ready:
-            return self._checkpoints
-        self._checkpoints_ready = True
-        try:
-            from praisonai_code.cli.interactive.repl import (
-                _InMemoryConversationStore,
-            )
-            from praisonai_code.cli.features.session_checkpoints import (
-                SessionCheckpointManager,
-            )
-
-            config = None
-            try:
-                from praisonai_code.cli.configuration.resolver import resolve_config
-
-                config = resolve_config().extra
-            except Exception:
-                config = None
-
-            store = _InMemoryConversationStore(
-                self._conversation_history,
-                agent_provider=lambda: self._agent,
-            )
-            mgr = SessionCheckpointManager.from_config(
-                workspace_dir=(
-                    os.environ.get("PRAISONAI_WORKSPACE")
-                    or self.config.workspace
-                    or os.getcwd()
-                ),
-                config=config,
-                verbose=self.config.debug,
-                session_store=store,
-                session_id=self.session_id or "tui",
-                default=True,
-            )
-            if mgr.enabled:
-                mgr.checkpoint_turn("session start")
-                self._checkpoints = mgr
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.debug("Session checkpoints unavailable: %s", exc)
-            self._checkpoints = None
-        return self._checkpoints
+        store = _InMemoryConversationStore(
+            self._conversation_history,
+            agent_provider=lambda: self._agent,
+        )
+        return open_turn_checkpoints(
+            store,
+            workspace=self.config.workspace,
+            verbose=self.config.debug,
+            session_id=self.session_id or "tui",
+        )
 
     def _replace_history(self, messages: List[dict]) -> None:
         """Put another conversation in place of the current one (compacted, imported, resumed).
@@ -561,15 +521,6 @@ class AsyncTUI:
         self._conversation_history[:] = messages
         if self._checkpoints is not None:
             self._checkpoints.forget_conversation()
-
-    def _checkpoint_turn(self, label: str) -> None:
-        """Record a pre-turn checkpoint so the revert timeline exists."""
-        ckpt = self._get_checkpoints()
-        if ckpt is not None:
-            try:
-                ckpt.checkpoint_turn(label)
-            except Exception:  # pragma: no cover - never break a turn
-                pass
 
     @staticmethod
     def _reverted_parts(turn) -> str:
