@@ -674,6 +674,20 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
         _settle_tool_choice(params)
     return params
 
+
+def _chat_params(model, messages, temperature, stream, tools, tool_choice, kwargs) -> Dict[str, Any]:
+    """The Chat Completions request of ``create_completion`` and ``acreate_completion``."""
+    params = {"model": model, "messages": messages, "stream": stream, **kwargs}
+    # Omit temperature when unset so the provider default applies rather
+    # than sending an explicit None.
+    if temperature is not None:
+        params["temperature"] = temperature
+    if tools:
+        params["tools"] = tools
+        if tool_choice is not None:
+            params["tool_choice"] = tool_choice
+    return _normalize_chat_params(params)
+
 # Constants
 LOCAL_SERVER_API_KEY_PLACEHOLDER = "not-needed"
 
@@ -868,6 +882,39 @@ def _tool_call_message(message, tool_calls):
     if isinstance(reasoning, str) and reasoning:
         assistant["reasoning_content"] = reasoning
     return assistant
+
+
+def _serializable_calls(tool_calls) -> List[Any]:
+    """``ToolCall`` objects as dicts for JSON; the objects of the OpenAI package as they are."""
+    return [{"id": tc.id, "type": tc.type, "function": tc.function} if isinstance(tc, ToolCall) else tc
+            for tc in tool_calls]
+
+
+def _tool_result_text(result: Any) -> Tuple[Any, str, bool]:
+    """``(result, text, serialized)`` of one tool result.
+
+    A value JSON cannot hold is sent as ``{"result": str(...)}``, and replaced
+    by that dict unless it carries media.
+    """
+    if result is None:
+        return result, "Function returned an empty output", True
+    try:
+        return result, _serialize_tool_result(result), True
+    except (TypeError, ValueError, RecursionError):
+        if not _has_multimodal_tool_content(result):
+            result = {"result": str(result)}
+            return result, _serialize_tool_result(result), False
+        return result, _serialize_tool_result({"result": str(result)}), False
+
+
+def _append_tool_result(messages, tool_call, name, result, text, serialized, followups, model) -> None:
+    """Add the tool message of one result; its media message goes to ``followups``."""
+    tool_call_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
+    if not _try_append_multimodal_tool_result(
+        messages, _with_media_metadata(result, text) if serialized else result, tool_call_id,
+        function_name=name, deferred_followups=followups, model=model,
+    ):
+        messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": text})
 
 
 # Same bound as ParallelToolCallExecutor's default worker count.
@@ -3258,25 +3305,9 @@ class OpenAIClient:
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
-        params = {
-            "model": model,
-            "messages": messages,
-            "stream": stream,
-            **kwargs
-        }
-        # Omit temperature when unset so the provider default applies rather
-        # than sending an explicit None.
-        if temperature is not None:
-            params["temperature"] = temperature
-        
-        # Add tools if provided
-        if tools:
-            params["tools"] = tools
-            if tool_choice is not None:
-                params["tool_choice"] = tool_choice
-        
         try:
-            return self.sync_client.chat.completions.create(**_normalize_chat_params(params))
+            return self.sync_client.chat.completions.create(**_chat_params(
+                model, messages, temperature, stream, tools, tool_choice, kwargs))
         except Exception as e:
             self.logger.error("Error creating completion: %s", redact_outbound(str(e)))
             raise
@@ -3341,23 +3372,6 @@ class OpenAIClient:
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
-        params = {
-            "model": model,
-            "messages": messages,
-            "stream": stream,
-            **kwargs
-        }
-        # Omit temperature when unset so the provider default applies rather
-        # than sending an explicit None.
-        if temperature is not None:
-            params["temperature"] = temperature
-        
-        # Add tools if provided
-        if tools:
-            params["tools"] = tools
-            if tool_choice is not None:
-                params["tool_choice"] = tool_choice
-        
         try:
             if before_request is not None:
                 await before_request()
@@ -3366,7 +3380,7 @@ class OpenAIClient:
                 create_fn = wrap_create(create_fn, responses_failure)
             elif in_turn is not None:
                 create_fn = in_turn(create_fn)
-            return await create_fn(**_normalize_chat_params(params))
+            return await create_fn(**_chat_params(model, messages, temperature, stream, tools, tool_choice, kwargs))
         except InterruptedError:
             raise
         except Exception as e:
@@ -3730,21 +3744,7 @@ class OpenAIClient:
                         _raise_if_token_cancelled(self, cancel_token, on_stop_reason)
                     break
                 _continuation.finish_tool_turn(messages, final_response.choices[0].message)
-                # Convert ToolCall dataclass objects to dict for JSON serialization
-                serializable_tool_calls = []
-                for tc in tool_calls:
-                    if isinstance(tc, ToolCall):
-                        # Convert dataclass to dict
-                        serializable_tool_calls.append({
-                            "id": tc.id,
-                            "type": tc.type,
-                            "function": tc.function
-                        })
-                    else:
-                        # Already an OpenAI object, keep as is
-                        serializable_tool_calls.append(tc)
-                
-                messages.append(_tool_call_message(final_response.choices[0].message, serializable_tool_calls))
+                messages.append(_tool_call_message(final_response.choices[0].message, _serializable_calls(tool_calls)))
                 
                 # Collect media-bearing follow-ups to flush after all tool
                 # replies for this turn (keeps tool replies consecutive).
@@ -3814,19 +3814,7 @@ class OpenAIClient:
                         tool_result, messages, _tool_call_id, function_name,
                         history_sink=deferred_history_sink,
                     )
-                    _serialized_ok = True
-                    try:
-                        results_str = (
-                            _serialize_tool_result(tool_result)
-                            if tool_result is not None else "Function returned an empty output"
-                        )
-                    except (TypeError, ValueError, RecursionError):
-                        _serialized_ok = False
-                        if not _has_multimodal_tool_content(tool_result):
-                            tool_result = {"result": str(tool_result)}
-                            results_str = _serialize_tool_result(tool_result)
-                        else:
-                            results_str = _serialize_tool_result({"result": str(tool_result)})
+                    tool_result, results_str, _serialized_ok = _tool_result_text(tool_result)
                     
                     # Trigger single structured callback with result, timing, and status
                     _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
@@ -3840,23 +3828,8 @@ class OpenAIClient:
                         success=_tool_success,
                         agent_name=agent_name,
                     )
-                    
-                    _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
-                    _tool_result_for_mm = (
-                        _with_media_metadata(tool_result, results_str)
-                        if _serialized_ok
-                        else tool_result
-                    )
-                    if not _try_append_multimodal_tool_result(
-                        messages, _tool_result_for_mm, _tc_id,
-                        function_name=function_name,
-                        deferred_followups=_deferred_media_followups, model=model,
-                    ):
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": _tc_id,
-                            "content": results_str
-                        })
+                    _append_tool_result(messages, tool_call, function_name, tool_result, results_str,
+                                        _serialized_ok, _deferred_media_followups, model)
 
                 for _, _skipped_name, _, _skipped_id, _ in _over_budget:
                     messages.append(tool_limit_message(_skipped_name, _skipped_id, max_tool_calls_per_turn))
@@ -4046,21 +4019,7 @@ class OpenAIClient:
                 tool_calls = getattr(final_response.choices[0].message, 'tool_calls', None)
                 
                 if tool_calls and execute_tool_fn:
-                    # Convert ToolCall dataclass objects to dict for JSON serialization
-                    serializable_tool_calls = []
-                    for tc in tool_calls:
-                        if isinstance(tc, ToolCall):
-                            # Convert dataclass to dict
-                            serializable_tool_calls.append({
-                                "id": tc.id,
-                                "type": tc.type,
-                                "function": tc.function
-                            })
-                        else:
-                            # Already an OpenAI object, keep as is
-                            serializable_tool_calls.append(tc)
-                    
-                    messages.append(_tool_call_message(final_response.choices[0].message, serializable_tool_calls))
+                    messages.append(_tool_call_message(final_response.choices[0].message, _serializable_calls(tool_calls)))
                     
                     # Collect media-bearing follow-ups to flush after all tool
                     # replies for this turn (keeps tool replies consecutive).
@@ -4119,25 +4078,9 @@ class OpenAIClient:
                             and tool_result.get("error")
                         ):
                             _tool_success = False
-                        # Serialize the result separately from execution so a tool
-                        # that SUCCEEDS but returns a non-JSON-serializable value
-                        # (such as bytes or a custom object) is not
-                        # misreported as an execution error -- parity with the
-                        # sync/async non-streaming loops' (TypeError, ValueError)
-                        # fallback.
-                        _serialized_ok = True
-                        try:
-                            results_str = (
-                                _serialize_tool_result(tool_result)
-                                if tool_result is not None else "Function returned an empty output"
-                            )
-                        except (TypeError, ValueError, RecursionError):
-                            _serialized_ok = False
-                            if not _has_multimodal_tool_content(tool_result):
-                                tool_result = {"result": str(tool_result)}
-                                results_str = _serialize_tool_result(tool_result)
-                            else:
-                                results_str = _serialize_tool_result({"result": str(tool_result)})
+                        # Outside the try above: a tool that SUCCEEDS with a value JSON
+                        # cannot hold is not an execution error.
+                        tool_result, results_str, _serialized_ok = _tool_result_text(tool_result)
                         
                         # Trigger single structured callback with result, timing, and status
                         _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
@@ -4154,22 +4097,8 @@ class OpenAIClient:
                         if verbose:
                             yield f"\n[Function result: {results_str}]"
                         
-                        _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
-                        _tool_result_for_mm = (
-                            _with_media_metadata(tool_result, results_str)
-                            if _serialized_ok
-                            else tool_result
-                        )
-                        if not _try_append_multimodal_tool_result(
-                            messages, _tool_result_for_mm, _tc_id,
-                            function_name=function_name,
-                            deferred_followups=_deferred_media_followups, model=model,
-                        ):
-                            messages.append({
-                                "role": "tool",
-                                "tool_call_id": _tc_id,
-                                "content": results_str
-                            })
+                        _append_tool_result(messages, tool_call, function_name, tool_result, results_str,
+                                            _serialized_ok, _deferred_media_followups, model)
 
                     if _deferred_media_followups:
                         messages.extend(_deferred_media_followups)
