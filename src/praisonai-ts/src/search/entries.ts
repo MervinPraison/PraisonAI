@@ -30,14 +30,18 @@ export class EntrySearch<T extends EmbeddedEntry> {
   }
 
   async search(items: () => Iterable<T>, query: string, limit: number): Promise<Array<KeywordHit<T>>> {
+    if (limit <= 0) return [];
     if (!this.embedder) return this.keywords.search(items(), query, limit);
+
+    const entries = [...items()];
+    if (entries.length === 0) return [];
 
     const { embedder } = this;
     const vector = await embedOnce(embedder, (text) => embedder.embed(text), query);
     const hits: Array<KeywordHit<T>> = [];
     // An entry saved before there was an embedder has no vector. It is still found by its words.
     const plain: T[] = [];
-    for (const item of items()) {
+    for (const item of entries) {
       if (item.embedding?.length !== vector.length) { plain.push(item); continue; }
       const score = cosineSimilarity(vector, item.embedding);
       if (score >= this.lowest) hits.push({ item, score, exact: false });
