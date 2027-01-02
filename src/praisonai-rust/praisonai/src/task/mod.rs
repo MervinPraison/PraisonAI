@@ -22,11 +22,17 @@
 //! # }
 //! ```
 
-use crate::agent::Agent;
+use crate::agent::{Agent, RunOutput, ToolCallRecord};
+use crate::conditions::{
+    ConditionProtocol, DictCondition, ExpressionCondition, RoutingConditionProtocol,
+};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+/// Default iteration cap for [`TaskType::Loop`] tasks when `max_iterations` is unset.
+const DEFAULT_LOOP_MAX_ITERATIONS: usize = 10;
 
 /// Longest wait before a retry that a provider can ask for. Beyond it the task
 /// fails with the provider's error instead of blocking its caller.
@@ -214,25 +220,43 @@ pub struct Task {
     /// Dependencies (task IDs or names)
     #[serde(default)]
     pub depends_on: Vec<String>,
-    /// Next tasks, for your own use: [`Task::execute`] runs this task only
+    /// Next tasks to execute after this task (used by [`Task::resolve_next_tasks`] and [`crate::AgentTeam::execute_tasks`])
     #[serde(default)]
     pub next_tasks: Vec<String>,
-    /// Condition for routing (decision tasks), for your own use
+    /// Condition map for routing (`Decision` / `Loop` tasks), mapping outcomes to target task names or IDs
     #[serde(default)]
     pub condition: HashMap<String, Vec<String>>,
+    /// Expression condition evaluated against context for branching or loop continuation
+    #[serde(default)]
+    pub when: Option<String>,
+    /// Target task name or ID when `when` evaluates to `true`
+    #[serde(default)]
+    pub then_task: Option<String>,
+    /// Target task name or ID when `when` evaluates to `false`
+    #[serde(default)]
+    pub else_task: Option<String>,
+    /// Variable name containing a list of items to iterate over in a `Loop` task
+    #[serde(default)]
+    pub loop_over: Option<String>,
+    /// Scoped context variable name holding the current item in a `Loop` task (defaults to `"item"`)
+    #[serde(default)]
+    pub loop_var: Option<String>,
+    /// Maximum iterations allowed for a `Loop` task (defaults to 10)
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
     /// Task configuration
     #[serde(default)]
     pub config: TaskConfig,
     /// Output file path
     pub output_file: Option<String>,
-    /// Output variable name, for your own use
+    /// Output variable name stored in workflow context by [`crate::AgentTeam::execute_tasks`]
     pub output_variable: Option<String>,
     /// Variables for substitution
     #[serde(default)]
     pub variables: HashMap<String, serde_json::Value>,
     /// Retry count
     pub retry_count: u32,
-    /// Is this the start task? For your own use
+    /// Whether this task is the entry point in [`crate::AgentTeam::execute_tasks`]
     pub is_start: bool,
 }
 
@@ -328,6 +352,67 @@ impl Task {
         result
     }
 
+    /// Resolve the next target task names or IDs based on this task's routing rules.
+    ///
+    /// Resolution order:
+    /// 1. If `when` is set, evaluates it via [`ExpressionCondition::try_evaluate`]: returns
+    ///    `then_task` (or `next_tasks` if unset) when `true`, or `else_task` (or empty) when `false`.
+    /// 2. Else if `condition` is non-empty, extracts the decision from `output.json["decision"]`
+    ///    (falling back to `output.raw.trim()`), matches it case-insensitively via [`DictCondition`]
+    ///    with optional `"default"` fallback, and returns the matched targets (or empty).
+    /// 3. Else returns `next_tasks`.
+    ///
+    /// Any target list containing `"exit"` (case-insensitive) resolves to an empty list so the
+    /// workflow terminates cleanly.
+    pub fn resolve_next_tasks(
+        &self,
+        output: &TaskOutput,
+        context: &HashMap<String, serde_json::Value>,
+    ) -> Result<Vec<String>> {
+        let targets = if let Some(expr) = &self.when {
+            if ExpressionCondition::new(expr).try_evaluate(context)? {
+                match &self.then_task {
+                    Some(target) => vec![target.clone()],
+                    None => self.next_tasks.clone(),
+                }
+            } else {
+                match &self.else_task {
+                    Some(target) => vec![target.clone()],
+                    None => Vec::new(),
+                }
+            }
+        } else if !self.condition.is_empty() {
+            let decision = extract_decision(output);
+            let mut dict = DictCondition::new("decision");
+            for (key, route_targets) in &self.condition {
+                if key.trim().eq_ignore_ascii_case("default") {
+                    dict = dict.default_targets(route_targets.clone());
+                } else {
+                    let lower = key.trim().to_lowercase();
+                    dict.routes
+                        .entry(lower)
+                        .or_insert_with(|| route_targets.clone());
+                    dict.routes.insert(key.clone(), route_targets.clone());
+                }
+            }
+            let lookup_ctx = HashMap::from([(
+                "decision".to_string(),
+                serde_json::Value::String(decision),
+            )]);
+            dict.get_target(&lookup_ctx)
+        } else {
+            self.next_tasks.clone()
+        };
+
+        if targets
+            .iter()
+            .any(|target| target.trim().eq_ignore_ascii_case("exit"))
+        {
+            return Ok(Vec::new());
+        }
+        Ok(targets)
+    }
+
     /// Run the task with this agent
     ///
     /// Same as [`execute_with_context`](Self::execute_with_context) without
@@ -354,20 +439,274 @@ impl Task {
     /// error says which tools the agent had run. Dropping the future leaves the
     /// status at `InProgress`, also while the file is being written.
     ///
-    /// Decision and loop tasks need a workflow around them and return
-    /// [`Error::Unsupported`].
+    /// - [`TaskType::Decision`]: runs once, resolves next targets via
+    ///   [`resolve_next_tasks`](Self::resolve_next_tasks), and records `"decision"`
+    ///   and `"next_tasks"` in `output.metadata`.
+    /// - [`TaskType::Loop`]: iterates over `loop_over` items (binding `loop_var`
+    ///   and `loop_index` in a scoped context) or repeats up to `max_iterations`
+    ///   (default 10) until the `condition` or `when` stop check is satisfied.
+    ///
+    /// Configuration and pre-flight validation errors (`retry_delay`, `max_iterations == Some(0)`,
+    /// invalid `when` syntax, missing `depends_on`, or invalid/oversized `loop_over`) fail before
+    /// changing `status` or calling the model.
     pub async fn execute_with_context(
         &mut self,
         agent: &Agent,
         context: &HashMap<String, String>,
     ) -> Result<TaskOutput> {
-        // A task that cannot start keeps its status: nothing ran.
-        let prompt = self.prompt(context)?;
-        let delay = Duration::try_from_secs_f64(self.config.retry_delay)
-            .map_err(|e| Error::config(format!("task retry_delay: {e}")))?;
+        let (output, _) = self.execute_with_context_tracking(agent, context).await?;
+        Ok(output)
+    }
+
+    /// Execute the task and also return any started tool calls (with results stripped)
+    /// so multi-task orchestrators can preserve effect tracking across tasks.
+    pub(crate) async fn execute_with_context_tracking(
+        &mut self,
+        agent: &Agent,
+        context: &HashMap<String, String>,
+    ) -> Result<(TaskOutput, Vec<ToolCallRecord>)> {
+        // Pre-flight validation: a task that cannot start keeps its status and makes 0 LLM calls.
+        let delay = self.validate_static()?;
+        self.validate_dependencies(context)?;
+        let limit = self.max_iterations.unwrap_or(DEFAULT_LOOP_MAX_ITERATIONS);
+        let loop_items = if self.task_type == TaskType::Loop {
+            match &self.loop_over {
+                Some(var) => {
+                    let items = self.resolve_loop_items(var, context)?;
+                    if items.len() > limit {
+                        return Err(Error::config(format!(
+                            "loop_over variable {var:?} has {} items, exceeding max_iterations ({limit})",
+                            items.len()
+                        )));
+                    }
+                    Some(items)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
 
         self.status = TaskStatus::InProgress;
         self.result = None;
+        self.retry_count = 0;
+
+        match self.task_type {
+            TaskType::Task => {
+                let (output, run) = self.run_once(agent, context, delay).await?;
+                self.finish_output(output, run).await
+            }
+            TaskType::Decision => {
+                let (mut output, run) = self.run_once(agent, context, delay).await?;
+                let decision = extract_decision(&output);
+                let eval_ctx = self.build_eval_context(context, Some(&output));
+                let next_tasks = match self.resolve_next_tasks(&output, &eval_ctx) {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        self.set_failed(&error.to_string());
+                        return Err(error.after_run(run));
+                    }
+                };
+                output
+                    .metadata
+                    .insert("decision".to_string(), serde_json::json!(decision));
+                output
+                    .metadata
+                    .insert("next_tasks".to_string(), serde_json::json!(next_tasks));
+                self.finish_output(output, run).await
+            }
+            TaskType::Loop => {
+                let started = Instant::now();
+                let mut accumulated_tools: Vec<ToolCallRecord> = Vec::new();
+                let mut total_tokens: Option<u32> = None;
+
+                if let Some(items) = loop_items {
+                    let item_var = self.loop_var.as_deref().unwrap_or("item").to_string();
+                    let item_count = items.len();
+                    let mut raw_outputs = Vec::with_capacity(item_count);
+
+                    for (idx, item) in items.into_iter().enumerate() {
+                        let mut scoped = context.clone();
+                        scoped.insert(item_var.clone(), item);
+                        scoped.insert("loop_index".to_string(), idx.to_string());
+
+                        match self.run_once(agent, &scoped, delay).await {
+                            Ok((iter_out, run)) => {
+                                record_started_tools(&mut accumulated_tools, &run);
+                                accumulate_tokens(&mut total_tokens, iter_out.tokens_used);
+                                raw_outputs.push(iter_out.raw);
+                            }
+                            Err(error) => {
+                                let error =
+                                    attach_accumulated_effects(error, accumulated_tools);
+                                self.set_failed(&error.to_string());
+                                return Err(error);
+                            }
+                        }
+                    }
+
+                    let mut output = TaskOutput::new(raw_outputs.join("\n\n"), &self.id)
+                        .with_agent(agent.name())
+                        .with_duration(
+                            started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                        );
+                    output.tokens_used = total_tokens;
+                    output.json = output
+                        .parse_json()
+                        .ok()
+                        .filter(|json| json.is_object() || json.is_array());
+                    output
+                        .metadata
+                        .insert("iterations".to_string(), serde_json::json!(item_count));
+                    output
+                        .metadata
+                        .insert("items".to_string(), serde_json::json!(item_count));
+                    let summary_run = RunOutput {
+                        tool_calls: accumulated_tools,
+                        ..RunOutput::default()
+                    };
+                    self.finish_output(output, summary_run).await
+                } else {
+                    let mut scoped = context.clone();
+                    let mut last_output: Option<TaskOutput> = None;
+                    let mut iterations_run: usize = 0;
+                    let has_explicit_stop = !self.condition.is_empty() || self.when.is_some();
+                    let mut stopped_early = false;
+
+                    for idx in 0..limit {
+                        scoped.insert("loop_index".to_string(), idx.to_string());
+                        let (iter_out, run) = match self.run_once(agent, &scoped, delay).await {
+                            Ok(result) => result,
+                            Err(error) => {
+                                let error =
+                                    attach_accumulated_effects(error, accumulated_tools);
+                                self.set_failed(&error.to_string());
+                                return Err(error);
+                            }
+                        };
+                        iterations_run = idx + 1;
+                        record_started_tools(&mut accumulated_tools, &run);
+                        accumulate_tokens(&mut total_tokens, iter_out.tokens_used);
+                        scoped.insert("previous_output".to_string(), iter_out.raw.clone());
+
+                        let should_stop = if !self.condition.is_empty() {
+                            let decision = extract_decision(&iter_out);
+                            if decision.eq_ignore_ascii_case("exit")
+                                || decision.eq_ignore_ascii_case("done")
+                            {
+                                true
+                            } else {
+                                let eval_ctx =
+                                    self.build_eval_context(&scoped, Some(&iter_out));
+                                let targets = match self.resolve_next_tasks(&iter_out, &eval_ctx) {
+                                    Ok(targets) => targets,
+                                    Err(error) => {
+                                        let error = attach_accumulated_effects(
+                                            error,
+                                            accumulated_tools,
+                                        );
+                                        self.set_failed(&error.to_string());
+                                        return Err(error);
+                                    }
+                                };
+                                !targets.iter().any(|target| self.matches_identifier(target))
+                            }
+                        } else if let Some(expr) = &self.when {
+                            let eval_ctx = self.build_eval_context(&scoped, Some(&iter_out));
+                            match ExpressionCondition::new(expr).try_evaluate(&eval_ctx) {
+                                Ok(keep_going) => !keep_going,
+                                Err(error) => {
+                                    let error =
+                                        attach_accumulated_effects(error, accumulated_tools);
+                                    self.set_failed(&error.to_string());
+                                    return Err(error);
+                                }
+                            }
+                        } else {
+                            false
+                        };
+
+                        last_output = Some(iter_out);
+                        if should_stop {
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+
+                    if has_explicit_stop && !stopped_early {
+                        let error = attach_accumulated_effects(
+                            Error::workflow(format!(
+                                "loop task {:?} exceeded max_iterations ({limit}) without meeting stop condition",
+                                self.display_name()
+                            )),
+                            accumulated_tools,
+                        );
+                        self.set_failed(&error.to_string());
+                        return Err(error);
+                    }
+
+                    let mut output = match last_output {
+                        Some(output) => output,
+                        None => {
+                            let error = Error::workflow(format!(
+                                "loop task {:?} produced no output",
+                                self.display_name()
+                            ));
+                            self.set_failed(&error.to_string());
+                            return Err(error);
+                        }
+                    };
+                    output.duration_ms =
+                        Some(started.elapsed().as_millis().try_into().unwrap_or(u64::MAX));
+                    output.tokens_used = total_tokens;
+                    output
+                        .metadata
+                        .insert("iterations".to_string(), serde_json::json!(iterations_run));
+                    let summary_run = RunOutput {
+                        tool_calls: accumulated_tools,
+                        ..RunOutput::default()
+                    };
+                    self.finish_output(output, summary_run).await
+                }
+            }
+        }
+    }
+
+    /// Validate task-local configuration that does not depend on runtime outputs.
+    pub(crate) fn validate_static(&self) -> Result<Duration> {
+        let delay = Duration::try_from_secs_f64(self.config.retry_delay)
+            .map_err(|e| Error::config(format!("task retry_delay: {e}")))?;
+        if self.max_iterations == Some(0) {
+            return Err(Error::config("task max_iterations must be at least 1"));
+        }
+        if let Some(expr) = &self.when {
+            ExpressionCondition::new(expr).validate()?;
+        }
+        Ok(delay)
+    }
+
+    /// Verify all `depends_on` keys are available in `context`.
+    fn validate_dependencies(&self, context: &HashMap<String, String>) -> Result<()> {
+        for dependency in &self.depends_on {
+            if !context.contains_key(dependency) {
+                return Err(Error::workflow(format!(
+                    "task {:?} depends on {dependency:?}; pass its output to \
+                     `execute_with_context`",
+                    self.display_name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute the agent once (with configured retries) and build its [`TaskOutput`].
+    async fn run_once(
+        &mut self,
+        agent: &Agent,
+        context: &HashMap<String, String>,
+        delay: Duration,
+    ) -> Result<(TaskOutput, RunOutput)> {
+        let prompt = self.prompt(context)?;
         self.retry_count = 0;
         let started = Instant::now();
 
@@ -400,7 +739,18 @@ impl Task {
             .parse_json()
             .ok()
             .filter(|json| json.is_object() || json.is_array());
+        Ok((output, run))
+    }
+
+    /// Persist `self.result`, optionally write `output_file`, and mark the task completed.
+    async fn finish_output(
+        &mut self,
+        output: TaskOutput,
+        run: RunOutput,
+    ) -> Result<(TaskOutput, Vec<ToolCallRecord>)> {
         self.result = Some(output.clone());
+        let mut started_calls = Vec::new();
+        record_started_tools(&mut started_calls, &run);
 
         if let Some(path) = &self.output_file {
             if let Err(error) = tokio::fs::write(path, &output.raw).await {
@@ -412,17 +762,93 @@ impl Task {
             }
         }
         self.status = TaskStatus::Completed;
-        Ok(output)
+        Ok((output, started_calls))
+    }
+
+    /// Build a JSON evaluation context for [`ExpressionCondition`] and [`Self::resolve_next_tasks`].
+    pub(crate) fn build_eval_context(
+        &self,
+        context: &HashMap<String, String>,
+        output: Option<&TaskOutput>,
+    ) -> HashMap<String, serde_json::Value> {
+        let mut eval_ctx = self.variables.clone();
+        for (key, value) in context {
+            let json_val = match value.as_str() {
+                "true" => serde_json::Value::Bool(true),
+                "false" => serde_json::Value::Bool(false),
+                _ => serde_json::Value::String(value.clone()),
+            };
+            eval_ctx.insert(key.clone(), json_val);
+        }
+        if let Some(output) = output {
+            eval_ctx.insert(
+                "output".to_string(),
+                serde_json::Value::String(output.raw.clone()),
+            );
+            eval_ctx.insert(
+                "previous_output".to_string(),
+                serde_json::Value::String(output.raw.clone()),
+            );
+            eval_ctx.insert(
+                "decision".to_string(),
+                serde_json::Value::String(extract_decision(output)),
+            );
+            if let Some(json) = &output.json {
+                eval_ctx.insert("json".to_string(), json.clone());
+                if let Some(map) = json.as_object() {
+                    for (key, value) in map {
+                        eval_ctx.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        eval_ctx
+    }
+
+    /// Whether `target` refers to this task by ID or name.
+    pub(crate) fn matches_identifier(&self, target: &str) -> bool {
+        target == self.id || self.name.as_deref() == Some(target)
+    }
+
+    /// Resolve a `loop_over` variable from `context` (preferred) or `self.variables` into items.
+    fn resolve_loop_items(
+        &self,
+        var: &str,
+        context: &HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let items = if let Some(text) = context.get(var) {
+            parse_loop_items_str(var, text)?
+        } else if let Some(value) = self.variables.get(var) {
+            match value {
+                serde_json::Value::Null => {
+                    return Err(Error::config(format!(
+                        "loop_over variable {var:?} cannot be null"
+                    )));
+                }
+                serde_json::Value::Array(arr) => json_array_to_items(var, arr)?,
+                serde_json::Value::String(text) => parse_loop_items_str(var, text)?,
+                _ => {
+                    return Err(Error::config(format!(
+                        "loop_over variable {var:?} must be a list or string"
+                    )));
+                }
+            }
+        } else {
+            return Err(Error::config(format!(
+                "loop_over variable {var:?} is not set in context or task variables"
+            )));
+        };
+
+        if items.is_empty() {
+            return Err(Error::config(format!(
+                "loop_over variable {var:?} must not be empty"
+            )));
+        }
+        Ok(items)
     }
 
     /// What the agent is asked, or why the task cannot run.
     fn prompt(&self, context: &HashMap<String, String>) -> Result<String> {
-        if self.task_type != TaskType::Task {
-            return Err(Error::unsupported(format!(
-                "a {:?} task needs a workflow; use `AgentFlow` with a `Route` or `Loop` step",
-                self.task_type
-            )));
-        }
         let mut prompt = self.substitute_variables(context);
         for dependency in &self.depends_on {
             let output = context.get(dependency).ok_or_else(|| {
@@ -476,8 +902,115 @@ impl Task {
             "depends_on": self.depends_on,
             "next_tasks": self.next_tasks,
             "condition": self.condition,
+            "when": self.when,
+            "then_task": self.then_task,
+            "else_task": self.else_task,
+            "loop_over": self.loop_over,
+            "loop_var": self.loop_var,
+            "max_iterations": self.max_iterations,
             "is_start": self.is_start,
         })
+    }
+}
+
+/// Extract a routing decision string from `output.json["decision"]` or `output.raw.trim()`.
+fn extract_decision(output: &TaskOutput) -> String {
+    if let Some(val) = output.json.as_ref().and_then(|v| v.get("decision")) {
+        match val {
+            serde_json::Value::String(s) => return s.trim().to_string(),
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                return val.to_string();
+            }
+            _ => {}
+        }
+    }
+    output.raw.trim().to_string()
+}
+
+/// Convert a JSON array into loop item strings.
+fn json_array_to_items(var: &str, arr: &[serde_json::Value]) -> Result<Vec<String>> {
+    let mut items = Vec::with_capacity(arr.len());
+    for entry in arr {
+        match entry {
+            serde_json::Value::Null => {
+                return Err(Error::config(format!(
+                    "loop_over variable {var:?} contains a null element"
+                )));
+            }
+            serde_json::Value::String(s) => items.push(s.clone()),
+            other => items.push(other.to_string()),
+        }
+    }
+    Ok(items)
+}
+
+/// Parse a string value as a JSON array, newline-separated list, or comma-separated list.
+fn parse_loop_items_str(var: &str, text: &str) -> Result<Vec<String>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Error::config(format!(
+            "loop_over variable {var:?} must not be empty"
+        )));
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        match parsed {
+            serde_json::Value::Null => {
+                return Err(Error::config(format!(
+                    "loop_over variable {var:?} cannot be null"
+                )));
+            }
+            serde_json::Value::Array(arr) => return json_array_to_items(var, &arr),
+            _ => {}
+        }
+    }
+    let items: Vec<String> = if trimmed.contains('\n') {
+        trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if trimmed.contains(',') {
+        trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        vec![trimmed.to_string()]
+    };
+    Ok(items)
+}
+
+/// Record started tool calls from `run`, stripping tool return payloads so long loops stay bounded.
+fn record_started_tools(dest: &mut Vec<ToolCallRecord>, run: &RunOutput) {
+    for call in &run.tool_calls {
+        if call.started {
+            let mut stripped = call.clone();
+            stripped.result.value = serde_json::Value::Null;
+            dest.push(stripped);
+        }
+    }
+}
+
+/// Attach accumulated effects from earlier iterations to an error if it does not already carry effects.
+fn attach_accumulated_effects(error: Error, tool_calls: Vec<ToolCallRecord>) -> Error {
+    if tool_calls.is_empty() || error.has_effects() {
+        return error;
+    }
+    Error::RunInterrupted {
+        source: Box::new(error),
+        run: Box::new(RunOutput {
+            tool_calls,
+            ..RunOutput::default()
+        }),
+    }
+}
+
+fn accumulate_tokens(total: &mut Option<u32>, delta: Option<u32>) {
+    if let Some(tokens) = delta {
+        *total = Some(total.unwrap_or(0).saturating_add(tokens));
     }
 }
 
@@ -489,6 +1022,12 @@ pub struct TaskBuilder {
     depends_on: Vec<String>,
     next_tasks: Vec<String>,
     condition: HashMap<String, Vec<String>>,
+    when: Option<String>,
+    then_task: Option<String>,
+    else_task: Option<String>,
+    loop_over: Option<String>,
+    loop_var: Option<String>,
+    max_iterations: Option<usize>,
     config: TaskConfig,
     output_file: Option<String>,
     output_variable: Option<String>,
@@ -507,6 +1046,12 @@ impl TaskBuilder {
             depends_on: Vec::new(),
             next_tasks: Vec::new(),
             condition: HashMap::new(),
+            when: None,
+            then_task: None,
+            else_task: None,
+            loop_over: None,
+            loop_var: None,
+            max_iterations: None,
             config: TaskConfig::default(),
             output_file: None,
             output_variable: None,
@@ -534,9 +1079,57 @@ impl TaskBuilder {
         self
     }
 
-    /// Add next task. This crate does not run it, see [`Task::next_tasks`].
+    /// Add next task to route to after this task completes.
     pub fn next_task(mut self, task: impl Into<String>) -> Self {
         self.next_tasks.push(task.into());
+        self
+    }
+
+    /// Add a condition branch mapping a decision key to target task names or IDs.
+    pub fn condition(mut self, key: impl Into<String>, targets: Vec<String>) -> Self {
+        self.condition.insert(key.into(), targets);
+        self
+    }
+
+    /// Add multiple condition branches mapping decision keys to target task names or IDs.
+    pub fn conditions(mut self, conditions: HashMap<String, Vec<String>>) -> Self {
+        self.condition.extend(conditions);
+        self
+    }
+
+    /// Set an expression condition evaluated against workflow context.
+    pub fn when(mut self, expr: impl Into<String>) -> Self {
+        self.when = Some(expr.into());
+        self
+    }
+
+    /// Set the target task when `when` evaluates to `true`.
+    pub fn then_task(mut self, task: impl Into<String>) -> Self {
+        self.then_task = Some(task.into());
+        self
+    }
+
+    /// Set the target task when `when` evaluates to `false`.
+    pub fn else_task(mut self, task: impl Into<String>) -> Self {
+        self.else_task = Some(task.into());
+        self
+    }
+
+    /// Set the context or task variable to iterate over in a `Loop` task.
+    pub fn loop_over(mut self, var: impl Into<String>) -> Self {
+        self.loop_over = Some(var.into());
+        self
+    }
+
+    /// Set the scoped variable name for the current item in a `Loop` task (defaults to `"item"`).
+    pub fn loop_var(mut self, var: impl Into<String>) -> Self {
+        self.loop_var = Some(var.into());
+        self
+    }
+
+    /// Set the maximum iterations for a `Loop` task (defaults to 10).
+    pub fn max_iterations(mut self, max: usize) -> Self {
+        self.max_iterations = Some(max);
         self
     }
 
@@ -564,7 +1157,7 @@ impl TaskBuilder {
         self
     }
 
-    /// Set output variable, for your own use
+    /// Set output variable name stored in workflow context.
     pub fn output_variable(mut self, name: impl Into<String>) -> Self {
         self.output_variable = Some(name.into());
         self
@@ -589,7 +1182,7 @@ impl TaskBuilder {
         self
     }
 
-    /// Set as start task, for your own use
+    /// Mark this task as the entry point in [`crate::AgentTeam::execute_tasks`].
     pub fn is_start(mut self, is_start: bool) -> Self {
         self.is_start = is_start;
         self
@@ -608,6 +1201,12 @@ impl TaskBuilder {
             depends_on: self.depends_on,
             next_tasks: self.next_tasks,
             condition: self.condition,
+            when: self.when,
+            then_task: self.then_task,
+            else_task: self.else_task,
+            loop_over: self.loop_over,
+            loop_var: self.loop_var,
+            max_iterations: self.max_iterations,
             config: self.config,
             output_file: self.output_file,
             output_variable: self.output_variable,
@@ -792,8 +1391,20 @@ mod tests {
             bad_delay.config.retry_delay = -1.0;
             for mut task in [
                 Task::new("x").depends_on("earlier").build(),
-                Task::new("x").decision().build(),
-                Task::new("x").loop_task().build(),
+                Task::new("x").loop_task().max_iterations(0).build(),
+                Task::new("x").decision().when("a and b").build(),
+                Task::new("x").loop_task().loop_over("missing_list").build(),
+                Task::new("x")
+                    .loop_task()
+                    .loop_over("items")
+                    .variable("items", serde_json::json!(["a", "b", "c"]))
+                    .max_iterations(2)
+                    .build(),
+                Task::new("x")
+                    .loop_task()
+                    .loop_over("items")
+                    .variable("items", serde_json::Value::Null)
+                    .build(),
                 bad_delay,
             ] {
                 assert!(task.execute(&agent).await.is_err());
@@ -990,6 +1601,258 @@ mod tests {
             drop(release);
             drop(runtime);
             let _ = std::fs::remove_file(path);
+        }
+
+        #[tokio::test]
+        async fn decision_routes_via_json_plain_text_exit_and_when() {
+            let (agent, provider) = agent();
+            provider.add_response(r#"{"decision": "Approve", "reason": "looks good"}"#);
+            let mut json_decision = Task::new("Review proposal")
+                .name("review")
+                .decision()
+                .condition("approve", vec!["publish".into()])
+                .condition("reject", vec!["revise".into()])
+                .build();
+
+            let out = json_decision.execute(&agent).await.unwrap();
+            assert!(json_decision.is_completed());
+            assert_eq!(out.metadata.get("decision"), Some(&serde_json::json!("Approve")));
+            assert_eq!(
+                out.metadata.get("next_tasks"),
+                Some(&serde_json::json!(["publish"]))
+            );
+
+            // Plain text decision with default fallback and "exit" termination
+            provider.add_response("  REJECT  ");
+            let mut text_decision = Task::new("Classify")
+                .decision()
+                .conditions(HashMap::from([
+                    ("approve".into(), vec!["publish".into()]),
+                    ("reject".into(), vec!["revise".into()]),
+                ]))
+                .build();
+            let out = text_decision.execute(&agent).await.unwrap();
+            assert_eq!(out.metadata.get("decision"), Some(&serde_json::json!("REJECT")));
+            assert_eq!(
+                out.metadata.get("next_tasks"),
+                Some(&serde_json::json!(["revise"]))
+            );
+
+            // "exit" terminates cleanly (resolves to empty next_tasks)
+            provider.add_response("stop");
+            let mut exit_decision = Task::new("Decide")
+                .decision()
+                .condition("stop", vec!["EXIT".into()])
+                .build();
+            let out = exit_decision.execute(&agent).await.unwrap();
+            assert_eq!(out.metadata.get("next_tasks"), Some(&serde_json::json!([])));
+
+            // `when` / `then_task` / `else_task`
+            provider.add_response(r#"{"score": 92}"#);
+            let mut when_true = Task::new("Score")
+                .decision()
+                .when("score >= 80")
+                .then_task("pass_task")
+                .else_task("fail_task")
+                .build();
+            let out = when_true.execute(&agent).await.unwrap();
+            assert_eq!(
+                out.metadata.get("next_tasks"),
+                Some(&serde_json::json!(["pass_task"]))
+            );
+
+            provider.add_response(r#"{"score": 40}"#);
+            let mut when_false = Task::new("Score")
+                .decision()
+                .when("score >= 80")
+                .then_task("pass_task")
+                .else_task("fail_task")
+                .build();
+            let out = when_false.execute(&agent).await.unwrap();
+            assert_eq!(
+                out.metadata.get("next_tasks"),
+                Some(&serde_json::json!(["fail_task"]))
+            );
+        }
+
+        #[test]
+        fn resolve_next_tasks_handles_default_bool_and_number_decisions() {
+            let task = Task::new("Route")
+                .decision()
+                .condition("true", vec!["yes_task".into()])
+                .condition("default", vec!["fallback".into()])
+                .build();
+            let empty_ctx = HashMap::new();
+
+            let bool_out =
+                TaskOutput::new(r#"{"decision": true}"#, &task.id).with_json(serde_json::json!({
+                    "decision": true
+                }));
+            assert_eq!(
+                task.resolve_next_tasks(&bool_out, &empty_ctx).unwrap(),
+                vec!["yes_task"]
+            );
+
+            let unknown_out = TaskOutput::new("something_else", &task.id);
+            assert_eq!(
+                task.resolve_next_tasks(&unknown_out, &empty_ctx).unwrap(),
+                vec!["fallback"]
+            );
+        }
+
+        #[tokio::test]
+        async fn loop_over_items_scopes_variables_and_enforces_max_iterations() {
+            let (agent, provider) = agent();
+            provider.add_response("out-alpha");
+            provider.add_response("out-beta");
+
+            let mut task = Task::new("Process {{entry}} at {{loop_index}}")
+                .name("batch")
+                .loop_task()
+                .loop_over("items")
+                .loop_var("entry")
+                .max_iterations(5)
+                .build();
+
+            let context = HashMap::from([("items".to_string(), r#"["alpha", "beta"]"#.to_string())]);
+            let output = task.execute_with_context(&agent, &context).await.unwrap();
+
+            assert!(task.is_completed());
+            assert_eq!(output.raw, "out-alpha\n\nout-beta");
+            assert_eq!(output.metadata.get("iterations"), Some(&serde_json::json!(2)));
+            assert_eq!(output.metadata.get("items"), Some(&serde_json::json!(2)));
+
+            // Verify scoped variables were substituted per iteration and did not leak into caller context.
+            assert!(!context.contains_key("entry"));
+            assert!(!context.contains_key("loop_index"));
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].last().unwrap().content.contains("Process alpha at 0"));
+            assert!(requests[1].last().unwrap().content.contains("Process beta at 1"));
+
+            // Comma-separated string in context with items.len() > max_iterations fails fast before LLM call.
+            let mut too_many = Task::new("Process {{item}}")
+                .loop_task()
+                .loop_over("csv")
+                .max_iterations(2)
+                .build();
+            let csv_ctx = HashMap::from([("csv".to_string(), "a, b, c".to_string())]);
+            let err = too_many
+                .execute_with_context(&agent, &csv_ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{err:?}");
+            assert_eq!(too_many.status, TaskStatus::NotStarted);
+            assert_eq!(provider.requests().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn loop_repeats_until_done_or_when_false_and_errors_on_overflow() {
+            let (agent, provider) = agent();
+            provider.add_response("retry");
+            provider.add_response("done");
+
+            let mut cond_loop = Task::new("Refine {{previous_output}} (step {{loop_index}})")
+                .name("refine")
+                .loop_task()
+                .condition("retry", vec!["refine".into()])
+                .condition("done", vec!["exit".into()])
+                .max_iterations(5)
+                .build();
+
+            let out = cond_loop.execute(&agent).await.unwrap();
+            assert!(cond_loop.is_completed());
+            assert_eq!(out.raw, "done");
+            assert_eq!(out.metadata.get("iterations"), Some(&serde_json::json!(2)));
+            assert!(provider.requests()[1]
+                .last()
+                .unwrap()
+                .content
+                .contains("Refine retry (step 1)"));
+
+            // `when` loop stops once expression becomes false
+            provider.add_response(r#"{"score": 50}"#);
+            provider.add_response(r#"{"score": 85}"#);
+            let mut when_loop = Task::new("Improve")
+                .loop_task()
+                .when("score < 80")
+                .max_iterations(5)
+                .build();
+            let out = when_loop.execute(&agent).await.unwrap();
+            assert!(when_loop.is_completed());
+            assert_eq!(out.raw, r#"{"score": 85}"#);
+            assert_eq!(out.metadata.get("iterations"), Some(&serde_json::json!(2)));
+
+            // Exceeding max_iterations with unsatisfied stop condition returns Error::Workflow
+            provider.add_response("retry");
+            provider.add_response("retry");
+            let mut overflow_loop = Task::new("Never finishes")
+                .name("stuck")
+                .loop_task()
+                .condition("retry", vec!["stuck".into()])
+                .max_iterations(2)
+                .build();
+            let err = overflow_loop.execute(&agent).await.unwrap_err();
+            assert!(matches!(err, Error::Workflow(_)), "{err:?}");
+            assert!(overflow_loop.is_failed());
+        }
+
+        #[tokio::test]
+        async fn loop_mid_failure_preserves_effects_from_earlier_iterations() {
+            #[derive(Default)]
+            struct PayOnceThenFail(std::sync::atomic::AtomicUsize);
+
+            #[async_trait::async_trait]
+            impl crate::llm::LlmProvider for PayOnceThenFail {
+                async fn chat(
+                    &self,
+                    _: &[crate::llm::Message],
+                    _: Option<&[crate::tools::ToolDefinition]>,
+                ) -> Result<crate::llm::LlmResponse> {
+                    match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                        0 => Ok(crate::llm::LlmResponse {
+                            tool_calls: vec![crate::llm::ToolCall::new("1", "pay", "{}")],
+                            ..Default::default()
+                        }),
+                        1 => Ok(crate::llm::LlmResponse {
+                            content: "paid-1".to_string(),
+                            ..Default::default()
+                        }),
+                        _ => Err(LlmFailure::new(LlmErrorKind::Server, "boom").into()),
+                    }
+                }
+                async fn chat_stream(
+                    &self,
+                    _: &[crate::llm::Message],
+                    _: Option<&[crate::tools::ToolDefinition]>,
+                ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>>
+                {
+                    Err(Error::unsupported("not used"))
+                }
+                fn model(&self) -> &str {
+                    "m"
+                }
+            }
+
+            let (pay_tool, paid) = pay();
+            let provider = Arc::new(PayOnceThenFail::default());
+            let agent = Agent::new()
+                .llm_provider(provider)
+                .tool(pay_tool)
+                .build()
+                .unwrap();
+
+            let mut task = Task::new("Pay {{item}}")
+                .loop_task()
+                .loop_over("items")
+                .variable("items", serde_json::json!(["inv-1", "inv-2"]))
+                .build();
+
+            let err = task.execute(&agent).await.unwrap_err();
+            assert_eq!(paid.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(err.has_effects() && !err.is_retryable(), "{err}");
+            assert_eq!(err.partial_run().unwrap().tool_calls.len(), 1);
+            assert!(task.is_failed());
         }
     }
 }
