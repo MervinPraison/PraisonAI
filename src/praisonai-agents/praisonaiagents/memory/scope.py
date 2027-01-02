@@ -32,11 +32,16 @@ def new_agent_user_id() -> str:
     return _GeneratedUserId(f"agent-{uuid.uuid4().hex[:12]}")
 
 
+def names_no_user(owner: Any) -> bool:
+    """Whether ``owner`` is none, or an id made for an agent."""
+    return not owner or bool(_AUTO_ID.fullmatch(str(owner)))
+
+
 class _NoNamedUser:
     """Equal to the owner of a record that no user was named for: none, or an id made for an agent."""
 
     def __eq__(self, owner: Any) -> bool:
-        return not owner or bool(_AUTO_ID.fullmatch(str(owner)))
+        return names_no_user(owner)
 
 
 def get_store_scope(store: Any) -> Dict[str, Any]:
@@ -48,7 +53,7 @@ def get_store_scope(store: Any) -> Dict[str, Any]:
     records of a named user are not.
     """
     user_id = getattr(store, "_default_user_id", None)
-    if not user_id or not isinstance(user_id, (str, int)):
+    if not user_id:
         return {}
     if isinstance(user_id, _GeneratedUserId):
         return {"metadata_filter": {"user_id": _NoNamedUser()}}

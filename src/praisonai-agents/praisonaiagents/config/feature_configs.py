@@ -109,7 +109,8 @@ class LearnScope(str, Enum):
     """Scope for learning data visibility.
     
     PRIVATE: Learning data is private to this user/agent (default, safest)
-    SHARED: Learning data is shared with all agents
+    SHARED: Learning data is shared with all agents, and by all users of a store_path or database.
+            The default folder still has a place for each user
     """
     PRIVATE = "private"   # Private to this user/agent
     SHARED = "shared"     # Shared with all agents
@@ -192,7 +193,7 @@ class LearnConfig:
     # Storage backend configuration
     backend: Union[str, LearnBackend] = LearnBackend.FILE  # Storage backend
     db_url: Optional[str] = None  # Database connection URL (for non-file backends)
-    store_path: Optional[str] = None  # Custom storage path (for file backend)
+    store_path: Optional[str] = None  # Custom folder, for the file backend and a SQLite file without db_url
     
     # Retention / lifecycle governance (0 = unbounded; backward-compatible default)
     max_entries: int = 0      # Per-store cap; least-used/oldest archived beyond it
