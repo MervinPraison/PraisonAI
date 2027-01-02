@@ -195,6 +195,51 @@ class TestLoopAGetResponseStream:
         )
         assert tool_idx < user_mm_idx
 
+    def test_first_and_follow_up_batches_append_the_same_messages(self) -> None:
+        llm = LLM(model="openai/gpt-4o", verbose=False)
+        requests: List[List[Dict[str, Any]]] = []
+
+        def tool_round(call_id: str, text: str) -> List[SimpleNamespace]:
+            chunks = _make_stream_tool_call_chunks(call_id, "observe_screen_visual", "{}")
+            chunks[0].choices[0].delta.content = text
+            chunks[0].choices[0].delta.reasoning_content = f"why {call_id}"
+            return chunks
+
+        replies = [tool_round("call_1", "Looking."), tool_round("call_2", "Again."),
+                   _make_stream_text_chunks("Done.")]
+
+        def fake_completion(**kwargs: Any) -> Any:
+            requests.append([dict(m) for m in kwargs["messages"]])
+            return iter(replies.pop(0))
+
+        def execute_tool(name: str, args: Dict[str, Any], *extra: Any, **kw: Any) -> Any:
+            return _make_screenshot_result()
+
+        with patch("praisonaiagents.llm.llm._needs_reasoning", lambda model: True), \
+                patch.object(llm, "_completion_with_retry", side_effect=fake_completion):
+            chunks = list(llm.get_response_stream(
+                prompt="Look", tools=_OBSERVE_TOOL_SCHEMA, execute_tool_fn=execute_tool, verbose=False))
+
+        text = '{"width": 1440, "height": 900, "frontmost_app": "Safari"}'
+
+        def appended(call_id: str, said: str) -> List[Dict[str, Any]]:
+            return [
+                {"role": "assistant", "content": said, "_reasoning_content": f"why {call_id}", "tool_calls": [
+                    {"id": call_id, "type": "function",
+                     "function": {"name": "observe_screen_visual", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": text},
+                {"role": "user", "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image_url", "image_url": {"url": EXPECTED_DATA_URI}}]},
+            ]
+
+        assert chunks == ["Looking.", "Again.", "Done."]
+        assert requests[-1] == [
+            {"role": "user", "content": "Look"},
+            *appended("call_1", "Looking."),
+            *appended("call_2", "Again."),
+        ]
+
     def test_get_response_stream_fallback_preserves_multimodal_tool_result_image(self) -> None:
         llm = LLM(model="anthropic/claude-sonnet-4-20250514", verbose=False)
         captured_messages: List[List[Dict[str, Any]]] = []

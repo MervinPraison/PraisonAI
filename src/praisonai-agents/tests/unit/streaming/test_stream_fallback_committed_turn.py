@@ -258,3 +258,29 @@ def test_custom_llm_does_not_replay_after_dispatch_without_text(monkeypatch):
     assert recorded == ["Paris"]
     assert requests.call_count == 2
     fallback.assert_not_called()
+
+
+def test_custom_llm_does_not_replay_after_a_round_of_broken_arguments(monkeypatch):
+    """A round whose only call cannot be parsed runs no tool, and still commits the turn."""
+    llm = Agent(name="A", instructions="x", llm="openai/gpt-4o-mini").llm_instance
+    call = _tool_call_delta("call_1", "record_city", '{"city": ')
+    answer = types.SimpleNamespace(content="replayed", tool_calls=None)
+    reply = types.SimpleNamespace(choices=[types.SimpleNamespace(message=answer, finish_reason="stop")])
+    requests = Mock(side_effect=[iter([_chunk(tool_calls=[call])]), reply])
+    failures = [RuntimeError("trim failed")]
+
+    def trim_once(messages):
+        if failures:
+            raise failures.pop()
+        return messages
+
+    monkeypatch.setattr(llm, "_completion_with_retry", requests)
+    monkeypatch.setattr(llm, "_manage_context_in_loop", trim_once)
+    ran = Mock()
+    tools = [{"type": "function", "function": {"name": "record_city", "parameters": {"type": "object"}}}]
+
+    with pytest.raises(RuntimeError, match="trim failed"):
+        list(llm.get_response_stream("remember Paris", tools=tools, execute_tool_fn=ran))
+
+    assert requests.call_count == 1
+    ran.assert_not_called()

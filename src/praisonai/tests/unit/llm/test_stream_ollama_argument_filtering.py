@@ -33,11 +33,16 @@ def _source(name):
     return inspect.getsource(getattr(LLM, name))
 
 
+def _stream_source():
+    """The stream path: the tool batch it runs for each round, then its fallback loop."""
+    return _source("_run_stream_tool_batch") + _source("get_response_stream")
+
+
 def test_stream_path_now_filters_arguments():
     """Every stream dispatch point guards before calling the tool."""
-    src = _source("get_response_stream")
+    src = _stream_source()
     dispatch_points = src.count("_extract_tool_call_info(")
-    assert dispatch_points >= 2, "expected the streaming and fallback dispatch points"
+    assert dispatch_points >= 2, "expected the tool batch and fallback dispatch points"
     assert src.count("_validate_and_filter_ollama_arguments") == dispatch_points, (
         "expected the filter at every stream dispatch point"
     )
@@ -51,7 +56,7 @@ def test_every_response_path_filters(method):
 
 def test_filter_runs_before_dispatch_in_the_stream_path():
     """Pre-dispatch placement is what makes this streaming-safe."""
-    src = _source("get_response_stream")
+    src = _stream_source()
     first_filter = src.index("_validate_and_filter_ollama_arguments")
     first_exec = src.index("executor.execute_batch(")
     assert first_filter < first_exec

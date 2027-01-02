@@ -6217,6 +6217,133 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 yield waiting
         return response_text, tool_calls
 
+    def _run_stream_tool_batch(
+        self, messages: List[Dict], content: str, tool_calls: List[Any], *,
+        reasoning: Dict[str, str], is_ollama: bool, tools, execute_tool_fn, executor, parallel_tool_calls: bool,
+        cancel_token, chained_results: Dict[str, Any], skipped_ids: set, tool_turns, agent_name: Optional[str],
+        before_dispatch: Optional[Callable[[], None]] = None,
+    ) -> List["ToolResult"]:
+        """Run one round of streamed tool calls and append its messages in provider order.
+
+        ``messages``, ``chained_results``, ``skipped_ids`` and ``tool_turns`` are changed in place.
+        ``before_dispatch()`` is called after the arguments were parsed and before any tool runs.
+        """
+        round_start = len(messages)
+        if is_ollama:
+            messages.append({"role": "assistant", "content": content})
+        else:
+            messages.append({
+                "role": "assistant",
+                "content": content,
+                "tool_calls": self._serialize_tool_calls(tool_calls),
+                **reasoning,
+            })
+
+        tool_calls_batch = []
+        parse_error_messages = []
+        for tool_call in tool_calls:
+            function_name, arguments, tool_call_id = self._extract_tool_call_info(tool_call, is_ollama)
+            if self._tool_arguments_parse_failed(arguments):
+                skipped_ids.add(tool_call_id)
+                # Do NOT dispatch with {}: surface a retryable error.
+                parse_error_messages.append(self._tool_parse_error_message(function_name, tool_call_id))
+                continue
+            # Resolve any same-turn result reference first.
+            if is_ollama:
+                arguments = self._resolve_ollama_chained_args(arguments, chained_results, function_name, tools)
+            # Validate and filter before dispatch. Nothing has
+            # been yielded yet, so streaming consumers remain
+            # framed even when a weak model emits extra keys.
+            if is_ollama and tools:
+                arguments = self._validate_and_filter_ollama_arguments(function_name, arguments, tools)
+            tool_calls_batch.append(ToolCall(
+                function_name=function_name,
+                arguments=arguments,
+                tool_call_id=tool_call_id,
+                is_ollama=is_ollama,
+                iteration_index=0,
+            ))
+
+        if before_dispatch is not None and (tool_calls_batch or parse_error_messages):
+            before_dispatch()
+
+        batch_started = time.perf_counter()
+        if is_ollama and not parallel_tool_calls:
+            # Ollama models commonly emit a later call whose
+            # argument is the name of an earlier call. Execute
+            # these calls one at a time so each result can be
+            # resolved before the next dispatch.
+            tool_results = []
+            for _tool_call in tool_calls_batch:
+                _tool_call.arguments = self._resolve_ollama_chained_args(
+                    _tool_call.arguments, chained_results, _tool_call.function_name, tools)
+                # The batch-preparation filter above has
+                # already removed unknown keys. Re-validate
+                # after substitution so dependent values follow
+                # the same signature contract as other paths.
+                _tool_call.arguments = self._filter_ollama_dispatch_arguments(
+                    _tool_call.function_name, _tool_call.arguments, tools)
+                _result = executor.execute_batch(
+                    [_tool_call], execute_tool_fn,
+                    timeout_ms=self.tool_timeout_ms,
+                    cancel_token=cancel_token,
+                )
+                tool_results.extend(_result)
+                if _result and _result[0].error is None:
+                    self._record_ollama_tool_result(
+                        chained_results, _tool_call.function_name, _result[0].result)
+        else:
+            tool_results = executor.execute_batch(
+                tool_calls_batch, execute_tool_fn,
+                timeout_ms=self.tool_timeout_ms,
+                cancel_token=cancel_token,
+            )
+            if is_ollama:
+                for _tool_call, _result in zip(tool_calls_batch, tool_results):
+                    if _result.error is None:
+                        self._record_ollama_tool_result(
+                            chained_results, _tool_call.function_name, _result.result)
+        batch_elapsed = time.perf_counter() - batch_started
+
+        deferred_media: List[Dict[str, Any]] = []
+        for tool_result in tool_results:
+            # Register any deferred handle so its eventual
+            # background result is re-injected, not lost.
+            self._track_tool_result(skipped_ids, tool_result)
+            # Fire the 'tool_call' display callback exactly as
+            # the non-streaming loop does, so streaming UIs
+            # see tool activity (Issue #4716).
+            notify_tool_call(
+                tool_result.function_name, tool_result.arguments, tool_result.result, agent_name=agent_name,
+                success=tool_result.error is None,
+                # Only the batch is timed; per-tool timing
+                # is not available from the executor.
+                elapsed_time=batch_elapsed if len(tool_results) == 1 else None,
+            )
+            if tool_result.error is None and self._try_append_multimodal_tool_result(
+                messages,
+                tool_result.result,
+                tool_result.tool_call_id,
+                function_name=tool_result.function_name,
+                deferred_followups=deferred_media,
+            ):
+                continue  # an image or file result went in as model-visible parts
+            messages.append(self._create_tool_message(
+                tool_result.function_name,
+                tool_result.result,
+                tool_result.tool_call_id,
+                tool_result.is_ollama,
+            ))
+
+        # Report any unparseable tool-call arguments so the
+        # model can re-emit them (never dispatched with {}).
+        messages.extend(parse_error_messages)
+        # Flush deferred media follow-ups after all tool replies
+        # for this turn have been appended (provider contract).
+        messages.extend(deferred_media)
+        _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
+        return tool_results
+
     @_obey_passed_token
     def get_response_stream(
         self,
@@ -6531,167 +6658,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             return
                         reasoning = _reasoning_key(self.model, None, tool_calls)
                         tool_calls, _ = split_at_tool_limit(tool_calls, max_tool_calls_per_turn, 0)
-                        
-                        # Add assistant message with tool calls to conversation
-                        round_start = len(messages)
-                        if self._is_ollama_provider():
-                            messages.append({
-                                "role": "assistant",
-                                "content": response_text
-                            })
-                        else:
-                            serializable_tool_calls = self._serialize_tool_calls(tool_calls)
-                            messages.append({
-                                "role": "assistant",
-                                "content": response_text,
-                                "tool_calls": serializable_tool_calls,
-                                **reasoning,
-                            })
-                        
-                        # Execute tool calls using ToolCallExecutor (Gap 2: parallel or sequential)
+
                         is_ollama = self._is_ollama_provider()
                         last_tool_call_fingerprint = self._tool_call_fingerprint(tool_calls, is_ollama)
                         last_prose = response_text
                         last_round_invalid_tool = self._has_invalid_stream_tool_call(
                             tool_calls, formatted_tools, is_ollama
                         )
-                        tool_calls_batch = []
-                        parse_error_messages = []
-                        
-                        # Prepare batch of ToolCall objects
-                        for tool_call in tool_calls:
-                            function_name, arguments, tool_call_id = self._extract_tool_call_info(tool_call, is_ollama)
-                            if self._tool_arguments_parse_failed(arguments):
-                                skipped_ids.add(tool_call_id)
-                                # Do NOT dispatch with {}: surface a retryable error.
-                                parse_error_messages.append(
-                                    self._tool_parse_error_message(function_name, tool_call_id)
-                                )
-                                continue
-                            # Resolve any same-turn result reference first.
-                            if is_ollama:
-                                arguments = self._resolve_ollama_chained_args(
-                                    arguments, ollama_tool_result_mapping, function_name, tools
-                                )
-                            # Validate and filter before dispatch. Nothing has
-                            # been yielded yet, so streaming consumers remain
-                            # framed even when a weak model emits extra keys.
-                            if is_ollama and tools:
-                                arguments = self._validate_and_filter_ollama_arguments(
-                                    function_name, arguments, tools)
-                            tool_calls_batch.append(ToolCall(
-                                function_name=function_name,
-                                arguments=arguments, 
-                                tool_call_id=tool_call_id,
-                                is_ollama=is_ollama,
-                                iteration_index=0,
-                            ))
-                        
-                        # Create appropriate executor based on parallel_tool_calls setting
+                        # One executor for the turn: sequential or parallel (Gap 2).
                         executor = create_tool_call_executor(parallel=parallel_tool_calls)
-                        
-                        # Execute batch and add results to conversation
-                        # (forward optional per-tool timeout)
-                        # ``time`` is re-imported locally further down this
-                        # function, which makes the module-level name unbound
-                        # here; use a distinct alias.
-                        from time import perf_counter as _perf_counter
-                        _batch_started = _perf_counter()
-                        if tool_calls_batch or parse_error_messages:
-                            _commit_stream()
-                        if is_ollama and not parallel_tool_calls:
-                            # Ollama models commonly emit a later call whose
-                            # argument is the name of an earlier call. Execute
-                            # these calls one at a time so each result can be
-                            # resolved before the next dispatch.
-                            tool_results = []
-                            for _tool_call in tool_calls_batch:
-                                _tool_call.arguments = self._resolve_ollama_chained_args(
-                                    _tool_call.arguments, ollama_tool_result_mapping,
-                                    _tool_call.function_name, tools
-                                )
-                                # The batch-preparation filter above has
-                                # already removed unknown keys. Re-validate
-                                # after substitution so dependent values follow
-                                # the same signature contract as other paths.
-                                _tool_call.arguments = self._filter_ollama_dispatch_arguments(
-                                    _tool_call.function_name,
-                                    _tool_call.arguments,
-                                    tools,
-                                )
-                                _result = executor.execute_batch(
-                                    [_tool_call], execute_tool_fn,
-                                    timeout_ms=self.tool_timeout_ms,
-                                    cancel_token=cancel_token,
-                                )
-                                tool_results.extend(_result)
-                                if _result and _result[0].error is None:
-                                    self._record_ollama_tool_result(
-                                        ollama_tool_result_mapping,
-                                        _tool_call.function_name,
-                                        _result[0].result,
-                                    )
-                        else:
-                            tool_results = executor.execute_batch(
-                                tool_calls_batch, execute_tool_fn,
-                                timeout_ms=self.tool_timeout_ms,
-                                cancel_token=cancel_token,
-                            )
-                            if is_ollama:
-                                for _tool_call, _result in zip(
-                                    tool_calls_batch, tool_results
-                                ):
-                                    if _result.error is None:
-                                        self._record_ollama_tool_result(
-                                            ollama_tool_result_mapping,
-                                            _tool_call.function_name,
-                                            _result.result,
-                                        )
-                        _batch_elapsed = _perf_counter() - _batch_started
-                        
-                        _deferred_media_followups: List[Dict[str, Any]] = []
-                        for tool_result in tool_results:
-                            # Register any deferred handle so its eventual
-                            # background result is re-injected, not lost.
-                            self._track_tool_result(skipped_ids, tool_result)
-                            # Fire the 'tool_call' display callback exactly as
-                            # the non-streaming loop does, so streaming UIs
-                            # see tool activity (Issue #4716).
-                            notify_tool_call(
-                                tool_result.function_name, tool_result.arguments, tool_result.result, agent_name=agent_name,
-                                success=tool_result.error is None,
-                                # Only the batch is timed; per-tool timing
-                                # is not available from the executor.
-                                elapsed_time=_batch_elapsed if len(tool_results) == 1 else None,
-                            )
-                            if tool_result.error is None and self._try_append_multimodal_tool_result(
-                                messages,
-                                tool_result.result,
-                                tool_result.tool_call_id,
-                                function_name=tool_result.function_name,
-                                deferred_followups=_deferred_media_followups,
-                            ):
-                                # Multimodal result (image/file) emitted as model-visible parts
-                                pass
-                            else:
-                                tool_message = self._create_tool_message(
-                                    tool_result.function_name,
-                                    tool_result.result,
-                                    tool_result.tool_call_id,
-                                    tool_result.is_ollama,
-                                )
-                                messages.append(tool_message)
-
-                        # Report any unparseable tool-call arguments so the
-                        # model can re-emit them (never dispatched with {}).
-                        for _err_msg in parse_error_messages:
-                            messages.append(_err_msg)
-
-                        # Flush deferred media follow-ups after all tool replies
-                        # for this turn have been appended (provider contract).
-                        if _deferred_media_followups:
-                            messages.extend(_deferred_media_followups)
-                        _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
+                        tool_results = self._run_stream_tool_batch(
+                            messages, response_text, tool_calls, reasoning=reasoning, is_ollama=is_ollama,
+                            tools=tools, execute_tool_fn=execute_tool_fn, executor=executor,
+                            parallel_tool_calls=parallel_tool_calls, cancel_token=cancel_token,
+                            chained_results=ollama_tool_result_mapping, skipped_ids=skipped_ids,
+                            tool_turns=tool_turns, agent_name=agent_name, before_dispatch=_commit_stream)
 
                         # A cancellation may arrive while the tool batch is
                         # running.  The executor returns promptly with
@@ -6853,134 +6834,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                 total_tool_calls_executed += len(follow_tool_calls)
 
                                 # Record the assistant turn, then execute the new
-                                # tool calls with the same executor path as the
-                                # first turn.
-                                round_start = len(messages)
-                                if is_ollama:
-                                    messages.append({"role": "assistant", "content": follow_content or ""})
-                                else:
-                                    messages.append({
-                                        "role": "assistant",
-                                        "content": follow_content or "",
-                                        "tool_calls": self._serialize_tool_calls(follow_tool_calls),
-                                        **reasoning,
-                                    })
-
-                                follow_batch = []
-                                follow_parse_errors = []
-                                for tool_call in follow_tool_calls:
-                                    function_name, arguments, tool_call_id = self._extract_tool_call_info(tool_call, is_ollama)
-                                    if self._tool_arguments_parse_failed(arguments):
-                                        skipped_ids.add(tool_call_id)
-                                        follow_parse_errors.append(
-                                            self._tool_parse_error_message(function_name, tool_call_id))
-                                        continue
-                                    if is_ollama:
-                                        arguments = self._resolve_ollama_chained_args(
-                                            arguments, ollama_tool_result_mapping, function_name, tools)
-                                    if is_ollama and tools:
-                                        arguments = self._validate_and_filter_ollama_arguments(
-                                            function_name, arguments, tools)
-                                    follow_batch.append(ToolCall(
-                                        function_name=function_name,
-                                        arguments=arguments,
-                                        tool_call_id=tool_call_id,
-                                        is_ollama=is_ollama,
-                                        iteration_index=0,
-                                    ))
-
-                                _follow_deferred_media: List[Dict[str, Any]] = []
-                                _batch_started = _perf_counter()
-                                if is_ollama and not parallel_tool_calls:
-                                    # Mirror the first streamed batch: an Ollama
-                                    # follow-up batch can also contain a call whose
-                                    # argument names an earlier call in the *same*
-                                    # batch. Execute one at a time so each result is
-                                    # recorded before the next call's args are
-                                    # resolved; otherwise the dependent call runs
-                                    # with an unresolved placeholder.
-                                    follow_results = []
-                                    for _tool_call in follow_batch:
-                                        _tool_call.arguments = self._resolve_ollama_chained_args(
-                                            _tool_call.arguments, ollama_tool_result_mapping,
-                                            _tool_call.function_name, tools,
-                                        )
-                                        _tool_call.arguments = self._filter_ollama_dispatch_arguments(
-                                            _tool_call.function_name,
-                                            _tool_call.arguments,
-                                            tools,
-                                        )
-                                        _result = executor.execute_batch(
-                                            [_tool_call], execute_tool_fn,
-                                            timeout_ms=self.tool_timeout_ms,
-                                            cancel_token=cancel_token,
-                                        )
-                                        follow_results.extend(_result)
-                                        if _result and _result[0].error is None:
-                                            self._record_ollama_tool_result(
-                                                ollama_tool_result_mapping,
-                                                _tool_call.function_name,
-                                                _result[0].result,
-                                            )
-                                    for tool_result in follow_results:
-                                        self._track_tool_result(skipped_ids, tool_result)
-                                        if tool_result.error is None and self._try_append_multimodal_tool_result(
-                                            messages,
-                                            tool_result.result,
-                                            tool_result.tool_call_id,
-                                            function_name=tool_result.function_name,
-                                            deferred_followups=_follow_deferred_media,
-                                        ):
-                                            pass
-                                        else:
-                                            messages.append(self._create_tool_message(
-                                                tool_result.function_name,
-                                                tool_result.result,
-                                                tool_result.tool_call_id,
-                                                tool_result.is_ollama,
-                                            ))
-                                else:
-                                    follow_results = executor.execute_batch(
-                                        follow_batch, execute_tool_fn,
-                                        timeout_ms=self.tool_timeout_ms,
-                                        cancel_token=cancel_token,
-                                    )
-                                    for tool_result in follow_results:
-                                        self._track_tool_result(skipped_ids, tool_result)
-                                        if is_ollama and tool_result.error is None:
-                                            self._record_ollama_tool_result(
-                                                ollama_tool_result_mapping,
-                                                tool_result.function_name,
-                                                tool_result.result,
-                                            )
-                                        if tool_result.error is None and self._try_append_multimodal_tool_result(
-                                            messages,
-                                            tool_result.result,
-                                            tool_result.tool_call_id,
-                                            function_name=tool_result.function_name,
-                                            deferred_followups=_follow_deferred_media,
-                                        ):
-                                            pass
-                                        else:
-                                            messages.append(self._create_tool_message(
-                                                tool_result.function_name,
-                                                tool_result.result,
-                                                tool_result.tool_call_id,
-                                                tool_result.is_ollama,
-                                            ))
-                                _batch_elapsed = _perf_counter() - _batch_started
-                                for tool_result in follow_results:
-                                    notify_tool_call(
-                                        tool_result.function_name, tool_result.arguments, tool_result.result, agent_name=agent_name,
-                                        success=tool_result.error is None,
-                                        elapsed_time=_batch_elapsed if len(follow_results) == 1 else None,
-                                    )
-                                tool_results.extend(follow_results)
-                                for _err_msg in follow_parse_errors:
-                                    messages.append(_err_msg)
-                                if _follow_deferred_media:
-                                    messages.extend(_follow_deferred_media)
-                                _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
+                                # tool calls as the first turn's were.
+                                tool_results.extend(self._run_stream_tool_batch(
+                                    messages, follow_content or "", follow_tool_calls, reasoning=reasoning,
+                                    is_ollama=is_ollama, tools=tools, execute_tool_fn=execute_tool_fn,
+                                    executor=executor, parallel_tool_calls=parallel_tool_calls,
+                                    cancel_token=cancel_token, chained_results=ollama_tool_result_mapping,
+                                    skipped_ids=skipped_ids, tool_turns=tool_turns, agent_name=agent_name))
 
                                 messages = self._manage_context_in_loop(messages)
                         except (BudgetExceededError, _AgentRequestCancelled):
