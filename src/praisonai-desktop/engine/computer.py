@@ -4095,10 +4095,7 @@ class ComputerManager:
                 pass
 
     def _on_session_preempt(self, _reason: str) -> None:
-        self.cancel_task()
-        with self._lock:
-            if self._session.get("state") == "running":
-                self._session["state"] = "paused"
+        self._on_session_pause()
 
     def _on_session_pause(self) -> None:
         self.cancel_task()
