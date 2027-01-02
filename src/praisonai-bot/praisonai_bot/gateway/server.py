@@ -3959,6 +3959,8 @@ class WebSocketGateway:
 
         async def announce_and_shutdown(sockets: Any = None) -> None:
             # SIGTERM and SIGINT end here without ``stop()`` (Issue #8066).
+            # Before the first await: a turn must not slip in during the notice.
+            self._close_admission_for_approvals()
             await self._announce_drain()
             # Approval answers arrive on these sockets, so wait before they close.
             await self._drain_pending_approvals()
@@ -5297,6 +5299,13 @@ class WebSocketGateway:
             for bot in self._channel_bots.values()
         )
 
+    def _close_admission_for_approvals(self) -> None:
+        """Take no new turn if the shutdown is going to wait on an approval (#8952)."""
+        timeout = self._shutdown_drain_timeout
+        if timeout and timeout > 0 and self._has_pending_approvals():
+            self._draining = True  # new messages are turned away from here on
+            self._shutdown_draining = True  # and new HTTP turns, while we listen
+
     async def _drain_pending_approvals(self) -> None:
         """Drain with the listeners still open while a turn waits on a person (#8952).
 
@@ -5308,8 +5317,7 @@ class WebSocketGateway:
         if not timeout or timeout <= 0 or not self._has_pending_approvals():
             return
         started = time.monotonic()
-        self._draining = True  # new messages are turned away from here on
-        self._shutdown_draining = True  # and new HTTP turns, while we listen
+        self._close_admission_for_approvals()  # a turn may have asked meanwhile
         logger.info("Waiting up to %.0fs for pending approvals before closing", timeout)
         try:
             await asyncio.wait_for(

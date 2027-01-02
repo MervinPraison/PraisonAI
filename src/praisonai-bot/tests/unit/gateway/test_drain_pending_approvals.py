@@ -34,6 +34,14 @@ async def main():
     gateway.register_agent(Agent(name="a1", instructions="x", llm="gpt-6-luna"), agent_id="a1")
     gateway._dispatch_agent_turn = turn
     gateway._shutdown_drain_timeout = 30
+    announce = gateway._announce_drain
+
+    async def slow_announce():
+        # A client slow to take the notice: nothing may get in meanwhile.
+        await announce()
+        await asyncio.sleep(1)
+
+    gateway._announce_drain = slow_announce
     await gateway.start()
 
 asyncio.run(main())
