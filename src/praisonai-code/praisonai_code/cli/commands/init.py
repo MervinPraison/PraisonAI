@@ -30,7 +30,7 @@ from pathlib import Path
 import typer
 
 from ..output.console import get_output_controller
-from ..utils.project import get_git_root
+from ..utils.project import check_in_project, project_root
 
 app = typer.Typer(help="Initialise the .praisonai/ project convention")
 
@@ -238,10 +238,11 @@ def init(
 
     output = get_output_controller()
 
+    repo_root = project_root(Path.cwd())
     if global_:
         base = Path.home() / ".praisonai"
     else:
-        base = (get_git_root() or Path.cwd()) / ".praisonai"
+        base = repo_root / ".praisonai"
 
     # Scaffold the default model that matches the user's detected provider
     # credential via the shared resolver, so init stays consistent with `run`,
@@ -267,12 +268,21 @@ def init(
 
     written = []
     skipped = []
+    agents_path = repo_root / "AGENTS.md"
     try:
+        for path, _ in targets:
+            if force or not path.exists():
+                check_in_project(path, project_root(base.parent))
+        if generate and provider_detected and (force or not agents_path.exists()):
+            check_in_project(agents_path, repo_root)
         for path, content in targets:
             if _write(path, content, force):
                 written.append(path)
             else:
                 skipped.append(path)
+    except ValueError as exc:
+        output.print_error(str(exc))
+        raise typer.Exit(code=1)
     except OSError as exc:
         output.print_error(
             f"Failed to write {exc.filename or base}: {exc.strerror or exc}",
@@ -290,11 +300,9 @@ def init(
     # provider credential is present or generation fails, the static scaffold
     # above remains the guaranteed result. The file lands at the repo root so
     # rules_manager discovers it on the next run. This is always the current
-    # repository (git root / cwd), never ~/AGENTS.md — even with --global,
+    # repository (project_root), never ~/AGENTS.md — even with --global,
     # which only changes where the static scaffold is written.
     if generate:
-        repo_root = get_git_root() or Path.cwd()
-        agents_path = repo_root / "AGENTS.md"
         if agents_path.exists() and not force:
             output.print_warning(
                 f"Skipped generation (already exists, use --force): {agents_path}"

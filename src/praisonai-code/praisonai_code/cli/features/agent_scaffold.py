@@ -22,6 +22,7 @@ from typing import Optional
 import yaml
 
 from .custom_definitions import MODE_RULES
+from ..utils.project import check_in_project, project_root
 
 # User-facing permission presets → the ``mode`` frontmatter value they map to.
 # Every value is a key of MODE_RULES so it resolves through the runtime's
@@ -61,12 +62,10 @@ def validate_agent_name(name: str) -> str:
 
 def resolve_agents_dir(global_: bool) -> Path:
     """Return the target ``.praisonai/agents/`` directory (project or global)."""
-    from ..utils.project import get_git_root
-
     if global_:
         base = Path.home() / ".praisonai"
     else:
-        base = (get_git_root() or Path.cwd()) / ".praisonai"
+        base = project_root(Path.cwd()) / ".praisonai"
     return base / "agents"
 
 
@@ -165,10 +164,12 @@ def write_agent_definition(
     """Write ``<agents_dir>/<name>.md`` and return its path.
 
     Raises ``FileExistsError`` when the target exists and ``force`` is False, so
-    the caller can surface a clear message without overwriting user work.
+    the caller can surface a clear message without overwriting user work, and
+    ``ValueError`` when the target leads outside the project.
     """
     safe_name = validate_agent_name(name)
     target = agents_dir / f"{safe_name}.md"
+    check_in_project(target, project_root(agents_dir.parent.parent))
     if target.exists() and not force:
         raise FileExistsError(str(target))
 

@@ -30,11 +30,11 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import yaml
 
-from ...cli.utils.project import get_git_root
+from ...cli.utils.project import check_in_project, get_git_root, project_root
 
 
 @dataclass
@@ -420,22 +420,16 @@ class CustomDefinitionsDiscovery:
     def _discover_from_dir(self, base_dir: Path, source: str) -> None:
         """Discover definitions from a specific directory."""
         # Discover agents
-        agents_dir = base_dir / "agents"
-        if agents_dir.exists() and agents_dir.is_dir():
-            for file_path in agents_dir.iterdir():
-                if file_path.suffix in [".md", ".yaml", ".yml"]:
-                    agent = self._load_agent(file_path, source)
-                    if agent:
-                        self._agents[agent.name] = agent
+        for file_path in self._definition_files(base_dir / "agents", (".md", ".yaml", ".yml"), source):
+            agent = self._load_agent(file_path, source)
+            if agent:
+                self._agents[agent.name] = agent
         
         # Discover commands
-        commands_dir = base_dir / "commands"
-        if commands_dir.exists() and commands_dir.is_dir():
-            for file_path in commands_dir.iterdir():
-                if file_path.suffix == ".md":
-                    command = self._load_command(file_path, source)
-                    if command:
-                        self._commands[command.name] = command
+        for file_path in self._definition_files(base_dir / "commands", (".md",), source):
+            command = self._load_command(file_path, source)
+            if command:
+                self._commands[command.name] = command
 
         # Discover tools (project-local Python modules). Loading executes
         # user code, so it is gated by the same PRAISONAI_ALLOW_LOCAL_TOOLS
@@ -454,6 +448,25 @@ class CustomDefinitionsDiscovery:
                     for tool in self._load_tools(file_path, source):
                         self._tools[tool.name] = tool
     
+    def _definition_files(self, folder: Path, suffixes: Tuple[str, ...], source: str) -> Iterator[Path]:
+        """Yield the definition files of *folder*, for a project only those inside it."""
+        if not folder.is_dir():
+            return
+        root = project_root(folder.parent.parent) if source == "project" else None
+
+        def usable(path: Path) -> bool:
+            try:
+                if root:
+                    check_in_project(path, root)
+                return True
+            except ValueError as e:
+                import logging
+                logging.warning(f"Left out {path}: {e}")
+                return False
+
+        if usable(folder):
+            yield from (p for p in folder.iterdir() if p.suffix in suffixes and usable(p))
+
     def _load_agent(self, file_path: Path, source: str) -> Optional[CustomAgent]:
         """Load an agent definition from a file."""
         name = file_path.stem

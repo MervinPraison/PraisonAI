@@ -98,6 +98,7 @@ def create(
             write_agent_definition,
         )
         from praisonai_code.cli.features.custom_definitions import CustomDefinitionsDiscovery
+        from praisonai_code.cli.utils.project import check_in_project, project_root
 
         interactive = not yes
 
@@ -121,10 +122,11 @@ def create(
             output.print_error(str(exc))
             raise typer.Exit(1)
 
-        # Same for a taken name: do not ask questions or pay for a draft that
-        # the write below would refuse.
+        # Same for a target outside the project or a taken name: do not ask
+        # questions or pay for a draft that the write below would refuse.
         agents_dir = resolve_agents_dir(global_)
         existing = agents_dir / f"{name}.md"
+        check_in_project(existing, project_root(agents_dir.parent.parent))
         if existing.exists() and not force:
             output.print_error(
                 f"Agent already exists: {existing}. Use --force to overwrite."
