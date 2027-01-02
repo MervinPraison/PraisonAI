@@ -472,7 +472,11 @@ pub trait RerankerProtocol: Send + Sync {
     async fn rerank(&self, query: &str, items: Vec<SearchResultItem>, limit: usize) -> Result<RerankResult>;
 }
 
-/// Simple reranker that uses score-based sorting.
+/// Zero-dependency lexical reranker that blends query term overlap and
+/// exact-phrase matches with original retrieval scores.
+///
+/// When no item shares lexical overlap with the query, original score ordering
+/// is preserved.
 #[derive(Debug, Default)]
 pub struct SimpleReranker;
 
@@ -485,14 +489,95 @@ impl SimpleReranker {
 
 #[async_trait]
 impl RerankerProtocol for SimpleReranker {
-    async fn rerank(&self, query: &str, mut items: Vec<SearchResultItem>, limit: usize) -> Result<RerankResult> {
-        items.sort_by(|a, b| best_first(a.score, b.score));
-        items.truncate(limit);
+    async fn rerank(&self, query: &str, items: Vec<SearchResultItem>, limit: usize) -> Result<RerankResult> {
         Ok(RerankResult {
-            items,
+            items: rerank_items(query, items, limit),
             query: query.to_string(),
         })
     }
+}
+
+const STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "in", "is", "it",
+    "of", "on", "or", "that", "the", "to", "was", "were", "will", "with",
+];
+
+/// Tokenize text into lowercase alphanumeric terms, dropping common stopwords
+/// whenever at least one non-stopword term exists.
+fn content_tokens(text: &str) -> HashSet<String> {
+    let lower = text.to_lowercase();
+    let all: HashSet<String> = words(&lower).map(str::to_string).collect();
+    let filtered: HashSet<String> = all
+        .iter()
+        .filter(|term| !STOPWORDS.contains(&term.as_str()))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        all
+    } else {
+        filtered
+    }
+}
+
+/// Rerank retrieved items by blending lexical query overlap and exact-phrase
+/// matches with each item's original score.
+///
+/// When no item has lexical overlap with `query`, original scores and ordering
+/// are preserved.
+pub(crate) fn rerank_items(
+    query: &str,
+    mut items: Vec<SearchResultItem>,
+    limit: usize,
+) -> Vec<SearchResultItem> {
+    if limit == 0 || items.is_empty() {
+        return Vec::new();
+    }
+
+    let terms = content_tokens(query);
+    let query_lower = query.to_lowercase();
+    let query_ordered: Vec<&str> = words(&query_lower).collect();
+    let has_phrase = query_ordered.len() >= 2
+        || (!query_ordered.is_empty() && query.trim().chars().count() >= 3);
+
+    let lexical_scores: Vec<f32> = items
+        .iter()
+        .map(|item| {
+            if terms.is_empty() {
+                return 0.0;
+            }
+            let lower = item.text.to_lowercase();
+            let item_ordered: Vec<&str> = words(&lower).collect();
+            let item_tokens: HashSet<&str> = item_ordered.iter().copied().collect();
+            let matched = terms
+                .iter()
+                .filter(|term| item_tokens.contains(term.as_str()))
+                .count();
+            let overlap = matched as f32 / terms.len() as f32;
+            let phrase_bonus =
+                if has_phrase && contains_token_sequence(&item_ordered, &query_ordered) {
+                    0.15
+                } else {
+                    0.0
+                };
+            (0.85 * overlap + phrase_bonus).min(1.0)
+        })
+        .collect();
+
+    if lexical_scores.iter().any(|&score| score > 0.0) {
+        for (item, lexical) in items.iter_mut().zip(lexical_scores) {
+            if !item.score.is_nan() {
+                item.score = 0.5 * item.score + 0.5 * lexical;
+            }
+        }
+    }
+
+    items.sort_by(|a, b| best_first(a.score, b.score));
+    items.truncate(limit);
+    items
+}
+
+fn contains_token_sequence(haystack: &[&str], needle: &[&str]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
 }
 
 // =============================================================================
@@ -566,7 +651,7 @@ pub enum ChunkingStrategy {
     Sentence,
     /// One chunk per paragraph (paragraphs are separated by blank lines)
     Paragraph,
-    /// Not implemented yet: gives the same chunks as `FixedSize`
+    /// Group adjacent sentences by lexical token cohesion (no embeddings required)
     Semantic,
 }
 
@@ -633,17 +718,97 @@ impl Chunking {
             overlap if overlap < size => overlap,
             _ => size / 2,
         };
-        let pieces = match self.config.strategy {
-            ChunkingStrategy::FixedSize | ChunkingStrategy::Semantic => vec![text],
-            ChunkingStrategy::Sentence => sentences(text),
-            ChunkingStrategy::Paragraph => paragraphs(text),
-        };
-        pieces
-            .into_iter()
-            .flat_map(|piece| windows(piece, size, overlap))
-            .map(str::to_string)
-            .collect()
+        match self.config.strategy {
+            ChunkingStrategy::Semantic => semantic_chunks(text, size, overlap),
+            ChunkingStrategy::FixedSize => windows(text, size, overlap)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            ChunkingStrategy::Sentence => sentences(text)
+                .into_iter()
+                .flat_map(|piece| windows(piece, size, overlap))
+                .map(str::to_string)
+                .collect(),
+            ChunkingStrategy::Paragraph => paragraphs(text)
+                .into_iter()
+                .flat_map(|piece| windows(piece, size, overlap))
+                .map(str::to_string)
+                .collect(),
+        }
     }
+}
+
+const SEMANTIC_SIMILARITY_THRESHOLD: f32 = 0.15;
+
+fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let shared = a.intersection(b).count();
+    let union = a.len() + b.len() - shared;
+    if union == 0 {
+        0.0
+    } else {
+        shared as f32 / union as f32
+    }
+}
+
+/// Group consecutive sentences with sufficient adjacent-sentence lexical token
+/// overlap while respecting `chunk_size` (in characters). Oversized single
+/// sentences are split with [`windows`].
+fn semantic_chunks(text: &str, chunk_size: usize, overlap: usize) -> Vec<String> {
+    let sents = sentences(text);
+    if sents.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+    let mut prev_tokens: Option<HashSet<String>> = None;
+
+    for sentence in sents {
+        let sent_chars = sentence.chars().count();
+        let sent_tokens = content_tokens(sentence);
+
+        if sent_chars > chunk_size {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+                current_chars = 0;
+            }
+            chunks.extend(windows(sentence, chunk_size, overlap).into_iter().map(str::to_string));
+            prev_tokens = None;
+            continue;
+        }
+
+        if current.is_empty() {
+            current.push_str(sentence);
+            current_chars = sent_chars;
+            prev_tokens = Some(sent_tokens);
+            continue;
+        }
+
+        let sim = prev_tokens
+            .as_ref()
+            .map_or(0.0, |prev| jaccard_similarity(prev, &sent_tokens));
+        let fits = current_chars.saturating_add(1).saturating_add(sent_chars) <= chunk_size;
+
+        if sim >= SEMANTIC_SIMILARITY_THRESHOLD && fits {
+            current.push(' ');
+            current.push_str(sentence);
+            current_chars += 1 + sent_chars;
+        } else {
+            chunks.push(std::mem::take(&mut current));
+            current.push_str(sentence);
+            current_chars = sent_chars;
+        }
+        prev_tokens = Some(sent_tokens);
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 /// Cut `text` into pieces of `size` characters, each starting `overlap`
@@ -721,8 +886,8 @@ pub struct KnowledgeConfig {
     pub retrieval_strategy: RetrievalStrategy,
     /// Default search limit
     pub default_limit: usize,
-    /// Enable reranking. Has no effect yet: results are always sorted by score,
-    /// which is all that the built-in `SimpleReranker` does.
+    /// Enable lexical reranking during [`RetrieverProtocol::retrieve`],
+    /// over-fetching candidates and blending query overlap with retrieval scores.
     pub enable_reranking: bool,
     /// User ID for scoping: stored with every document that is added, and only
     /// documents that carry it are found
@@ -768,7 +933,7 @@ impl KnowledgeConfig {
         self
     }
 
-    /// Enable reranking. Has no effect.
+    /// Enable lexical reranking during [`RetrieverProtocol::retrieve`].
     pub fn enable_reranking(mut self, enable: bool) -> Self {
         self.enable_reranking = enable;
         self
@@ -1023,6 +1188,12 @@ impl RetrieverProtocol for Knowledge {
         let scope = self.scope();
         let in_scope = |item: &SearchResultItem| is_in_scope(&scope, &item.metadata);
 
+        let fetch_limit = if self.config.enable_reranking {
+            limit.saturating_mul(3).max(limit)
+        } else {
+            limit
+        };
+
         let items = match (strategy, &self.vectors) {
             _ if query.trim().is_empty() || limit == 0 => Vec::new(),
             (RetrievalStrategy::MultiQuery, _) => {
@@ -1031,15 +1202,20 @@ impl RetrieverProtocol for Knowledge {
                 ))
             }
             (RetrievalStrategy::Similarity, Some(vectors)) => {
-                vectors.search(&self.documents, query, limit, in_scope).await?
+                vectors.search(&self.documents, query, fetch_limit, in_scope).await?
             }
             (RetrievalStrategy::Hybrid, Some(vectors)) => {
-                // Look further than `limit`: an average can lift lower hits.
-                let depth = limit.saturating_mul(4);
+                // Look further than `fetch_limit`: an average can lift lower hits.
+                let depth = fetch_limit.saturating_mul(4);
                 let nearest = vectors.search(&self.documents, query, depth, in_scope).await?;
-                average_scores(nearest, self.keyword_chunks(query, depth), limit)
+                average_scores(nearest, self.keyword_chunks(query, depth), fetch_limit)
             }
-            _ => self.keyword_chunks(query, limit),
+            _ => self.keyword_chunks(query, fetch_limit),
+        };
+        let items = if self.config.enable_reranking {
+            rerank_items(query, items, limit)
+        } else {
+            items
         };
         let mut result = RetrievalResult::new(query, items, strategy);
         result.time_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
@@ -1696,5 +1872,120 @@ mod tests {
         knowledge.config.retrieval_strategy = RetrievalStrategy::MultiQuery;
         let error = knowledge.retrieve("refund", 5).await.unwrap_err();
         assert!(matches!(error, Error::Unsupported(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn simple_reranker_promotes_lexical_matches_over_higher_base_scores() {
+        let reranker = SimpleReranker::new();
+        let items = vec![
+            SearchResultItem::new("high-unrelated", "oranges apples bananas", 0.92),
+            SearchResultItem::new("partial-match", "rust borrow memory overview", 0.50),
+            SearchResultItem::new("exact-match", "rust borrow checker prevents data races", 0.45),
+        ];
+
+        let result = reranker.rerank("rust borrow checker", items, 2).await.unwrap();
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].id, "exact-match");
+        assert_eq!(result.items[1].id, "partial-match");
+
+        // Edge cases: limit == 0 and NaN score do not panic.
+        let empty = reranker
+            .rerank(
+                "rust",
+                vec![SearchResultItem::new("nan", "rust", f32::NAN)],
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(empty.items.is_empty());
+
+        let with_nan = reranker
+            .rerank(
+                "rust",
+                vec![
+                    SearchResultItem::new("nan", "rust", f32::NAN),
+                    SearchResultItem::new("ok", "rust", 0.2),
+                ],
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_nan.items[0].id, "ok");
+    }
+
+    #[tokio::test]
+    async fn simple_reranker_exact_phrase_outranks_scrambled_terms() {
+        let reranker = SimpleReranker::new();
+        let items = vec![
+            SearchResultItem::new("scrambled", "checker borrow rust guide", 0.70),
+            SearchResultItem::new("exact", "rust borrow checker guide", 0.70),
+        ];
+
+        let result = reranker.rerank("rust borrow checker", items, 2).await.unwrap();
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].id, "exact");
+        assert_eq!(result.items[1].id, "scrambled");
+        assert!(result.items[0].score > result.items[1].score);
+    }
+
+    #[tokio::test]
+    async fn simple_reranker_ignores_substring_non_token_matches() {
+        let reranker = SimpleReranker::new();
+        let items = vec![
+            SearchResultItem::new("substring", "crust baking", 0.80),
+            SearchResultItem::new("unrelated", "gardening tips", 0.90),
+        ];
+
+        let result = reranker.rerank("rust", items, 2).await.unwrap();
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].id, "unrelated");
+        assert_eq!(result.items[1].id, "substring");
+        assert!((result.items[0].score - 0.90).abs() < f32::EPSILON);
+        assert!((result.items[1].score - 0.80).abs() < f32::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn knowledge_retrieve_with_reranking_promotes_lexical_overlap() {
+        let embedder = Arc::new(TopicEmbedder::default());
+        let config = KnowledgeConfig::new()
+            .retrieval_strategy(RetrievalStrategy::Similarity)
+            .enable_reranking(true);
+        let mut knowledge = Knowledge::new()
+            .config(config)
+            .embedding_provider(embedder)
+            .build()
+            .unwrap();
+
+        // All three map to the same "refund/money" topic vector (identical similarity 1.0),
+        // so without reranking the first inserted document wins at limit = 1.
+        knowledge.add("money transfer overview", None).unwrap();
+        knowledge.add("money ledger guide", None).unwrap();
+        knowledge.add("refund policy takes five business days", None).unwrap();
+        knowledge.index().await.unwrap();
+
+        let result = knowledge.retrieve("refund policy", 1).await.unwrap();
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].text, "refund policy takes five business days");
+        assert!(knowledge.retrieve("refund policy", 0).await.unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn semantic_chunking_groups_cohesive_sentences_and_splits_topic_shifts() {
+        let text = "Rust enforces memory safety without garbage collection. \
+                    The borrow checker verifies memory safety rules at compile time. \
+                    Fresh basil pairs wonderfully with homemade tomato pasta. \
+                    Boil salted water before cooking tomato pasta noodles.";
+        let grouped = chunks(ChunkingStrategy::Semantic, 300, 0, text);
+        assert_eq!(grouped.len(), 2, "{grouped:?}");
+        assert!(grouped[0].contains("Rust enforces"));
+        assert!(grouped[0].contains("borrow checker"));
+        assert!(grouped[1].contains("Fresh basil"));
+        assert!(grouped[1].contains("salted water"));
+
+        // Oversized single sentence is split within chunk_size using windows().
+        let oversized = chunks(ChunkingStrategy::Semantic, 10, 2, "0123456789abcdefghij");
+        assert!(oversized.len() > 1, "{oversized:?}");
+        assert!(oversized.iter().all(|c| c.chars().count() <= 10), "{oversized:?}");
+        assert!(chunks(ChunkingStrategy::Semantic, 100, 0, "   ").is_empty());
     }
 }
