@@ -36,6 +36,7 @@ Public API:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import sqlite3
@@ -66,6 +67,14 @@ LOST_MESSAGE_NOTICE = (
 _RESTART_NOTICE_TEXTS: tuple[str, ...] = (
     LOST_MESSAGE_NOTICE,
     "I was restarted before I could answer your message. Please send it again.",
+)
+
+# Active in-flight redelivery context for the current coroutine task:
+# (dlq_instance, entry_id, platform, channel_id, thread_id).
+# Scopes nested chunk/remainder updates to the exact redelivering task while
+# letting unrelated concurrent sends create their own DLQ rows.
+_ACTIVE_REDELIVERY: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar(
+    "_active_dlq_redelivery", default=None
 )
 
 # (file, row id) of the outbound rows this process is sending. Shared, because
@@ -534,6 +543,54 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
                  thread_id or '', reply_to or '', time.time() - self.ttl_seconds),
             ).fetchone() is not None
 
+    def _update_entry_payload_sync(
+        self, entry_id: int, reply_text: str, reply_to: str
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE outbound_entries SET reply_text = ?, reply_to = ? WHERE id = ?",
+                (reply_text, reply_to, entry_id),
+            )
+            conn.commit()
+
+    async def _suppress_nested_redelivery(
+        self,
+        platform: str,
+        channel_id: str,
+        reply_text: str,
+        thread_id: str,
+        reply_to: str,
+    ) -> bool:
+        """Return True if this call is a nested send/park of an active ``redeliver()`` row.
+
+        When a chunked adapter advances to chunk ``idx > 0`` with a shorter
+        ``remainder`` (and cleared ``reply_to``), update the claimed DLQ row
+        in place so a failure on chunk ``idx`` keeps a single row holding only
+        the unsent suffix instead of creating a duplicate row.
+        """
+        sig = self._park_signature(platform, channel_id, reply_text, thread_id, reply_to)
+        if self._redelivering is not None and self._redelivering == sig:
+            return True
+        active = _ACTIVE_REDELIVERY.get()
+        if (
+            active is not None
+            and active[0] is self
+            and (platform, channel_id, thread_id) == (active[2], active[3], active[4])
+        ):
+            entry_id = active[1]
+            await asyncio.shield(
+                asyncio.get_running_loop().run_in_executor(
+                    self._thread,
+                    self._update_entry_payload_sync,
+                    entry_id,
+                    reply_text,
+                    reply_to,
+                )
+            )
+            self._redelivering = sig
+            return True
+        return False
+
     async def begin_outbound(
         self,
         *,
@@ -552,7 +609,7 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         Returns ``-1`` without a row for the nested send of a redelivery, whose
         row :meth:`redeliver` already keeps (see :meth:`enqueue_outbound`).
         """
-        if self._redelivering == self._park_signature(
+        if await self._suppress_nested_redelivery(
             platform, channel_id, reply_text, thread_id, reply_to
         ):
             return -1
@@ -674,7 +731,7 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
         even concurrently with a drain, preserving the durable-outbound
         contract.
         """
-        if self._redelivering is not None and self._redelivering == self._park_signature(
+        if await self._suppress_nested_redelivery(
             platform, channel_id, reply_text, thread_id, reply_to
         ):
             return -1
@@ -815,6 +872,9 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             entry.platform, entry.channel_id, entry.reply_text,
             entry.thread_id, entry.reply_to,
         )
+        token = _ACTIVE_REDELIVERY.set(
+            (self, entry.id, entry.platform, entry.channel_id, entry.thread_id)
+        )
         try:
             await send(entry)
             return True
@@ -827,6 +887,7 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             )
             return False
         finally:
+            _ACTIVE_REDELIVERY.reset(token)
             self._redelivering = None
 
     _delete_entry = _DeadLetterStore._delete

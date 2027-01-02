@@ -192,3 +192,40 @@ def test_team_autonomy_non_full_auto_does_not_install_auto_approve_backend():
     )
 
     assert not isinstance(agent._approval_backend, AutoApproveBackend)
+
+
+def test_team_autonomy_full_auto_preserves_post_init_or_default_backend():
+    from praisonaiagents.approval.backends import AutoApproveBackend, ConsoleBackend
+
+    agent = Agent(name="interactive_or_host", instructions="x", output="silent")
+    host_backend = ConsoleBackend()
+    agent._approval_backend = host_backend
+    assert agent._approval_config is False or agent._approval_config is None
+
+    AgentTeam(
+        agents=[agent],
+        tasks=[Task(description="d", expected_output="o", agent=agent)],
+        autonomy="full_auto",
+        output="silent",
+    )
+
+    assert agent._approval_backend is host_backend
+    assert not isinstance(agent._approval_backend, AutoApproveBackend)
+
+
+def test_ensure_goal_autonomy_does_not_overwrite_approval_backend():
+    from praisonaiagents.approval.backends import AutoApproveBackend, ConsoleBackend
+
+    plain = Agent(name="plain_goal", instructions="x", output="silent")
+    assert plain._approval_backend is None
+    plain._ensure_goal_autonomy()
+    assert plain.autonomy_enabled is True
+    assert plain._approval_backend is None
+
+    guarded = Agent(name="guarded_goal", instructions="x", output="silent")
+    backend = ConsoleBackend()
+    guarded._approval_backend = backend
+    guarded._ensure_goal_autonomy()
+    assert guarded._approval_backend is backend
+    assert not isinstance(guarded._approval_backend, AutoApproveBackend)
+

@@ -280,11 +280,18 @@ class UnifiedDelivery:
                 chunks[0],
             )
             
-            # Send remaining chunks as new messages
+            # Send remaining chunks as new messages (chunk 0 is already posted/edited,
+            # so any failure here must mark partial delivery to prevent outer replay).
             for chunk in chunks[1:]:
                 if caps.needs_rate_limit:
                     await self._acquire_rate_limit(channel_id)
-                msg = await self.bot.send_message(channel_id, chunk)
+                try:
+                    msg = await self.bot.send_message(channel_id, chunk)
+                except Exception as exc:
+                    marked = mark_partial_delivery(exc)
+                    if marked is not exc:
+                        raise marked from exc
+                    raise
                 messages.append(msg)
         elif not streaming_completed:
             # Final edit with complete content (fits in limit and wasn't already sent)

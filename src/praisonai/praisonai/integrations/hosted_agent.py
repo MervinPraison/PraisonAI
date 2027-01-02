@@ -1478,3 +1478,12 @@ class HostedAgent(ManagedBackendBase):
 # Tool mapping helpers
 # ---------------------------------------------------------------------------
 from ._tool_aliases import TOOL_ALIAS_MAP
+
+
+def __getattr__(name):
+    # Older names that were importable from this module.
+    if name in ('AnthropicManagedAgent', 'ManagedConfig'):
+        from . import managed_agents
+
+        return getattr(managed_agents, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

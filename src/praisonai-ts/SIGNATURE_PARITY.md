@@ -46,7 +46,7 @@ This complements `PARITY.md`, which only tracks whether an export exists.
 
 ### `Agent.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:930`
+- Python: `src/praisonai-agents/praisonaiagents/agent/agent.py:917`
 - TypeScript: `src/praisonai-ts/src/agent/options.ts:39` (ctor `src/praisonai-ts/src/agent/simple.ts:709`)
 - Counts: 42 python params: 30 exact, 8 camelCase, 2 alias, 2 flattened, 0 missing; 7 mismatches; 7 waived; 20 TS-only of 69
 
@@ -99,7 +99,7 @@ TS-only members: `config`, `outputSchema`?, `outputSchemaName`?, `verbose`?, `st
 
 ### `AgentTeam.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:958`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:960`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:125` (ctor `src/praisonai-ts/src/agent/team.ts:534`)
 - Python aliases: PraisonAIAgents, Agents
 - Counts: 24 python params: 20 exact, 4 camelCase, 0 alias, 0 flattened, 0 missing; 1 mismatches; 1 waived; 5 TS-only of 29
@@ -209,7 +209,7 @@ TS-only members: `expectedOutput`?, `dependencies`?
 
 ### `Agent.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1363`
+- Python: `src/praisonai-agents/praisonaiagents/agent/execution_mixin.py:1375`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:1851`
 - Counts: 1 python params: 1 exact, 0 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 23 TS-only of 24
 
@@ -221,7 +221,7 @@ TS-only members: `previousResult`?, `onToken`?, `signal`?, `onEvent`?, `options`
 
 ### `Agent.chat`
 
-- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:6329`
+- Python: `src/praisonai-agents/praisonaiagents/agent/chat_mixin.py:6334`
 - TypeScript: `src/praisonai-ts/src/agent/simple.ts:2853`
 - Counts: 17 python params: 7 exact, 9 camelCase, 1 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 22
 
@@ -249,7 +249,7 @@ TS-only members: `previousResult`?, `options`?, `output`?, `resumeRunId`?, `retu
 
 ### `AgentTeam.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3204`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3206`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:1660`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 8
 
