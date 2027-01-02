@@ -99,7 +99,7 @@ TS-only members: `config`, `outputSchema`?, `outputSchemaName`?, `verbose`?, `st
 
 ### `AgentTeam.__init__`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:957`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:958`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:125` (ctor `src/praisonai-ts/src/agent/team.ts:534`)
 - Python aliases: PraisonAIAgents, Agents
 - Counts: 24 python params: 20 exact, 4 camelCase, 0 alias, 0 flattened, 0 missing; 1 mismatches; 1 waived; 5 TS-only of 29
@@ -249,7 +249,7 @@ TS-only members: `previousResult`?, `options`?, `output`?, `resumeRunId`?, `retu
 
 ### `AgentTeam.start`
 
-- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3200`
+- Python: `src/praisonai-agents/praisonaiagents/agents/agents.py:3204`
 - TypeScript: `src/praisonai-ts/src/agent/team.ts:1660`
 - Counts: 3 python params: 2 exact, 1 camelCase, 0 alias, 0 flattened, 0 missing; 0 mismatches; 0 waived; 5 TS-only of 8
 
