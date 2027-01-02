@@ -577,3 +577,20 @@ def test_a_partial_that_wraps_a_method_keeps_its_level():
     method = Mail().send
     wrapper = functools.wraps(method)(functools.partial(lambda call, to: call(to), method))
     assert action_approval_risk(wrapper) == "critical"
+
+
+def test_the_bound_owner_of_a_partial_comes_before_copied_metadata():
+    import functools
+
+    from praisonaiagents.approval.utils import action_approval_risk
+
+    class Mail:
+        def __init__(self, levels):
+            self.approval_actions = levels
+
+        def send(self, to):
+            return "sent"
+
+    public, protected = Mail({"send": None}), Mail({"send": "critical"})
+    wrapper = functools.wraps(public.send)(functools.partial(Mail.send, protected))
+    assert action_approval_risk(wrapper) == "critical"
