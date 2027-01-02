@@ -1119,23 +1119,23 @@ class ChatMixin:
 
     def _emit_after_llm_hook(self, messages, response, start_time,
                              prompt_tokens=0, completion_tokens=0,
-                             latency_ms=None, model=None, *, tokens_used=None):
+                             latency_ms=None, model=None):
         """Fire AFTER_LLM with the payload shape used by ``_chat_completion``."""
         data = self._after_llm_input(messages, response, start_time, prompt_tokens, completion_tokens,
-                                     latency_ms, model, tokens_used)
+                                     latency_ms, model)
         if data is not None:
             self._hook_runner.execute_sync(data.event_name, data)
 
     async def _aemit_after_llm_hook(self, messages, response, start_time,
-                                    prompt_tokens=0, completion_tokens=0, *, model=None, tokens_used=None):
+                                    prompt_tokens=0, completion_tokens=0, *, model=None):
         """Async twin of :meth:`_emit_after_llm_hook`."""
         data = self._after_llm_input(messages, response, start_time, prompt_tokens, completion_tokens,
-                                     None, model, tokens_used)
+                                     None, model)
         if data is not None:
             await self._hook_runner.execute(data.event_name, data)
 
     def _after_llm_input(self, messages, response, start_time, prompt_tokens, completion_tokens,
-                         latency_ms, model, tokens_used):
+                         latency_ms, model):
         _he = _HookEvent or _get_hook_event()
         if not self._hook_runner.registry.has_hooks(_he.AFTER_LLM):
             return None
@@ -1152,7 +1152,7 @@ class ChatMixin:
                 model if model is not None
                 else (self.llm if isinstance(self.llm, str) else str(self.llm))
             ),
-            tokens_used=prompt_tokens + completion_tokens if tokens_used is None else tokens_used,
+            tokens_used=prompt_tokens + completion_tokens,
             latency_ms=latency_ms if latency_ms is not None else (time.time() - start_time) * 1000,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -3696,7 +3696,9 @@ class ChatMixin:
             messages=self._custom_llm_hook_messages(llm_kwargs),
             response=str(response),
             model=self.llm if isinstance(self.llm, str) else str(self.llm),
-            tokens_used=sum(tally),
+            tokens_used=sum(p + c for p, c in tally),
+            prompt_tokens=sum(p for p, _ in tally),
+            completion_tokens=sum(c for _, c in tally),
             latency_ms=(time.time() - start_time) * 1000,
         )
 
@@ -4489,8 +4491,9 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
 
         It routes every call ``llm`` (default: the custom LLM) makes in the block into ``_record_llm_usage``.
 
-        Each call's total tokens are also appended to ``tally`` when given. The
-        agent's model middleware is bound to the same calls (``live``: streamed).
+        Each call's ``(prompt_tokens, completion_tokens)`` is also appended to
+        ``tally`` when given. The agent's model middleware is bound to the same
+        calls (``live``: streamed).
         Refuses to start when ``max_budget`` is already spent (``"stop"`` mode),
         so retrying after ``BudgetExceededError`` sends no further paid request.
         """
@@ -4524,7 +4527,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                 _, _, alternate_cost = self._extract_llm_usage(response, model=priced_model)
                 cost = max(cost, alternate_cost)
             if tally is not None:
-                tally.append(prompt_tokens + completion_tokens)
+                tally.append((prompt_tokens, completion_tokens))
             self._record_model_llm_usage(prompt_tokens, completion_tokens, cost, model=model)
         from ..llm._model_middleware import bind as bind_middleware
         fallback = None if llm is self.llm_instance else getattr(llm, "model", None)
@@ -5049,10 +5052,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     self._record_model_llm_usage(
                         _prompt_tokens, _completion_tokens, _cost_usd, model=_answer_model or self.llm
                     )
-                hook_usage = {"tokens_used": sum(custom_usage)} if custom_usage else {}
+                if custom_usage:  # one pair per call the custom LLM made
+                    _prompt_tokens, _completion_tokens = map(sum, zip(*custom_usage))
                 self._emit_after_llm_hook(
                     messages, final_response, start_time, _prompt_tokens, _completion_tokens,
-                    model=_answer_model, **hook_usage,
+                    model=_answer_model,
                 )
 
             return final_response
@@ -5925,10 +5929,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'."""
                     _prompt_tokens, _completion_tokens, _cost_usd, model=dispatched_model
                 )
 
+            if usage_tally:  # one pair per call the custom LLM made
+                _prompt_tokens, _completion_tokens = map(sum, zip(*usage_tally))
+
             # Trigger AFTER_LLM hook (parity with sync _chat_completion).
             await self._aemit_after_llm_hook(
                 messages, final_response, _achat_start_time, _prompt_tokens, _completion_tokens,
-                model=str(dispatched_model), tokens_used=sum(usage_tally) if usage_tally else None,
+                model=str(dispatched_model),
             )
 
             return final_response

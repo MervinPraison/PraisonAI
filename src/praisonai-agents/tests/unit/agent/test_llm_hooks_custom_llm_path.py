@@ -87,7 +87,7 @@ def test_hooks_fire_with_provider_tokens(calls, run):
     assert [e.event_name for e in seen] == [HookEvent.BEFORE_LLM, HookEvent.AFTER_LLM]
     before, after = seen
     assert before.model == MODEL and before.messages[-1]["content"] == "hi"
-    assert after.tokens_used == 101 + 11
+    assert (after.prompt_tokens, after.completion_tokens, after.tokens_used) == (101, 11, 112)
     assert after.response == "ok"
 
 
@@ -97,7 +97,39 @@ def test_tokens_cover_every_call_in_a_tool_round_trip(calls):
     assert _agent(registry, tools=[step]).chat("go") == "ok"
     after = [e for e in seen if e.event_name == HookEvent.AFTER_LLM]
     assert len(after) == 1  # Same once-per-turn granularity as the OpenAI-client path.
-    assert after[0].tokens_used == (101 + 11) + (102 + 12)
+    assert (after[0].prompt_tokens, after[0].completion_tokens, after[0].tokens_used) == (203, 23, 226)
+
+
+@pytest.mark.parametrize("run", [
+    lambda a: a._chat_completion([{"role": "user", "content": "go"}], tools=[step], stream=False),
+    lambda a: asyncio.run(a._execute_unified_achat_completion(
+        [{"role": "user", "content": "go"}], tools=[step], stream=False)),
+], ids=["sync", "async"])
+def test_completion_paths_split_the_tokens_of_every_call(calls, run):
+    calls["tool_rounds"] = 1
+    registry, seen = _recorder()
+    run(_agent(registry, tools=[step]))
+    assert calls["n"] == 2
+    after = [e for e in seen if e.event_name == HookEvent.AFTER_LLM]
+    assert [(e.prompt_tokens, e.completion_tokens, e.tokens_used) for e in after] == [(203, 23, 226)]
+
+
+def test_streamed_turn_splits_the_provider_tokens(calls, monkeypatch):
+    def fake(*a, **k):
+        if not k.get("stream"):  # tools left enabled by another test: no streaming on this provider
+            return _response(k.get("model"), 1)
+        chunk = _litellm().ModelResponseStream
+        return iter([
+            chunk(choices=[{"index": 0, "delta": {"content": "ok"}}]),
+            chunk(choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+            chunk(choices=[], usage={"prompt_tokens": 101, "completion_tokens": 11, "total_tokens": 112}),
+        ])
+
+    monkeypatch.setattr(_litellm(), "completion", fake)
+    registry, seen = _recorder()
+    assert "".join(_agent(registry).iter_stream("hi")) == "ok"
+    after = seen[-1]
+    assert (after.prompt_tokens, after.completion_tokens, after.tokens_used) == (101, 11, 112)
 
 
 def test_blocking_before_llm_skips_the_provider(calls):
