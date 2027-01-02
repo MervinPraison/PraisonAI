@@ -358,8 +358,8 @@ impl Session {
             id,
             // The protocol forbids cancelling `initialize`, and an older server
             // does not know the other one.
-            armed: !matches!(method, "initialize" | "server/discover")
-                && !(self.stateless && self.connection.cancels_by_closing()),
+            armed: !(matches!(method, "initialize" | "server/discover")
+                || (self.stateless && self.connection.cancels_by_closing())),
         };
         let answer =
             tokio::time::timeout(self.timeout, self.connection.request(id, method, message)).await;

@@ -61,7 +61,9 @@ async fn a_parallel_team_answers_in_the_order_of_its_agents() {
             team.agent(named(&server, name))
         })
         .build();
-    let result = support::soon("the team", team.start("task")).await.unwrap();
+    let result = Box::pin(support::soon("the team", team.start("task")))
+        .await
+        .unwrap();
     let at = |name: &str| result.find(&format!("task, {name}")).expect(name);
     assert!(at("one") < at("two") && at("two") < at("three"), "{result}");
 }

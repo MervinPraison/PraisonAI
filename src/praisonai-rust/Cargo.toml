@@ -59,7 +59,7 @@ uuid = { version = "1", features = ["v4"] }
 # rmcp = { version = "0.12", optional = true }
 
 # Proc macro dependencies
-syn = { version = "3", features = ["full", "parsing", "extra-traits"] }
+syn = { version = "3", features = ["full", "parsing"] }
 quote = "1"
 proc-macro2 = "1"
 
