@@ -123,6 +123,16 @@ describe('ranking', () => {
     expect(rank(['the garden gate'], `${page}. Where is the garden?`)).toHaveLength(1);
     expect(rank([undefined as unknown as string, 'garden'], 'garden')).toHaveLength(1);
   });
+
+  it.each([0, -1, NaN, -Infinity, 0.5])('returns empty when limit is %s', (limit) => {
+    const items = [{ id: '1', content: 'alpha topic' }];
+    expect(createKeywordSearch().search(items, 'alpha', limit)).toEqual([]);
+  });
+
+  it('returns all hits when limit is Infinity', () => {
+    const items = [{ id: '1', content: 'alpha one' }, { id: '2', content: 'alpha two' }];
+    expect(createKeywordSearch().search(items, 'alpha', Infinity).map((h) => h.item.id)).toEqual(['1', '2']);
+  });
 });
 
 it('gives the same answer after any change of the entries as a new search does', () => {

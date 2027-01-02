@@ -58,6 +58,26 @@ class TestContextCompressor:
         assert len(extracted) == 1
         assert "Python" in extracted[0]["text"]
     
+    def test_compress_keeps_short_answers_with_punctuation(self, tmp_path, monkeypatch):
+        from praisonaiagents.rag import ContextCompressor
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        compressor = ContextCompressor()
+        chunks = [{"text": "Returns: 30 days. Shipping: free.", "metadata": {"page": 2}}]
+        result = compressor.compress(chunks, "Returns?", target_tokens=100)
+        assert [chunk["text"] for chunk in result.chunks] == ["Returns: 30 days."]
+        assert result.chunks[0]["metadata"]["page"] == 2
+
+    def test_compress_preserves_versioned_query_terms(self, tmp_path, monkeypatch):
+        from praisonaiagents.rag import ContextCompressor
+
+        monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        chunks = [{"text": "HTTP/3 is disabled. HTTP/2 is enabled."}]
+        result = ContextCompressor().compress(chunks, "HTTP/2?", target_tokens=100)
+        assert [chunk["text"] for chunk in result.chunks] == ["HTTP/2 is enabled."]
+
     def test_truncate_to_budget(self):
         """ContextCompressor should truncate to fit budget."""
         from praisonaiagents.rag.compressor import ContextCompressor

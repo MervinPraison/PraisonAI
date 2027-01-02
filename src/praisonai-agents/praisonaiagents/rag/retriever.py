@@ -193,7 +193,12 @@ class SmartRetriever:
                 limit=top_k,
             )
             # mem0's adapter reports a failure in the result instead of raising.
-            metadata = getattr(results, "metadata", None)  # a list with mem0's graph
+            # SearchResult.to_dict() keeps the store error on the results
+            # envelope. A lone hit's metadata describes the document instead.
+            if isinstance(results, dict) and "results" in results:
+                metadata = results.get("metadata")
+            else:
+                metadata = getattr(results, "metadata", None)
             failure = metadata.get("error") if isinstance(metadata, dict) else None
             return results, None if failure is None else str(failure) or "The knowledge store failed without a reason"
         except Exception as e:

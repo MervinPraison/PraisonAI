@@ -486,9 +486,12 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
         max_len = self.config.max_message_length
         chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)] or [""]
 
+        from ._resilience import mark_partial_delivery
+
         sent_msg = None
         url = f"{self._bridge_url}/v2/send"
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks):
+            remainder = "".join(chunks[idx:]) if idx > 0 else text
             payload: Dict[str, Any] = {
                 "number": self._account,
                 "message": chunk,
@@ -510,12 +513,19 @@ class SignalBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mes
                     except Exception:  # noqa: BLE001 — bridge may return empty body
                         return {}
 
-            result = await self.deliver_outbound(
-                _post,
-                channel_id=to,
-                reply_text=chunk,
-                reply_to=reply_to,
-            )
+            try:
+                result = await self.deliver_outbound(
+                    _post,
+                    channel_id=to,
+                    reply_text=remainder,
+                    reply_to=reply_to if idx == 0 else None,
+                )
+            except Exception as exc:
+                if idx > 0:
+                    marked = mark_partial_delivery(exc)
+                    if marked is not exc:
+                        raise marked from exc
+                raise
             msg_id = ""
             if isinstance(result, dict):
                 msg_id = str(result.get("timestamp", "") or "")

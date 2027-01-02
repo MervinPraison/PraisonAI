@@ -1327,6 +1327,10 @@ Write the complete compiled report:"""
         # self.llm / self._unified_dispatcher) so the two can't interleave.
         # A turn with a model of its own keeps it; the switch is for the later ones.
         with self._get_model_fallback_lock().sync(), self._bind_turn_model(None):
+            # Resolve params BEFORE mutating self.llm so cross-provider
+            # credential stripping compares against the previous primary model.
+            params = self._resolve_switched_llm_params(new_model)
+
             # Store the new model name
             self.llm = new_model
 
@@ -1338,18 +1342,26 @@ Write the complete compiled report:"""
                 self._unified_dispatcher = None
 
             # Recreate the LLM instance with the new model
-            try:
-                from ..llm.llm import LLM
-                self._llm_instance = LLM(
-                    model=new_model,
-                    base_url=self._openai_base_url,
-                    api_key=self._openai_api_key,
-                )
+            adapted = None
+            if isinstance(new_model, str) and "/" in new_model:
+                from ..llm.provider_registry import resolve_adapted_llm_provider
+                adapted = resolve_adapted_llm_provider(new_model, params)
+            if adapted is not None:
+                self._llm_instance = adapted
+                self._llm_init_params = dict(params)
                 self._using_custom_llm = True
                 self._wire_deferred_history_callback()
-            except ImportError:
-                # If LLM class not available, just update the model string
-                pass
+            else:
+                try:
+                    from ..llm.llm import LLM
+                    self._llm_instance = LLM(**params)
+                    self._llm_init_params = dict(params)
+                    self._using_custom_llm = True
+                    self._wire_deferred_history_callback()
+                except ImportError:
+                    # If LLM class not available, just update the model string
+                    if getattr(self, '_llm_init_params', None) is not None:
+                        self._llm_init_params = dict(params)
 
     @overload
     def start(self, prompt: Optional[str] = None, *, stream: Literal[True], **kwargs: Any) -> Generator[str, None, None]: ...

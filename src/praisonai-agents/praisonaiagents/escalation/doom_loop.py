@@ -117,7 +117,7 @@ class DoomLoopDetector:
         self._loop_events: List[DoomLoopEvent] = []
         self._recovery_attempts: int = 0
         self._start_time: Optional[float] = None
-        self._progress_markers: List[Tuple[str, float]] = []
+        self._progress_markers: List[Tuple[str, int]] = []
         self._current_backoff: float = self.config.initial_backoff
         self._content_chunk_counts: Dict[str, int] = {}  # hash -> count
     
@@ -196,7 +196,7 @@ class DoomLoopDetector:
         Call this when the agent makes real progress (e.g., file modified,
         test passed, user goal partially achieved).
         """
-        self._progress_markers.append((marker, time.time()))
+        self._progress_markers.append((marker, len(self._actions)))
     
     def is_doom_loop(self) -> bool:
         """
@@ -384,23 +384,13 @@ class DoomLoopDetector:
         if len(self._actions) < self.config.max_no_progress_steps:
             return False
         
-        # Only count progress markers within the current no-progress window.
-        # Without this recency filter a single early success would suppress
-        # NO_PROGRESS detection for the rest of the session.
-        # Use the boundary *before* the window (the completion timestamp of the
-        # action immediately preceding it, or 0 if the window is the whole
-        # history) so a marker recorded *during* the window's first action —
-        # whose own record_action timestamp is set at completion, i.e. after the
-        # marker — is still counted rather than filtered out.
-        n = self.config.max_no_progress_steps
-        boundary = self._actions[-n - 1].timestamp if len(self._actions) > n else 0.0
-        recent_markers = [
-            m for (m, ts) in self._progress_markers
-            if ts >= boundary
-        ]
-        if recent_markers:
+        # The latest marker counts if it was recorded during the first
+        # action in the window or later. Completed action counts preserve
+        # this order even when the clock gives both events the same time.
+        window_start = len(self._actions) - self.config.max_no_progress_steps
+        if self._progress_markers and self._progress_markers[-1][1] >= window_start:
             return False
-        
+
         # Check if recent actions produced different results
         recent = self._actions[-self.config.max_no_progress_steps:]
         result_hashes = [a.result_hash for a in recent if a.result_hash]

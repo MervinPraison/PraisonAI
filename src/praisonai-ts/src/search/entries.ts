@@ -30,7 +30,13 @@ export class EntrySearch<T extends EmbeddedEntry> {
   }
 
   async search(items: () => Iterable<T>, query: string, limit: number): Promise<Array<KeywordHit<T>>> {
-    if (!this.embedder) return this.keywords.search(items(), query, limit);
+    const max = Math.floor(limit);
+    if (!(max >= 1)) return [];
+    if (!this.embedder) return this.keywords.search(items(), query, max);
+
+    let empty = true;
+    for (const _ of items()) { empty = false; break; }
+    if (empty) return [];
 
     const { embedder } = this;
     const vector = await embedOnce(embedder, (text) => embedder.embed(text), query);
@@ -42,8 +48,8 @@ export class EntrySearch<T extends EmbeddedEntry> {
       const score = cosineSimilarity(vector, item.embedding);
       if (score >= this.lowest) hits.push({ item, score, exact: false });
     }
-    if (plain.length > 0) hits.push(...this.keywords.search(plain, query, limit));
-    return hits.sort((a, b) => b.score - a.score).slice(0, limit);
+    if (plain.length > 0) hits.push(...this.keywords.search(plain, query, max));
+    return hits.sort((a, b) => b.score - a.score).slice(0, max);
   }
 }
 

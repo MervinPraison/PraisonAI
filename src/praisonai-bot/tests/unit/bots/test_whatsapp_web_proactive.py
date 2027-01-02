@@ -257,3 +257,77 @@ async def test_whatsapp_web_on_message_tracked_in_background_tasks_for_drain(mon
         start_task.cancel()
         await asyncio.gather(msg_task, start_task, return_exceptions=True)
 
+
+@pytest.mark.asyncio
+async def test_whatsapp_chunked_failure_parks_full_unsent_remainder_in_dlq(tmp_path):
+    """When chunk 1 of a 3-chunk WhatsApp Web or Cloud message fails, DLQ must
+    retain chunks[1:] (chunks 1 and 2), not just chunk 1."""
+    from praisonai_bot.bots._dlq import OutboundDLQ
+    from praisonai_bot.bots._resilience import BackoffPolicy
+
+    # WhatsApp Web mode
+    dlq_web = OutboundDLQ(path=tmp_path / "wa_web.sqlite")
+    bot_web = WhatsAppBot(mode="web", agent=object())
+    bot_web.config.max_message_length = 4
+    bot_web._ensure_outbound_resilience()
+    bot_web._outbound_backoff = BackoffPolicy(initial_ms=1, max_ms=2, factor=1.0, max_attempts=1, jitter=0.0)
+    bot_web._outbound_dlq = dlq_web
+
+    web_sent = []
+
+    async def web_send(to, text):
+        if len(web_sent) == 1:
+            raise ConnectionRefusedError("web down")
+        web_sent.append(text)
+        return f"id-{len(web_sent)}"
+
+    bot_web._web_adapter = SimpleNamespace(send_message=web_send)
+    with pytest.raises(ConnectionRefusedError) as exc_web:
+        await bot_web.send_message("15550100", "AAAABBBBCCCC", reply_to="r1")
+    assert getattr(exc_web.value, "_partial_delivery", False) is True
+    assert web_sent == ["AAAA"]
+    web_entries = dlq_web.list()
+    assert len(web_entries) == 1
+    assert web_entries[0].reply_text == "BBBBCCCC"
+    assert web_entries[0].reply_to == ""
+
+    # WhatsApp Cloud mode
+    dlq_cloud = OutboundDLQ(path=tmp_path / "wa_cloud.sqlite")
+    bot_cloud = WhatsAppBot(token="t", phone_number_id="p", agent=object())
+    bot_cloud.config.max_message_length = 4
+    bot_cloud._ensure_outbound_resilience()
+    bot_cloud._outbound_backoff = BackoffPolicy(initial_ms=1, max_ms=2, factor=1.0, max_attempts=1, jitter=0.0)
+    bot_cloud._outbound_dlq = dlq_cloud
+
+    cloud_calls = []
+
+    class _FakeResp:
+        def __init__(self, idx):
+            self._idx = idx
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def json(self):
+            return {"messages": [{"id": f"c-{self._idx}"}]}
+
+    def cloud_post(url, **kwargs):
+        idx = len(cloud_calls)
+        cloud_calls.append(kwargs["json"]["text"]["body"])
+        if idx == 1:
+            raise ConnectionRefusedError("cloud down")
+        return _FakeResp(idx)
+
+    bot_cloud._http_session = SimpleNamespace(post=cloud_post)
+    with pytest.raises(ConnectionRefusedError) as exc_cloud:
+        await bot_cloud.send_message("15550100", "AAAABBBBCCCC", reply_to="r2")
+    assert getattr(exc_cloud.value, "_partial_delivery", False) is True
+    cloud_entries = dlq_cloud.list()
+    assert len(cloud_entries) == 1
+    assert cloud_entries[0].reply_text == "BBBBCCCC"
+    assert cloud_entries[0].reply_to == ""
+
+

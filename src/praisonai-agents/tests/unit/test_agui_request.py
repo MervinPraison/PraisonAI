@@ -327,3 +327,170 @@ def test_client_history_is_persisted_on_session_store_without_auto_save(server):
     assert body.count("CLIENT-REPLY") == 1
     assert body.index("CLIENT-FIRST") < body.index("CLIENT-REPLY") < body.index("AFTER-RESTART")
 
+
+def test_sync_client_history_retries_failed_db_and_store_writes():
+    """Failed DB or session-store writes in _sync_client_history must be retried on the next request."""
+    import asyncio
+    from praisonaiagents.ui.agui.agui import _sync_client_history
+
+    class _FakeDbEntity:
+        def __init__(self):
+            self._db = object()
+            self._db_initialized = True
+            self.auto_save = None
+            self.chat_history = []
+            self.fail_on = {"CLIENT-REPLY"}
+            self.persisted = []
+
+        async def _ainit_db_session(self):
+            pass
+
+        def _replace_chat_history(self, history):
+            self.chat_history = list(history)
+
+        async def _apersist_message(self, role, content, tool_calls=None, tool_call_id=None):
+            if content in self.fail_on:
+                self.fail_on.remove(content)
+                return False
+            self.persisted.append((role, content))
+            return True
+
+    entity = _FakeDbEntity()
+    h1 = [{"role": "user", "content": "CLIENT-FIRST"}, {"role": "assistant", "content": "CLIENT-REPLY"}]
+    asyncio.run(_sync_client_history(entity, h1))
+    assert entity.persisted == [("user", "CLIENT-FIRST")]
+
+    # Next request re-sends prefix + new turn; previously failed CLIENT-REPLY must be retried in order.
+    h2 = h1 + [{"role": "user", "content": "CLIENT-SECOND"}]
+    asyncio.run(_sync_client_history(entity, h2))
+    assert entity.persisted == [
+        ("user", "CLIENT-FIRST"),
+        ("assistant", "CLIENT-REPLY"),
+        ("user", "CLIENT-SECOND"),
+    ]
+
+    # Same guarantee for session-store _persist_messages returning False.
+    class _FakeStoreEntity:
+        def __init__(self):
+            self._db = None
+            self._session_store = object()
+            self._session_store_initialized = True
+            self.auto_save = None
+            self.chat_history = []
+            self.should_fail = True
+            self.persisted = []
+
+        def _replace_chat_history(self, history):
+            self.chat_history = list(history)
+
+        def _persist_messages(self, messages):
+            if self.should_fail:
+                self.should_fail = False
+                return False
+            self.persisted.extend((m["role"], m["content"]) for m in messages)
+            return True
+
+    store_entity = _FakeStoreEntity()
+    asyncio.run(_sync_client_history(store_entity, h1))
+    assert store_entity.persisted == []
+    asyncio.run(_sync_client_history(store_entity, h2))
+    assert store_entity.persisted == [
+        ("user", "CLIENT-FIRST"),
+        ("assistant", "CLIENT-REPLY"),
+        ("user", "CLIENT-SECOND"),
+    ]
+
+
+def test_sync_client_history_pending_subsequence_keeps_later_pending_when_earlier_removed():
+    """If an earlier pending message was removed/edited, later pending messages are still retried."""
+    import asyncio
+    from praisonaiagents.ui.agui.agui import _sync_client_history
+
+    class _FakeDbEntity:
+        def __init__(self, restored, pending):
+            self._db = object()
+            self._db_initialized = True
+            self.auto_save = None
+            self.chat_history = list(restored)
+            self._agui_pending_persist = list(pending)
+            self.persisted = []
+
+        async def _ainit_db_session(self):
+            pass
+
+        def _replace_chat_history(self, history):
+            self.chat_history = list(history)
+
+        async def _apersist_message(self, role, content, tool_calls=None, tool_call_id=None):
+            self.persisted.append((role, content))
+            return True
+
+    m0 = {"role": "user", "content": "M0"}
+    p1 = {"role": "assistant", "content": "P1-DROPPED"}
+    p1_edited = {"role": "assistant", "content": "P1-EDITED"}
+    p2 = {"role": "user", "content": "P2-STILL-PENDING"}
+    m3 = {"role": "assistant", "content": "M3-NEW"}
+
+    # P1 was removed from restored/client history; P2 must still match and persist.
+    entity_dropped = _FakeDbEntity(restored=[m0, p2], pending=[p1, p2])
+    asyncio.run(_sync_client_history(entity_dropped, [m0, p2, m3]))
+    assert entity_dropped.persisted == [
+        ("user", "P2-STILL-PENDING"),
+        ("assistant", "M3-NEW"),
+    ]
+    assert entity_dropped._agui_pending_persist == []
+
+    # P1 was edited in place; P2 must still match and persist.
+    entity_edited = _FakeDbEntity(restored=[m0, p1_edited, p2], pending=[p1, p2])
+    asyncio.run(_sync_client_history(entity_edited, [m0, p1_edited, p2, m3]))
+    assert entity_edited.persisted == [
+        ("user", "P2-STILL-PENDING"),
+        ("assistant", "M3-NEW"),
+    ]
+    assert entity_edited._agui_pending_persist == []
+
+
+def test_sync_client_history_non_bulk_store_partial_failure_does_not_duplicate():
+    """A non-bulk session store failing mid-batch must only retry the unsaved suffix."""
+    import asyncio
+    from praisonaiagents.ui.agui.agui import _sync_client_history
+
+    class _CustomNonBulkStore:
+        def __init__(self):
+            self.fail_once = {"M1"}
+            self.rows = []
+
+        def add_message(self, session_id, role, content):
+            if content in self.fail_once:
+                self.fail_once.remove(content)
+                return False
+            self.rows.append((role, content))
+            return True
+
+    agent = make()
+    store = _CustomNonBulkStore()
+    agent._db = None
+    agent._session_id = "non-bulk-session"
+    agent._session_store = store
+    agent._session_store_initialized = True
+    agent.auto_save = None
+    agent.chat_history = []
+
+    h1 = [
+        {"role": "user", "content": "M0"},
+        {"role": "assistant", "content": "M1"},
+    ]
+    asyncio.run(_sync_client_history(agent, h1))
+    assert store.rows == [("user", "M0")]
+    assert [m["content"] for m in agent._agui_pending_persist] == ["M1"]
+
+    h2 = h1 + [{"role": "user", "content": "M2"}]
+    asyncio.run(_sync_client_history(agent, h2))
+    assert store.rows == [
+        ("user", "M0"),
+        ("assistant", "M1"),
+        ("user", "M2"),
+    ]
+    assert agent._agui_pending_persist == []
+
+

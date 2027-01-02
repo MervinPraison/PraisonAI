@@ -104,10 +104,10 @@ export class MCP extends MCPToolClient {
 
   protected async loadTools(signal: AbortSignal): Promise<void> {
     const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-    const { SSEClientTransport } = await import('@modelcontextprotocol/sdk/client/sse.js');
+    const { connectTimeout, createTransport } = await import('../mcp/connect');
     this.client = createToolDiscoveryClient(Client, { name: 'praisonai-ts-mcp', version: '1.0.0' });
-    const transport = new SSEClientTransport(new URL(this.url));
-    const { tools } = await discoverMcpTools(this.client, transport, signal);
+    const transport = await createTransport({ type: 'sse', url: this.url });
+    const { tools } = await discoverMcpTools(this.client, transport, signal, connectTimeout(transport));
     this.tools = tools.map((t: MCPToolInfo) => new MCPTool(t, this.client as Client));
 
     if (this.debug) console.log(`Initialized MCP with ${this.tools.length} tools`);

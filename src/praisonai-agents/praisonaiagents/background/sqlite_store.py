@@ -129,8 +129,8 @@ class SqliteBackgroundJobStore:
     def delete_older_than(self, ts: float) -> int:
         """Delete terminal jobs completed before ``ts``; return rows removed.
 
-        Completed jobs with an undelivered ``origin`` are kept so restart
-        reconciliation can still re-deliver them.
+        ``COMPLETED`` or ``LOST`` jobs with an undelivered ``origin`` are kept
+        so restart reconciliation can still re-deliver them.
         """
         with self._lock:
             cur = self._conn.execute(
@@ -138,13 +138,14 @@ class SqliteBackgroundJobStore:
                 DELETE FROM background_jobs
                 WHERE completed_at IS NOT NULL AND completed_at < ?
                   AND status NOT IN (?, ?)
-                  AND NOT (status = ? AND delivered = 0 AND origin IS NOT NULL)
+                  AND NOT (status IN (?, ?) AND delivered = 0 AND origin IS NOT NULL)
                 """,
                 (
                     ts,
                     JobStatus.PENDING.value,
                     JobStatus.RUNNING.value,
                     JobStatus.COMPLETED.value,
+                    JobStatus.LOST.value,
                 ),
             )
         return cur.rowcount

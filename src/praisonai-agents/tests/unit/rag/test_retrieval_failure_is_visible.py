@@ -81,3 +81,46 @@ def test_a_later_success_clears_the_previous_error():
     second = r.retrieve("q", top_k=3)
     assert second.retrieval_failed is False
     assert second.error is None
+
+
+@pytest.mark.parametrize("reason", ["index offline", ""])
+def test_serialized_search_error_matches_typed_result(reason):
+    from praisonaiagents.knowledge.models import SearchResult
+
+    class Store:
+        result = SearchResult(metadata={"error": reason})
+
+        def search(self, *args, **kwargs):
+            return self.result
+
+    store = Store()
+    retriever = SmartRetriever(store)
+    typed = retriever.retrieve("refunds")
+    store.result = store.result.to_dict()
+    serialized = retriever.retrieve("refunds")
+    assert serialized.retrieval_failed
+    assert serialized.error == typed.error == serialized.metadata["retrieval_error"]
+    assert serialized.chunks == typed.chunks == []
+
+    store.result = {"results": [], "metadata": {}}
+    assert not retriever.retrieve("refunds").retrieval_failed
+
+
+def test_envelope_error_does_not_drop_partial_hits():
+    class Store:
+        def search(self, *args, **kwargs):
+            return {"results": [{"text": "partial evidence"}], "metadata": {"error": "shard offline"}}
+
+    result = SmartRetriever(Store()).retrieve("refunds")
+    assert result.retrieval_failed and result.error == "shard offline"
+    assert [chunk["text"] for chunk in result.chunks] == ["partial evidence"]
+
+
+def test_chunk_error_metadata_is_not_a_store_failure():
+    class Store:
+        def search(self, *args, **kwargs):
+            return {"text": "incident report", "metadata": {"error": "payment failed"}}
+
+    result = SmartRetriever(Store()).retrieve("incident")
+    assert not result.retrieval_failed
+    assert result.chunks[0]["metadata"]["error"] == "payment failed"

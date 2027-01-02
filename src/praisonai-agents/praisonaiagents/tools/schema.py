@@ -22,11 +22,54 @@ import functools
 import inspect
 import logging
 import re
+import sys
 import types
 import weakref
 from typing import Any, Union, Literal, get_origin, get_args, get_type_hints, Callable, Dict, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_type_hints(func: Any, *, include_extras: bool = False) -> Dict[str, Any]:
+    """``get_type_hints(func)``, keeping the hints that resolve when another one does not.
+
+    With postponed annotations, one name that is only imported under
+    ``TYPE_CHECKING`` or local to a factory makes ``get_type_hints()`` raise for
+    the whole function. The tool must still offer every parameter, so each
+    annotation is then resolved on its own and the ones that fail are left out.
+    """
+    try:
+        return get_type_hints(func, include_extras=include_extras)
+    except Exception as e:  # noqa: BLE001 - evaluates the author's annotations
+        logger.debug("Could not resolve every type hint of %r: %s", getattr(func, "__name__", func), e)
+    try:
+        annotations = dict(getattr(func, "__annotations__", None) or {})
+    except Exception:  # noqa: BLE001 - lazy annotations may raise on access
+        return {}
+    if not annotations:
+        return {}
+    try:
+        unwrapped = inspect.unwrap(func)
+    except ValueError:
+        unwrapped = func
+    globalns = getattr(unwrapped, "__globals__", None)
+    if globalns is None:
+        module = sys.modules.get(getattr(unwrapped, "__module__", None) or "")
+        globalns = getattr(module, "__dict__", None)
+    if globalns is None:
+        globalns = {}
+
+    def probe():
+        """Holds one annotation at a time."""
+
+    hints: Dict[str, Any] = {}
+    for name, annotation in annotations.items():
+        probe.__annotations__ = {name: annotation}
+        try:
+            hints.update(get_type_hints(probe, globalns=globalns, include_extras=include_extras))
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Type hint %r of %r is left out: %s", name, getattr(func, "__name__", func), e)
+    return hints
 
 
 def annotation_to_json_schema(annotation: Any) -> dict:
@@ -540,12 +583,8 @@ def _named_function(tool: Any) -> Any:
     else:
         owner = inner if hasattr(inner, "__name__") else type(inner).__call__
         doc = owner.__doc__ or inner.__doc__
-    try:
-        # Unlike inspect.get_annotations(), this also resolves the name in Optional["Item"].
-        annotations = get_type_hints(owner, include_extras=True)
-    except Exception as e:  # noqa: BLE001 - evaluates the author's text; the signature has the raw ones
-        logger.debug("Could not resolve the type hints of tool %r: %s", name, e)
-        annotations = {}
+    # Unlike inspect.get_annotations(), this also resolves the name in Optional["Item"].
+    annotations = resolve_type_hints(owner, include_extras=True)
     # The model names every argument, also one that the callable takes by position only.
     by_position = any(p.kind is p.POSITIONAL_ONLY for p in signature.parameters.values())
     signature = signature.replace(parameters=[
@@ -664,11 +703,7 @@ def build_tool_definition(
     docstring = inspect.getdoc(func)
     param_descriptions = _parse_docstring_args(docstring)
 
-    # Resolve type hints once; fall back to raw annotations if resolution fails
-    try:
-        hints = get_type_hints(func) if getattr(func, "__annotations__", None) else {}
-    except (NameError, TypeError, AttributeError):
-        hints = getattr(func, "__annotations__", {}) or {}
+    hints = resolve_type_hints(func)
 
     parameters: Dict[str, Any] = {
         "type": "object",

@@ -67,7 +67,16 @@ export function sharesMemory(agent: Agent): boolean {
  * When a function made `template`, the function makes this one as well.
  */
 export function forkAgent(template: any, sessionId?: string): any {
-    const fork: Agent = makerOf(template)?.() ?? copyInstance(template);
+    const maker = makerOf(template);
+    if (!maker && isSdkAgent(template)) {
+        for (const k of ['chat', 'stream', 'streamEvents', 'start']) {
+            const desc = Object.getOwnPropertyDescriptor(template, k);
+            if (desc && (typeof desc.value === 'function' || typeof desc.get === 'function')) {
+                throw new Error(`Agent has own '${k}'; pass a factory function (() => new ...) instead.`);
+            }
+        }
+    }
+    const fork: Agent = maker?.() ?? copyInstance(template);
     if (!isSdkAgent(fork)) return fork;
     const fields = fork as unknown as Record<string, any>;
     for (const key of PER_SESSION_HELPERS) {

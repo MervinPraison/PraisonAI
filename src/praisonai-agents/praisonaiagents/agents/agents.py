@@ -444,9 +444,10 @@ def _execute_task_handler(agents_instance, task_id):
 
     task = agents_instance.tasks[task_id]
     context = _build_handler_context(agents_instance, task)
-    result = _start_handler(task.handler, context)
-    if asyncio.iscoroutine(result):
-        result = _resolve_coroutine_sync(result)
+    with agents_instance._track_task_history(getattr(task, "agent", None)):
+        result = _start_handler(task.handler, context)
+        if asyncio.iscoroutine(result):
+            result = _resolve_coroutine_sync(result)
     return _finalize_task_handler_result(agents_instance, task, result)
 
 
@@ -461,9 +462,10 @@ async def _aexecute_task_handler(agents_instance, task_id):
 
     task = agents_instance.tasks[task_id]
     context = _build_handler_context(agents_instance, task)
-    result = _start_handler(task.handler, context)
-    if asyncio.iscoroutine(result):
-        result = await result
+    with agents_instance._track_task_history(getattr(task, "agent", None)):
+        result = _start_handler(task.handler, context)
+        if asyncio.iscoroutine(result):
+            result = await result
     return _finalize_task_handler_result(agents_instance, task, result)
 
 
