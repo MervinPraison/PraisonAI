@@ -220,7 +220,8 @@ class BackgroundHandler:
         """Print success message."""
         try:
             from rich.console import Console
-            Console().print(f"[green]✓[/green] {message}")
+            from rich.markup import escape
+            Console().print(f"[green]✓[/green] {escape(str(message))}")
         except ImportError:
             print(f"✓ {message}")
     
@@ -228,7 +229,8 @@ class BackgroundHandler:
         """Print error message."""
         try:
             from rich.console import Console
-            Console().print(f"[red]✗[/red] {message}")
+            from rich.markup import escape
+            Console().print(f"[red]✗[/red] {escape(str(message))}")
         except ImportError:
             print(f"✗ {message}")
 

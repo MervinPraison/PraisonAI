@@ -229,7 +229,8 @@ class JsonSettingsHandler:
         """Print error message."""
         try:
             from rich.console import Console
-            Console().print(f"[red]Error: {message}[/red]")
+            from rich.markup import escape
+            Console().print(f"[red]Error: {escape(str(message))}[/red]")
         except ImportError:
             print(f"Error: {message}")
     
@@ -237,6 +238,7 @@ class JsonSettingsHandler:
         """Print success message."""
         try:
             from rich.console import Console
-            Console().print(f"[green]✓ {message}[/green]")
+            from rich.markup import escape
+            Console().print(f"[green]✓ {escape(str(message))}[/green]")
         except ImportError:
             print(f"✓ {message}")

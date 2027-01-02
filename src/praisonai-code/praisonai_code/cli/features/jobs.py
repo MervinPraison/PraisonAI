@@ -520,7 +520,8 @@ class JobsHandler:
         """Print success message."""
         try:
             from rich.console import Console
-            Console().print(f"[green]✓[/green] {message}")
+            from rich.markup import escape
+            Console().print(f"[green]✓[/green] {escape(str(message))}")
         except ImportError:
             print(f"✓ {message}")
     
@@ -528,7 +529,8 @@ class JobsHandler:
         """Print error message."""
         try:
             from rich.console import Console
-            Console().print(f"[red]✗[/red] {message}")
+            from rich.markup import escape
+            Console().print(f"[red]✗[/red] {escape(str(message))}")
         except ImportError:
             print(f"✗ {message}")
     
@@ -536,7 +538,8 @@ class JobsHandler:
         """Print info message."""
         try:
             from rich.console import Console
-            Console().print(f"[blue]ℹ[/blue] {message}")
+            from rich.markup import escape
+            Console().print(f"[blue]ℹ[/blue] {escape(str(message))}")
         except ImportError:
             print(f"ℹ {message}")
 
