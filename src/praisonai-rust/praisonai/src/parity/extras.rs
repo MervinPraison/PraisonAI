@@ -654,29 +654,29 @@ pub fn error_logs() -> Vec<String> {
 // Presets
 // =============================================================================
 
-lazy_static::lazy_static! {
-    /// The presets of [`crate::presets::AUTONOMY_PRESETS`], and three other
-    /// names for them that also have `max_iterations`: `full`, `supervised` and
-    /// `minimal`.
-    pub static ref AUTONOMY_PRESETS: HashMap<String, HashMap<String, serde_json::Value>> = {
-        let mut presets: HashMap<String, HashMap<String, serde_json::Value>> =
-            super::param_resolver::preset_values(&crate::presets::AUTONOMY_PRESETS)
-                .into_iter()
-                .filter_map(|(name, preset)| Some((name, serde_json::from_value(preset).ok()?)))
-                .collect();
-        for (alias, name, max_iterations) in [
-            ("full", "full_auto", 100),
-            ("supervised", "auto_edit", 10),
-            ("minimal", "suggest", 1),
-        ] {
-            if let Some(mut preset) = presets.get(name).cloned() {
-                preset.insert("max_iterations".to_string(), serde_json::json!(max_iterations));
-                presets.insert(alias.to_string(), preset);
-            }
+/// The presets of [`crate::presets::AUTONOMY_PRESETS`], and three other
+/// names for them that also have `max_iterations`: `full`, `supervised` and
+/// `minimal`.
+pub static AUTONOMY_PRESETS: std::sync::LazyLock<
+    HashMap<String, HashMap<String, serde_json::Value>>,
+> = std::sync::LazyLock::new(|| {
+    let mut presets: HashMap<String, HashMap<String, serde_json::Value>> =
+        super::param_resolver::preset_values(&crate::presets::AUTONOMY_PRESETS)
+            .into_iter()
+            .filter_map(|(name, preset)| Some((name, serde_json::from_value(preset).ok()?)))
+            .collect();
+    for (alias, name, max_iterations) in [
+        ("full", "full_auto", 100),
+        ("supervised", "auto_edit", 10),
+        ("minimal", "suggest", 1),
+    ] {
+        if let Some(mut preset) = presets.get(name).cloned() {
+            preset.insert("max_iterations".to_string(), serde_json::json!(max_iterations));
+            presets.insert(alias.to_string(), preset);
         }
-        presets
-    };
-}
+    }
+    presets
+});
 
 /// Recommended prompt prefix for handoff instructions
 pub const RECOMMENDED_PROMPT_PREFIX: &str = r#"You are a helpful assistant that can hand off tasks to other specialized agents.

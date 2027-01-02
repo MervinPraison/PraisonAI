@@ -6,7 +6,7 @@
 //! - Display functions and callback registration
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use crate::display;
 use crate::sync::{read, write};
@@ -15,18 +15,16 @@ use crate::sync::{read, write};
 // Global State
 // =============================================================================
 
-lazy_static::lazy_static! {
-    /// Global error logs
-    static ref ERROR_LOGS: RwLock<Vec<ErrorLog>> = RwLock::new(Vec::new());
-    
-    /// Sync display callbacks registry
-    static ref SYNC_DISPLAY_CALLBACKS: RwLock<HashMap<String, Arc<dyn DisplayCallback>>> = 
-        RwLock::new(HashMap::new());
-    
-    /// Async display callbacks registry  
-    static ref ASYNC_DISPLAY_CALLBACKS: RwLock<HashMap<String, Arc<dyn AsyncDisplayCallback>>> = 
-        RwLock::new(HashMap::new());
-}
+/// Global error logs
+static ERROR_LOGS: RwLock<Vec<ErrorLog>> = RwLock::new(Vec::new());
+
+/// Sync display callbacks registry
+static SYNC_DISPLAY_CALLBACKS: LazyLock<RwLock<HashMap<String, Arc<dyn DisplayCallback>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Async display callbacks registry
+static ASYNC_DISPLAY_CALLBACKS: LazyLock<RwLock<HashMap<String, Arc<dyn AsyncDisplayCallback>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Error logs kept; the oldest are dropped first.
 const MAX_ERROR_LOGS: usize = 1000;

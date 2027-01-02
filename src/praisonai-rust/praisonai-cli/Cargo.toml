@@ -21,7 +21,15 @@ path = "src/main.rs"
 praisonai = { path = "../praisonai", version = "0.6.0" }
 
 # Async runtime
-tokio = { workspace = true }
+tokio = { workspace = true, features = [
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "fs",
+    "signal",
+    "macros",
+] }
 futures = { workspace = true }
 
 # CLI parsing
@@ -37,6 +45,9 @@ anyhow = { workspace = true }
 
 # Logging
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net"] }
 
 [features]
 default = []

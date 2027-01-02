@@ -21,7 +21,17 @@ new_ret_no_self = "allow"
 
 [dependencies]
 # Async runtime
-tokio = { workspace = true }
+tokio = { workspace = true, features = [
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "fs",
+    "io-util",
+    "io-std",
+    "process",
+    "macros",
+] }
 async-trait = { workspace = true }
 futures = { workspace = true }
 
@@ -57,9 +67,8 @@ dirs = "6"
 # Regex for policy matching
 regex = "1"
 
-# Lazy static initialization
+# Lazy static initialization (retained for public `once_cell::sync::Lazy` statics)
 once_cell = "1"
-lazy_static = "1"
 
 # TOML parsing for config
 toml = { version = "0.8", default-features = false, features = ["parse"] }
@@ -70,6 +79,7 @@ praisonai-derive = { path = "../praisonai-derive", version = "=0.6.0" }
 [dev-dependencies]
 # The examples and the test for tools that return `anyhow::Result`
 anyhow = { workspace = true }
+tokio = { workspace = true, features = ["net", "macros"] }
 tracing-subscriber = { workspace = true }
 
 [features]
