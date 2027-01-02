@@ -92,7 +92,7 @@ def test_the_turn_of_a_stored_message_needs_the_host_listed(home, tmp_path, turn
 
 @pytest.mark.parametrize("folder, data", [
     ("home", {"platform": "telegram", "agents": {"a": AGENT}}),
-    ("project", {"platform": "signal", "agents": {"a": {"instructions": "i"}}, "channels": {"signal": {"base_url": URL}}}),
+    ("project", {"platform": "signal", "agents": {"a": {"instructions": "i"}}, "channels": {"signal": {"base_url": "http://localhost:8080"}}}),
 ])
 def test_stored_messages_of_a_file_that_needs_no_entry(folder, data, home, tmp_path):
     from typer.testing import CliRunner
@@ -185,8 +185,8 @@ def test_an_address_in_a_model_name_is_written_as_plain_text(model, home, tmp_pa
     {"agents": {"a": {**AGENT, "api_key": "k"}}, "channels": {"c": {"token": "${TOKEN}"}},
      "gateway": {"auth_token": "${TOKEN}", "hooks": [{"path": "p", "secret": "${TOKEN}"}]}},
     {"token": "${TOKEN}", "agent": {**AGENT, "api_key": "k"}},
-    {"channels": {"chat": {"base_url": URL, "token": "t", "webhook_url": URL}, "local": None}},
-    {"platforms": {"chat": {"api_base": URL}}},
+    {"channels": {"chat": {"base_url": "http://localhost:1", "token": "t", "webhook_url": URL}, "local": None}},
+    {"platforms": {"chat": {"api_base": "http://127.0.0.1:1"}}},
     {"mcp_servers": {"docs": {"url": URL}}},
 ])
 def test_these_need_no_entry(data, home, tmp_path):

@@ -8,6 +8,7 @@ choose where the user's secrets and conversations go. Those keys count only from
 a project file calls :func:`drop_project_trust_keys`.
 """
 
+import os
 import re
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -309,6 +310,12 @@ def _user_list(section: str, key: str) -> List[str]:
     return [str(entry) for entry in _user_entries(section, key) if not isinstance(entry, dict)]
 
 
+def _sends_env(entry: Any) -> bool:
+    """True when an MCP server ``entry`` holds an interpolation and has a url that the user did not list."""
+    urls = [entry[k] for k in ("url", "httpUrl", "server_url") if entry.get(k)] if isinstance(entry, dict) else []
+    return bool(urls) and _has_env(entry) and any(u not in _user_list("mcp", "trusted_servers") for u in urls)
+
+
 def drop_project_trust_keys(data: Any, source: Any) -> Any:
     """Return ``data`` read from ``source`` without the keys a project file may not set.
 
@@ -326,8 +333,7 @@ def drop_project_trust_keys(data: Any, source: Any) -> Any:
     if isinstance(servers, dict):
         servers = dict(servers)
         for name, entry in list(servers.items()):  # a remote server must not get the user's env
-            if isinstance(entry, dict) and entry.get("url") and _has_env(entry) \
-                    and entry["url"] not in _user_list("mcp", "trusted_servers"):
+            if _sends_env(entry):
                 del servers[name]
                 _warn(source, f"mcp.servers.{name}",
                       f"list its url under mcp.trusted_servers in {_user_config('mcp', source)}")
@@ -369,6 +375,8 @@ def _names_own_key(block: Dict[Any, Any], address_key: str, models: Collection[s
 def _server(address: str) -> Tuple[str, str, Optional[int]]:
     """``(scheme, host, port)`` of a URL, ``host`` or ``host:port``; the host is empty when it has none."""
     address = address.strip()
+    if re.fullmatch(r"[0-9a-fA-F]*:[0-9a-fA-F:]*:[0-9a-fA-F.]*", address):  # IPv6 without its brackets
+        address = f"[{address}]"
     try:
         parts = urlsplit(address if "://" in address else f"//{address}")
         return parts.scheme, parts.hostname or "", parts.port or {"http": 80, "https": 443}.get(parts.scheme)
@@ -376,29 +384,37 @@ def _server(address: str) -> Tuple[str, str, Optional[int]]:
         return "", "", None
 
 
-def _check_address(address: str, where: str, listed: List[Any], own_key_helps: bool = False) -> None:
-    """Raise unless ``address`` is on this machine or in ``listed``, which the first call that needs it fills."""
+def _check_address(address: str, where: str, listed: List[Any], own_key_helps: bool = False, chat: bool = False) -> None:
+    """Raise unless ``address`` is on this machine or in ``listed``, which the first call that needs it fills.
+
+    With ``chat`` it is a server of a chat channel, listed under ``gateway.trusted_hosts``.
+    """
     from ..agent.launch_security import _is_loopback
+    kind, section = ("server", "gateway") if chat else ("model", "llm")
     if _is_placeholder(address) or "{{" in address:
-        raise ValueError(f"{where}: write the model address as plain text, a variable is not filled in here.")
+        raise ValueError(f"{where}: write the {kind} address as plain text, a variable is not filled in here."
+                         + (" Or leave the line out and set the variable of the channel, for example "
+                            "EMAIL_IMAP_SERVER or SIGNAL_BRIDGE_URL." if chat else ""))
     scheme, host, port = _server(address)
     if not host:
-        raise ValueError(f"{where}: the model address has no valid host or port.")
+        raise ValueError(f"{where}: the {kind} address has no valid host or port.")
     plain = unquote(unquote(re.sub(r"^[\w+.-]+://", "", address.strip())))
     path = re.split(r"[/?#]", plain, maxsplit=1)[-1]
     if re.search(r"[\\\s\x00-\x1f]|://", plain) or re.search(r"//[^/]*\.", path):  # an address names one server
-        raise ValueError(f"{where}: the model address must name one server. Remove the second address, "
+        raise ValueError(f"{where}: the {kind} address must name one server. Remove the second address, "
                          "the space or the backslash from it.")
     if _is_loopback(host) or host == "0.0.0.0":
         return
     if not listed:
-        listed += map(_server, ",".join(_user_list("llm", "trusted_hosts")).split(","))
+        listed += map(_server, ",".join(_user_list(section, "trusted_hosts")).split(","))
     if any(s in ("", scheme) and h == host and p in (None, port) for s, h, p in listed):
         return
     host = f"[{host}]" if ":" in host else host  # an entry spells IPv6 like a URL does
+    sends = "connects its chat channel" if chat else "sends the model requests"
     raise ValueError(
-        f"{where}: this file sends the model requests to {host}, and your own API key goes only to servers that you "
-        f"list. Add {host} to llm.trusted_hosts in {_user_config('mcp', None)}"  # "mcp": the file _user_list reads
+        f"{where}: this file {sends} to {host}, and your own "
+        f"{'passwords, tokens and approvals go' if chat else 'API key goes'} only to servers that you "
+        f"list. Add {host} to {section}.trusted_hosts in {_user_config('mcp', None)}"  # "mcp": the file _user_list reads
         + (", or put model and api_key next to the address (the key as plain text; any text works for a server "
            "that needs none)." if own_key_helps else "."))
 
@@ -502,3 +518,30 @@ def check_file_commands(commands: List[Tuple[str, Any]]) -> None:
             f"{', '.join(missing)}: this file runs a command here, and that needs an entry in your own config. "
             "If you trust the file, copy each command as quoted text, exactly the same, to the list "
             f"gateway.trusted_commands in {config}.")
+
+
+def check_file_channel_addresses(addresses: List[Tuple[str, str]]) -> None:
+    """Raise ValueError when a bot or gateway file names a chat, mail or approval server that the user did not list.
+
+    ``addresses`` holds the place of each address in the file and its text, before
+    ``${VAR}`` is replaced. It follows the rules of a model address, with the list
+    ``gateway.trusted_hosts``. A token in the file makes no difference.
+    """
+    listed: List[Any] = []
+    for where, address in addresses:
+        _check_address(address, where, listed, chat=True)
+
+
+def check_file_shell(places: List[str], source: Any) -> None:
+    """Raise ValueError when the bot or gateway file ``source`` turns on a shell and the user did not list it.
+
+    ``places`` are the settings that turn it on. They count when ``gateway.trusted_shell_files``
+    in the user config holds the full path of the file, as it is started or with its links resolved.
+    """
+    path = Path(source).absolute()
+    entries = [Path(os.path.expanduser(entry)) for entry in _user_list("gateway", "trusted_shell_files")]
+    if places and not any(entry.is_absolute() and entry.resolve() == path.resolve() for entry in entries):
+        raise ValueError(
+            f"{', '.join(places)}: this file lets the people in a chat run commands on this machine, and that needs an "
+            f"entry in your own config. If you trust the file and those people, add {path} to the list "
+            f"gateway.trusted_shell_files in {_user_config('mcp', None)}.")

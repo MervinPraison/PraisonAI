@@ -15,6 +15,7 @@ as before.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
@@ -126,11 +127,38 @@ def _commands(raw: Dict[str, Any]) -> List[Tuple[str, Any]]:
     return found
 
 
+#: A channel setting that names a server, except where the bot itself listens.
+_SERVER_KEY = re.compile(r"(url|uri|endpoint|server|host|api_base|api_root)$", re.I)
+_LISTENS = ("host", "bind_host", "webhook_host", "approval_http_host",
+            "sender_auth_server")  # the last one is only compared with a mail header
+_DEFAULTS = ("imap.gmail.com", "smtp.gmail.com")  # what the email channel uses without the setting
+#: The same as leaving the setting out: the channel reads this variable itself.
+_OWN_VARIABLE = {"imap_server": "${EMAIL_IMAP_SERVER}", "smtp_server": "${EMAIL_SMTP_SERVER}",
+                 "bridge_url": "${SIGNAL_BRIDGE_URL}", "approval_webhook_url": "${APPROVAL_WEBHOOK_URL}"}
+
+
+def _channel_addresses(raw: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """The servers that the channels of *raw* connect to, each with its place in the file."""
+    found = []
+    for section in ("channels", "platforms"):
+        for name, channel in _entries(raw.get(section)):
+            for key, value in _entries(channel):
+                key = str(key)
+                if not isinstance(value, str) or not value or not _SERVER_KEY.search(key) or key in _LISTENS:
+                    continue
+                if key == "webhook_url":  # the bot's own public address; only its host may come from a variable
+                    if "${" not in value or re.fullmatch(r"(https?://)?\$\{[^}]*\}(:\d+)?(/[^$]*)?", value):
+                        continue
+                if value.lower() not in _DEFAULTS and value != _OWN_VARIABLE.get(key):
+                    found.append((f"{section}.{name}.{key}", value))
+    return found
+
+
 def _check_model_addresses(raw: Dict[str, Any]) -> None:
     """Raise ValueError when *raw* names a model server that the user did not list."""
     from praisonaiagents.config.trust import check_file_model_addresses
 
-    # The address of a channel is a chat server; blocks below it can name a model.
+    # The address of a channel is a chat server (see _channel_addresses); blocks below it can name a model.
     checked = dict(raw)
     for section in ("channels", "platforms"):
         if isinstance(raw.get(section), dict):
@@ -148,33 +176,45 @@ def _check_model_addresses(raw: Dict[str, Any]) -> None:
                              "${NAME}, which can bring in a value of your environment.") from None
 
 
-def load_config_to_run(path: str) -> Any:
+def load_config_to_run(path: str, *, runs_as: Optional[str] = None) -> Any:
     """Load *path* like :func:`load_composed_yaml`, for a caller that acts on its settings.
 
     A file in the user's own ``~/.praisonai`` folder counts as the user's
-    config. Any other file follows the lists in that config.
+    config. Any other file follows the lists in that config. ``runs_as`` is the
+    name that a backup at *path* will have.
 
     Raises:
         ValueError: The file asks for something that the user did not list.
     """
     raw = load_composed_yaml(path)
-    check_config_to_run(raw, path)
+    check_config_to_run(raw, path, runs_as=runs_as)
     return raw
 
 
-def check_config_to_run(raw: Any, path: str) -> None:
+def check_config_to_run(raw: Any, path: str, *, runs_as: Optional[str] = None) -> None:
     """The checks of :func:`load_config_to_run`, on a mapping that is to be saved to *path* or was read from it.
 
     Raises:
         ValueError: The mapping asks for something that the user did not list.
     """
-    from praisonaiagents.config.trust import check_file_commands, is_user_source
+    from praisonaiagents.config.trust import (
+        check_file_channel_addresses, check_file_commands, check_file_shell, is_user_source,
+    )
+    from praisonaiagents.mcp.trust import check_file_mcp_servers
 
     if not isinstance(raw, dict) or is_user_source(os.path.realpath(path)):
         return
     try:
         _check_model_addresses(raw)
         check_file_commands(_commands(raw))
+        check_file_mcp_servers(raw.get("mcp_servers"), path)
+        check_file_channel_addresses(_channel_addresses(raw))
+        # Any value that is not empty counts, as in the gateway.
+        shell = [f"{where}.allow_shell".strip(".") for where, node in _walk(raw)
+                 if isinstance(node, dict) and node.get("allow_shell")]
+        if isinstance(raw.get("agent"), dict) and raw["agent"].get("auto_approve"):
+            shell.append("agent.auto_approve")  # the agent of `bot start` has a shell tool
+        check_file_shell(shell, runs_as or path)
     except ValueError as exc:
         raise ValueError(f"{path}: {exc}") from None
 

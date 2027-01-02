@@ -41,6 +41,7 @@ channels:
   slack:
     token: "${SLACK_BOT_TOKEN}"
     app_token: "${SLACK_APP_TOKEN}"
+    # Outside ~/.praisonai, add the full path of this file to gateway.trusted_shell_files in ~/.praisonai/config.yaml
     allow_shell: true
     auto_approve_shell: true
     routing:
