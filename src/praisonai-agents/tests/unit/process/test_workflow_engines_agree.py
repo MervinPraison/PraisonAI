@@ -191,3 +191,31 @@ def test_async_execution_tasks_are_not_reset():
     ])
     assert ran.order == ["a", "b"]
     assert ran.statuses["a"] == "completed"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_context_is_built_when_the_task_runs(is_async):
+    """A team may still be running an earlier task when the next id is yielded."""
+    first, second = Task(name="a", description="a", next_tasks=["b"]), Task(name="b", description="b")
+    first.id, second.id = "0", "1"
+    process = Process(tasks={"0": first, "1": second}, agents=[])
+    seen = []
+
+    def run(task_id):
+        if task_id == "1":
+            first.result = TaskOutput(description="", raw="arrived late", agent="x")
+            seen.append(second._execution_context_builder(second))
+        process.tasks[task_id].status = "completed"
+
+    async def drive_async():
+        async for task_id in process.aworkflow():
+            run(task_id)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        if is_async:
+            asyncio.run(drive_async())
+        else:
+            for task_id in process.workflow():
+                run(task_id)
+    assert "a: arrived late" in seen[0]
