@@ -32,9 +32,10 @@ Usage in a bot handler::
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Any
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Any
 
 if TYPE_CHECKING:
     from ..gateway.protocols import (
@@ -212,6 +213,32 @@ def clear_session_context(token: Token) -> None:
     except (LookupError, ValueError):
         # Token from a different context; reset to empty
         _CTX.set(SessionContext())
+
+
+# The turn that started a background job. Only the routing of an approval reads it:
+# tools in the job see no chat turn.
+_APPROVAL_TURN: ContextVar[Optional[SessionContext]] = ContextVar(
+    "praisonai_approval_turn", default=None
+)
+
+
+def get_approval_turn() -> SessionContext:
+    """The chat turn an approval is asked for.
+
+    The current one, else the one that started the background job this runs in.
+    """
+    current = _CTX.get()
+    return current if current.platform else _APPROVAL_TURN.get() or current
+
+
+@contextmanager
+def approval_turn(turn: SessionContext) -> Iterator[None]:
+    """Keep *turn* for approvals asked inside a background job."""
+    token = _APPROVAL_TURN.set(turn)
+    try:
+        yield
+    finally:
+        _APPROVAL_TURN.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +451,8 @@ __all__ = [
     "set_session_context",
     "get_session_context",
     "clear_session_context",
+    "get_approval_turn",
+    "approval_turn",
     "register_outbound_messenger",
     "get_outbound_messenger",
     "clear_outbound_messenger",

@@ -159,3 +159,45 @@ def test_a_tool_call_in_a_real_bot_turn_is_asked_in_that_chat(sync):
 
     asyncio.run(run())
     assert seen == ["-100"]
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_a_sub_agent_is_asked_in_that_chat(monkeypatch, background):
+    """A background sub-agent's tool asks for the turn that started it."""
+    from praisonaiagents import Agent
+    from praisonaiagents.tools.subagent_tool import create_subagent_tool
+
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "999")
+    backend = _wire("telegram", approval_channel="origin", approval_users="111")
+    sent, ran = [], []
+
+    async def send(target, presentation):
+        sent.append(str(target))
+        return "1"
+
+    backend._channel_send_func = send
+    backend._timeout = 0.05
+
+    def execute_command(command: str) -> str:
+        """Run a command."""
+        ran.append(command)
+        return "ok"
+
+    class Child:
+        def chat(self, prompt):
+            child = Agent(name="sub", model="gpt-4o-mini", tools=[execute_command], approval=backend)
+            return str(child.execute_tool("execute_command", {"command": "ls"}))
+
+    tool = create_subagent_tool(agent_factory=lambda **kwargs: Child())
+    token = set_session_context(**_turn("111"))
+    try:
+        result = tool["function"](task="list", background=background)
+    finally:
+        clear_session_context(token)
+    if background:
+        from praisonaiagents.background.job_manager import get_job_manager
+
+        result = get_job_manager().get_result(result["job_id"], timeout=10)
+
+    assert result["success"], result
+    assert set(sent) == {"-100"} and ran == []  # asked there, and not run unanswered

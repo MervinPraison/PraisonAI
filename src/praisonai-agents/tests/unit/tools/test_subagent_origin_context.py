@@ -192,3 +192,53 @@ def test_origin_account_is_the_turns_own_only(kwargs, expected):
     handle = _spawn_in_turn(_FakeMessenger(), account="work", **kwargs)
     info = _wait_info(handle["job_id"])
     assert info.origin["account"] == expected
+
+
+def _seen_in_background(tool_kwargs=None):
+    """What a background sub-agent sees: (turn context, approval turn)."""
+    from praisonaiagents.session.context import get_approval_turn, get_session_context
+
+    seen = []
+
+    class _Looks:
+        def __init__(self, nest):
+            self.nest = nest
+
+        def chat(self, prompt):
+            if self.nest:
+                inner = create_subagent_tool(agent_factory=lambda **kw: _Looks(False))
+                handle = inner["function"](task="inner", background=True)
+                get_job_manager().get_result(handle["job_id"], timeout=5)
+            else:
+                seen.append((get_session_context(), get_approval_turn()))
+            return "done"
+
+    tool = create_subagent_tool(agent_factory=lambda **kw: _Looks(bool(tool_kwargs)))
+    ctx = set_session_context(
+        platform="telegram", chat_id="100", thread_id="7", user_id="alice",
+        session_id="conv-1",
+    )
+    try:
+        handle = tool["function"](task="look", background=True)
+    finally:
+        clear_session_context(ctx)
+    get_job_manager().get_result(handle["job_id"], timeout=5)
+    return seen[0]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_background_job_keeps_who_asked_for_approvals_only(nested):
+    turn, asked = _seen_in_background({"nested": True} if nested else None)
+
+    assert (asked.platform, asked.chat_id, asked.thread_id, asked.user_id) == (
+        "telegram", "100", "7", "alice",
+    )
+    # Other tools see what they saw before: no chat turn.
+    assert (turn.platform, turn.chat_id, turn.thread_id, turn.user_id) == ("", "", "", "")
+
+
+def test_approval_turn_does_not_outlive_the_job():
+    from praisonaiagents.session.context import get_approval_turn
+
+    _seen_in_background()
+    assert get_approval_turn().platform == ""

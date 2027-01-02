@@ -573,7 +573,9 @@ def create_subagent_tool(
 
             from ..memory.scope import get_memory_user_id, memory_user_scope
             from ..session.context import (
+                approval_turn,
                 clear_session_context,
+                get_approval_turn,
                 get_session_context,
                 set_session_context,
             )
@@ -582,9 +584,10 @@ def create_subagent_tool(
 
             turn_session_id = current_conversation_id()
 
-            # The worker thread has no turn context: carry the turn's memory user
-            # and the conversation's id.
+            # The worker thread has no turn context: carry the turn's memory user,
+            # the conversation's id and, for approvals only, who asked and where.
             @memory_user_scope(get_memory_user_id())
+            @approval_turn(get_approval_turn())
             def _job() -> Dict[str, Any]:
                 token = set_session_context(session_id=turn_session_id)
                 try:

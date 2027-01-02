@@ -103,6 +103,19 @@ def is_authorized_actor(
     return actor is not None and str(actor) in allowed_approvers
 
 
+def _asking_turn() -> Any:
+    """The chat turn that asks, or ``None`` without praisonaiagents.
+
+    A background sub-agent asks for the turn that started it.
+    """
+    try:
+        from praisonaiagents.session import context
+    except ImportError:
+        return None
+    # get_approval_turn is not in an older praisonaiagents.
+    return getattr(context, "get_approval_turn", context.get_session_context)()
+
+
 def origin_chat(platform: str, approvers: Optional[Set[str]]) -> Optional[str]:
     """The chat of the turn that asks, if its sender may answer the approval there.
 
@@ -111,12 +124,8 @@ def origin_chat(platform: str, approvers: Optional[Set[str]]) -> Optional[str]:
     then goes to the usual approval chat, so it never waits where nobody may
     answer it.
     """
-    try:
-        from praisonaiagents.session.context import get_session_context
-    except ImportError:
-        return None
-    turn = get_session_context()
-    if turn.platform != platform or not turn.chat_id or not approvers:
+    turn = _asking_turn()
+    if turn is None or turn.platform != platform or not turn.chat_id or not approvers:
         return None
     return str(turn.chat_id) if str(turn.user_id) in approvers else None
 
@@ -133,12 +142,8 @@ def turn_approvers(
     """
     if allowed_approvers is not None:
         return allowed_approvers
-    try:
-        from praisonaiagents.session.context import get_session_context
-    except ImportError:
-        return None
-    turn = get_session_context()
-    if not chat or str(turn.chat_id) != str(chat) or (platform and turn.platform != platform):
+    turn = _asking_turn()
+    if turn is None or not chat or str(turn.chat_id) != str(chat) or (platform and turn.platform != platform):
         return None
     sender = str(turn.user_id)
     return {sender} if sender not in ("", "unknown") else None
