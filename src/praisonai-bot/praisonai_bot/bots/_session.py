@@ -76,6 +76,27 @@ class _TurnNotice(str):
 # The reply to a message that arrives while the bot is draining for a restart.
 RESTART_NOTICE = _TurnNotice("🔄 I'm restarting. Please send your message again in a minute.")
 
+
+class _ChatRestartNotice(_TurnNotice):
+    """``RESTART_NOTICE`` for one chat or topic, which is sent there only once.
+
+    It is equal to ``RESTART_NOTICE``, and ``str()`` keeps the object, so the
+    send can still tell after an adapter's ``str(reply)``.
+    """
+
+    told: set
+    chat: tuple
+
+    def __str__(self) -> str:
+        return self
+
+    def claim_send(self) -> Optional[str]:
+        """The text to send, or ``None`` when this chat already has it."""
+        if self.chat in self.told:
+            return None
+        self.told.add(self.chat)
+        return str.__str__(self)
+
 # Finished background jobs may start this many turns for one message (#8562). All
 # turns that follow from the message share the list of the jobs that started one, so
 # a turn that launches several jobs cannot multiply them.
@@ -525,6 +546,7 @@ class BotSessionManager:
         self._run_timeout = run_timeout
         self._active_runs: Dict[str, Any] = {}  # user_id -> InterruptController
         self._draining = False  # set once by ``drain()``: new messages get RESTART_NOTICE
+        self._told_restart: set = set()  # (chat_id, thread_id) that were sent it
         self._queued_turns = 0  # accepted turns that wait for a free run slot
         self._sends = 0  # messages that are on their way to the platform
         self._receiving_hooks = 0
@@ -2121,7 +2143,7 @@ class BotSessionManager:
         and claim/complete semantics for crash-safe, exactly-once processing.
         """
         if self._draining:
-            return RESTART_NOTICE
+            return self._restart_notice(chat_id, thread_id)
 
         from ._defaults import mark_served_to_others
 
@@ -3253,7 +3275,8 @@ class BotSessionManager:
             return {"response": response, "metadata": {"run_control": False, "error": "run_control_unavailable"}}
 
         if self._draining:
-            return {"response": RESTART_NOTICE, "metadata": {"run_control": True, "draining": True}}
+            return {"response": self._restart_notice(chat_id, thread_id),
+                    "metadata": {"run_control": True, "draining": True}}
 
         # Journal & claim before queueing so a crash while parked in run control
         # still reports the lost message on restart.
@@ -3582,6 +3605,14 @@ class BotSessionManager:
                 break
             await asyncio.sleep(0.1)
         return self.running_turns()
+
+    def _restart_notice(self, chat_id: str, thread_id: str) -> str:
+        """The reply to a message that a draining bot does not take."""
+        if not chat_id:  # no chat to remember, such as for a webhook event
+            return RESTART_NOTICE
+        notice = _ChatRestartNotice(RESTART_NOTICE)
+        notice.told, notice.chat = self._told_restart, (str(chat_id), str(thread_id or ""))
+        return notice
 
     def running_turns(self) -> int:
         """How many accepted turns have not ended: they wait for a run slot, run or reply."""

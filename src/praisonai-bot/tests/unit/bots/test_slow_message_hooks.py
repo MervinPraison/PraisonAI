@@ -334,11 +334,13 @@ def test_a_sent_hook_that_never_ends_holds_up_later_hooks_for_a_limited_time():
         release.set()
 
 
-@pytest.mark.parametrize("event, debounce_ms, first_reply", [
-    (HookEvent.MESSAGE_RECEIVED, 0, RESTART_NOTICE), (HookEvent.MESSAGE_RECEIVED, 60_000, RESTART_NOTICE),
-    (HookEvent.MESSAGE_SENT, 0, "answer to early"),
+@pytest.mark.parametrize("event, debounce_ms, replies", [
+    # Both messages of the chat are turned away, and one notice says so.
+    (HookEvent.MESSAGE_RECEIVED, 0, [RESTART_NOTICE]),
+    (HookEvent.MESSAGE_RECEIVED, 60_000, [RESTART_NOTICE]),
+    (HookEvent.MESSAGE_SENT, 0, ["answer to early", RESTART_NOTICE]),
 ], ids=["received", "received-debounce", "sent"])
-def test_a_shutdown_waits_for_a_running_hook_and_tells_the_sender(monkeypatch, event, debounce_ms, first_reply):
+def test_a_shutdown_waits_for_a_running_hook_and_tells_the_sender(monkeypatch, event, debounce_ms, replies):
     from praisonai_bot.bots import _session
 
     monkeypatch.setattr(_session, "_REPLY_GRACE_SECONDS", 0)
@@ -359,7 +361,7 @@ def test_a_shutdown_waits_for_a_running_hook_and_tells_the_sender(monkeypatch, e
         await asyncio.wait_for(turns, 5)
         return bot.sent
 
-    assert asyncio.run(run()) == [first_reply, RESTART_NOTICE]
+    assert asyncio.run(run()) == replies
 
 
 @pytest.mark.asyncio

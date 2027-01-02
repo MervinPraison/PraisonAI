@@ -206,6 +206,11 @@ class RelayAdapter:
             )
             response = failure_reply_text(error)
 
+        # A restart notice that this chat already has is not sent again.
+        claim_send = getattr(response, "claim_send", None)
+        if claim_send is not None:
+            response = claim_send()
+
         if response:
             try:
                 await self.send_message(

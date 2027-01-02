@@ -58,6 +58,7 @@ from ._commands import (
     build_custom_command_resolver,
 )
 from . import _automations
+from ._reliability import _DEFAULT_DRAIN_SECONDS
 from ._session import RESTART_NOTICE, BotSessionManager
 from ._debounce import ArrivalOrder, InboundDebouncer, join_burst, should_debounce_inbound
 from ._album import (
@@ -1804,7 +1805,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 await self._stop_event.wait()
             finally:
                 for cleanup in (self._application.updater.stop,
-                                self._application.stop, self._application.shutdown):
+                                self._stop_application, self._application.shutdown):
                     try:
                         await cleanup()
                     except Exception as cleanup_error:
@@ -1862,7 +1863,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     # A partial startup may leave the updater stopped while the
                     # application is running. Always attempt each cleanup step.
                     for cleanup in (self._application.updater.stop,
-                                    self._application.stop, self._application.shutdown):
+                                    self._stop_application, self._application.shutdown):
                         try:
                             await cleanup()
                         except Exception as cleanup_error:
@@ -1948,11 +1949,23 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         await self.stop_fetching()
         if self._application is None or not self._application.running:
             return 0
+        return await self._stop_application(deadline - time.monotonic())
+
+    async def _stop_application(self, timeout: Optional[float] = None) -> int:
+        """Stop the application; cut the turns that still run after ``timeout``.
+
+        Returns how many were cut. Their senders get the restart notice.
+        """
+        if timeout is None:
+            timeout = _DEFAULT_DRAIN_SECONDS
         # The application waits for its handlers; cancelling that cancels them.
         stopping = asyncio.ensure_future(self._application.stop())
-        done, _ = await asyncio.wait(
-            {stopping}, timeout=max(0.1, deadline - time.monotonic())
-        )
+        try:
+            done, _ = await asyncio.wait({stopping}, timeout=max(0.1, timeout))
+        except asyncio.CancelledError:
+            stopping.cancel()  # a second cancel ends the turns at once
+            await asyncio.gather(stopping, return_exceptions=True)
+            raise
         cut = 0 if done else max(1, self._session.running_turns())
         if cut:
             stopping.cancel()
@@ -1961,7 +1974,11 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             (message.chat_id, message.is_topic_message and message.message_thread_id): message
             for message in self._unanswered.values()
         }
-        await asyncio.gather(stopping, return_exceptions=True)
+        [error] = await asyncio.gather(stopping, return_exceptions=True)
+        if isinstance(error, Exception):
+            logger.debug("Telegram cleanup: %s", error)
+        if cut:
+            logger.warning("[telegram] %d turn(s) still running were cut to stop", cut)
         if cut and unanswered:
             sent, late = await asyncio.wait(
                 [asyncio.ensure_future(message.reply_text(
@@ -2003,7 +2020,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                     # Before the rest, or a message fetched meanwhile is lost.
                     await self.stop_fetching()
                     if self._application.running:
-                        await self._application.stop()
+                        await self._stop_application()
                     await self._application.shutdown()
                 except Exception as e:
                     logger.warning(f"Error during stop: {e}")
