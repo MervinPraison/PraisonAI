@@ -287,22 +287,31 @@ def test_a_job_does_not_run_if_its_limits_cannot_be_applied():
             pass
 
 
-def test_a_limited_job_does_not_narrow_a_shared_target():
-    seen = []
+def test_a_room_with_a_cli_backed_member_does_not_run_a_limited_job():
+    class Member:
+        def __init__(self):
+            self._cli_backend = object()
 
     class Room:
         def __init__(self):
-            self.tools = ["lookup", "danger"]
+            self.agents = {"a": Member()}
 
-        def clone_for_channel(self):
-            return Room()
+    with pytest.raises(ValueError, match="cli_backend"):
+        with job_tool_limits(_job(tool_policy={"allow_tools": []}), Room()):
+            pass
+
+
+def test_a_limited_job_prepares_the_members_of_a_room(monkeypatch):
+    member = Agent(name="m", instructions="x", model=ScriptedModel([]), output="silent", rules=False)
+    ready = []
+    monkeypatch.setattr(member, "_ensure_skills_ready", lambda: ready.append(True))
+
+    class Room:
+        def __init__(self):
+            self.agents, self.tools = {"m": member}, []
 
         def chat(self, message):
-            seen.append((self, list(self.tools), list(room.tools)))
             return "ok"
 
-    room = Room()
-    job = _job(tool_policy={"allow_tools": ["lookup"]})
-    asyncio.run(ScheduledAgentExecutor._ask(room, room.chat, "go", {}, job))
-    (target, own, shared), = seen
-    assert target is not room and own == ["lookup"] and shared == ["lookup", "danger"]
+    with job_tool_limits(_job(tool_policy={"allow_tools": []}), Room()):
+        assert ready == [True]

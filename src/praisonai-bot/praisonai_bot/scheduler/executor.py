@@ -96,15 +96,18 @@ def job_tool_limits(job: Any, agent: Any) -> Iterator[Dict[str, Any]]:
             "deny_substrings, or one is not a list of names. Remove the job and add it again.", job.id,
         )
         policy = ToolPolicy(allow_tools=set())
-    if getattr(agent, "__dict__", {}).get("_cli_backend") is not None:
+    members = getattr(agent, "__dict__", {}).get("agents")  # of a room
+    members = list(members.values()) if isinstance(members, dict) else []
+    if any(getattr(a, "__dict__", {}).get("_cli_backend") is not None for a in (agent, *members)):
         raise ValueError(
             "An agent with 'cli_backend' cannot apply the job's tool limits ('tool_policy'). "
             "Run the job with an agent without 'cli_backend', or create it outside of a limited chat."
         )
-    if isinstance(agent, Agent):
-        # chat() adds the sandbox and skill tools to the agent, not to a list it is given.
-        ensure_tools_placed(agent)
-        agent._ensure_skills_ready()
+    for each in (agent, *members):
+        if isinstance(each, Agent):
+            # chat() adds the sandbox and skill tools to the agent, not to a list it is given.
+            ensure_tools_placed(each)
+            each._ensure_skills_ready()
     restore, noted = None, route_tool_policy.set((agent, policy))  # also for a job that this run makes
     try:
         if "tools" in inspect.signature(agent.chat).parameters:  # leaves other turns of the agent alone
@@ -560,16 +563,8 @@ class ScheduledAgentExecutor:
         from ..bots._turn_outcome import answer_or_raise, recorded_turn
 
         def limited_chat():
-            target, call = agent, chat
-            clone = getattr(agent, "clone_for_channel", None)
-            if (getattr(job, "tool_policy", None) is not None and callable(clone)
-                    and getattr(chat, "__self__", None) is agent
-                    and "tools" not in inspect.signature(chat).parameters):
-                # Its tool list would be swapped under other turns, so limit a private copy.
-                target = clone()
-                call = getattr(target, chat.__name__)
-            with job_tool_limits(job, target) as limits:
-                return call(message, **chat_kwargs, **limits)
+            with job_tool_limits(job, agent) as limits:
+                return chat(message, **chat_kwargs, **limits)
 
         with recorded_turn() as turns:
             return answer_or_raise(turns, agent, await asyncio.to_thread(limited_chat))
