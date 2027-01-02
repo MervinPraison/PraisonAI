@@ -354,42 +354,18 @@ class HierarchicalSessionStore(DefaultSessionStore):
         else:
             super()._dump_session_json(data, stream)
 
-    def _modify_session_locked(
-        self,
-        session_id: str,
-        mutator,
-        *,
-        error_label: str = "modify session",
-        apply_retention: bool = True,
-        touch: bool = True,
-    ) -> bool:
-        """Locked read-modify-write preserving extended session fields."""
-        try:
-            filepath = self._get_session_path(session_id, strict=True)
-        except OSError:
-            logger.error("Failed to %s %s: could not migrate existing session", error_label, session_id)
-            return False
-        with FileLock(filepath, self.lock_timeout):
-            try:
-                session = self._load_session_from_disk(session_id, filepath)
-            except OSError:
-                logger.error("Failed to %s %s: could not read existing session", error_label, session_id)
-                return False
-            recovered = self._fold_spill(session_id, session)
+    def _modify_session_locked(self, session_id: str, mutator, **kwargs) -> bool:
+        """Locked read-modify-write that also checks the legacy snapshots."""
+        def _apply(session):
             before = session.messages[:]
             if mutator(session) is False:
                 return False
             self._invalidate_legacy_snapshots(session, before)
-            if touch:
-                session.updated_at = datetime.now(timezone.utc).isoformat()
-            if apply_retention:
-                self._enforce_window(session)
-            if not self._atomic_write_json(filepath, self._session_to_storage(session)):
-                logger.error("Failed to %s %s", error_label, session_id)
-                return False
-            self._settle_spill(session, recovered, filepath)
-            self._cache_written_session(session, filepath)
-            return True
+
+        return super()._modify_session_locked(session_id, _apply, **kwargs)
+
+    def _remember_written(self, session_id: str, session: SessionData, filepath: str) -> None:
+        self._cache_written_session(session, filepath)
 
     def _enforce_window(self, session: SessionData) -> None:
         before = session.messages[:]
@@ -459,35 +435,6 @@ class HierarchicalSessionStore(DefaultSessionStore):
             self._extended_cache[session_id] = session
         
         return session
-    
-    def add_message(
-        self,
-        session_id: str,
-        role: str,
-        content: str,
-        metadata: Optional[Dict[str, Any]] = None,
-        tool_calls: Optional[List[Dict[str, Any]]] = None,
-        tool_call_id: Optional[str] = None,
-    ) -> bool:
-        """
-        Add a message to a session, preserving extended fields.
-        
-        Overrides parent to preserve extended session data. Accepts the
-        optional ``tool_calls`` / ``tool_call_id`` fields (Issue #3089) so a
-        tool-using session resumed from a hierarchical store replays the same
-        transcript the model saw before.
-        """
-
-        message = SessionMessage(
-            role=role,
-            content=content,
-            timestamp=time.time(),
-            metadata=metadata or {},
-            tool_calls=tool_calls,
-            tool_call_id=tool_call_id,
-        )
-
-        return self._append_rows(session_id, [message], error_label="add message to session")
     
     def _load_extended_session(self, session_id: str, force_reload: bool = False) -> ExtendedSessionData:
         """Reuse parsed extended data only when its source bytes are unchanged."""

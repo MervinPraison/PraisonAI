@@ -10,11 +10,14 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 
 import pytest
 
+from praisonaiagents.hooks.registry import get_default_registry
+from praisonaiagents.hooks.types import HookEvent, HookResult
 from praisonaiagents.session import SqliteTranscriptStore, store as store_module
 from praisonaiagents.session.hierarchy import HierarchicalSessionStore
 from praisonaiagents.session.sqlite_store import SqliteSessionStore
@@ -225,6 +228,73 @@ def any_store(request, tmp_path):
     for store in opened:
         if getattr(store, "_conn", None) is not None:
             store._conn.close()
+
+
+@pytest.fixture
+def reports():
+    registry, seen = get_default_registry(), []
+    hook = registry.register_function(
+        HookEvent.SESSION_PERSIST_FAILED, lambda data: seen.append(data) or HookResult.allow())
+    yield seen
+    registry.unregister(hook)
+
+
+def _reported(reports):
+    return [(r.session_id, r.role, r.content, r.error, r.spilled) for r in reports]
+
+
+def test_refused_write_is_reported(any_store, monkeypatch, reports):
+    store = any_store()
+    _refuse(monkeypatch, store, ("assistant", "reply"))
+    assert _reported(reports) == [("s", "assistant", "reply", "atomic write failed", True)]
+    assert _contents(any_store()) == ["reply"]
+
+
+@pytest.mark.parametrize("cls", [DefaultSessionStore, HierarchicalSessionStore, SqliteSessionStore])
+@pytest.mark.parametrize("step", ["_get_session_path", "_load_session_from_disk"])
+def test_message_is_kept_when_the_session_cannot_be_opened(cls, step, tmp_path, monkeypatch, reports):
+    store = cls(session_dir=str(tmp_path / "sessions"))
+    assert store.add_message("s", "user", "question")
+
+    def refuse(*args, **kwargs):
+        raise OSError("refused")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, step, refuse)
+        assert store.add_message("s", "assistant", "reply") is False
+    assert _reported(reports) == [("s", "assistant", "reply", "refused", True)]
+    assert _contents(cls(session_dir=store.session_dir)) == ["question", "reply"]
+
+
+@pytest.mark.parametrize("cls", [DefaultSessionStore, HierarchicalSessionStore])
+def test_refused_message_is_salvaged_before_the_next_writer_gets_in(cls, tmp_path, monkeypatch):
+    store, other = (cls(session_dir=str(tmp_path / "sessions")) for _ in range(2))
+    writer = threading.Thread(target=other.add_message, args=("s", "user", "next"))
+    spill = store._spill
+
+    def spill_while_another_writes(*args):
+        writer.start()
+        writer.join(0.5)  # it must wait for the session lock
+        return spill(*args)
+
+    monkeypatch.setattr(store, "_spill", spill_while_another_writes)
+    unlocked = []  # the hook may read the session, so the lock is free by then
+
+    def try_lock(data):
+        lock = store_module.FileLock(store._get_session_path("s"), 0.1)
+        unlocked.append(lock.acquire())
+        lock.release()
+        return HookResult.allow()
+
+    registry = get_default_registry()
+    hook = registry.register_function(HookEvent.SESSION_PERSIST_FAILED, try_lock)
+    try:
+        _refuse(monkeypatch, store, ("assistant", "reply"))
+    finally:
+        registry.unregister(hook)
+    writer.join(30)
+    assert unlocked == [True]
+    assert _contents(store) == ["reply", "next"]
 
 
 def test_replaced_history_stays_replaced(any_store, monkeypatch, home):

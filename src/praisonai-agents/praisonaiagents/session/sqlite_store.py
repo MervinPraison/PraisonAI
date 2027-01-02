@@ -31,7 +31,7 @@ Usage::
 import os
 import threading
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 from praisonaiagents._logging import get_logger
 
@@ -623,30 +623,6 @@ class SqliteSessionStore(DefaultSessionStore):
                 self._index_session(self._read_session_fresh(session_id))
             except Exception as exc:
                 logger.warning("Post-modify index refresh failed for %s: %s", session_id, exc)
-        return ok
-
-    def add_message(
-        self,
-        session_id: str,
-        role: str,
-        content: str,
-        metadata: Optional[Dict[str, Any]] = None,
-        tool_calls: Optional[List[Dict[str, Any]]] = None,
-        tool_call_id: Optional[str] = None,
-    ) -> bool:
-        ok = super().add_message(
-            session_id,
-            role,
-            content,
-            metadata,
-            tool_calls=tool_calls,
-            tool_call_id=tool_call_id,
-        )
-        if ok:
-            try:
-                self._index_session(self._read_session_fresh(session_id))
-            except Exception as exc:
-                logger.warning("Post-add index refresh failed for %s: %s", session_id, exc)
         return ok
 
     def delete_session(self, session_id: str) -> bool:
