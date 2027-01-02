@@ -457,7 +457,7 @@ class ActionOrchestrator:
             import io
             import shlex
             import subprocess
-            from ...cli_backends._process import communicate
+            from ...cli_backends._process import communicate, start_process
             from . import shell_exec
 
             # Honor an optional per-step working directory (relative to the
@@ -532,7 +532,7 @@ class ActionOrchestrator:
 
             # No shell: run the arguments directly for safer execution
             args = shlex.split(step.target)
-            process = await asyncio.create_subprocess_exec(
+            process = await start_process(
                 *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 cwd=str(run_cwd), start_new_session=True,
             )

@@ -167,6 +167,28 @@ def test_template_command_with_a_long_error_output_does_not_hang(exit_code):
             run(command, None)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="only Linux can enlarge a pipe")
+def test_failed_template_command_keeps_the_end_of_a_message_in_an_enlarged_pipe(monkeypatch):
+    class Ended(subprocess.Popen):
+        """Read only after the command has ended, so all of its message is still in the pipe."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.wait(30)
+
+    monkeypatch.setattr(custom_definitions, "subprocess", SimpleNamespace(Popen=Ended, PIPE=subprocess.PIPE))
+    code = ("import fcntl, os, sys; fcntl.fcntl(2, 1031, 1 << 18); "  # F_SETPIPE_SZ
+            "os.write(2, b'x' * 200_000 + b'why'); sys.exit(3)")
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+    with pytest.raises(custom_definitions.ShellSubstitutionError, match="exited with 3: x+why$"):
+        custom_definitions.TemplateInterpolator._run_shell_command(command, None)
+
+
+def test_failed_template_command_returns_while_a_child_goes_on_writing():
+    with pytest.raises(custom_definitions.ShellSubstitutionError, match="exited with 3"):
+        custom_definitions.TemplateInterpolator._run_shell_command("yes why >&2 & sleep 0.2; exit 3", None)
+
+
 def _plan_step(folder, script):
     """Run ``script`` as a shell step of an approved plan."""
     (folder / "step.sh").write_text(script)
@@ -204,6 +226,30 @@ def test_plan_step_cancellation_ends_the_children(child, tmp_path):
         while not set(running) - known:  # asyncio may still be connecting the pipes
             await asyncio.sleep(0.01)
         task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(cancel(), 60))
+    assert child.is_gone()
+
+
+def test_plan_step_cancelled_while_the_command_starts_ends_the_children(child, tmp_path, monkeypatch):
+    async def cancel():
+        loop = asyncio.get_running_loop()
+        connected = asyncio.Event()
+        connect = loop.connect_read_pipe
+
+        async def connect_read_pipe(*args):
+            await connected.wait()  # the command runs, and its start has not returned
+            return await connect(*args)
+
+        monkeypatch.setattr(loop, "connect_read_pipe", connect_read_pipe)
+        task = asyncio.create_task(_plan_step(tmp_path, child.command()))
+        assert await asyncio.to_thread(child.is_up)
+        for _ in range(2):  # a second cancellation must not stop the clean-up
+            task.cancel()
+            await asyncio.sleep(0)
+        connected.set()
         with pytest.raises(asyncio.CancelledError):
             await task
 
