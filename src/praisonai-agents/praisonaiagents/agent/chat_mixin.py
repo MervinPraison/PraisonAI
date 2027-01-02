@@ -116,6 +116,16 @@ _run_loop_window = contextvars.ContextVar("praisonai_run_loop_window", default=N
 # ``(agent, text)``: what chat_with_context() retrieved for the turn it starts.
 _turn_context = contextvars.ContextVar("praisonai_turn_context", default=None)
 
+
+def _append_knowledge_errors_notice(context, errors) -> str:
+    """Append a bounded notice of unloaded knowledge sources to retrieval context."""
+    text = context or ""
+    if not errors:
+        return text
+    names = ", ".join(str(name)[:120] for name in errors)
+    note = f"[Not loaded: {names}. Say so if the answer depends on them.]"
+    return f"{text}\n{note}" if text else note
+
 # ``(agent, max_tokens)``: the agent asks a helper question for itself here (``_ask_helper_model``).
 _helper_request = contextvars.ContextVar("praisonai_helper_request", default=None)
 
@@ -1497,6 +1507,9 @@ class ChatMixin:
         if not wanted or not self.knowledge:
             return llm_prompt
         context, _ = self._get_knowledge_context(query, use_rag=True)
+        context = _append_knowledge_errors_notice(
+            context, getattr(self, "_knowledge_errors", None)
+        )
         return self._with_context_block(llm_prompt, context)
 
     async def _aprefetch_memory(self, prompt: Any) -> str:
