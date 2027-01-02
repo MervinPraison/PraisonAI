@@ -42,6 +42,9 @@ const withoutComments = (code) => code.replace(/\/\*[\s\S]*?\*\//g, '');
 const withoutPrivateDocs = (code) =>
   code.replace(/^[ \t]*\/\*\*(?:(?!\*\/)[\s\S])*\*\/\n(?=[ \t]*(?:static |readonly )*private )/gm, '');
 
+/** Drops leading indentation from declaration lines while keeping JSDoc text intact. */
+const compactDeclaration = (code) => code.replace(/^[ \t]+/gm, '');
+
 /**
  * The declaration files that may hand on the types of dist: nothing that they
  * reach comes from another package, and a default export also has a name, because
@@ -80,10 +83,10 @@ function main() {
   for (const name of fs.readdirSync(ESM_DIR, { recursive: true })) {
     if (!name.endsWith('.d.ts')) continue;
     const file = path.join(ESM_DIR, name);
-    files.set(name.split(path.sep).join('/'), withoutPrivateDocs(rewriteDeclaration(fs.readFileSync(file, 'utf8'), path.dirname(file))));
+    files.set(name.split(path.sep).join('/'), compactDeclaration(withoutPrivateDocs(rewriteDeclaration(fs.readFileSync(file, 'utf8'), path.dirname(file)))));
     if (!hasCommonJs) continue;
     const twin = path.join(ROOT, 'dist', name);
-    fs.writeFileSync(twin, withoutPrivateDocs(fs.readFileSync(twin, 'utf8')));
+    fs.writeFileSync(twin, compactDeclaration(withoutPrivateDocs(fs.readFileSync(twin, 'utf8'))));
   }
   for (const [name, main] of hasCommonJs ? sharedDeclarations(files) : []) {
     const twin = path.posix.relative(path.posix.dirname(`esm/${name}`), name).replace(/\.d\.ts$/, '.js');

@@ -44,4 +44,14 @@ describe('forkAgent and memory', () => {
     await forkAgent(agent(store)).chat('hi');
     expect(store.add).toHaveBeenCalledTimes(2);
   });
+
+  it('rejects a subclass with an own arrow chat override unless a factory is used', () => {
+    class ArrowAgent extends Agent {
+      override chat: any = async (prompt: string) => super.chat(prompt);
+    }
+    const template = new ArrowAgent({
+      name: 'Arrow', instructions: 'sys', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: server.url, verbose: false, stream: false,
+    });
+    expect(() => forkAgent(template)).toThrow(/factory function/i);
+  });
 });
