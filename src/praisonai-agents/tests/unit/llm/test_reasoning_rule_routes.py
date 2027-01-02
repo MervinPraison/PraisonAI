@@ -36,8 +36,6 @@ def _differs(model, name, tools):
     """Where the LiteLLM route differs from the shared rule."""
     if model in LUNA and name == "top_logprobs" and not tools:
         return True  # its own copy of the rule does not count top_logprobs
-    if model in LUNA and name == "effort in extra_body" and tools:
-        return True  # the shared rule does not look in extra_body
     # Not part of the rule: LiteLLM's route drops an effort the model has no control for.
     return model == "gpt-4o" and name == "effort"
 

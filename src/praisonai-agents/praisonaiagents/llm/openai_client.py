@@ -648,6 +648,8 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
             else:
                 params["reasoning_effort"] = effort
         if is_gpt6_luna_model(model):
+            if effort is None:
+                effort = (params.get("extra_body") or {}).get("reasoning_effort")
             has_non_default_sampling = (
                 ("temperature" in params and params["temperature"] != 1.0)
                 or ("top_p" in params and params["top_p"] is not None and params["top_p"] != 1.0)
