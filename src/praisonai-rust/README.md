@@ -429,9 +429,11 @@ steps:                     # each step also gets the output of the one before
     action: Write an article based on the research
 ```
 
-Without `steps`, every agent runs once. Unknown keys, agents and process values
-are errors. So are `tools`, because the CLI has none to offer, and
-`process: hierarchical`, because the file cannot name a manager.
+Without `steps`, every agent runs once. `agents` also accepts a Python-style
+name-keyed mapping (`agents: { researcher: { role: ... } }`), and
+`process: hierarchical` runs through `AgentTeam` when `manager: <agent>` is set.
+Unknown keys, agents and process values are errors, as are `tools` (the CLI has
+none to offer) and `process: hierarchical` without a `manager`.
 
 ## Jobs HTTP client
 

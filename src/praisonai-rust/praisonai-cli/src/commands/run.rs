@@ -1,11 +1,10 @@
 //! Run workflow from YAML file
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
-use praisonai::{Agent, LlmConfig, Process};
+use praisonai::{Agent, AgentTeam, LlmConfig, Process};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
@@ -255,26 +254,29 @@ pub async fn run(file: String, config: LlmConfig, verbose: bool) -> Result<()> {
                  `sequential` or `parallel`"
             );
         };
-        let task = hierarchical_task(&workflow, &agents)
-            .with_context(|| format!("invalid workflow file {file}"))?;
-        let manager = agents.remove(manager_name).with_context(|| {
+        if !agents.contains_key(manager_name) {
             let known: Vec<_> = workflow.agents.iter().map(|a| &a.name).collect();
-            format!(
+            anyhow::bail!(
                 "invalid workflow file {file}: there is no manager agent {manager_name:?}; \
                  `agents` has {known:?}"
-            )
-        })?;
+            );
+        }
+        anyhow::ensure!(
+            workflow.agents.iter().any(|spec| spec.name != manager_name),
+            "invalid workflow file {file}: `process: hierarchical` needs at least one worker \
+             agent besides manager {manager_name:?}"
+        );
+        let task = hierarchical_task(&workflow, &agents, manager_name)
+            .with_context(|| format!("invalid workflow file {file}"))?;
+        let manager = agents
+            .remove(manager_name)
+            .expect("manager presence checked above");
         let workers: Vec<Agent> = workflow
             .agents
             .iter()
             .filter(|spec| spec.name != manager_name)
             .filter_map(|spec| agents.remove(spec.name.as_str()))
             .collect();
-        anyhow::ensure!(
-            !workers.is_empty(),
-            "invalid workflow file {file}: `process: hierarchical` needs at least one worker \
-             agent besides manager {manager_name:?}"
-        );
         if verbose {
             output::note_line(&format!(
                 "Workflow {:?}: manager {:?}, {} worker(s), Hierarchical",
@@ -284,26 +286,18 @@ pub async fn run(file: String, config: LlmConfig, verbose: bool) -> Result<()> {
             ))
             .await;
         }
+        let mut team = AgentTeam::new()
+            .manager(manager)
+            .process(Process::Hierarchical);
         for worker in workers {
-            let tool_name = format!(
-                "delegate_to_{}",
-                worker
-                    .name()
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-                    .collect::<String>()
-            );
-            let description = format!(
-                "Delegate a subtask to agent '{}'. {}",
-                worker.name(),
-                worker.instructions()
-            );
-            manager
-                .try_add_tool(Arc::new(worker).as_tool(tool_name, description))
-                .await
-                .with_context(|| format!("invalid workflow file {file}"))?;
+            team = team.agent(worker);
         }
-        ask(&manager, &task, Show::Stream, verbose)
+        let team = team.build();
+        let (manager, prompt) = team
+            .prepare_hierarchical(&task)
+            .await
+            .with_context(|| format!("invalid workflow file {file}"))?;
+        ask(&manager, &prompt, Show::Stream, verbose)
             .await
             .with_context(|| format!("manager {manager_name:?} failed"))?;
         return Ok(());
@@ -331,17 +325,30 @@ pub async fn run(file: String, config: LlmConfig, verbose: bool) -> Result<()> {
     }
 }
 
-fn hierarchical_task(workflow: &WorkflowYaml, agents: &HashMap<&str, Agent>) -> Result<String> {
+fn hierarchical_task(
+    workflow: &WorkflowYaml,
+    agents: &HashMap<&str, Agent>,
+    manager_name: &str,
+) -> Result<String> {
     if workflow.steps.is_empty() {
         return Ok(DEFAULT_ACTION.to_string());
     }
     let steps = workflow.plan(agents)?;
     if steps.len() == 1 {
-        return Ok(steps[0].action.to_string());
+        let step = &steps[0];
+        if step.agent.name() == manager_name {
+            return Ok(step.action.to_string());
+        }
+        return Ok(format!("Delegate to {}: {}", step.agent.name(), step.action));
     }
-    Ok(steps
+    Ok(workflow
+        .steps
         .iter()
-        .map(|step| format!("- {} ({}): {}", step.label, step.agent.name(), step.action))
+        .zip(steps.iter())
+        .map(|(spec, step)| match &spec.name {
+            Some(_) => format!("- {} ({}): {}", step.label, step.agent.name(), step.action),
+            None => format!("- {}: {}", step.label, step.action),
+        })
         .collect::<Vec<_>>()
         .join("\n"))
 }

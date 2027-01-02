@@ -42,7 +42,7 @@ pub async fn run(
     if let Some(session_id) = session {
         builder = builder
             .session_id(session_id)
-            .session_store(Arc::new(FileSessionStore::new()));
+            .session_store(Arc::new(session_store()));
     }
     let agent = builder.build()?;
 
@@ -147,13 +147,25 @@ async fn next_input(
         match input.trim() {
             "" => {}
             "exit" | "quit" | "/exit" | "/quit" => return Ok(None),
-            "/clear" => {
-                agent.clear_memory().await?;
-                output::note_line("Conversation cleared.").await;
-            }
+            "/clear" => match agent.clear_memory().await {
+                Ok(()) => output::note_line("Conversation cleared.").await,
+                Err(error) => {
+                    *failed_turns += 1;
+                    output::note_line(&format!("Error: {error:#}")).await;
+                }
+            },
             "/help" => output::note_line(HELP).await,
             input => return Ok(Some(input.to_string())),
         }
+    }
+}
+
+fn session_store() -> FileSessionStore {
+    match std::env::var_os("PRAISONAI_HOME") {
+        Some(home) if !home.is_empty() => {
+            FileSessionStore::with_dir(std::path::PathBuf::from(home).join("sessions"))
+        }
+        _ => FileSessionStore::new(),
     }
 }
 
