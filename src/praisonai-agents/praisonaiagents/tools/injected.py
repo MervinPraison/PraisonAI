@@ -23,7 +23,7 @@ Usage:
 import re
 import weakref
 from dataclasses import dataclass, field
-from typing import Any, Dict, Generic, List, Optional, TypeVar, get_type_hints, get_origin, get_args
+from typing import Any, Dict, Generic, List, Optional, TypeVar, get_origin, get_args
 from contextvars import ContextVar
 from contextlib import contextmanager
 
@@ -199,12 +199,10 @@ def get_injected_params(func) -> Dict[str, Any]:
     Returns:
         Dict mapping param name to its Injected[T] annotation
     """
-    try:
-        hints = get_type_hints(func)
-    except Exception:
-        # Same fallback as the schema builder, so a param hidden from the
-        # model schema is still filled at runtime.
-        hints = getattr(func, "__annotations__", None) or {}
+    from .schema import resolve_type_hints
+
+    raw = getattr(func, "__annotations__", None) or {}
+    hints = {**raw, **resolve_type_hints(func)}
     
     injected = {}
     for name, hint in hints.items():

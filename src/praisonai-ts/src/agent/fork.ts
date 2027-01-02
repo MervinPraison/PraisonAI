@@ -68,9 +68,10 @@ export function sharesMemory(agent: Agent): boolean {
  */
 export function forkAgent(template: any, sessionId?: string): any {
     const maker = makerOf(template);
-    if (!maker && template) {
-        for (const k of ['chat', 'stream', 'start']) {
-            if (typeof Object.getOwnPropertyDescriptor(template, k)?.value === 'function') {
+    if (!maker && isSdkAgent(template)) {
+        for (const k of ['chat', 'stream', 'streamEvents', 'start']) {
+            const desc = Object.getOwnPropertyDescriptor(template, k);
+            if (desc && (typeof desc.value === 'function' || typeof desc.get === 'function')) {
                 throw new Error(`Agent has own '${k}'; pass a factory function (() => new ...) instead.`);
             }
         }

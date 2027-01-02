@@ -176,7 +176,7 @@ def load_agent_yaml_with_schedule(yaml_path: str) -> Tuple[Dict[str, Any], Dict[
     )
     
     # Extract schedule configuration (optional)
-    schedule_config = _read_schedule(config.get('schedule', {}))
+    schedule_config = _read_schedule(config.get('schedule') or {})
     
     logger.info(f"Loaded agent '{agent_config.get('name', 'Unknown')}' with schedule interval '{schedule_config['interval']}'")
     

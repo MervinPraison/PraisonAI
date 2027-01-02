@@ -923,7 +923,8 @@ def handle_commit_command(self, args: list):
         result = subprocess.run(
             ["git", "diff", "--cached", "--stat"],
             capture_output=True,
-            text=True
+            encoding="utf-8",
+            errors="replace"
         )
         
         if not result.stdout.strip():
@@ -934,7 +935,8 @@ def handle_commit_command(self, args: list):
         diff_result = subprocess.run(
             ["git", "diff", "--cached"],
             capture_output=True,
-            text=True
+            encoding="utf-8",
+            errors="replace"
         )
         
         # Limit diff size for context

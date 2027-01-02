@@ -977,7 +977,7 @@ wheels = [
 
 [[package]]
 name = "praisonai-deploy"
-version = "0.3.17"
+version = "0.3.18"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -1014,7 +1014,7 @@ provides-extras = ["api", "all"]
 
 [[package]]
 name = "praisonaiagents"
-version = "1.14.0"
+version = "1.15.0"
 source = { directory = "../praisonai-agents" }
 dependencies = [
     { name = "aiohttp" },
@@ -1035,9 +1035,9 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.8.0" },
     { name = "ast-grep-cli", marker = "extra == 'autonomy'", specifier = ">=0.30.0" },
     { name = "chonkie", marker = "extra == 'knowledge'", specifier = ">=1.0.2" },
-    { name = "chromadb", marker = "extra == 'graph'", specifier = ">=1.0.0" },
-    { name = "chromadb", marker = "extra == 'knowledge'", specifier = ">=1.0.0" },
-    { name = "chromadb", marker = "extra == 'memory'", specifier = ">=1.0.0" },
+    { name = "chromadb", marker = "extra == 'graph'", specifier = ">=1.0.9" },
+    { name = "chromadb", marker = "extra == 'knowledge'", specifier = ">=1.0.9" },
+    { name = "chromadb", marker = "extra == 'memory'", specifier = ">=1.0.9" },
     { name = "crawl4ai", marker = "extra == 'crawl'", specifier = ">=0.4.0" },
     { name = "croniter", specifier = ">=6.0" },
     { name = "dakera", marker = "extra == 'dakera'", specifier = ">=0.12.8" },
