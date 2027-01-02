@@ -1850,6 +1850,17 @@ class BotOS:
             if not task.done():
                 task.cancel()
 
+        # Same shutdown policy as BotSessionManager.drain(): stop pending
+        # delivered-history append workers so they cannot write after stop().
+        for bot in self._bots.values():
+            session = self._find_session_manager(bot)
+            stop_appends = getattr(session, "stop_pending_appends", None)
+            if stop_appends is not None:
+                try:
+                    await stop_appends()
+                except Exception as e:
+                    logger.warning(f"BotOS: error stopping pending appends: {e}")
+
         self._is_running = False
         logger.info("BotOS stopped")
 
