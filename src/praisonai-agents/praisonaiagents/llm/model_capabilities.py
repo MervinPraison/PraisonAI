@@ -171,6 +171,30 @@ def _fallback_supports_audio_input(model_name: str) -> bool:
     return any(p in name for p in ("gemini-1.5", "gemini-2", "gemini-3", "qwen-audio"))
 
 
+def _ask_litellm(check, function, model_name, fallback, *, top=True, utils=False) -> bool:
+    """Answer ``check`` with LiteLLM's ``function``, or with ``fallback`` when LiteLLM is not installed.
+
+    ``top`` and ``utils`` say where LiteLLM keeps the function: at its top level,
+    in ``litellm.utils``, or in one of the two depending on the release.
+    """
+    if not model_name:
+        return False
+    litellm = None
+    try:
+        litellm = _get_litellm()
+        if litellm is not None:
+            ask = getattr(litellm, function, None) if top else None
+            if ask is None and utils:
+                ask = getattr(getattr(litellm, "utils", None), function, None)
+            if ask is not None:
+                return ask(model=model_name)
+    except Exception:
+        logger.debug("%s(%r): litellm lookup failed", check, model_name, exc_info=True)
+    # An installed LiteLLM stays authoritative: without an answer from it the
+    # check is False, never the static guess.
+    return False if litellm is not None else fallback(model_name)
+
+
 @lru_cache(maxsize=256)
 def supports_structured_outputs(model_name: str) -> bool:
     """
@@ -184,26 +208,7 @@ def supports_structured_outputs(model_name: str) -> bool:
     Returns:
         bool: True if the model supports structured outputs, False otherwise
     """
-    if not model_name:
-        return False
-    
-    litellm = None
-    try:
-        litellm = _get_litellm()
-        if litellm is None:
-            # litellm genuinely unavailable: use conservative static heuristic.
-            return _fallback_supports_structured_outputs(model_name)
-        # Use LiteLLM's built-in check - most accurate and up-to-date
-        if hasattr(litellm, 'supports_response_schema'):
-            return litellm.supports_response_schema(model=model_name)
-    except Exception:
-        logger.debug("supports_structured_outputs(%r): litellm lookup failed", model_name, exc_info=True)
-
-    # litellm is installed but the helper is missing or raised: keep litellm
-    # authoritative (return False) rather than overriding it with the heuristic.
-    if litellm is not None:
-        return False
-    return _fallback_supports_structured_outputs(model_name)
+    return _ask_litellm("supports_structured_outputs", "supports_response_schema", model_name, _fallback_supports_structured_outputs)
 
 
 @lru_cache(maxsize=256)
@@ -219,23 +224,7 @@ def supports_function_calling(model_name: str) -> bool:
     Returns:
         bool: True if the model supports function calling, False otherwise
     """
-    if not model_name:
-        return False
-    
-    litellm = None
-    try:
-        litellm = _get_litellm()
-        if litellm is None:
-            return _fallback_supports_function_calling(model_name)
-        # Use LiteLLM's built-in check - most accurate and up-to-date
-        if hasattr(litellm, 'supports_function_calling'):
-            return litellm.supports_function_calling(model=model_name)
-    except Exception:
-        logger.debug("supports_function_calling(%r): litellm lookup failed", model_name, exc_info=True)
-
-    if litellm is not None:
-        return False
-    return _fallback_supports_function_calling(model_name)
+    return _ask_litellm("supports_function_calling", "supports_function_calling", model_name, _fallback_supports_function_calling)
 
 
 @lru_cache(maxsize=256)
@@ -251,23 +240,7 @@ def supports_parallel_function_calling(model_name: str) -> bool:
     Returns:
         bool: True if the model supports parallel function calling, False otherwise
     """
-    if not model_name:
-        return False
-    
-    litellm = None
-    try:
-        litellm = _get_litellm()
-        if litellm is None:
-            return _fallback_supports_parallel_function_calling(model_name)
-        # Use LiteLLM's built-in check - most accurate and up-to-date
-        if hasattr(litellm, 'supports_parallel_function_calling'):
-            return litellm.supports_parallel_function_calling(model=model_name)
-    except Exception:
-        logger.debug("supports_parallel_function_calling(%r): litellm lookup failed", model_name, exc_info=True)
-
-    if litellm is not None:
-        return False
-    return _fallback_supports_parallel_function_calling(model_name)
+    return _ask_litellm("supports_parallel_function_calling", "supports_parallel_function_calling", model_name, _fallback_supports_parallel_function_calling)
 
 
 def supports_streaming_with_tools(model_name: str) -> bool:
@@ -318,23 +291,7 @@ def supports_web_search(model_name: str) -> bool:
     Returns:
         bool: True if the model supports native web search, False otherwise
     """
-    if not model_name:
-        return False
-    
-    litellm = None
-    try:
-        litellm = _get_litellm()
-        if litellm is None:
-            return _fallback_supports_web_search(model_name)
-        # Use LiteLLM's built-in check - most accurate and up-to-date
-        if hasattr(litellm, 'supports_web_search'):
-            return litellm.supports_web_search(model=model_name)
-    except Exception:
-        logger.debug("supports_web_search(%r): litellm lookup failed", model_name, exc_info=True)
-
-    if litellm is not None:
-        return False
-    return _fallback_supports_web_search(model_name)
+    return _ask_litellm("supports_web_search", "supports_web_search", model_name, _fallback_supports_web_search)
 
 
 @lru_cache(maxsize=256)
@@ -359,22 +316,7 @@ def supports_prompt_caching(model_name: str) -> bool:
     Returns:
         bool: True if the model supports prompt caching, False otherwise
     """
-    if not model_name:
-        return False
-    
-    litellm = None
-    try:
-        litellm = _get_litellm()
-        if litellm is None:
-            return _fallback_supports_prompt_caching(model_name)
-        if hasattr(litellm, 'utils') and hasattr(litellm.utils, 'supports_prompt_caching'):
-            return litellm.utils.supports_prompt_caching(model=model_name)
-    except Exception:
-        logger.debug("supports_prompt_caching(%r): litellm lookup failed", model_name, exc_info=True)
-
-    if litellm is not None:
-        return False
-    return _fallback_supports_prompt_caching(model_name)
+    return _ask_litellm("supports_prompt_caching", "supports_prompt_caching", model_name, _fallback_supports_prompt_caching, top=False, utils=True)
 
 
 @lru_cache(maxsize=256)
@@ -384,22 +326,7 @@ def supports_vision(model_name: str) -> bool:
     Uses LiteLLM's ``supports_vision()`` as the primary check, falling back to
     a static heuristic when litellm is not installed.
     """
-    if not model_name:
-        return False
-
-    litellm = None
-    try:
-        litellm = _get_litellm()
-        if litellm is None:
-            return _fallback_supports_vision(model_name)
-        if hasattr(litellm, "supports_vision"):
-            return litellm.supports_vision(model=model_name)
-    except Exception:
-        logger.debug("supports_vision(%r): litellm lookup failed", model_name, exc_info=True)
-
-    if litellm is not None:
-        return False
-    return _fallback_supports_vision(model_name)
+    return _ask_litellm("supports_vision", "supports_vision", model_name, _fallback_supports_vision)
 
 
 @lru_cache(maxsize=256)
@@ -411,25 +338,7 @@ def supports_pdf_input(model_name: str) -> bool:
     not installed. Callers that get ``False`` must degrade *visibly* (e.g.
     extract the PDF's text) rather than dropping the attachment.
     """
-    if not model_name:
-        return False
-
-    litellm = None
-    try:
-        litellm = _get_litellm()
-        if litellm is None:
-            return _fallback_supports_pdf_input(model_name)
-        fn = getattr(litellm, "supports_pdf_input", None)
-        if fn is None and hasattr(litellm, "utils"):
-            fn = getattr(litellm.utils, "supports_pdf_input", None)
-        if fn is not None:
-            return fn(model=model_name)
-    except Exception:
-        logger.debug("supports_pdf_input(%r): litellm lookup failed", model_name, exc_info=True)
-
-    if litellm is not None:
-        return False
-    return _fallback_supports_pdf_input(model_name)
+    return _ask_litellm("supports_pdf_input", "supports_pdf_input", model_name, _fallback_supports_pdf_input, utils=True)
 
 
 @lru_cache(maxsize=256)
@@ -439,25 +348,7 @@ def supports_audio_input(model_name: str) -> bool:
     Uses LiteLLM's ``supports_audio_input()`` as the primary check, falling
     back to a static heuristic when litellm is not installed.
     """
-    if not model_name:
-        return False
-
-    litellm = None
-    try:
-        litellm = _get_litellm()
-        if litellm is None:
-            return _fallback_supports_audio_input(model_name)
-        fn = getattr(litellm, "supports_audio_input", None)
-        if fn is None and hasattr(litellm, "utils"):
-            fn = getattr(litellm.utils, "supports_audio_input", None)
-        if fn is not None:
-            return fn(model=model_name)
-    except Exception:
-        logger.debug("supports_audio_input(%r): litellm lookup failed", model_name, exc_info=True)
-
-    if litellm is not None:
-        return False
-    return _fallback_supports_audio_input(model_name)
+    return _ask_litellm("supports_audio_input", "supports_audio_input", model_name, _fallback_supports_audio_input, utils=True)
 
 
 # Models that support web fetch via LiteLLM (Anthropic only)
