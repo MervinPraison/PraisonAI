@@ -624,32 +624,9 @@ class DockerSandbox:
         path: str = "/",
     ) -> List[str]:
         """List files in a sandbox directory."""
-        from ._compat import safe_sandbox_path
+        from ._compat import list_in_sandbox
 
-        full_path = safe_sandbox_path(self._temp_dir, _sandbox_relative(path))
-        if full_path is None or not os.path.exists(full_path):
-            return []
-        
-        try:
-            # Resolve both sides before comparing. On macOS the sandbox dir
-            # comes back as /var/folders/... while os.walk reports
-            # /private/var/folders/... -- /var being a symlink -- so relpath
-            # produced "../../../../../../private/var/..." and leaked the real
-            # host path to the caller instead of a sandbox-relative one.
-            root_dir = os.path.realpath(self._temp_dir)
-            files = []
-            for root, dirs, filenames in os.walk(os.path.realpath(full_path)):
-                for filename in filenames:
-                    rel_path = os.path.relpath(
-                        os.path.join(root, filename),
-                        root_dir,
-                    )
-                    if rel_path.startswith(".."):
-                        continue          # outside the sandbox; never report it
-                    files.append("/" + rel_path)
-            return files
-        except Exception:
-            return []
+        return list_in_sandbox(self._temp_dir, _sandbox_relative(path))
     
     def get_status(self) -> Dict[str, Any]:
         """Get sandbox status information."""

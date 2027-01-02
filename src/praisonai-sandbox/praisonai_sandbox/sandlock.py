@@ -280,18 +280,9 @@ class SandlockSandbox:
         Returns None if the resolved path would escape the sandbox root,
         preventing path-traversal attacks via sequences like ``../../etc/passwd``.
         """
-        if not self._temp_dir:
-            return None
-        # Join, then resolve symlinks / ".." components
-        candidate = os.path.realpath(
-            os.path.join(self._temp_dir, path.lstrip("/"))
-        )
-        sandbox_root = os.path.realpath(self._temp_dir)
-        # Allow the sandbox root itself (e.g. list_files("/")) or any path inside it.
-        if candidate != sandbox_root and not candidate.startswith(sandbox_root + os.sep):
-            logger.warning("Path traversal attempt blocked: %s", path)
-            return None
-        return candidate
+        from ._compat import safe_sandbox_path
+
+        return safe_sandbox_path(self._temp_dir, path)
 
     async def _run_sandlocked(
         self,
@@ -510,22 +501,9 @@ class SandlockSandbox:
         path: str = "/",
     ) -> List[str]:
         """List files in a sandbox directory."""
-        full_path = self._safe_sandbox_path(path)
-        if full_path is None or not os.path.exists(full_path):
-            return []
-        
-        try:
-            files = []
-            for root, dirs, filenames in os.walk(full_path):
-                for filename in filenames:
-                    rel_path = os.path.relpath(
-                        os.path.join(root, filename),
-                        self._temp_dir,
-                    )
-                    files.append("/" + rel_path)
-            return files
-        except Exception:
-            return []
+        from ._compat import list_in_sandbox
+
+        return list_in_sandbox(self._temp_dir, path)
     
     def get_status(self) -> Dict[str, Any]:
         """Get sandbox status information."""
