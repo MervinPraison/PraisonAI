@@ -937,16 +937,18 @@ def _source_hash(knowledge: Any, source: str, is_file: bool, source_id: str) -> 
     ], sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
-def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> None:
+def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dict[str, Optional[list]]) -> Optional[str]:
     """Store a file, the files of a folder or raw text, replacing outdated entries.
 
     The ``.praisonignore`` and ``.gitignore`` of a folder count, as in ``Knowledge.index``.
     ``stored`` comes from ``stored_entries``. A source found there unchanged and
     complete is skipped; ``None`` marks one that this run has already handled.
+    Returns None on success or a short failure summary for ingestion errors that
+    the indexer catches internally.
     """
     if not os.path.isdir(source):
-        _index_one(knowledge, source, scope, stored)
-        return
+        ok, _, _ = _index_one(knowledge, source, scope, stored)
+        return None if ok else "Ingestion failed"
     from .knowledge import EmptySourceError, SUPPORTED_EXTENSIONS
     root = os.path.abspath(source)
     state = stored if isinstance(stored, _PartitionState) else None
@@ -1026,6 +1028,9 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
         kept = _delete_kept(knowledge, to_delete)
         if state is not None:
             state.set_record(source_id, entries=kept, stale_ids=[])
+    if failed_hashes:
+        return f"{len(failed_hashes)} file(s) failed to ingest in {source}"
+    return None
 
 
 def _index_one(
