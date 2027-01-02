@@ -218,7 +218,7 @@ def github_commit_and_push(
         tip = "HEAD"
         if not auto_created and target_branch != current_branch:
             try:
-                found = _git("rev-parse", "--verify", "--quiet", f"refs/heads/{target_branch}", cwd=repo_path)
+                found = _git("show-ref", "--verify", "--hash", f"refs/heads/{target_branch}", cwd=repo_path)
                 tip = found.stdout.strip() or "HEAD"
             except subprocess.CalledProcessError:
                 pass
