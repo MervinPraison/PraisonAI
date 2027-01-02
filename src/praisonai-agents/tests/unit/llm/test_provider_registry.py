@@ -577,6 +577,7 @@ def test_openai_client_tool_loop_invalid_json_exception_and_final_iter(is_async)
                 "go",
                 tools=tool_schema,
                 tool_choice="auto",
+                parallel_tool_calls=True,
                 max_iter=1,
                 execute_tool_fn=lambda name, args: args["n"] * 2,
             )
@@ -586,14 +587,50 @@ def test_openai_client_tool_loop_invalid_json_exception_and_final_iter(is_async)
             "go",
             tools=tool_schema,
             tool_choice="auto",
+            parallel_tool_calls=True,
             max_iter=1,
             execute_tool_fn=lambda name, args: args["n"] * 2,
         )
 
     assert out3 == "final:14"
     assert len(calls) == 2
-    assert "tools" in calls[0] and calls[0]["tool_choice"] == "auto"
-    assert "tools" not in calls[1] and "tool_choice" not in calls[1]
+    assert "tools" in calls[0] and calls[0]["tool_choice"] == "auto" and calls[0]["parallel_tool_calls"] is True
+    assert "tools" not in calls[1] and "tool_choice" not in calls[1] and "parallel_tool_calls" not in calls[1]
+
+
+def test_switch_model_twice_within_same_custom_provider_does_not_reinject_openai_creds(monkeypatch):
+    from praisonaiagents.agent.agent import Agent
+    from praisonaiagents.llm.provider_registry import register_llm_provider, unregister_llm_provider
+
+    seen_kwargs = []
+
+    class RecordingProvider:
+        def __init__(self, model: str, config=None):
+            seen_kwargs.append((model, dict(config or {})))
+            self.model = model
+
+        def get_response(self, prompt="", **kwargs):
+            return f"ok:{self.model}"
+
+    register_llm_provider("crediso", RecordingProvider)
+    try:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+        agent = Agent(
+            name="cred-iso",
+            instructions="test",
+            llm="gpt-4o",
+            base_url="http://openai-proxy.local/v1",
+        )
+        agent.switch_model("crediso/m1")
+        agent.switch_model("crediso/m2")
+        fb = agent._fallback_llm_for("crediso/m3")
+        assert fb is not None
+        assert len(seen_kwargs) == 3
+        for model, kw in seen_kwargs:
+            assert "api_key" not in kw, f"OpenAI api_key leaked into {model}: {kw}"
+            assert "base_url" not in kw, f"OpenAI base_url leaked into {model}: {kw}"
+    finally:
+        unregister_llm_provider("crediso")
 
 
 def test_prepare_generate_call_and_multimodal_format_input():

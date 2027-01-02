@@ -3463,7 +3463,7 @@ class ChatMixin:
         if prefix(primary) != prefix(target):
             for key in ('base_url', 'api_key', 'auth'):
                 resolved.pop(key, None)
-        else:
+        elif not prefix(target):
             if 'base_url' not in resolved and getattr(self, '_openai_base_url', None) is not None:
                 resolved['base_url'] = self._openai_base_url
             if 'api_key' not in resolved and getattr(self, '_openai_api_key', None) is not None:

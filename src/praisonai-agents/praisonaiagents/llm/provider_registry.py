@@ -508,7 +508,9 @@ class _RegisteredProviderAdapter:
                         "content": content_str,
                     })
             final_kwargs = {
-                k: v for k, v in call_kwargs.items() if k not in ("tools", "tool_choice")
+                k: v
+                for k, v in call_kwargs.items()
+                if k not in ("tools", "tool_choice", "parallel_tool_calls")
             }
             final_result = self._target.chat.completions.create(
                 model=self._model_id,
@@ -608,7 +610,9 @@ class _RegisteredProviderAdapter:
                         "content": content_str,
                     })
             final_kwargs = {
-                k: v for k, v in call_kwargs.items() if k not in ("tools", "tool_choice")
+                k: v
+                for k, v in call_kwargs.items()
+                if k not in ("tools", "tool_choice", "parallel_tool_calls")
             }
             if inspect.iscoroutinefunction(create):
                 final_result = await create(
