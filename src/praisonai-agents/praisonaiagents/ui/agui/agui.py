@@ -91,18 +91,36 @@ async def _sync_client_history(entity: Any, history: List[Dict[str, Any]]) -> No
             if not _same_message(old_msg, new_msg):
                 break
             restored_matched += 1
+        pending = list(getattr(entity, "_agui_pending_persist", ()))
+        to_persist: List[Dict[str, Any]] = []
+        if pending:
+            hist_idx = 0
+            for pmsg in pending:
+                while hist_idx < restored_matched and not _same_message(history[hist_idx], pmsg):
+                    hist_idx += 1
+                if hist_idx < restored_matched:
+                    to_persist.append(history[hist_idx])
+                    hist_idx += 1
         if restored_matched == len(restored) and restored_matched < len(history):
-            new_messages = history[restored_matched:]
+            to_persist.extend(history[restored_matched:])
+        remaining: List[Dict[str, Any]] = []
+        if to_persist:
             if has_db and hasattr(entity, "_apersist_message"):
-                for msg in new_messages:
-                    await entity._apersist_message(
+                for idx, msg in enumerate(to_persist):
+                    ok = await entity._apersist_message(
                         msg.get("role", "user"),
                         msg.get("content") or "",
                         tool_calls=msg.get("tool_calls"),
                         tool_call_id=msg.get("tool_call_id"),
                     )
+                    if ok is False:
+                        remaining = to_persist[idx:]
+                        break
             elif not has_auto_save and has_session_store and hasattr(entity, "_persist_messages"):
-                await asyncio.to_thread(entity._persist_messages, new_messages)
+                ok = await asyncio.to_thread(entity._persist_messages, to_persist)
+                if ok is False:
+                    remaining = to_persist
+        entity._agui_pending_persist = remaining
 
 class AGUI:
     """
