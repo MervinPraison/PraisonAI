@@ -2,6 +2,12 @@
 
 What changed in each release of the `praisonai` npm package.
 
+## 1.18.0 (unreleased)
+
+- `AgentFlow.step(name, agent)` runs the agent; it threw before.
+- Fixed: a workflow step waits for an async `qualityCheck`; before, such a check always passed.
+- Fixed: a `RouterAgent`'s paid structured answer counts toward budgets even when the fallback model then fails.
+
 ## 1.17.0 (January 2027)
 
 - **Changed:** `praisonai-ts gateway` takes the tools of its file by name. A path below `tools:` works only when the
