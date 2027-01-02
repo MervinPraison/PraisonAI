@@ -674,6 +674,20 @@ def _normalize_chat_params(params: Dict[str, Any]) -> Dict[str, Any]:
         _settle_tool_choice(params)
     return params
 
+
+def _chat_params(model, messages, temperature, stream, tools, tool_choice, kwargs) -> Dict[str, Any]:
+    """The Chat Completions request of ``create_completion`` and ``acreate_completion``."""
+    params = {"model": model, "messages": messages, "stream": stream, **kwargs}
+    # Omit temperature when unset so the provider default applies rather
+    # than sending an explicit None.
+    if temperature is not None:
+        params["temperature"] = temperature
+    if tools:
+        params["tools"] = tools
+        if tool_choice is not None:
+            params["tool_choice"] = tool_choice
+    return _normalize_chat_params(params)
+
 # Constants
 LOCAL_SERVER_API_KEY_PLACEHOLDER = "not-needed"
 
@@ -3258,25 +3272,9 @@ class OpenAIClient:
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
-        params = {
-            "model": model,
-            "messages": messages,
-            "stream": stream,
-            **kwargs
-        }
-        # Omit temperature when unset so the provider default applies rather
-        # than sending an explicit None.
-        if temperature is not None:
-            params["temperature"] = temperature
-        
-        # Add tools if provided
-        if tools:
-            params["tools"] = tools
-            if tool_choice is not None:
-                params["tool_choice"] = tool_choice
-        
         try:
-            return self.sync_client.chat.completions.create(**_normalize_chat_params(params))
+            return self.sync_client.chat.completions.create(**_chat_params(
+                model, messages, temperature, stream, tools, tool_choice, kwargs))
         except Exception as e:
             self.logger.error("Error creating completion: %s", redact_outbound(str(e)))
             raise
@@ -3341,23 +3339,6 @@ class OpenAIClient:
                 # Fall through to Chat Completions
 
         # ── Chat Completions path ─────────────────────────────────────
-        params = {
-            "model": model,
-            "messages": messages,
-            "stream": stream,
-            **kwargs
-        }
-        # Omit temperature when unset so the provider default applies rather
-        # than sending an explicit None.
-        if temperature is not None:
-            params["temperature"] = temperature
-        
-        # Add tools if provided
-        if tools:
-            params["tools"] = tools
-            if tool_choice is not None:
-                params["tool_choice"] = tool_choice
-        
         try:
             if before_request is not None:
                 await before_request()
@@ -3366,7 +3347,7 @@ class OpenAIClient:
                 create_fn = wrap_create(create_fn, responses_failure)
             elif in_turn is not None:
                 create_fn = in_turn(create_fn)
-            return await create_fn(**_normalize_chat_params(params))
+            return await create_fn(**_chat_params(model, messages, temperature, stream, tools, tool_choice, kwargs))
         except InterruptedError:
             raise
         except Exception as e:
