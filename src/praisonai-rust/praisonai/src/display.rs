@@ -28,11 +28,10 @@
 use crate::error::{Error, Result};
 use crate::sync;
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 // =============================================================================
 // COLOR PALETTE
@@ -76,7 +75,7 @@ pub struct ColorPalette {
 }
 
 /// Default PraisonAI color palette
-pub static PRAISON_COLORS: Lazy<ColorPalette> = Lazy::new(|| ColorPalette {
+pub static PRAISON_COLORS: LazyLock<ColorPalette> = LazyLock::new(|| ColorPalette {
     agent: "#86A789",
     agent_text: "#D2E3C8",
     task: "#FF9B9B",
@@ -508,8 +507,8 @@ impl CallbackRegistry {
     }
 }
 
-static CALLBACK_REGISTRY: Lazy<RwLock<CallbackRegistry>> =
-    Lazy::new(|| RwLock::new(CallbackRegistry::new()));
+static CALLBACK_REGISTRY: LazyLock<RwLock<CallbackRegistry>> =
+    LazyLock::new(|| RwLock::new(CallbackRegistry::new()));
 
 fn read_registry() -> RwLockReadGuard<'static, CallbackRegistry> {
     sync::read(&CALLBACK_REGISTRY)

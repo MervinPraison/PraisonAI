@@ -19,9 +19,9 @@
 
 use crate::error::{Error, Result};
 use crate::parity::parse_utils::make_preset_error;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// The form in which preset names are compared.
 pub(crate) fn preset_key(name: &str) -> String {
@@ -77,7 +77,7 @@ impl MemoryPreset {
 }
 
 /// Memory presets matching Python SDK
-pub static MEMORY_PRESETS: Lazy<HashMap<&'static str, MemoryPreset>> = Lazy::new(|| {
+pub static MEMORY_PRESETS: LazyLock<HashMap<&'static str, MemoryPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     presets.insert("file", MemoryPreset::new("file"));
     presets.insert("sqlite", MemoryPreset::new("sqlite"));
@@ -96,7 +96,7 @@ pub static MEMORY_PRESETS: Lazy<HashMap<&'static str, MemoryPreset>> = Lazy::new
 });
 
 /// Memory URL schemes for automatic backend detection
-pub static MEMORY_URL_SCHEMES: Lazy<HashMap<&'static str, &'static str>> = Lazy::new(|| {
+pub static MEMORY_URL_SCHEMES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
     let mut schemes = HashMap::new();
     schemes.insert("file://", "file");
     schemes.insert("sqlite://", "sqlite");
@@ -158,7 +158,7 @@ impl Default for OutputPreset {
 }
 
 /// Output presets matching Python SDK
-pub static OUTPUT_PRESETS: Lazy<HashMap<&'static str, OutputPreset>> = Lazy::new(|| {
+pub static OUTPUT_PRESETS: LazyLock<HashMap<&'static str, OutputPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("silent", OutputPreset {
@@ -241,7 +241,7 @@ impl Default for ExecutionPreset {
 }
 
 /// Execution presets matching Python SDK
-pub static EXECUTION_PRESETS: Lazy<HashMap<&'static str, ExecutionPreset>> = Lazy::new(|| {
+pub static EXECUTION_PRESETS: LazyLock<HashMap<&'static str, ExecutionPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", ExecutionPreset::default());
@@ -314,7 +314,7 @@ impl Default for WebPreset {
 }
 
 /// Web presets matching Python SDK
-pub static WEB_PRESETS: Lazy<HashMap<&'static str, WebPreset>> = Lazy::new(|| {
+pub static WEB_PRESETS: LazyLock<HashMap<&'static str, WebPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", WebPreset::default());
@@ -415,7 +415,7 @@ impl Default for PlanningPreset {
 }
 
 /// Planning presets matching Python SDK
-pub static PLANNING_PRESETS: Lazy<HashMap<&'static str, PlanningPreset>> = Lazy::new(|| {
+pub static PLANNING_PRESETS: LazyLock<HashMap<&'static str, PlanningPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", PlanningPreset::default());
@@ -494,7 +494,7 @@ impl Default for ReflectionPreset {
 }
 
 /// Reflection presets matching Python SDK
-pub static REFLECTION_PRESETS: Lazy<HashMap<&'static str, ReflectionPreset>> = Lazy::new(|| {
+pub static REFLECTION_PRESETS: LazyLock<HashMap<&'static str, ReflectionPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", ReflectionPreset::default());
@@ -563,7 +563,7 @@ impl Default for GuardrailPreset {
 }
 
 /// Guardrail presets matching Python SDK
-pub static GUARDRAIL_PRESETS: Lazy<HashMap<&'static str, GuardrailPreset>> = Lazy::new(|| {
+pub static GUARDRAIL_PRESETS: LazyLock<HashMap<&'static str, GuardrailPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", GuardrailPreset::default());
@@ -640,7 +640,7 @@ impl Default for ContextPreset {
 }
 
 /// Context presets matching Python SDK
-pub static CONTEXT_PRESETS: Lazy<HashMap<&'static str, ContextPreset>> = Lazy::new(|| {
+pub static CONTEXT_PRESETS: LazyLock<HashMap<&'static str, ContextPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", ContextPreset::default());
@@ -715,7 +715,7 @@ impl Default for AutonomyPreset {
 }
 
 /// Autonomy presets matching Python SDK
-pub static AUTONOMY_PRESETS: Lazy<HashMap<&'static str, AutonomyPreset>> = Lazy::new(|| {
+pub static AUTONOMY_PRESETS: LazyLock<HashMap<&'static str, AutonomyPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("suggest", AutonomyPreset {
@@ -776,7 +776,7 @@ impl Default for CachingPreset {
 }
 
 /// Caching presets matching Python SDK
-pub static CACHING_PRESETS: Lazy<HashMap<&'static str, CachingPreset>> = Lazy::new(|| {
+pub static CACHING_PRESETS: LazyLock<HashMap<&'static str, CachingPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", CachingPreset::default());
@@ -839,7 +839,7 @@ impl Default for MultiAgentOutputPreset {
 }
 
 /// Multi-agent output presets matching Python SDK
-pub static MULTI_AGENT_OUTPUT_PRESETS: Lazy<HashMap<&'static str, MultiAgentOutputPreset>> = Lazy::new(|| {
+pub static MULTI_AGENT_OUTPUT_PRESETS: LazyLock<HashMap<&'static str, MultiAgentOutputPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", MultiAgentOutputPreset::default());
@@ -890,7 +890,7 @@ impl Default for MultiAgentExecutionPreset {
 }
 
 /// Multi-agent execution presets matching Python SDK
-pub static MULTI_AGENT_EXECUTION_PRESETS: Lazy<HashMap<&'static str, MultiAgentExecutionPreset>> = Lazy::new(|| {
+pub static MULTI_AGENT_EXECUTION_PRESETS: LazyLock<HashMap<&'static str, MultiAgentExecutionPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", MultiAgentExecutionPreset::default());
@@ -947,7 +947,7 @@ impl Default for WorkflowStepExecutionPreset {
 }
 
 /// Workflow step execution presets matching Python SDK
-pub static WORKFLOW_STEP_EXECUTION_PRESETS: Lazy<HashMap<&'static str, WorkflowStepExecutionPreset>> = Lazy::new(|| {
+pub static WORKFLOW_STEP_EXECUTION_PRESETS: LazyLock<HashMap<&'static str, WorkflowStepExecutionPreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", WorkflowStepExecutionPreset::default());
@@ -1010,7 +1010,7 @@ impl Default for KnowledgePreset {
 }
 
 /// Knowledge presets matching Python SDK
-pub static KNOWLEDGE_PRESETS: Lazy<HashMap<&'static str, KnowledgePreset>> = Lazy::new(|| {
+pub static KNOWLEDGE_PRESETS: LazyLock<HashMap<&'static str, KnowledgePreset>> = LazyLock::new(|| {
     let mut presets = HashMap::new();
     
     presets.insert("default", KnowledgePreset::default());
