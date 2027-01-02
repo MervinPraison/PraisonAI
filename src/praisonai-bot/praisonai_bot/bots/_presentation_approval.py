@@ -344,13 +344,17 @@ class PresentationApprovalHandler:
         try:
             from praisonaiagents.approval import ApprovalRequest
 
+            context: Dict[str, Any] = {"target": target} if target else {}
+            actors = self._pending_approvals.get(approval_id, {}).get("allowed_actors")
+            if actors is not None:
+                context["allowed_actors"] = sorted(actors)
             request = ApprovalRequest(
                 tool_name=tool_name,
                 arguments=arguments,
                 risk_level=risk_level,
                 agent_name=agent_name,
                 session_id=session_id,
-                context={"target": target} if target else {},
+                context=context,
                 approval_id=approval_id,
             )
             await self._store.persist(
@@ -414,10 +418,8 @@ class PresentationApprovalHandler:
 
         Args:
             allowed_actors: Optional actor allowlist to re-apply to every
-                rehydrated approval. The durable store does not persist the
-                authorised-actor set, so on restart pending approvals would
-                otherwise lose their restriction and become resolvable by any
-                actor. Pass the backend's configured allowlist here to keep
+                rehydrated approval. Without it, each keeps the actor set stored
+                with its request. Pass the backend's configured allowlist here to keep
                 rehydrated approvals fail-closed. When ``None`` the legacy
                 unrestricted behaviour is preserved.
 
@@ -441,15 +443,18 @@ class PresentationApprovalHandler:
         for approval_id, request in pending:
             if approval_id in self._pending_approvals:
                 continue
+            # With no configured list, keep the one this request was made with.
+            actors = normalized_actors
+            stored = (request.context or {}).get("allowed_actors")
+            if actors is None and stored is not None:
+                actors = {str(a) for a in stored}
             self._pending_approvals[approval_id] = {
                 "tool_name": request.tool_name,
                 "arguments": request.arguments,
                 "risk_level": request.risk_level,
                 "target": (request.context or {}).get("target"),
-                # Re-apply the configured allowlist so a rehydrated approval
-                # keeps the same actor authorisation as the original request
-                # (the durable store does not persist allowed_actors).
-                "allowed_actors": normalized_actors,
+                # A rehydrated approval keeps its actor authorisation.
+                "allowed_actors": actors,
                 # Flag so handle_approval_command treats the durable store as
                 # the source of truth and ignores a stale tap on an already
                 # expired/resolved row.

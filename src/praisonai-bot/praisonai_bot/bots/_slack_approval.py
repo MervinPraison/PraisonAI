@@ -23,7 +23,7 @@ import html
 import logging
 import os
 import time
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from ._approval_base import (
     DEFAULT_APPROVAL_TIMEOUT,
@@ -34,6 +34,9 @@ from ._approval_base import (
     enforce_deny_only,
     format_arguments,
     is_authorized_actor,
+    turn_approvers,
+    origin_chat,
+    NO_APPROVAL_CHAT,
     normalize_approvers,
     reply_edits,
     sync_wrapper,
@@ -59,8 +62,9 @@ class SlackApproval(DurableApprovalMixin):
         allowed_approvers: Optional set of Slack user IDs permitted to
             approve/deny. When provided, a reply from any other user is
             ignored, so an unauthorised member of a shared channel cannot
-            resolve a gated tool. When ``None`` (default) any user may respond
-            (legacy behaviour, backward compatible). Falls back to a
+            resolve a gated tool. When ``None`` (default), a card in the channel
+            of the turn that asks is answered by that turn's sender only; a card
+            in any other channel by anyone there. Falls back to a
             comma-separated ``SLACK_APPROVERS`` env var when not passed.
         store: Optional durable :class:`ApprovalStore`. When supplied, the
             pending approval is persisted before polling and the final decision
@@ -85,13 +89,16 @@ class SlackApproval(DurableApprovalMixin):
         poll_interval: float = 3.0,
         allowed_approvers: Optional[Iterable[str]] = None,
         store: Optional[Any] = None,
+        follow_origin: bool = False,
     ):
         self._token = token or os.environ.get("SLACK_BOT_TOKEN", "")
         if not self._token:
             raise ValueError(
                 "Slack bot token is required. Pass token= or set SLACK_BOT_TOKEN env var."
             )
-        self._channel = channel or os.environ.get("SLACK_CHANNEL", "")
+        # With follow_origin, channel is the chat for a sender who may not answer.
+        self._follow_origin = follow_origin
+        self._channel = channel or ("" if follow_origin else os.environ.get("SLACK_CHANNEL", ""))
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._allowed_approvers = normalize_approvers(allowed_approvers, "SLACK_APPROVERS")
@@ -155,6 +162,12 @@ class SlackApproval(DurableApprovalMixin):
         await self._persist_pending(request, self._timeout)
 
         channel = self._channel
+        if self._follow_origin:
+            channel = origin_chat("slack", self._allowed_approvers) or channel
+            if not channel:
+                decision = ApprovalDecision(approved=False, reason=NO_APPROVAL_CHAT)
+                await self._resolve_pending(request, decision)
+                return decision
         async with aiohttp.ClientSession() as session:
             if not channel:
                 try:
@@ -197,6 +210,7 @@ class SlackApproval(DurableApprovalMixin):
                 # 2. Poll for response (thread-scoped for multi-agent isolation)
                 decision = await self._poll_for_response(
                     msg_channel, msg_ts, request=request, session=session,
+                    approvers=turn_approvers(self._allowed_approvers, msg_channel, "slack"),
                 )
 
                 # 3. Update original message with result
@@ -292,6 +306,7 @@ class SlackApproval(DurableApprovalMixin):
         message_ts: str,
         request: Optional[Any] = None,
         session: Optional[Any] = None,
+        approvers: Optional[Set[str]] = None,
     ) -> Any:
         """Poll for replies scoped to the approval message thread.
 
@@ -305,6 +320,8 @@ class SlackApproval(DurableApprovalMixin):
         *"yes, but path is ~/Downloads"*).
         """
         from praisonaiagents.approval.protocols import ApprovalDecision
+
+        approvers = self._allowed_approvers if approvers is None else approvers
 
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
 
@@ -351,7 +368,7 @@ class SlackApproval(DurableApprovalMixin):
                     # Authorization boundary: ignore replies from users not in
                     # the allowlist so an unauthorised channel member cannot
                     # resolve a gated tool.
-                    if not is_authorized_actor(user, self._allowed_approvers):
+                    if not is_authorized_actor(user, approvers):
                         logger.warning(
                             "Ignoring Slack approval reply from unauthorized "
                             "user %s", user,

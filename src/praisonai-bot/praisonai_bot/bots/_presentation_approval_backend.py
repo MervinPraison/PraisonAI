@@ -28,6 +28,7 @@ import asyncio
 import logging
 from typing import Any, Iterable, Optional, Set
 
+from ._approval_base import NO_APPROVAL_CHAT, origin_chat, turn_approvers
 from ._presentation_approval import PresentationApprovalHandler
 
 logger = logging.getLogger(__name__)
@@ -49,8 +50,9 @@ class PresentationApprovalBackend:
             (e.g. :class:`ApprovalStore`). When supplied, pending approvals are
             persisted and survive a restart.
         allowed_actors: Optional set of actor (user) IDs permitted to resolve an
-            approval (owner / operator scope). When ``None`` any actor may
-            resolve (legacy, backward-compatible behaviour).
+            approval (owner / operator scope). When ``None``, an approval asked
+            in the chat of the turn is resolved by that turn's sender only;
+            any other one by any actor.
         channel_send_func: Optional async callable ``(target, presentation)``
             used to render the approval presentation on a chat channel.
         target: Optional default channel/chat id passed to ``channel_send_func``.
@@ -59,6 +61,9 @@ class PresentationApprovalBackend:
             that replaces a card once its request ended without an answer.
             ``handle`` is what ``channel_send_func`` returned. Without it the
             outcome is sent as a new message.
+        follow_origin: A platform such as ``"telegram"``. A turn on it whose
+            sender is in ``allowed_actors`` is asked in the turn's own chat
+            instead of ``target``.
     """
 
     def __init__(
@@ -69,6 +74,7 @@ class PresentationApprovalBackend:
         target: Optional[str] = None,
         timeout: float = 300.0,
         channel_edit_func: Optional[Any] = None,
+        follow_origin: Optional[str] = None,
     ) -> None:
         self._handler = PresentationApprovalHandler(store=store)
         self._allowed_actors: Optional[Set[str]] = (
@@ -77,6 +83,8 @@ class PresentationApprovalBackend:
         self._channel_send_func = channel_send_func
         self._channel_edit_func = channel_edit_func
         self._target = target
+        # The platform whose turns are asked in their own chat; ``target`` is for the rest.
+        self._follow_origin = follow_origin
         self._timeout = timeout
         # The loop the channel runs on: taps arrive there, and the bot's HTTP
         # client belongs to it.
@@ -89,6 +97,10 @@ class PresentationApprovalBackend:
             self._loop = asyncio.get_running_loop()
         except RuntimeError:
             pass
+
+    def has_pending(self) -> bool:
+        """Whether a turn waits for a tap on one of the cards."""
+        return any(not f.done() for f in self._handler._approval_futures.values())
 
     @property
     def handler(self) -> PresentationApprovalHandler:
@@ -151,7 +163,12 @@ class PresentationApprovalBackend:
         """
         from praisonaiagents.approval.protocols import ApprovalDecision
 
-        target = (request.context or {}).get("target") or self._target
+        target = (request.context or {}).get("target")
+        if not target and self._follow_origin:
+            target = origin_chat(self._follow_origin, self._allowed_actors) or self._target
+            if not target:
+                return ApprovalDecision(approved=False, reason=NO_APPROVAL_CHAT)
+        target = target or self._target
 
         result = await self._handler.request_approval(
             tool_name=request.tool_name,
@@ -160,7 +177,7 @@ class PresentationApprovalBackend:
             channel_send_func=self._channel_send_func,
             target=target,
             timeout=self._timeout,
-            allowed_actors=self._allowed_actors,
+            allowed_actors=turn_approvers(self._allowed_actors, target),
             approval_id=request.approval_id,
             agent_name=request.agent_name,
             session_id=request.session_id,
