@@ -6956,6 +6956,32 @@ Your Role: {self.role}
         content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
         return content or ""
 
+    def _guardrail_failed(self, attempt: int, error) -> float:
+        """Raise when all retries are used; else log and record retry ``attempt + 1`` and return its delay."""
+        if attempt >= self.max_guardrail_retries:
+            raise Exception(
+                f"Agent {self.name} response failed guardrail validation after {self.max_guardrail_retries} retries. "
+                f"Last error: {error}"
+            )
+
+        attempt += 1
+        logger.warning(f"Agent {self.name}: Guardrail validation failed (retry {attempt}/{self.max_guardrail_retries}): {error}")
+
+        # Add exponential backoff delay to avoid hammering the LLM
+        total_delay = self._guardrail_retry_delay(attempt)
+        self._record_guardrail_retry(attempt=attempt, error=error, delay=total_delay)
+
+        logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
+        return total_delay
+
+    def _guardrail_retry_messages(self, conversation, prompt, response, error, tool_turns, seen):
+        """``(messages, seen)`` for the next model call."""
+        feedback = self._guardrail_retry_feedback(error)
+        if conversation is None:
+            return [{"role": "user", "content": f"{prompt}\n\nNote: {feedback}"}], seen
+        seen = self._replay_guardrail_tool_turns(conversation, tool_turns, seen)
+        return self._extend_guardrail_conversation(conversation, response, feedback), seen
+
     def _apply_guardrail_with_retry(self, response_text, prompt, temperature=1.0, tools=None, task_name=None, task_description=None, task_id=None, cancel_token=None, messages=None, response_format=None, *, tool_turns=None):
         """Apply guardrail validation with retry logic (sync version).
 
@@ -6997,35 +7023,15 @@ Your Role: {self.role}
                 logger.info(f"Agent {self.name}: Guardrail validation passed")
                 return result
 
-            # Guardrail failed
-            if retry_count >= self.max_guardrail_retries:
-                raise Exception(
-                    f"Agent {self.name} response failed guardrail validation after {self.max_guardrail_retries} retries. "
-                    f"Last error: {error}"
-                )
-
+            total_delay = self._guardrail_failed(retry_count, error)
             retry_count += 1
-            logger.warning(f"Agent {self.name}: Guardrail validation failed (retry {retry_count}/{self.max_guardrail_retries}): {error}")
-
-            # Add exponential backoff delay to avoid hammering the LLM
-            total_delay = self._guardrail_retry_delay(retry_count)
-            self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
-
-            logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
             self._wait_in_turn(total_delay)
 
             # Regenerate response for retry
             try:
-                feedback = self._guardrail_retry_feedback(error)
-                if conversation is not None:
-                    seen_turns = self._replay_guardrail_tool_turns(
-                        conversation, tool_turns, seen_turns
-                    )
-                    retry_messages = self._extend_guardrail_conversation(
-                        conversation, current_response, feedback
-                    )
-                else:
-                    retry_messages = [{"role": "user", "content": f"{prompt}\n\nNote: {feedback}"}]
+                retry_messages, seen_turns = self._guardrail_retry_messages(
+                    conversation, prompt, current_response, error, tool_turns, seen_turns
+                )
                 # stream=False: the retry reads a complete message and nothing
                 # consumes deltas, so streaming here only costs a failed
                 # sync-adapter attempt and an ERROR log before falling back.
@@ -7105,35 +7111,15 @@ Your Role: {self.role}
                 logger.info(f"Agent {self.name}: Guardrail validation passed")
                 return result
 
-            # Guardrail failed
-            if retry_count >= self.max_guardrail_retries:
-                raise Exception(
-                    f"Agent {self.name} response failed guardrail validation after {self.max_guardrail_retries} retries. "
-                    f"Last error: {error}"
-                )
-
+            total_delay = self._guardrail_failed(retry_count, error)
             retry_count += 1
-            logger.warning(f"Agent {self.name}: Guardrail validation failed (retry {retry_count}/{self.max_guardrail_retries}): {error}")
-
-            # Add exponential backoff delay to avoid hammering the LLM
-            total_delay = self._guardrail_retry_delay(retry_count)
-            self._record_guardrail_retry(attempt=retry_count, error=error, delay=total_delay)
-
-            logger.info(f"Agent {self.name}: Waiting {total_delay:.2f}s before guardrail retry")
             await interruptible_sleep(total_delay, check_interval=0.05, interrupt_fn=self._turn_is_over)
 
             # Regenerate response for retry (async version)
             try:
-                feedback = self._guardrail_retry_feedback(error)
-                if conversation is not None:
-                    seen_turns = self._replay_guardrail_tool_turns(
-                        conversation, tool_turns, seen_turns
-                    )
-                    retry_messages = self._extend_guardrail_conversation(
-                        conversation, current_response, feedback
-                    )
-                else:
-                    retry_messages = [{"role": "user", "content": f"{prompt}\n\nNote: {feedback}"}]
+                retry_messages, seen_turns = self._guardrail_retry_messages(
+                    conversation, prompt, current_response, error, tool_turns, seen_turns
+                )
                 # stream=False: the retry consumes a complete message, and the
                 # helper's own default is stream=True regardless of the agent's
                 # setting, which would make the retry stream when nothing reads
