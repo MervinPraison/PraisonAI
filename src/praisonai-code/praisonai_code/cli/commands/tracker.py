@@ -368,6 +368,19 @@ When you have fully completed the task, say 'Task completed' or 'Done'.""",
             os.environ["PRAISONAI_AUTO_APPROVE"] = prev_auto_approve
 
 
+def _tool_names(tools: Optional[str], extended: bool) -> List[str]:
+    """The names in ``--tools``, else the default tools, with the extended ones on request."""
+    if tools:
+        return [t.strip() for t in tools.split(",")]
+    return AUTONOMY_DEFAULT_TOOLS + (EXTENDED_TOOLS if extended else [])
+
+
+def _print_step(step: TrackedStep) -> None:
+    """Print one step while the task runs."""
+    status = "✅" if step.success else "❌"
+    console.print(f"  [{step.step_number}] {status} {step.action_type}: {step.action_name} ({step.duration_seconds:.2f}s)")
+
+
 def _print_step_table(steps: List[TrackedStep]) -> None:
     """Print a table of all steps."""
     table = Table(title="📊 Execution Steps", show_header=True, header_style="bold cyan")
@@ -476,24 +489,13 @@ def _run_and_display(
 ) -> TrackerResult:
     """Shared logic: run a tracked task and display results."""
     # Resolve tools
-    tool_names = AUTONOMY_DEFAULT_TOOLS.copy()
-    if extended:
-        tool_names.extend(EXTENDED_TOOLS)
-    if tools:
-        tool_names = [t.strip() for t in tools.split(",")]
-    
+    tool_names = _tool_names(tools, extended)
     resolved_tools = _get_tools(tool_names)
     
     console.print(f"\n[bold cyan]🔍 Agent Tracker[/bold cyan]")
     console.print(f"[dim]Task: {_summarize_text(task, 70)}[/dim]")
     console.print(f"[dim]Tools: {len(resolved_tools)} loaded ({', '.join(tool_names[:5])}{'...' if len(tool_names) > 5 else ''})[/dim]")
     console.print(f"[dim]Max iterations: {max_iterations}[/dim]\n")
-    
-    # Step callback for live updates
-    def step_callback(step: TrackedStep):
-        if live:
-            status = "✅" if step.success else "❌"
-            console.print(f"  [{step.step_number}] {status} {step.action_type}: {step.action_name} ({step.duration_seconds:.2f}s)")
     
     # Run tracked task
     with console.status("[bold green]Running autonomous agent...[/bold green]") if not live else console:
@@ -503,7 +505,7 @@ def _run_and_display(
             max_iterations=max_iterations,
             model=model,
             verbose=verbose,
-            step_callback=step_callback if live else None,
+            step_callback=_print_step if live else None,
         )
     
     # Print results
@@ -749,12 +751,7 @@ def tracker_judge(
         praisonai tracker judge "What is 2+2?" --expected "4" --threshold 8.0
     """
     # Resolve tools
-    tool_names = AUTONOMY_DEFAULT_TOOLS.copy()
-    if extended:
-        tool_names.extend(EXTENDED_TOOLS)
-    if tools:
-        tool_names = [t.strip() for t in tools.split(",")]
-    
+    tool_names = _tool_names(tools, extended)
     resolved_tools = _get_tools(tool_names)
     
     console.print(f"\n[bold cyan]⚖️ Agent Tracker + Judge[/bold cyan]")
@@ -764,17 +761,13 @@ def tracker_judge(
     # Step 1: Run the task
     console.print("[bold]Phase 1: Executing task...[/bold]\n")
     
-    def step_callback(step: TrackedStep):
-        status = "✅" if step.success else "❌"
-        console.print(f"  [{step.step_number}] {status} {step.action_type}: {step.action_name} ({step.duration_seconds:.2f}s)")
-    
     result = _run_tracked_task(
         task=task,
         tools=resolved_tools,
         max_iterations=max_iterations,
         model=model,
         verbose=verbose,
-        step_callback=step_callback,
+        step_callback=_print_step,
     )
     
     # Print step table + summary
