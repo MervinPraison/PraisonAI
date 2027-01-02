@@ -8322,7 +8322,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         try:
             import litellm
             allowed_params = litellm.get_supported_openai_params(model=self.model)
-            return "response_format" in allowed_params
+            return "tools" in allowed_params
         except ImportError:
             raise ImportError(
                 "LiteLLM is required but not installed. "

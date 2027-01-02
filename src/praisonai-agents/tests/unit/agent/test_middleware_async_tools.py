@@ -38,6 +38,9 @@ class _MiddlewareHarness(ExecutionMixin):
     def _get_tool_middleware_manager(self):
         return _PassThroughManager()
 
+    def _current_cancel_event(self):
+        return None
+
     async def _execute_tool_async_with_retry(
         self, function_name, arguments, tool_call_id=None, tools_override=None
     ):
@@ -132,3 +135,28 @@ async def test_middleware_async_tool_no_timeout_preserves_behavior():
     )
 
     assert result == 42
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_middleware_sees_the_cancel_event_of_the_agent(asynchronous):
+    from praisonaiagents.agent.interrupt import InterruptController
+
+    seen = []
+
+    @wrap_tool_call
+    def watch(request, call_next):
+        seen.append(request.context.cancel_event)
+        return call_next(request)
+
+    def lookup() -> str:
+        """Look it up."""
+        return "ok"
+
+    controller = InterruptController()
+    agent = Agent(instructions="x", tools=[lookup], hooks=[watch], output="silent",
+                  interrupt_controller=controller)
+    if asynchronous:
+        asyncio.run(agent.execute_tool_async("lookup", {}))
+    else:
+        agent.execute_tool("lookup", {})
+    assert seen == [controller.event]

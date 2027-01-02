@@ -1472,6 +1472,7 @@ Write the complete compiled report:"""
                     inner = self._turn_cancel_token(
                         getattr(self, "interrupt_controller", None), explicit=False
                     )
+                    self._load_llm_before_clock(inner)
                     cancel = kwargs['cancel_token'] = _TurnCancelToken(
                         inner, deadline=time.monotonic() + timeout)
 
@@ -2232,6 +2233,7 @@ Write the complete compiled report:"""
                 session_id=getattr(self, '_session_id', None) or 'default',
                 tool_name=function_name,
                 metadata={"tool_call_id": tool_call_id},
+                cancel_event=self._current_cancel_event(),
             ),
         )
 

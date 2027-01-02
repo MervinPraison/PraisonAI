@@ -104,3 +104,44 @@ def test_failed_target_turn_reported_as_failure(path, failure, expected_error):
     ok, err = _run(path, source, target)
     assert ok is False
     assert expected_error in (err or "")
+
+
+def _recording_memory(source, fails=False):
+    told = []
+
+    class Memory:
+        def on_delegation(self, task, result, *, agent_name="", metadata=None):
+            told.append((task, result, agent_name, metadata))
+            if fails:
+                raise RuntimeError("memory is down")
+
+    source._memory_instance = Memory()
+    return told
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("fails", [False, True])
+def test_source_memory_is_told_once_on_every_path(path, fails):
+    source, target, _ = _pair()
+    told = _recording_memory(source, fails)
+    ok, err = _run(path, source, target)
+    assert ok, err
+    assert [entry[1:] for entry in told] == [("done", "Tgt", {"handoff_depth": 1})]
+    assert ("order" if path.startswith("typed") else "go") in told[0][0]
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_source_memory_hears_nothing_of_a_failed_handoff(path):
+    source, target, _ = _pair("provider")
+    told = _recording_memory(source)
+    assert _run(path, source, target)[0] is False
+    assert told == []
+
+
+def test_typed_handoff_with_a_text_tells_the_memory_once():
+    source, target, _ = _pair()
+    told = _recording_memory(source)
+    handoff = TypedHandoff(agent=target, input_schema=Payload, config=_config())
+    assert handoff.execute_programmatic(source, "go").success
+    assert asyncio.run(handoff.execute_async(source, "go")).success
+    assert len(told) == 2
