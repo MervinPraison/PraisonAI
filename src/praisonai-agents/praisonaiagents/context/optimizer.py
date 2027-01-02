@@ -7,6 +7,7 @@ Provides strategies for reducing context size when approaching limits.
 from praisonaiagents._logging import get_logger
 from typing import Dict, List, Any, Optional, Tuple
 from abc import ABC, abstractmethod
+import inspect
 from .models import ContextLedger, OptimizerStrategy, OptimizationResult
 from .tokens import (
     _INLINE_IMAGE_TYPES,
@@ -756,6 +757,14 @@ Summary:"""
             return ""
 
 
+def _is_async_client(llm: Any) -> bool:
+    """True if ``llm.chat.completions`` makes async requests, as AsyncOpenAI does."""
+    completions = getattr(getattr(llm, "chat", None), "completions", None)
+    create = getattr(completions, "acreate", None) or getattr(completions, "create", None)
+    # unwrap: the OpenAI SDK hides its ``async def`` behind a sync decorator.
+    return inspect.iscoroutinefunction(inspect.unwrap(create))
+
+
 class LLMContextCompressorOptimizer(BaseOptimizer):
     """
     Advanced LLM-driven context compression optimizer.
@@ -821,17 +830,26 @@ class LLMContextCompressorOptimizer(BaseOptimizer):
         try:
             # Use configured compressor with LLM (if available)
             from ..utils.async_bridge import run_coroutine_from_any_context
-            try:
-                # Works both with and without a running event loop
-                result = run_coroutine_from_any_context(self.compressor.compress(
-                    messages,
-                    summary_target_tokens=self.summary_target_tokens,
-                    protect_last_n_tokens=self.protect_last_n_tokens,
-                ))
-            except Exception as e:
-                # Fallback to deterministic compression if LLM compression fails
-                logger.warning("LLM compression failed, using deterministic fallback: %s", e)
+            if _is_async_client(self.compressor.llm):
+                # An async client's connections belong to the caller's event
+                # loop; using them on a temporary loop here breaks the client.
+                logger.warning(
+                    "optimize() cannot use an async LLM client, using a non-LLM "
+                    "summary. Use `await compressor.compress()` for an LLM summary."
+                )
                 result = self._sync_compress(messages, target_tokens)
+            else:
+                try:
+                    # Works both with and without a running event loop
+                    result = run_coroutine_from_any_context(self.compressor.compress(
+                        messages,
+                        summary_target_tokens=self.summary_target_tokens,
+                        protect_last_n_tokens=self.protect_last_n_tokens,
+                    ))
+                except Exception as e:
+                    # Fallback to deterministic compression if LLM compression fails
+                    logger.warning("LLM compression failed, using deterministic fallback: %s", e)
+                    result = self._sync_compress(messages, target_tokens)
             
             optimized_tokens = estimate_messages_tokens(result.messages)
             
