@@ -6,7 +6,8 @@ name: Claude Fork Reviews
 #
 # Limits: 5 reviews per timer run, 30 per UTC day and 6 per day and author. The
 # variables CLAUDE_MAX_DAILY_FORK_REVIEWS and CLAUDE_MAX_DAILY_FORK_REVIEWS_PER_AUTHOR
-# change the daily ones, and 0 switches the reviews off. The limits for issues and
+# change the daily ones (60 at most, as GitHub lists only 1,000 runs for the last
+# 14 days), and 0 switches the reviews off. The limits for issues and
 # same-repository reviews in claude.yml are separate.
 
 on:
