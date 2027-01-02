@@ -826,3 +826,211 @@ class TestVoiceModeOption:
 
         assert error.value.code == 2
         assert "invalid choice" in capsys.readouterr().err
+
+
+# platform -> (method, adapter class, its credentials, label printed at startup)
+_STARTS = {
+    "telegram": ("start_telegram", "TelegramBot", {}, "Telegram"),
+    "discord": ("start_discord", "DiscordBot", {}, "Discord"),
+    "slack": ("start_slack", "SlackBot", {"app_token": "a"}, "Slack"),
+    "whatsapp": ("start_whatsapp", "WhatsAppBot",
+                 {"phone_number_id": "p", "verify_token": "v"}, "WhatsApp"),
+    "linear": ("start_linear", "LinearBot", {"signing_secret": "s"}, "Linear"),
+    "email": ("start_email", "EmailBot", {}, "Email (IMAP/SMTP)"),
+    "agentmail": ("start_agentmail", "AgentMailBot", {}, "AgentMail"),
+    "local": ("start_generic", "Bot", {"platform": "local"}, "Local"),
+}
+_CHAT_PLATFORMS = ("telegram", "discord", "slack")
+
+
+def _every_setting():
+    from praisonai_bot.bots._streaming import StreamingConfig
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+    return BotCapabilities(
+        auto_approve=True, stream=True, stream_edit_interval=900, group_policy="respond_all",
+        allow_silence=True, silence_token="<quiet>", unknown_user_policy="allow", owner_user_id="42",
+        access={"allowed_users": ["7"]}, channel={"debounce_ms": 5}, allow_bots=True,
+        bot_loop_protection={"max_turns": 3}, stt_model="stt-m", voice_mode="always",
+        streaming_config=StreamingConfig(),
+    )
+
+
+def _expected_config(platform, variant):
+    """The ``BotConfig`` that a start method hands to its adapter, or None."""
+    from praisonaiagents.bots import BotConfig
+
+    full = variant == "all"
+    settings = dict(
+        unknown_user_policy="allow", owner_user_id="42", allowed_users=["7"], allow_bots=True,
+        bot_loop_protection={"max_turns": 3}, debounce_ms=5,
+        metadata={"stt": {"model": "stt-m"}, "voice": {"mode": "always", "voice": "alloy"}},
+    ) if full else {}
+    if platform not in _CHAT_PLATFORMS:
+        return BotConfig(token="t", **settings) if full else None
+    settings.update(
+        group_policy="respond_all" if full else "mention_only",
+        allow_silence=full, silence_token="<quiet>" if full else None,
+    )
+    if platform == "telegram":
+        settings.update(streaming=full, stream_edit_interval_ms=900 if full else 700)
+    return BotConfig(token="t", **settings)
+
+
+def _run_start(platform, capabilities, monkeypatch):
+    """Run one start method with the agent, the adapter and ``_run_bot`` recorded."""
+    import praisonai_bot.bots
+    from praisonai_bot.cli.features import bots_cli
+
+    method, adapter_name, credentials, _label = _STARTS[platform]
+    agent, loaded, ran = object(), [], []
+
+    class Adapter:
+        def __init__(self, *args, **kwargs):
+            self.args, self.kwargs, self.streaming_configs = args, kwargs, []
+
+        def configure_streaming(self, config):
+            self.streaming_configs.append(config)
+
+    def load_agent(self, *args, **kwargs):
+        loaded.append((args, kwargs))
+        return agent
+
+    # Registers the variable so that what the start method sets is undone.
+    monkeypatch.setenv("PRAISONAI_AUTO_APPROVE", "")
+    monkeypatch.delenv("PRAISONAI_AUTO_APPROVE")
+    monkeypatch.delenv("AGENTMAIL_INBOX_ID", raising=False)
+    monkeypatch.delenv("AGENTMAIL_DOMAIN", raising=False)
+    monkeypatch.setitem(praisonai_bot.bots.__dict__, adapter_name, Adapter)
+    monkeypatch.setattr(bots_cli, "_run_bot", ran.append)
+    monkeypatch.setattr(bots_cli.BotHandler, "_load_agent", load_agent)
+
+    getattr(bots_cli.BotHandler(), method)(
+        token="t", agent_file="a.yaml", capabilities=capabilities,
+        agent_config_dict={"name": "a"}, **credentials,
+    )
+    (bot,) = ran
+    return bot, agent, loaded
+
+
+@pytest.mark.parametrize("variant", ["none", "default", "all"])
+@pytest.mark.parametrize("platform", list(_STARTS))
+def test_what_a_start_method_hands_to_its_adapter(platform, variant, monkeypatch, capsys):
+    import os
+
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+    capabilities = {"none": None, "default": BotCapabilities(), "all": _every_setting()}[variant]
+    full = variant == "all"
+    bot, agent, loaded = _run_start(platform, capabilities, monkeypatch)
+    printed = capsys.readouterr().out
+
+    own_args = {
+        "telegram": {},
+        "discord": {},
+        "slack": {"app_token": "a"},
+        "whatsapp": dict(
+            phone_number_id="p", verify_token="v", webhook_port=8080, mode="cloud", creds_dir=None,
+            allowed_numbers=None, allowed_groups=None, respond_to_all=False, graph_api_version="",
+        ),
+        "linear": {"signing_secret": "s", "webhook_port": 8080},
+        "email": dict.fromkeys(("email_address", "imap_server", "smtp_server", "sender_auth_server")),
+        "agentmail": {"inbox_id": None, "domain": None},
+        "local": {"allowed_users": ["7"], "streaming": capabilities.streaming_config} if full else {},
+    }[platform]
+    kwargs = dict(bot.kwargs)
+    if platform == "local":
+        assert bot.args == ("local",)
+    else:
+        assert bot.args == ()
+        config, expected = kwargs.pop("config"), _expected_config(platform, variant)
+        assert (config and vars(config)) == (expected and vars(expected))
+    assert kwargs == {"token": "t", "agent": agent, **own_args}
+
+    load_kwargs = {"agent_config_dict": {"name": "a"}}
+    if platform == "local":
+        load_kwargs["channel_workspace"] = False
+    assert loaded == [(("a.yaml", capabilities), load_kwargs)]
+
+    streams = full and platform in _CHAT_PLATFORMS
+    assert bot.streaming_configs == ([capabilities.streaming_config] if streams else [])
+    assert os.environ.get("PRAISONAI_AUTO_APPROVE") == ("true" if full else None)
+
+    label = _STARTS[platform][3]
+    if platform in _CHAT_PLATFORMS:
+        BotHandler()._print_startup_info(label, capabilities, policy_applied=True)
+    else:
+        BotHandler()._print_startup_info(label, capabilities)
+    extra = {
+        "whatsapp": "Webhook server on port 8080\n",
+        "linear": "Webhook server on port 8080\nWebhook endpoint: http://0.0.0.0:8080/webhook\n"
+                  "Webhook signature verification: enabled\n",
+    }.get(platform, "")
+    assert printed == capsys.readouterr().out + extra
+
+
+@pytest.mark.parametrize("platform", list(_STARTS))
+def test_what_start_from_config_passes_to_a_start_method(platform, tmp_path, monkeypatch):
+    import yaml
+
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities, BotHandler
+
+    written, passed = {
+        "telegram": ({}, {}),
+        "discord": ({}, {}),
+        "slack": ({"app_token": "a"}, {"app_token": "a"}),
+        "whatsapp": (
+            {"phone_number_id": "p", "verify_token": "v"},
+            dict(phone_number_id="p", verify_token="v", webhook_port=8080, mode="cloud",
+                 creds_dir=None, graph_api_version=None, allowed_numbers=None,
+                 allowed_groups=None, respond_to_all=False),
+        ),
+        "linear": ({}, None),  # no branch of its own: started like any other platform
+        "email": (
+            {"email_address": "b@x.y", "imap_server": "i.x.y", "smtp_server": "s.x.y",
+             "sender_auth_server": "m.x.y"},
+            {"email_address": "b@x.y", "imap_server": "i.x.y", "smtp_server": "s.x.y",
+             "sender_auth_server": "m.x.y"},
+        ),
+        "agentmail": ({"inbox_id": "in", "domain": "x.y"}, {"inbox_id": "in", "domain": "x.y"}),
+        "local": ({}, None),
+    }[platform]
+    # A bot file may connect only to mail servers that the operator lists.
+    trusted = tmp_path / "home" / ".praisonai"
+    trusted.mkdir(exist_ok=True)
+    (trusted / "config.yaml").write_text(yaml.safe_dump(
+        {"gateway": {"trusted_hosts": ["i.x.y", "s.x.y", "m.x.y"]}}))
+    path = tmp_path / "bot.yaml"
+    path.write_text(yaml.safe_dump({
+        "agent": {"name": "a", "instructions": "hi", "model": "gpt-6-luna"},
+        "channels": {platform: {"token": "t", **written}},
+    }))
+    calls = []
+    for method in {start[0] for start in _STARTS.values()}:
+        monkeypatch.setattr(
+            BotHandler, method,
+            lambda self, _method=method, **kwargs: calls.append((_method, kwargs)))
+
+    BotHandler().start_from_config(str(path))
+
+    ((method, kwargs),) = calls
+    capabilities = kwargs.pop("capabilities")
+    assert isinstance(capabilities, BotCapabilities)
+    assert (capabilities.model, capabilities.channel["token"]) == ("gpt-6-luna", "t")
+    assert kwargs.pop("agent_config_dict")["name"] == "a"
+    if passed is None:
+        assert method == "start_generic"
+        assert kwargs.pop("channel").token == "t"
+        assert kwargs == {"platform": platform, "token": "t", "display_policy": None}
+    else:
+        assert method == _STARTS[platform][0]
+        assert kwargs == {"token": "t", "agent_file": None, **passed}
+
+
+@pytest.mark.parametrize("platform", list(_STARTS))
+def test_every_start_method_logs_that_it_approves(platform, monkeypatch, caplog):
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+    caplog.set_level("INFO", logger="praisonai_bot.cli.features.bots_cli")
+    _run_start(platform, BotCapabilities(auto_approve=True), monkeypatch)
+    assert caplog.messages.count("Auto-approve enabled for all tool executions") == 1

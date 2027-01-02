@@ -257,6 +257,16 @@ class BotHandler:
         from praisonaiagents.config.project_env import drop_project_env
         drop_project_env(env_path, before)
     
+    @staticmethod
+    def _enable_auto_approve(capabilities: Optional[BotCapabilities]) -> None:
+        """Turn on automatic approval for this process when the operator asked for it.
+
+        An environment variable is used so that it persists across async contexts.
+        """
+        if capabilities and capabilities.auto_approve:
+            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+            logger.info("Auto-approve enabled for all tool executions")
+
     def start_from_config(self, config_file: str) -> None:
         """Start a bot from a single YAML config file.
         
@@ -369,34 +379,24 @@ class BotHandler:
             capabilities.streaming_config = StreamingConfig.from_dict(streaming.model_dump())
 
         # Start bot based on platform
+        common: Dict[str, Any] = dict(
+            token=token or None,
+            agent_file=None,
+            capabilities=capabilities,
+            agent_config_dict=agent_config_dict,
+        )
         if platform == "telegram":
-            self.start_telegram(
-                token=token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
-            )
+            self.start_telegram(**common)
         elif platform == "discord":
-            self.start_discord(
-                token=token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
-            )
+            self.start_discord(**common)
         elif platform == "slack":
-            self.start_slack(
-                token=token or None,
-                app_token=app_token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
-            )
+            self.start_slack(**common, app_token=app_token or None)
         elif platform == "whatsapp":
             only = whatsapp_filter(dict(channel))
             only["allowed_numbers"] = [
                 *(only["allowed_numbers"] or []), *user_ids(dict(channel))] or None
             self.start_whatsapp(
-                token=token or None,
+                **common,
                 phone_number_id=channel.phone_number_id or None,
                 verify_token=channel.verify_token or None,
                 # Issue #5146: the shared ``webhook_port`` default is now None
@@ -404,9 +404,6 @@ class BotHandler:
                 # path always binds its own server, so keep the historical 8080
                 # default when unset — preserving prior CLI behaviour.
                 webhook_port=channel.webhook_port or 8080,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
                 graph_api_version=getattr(channel, "graph_api_version", None),
@@ -414,10 +411,7 @@ class BotHandler:
             )
         elif platform == "email":
             self.start_email(
-                token=token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
+                **common,
                 email_address=channel.email_address or "",
                 imap_server=channel.imap_server or "",
                 smtp_server=channel.smtp_server or "",
@@ -425,10 +419,7 @@ class BotHandler:
             )
         elif platform == "agentmail":
             self.start_agentmail(
-                token=token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
+                **common,
                 inbox_id=channel.inbox_id or "",
                 domain=channel.domain or "",
             )
@@ -494,9 +485,7 @@ class BotHandler:
                 f"Registered platforms: {', '.join(sorted(known))}",
             )
 
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
 
         try:
             from praisonai_bot.bots import Bot
@@ -567,6 +556,43 @@ class BotHandler:
         self._print_startup_info(platform.capitalize(), capabilities)
         _run_bot(bot)
 
+    def _run_chat_bot(
+        self,
+        adapter_class: type,
+        label: str,
+        token: str,
+        agent_file: Optional[str],
+        capabilities: Optional[BotCapabilities],
+        agent_config_dict: Optional[Dict[str, Any]],
+        *,
+        config_options: Optional[Dict[str, Any]] = None,
+        **adapter_options: Any,
+    ) -> None:
+        """Build and run a Telegram, Discord or Slack bot from the parsed options.
+
+        ``config_options`` are further ``BotConfig`` fields; ``adapter_options``
+        go to the adapter's constructor only.
+        """
+        agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
+
+        from praisonaiagents.bots import BotConfig
+        bot_config = with_settings(BotConfig(
+            token=token,
+            group_policy=capabilities.group_policy if capabilities else "mention_only",
+            allow_silence=capabilities.allow_silence if capabilities else False,
+            silence_token=capabilities.silence_token if capabilities else None,
+            **(config_options or {}),
+            **self._policy_kwargs(capabilities),
+        ), capabilities.channel if capabilities else {})
+
+        bot = adapter_class(token=token, agent=agent, config=bot_config, **adapter_options)
+
+        if capabilities and capabilities.streaming_config is not None:
+            bot.configure_streaming(capabilities.streaming_config)
+        self._print_startup_info(label, capabilities, policy_applied=True)
+
+        _run_bot(bot)
+
     def start_telegram(
         self,
         token: Optional[str] = None,
@@ -590,10 +616,7 @@ class BotHandler:
                 "Provide via --token or TELEGRAM_BOT_TOKEN environment variable",
             )
         
-        # Set auto-approve if enabled - use environment variable (persists across async contexts)
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import TelegramBot
@@ -603,27 +626,13 @@ class BotHandler:
                 "Install with: pip install python-telegram-bot",
             )
         
-        agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
-        
-        # Create bot config with streaming settings
-        from praisonaiagents.bots import BotConfig
-        bot_config = with_settings(BotConfig(
-            token=token,
-            streaming=capabilities.stream if capabilities else False,
-            stream_edit_interval_ms=capabilities.stream_edit_interval if capabilities else 700,
-            group_policy=capabilities.group_policy if capabilities else "mention_only",
-            allow_silence=capabilities.allow_silence if capabilities else False,
-            silence_token=capabilities.silence_token if capabilities else None,
-            **self._policy_kwargs(capabilities),
-        ), capabilities.channel if capabilities else {})
-        
-        bot = TelegramBot(token=token, agent=agent, config=bot_config)
-        
-        if capabilities and capabilities.streaming_config is not None:
-            bot.configure_streaming(capabilities.streaming_config)
-        self._print_startup_info("Telegram", capabilities, policy_applied=True)
-        
-        _run_bot(bot)
+        self._run_chat_bot(
+            TelegramBot, "Telegram", token, agent_file, capabilities, agent_config_dict,
+            config_options={
+                "streaming": capabilities.stream if capabilities else False,
+                "stream_edit_interval_ms": capabilities.stream_edit_interval if capabilities else 700,
+            },
+        )
     
     def start_discord(
         self,
@@ -647,10 +656,7 @@ class BotHandler:
                 "Provide via --token or DISCORD_BOT_TOKEN environment variable",
             )
         
-        # Set auto-approve if enabled - use environment variable (persists across async contexts)
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import DiscordBot
@@ -660,25 +666,9 @@ class BotHandler:
                 "Install with: pip install discord.py",
             )
         
-        agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
-        
-        # Create bot config with group and silence settings
-        from praisonaiagents.bots import BotConfig
-        bot_config = with_settings(BotConfig(
-            token=token,
-            group_policy=capabilities.group_policy if capabilities else "mention_only",
-            allow_silence=capabilities.allow_silence if capabilities else False,
-            silence_token=capabilities.silence_token if capabilities else None,
-            **self._policy_kwargs(capabilities),
-        ), capabilities.channel if capabilities else {})
-        
-        bot = DiscordBot(token=token, agent=agent, config=bot_config)
-        
-        if capabilities and capabilities.streaming_config is not None:
-            bot.configure_streaming(capabilities.streaming_config)
-        self._print_startup_info("Discord", capabilities, policy_applied=True)
-        
-        _run_bot(bot)
+        self._run_chat_bot(
+            DiscordBot, "Discord", token, agent_file, capabilities, agent_config_dict,
+        )
     
     def start_slack(
         self,
@@ -719,10 +709,7 @@ class BotHandler:
                 "-> App-Level Tokens (scope: connections:write)",
             )
         
-        # Set auto-approve if enabled - use environment variable (persists across async contexts)
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import SlackBot
@@ -732,10 +719,6 @@ class BotHandler:
                 "Install with: pip install slack-bolt",
             )
         
-        agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
-        
-        # Create bot config with group and silence settings
-        from praisonaiagents.bots import BotConfig
         # NOTE: ``app_token`` is deliberately NOT passed to ``BotConfig`` — it
         # is not one of its fields and doing so raised
         # ``TypeError: BotConfig.__init__() got an unexpected keyword argument
@@ -744,21 +727,10 @@ class BotHandler:
         # been the same defect one layer along: nothing reads it. Socket Mode
         # reads ``SlackBot._app_token``, which the adapter's own constructor
         # parameter below sets.
-        bot_config = with_settings(BotConfig(
-            token=token,
-            group_policy=capabilities.group_policy if capabilities else "mention_only",
-            allow_silence=capabilities.allow_silence if capabilities else False,
-            silence_token=capabilities.silence_token if capabilities else None,
-            **self._policy_kwargs(capabilities),
-        ), capabilities.channel if capabilities else {})
-        
-        bot = SlackBot(token=token, app_token=app_token, agent=agent, config=bot_config)
-        
-        if capabilities and capabilities.streaming_config is not None:
-            bot.configure_streaming(capabilities.streaming_config)
-        self._print_startup_info("Slack", capabilities, policy_applied=True)
-        
-        _run_bot(bot)
+        self._run_chat_bot(
+            SlackBot, "Slack", token, agent_file, capabilities, agent_config_dict,
+            app_token=app_token,
+        )
     
     def start_whatsapp(
         self,
@@ -820,10 +792,7 @@ class BotHandler:
                     "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
         
-        # Set auto-approve if enabled
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import WhatsAppBot
@@ -928,10 +897,7 @@ class BotHandler:
         if not signing_secret:
             print("Warning: LINEAR_WEBHOOK_SECRET not set - webhook signatures will not be verified")
         
-        # Set auto-approve if enabled
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import LinearBot
@@ -991,8 +957,7 @@ class BotHandler:
                 "Provide via --token or EMAIL_APP_PASSWORD environment variable",
             )
         
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import EmailBot
@@ -1041,8 +1006,7 @@ class BotHandler:
                 "Provide via --token or AGENTMAIL_API_KEY environment variable",
             )
         
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import AgentMailBot
