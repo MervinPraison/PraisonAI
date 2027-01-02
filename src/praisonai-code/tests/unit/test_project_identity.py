@@ -6,6 +6,7 @@ worktree`` orphaned session history. ``resolve_project_identity`` now derives a
 repository-following identity (git remote → root commit → cached id → path).
 """
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -399,3 +400,55 @@ def test_project_session_store_resolves_the_identity_once(tmp_path, monkeypatch)
     assert resolved == [str(work)]
     assert store.project_id == get_legacy_project_id(str(work))
     assert Path(store.session_dir) == get_project_sessions_dir(str(work))
+
+
+@requires_git
+def test_messages_kept_after_a_failed_write_follow_a_new_project_id(tmp_path, monkeypatch):
+    from praisonai_code.cli.state.project_sessions import ProjectSessionStore
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    work = tmp_path / "work"
+    work.mkdir()
+    store = ProjectSessionStore(str(work))
+    assert store.add_message("s", "user", "stored")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_atomic_write_json", lambda *args, **kwargs: False)
+        assert store.add_message("s", "user", "kept") is False
+
+    _git(work, "init")
+    _git(work, "commit", "--allow-empty", "-m", "init")
+    renamed = ProjectSessionStore(str(work))
+    assert renamed.project_id != store.project_id
+    assert [m["content"] for m in renamed.get_chat_history("s")] == ["stored", "kept"]
+
+
+def test_every_session_file_is_copied_to_a_new_project_id(tmp_path, monkeypatch):
+    from praisonai_code.cli.state.project_sessions import _migrate_legacy_sessions
+    from praisonaiagents.session.store import DefaultSessionStore
+
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    # More messages than the default window of 100, and one kept after a failed write.
+    texts = [str(i) for i in range(120)]
+    long = {"session_id": "long", "messages": [
+        {"role": "user", "content": text, "timestamp": float(i)} for i, text in enumerate(texts)]}
+    (old / "long.json").write_text(json.dumps(long))
+    store = DefaultSessionStore(session_dir=str(old), retention="keep_all")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_atomic_write_json", lambda *args, **kwargs: False)
+        assert store.add_message("long", "user", "kept") is False
+    for i in range(5):
+        (old / f"plain{i}.json").write_text(json.dumps({"session_id": f"plain{i}", "messages": []}))
+        # The short file name of older releases; reading the session renames the file.
+        (old / f"a_{i}.json").write_text(json.dumps({"session_id": f"a:{i}", "messages": []}))
+        (old / f"list{i}.json").write_text(json.dumps({"session_id": ["x"], "messages": []}))
+        (old / f"deep{i}.json").write_text("[" * 200000)
+
+    _migrate_legacy_sessions(new, old)
+    copied = {path.name for path in new.iterdir()}
+    assert {f"{name}{i}.json" for name in ("plain", "list", "deep") for i in range(5)} <= copied
+    after = DefaultSessionStore(session_dir=str(new), retention="keep_all")
+    assert all(after.session_exists(f"a:{i}") for i in range(5))
+    session = json.loads((new / "long.json").read_text())
+    assert [m["content"] for m in session["messages"]] == [*texts, "kept"]

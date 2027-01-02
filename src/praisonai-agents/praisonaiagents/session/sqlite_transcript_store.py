@@ -296,8 +296,8 @@ class SqliteTranscriptStore(DefaultSessionStore):
             return SessionData.from_dict(data)
         return SessionData(session_id=session_id)
 
-    def _spill_owner(self) -> str:
-        return self._memory_owner if self.db_path == ":memory:" else self._spill_relative(self.db_path)
+    def _spill_owner(self, up: int = 0) -> str:
+        return self._memory_owner if self.db_path == ":memory:" else self._spill_relative(self.db_path, up)
 
     def _recover_spill(self, session_id: str) -> bool:
         """Write turns spilled by a failed write back into the row (Issue #8285).
@@ -501,7 +501,7 @@ class SqliteTranscriptStore(DefaultSessionStore):
             row = conn.execute(
                 "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1", (session_id,)
             ).fetchone()
-        return row is not None or bool(self._collect_spill(session_id, owned=True))
+        return row is not None or bool(self._collect_spill(session_id))
 
     # ── indexed listings / lookups (replace directory scans) ──────────
 

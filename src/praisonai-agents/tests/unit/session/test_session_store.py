@@ -1728,7 +1728,8 @@ class TestSpillOnWriteFailure:
             json.dumps({"session_id": "s1", "messages": "not-a-list"})
         )
         (spill_dir / "s1.3.1.cc.json").write_text(
-            json.dumps({"session_id": "s1", "messages": [{"role": "user", "content": "good"}]})
+            json.dumps({"session_id": "s1", "store": store._spill_owner(),
+                        "messages": [{"role": "user", "content": "good"}]})
         )
 
         store2 = DefaultSessionStore(session_dir=store.session_dir)

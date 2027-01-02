@@ -241,7 +241,7 @@ def get_session_spill_dir() -> Path:
 
     When a durable session write fails (disk-full / corruption / permission),
     the already-produced turn is spilled here atomically and re-ingested on the
-    next load (Issue #3597).
+    next load by the same store (Issue #3597).
 
     Returns:
         Path to <state>/state/session_spill/

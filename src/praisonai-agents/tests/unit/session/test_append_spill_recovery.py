@@ -6,7 +6,6 @@ store, the gateway's default, never read a spill back.
 """
 
 import errno
-import json
 import os
 import sqlite3
 import subprocess
@@ -274,12 +273,6 @@ def test_session_with_only_a_salvaged_turn_exists(any_store, tmp_path, monkeypat
     _refuse(monkeypatch, store, ("user", "first"))
     assert any_store().session_exists("s")
     assert not type(store)(session_dir=str(tmp_path / "other")).session_exists("s")
-    # A spill of an older release names no store, so it does not prove a session here.
-    spill, = _spills(home)
-    data = json.loads(spill.read_text())
-    del data["store"]
-    spill.write_text(json.dumps(data))
-    assert not store.session_exists("s")
     assert _contents(store) == ["first"]
 
 

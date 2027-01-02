@@ -4,6 +4,7 @@ Project-scoped session management for CLI.
 Provides session continuity within project boundaries.
 """
 
+import json
 import logging
 import os
 import threading
@@ -40,6 +41,16 @@ def _migrate_legacy_sessions(new_dir: Path, legacy_dir: Path) -> None:
         import shutil
 
         new_dir.mkdir(parents=True, exist_ok=True)
+        legacy = DefaultSessionStore(session_dir=str(legacy_dir), retention="keep_all")
+        for entry in list(legacy_dir.glob("*.json")):
+            if (new_dir / entry.name).exists():
+                continue
+            # Reading the session puts messages kept after a failed write back. It can
+            # also rename the file, so all are read before the first one is copied.
+            try:
+                legacy.get_session(json.loads(entry.read_text(encoding="utf-8"))["session_id"])
+            except Exception:  # an unreadable file is still copied
+                pass
         for entry in legacy_dir.iterdir():
             if not entry.is_file():
                 continue
