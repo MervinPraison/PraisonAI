@@ -146,9 +146,12 @@ export function approvalCases(harness: () => ApprovalHarness): void {
     const backend = h.backend();
     const first = backend.requestApproval(request({ path: 'one' }));
     const second = backend.requestApproval(request({ path: 'two' }));
-    const asked = await h.questions(2);
+    // Open until the end: a bot that nothing else runs goes offline once no question is open, and would miss presses.
+    const third = backend.requestApproval(request({ path: 'three' }));
+    const asked = await h.questions(3);
     const one = asked.find((q) => q.text.includes('"one"'))!;
     const two = asked.find((q) => q.text.includes('"two"'))!;
+    const three = asked.find((q) => q.text.includes('"three"'))!;
     expect(one.approve).not.toBe(two.approve);
 
     await h.press(one, one.deny);
@@ -160,7 +163,9 @@ export function approvalCases(harness: () => ApprovalHarness): void {
     await h.press(two, two.approve);
     await h.press(two, two.deny);
     expect(await second).toMatchObject({ approved: true });
-    expect((await h.edits(2)).map((text) => /Tool (Approved|Denied)/.exec(text)![1]).sort()).toEqual(['Approved', 'Denied']);
+    await h.press(three, three.deny);
+    expect(await third).toMatchObject({ approved: false });
+    expect((await h.edits(3)).map((text) => /Tool (Approved|Denied)/.exec(text)![1]).sort()).toEqual(['Approved', 'Denied', 'Denied']);
   });
 
   it('takes no press that does not say on which message it was', async () => {
